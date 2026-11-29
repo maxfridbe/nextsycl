@@ -124,6 +124,17 @@ fn bench(m: &HunyuanVideo15, spec: &Value, log: &mut dyn FnMut(String)) -> Resul
                         2.0 * (mm * n * k) as f64 / ms / 1e9, if int8 { "OPS" } else { "FLOPS" }));
         }
     }
+    // MovieRoll's attention: a window's queries over keys and values apart (the history, the window, the text), as
+    // `roll` "SQxSKV,..." asks (the window, 34,020 rows, over a sink-recent block's 49,956 keys and a full-history
+    // block's most, 153,636; an encode's 6,480 over 124,740): half and sage, timed, sage against half. 2026-11-29 on
+    // the B65: half 77 TFLOPS, sage 103 TOPS - 80% of what its int8 q k and half p v could reach at the card's rates
+    // (189 int8, 97 half); ARK's other tiles (128 query rows, 128 keys a block) were slower
+    if let Some(shapes) = spec.get("roll").and_then(Value::as_str) {
+        roll_bench(m, shapes, 1, iters, log)?;
+        if spec.get("attention_only").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(());
+        }
+    }
     // the attention on values like the DiT's (q and k unit-RMS after their norm, a spread of scales; v as it comes):
     // each kernel timed, and its result against the shared kernel's (relative RMS, cosine)
     for s in spec.get("tokens").and_then(Value::as_str).unwrap_or("4096,49546").split(',').filter_map(|x| x.trim().parse::<usize>().ok()) {
@@ -179,6 +190,70 @@ fn bench(m: &HunyuanVideo15, spec: &Value, log: &mut dyn FnMut(String)) -> Resul
             time("sage".into(), &f, log)?;
             let (rel, mx, cos) = compare(&read(&out)?, &want);
             log(format!("[bench attention sage vs shared: rel {rel:.3e} max {mx:.3e} cos {cos:.8}]"));
+        }
+    }
+    Ok(())
+}
+
+/// Values like the DiT's after its norms: roughly normal, q and k x 2.5, v x 1 (`scale`)
+fn fill_like_dit(n: usize, seed: u64, scale: f32) -> Vec<u16> {
+    let mut st = seed | 1;
+    (0..n).map(|_| {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        let u: f32 = (0..4).map(|j| ((st >> (j * 16)) & 0xffff) as f32 / 65535.0 - 0.5).sum::<f32>() * 1.7;
+        crate::w::f32_to_f16(u * scale)
+    }).collect()
+}
+
+fn roll_bench(m: &HunyuanVideo15, shapes: &str, sage_tiles: usize, iters: usize, log: &mut dyn FnMut(String)) -> Result<()> {
+    let (h, d) = (dit::HEADS, dit::HEAD);
+    let hd = h * d;
+    for shape in shapes.split(',') {
+        let Some((sq, skv)) = shape.split_once('x').and_then(|(a, b)| Some((a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?))) else {
+            continue;
+        };
+        let (sq, skv) = (sq.clamp(64, 200_000), skv.clamp(64, 400_000));
+        let q = DevBuf::new(&m.nsd.gpu, sq * hd * 2)?;
+        let kv = DevBuf::new(&m.nsd.gpu, skv * 2 * hd * 2)?;
+        let out = DevBuf::new(&m.nsd.gpu, sq * hd * 2)?;
+        q.write(0, bytemuck_u16(&fill_like_dit(sq * hd, 0x9e37_79b9_7f4a_7c15, 2.5)))?;
+        // k [skv, hd] then v [skv, hd] as rows of 2 hd: k x 2.5, v x 1
+        let mut host = fill_like_dit(skv * 2 * hd, 0x2545_f491_4f6c_dd1d, 1.0);
+        for r in 0..skv {
+            for x in &mut host[r * 2 * hd..r * 2 * hd + hd] {
+                *x = crate::w::f32_to_f16(nextsycl_gguf::safetensors::f16_to_f32(*x) * 2.5);
+            }
+        }
+        kv.write(0, bytemuck_u16(&host))?;
+        drop(host);
+        let kp = kv.ptr() as *const u16;
+        let read = || -> Result<Vec<f32>> {
+            let mut raw = vec![0u8; sq * hd * 2];
+            out.read(0, &mut raw)?;
+            Ok(raw.chunks_exact(2).map(|c| nextsycl_gguf::safetensors::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect())
+        };
+        let flops = 4.0 * (sq * skv * hd) as f64;
+        let time = |name: String, sage: bool, tile: usize, log: &mut dyn FnMut(String)| -> Result<Vec<f32>> {
+            let f = || m.k.attention2(q.ptr(), hd, sq, kp.cast(), kp.wrapping_add(hd).cast(), 2 * hd, skv, h, d, out.ptr(), hd, sage, tile);
+            f()?;
+            m.nsd.wait()?;
+            let n = iters.min(5);
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                f()?;
+            }
+            m.nsd.wait()?;
+            let ms = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+            log(format!("[bench roll {name} {sq} x {skv}: {ms:.2} ms, {:.1} TOPS (4 Sq Skv D H)]", flops / ms / 1e9));
+            read()
+        };
+        let want = time("half".into(), false, 0, log)?;
+        for tile in 0..sage_tiles {
+            let got = time(format!("sage tile {tile}"), true, tile, log)?;
+            let (rel, mx, cos) = compare(&got, &want);
+            log(format!("[bench roll sage tile {tile} vs half: rel {rel:.3e} max {mx:.3e} cos {cos:.8}]"));
         }
     }
     Ok(())
