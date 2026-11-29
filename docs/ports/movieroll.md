@@ -302,6 +302,69 @@ bulk; sage runs near half the card's int8 rate), the decode's convolutions (~240
 faster) and its remaining elementwise passes (~70 ms a frame at the two larger levels: a norm fused into the padding
 would save one pass of each), the MLP's products (164 s at ~87 TFLOPS).
 
+## Round 5 (2026-11-29): what is left to gain, measured
+
+**The attention** (`video job check --stages bench --json '{"roll": "SQxSKV,..."}'`: MovieRoll's shapes, keys and values
+apart; B65):
+
+| Shape (queries x keys) | half | sage | sage, its tile alternatives |
+|---|---|---|---|
+| the window over a full-history block, 34,020 x 153,636 | 555 ms (77 TFLOPS) | 417 ms (103 TOPS) | 128 query rows 569 ms; 128 keys a block 1,845 / 2,221 ms |
+| the window over a sink-recent block, 34,020 x 49,956 | 179 ms (78) | 135 ms (103) | 148 ms; 588 / 687 ms |
+| an encode, 6,480 x 124,740 | 92 ms (72) | 71 ms (93) | 74 ms; 298 / 344 ms |
+
+The card's plain products: half 97 TFLOPS, int8 189 TOPS. Sage's q k^T is int8 and its P V half, so at those rates
+its ceiling is 2 / (1/189 + 1/97) = 128: it runs at 80% of it, ARK's half at 80% of the half rate. ARK's other tiles
+(fewer query rows a work-group, 128 keys a block) were slower and are not kept. What else was weighed:
+- int8 P V: P quantized as P x 127 makes every probability under 1/254 zero - most of a row of 150,000 keys (the HV15
+  port's finding); the card has no FP8 matrix engine for SageAttention 2's P V;
+- k quantized once a cached chunk instead of every call: the quantization of 153,636 keys is ~1.6 GB of traffic, ~1%
+  of the call, and its mean-subtraction is over the call's whole key set (a cached chunk's quantization would differ);
+- the 6 full-history blocks: upstream's HieraKV is exactly this (the first 6 blocks attend to every cached chunk up to
+  the recompute threshold); nothing to drop without leaving the spec.
+Split-K does not apply here: the window's 34,020 queries are 2,128 work-groups already.
+
+**The decoder.** Its convolutions run at ~82 TFLOPS on the B65 (85% of the half rate). Int8 ones would need oneDNN's
+int8 convolution outside the shared nsd kernels (in the silo), each activation's scale from a pass of its own before
+it is quantized, and a quality table; at the measured rates they would save at most ~180 ms of a frame's ~810 ms (~4%
+of a film) - not built this round. The norm written straight into the padded input (one kernel instead of two, the same
+sums) was built and measured: level 2 186.6 -> 184.2 ms, level 3 216.9 -> 214.9, level 4 202.2 -> 207.8 (a sub-group a
+padded voxel is slower for 128 channels than the two kernels), the decode unchanged (51.6 -> 51.5 s), not bit-identical
+(max abs to the reference 1.57e-2 -> 1.55e-2, the rel 1.36e-3 the same) - not kept (it did lower the peak 0.8 GiB).
+
+**The MLP in int8** (`NS_MR_PRODUCTS=int8-mlp`, an opt-in): the silo's int8 x int8 products (from HunyuanImage 2.1:
+the input and the matrix turned by Hadamard blocks of 256, a scale a row), the video stream's fc1 / fc2 made int8 rows at
+load. B65, the 10 s 2-event film, seed 7, against the default (sage, half MLP):
+
+| | default | int8 MLP |
+|---|---|---|
+| proj + MLP, a block's pass | 29.8 ms | 25.0 ms |
+| a chunk | 11.93 s | 11.36 s |
+| the film | 231.2 s | 222.7 s (1.04x) |
+| PSNR to the default's film: mean / first second / last second | - | 18.8 / 21.8 / 17.6 dB (sage to half: 22.2 / 25.0 / 18.1; the last-bits floor: 25.5 / 32.7 / 14.7) |
+| SSIM mean | - | 0.662 |
+| seams (worst) | - | 1.13x |
+
+The same scene and the same moments by eye, but further from the default than sage is, for 4%: not the default.
+
+**Overlap** (decoding a chunk on a second queue while the next is denoised): not built. The card is busy all the time
+already (the host's share of a 60 s film, "the rest", is 0.4 s of 1,417), and both sides are the matrix engine's work at
+80-85% of its rate - a second queue would share it, not add to it (the music engine's measured the same); it would also
+put the decode's ~2 GiB of transients beside a pass's on a card with ~2.5 GiB to spare.
+
+**The films at the end of round 5** (main f644e89 and this round's commits, the cards' defaults: sage, the half MLP;
+seed 7): the same as round 4's - nothing in the default path changed speed this round.
+
+| Card | Film | Time | A chunk | Decode | Peak | Seams: joins / inside, worst |
+|---|---|---|---|---|---|---|
+| B65 | 10 s, 2 events | 231.1 s | 11.92 s | 51.7 s | 26.9 GiB | 9.49 / 9.41, 1.10x |
+| B65 | 60 s, 4 events | 1416.1 s | 12.10 s | 325.9 s | 29.5 GiB | 7.17 / 7.03, 1.59x |
+| B70 | 10 s, 2 events | 154.3 s | 7.79 s | 36.8 s | 27.0 GiB | 9.38 / 9.44, 1.09x |
+| B70 | 60 s, 4 events | 943.0 s | 7.88 s | 233.0 s | 29.6 GiB | 7.57 / 7.46, 1.83x |
+
+The levers left are the attention's design (int8 P V at a quality to find, or fewer keys - both off upstream's spec)
+and an int8 decoder (~4%, with a table).
+
 
 
 **All Rust, no leftovers.** The runtime path - the model card, the Rust engine (`video/hunyuanvideo15`: movieroll.rs,
