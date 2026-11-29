@@ -262,7 +262,9 @@ impl HunyuanVideo15 {
         Cache::parse(&cache, steps).map_err(Error)?;
         let attention = setting("NS_HV15_ATTN").unwrap_or_default().to_string();
         let st = w::St::open(role(files, "denoiser")?)?;
-        let dit = dit::Dit::load(&st, &k, log)?;
+        // MovieRoll's NS_MR_PRODUCTS=int8-mlp: the video stream's MLP in int8 x int8 (movieroll.rs OPTIONS)
+        let mlp_int8 = setting("NS_MR_PRODUCTS").is_some_and(|v| v == "int8-mlp");
+        let dit = dit::Dit::load(&st, &k, mlp_int8, log)?;
         drop(st);
         dit::Attn::parse(Some(&attention), dit.tiles).map_err(Error)?;
         let text_files = (role(files, "text-encoder")?.to_path_buf(), role(files, "tokenizer")?.to_path_buf(), role(files, "byt5")?.to_path_buf());

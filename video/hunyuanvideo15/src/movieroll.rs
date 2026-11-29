@@ -49,6 +49,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "mode", env: "NS_MR_MODE", value: "distilled|base", help: "the sampling chain of the card's file: distilled (5 steps) or base (50, AnnealCFG)", at: At::Load },
     EngineOption { name: "context-noise", env: "NS_MR_CONTEXT_NOISE", value: "X", help: "the clean history's context noise sigma (distilled t2v 0.15, i2v 0, base 0.05)", at: At::Both },
     EngineOption { name: "threshold", env: "NS_MR_THRESHOLD", value: "N", help: "cached chunks that trigger a KV recompute (18)", at: At::Both },
+    EngineOption { name: "products", env: "NS_MR_PRODUCTS", value: "half|int8-mlp",
+                   help: "the DiT's video MLP: half (Q8_0 matrices widened in the product, the default) or int8-mlp (int8 x int8 on the silo: approximate)", at: At::Load },
     EngineOption { name: "attention", env: "NS_MR_ATTN", value: "KERNEL", help: "the attention: half (the engine's default), sage (int8 q and k: the cards' default, 1.25x the denoise) or shared", at: At::Both },
     EngineOption { name: "kv", env: "NS_MR_KV", value: "auto|half|int8",
                    help: "the history's KV cache: half, int8 (a scale a row and head: half the memory), auto (half when it fits the card with room for the decode)",
@@ -600,7 +602,8 @@ impl MovieRoll {
         // over them, the decoder's keys a frame, and the card's last 1.5 GiB never touched
         let blocks = hv.dit.doubles.len();
         let rows = win_frames.max(recompute_frames) * tpf + tt;
-        let buf_need = rows * (dit::DIM * 4 + dit::DIM * 2 * 3 + dit::DIM * 3 * 2 + dit::FFN * 2) + ((full_frames + win_frames) * tpf + tt) * dit::DIM * 4;
+        let buf_need = rows * (dit::DIM * 4 + dit::DIM * 2 * 3 + dit::DIM * 3 * 2 + dit::FFN * 2) + ((full_frames + win_frames) * tpf + tt) * dit::DIM * 4
+            + if hv.dit.mlp_int8() { rows * (dit::FFN + 4) } else { 0 };
         let frame_kv = hv.vae.stream_kv_bytes(1, hw.0, hw.1) as u64;
         let room = Room {
             cache_half: Kv::need(blocks, FULL_HISTORY, tpf, full_frames, sr_frames, false) as u64,

@@ -123,6 +123,7 @@ pub struct Mm {
 struct Silo {
     path: std::path::PathBuf,
     q8_split: unsafe extern "C" fn(G, P, i64, i64, *mut i8, M) -> c_int,
+    q8_rows: unsafe extern "C" fn(G, P, i64, i64, *mut i8, *mut f32) -> c_int,
     linear_supported: unsafe extern "C" fn(G, c_int) -> c_int,
     linear: unsafe extern "C" fn(G, *const Mm) -> c_int,
     /// the yardstick (silo.h), when this build has it
@@ -161,6 +162,7 @@ fn silo() -> Result<Option<&'static Silo>> {
         Ok(Some(Silo {
             path: lib.path.clone(),
             q8_split: sym!("ns_video_hv15_silo_q8_split"),
+            q8_rows: sym!("ns_video_hv15_silo_q8_rows"),
             linear_supported: sym!("ns_video_hv15_silo_linear_supported"),
             linear: sym!("ns_video_hv15_silo_linear"),
             attention: {
@@ -278,6 +280,20 @@ impl K {
         let silo = self.silo.ok_or_else(|| Error("the silo is not loaded".into()))?;
         // SAFETY: blocks holds n x k / 32 Q8_0 blocks, w n x k bytes, s n x k / 32 halves.
         check(unsafe { (silo.q8_split)(self.g(), blocks, n as i64, k as i64, w.cast(), s) }, "q8_0 split")
+    }
+
+    /// A Q8_0 matrix [n, k] into the silo's int8 x int8 form: turned by the Hadamard blocks of 256, int8 [n, k] with a
+    /// float32 scale a row
+    pub fn q8_rows(&self, blocks: P, n: usize, k: usize, w: M, scale: M) -> Result<()> {
+        let silo = self.silo.ok_or_else(|| Error("the silo is not loaded".into()))?;
+        // SAFETY: blocks holds n x k / 32 Q8_0 blocks, w n x k bytes, scale n floats.
+        check(unsafe { (silo.q8_rows)(self.g(), blocks, n as i64, k as i64, w.cast(), scale.cast()) }, "q8_0 to int8 rows")
+    }
+
+    /// Whether the silo runs the int8 x int8 products on this GPU
+    pub fn int8_products(&self) -> bool {
+        // SAFETY: a live GPU handle.
+        self.silo.is_some_and(|s| unsafe { (s.linear_supported)(self.g(), 1) } == 1)
     }
 
     /// One of the silo's products (silo.h)

@@ -135,6 +135,9 @@ pub struct RollBuf {
     /// [history | window | text] keys and values of one block's attention, half
     sk: DevBuf,
     sv: DevBuf,
+    /// the MLP's input quantized for int8 x int8 products (NS_MR_PRODUCTS=int8-mlp), and its row scales
+    xq: DevBuf,
+    xs: DevBuf,
     kv_rows: usize,
     tq_max: usize,
 }
@@ -192,6 +195,7 @@ impl RollBuf {
         let rows = n + text;
         let kv_rows = kv_frames.max(pass_frames) * tpf + text;
         let silo = dit.k.silo().is_some();
+        let q8 = dit.mlp_int8();
         Ok(RollBuf {
             rows,
             x: DevBuf::f32(gpu, rows * DIM)?,
@@ -204,13 +208,15 @@ impl RollBuf {
             tmp: DevBuf::f32(gpu, if silo { 1 } else { rows * FFN })?,
             sk: DevBuf::new(gpu, kv_rows * DIM * 2)?,
             sv: DevBuf::new(gpu, kv_rows * DIM * 2)?,
+            xq: DevBuf::new(gpu, if q8 { rows * FFN } else { 1 })?,
+            xs: DevBuf::new(gpu, if q8 { rows * 4 } else { 4 })?,
             kv_rows,
             tq_max: tq,
         })
     }
 
     pub fn bytes(&self) -> usize {
-        [&self.x, &self.h, &self.big, &self.att, &self.mlp, &self.inp, &self.rx, &self.tmp, &self.sk, &self.sv].iter().map(|b| b.len).sum()
+        [&self.x, &self.h, &self.big, &self.att, &self.mlp, &self.inp, &self.rx, &self.tmp, &self.sk, &self.sv, &self.xq, &self.xs].iter().map(|b| b.len).sum()
     }
 }
 
@@ -424,8 +430,9 @@ impl Dit {
             for (r0, rows, s) in &spans_rows {
                 d.img.proj.mm(nsd, k, sc, &rb.tmp, hptr(&rb.att, r0 * DIM), DIM, *rows, fptr(&rb.x, r0 * DIM).cast(), DIM, Post::Gate(md(mi, *s, 2)))?;
                 k.ln_mod(fptr(&rb.x, r0 * DIM), *rows, DIM, EPS, std::ptr::null(), std::ptr::null(), md(mi, *s, 4), md(mi, *s, 3), hptr(&rb.h, r0 * DIM), T::F16)?;
-                d.img.fc1.mm(nsd, k, sc, &rb.tmp, hptr(&rb.h, r0 * DIM), DIM, *rows, hptr(&rb.mlp, r0 * FFN), FFN, Post::Gelu)?;
-                d.img.fc2.mm(nsd, k, sc, &rb.tmp, hptr(&rb.mlp, r0 * FFN), FFN, *rows, fptr(&rb.x, r0 * DIM).cast(), DIM, Post::Gate(md(mi, *s, 5)))?;
+                d.img.fc1.mm_q(nsd, k, sc, &rb.tmp, hptr(&rb.h, r0 * DIM), DIM, *rows, hptr(&rb.mlp, r0 * FFN), FFN, Post::Gelu, &rb.xq, &rb.xs)?;
+                d.img.fc2.mm_q(nsd, k, sc, &rb.tmp, hptr(&rb.mlp, r0 * FFN), FFN, *rows, fptr(&rb.x, r0 * DIM).cast(), DIM, Post::Gate(md(mi, *s, 5)), &rb.xq,
+                               &rb.xs)?;
             }
             if let Some(tsi) = text_pass {
                 let r0 = n;

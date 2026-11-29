@@ -99,6 +99,9 @@ pub fn q8_0(v: &[f32]) -> Vec<u8> {
 pub enum Wt {
     /// Q8_0 split for the silo's products: int8 [n, k] and half scales [k / 32, n]
     I8 { w: DevBuf, s: DevBuf },
+    /// int8 x int8 for the silo (an opt-in, approximate): turned by Hadamard blocks of 256, int8 [n, k], a float32 scale
+    /// a row - the input turned and quantized the same way as it is multiplied
+    Rows { w: DevBuf, s: DevBuf },
     /// Q8_0 blocks: the modulations (expanded to float32 for their products), or every matrix without the silo
     Blocks(DevBuf),
     F32(DevBuf),
@@ -130,6 +133,8 @@ pub enum Keep {
     Q8,
     /// Q8_0 blocks (float32 products)
     Q8Blocks,
+    /// Q8_0 made int8 rows for the silo's int8 x int8 products (Q8 without them)
+    Q8Rows,
     F32,
 }
 
@@ -166,7 +171,7 @@ impl Lin {
         let bias = if b.is_empty() { None } else { Some(DevBuf::from_f32(gpu, &b)?) };
         let w = match keep {
             Keep::F32 => Wt::F32(DevBuf::from_f32(gpu, &v)?),
-            Keep::Q8 | Keep::Q8Blocks => {
+            Keep::Q8 | Keep::Q8Blocks | Keep::Q8Rows => {
                 if !k.is_multiple_of(32) {
                     return Err(Error(format!("{}: {k} columns are not whole Q8_0 blocks", names[0])));
                 }
@@ -174,7 +179,13 @@ impl Lin {
                 drop(v);
                 let blocks = DevBuf::new(gpu, q.len())?;
                 blocks.write(0, &q)?;
-                if keep == Keep::Q8 && k8.silo().is_some() {
+                if keep == Keep::Q8Rows && k8.int8_products() && k.is_multiple_of(256) {
+                    let w = DevBuf::new(gpu, n * k)?;
+                    let s = DevBuf::new(gpu, n * 4)?;
+                    k8.q8_rows(blocks.ptr(), n, k, w.ptr(), s.ptr())?;
+                    gpu.sync()?;
+                    Wt::Rows { w, s }
+                } else if (keep == Keep::Q8 || keep == Keep::Q8Rows) && k8.silo().is_some() {
                     let w = DevBuf::new(gpu, n * k)?;
                     let s = DevBuf::new(gpu, n * k / 32 * 2)?;
                     k8.q8_split(blocks.ptr(), n, k, w.ptr(), s.ptr())?;
@@ -191,7 +202,7 @@ impl Lin {
     /// bytes on the card
     pub fn bytes(&self) -> usize {
         let w = match &self.w {
-            Wt::I8 { w, s } => w.len + s.len,
+            Wt::I8 { w, s } | Wt::Rows { w, s } => w.len + s.len,
             Wt::Blocks(b) | Wt::F32(b) => b.len,
         };
         w + self.bias.as_ref().map_or(0, |b| b.len)
@@ -212,7 +223,7 @@ impl Lin {
                 scratch.ptr()
             }
             Wt::F32(b) => b.ptr(),
-            Wt::I8 { .. } => return Err(Error("a split matrix has no float32 product here".into())),
+            Wt::I8 { .. } | Wt::Rows { .. } => return Err(Error("a split matrix has no float32 product here".into())),
         };
         let bias = self.bias.as_ref().map_or(none(), |b| b.ptr() as *const _);
         k8.linear32(x, m, self.k, w, self.n, bias, out)
@@ -278,8 +289,57 @@ impl Lin {
                     }
                 }
             }
+            Wt::Rows { .. } => Err(Error("an int8-rows matrix takes the quantized input's scratch (mm_q)".into())),
             Wt::F32(_) => Err(Error("a float32 matrix in a half product".into())),
         }
+    }
+
+    /// Whether the product is int8 x int8 (mm_q's scratch needed)
+    pub fn int8_rows(&self) -> bool {
+        matches!(self.w, Wt::Rows { .. })
+    }
+
+    /// `mm`, an int8-rows matrix's with the input quantized into `xq` (m x k bytes at least) and `xs` (m floats)
+    #[allow(clippy::too_many_arguments)]
+    pub fn mm_q(&self, nsd: &Nsd, k8: &K, scratch: &DevBuf, tmp: &DevBuf, x: *const std::ffi::c_void, lda: usize, m: usize, out: *mut std::ffi::c_void,
+                ldo: usize, post: Post, xq: &DevBuf, xs: &DevBuf) -> Result<()> {
+        let Wt::Rows { w, s } = &self.w else {
+            return self.mm(nsd, k8, scratch, tmp, x, lda, m, out, ldo, post);
+        };
+        if m == 0 {
+            return Ok(());
+        }
+        if xq.len < m * self.k || xs.len < m * 4 {
+            return Err(Error("the int8 product's scratch is too small".into()));
+        }
+        let (out_dt, p, gate) = match post {
+            Post::Half => (1, 0, std::ptr::null()),
+            Post::Gelu => (1, 1, std::ptr::null()),
+            Post::Gate(g) => (0, 2, g),
+        };
+        k8.mm(&Mm {
+            x,
+            lda: lda as i64,
+            x_bs: 0,
+            b: 1,
+            m: m as i64,
+            k: self.k as i64,
+            k0: 0,
+            kn: self.k as i64,
+            n: self.n as i64,
+            w: w.ptr() as *const i8,
+            s: std::ptr::null(),
+            bias: self.bias_ptr(),
+            out,
+            ldo: ldo as i64,
+            o_bs: 0,
+            out_dt,
+            post: p,
+            gate,
+            wscale: s.fp() as *const f32,
+            xq: xq.ptr() as *mut i8,
+            xs: xs.fp(),
+        })
     }
 }
 

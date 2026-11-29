@@ -298,6 +298,13 @@ pub(crate) fn fptr(b: &DevBuf, at: usize) -> *mut f32 {
     b.fp().wrapping_add(at)
 }
 
+impl Dit {
+    /// Whether the video stream's MLP runs int8 x int8 (loaded so: NS_MR_PRODUCTS=int8-mlp)
+    pub fn mlp_int8(&self) -> bool {
+        self.doubles.first().is_some_and(|d| d.img.fc1.int8_rows())
+    }
+}
+
 pub(crate) fn w32(l: &Lin) -> Result<*const std::ffi::c_void> {
     match &l.w {
         crate::w::Wt::F32(b) => Ok(b.ptr()),
@@ -310,7 +317,8 @@ pub(crate) fn bias(l: &Lin) -> *const std::ffi::c_void {
 }
 
 impl Dit {
-    pub fn load(st: &St, k: &K, log: &mut dyn FnMut(String)) -> Result<Dit> {
+    /// `mlp_int8`: the video stream's MLP matrices as int8 rows for the silo's int8 x int8 products (an opt-in)
+    pub fn load(st: &St, k: &K, mlp_int8: bool, log: &mut dyn FnMut(String)) -> Result<Dit> {
         let t0 = std::time::Instant::now();
         let gpu = &k.gpu;
         let one = |name: &str, keep: Keep| Lin::load(st, k, &[format!("{name}.weight")], &[format!("{name}.bias")], None, keep);
@@ -331,6 +339,7 @@ impl Dit {
         if q.shape != [if fused { 3 * DIM } else { DIM } as u64, DIM as u64] {
             return Err(Error(format!("double_blocks.0.{first}.weight is {:?}: not the 2048-wide DiT", q.shape)));
         }
+        let mlp_keep = |p: &str| if mlp_int8 && p.ends_with("img") { Keep::Q8Rows } else { Keep::Q8 };
         let stream = |p: &str| -> Result<Stream> {
             let parts: &[&str] = if fused { &["qkv"] } else { &["q", "k", "v"] };
             let names: Vec<String> = parts.iter().map(|x| format!("{p}_attn_{x}.weight")).collect();
@@ -341,8 +350,8 @@ impl Dit {
                 q_norm: vdev(&format!("{p}_attn_q_norm.weight"), true)?,
                 k_norm: vdev(&format!("{p}_attn_k_norm.weight"), true)?,
                 proj: one(&format!("{p}_attn_proj"), Keep::Q8)?,
-                fc1: one(&format!("{p}_mlp.fc1"), Keep::Q8)?,
-                fc2: one(&format!("{p}_mlp.fc2"), Keep::Q8)?,
+                fc1: one(&format!("{p}_mlp.fc1"), mlp_keep(p))?,
+                fc2: one(&format!("{p}_mlp.fc2"), mlp_keep(p))?,
             })
         };
         let mut doubles = Vec::with_capacity(doubles_n);
