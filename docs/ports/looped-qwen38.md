@@ -285,3 +285,101 @@ time for these eight (419 s against 270).
 - **Not ported**: the outlier guard and the Riccati damper (off by default in the plugin), `<think>`-span gating of LoopCD
   (the plugin applies it to every token by default; so does the engine), adaptive halting.
 - The cards are not registered; serving one needs the user's word.
+
+## Where the looped path's time goes (GPU probe, B65)
+
+`NS_PROFILE=gpu NS_Q35_PROFILE=1`, Q4_K_M on the B65 (GPU 1), the 2K prompt + 256 greedy tokens (`work/prof.sh`; raw tables
+`work/prof1/` before the fix below, `work/prof2/` after; groups summed by `work/groups.py`). Per generated token, device time;
+GB/s against the probe's ceiling of 608 (`NS_PEAK_GBS`, the B70's GDDR6 - the B65 shows the same per-kernel rates here).
+"Between kernels" is the device's idle time between kernels (launch gaps, plus the probe's ~2 us stamp a kernel).
+
+Decode, no MTP (each token one pass):
+
+| group | T = 1 | T = 3, before | T = 3, after |
+|---|---:|---:|---:|
+| base layers (64) | 47.7 ms, 310 GB/s | 48.0 ms, 308 GB/s | 47.7 ms, 310 GB/s |
+| extra passes' layers (32) | - | 16.3 ms, 307 GB/s | 16.3 ms, 307 GB/s |
+| adapter products (LoRA A / B, mixer, entry: rank 16 / 128) | - | 3.27 ms, 107 GB/s | 1.70 ms, 205 GB/s |
+| adapter row steps (entry, mix, LoopCD, their RMS norms) | - | 0.61 ms | 0.12 ms |
+| head | 2.39 ms, 437 GB/s | 2.39 ms | 2.39 ms |
+| between kernels | 3.3-4.0 ms | 7.3 ms | 7.8 ms |
+| device time a token | 54.1 ms | 78.0 ms | 75.9 ms |
+
+With the GGUF MTP (3 drafts, ~4 rows a verify pass): T = 1 25.5 ms a generated token (base 20.2, MTP 3.2, head 1.0, gaps
+1.1); T = 3 34.8 ms (base 19.8, extra passes 6.3, MTP 3.2, adapter products 1.32, row steps 0.04, head 1.0, gaps 3.1).
+Prompt passes (2K): 1.17 ms a token at T = 1, 1.81 at T = 3 - 99.4 % kernels, the extra passes' layers 0.62 ms (the same
+half GEMMs at 52-57 TFLOP/s as the base layers'), the adapter 0.006 ms.
+
+- **The extra layers cost what their layers cost.** 16.3 ms for 32 layers against 47.7 ms for 64: the core layers 24-39 are
+  among UD-Q4_K_M's lighter ones (more Q4_K / IQ4_XS, fewer Q5_K), so T = 3 adds 34 % of device time, not 50 %. Their
+  products run at the same 307 GB/s as the base layers' (the shared silo kernels, untouched).
+- **Beyond the layers** the loop lost 3.9 ms a token to the adapter (5 % of T = 3's time) and 4 ms to launch gaps (2,820
+  kernels a token against T = 1's 1,430 - the extra layers' own and ~680 of the adapter's). The adapter's products were the cheap part to fix: the mixers did a weighted RMS norm and a
+  rank-128 product per layer on the same m_prev (16 of each a pass, 16-19 us each, latency-bound), and the silo gemv ran
+  the down LoRA's 16 outputs of 17,408 as 16 work-groups of 256 lanes (25 us at 47 GB/s) and the 5,120 outputs of 128 a lane
+  each (19 us). Now (43ba112) each layer's norm weight is folded into its mix_a rows at load, a pass does one unweighted
+  RMS and one [2,048 x 5,120] product for its 16 mixers, and the gemv's work-group follows K (1,024 lanes from 4,096 values,
+  32 below 256; still one order a K, so verify rows = one-row passes). Adapter products 3.27 -> 1.70 ms, row steps
+  0.61 -> 0.12, device 78.0 -> 75.9 ms a token. Checked: T = 1 logits byte for byte the stock binary's again, the CPU
+  reference at T = 3 unchanged (3.5e-4 at layer 63), spec-check 0 of 84.
+- Unprofiled tg on the B65 after the fix (`work/bench2/`): T = 3 no MTP 11.70 (11.22 before), 10.67 at 8K (10.55); with the
+  GGUF MTP 25.2 (23.4), 24.4 at 8K (24.9; single runs vary ~5-10 %). The greedy text: the same with and without MTP; at 2K it
+  changed once from before the fix (the folded norm rounds differently - a near-tie), at 8K not.
+- What is left between kernels: ~4 ms a token at T = 3 (no MTP) above T = 1's: 2,760 kernels a token after the fix, ~615 of
+  them the adapter's (mostly the LoRAs' A and B products, two a LoRA, about ten LoRAs a layer over 44 layers). Fusing each layer's LoRA B products into its base product's output, or SYCL graphs for
+  looped passes (graphs are off for every pass today: no faster on the stock model), are the next steps; not done.
+
+## Sampled, as the adapter's authors measured (B70)
+
+The same nine problems, Qwen3.8's official thinking sampling - temperature 1.0, top-p 0.95, top-k 20 (`llm generate --top-k`,
+2fa2da3) -, thinking on, up to 32,768 tokens, two seeds (11, 22) a problem and configuration: 54 runs on the **B70 (GPU 0)**,
+Q4_K_M, the GGUF MTP, v3.1 adapter (stock and looped on the same card; the build from before the launch fix above - same
+math). Thinking tokens = generated tokens x the text's share before `</think>` (the tokenizer's count was not at hand); all 54
+closed their thinking except the capped ones. Generation time is the decode time summed (loads and prompts not counted).
+Script `work/sample.sh`, outputs `work/samp70/`, table `work/analyze.py`, the program judged by `work/judge5.py`.
+
+| | stock (T = 1) | T = 2 | T = 3 + LoopCD |
+|---|---:|---:|---:|
+| right, of 18 | 16 | 15 | 15 |
+| mean generated tokens (18 runs) | 4,940 | 4,736 | 5,474 |
+| mean thinking tokens (18 runs) | 4,525 | 4,143 | 4,958 |
+| mean thinking tokens, without AIME 25 I-15 (16 runs) | 994 | 1,376 | 1,481 |
+| runs at the 32K cap | 2 | 1 | 2 |
+| generation time, 18 runs | 33.3 min | 34.7 min | 49.2 min |
+
+- Misses: all three missed AIME 25 I-15 (735) twice - stock and T = 3 ran to the cap both times, T = 2 answered 147 once and
+  hit the cap once. Both looped depths wrote a wrong program for the k-distinct subarrays with seed 22 (153-159 of 200
+  cases); stock's two were right. The 2x3 grid that greedy stock got wrong, every configuration got right sampled
+  (2,548-10,277 tokens).
+- The greedy runs (above, B65) and these agree: on the problems all three solve, the looped model thinks **more**, not less
+  (thinking tokens +38 % at T = 2, +49 % at T = 3 sampled; generated tokens +107 % / +9 % greedy). Only counting the runs that hit the cap does T = 2 come out
+  8 % under stock - one capped run fewer, not shorter thinking.
+
+**Verdict on the ~50 % claim**: it does not hold on this setup. With their sampling and a 32K budget the looped Qwen3.8-27B
+used as many or more thinking tokens than the stock model, was no more accurate (15 of 18 against 16), and took up to 1.5x
+the decode time. The adapter's numbers come from 80K budgets, bfloat16 / 8-bit weights and 30-500 problems a suite; our
+Q4_K_M target, 32K and 9 problems x 2 are a small sample, but nothing in it points toward halving.
+
+## CPU flame graphs (B70)
+
+`perf` is not on hardac1's host and `sudo` is not used; `perf_event_paranoid` is 2, which lets a user profile their own
+processes in user and kernel mode without kernel symbols. Fedora 44's `perf` runs in its own rootless container
+(`localhost/lq-perf`, `--pid=host`, seccomp unconfined) beside the engine's container - the same rootless user namespace,
+so `perf record -p` on the engine's process is allowed (a host process is not: "No such process"). `work/perfwatch.sh`
+finds this build copy's engine container on the card, records 40 s from 40 s into the run at 499 Hz with call graphs, and
+renders Brendan Gregg's FlameGraph by thread (`stackcollapse-perf.pl --tid`, `flamegraph.pl`) plus a flat report.
+
+The pair (`work/flamepair.sh`): the same sampled decode (AIME 25 I-15, temperature 1.0, top-p 0.95, top-k 20, seed 33, the
+GGUF MTP, the build after the launch fix) on the B70, stock against T = 3 + LoopCD:
+
+- `docs/ports/looped-qwen38/flame-pair-T1.svg`, `flame-pair-T1.report.txt` (stock, tg 41.4 over the run)
+- `docs/ports/looped-qwen38/flame-pair-T3.svg`, `flame-pair-T3.report.txt` (T = 3)
+- earlier, in the sampled runs: `work/flame-T1-fp.svg` (stock, frame pointers), `work/flame-T3.svg` (T = 3, DWARF unwinding)
+
+What they show: about 80 % of the engine process's CPU samples are in the kernel (the GPU driver's ioctl / wait paths -
+`[k]`, no names under kptr_restrict) and most of the rest in the Level Zero driver and SYCL runtime threads; the engine's own
+Rust code is 1.4-2.5 % (its largest piece is the host sampler's partial sort of the vocabulary for top-k). Stock and T = 3
+look the same: the host thread spends its time submitting kernels and waiting for the GPU, so the looped path is not
+CPU-bound - its cost is the GPU time in the probe tables above. (The oneAPI libraries inside the run image carry no symbols
+the perf container can read, so most user-space frames show as addresses; the split by kernel / DSO is what is reliable.)
+GPU probe tables: `docs/ports/looped-qwen38/probe-before-T3-nomtp.txt`, `probe-after-*.txt` (B65).

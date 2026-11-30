@@ -1,0 +1,60 @@
+    53.71%  [unknown]                              [k] 0xffffffff857d4a4b
+            |
+            ---0xffffffff857d4a4b
+               0xffffffff84444956
+               0xffffffff84478435
+               0xffffffff8449e4ae
+               0xffffffff857baa92
+               0xffffffff8400012f
+               0x7f1fa2d0ed2b
+               |          
+               |--53.20%--0x7f1f7b994d69
+               |          0x555c42043f60
+               |          
+                --0.51%--0x7f1f78193acc
+                          0x7f1f78374a98
+                          0x7f1f78212997
+                          0x7f1f77d49449
+                          0x7f1f77bd161d
+                          0x7f1f7b92fba8
+                          0
+                          0x7f1f7b8a6860
+                          0x8949d38948505356
+    12.54%  [unknown]                              [k] 0xffffffff84444951
+            |
+            ---0xffffffff84444951
+               0xffffffff84478435
+               0xffffffff8449e4ae
+               0xffffffff857baa92
+               0xffffffff8400012f
+               0x7f1fa2d0ed2b
+               |          
+                --12.52%--0x7f1f7b994d69
+                          0x555c42043f60
+     7.98%  [unknown]                              [k] 0xffffffff84478417
+            |
+            ---0xffffffff84478417
+               0xffffffff8449e4ae
+               0xffffffff857baa92
+               0xffffffff8400012f
+               0x7f1fa2d0ed2b
+               |          
+                --7.88%--0x7f1f7b994d69
+                          0x555c42043f60
+     5.32%  [unknown]                              [k] 0xffffffff84444934
+            |
+            ---0xffffffff84444934
+               0xffffffff84478435
+               0xffffffff8449e4ae
+               0xffffffff857baa92
+               0xffffffff8400012f
+               0x7f1fa2d0ed2b
+               |          
+                --5.30%--0x7f1f7b994d69
+                          0x555c42043f60
+     1.44%  nextsycl                               [.] core::slice::sort::unstable::quicksort::partition::<usize, <[usize]>::select_nth_unstable_by<nextsycl_llm::sampling::dist_top_k::{closure#0}>::{closure#0}>
+            |          
+             --0.51%--core::ptr::copy::<usize> (inlined)
+                       core::slice::sort::unstable::quicksort::partition_lomuto_branchless_cyclic::<usize, <[usize]>::select_nth_unstable_by<nextsycl_llm::sampling::dist_top_k::{closure#0}>::{closure#0}>::{closure#0} (inlined)
+                       core::slice::sort::unstable::quicksort::partition_lomuto_branchless_cyclic::<usize, <[usize]>::select_nth_unstable_by<nextsycl_llm::sampling::dist_top_k::{closure#0}>::{closure#0}> (inlined)
+                       core::slice::sort::unstable::quicksort::partition::<usize, <[usize]>::select_nth_unstable_by<nextsycl_llm::sampling::dist_top_k::{closure#0}>::{closure#0}>
