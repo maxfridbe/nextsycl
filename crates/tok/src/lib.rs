@@ -1517,6 +1517,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn janus_chat_template() {
+        let m = [Message { role: "user", content: "Hi", ..Default::default() }];
+        let s = janus_chat(&m, Effort::Low, &[]);
+        assert!(s.starts_with("<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>You are a helpful language and vision assistant."));
+        assert!(s.ends_with("\n\n<|User|>: Hi\n\n<|Assistant|>:"));
+        let two = [Message { role: "user", content: "Hi", ..Default::default() }, Message { role: "assistant", content: "Hello", ..Default::default() }, Message { role: "user", content: "Bye", ..Default::default() }];
+        let s = janus_chat(&two, Effort::Low, &[]);
+        assert!(s.contains("<|Assistant|>: Hello<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}><|User|>: Bye\n\n<|Assistant|>:"));
+    }
+
+    #[test]
+    fn janus_turn_markers_are_cache_boundaries() {
+        assert!(USER_TURNS.contains(&"<|User|>"));
+        assert!(ASSISTANT_TURNS.contains(&"<|Assistant|>"));
+    }
+
+    #[test]
     fn qwens_template() {
         let m = [Message { role: "user", content: "Hi", ..Default::default() }];
         assert_eq!(qwen_chat(&m, Effort::Low, &[]), "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n");

@@ -291,7 +291,7 @@ impl Vq {
                 w *= 2;
                 x = self.conv(nsd, c, &u, h, w)?;
                 nsd.wait()?;
-                trace(&format!("block {li} up"), &x, h * w * c.co)?;
+                trace(&format!("block {li}_up"), &x, h * w * c.co)?;
             }
         }
         let a = self.norm_silu(&x, h * w, self.conv_out.ci, &self.out_norm, true)?;
