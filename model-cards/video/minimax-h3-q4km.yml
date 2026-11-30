@@ -1,5 +1,6 @@
 # MiniMax H3 Q4_K_M (the denoiser in 10.6 GiB: the longest clips)
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+# speed (B65, 15 steps, docs/ports/pi-h3.md): 832x480 5 s 215 s, 10 s 482 s; 1344x768 5 s 696 s, 10 s 1925 s (peak 27.0 GB) - 1.15-1.35x INT8's time
 id: minimax-h3-q4km
 kind: video
 arch: minimax-h3

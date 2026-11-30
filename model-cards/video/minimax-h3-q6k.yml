@@ -1,5 +1,6 @@
 # MiniMax H3 Q6_K (the denoiser in 15.4 GiB: longer clips fit)
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+# speed (B65, 15 steps, docs/ports/pi-h3.md): 832x480 5 s 222 s, 10 s 483 s; 1344x768 5 s 703 s, 10 s 1965 s (peak 26.4 GB) - 1.2-1.4x INT8's time
 id: minimax-h3-q6k
 kind: video
 arch: minimax-h3

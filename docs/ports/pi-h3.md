@@ -143,6 +143,33 @@ Frames 17k + 5: 5 s is 124 frames (5.17 s), 10 s is 243 (10.12 s).
 | 1344x768, 5 s | **91.6 s** (71.0, 4.4), 27.5 GB | 161.5 s (142.8, 4.8), 27.5 GB | 567.0 s (519.0, 34.5), 27.4 GB | 6.2x / 3.5x |
 | 1344x768, 10 s | **241.1 s** (217.9, 7.7), 30.3 GB | 459.3 s (435.5, 8.1), 30.3 GB | 1686.2 s (1605.2, 68.6), 30.4 GB | 7.0x / 3.7x |
 
+**The other H3 cards on the B65** (main b7050b7, 2026-11-29, a build copy, `video job generate --here`, one run each, the
+card locked per run): the same method - 15 steps, seed 7, the same sizes and lengths, the card's own peak. `minimax-h3-q6k`
+and `minimax-h3-q4km` on the fox prompt; `minimax-h3-ref2va` with one reference picture of the kind the platform's films
+send (a person's anchor picture, 896x512, `ref_images` alone - the platform's Ref2VA jobs carry no voice) and the
+lip-sync shot D prompt ("The man in `<Picture 1>` ... says: ..."), so its clips have ~800 more denoiser tokens than the
+fox's (15,777 against 14,952 at 832x480, 5 s: the picture's latent beside the video's). Time (sampling, video decoder),
+peak; the last column against H3 INT8's time above:
+
+| Clip | H3 Q6_K | H3 Q4_K_M | H3 Ref2VA (INT8, 1 picture) | Q6_K / Q4_K_M / Ref2VA against H3 INT8 |
+|---|---|---|---|---|
+| 832x480, 5 s | 221.9 s (185.6, 15.0), 21.8 GB | 215.2 s (184.9, 15.0), 17.0 GB | 176.9 s (142.5, 15.1), 25.0 GB | 1.39x / 1.35x / 1.11x the time |
+| 832x480, 10 s | 482.6 s (442.6, 29.6), 22.4 GB | 481.8 s (440.8, 29.6), 17.7 GB | 416.5 s (359.4, 29.7), 25.7 GB | 1.24x / 1.24x / 1.07x |
+| 1344x768, 5 s | 702.6 s (648.0, 34.6), 24.0 GB | 696.3 s (645.3, 34.6), 19.2 GB | 599.2 s (542.8, 34.5), 27.4 GB | 1.24x / 1.23x / 1.06x |
+| 1344x768, 10 s | 1965.4 s (1870.6, 68.6), 26.4 GB | 1925.4 s (1844.3, 68.5), 27.0 GB | 1768.5 s (1667.4, 69.0), 29.8 GB | 1.17x / 1.14x / 1.05x |
+
+- **Every size fits** on the 32 GB B65, none refused; the largest peak is Ref2VA at 1344x768 x 10 s (29.8 GB).
+- **Q6_K and Q4_K_M run at the same speed** (a step 12.4 s at 832x480 x 5 s against INT8's 8.8): both are expanded to
+  bfloat16 a matrix at a time and run bf16 products, so the file's bits do not set the time; the int8 ConvRot products
+  are faster. The gap narrows as the clip grows (1.4x -> 1.15x), where attention, which is the same in all three, takes
+  more of a step. What the GGUFs buy is room: Q4_K_M's card peaks ~8 GB under INT8's on the three smaller clips. At 1344x768
+  x 10 s the clip's activations set the peak (26-27 GB for every file).
+- **Ref2VA costs its extra tokens and no more**: a step 9.5 s against FL2VA's 8.8 at 832x480 x 5 s (5.5% more tokens,
+  +8% time), 5-7% over the whole clip at the larger sizes; the vision tower takes ~4 s once a clip. The frames looked at (last frames) show the
+  reference's man on a ship's deck, as the prompt asks; the Q6_K and Q4_K_M frames the fox in the snow.
+- The decoders' times are the same for every file (the same VAE); the text encoder (2-14 s) moves the 5 s totals as
+  above.
+
 - A pi-H3 step costs 5-7% more than an H3 step (832x480, 5 s: B70 6.16 s against 5.76, B65 9.35 against 8.82): the
   adapter's rank-64 LoRAs beside the int8 products, their weights sent to the card a block at a time. The rest of the
   gain is the step count (15 -> 2 or 4) and the decoder: the DWD head takes 1.4-8 s where H3's video decoder takes
