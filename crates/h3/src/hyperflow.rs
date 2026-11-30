@@ -158,13 +158,12 @@ impl TwoTime {
             (0..curve_dim).map(|c| curve[i0 * curve_dim + c] + f * (curve[(i0 + 1) * curve_dim + c] - curve[i0 * curve_dim + c])).collect()
         };
         let cs: Vec<Vec<f32>> = points.iter().map(|(t, _)| curve_at(*t)).collect();
-        let project = |name: &str, extra: Option<&[f32]>| -> Result<(Vec<f32>, usize)> {
+        let project = |name: &str, w: Vec<u8>, extra: Option<&[f32]>| -> Result<(Vec<f32>, usize)> {
             let we = self.full.get(&format!("{name}.weight"))?.clone();
-            if we.dtype != DType::BF16 || we.shape.len() != 2 || we.shape[1] != td {
+            if we.dtype != DType::BF16 || we.shape.len() != 2 || we.shape[1] != td || w.len() != we.bytes {
                 return Err(Error(format!("{name}: {:?} {:?}, bfloat16 [rows, {td}] expected", we.dtype, we.shape)));
             }
             let rows = we.shape[0];
-            let w = self.full.read(&format!("{name}.weight")).ctx(name)?;
             let b = host(&self.full, &format!("{name}.bias"))?;
             let mut out = vec![0f32; points.len() * rows];
             let per = rows.div_ceil(threads.max(1)).max(1);
@@ -205,16 +204,56 @@ impl TwoTime {
             }
             Ok((out, rows))
         };
-        let mut blocks = Vec::with_capacity(self.blocks);
-        let mut rows = 0;
-        for i in 0..self.blocks {
-            let extra = lms.and_then(|l| l.get(i)).and_then(|x| x.as_deref());
-            let (t, r) = project(&format!("blocks.{i}.adaln_proj.linear"), extra)?;
-            rows = r;
-            blocks.push(t);
-        }
-        let (last, last_rows) = project("final_layer.adaln_proj.linear", None)?;
+        // the projections (26 GB) read by a thread one ahead of the products, each in 8 parallel pieces: the read was the
+        // time (one reader at ~1.5 GB/s)
+        let names: Vec<String> = (0..self.blocks).map(|i| format!("blocks.{i}.adaln_proj.linear")).chain(["final_layer.adaln_proj.linear".to_string()]).collect();
+        let entries: Vec<crate::safetensors::Entry> = names.iter().map(|n| self.full.get(&format!("{n}.weight")).cloned()).collect::<Result<_>>()?;
+        let path = self.full.path.clone();
+        let mut tables: Vec<(Vec<f32>, usize)> = Vec::with_capacity(names.len());
+        std::thread::scope(|sc| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>>>(1);
+            let (entries, path) = (&entries, &path);
+            sc.spawn(move || {
+                for e in entries {
+                    if tx.send(read_parallel(path, e.offset, e.file_bytes(), 8)).is_err() {
+                        return;
+                    }
+                }
+            });
+            for (i, name) in names.iter().enumerate() {
+                let w = rx.recv().map_err(|_| Error("the projections' reader stopped".into()))?.ctx(name.as_str())?;
+                let extra = if i < self.blocks { lms.and_then(|l| l.get(i)).and_then(|x| x.as_deref()) } else { None };
+                tables.push(project(name, w, extra)?);
+            }
+            Ok(())
+        })?;
+        let (last, last_rows) = tables.pop().ok_or_else(|| Error("no final layer's projection".into()))?;
+        let rows = tables.first().map_or(0, |t| t.1);
+        let blocks: Vec<Vec<f32>> = tables.into_iter().map(|t| t.0).collect();
         Ok(Prepared { points: points.to_vec(), blocks, last, rows, last_rows, sigmas: sigmas.to_vec() })
+    }
+}
+
+/// `n` bytes of `path` from `offset`, read by `threads` readers in pieces
+fn read_parallel(path: &std::path::Path, offset: u64, n: usize, threads: usize) -> Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0u8; n];
+    let per = n.div_ceil(threads.max(1)).max(1);
+    let failed = std::sync::Mutex::new(None);
+    std::thread::scope(|sc| {
+        for (k, chunk) in buf.chunks_mut(per).enumerate() {
+            let failed = &failed;
+            sc.spawn(move || {
+                let r = std::fs::File::open(path).and_then(|f| f.read_exact_at(chunk, offset + (k * per) as u64));
+                if let Err(e) = r {
+                    failed.lock().unwrap_or_else(|x| x.into_inner()).get_or_insert(e);
+                }
+            });
+        }
+    });
+    match failed.into_inner().unwrap_or_else(|x| x.into_inner()) {
+        Some(e) => Err(Error(format!("{}: {e}", path.display()))),
+        None => Ok(buf),
     }
 }
 
