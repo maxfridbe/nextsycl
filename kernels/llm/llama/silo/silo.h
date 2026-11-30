@@ -52,7 +52,7 @@ typedef struct ns_llm_llama_slots {
 int ns_llm_llama_silo_rope_kv(ns_gpu* g, float* q, int64_t qstride, const float* k, int64_t kstride, const float* v, int64_t vstride, int64_t T, int64_t hq,
                                 int64_t hk, int64_t d, float theta, const ns_llm_llama_slots* s);
 /* Causal attention of 1..8 rows over their slots' caches (a row at position p reads keys 0..p): out [T, hq x d] float32
- * = softmax(q k^T / sqrt d) v, q rows `qstride` floats apart. The keys in chunks of 64 over work-groups (flash-decode),
+ * = softmax(q k^T / sqrt d) v, q rows `qstride` floats apart. The keys in chunks of 32 over sub-groups (flash-decode),
  * merged through `scratch` (ns_llm_llama_silo_attn_scratch floats for positions below `cap`, the largest p0 + n a
  * replay may reach). d = 128 */
 int64_t ns_llm_llama_silo_attn_scratch(int64_t T, int64_t hq, int64_t d, int64_t cap);

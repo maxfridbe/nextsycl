@@ -244,7 +244,7 @@ inline Slots slots_of(const ns_llm_llama_slots* s) {
     return o;
 }
 
-constexpr int CH = 64;   // the attention's keys a sub-group
+constexpr int CH = 32;   // the attention's keys a sub-group (B65, 575 steps: 64 keys 754 ms, 32 502, 16 539, 128 893)
 }  // namespace llama_silo
 
 using namespace llama_silo;
@@ -381,7 +381,7 @@ int ns_llm_llama_silo_rope_kv(ns_gpu* g, float* q, int64_t qstride, const float*
 
 int64_t ns_llm_llama_silo_attn_scratch(int64_t T, int64_t hq, int64_t d, int64_t cap) { return T * hq * ((cap + CH - 1) / CH) * (d + 2); }
 
-// partials: a sub-group a (row, head, chunk of 64 keys), 4 chunks a work-group, 4 keys at a time - lane (key pl, eighth qd) holds 16 of the 128
+// partials: a sub-group a (row, head, chunk of CH keys), 4 chunks a work-group, 4 keys at a time - lane (key pl, eighth qd) holds 16 of the 128
 // dimensions; a score summed over 8 lanes, an online softmax over the groups of 4; (max, sum, the weighted values) to
 // scratch. Merge: a sub-group a (row, head).
 int ns_llm_llama_silo_attn(ns_gpu* g, const float* q, int64_t qstride, int64_t T, int64_t hq, int64_t hk, int64_t d, int64_t cap,
