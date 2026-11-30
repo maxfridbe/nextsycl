@@ -59,6 +59,18 @@ pub struct LoraSet {
     pub adaln: Vec<Option<Vec<f32>>>,
     /// the blocks' LoRAs in host memory instead of `blocks` (which is then empty per block): see `device_block`
     pub host: Option<Vec<HostBlock>>,
+    /// the card's two copies of a block's host LoRAs (made at the first `device_block`)
+    stage: std::sync::Mutex<Option<Stage>>,
+}
+
+/// Two card buffers, each one block's host LoRAs back to back (bfloat16), and a pinned host copy for each: the block that
+/// runs reads one while the next block's land in the other (`LoraSet::prefetch`, on the copy queue)
+struct Stage {
+    card: [Tensor; 2],
+    pinned: [crate::device::Pinned; 2],
+    held: [usize; 2],
+    in_flight: Option<usize>,
+    current: usize,
 }
 
 fn bf16(dev: &Arc<Device>, shape: &[usize], v: &[f32]) -> Result<Tensor> {
@@ -158,7 +170,7 @@ impl LoraSet {
     pub fn empty(blocks: usize, refiner: usize) -> LoraSet {
         let none = || -> BlockLora { std::array::from_fn(|_| Vec::new()) };
         LoraSet { blocks: (0..blocks).map(|_| none()).collect(), refiner: (0..refiner).map(|_| none()).collect(), max_rank: 0, layers: 0,
-                  adaln: vec![None; blocks], host: None }
+                  adaln: vec![None; blocks], host: None, stage: std::sync::Mutex::new(None) }
     }
 
     /// `blocks` / `refiner`: how many of each the model has; the LoRAs on the card.
@@ -186,17 +198,28 @@ impl LoraSet {
         let (block_prefix, refiner_prefix) = if diffusers { ("transformer_blocks", "token_refiner.refiner_blocks") } else { ("blocks", "token_refiner.blocks") };
         let mut set = LoraSet::empty(blocks, refiner);
         let mut host_blocks: Vec<HostBlock> = Vec::new();
+        // kept in host memory: the blocks read and rounded to bfloat16 by several threads (the IC LoRA is 8.3 GB of float32)
+        let mut pre: Vec<Option<HostBlock>> = match on_host {
+            true => host_pairs(ck, diffusers, root, block_prefix, blocks, scale)?.into_iter().map(Some).collect(),
+            false => Vec::new(),
+        };
         for i in 0..blocks {
-            let pairs = block_pairs(ck, diffusers, root, block_prefix, i, scale)?;
             let mut hb: HostBlock = std::array::from_fn(|_| Vec::new());
-            for (j, ps) in pairs.into_iter().enumerate() {
-                for p in ps {
-                    set.max_rank = set.max_rank.max(p.sa[0]);
-                    set.layers += 1;
-                    if on_host {
-                        hb[j].push(HostLora { a: crate::denoiser::bf16_bytes(&p.a), sa: p.sa, b: crate::denoiser::bf16_bytes(&p.b), sb: p.sb });
-                    } else {
-                        set.blocks[i][j].push(Lora { a: bf16(dev, &p.sa, &p.a)?, b: bf16(dev, &p.sb, &p.b)? });
+            match pre.get_mut(i).and_then(Option::take) {
+                Some(h) => {
+                    for l in h.iter().flatten() {
+                        set.max_rank = set.max_rank.max(l.sa[0]);
+                        set.layers += 1;
+                    }
+                    hb = h;
+                }
+                None => {
+                    for (j, ps) in block_pairs(ck, diffusers, root, block_prefix, i, scale)?.into_iter().enumerate() {
+                        for p in ps {
+                            set.max_rank = set.max_rank.max(p.sa[0]);
+                            set.layers += 1;
+                            set.blocks[i][j].push(Lora { a: bf16(dev, &p.sa, &p.a)?, b: bf16(dev, &p.sb, &p.b)? });
+                        }
                     }
                 }
             }
@@ -278,6 +301,8 @@ impl LoraSet {
         }
         self.max_rank = self.max_rank.max(other.max_rank);
         self.layers += other.layers;
+        // the card copies are sized for the blocks as they were
+        *self.stage.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Whether the blocks' LoRAs are in host memory
@@ -290,18 +315,133 @@ impl LoraSet {
         self.host.iter().flatten().flatten().flatten().map(HostLora::bytes).sum()
     }
 
-    /// Block `i`'s LoRAs on the card: copied there now from host memory (dropped after the block has run, the copy
-    /// waits for what the block queued), or None when they are on the card already (`blocks[i]`)
+    /// Block `i`'s LoRAs on the card, or None when they are on the card already (`blocks[i]`): the copy `prefetch` sent
+    /// while the block before ran (waited for here), or else sent now into the copy the last block did not use (the
+    /// write waits for the work queued before it). The views share the set's card copy: use them for block `i` only,
+    /// before the next `device_block` or `prefetch`.
     pub fn device_block(&self, dev: &Arc<Device>, i: usize) -> Result<Option<BlockLora>> {
         let Some(h) = self.host.as_ref().and_then(|h| h.get(i)) else { return Ok(None) };
+        let mut guard = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.stage_for(dev, &mut guard)?;
+        let slot = match st.held.iter().position(|x| *x == i) {
+            Some(slot) => {
+                if st.in_flight == Some(slot) {
+                    dev.upload_wait()?;
+                    st.in_flight = None;
+                }
+                slot
+            }
+            None => {
+                if let Some(slot) = st.in_flight.take() {
+                    dev.upload_wait()?;
+                    st.held[slot] = usize::MAX;
+                }
+                let slot = 1 - st.current;
+                let n = pack(h, &st.pinned[slot])?;
+                // SAFETY: the bytes were just written by this thread and no upload from them is in flight.
+                st.card[slot].buf.write(0, unsafe { &st.pinned[slot].region(0, n)[..n] })?;
+                st.held[slot] = i;
+                slot
+            }
+        };
+        st.current = slot;
         let mut out: BlockLora = std::array::from_fn(|_| Vec::new());
+        let mut at = 0;
         for (j, ls) in h.iter().enumerate() {
             for l in ls {
-                out[j].push(Lora { a: Tensor::from_bytes(dev, DType::BF16, &l.sa, &l.a)?, b: Tensor::from_bytes(dev, DType::BF16, &l.sb, &l.b)? });
+                // SAFETY: the views live no longer than this block's use (the contract above); the set owns the copy.
+                let a = unsafe { st.card[slot].view(at, &l.sa)? };
+                at += l.a.len() / 2;
+                let b = unsafe { st.card[slot].view(at, &l.sb)? };
+                at += l.b.len() / 2;
+                out[j].push(Lora { a, b });
             }
         }
         Ok(Some(out))
     }
+
+    /// Block `i`'s host LoRAs sent to the card copy the current block does not use, on the copy queue, while the card runs
+    /// the current block: `device_block(i)` then only waits for them. The caller has waited for the card to finish every
+    /// block before the one it just queued (that block's copy is the one taken).
+    pub fn prefetch(&self, dev: &Arc<Device>, i: usize) -> Result<()> {
+        let Some(h) = self.host.as_ref().and_then(|h| h.get(i)) else { return Ok(()) };
+        let mut guard = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.stage_for(dev, &mut guard)?;
+        if st.held.contains(&i) || st.in_flight.is_some() {
+            return Ok(());
+        }
+        let slot = 1 - st.current;
+        let n = pack(h, &st.pinned[slot])?;
+        st.card[slot].buf.upload(0, &st.pinned[slot], 0, n)?;
+        st.held[slot] = i;
+        st.in_flight = Some(slot);
+        Ok(())
+    }
+
+    /// The card copies, made the first time (each the largest block's host LoRAs)
+    fn stage_for<'a>(&self, dev: &Arc<Device>, guard: &'a mut Option<Stage>) -> Result<&'a mut Stage> {
+        if guard.is_none() {
+            let most = self.host.iter().flatten().map(|b| b.iter().flatten().map(HostLora::bytes).sum::<usize>()).max().unwrap_or(0).max(2);
+            let card = [Tensor::new(dev, DType::BF16, &[most / 2])?, Tensor::new(dev, DType::BF16, &[most / 2])?];
+            *guard = Some(Stage { card, pinned: [dev.alloc_pinned(most)?, dev.alloc_pinned(most)?], held: [usize::MAX; 2], in_flight: None, current: 0 });
+        }
+        guard.as_mut().ok_or_else(|| Error("the LoRAs' card copies".into()))
+    }
+}
+
+/// Every block's pairs (`block_pairs`) as host LoRAs in bfloat16, the blocks shared among up to 8 threads (each holds a
+/// block's float32 pairs while it rounds them: ~0.4 GB for the IC LoRA)
+fn host_pairs(ck: &Checkpoint, diffusers: bool, root: &str, prefix: &str, blocks: usize, scale: f32) -> Result<Vec<HostBlock>> {
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut got: Vec<(usize, Result<HostBlock>)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= blocks {
+                            return mine;
+                        }
+                        let r = block_pairs(ck, diffusers, root, prefix, i, scale).map(|pairs| {
+                            pairs.map(|ps| {
+                                ps.into_iter()
+                                    .map(|p| HostLora { a: crate::denoiser::bf16_bytes(&p.a), sa: p.sa, b: crate::denoiser::bf16_bytes(&p.b), sb: p.sb })
+                                    .collect()
+                            })
+                        });
+                        mine.push((i, r));
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_else(|_| vec![(usize::MAX, Err(Error("a LoRA reader panicked".into())))])).collect()
+    });
+    got.sort_by_key(|(i, _)| *i);
+    if got.len() != blocks {
+        return Err(Error(format!("{} of {blocks} blocks' LoRAs read", got.len())));
+    }
+    got.into_iter().map(|(_, r)| r).collect()
+}
+
+/// A block's host LoRAs back to back (A, then B, of each, in `device_block`'s order) into a pinned copy no upload is
+/// reading; their bytes
+fn pack(h: &HostBlock, pinned: &crate::device::Pinned) -> Result<usize> {
+    let n: usize = h.iter().flatten().map(HostLora::bytes).sum();
+    if n > pinned.len() {
+        return Err(Error(format!("a block's LoRAs of {n} bytes for a {}-byte copy", pinned.len())));
+    }
+    // SAFETY: the caller's copy has no upload in flight, and the stage's lock makes this thread its only writer.
+    let dst = unsafe { pinned.region(0, n) };
+    let mut at = 0;
+    for l in h.iter().flatten() {
+        dst[at..at + l.a.len()].copy_from_slice(&l.a);
+        at += l.a.len();
+        dst[at..at + l.b.len()].copy_from_slice(&l.b);
+        at += l.b.len();
+    }
+    Ok(n)
 }
 
 #[cfg(test)]

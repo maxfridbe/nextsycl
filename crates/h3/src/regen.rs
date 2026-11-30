@@ -86,6 +86,9 @@ pub struct RegenSpec<'a> {
     pub mlp_rows: usize,
     /// a parity dump: the net's inputs and its output at the first level, then stop
     pub check_dump: Option<&'a Path>,
+    /// a timing check of the stages before the denoiser: stop after "encode" (the draft's latents) or "te" (the first
+    /// window's text encoder)
+    pub stop_after: Option<&'a str>,
 }
 
 
@@ -107,6 +110,20 @@ fn silence(path: &Path, at: usize) -> Result<Vec<f32>> {
         }
     }
     Ok(out)
+}
+
+/// HyperFlow's time tables of the last clip in this process (~160 MB), with what they were made from (`tables_key`)
+static TABLES: std::sync::Mutex<Option<(String, std::sync::Arc<crate::hyperflow::Prepared>)>> = std::sync::Mutex::new(None);
+
+/// What a clip's time tables depend on besides their points: the denoiser (its timestep curve), the full AdaLN
+/// projections, HyperFlow, LMS Sharp and its strength - each file by path, size and modification time
+fn tables_key(e: &Engine, s: &RegenSpec) -> String {
+    let id = |p: &Path| {
+        let m = std::fs::metadata(p).ok();
+        format!("{}:{}:{:?}", p.display(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok()))
+    };
+    let sharp = s.sharp.filter(|(_, st)| *st != 0.0).map(|(p, st)| format!("{}@{st}", id(p))).unwrap_or_default();
+    format!("{}|{}|{}|{sharp}", id(&e.ck.path), id(s.adaln), id(s.hyperflow))
 }
 
 /// The longest draft taken: H3's own longest clip (15.1 s at 24 fps, 17k + 5)
@@ -234,6 +251,12 @@ pub fn regen2k(e: &Engine, s: &RegenSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     let (zh, zw, uh, uw) = (lh / 16, lw / 16, th / 16, tw / 16);
     let encode_s = t0.elapsed().as_secs_f64();
     ctl.say(format!("encode : {frames} frames -> {lt} x {zw}x{zh} latents in {encode_s:.1} s"));
+    if s.stop_after == Some("encode") {
+        // the draft's latents beside `out`, to compare encoders
+        let zp = out.with_extension("z.safetensors");
+        crate::safetensors::write_f32(&zp, &BTreeMap::from([("z".to_string(), (vec![24, lt, zh, zw], z))]), &BTreeMap::new())?;
+        return Ok(json!({"encode_seconds": encode_s, "stopped_after": "encode", "latents": zp}));
+    }
     let mut report = json!({"draft": s.draft.display().to_string(), "target": [tw, th], "frames": real, "windows": plan.len()});
 
     // 2. the LoRAs (the blocks' in host memory, the refiner's on the card) and HyperFlow's time conditioning, once
@@ -256,7 +279,7 @@ pub fn regen2k(e: &Engine, s: &RegenSpec, out: &Path, ctl: &mut Ctl) -> Result<V
         None => sigmas(&two.grid, &s.sampler)?,
     };
     let steps = sigmas.len() - 1;
-    let mut prep: Option<crate::hyperflow::Prepared> = None;
+    let mut prep: Option<std::sync::Arc<crate::hyperflow::Prepared>> = None;
     let silence_a = silence(s.silence, at)?;
     let nu = uh * uw;
     // one noise for the whole draft: a window takes its frames
@@ -302,6 +325,9 @@ pub fn regen2k(e: &Engine, s: &RegenSpec, out: &Path, ctl: &mut Ctl) -> Result<V
         ctl.progress = progress;
         let (ctx, presented, hidden, secs) = r?;
         te_s += secs;
+        if s.stop_after == Some("te") {
+            return Ok(json!({"encode_seconds": encode_s, "text_encoder_seconds": te_s, "stopped_after": "te"}));
+        }
         ctl.check()?;
         let text = {
             let refiner = TextRefiner::load(dev, &e.ck, e.threads)?;
@@ -346,13 +372,29 @@ pub fn regen2k(e: &Engine, s: &RegenSpec, out: &Path, ctl: &mut Ctl) -> Result<V
         d.masks = Some(denoiser::RowMasks::new(&inpaint, shape));
         // the time tables: made once, again only when a window asks for points the first did not
         let points = crate::hyperflow::points(&sigmas, &mut |sg| d.values_at(sg));
-        if prep.as_ref().is_none_or(|p| points.iter().any(|q| !p.points().contains(q))) {
-            let t0 = Instant::now();
-            let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
-            prep = Some(two.prepare(&points, &sigmas, Some(&lora.adaln), &e.outer.t_table, e.model.cfg.t_dim, threads)?);
-            ctl.say(format!("time   : HyperFlow's two-time tables for {} points in {:.1} s; sigmas {sigmas:?}", points.len(), t0.elapsed().as_secs_f64()));
+        let covers = |p: &crate::hyperflow::Prepared| points.iter().all(|q| p.points().contains(q));
+        if prep.as_ref().is_none_or(|p| !covers(p)) {
+            // an earlier clip's tables in this process, for the same files, strength and points (the engine stays loaded
+            // between a daemon's clips: 26 GB of projections are not read again)
+            let key = tables_key(e, s);
+            let kept = TABLES.lock().unwrap_or_else(|x| x.into_inner()).as_ref().filter(|(k, p)| *k == key && covers(p)).map(|(_, p)| p.clone());
+            match kept {
+                Some(p) => {
+                    ctl.say(format!("time   : HyperFlow's two-time tables for {} points kept from an earlier clip", points.len()));
+                    prep = Some(p);
+                }
+                None => {
+                    let t0 = Instant::now();
+                    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+                    let p = std::sync::Arc::new(two.prepare(&points, &sigmas, Some(&lora.adaln), &e.outer.t_table, e.model.cfg.t_dim, threads)?);
+                    ctl.say(format!("time   : HyperFlow's two-time tables for {} points in {:.1} s; sigmas {sigmas:?}", points.len(),
+                                    t0.elapsed().as_secs_f64()));
+                    *TABLES.lock().unwrap_or_else(|x| x.into_inner()) = Some((key, p.clone()));
+                    prep = Some(p);
+                }
+            }
         }
-        d.hyperflow = prep.as_ref();
+        d.hyperflow = prep.as_deref();
         let noise_v = latent_frames(&noise_all, lt, nu, st, wl);
         let noise_v: Vec<f32> = match from_up {
             // (1 - s0) up + s0 noise, as the sampler's s0 x noise

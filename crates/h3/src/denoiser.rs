@@ -801,8 +801,15 @@ impl<'a> Denoiser<'a> {
             }
             None => None,
         };
-        for i in 0..self.blocks.blocks.len() {
+        let nb = self.blocks.blocks.len();
+        // blocks streamed from the file, LoRAs kept in host memory: the next block's go to the card while a block runs
+        let prefetch = self.blocks.streams() || self.lora.is_some_and(|l| l.on_host()) || self.base_lora.is_some_and(|l| l.on_host());
+        for i in 0..nb {
             between(i)?;
+            if prefetch {
+                // the card done with the block before: its copies take the next block's below, while this one runs
+                dev.wait()?;
+            }
             // LoRAs kept in host memory come to the card for their block
             let staged = match self.lora {
                 Some(l) if l.on_host() => l.device_block(&dev, i)?,
@@ -820,6 +827,13 @@ impl<'a> Denoiser<'a> {
             };
             let lora = merged.as_ref().or(lora);
             self.blocks.block(i, &self.x, &step, &self.scratch, lora, None)?;
+            if prefetch {
+                let next = (i + 1) % nb;
+                self.blocks.prefetch(next)?;
+                for l in [self.lora, self.base_lora].into_iter().flatten().filter(|l| l.on_host()) {
+                    l.prefetch(&dev, next)?;
+                }
+            }
             if let Some((b, states)) = self.capture.as_mut().filter(|(b, _)| *b == i) {
                 let _ = b;
                 let rows = Tensor::new(&dev, DType::BF16, &[nv, cfg.hidden])?;

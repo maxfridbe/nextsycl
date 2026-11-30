@@ -102,17 +102,46 @@ pub struct StreamedLinear {
     w_bytes: usize,
     s_offset: u64,
     s_bytes: usize,
+    /// where the weights and the scales sit in a block's host copy (the four matrices back to back)
+    w_at: usize,
+    s_at: usize,
     pub n: usize,
     pub k: usize,
     group: Option<usize>,
 }
 
-/// The card's copy of one streamed block at a time: its four int8 matrices and their scales, and which block it holds
+/// The card's two copies of a streamed block (its four int8 matrices and their scales): the block that runs reads one
+/// while the next block's matrices land in the other (`Blocks::prefetch`, on the copy queue), each from a pinned host copy
 struct Staging {
-    lins: [Int8Linear; 4],
+    dev: Arc<Device>,
+    slots: [[Int8Linear; 4]; 2],
+    pinned: [crate::device::Pinned; 2],
     file: std::path::PathBuf,
-    host: std::sync::Mutex<Vec<u8>>,
-    current: std::sync::atomic::AtomicUsize,
+    state: std::sync::Mutex<StageState>,
+}
+
+/// Which block each card copy holds (usize::MAX: none), the copy whose upload has not been waited for, and the copy the
+/// current block reads
+struct StageState {
+    held: [usize; 2],
+    in_flight: Option<usize>,
+    current: usize,
+}
+
+impl Staging {
+    /// Block `b`'s matrices from the file into pinned copy `slot` (not in flight); its bytes
+    fn read(&self, b: &Block, index: usize, slot: usize) -> Result<&[u8]> {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::File::open(&self.file).ctx(format!("opening {}", self.file.display()))?;
+        // SAFETY: the copy is not in flight (its upload was waited for) and only this thread, under the state's lock, writes it.
+        let host = unsafe { self.pinned[slot].region(0, self.pinned[slot].len()) };
+        for w in b.linears() {
+            let Weight::Streamed(l) = w else { return Err(Error(format!("block {index}: a streamed block with a resident matrix"))) };
+            f.read_exact_at(&mut host[l.w_at..l.w_at + l.w_bytes], l.w_offset).ctx("reading a streamed block")?;
+            f.read_exact_at(&mut host[l.s_at..l.s_at + l.s_bytes], l.s_offset).ctx("reading a streamed block")?;
+        }
+        Ok(host)
+    }
 }
 
 /// One block's weights, on the device (the big ones) and on the host (the small table projection).
@@ -148,6 +177,8 @@ impl Block {
     /// are, the block's matrices are read from the file when it runs.
     fn assemble(dev: &Arc<Device>, ck: &Checkpoint, prefix: &str, index: usize, big: &mut BTreeMap<String, Tensor>, streamed: bool) -> Result<Block> {
         let p = format!("{prefix}.{index}");
+        // a streamed block's host copy: the four matrices' weights and scales back to back, in product order
+        let mut at = 0usize;
         let mut linear = |l: &str| -> Result<Weight> {
             let name = format!("{p}.{l}");
             if streamed {
@@ -156,8 +187,10 @@ impl Block {
                 if w.dtype != DType::I8 || sc.dtype != DType::F32 || w.kquant.is_some() {
                     return Err(Error(format!("{name}: int8 weights with float32 scales expected to stream")));
                 }
-                return Ok(Weight::Streamed(StreamedLinear { w_offset: w.offset, w_bytes: w.bytes, s_offset: sc.offset, s_bytes: sc.bytes, n: w.shape[0],
-                                                            k: w.shape[1], group: q.convrot.then_some(q.group) }));
+                let (w_at, s_at) = (at, at + w.bytes);
+                at += w.bytes + sc.bytes;
+                return Ok(Weight::Streamed(StreamedLinear { w_offset: w.offset, w_bytes: w.bytes, s_offset: sc.offset, s_bytes: sc.bytes, w_at, s_at,
+                                                            n: w.shape[0], k: w.shape[1], group: q.convrot.then_some(q.group) }));
             }
             let mut take = |k: String| big.remove(&k).ok_or_else(|| Error(format!("{k} was not loaded")));
             let wn = format!("{name}.weight");
@@ -484,8 +517,13 @@ impl Blocks {
                     Ok(Int8Linear { weight: Tensor::new(dev, DType::I8, &[l.n, l.k])?, scale: Tensor::new(dev, DType::F32, &[l.s_bytes / 4])?, bias: None,
                                     group: l.group })
                 };
-                let lins = [lin(&b.qkv)?, lin(&b.out_proj)?, lin(&b.fc1)?, lin(&b.fc2)?];
-                Some(Staging { lins, file: ck.path.clone(), host: std::sync::Mutex::new(Vec::new()), current: std::sync::atomic::AtomicUsize::new(usize::MAX) })
+                let slots = [[lin(&b.qkv)?, lin(&b.out_proj)?, lin(&b.fc1)?, lin(&b.fc2)?], [lin(&b.qkv)?, lin(&b.out_proj)?, lin(&b.fc1)?, lin(&b.fc2)?]];
+                let bytes = b.linears().iter().map(|w| match w {
+                    Weight::Streamed(l) => l.s_at + l.s_bytes,
+                    _ => 0,
+                }).max().unwrap_or(0);
+                Some(Staging { dev: dev.clone(), slots, pinned: [dev.alloc_pinned(bytes)?, dev.alloc_pinned(bytes)?], file: ck.path.clone(),
+                               state: std::sync::Mutex::new(StageState { held: [usize::MAX; 2], in_flight: None, current: 0 }) })
             }
             None => None,
         };
@@ -510,30 +548,67 @@ impl Blocks {
         self.blocks.iter().filter(|b| !matches!(b.qkv, Weight::Streamed(_))).count()
     }
 
-    /// Block `index`'s matrices on the card copy, when it is a streamed block not already there: read from the file
-    /// and sent (the write waits for the work queued before it, which may still read the copy)
-    fn stage(&self, index: usize) -> Result<()> {
+    /// Block `index`'s matrices on a card copy, when it is a streamed block: the copy `prefetch` sent while the block
+    /// before ran (waited for here), or else read from the file and sent now (the write waits for the work queued
+    /// before it, which may still read that copy)
+    pub fn stage(&self, index: usize) -> Result<()> {
         let Some(st) = &self.staging else { return Ok(()) };
-        let b = &self.blocks[index];
-        if !matches!(b.qkv, Weight::Streamed(_)) || st.current.load(std::sync::atomic::Ordering::Relaxed) == index {
+        if !matches!(self.blocks[index].qkv, Weight::Streamed(_)) {
             return Ok(());
         }
-        use std::os::unix::fs::FileExt;
-        let f = std::fs::File::open(&st.file).ctx(format!("opening {}", st.file.display()))?;
-        let mut host = st.host.lock().map_err(|_| Error("the staging buffer's lock".into()))?;
-        for (w, lin) in b.linears().iter().zip(&st.lins) {
-            let Weight::Streamed(l) = w else { return Err(Error(format!("block {index}: a streamed block with a resident matrix"))) };
-            for (off, n, dst) in [(l.w_offset, l.w_bytes, &lin.weight), (l.s_offset, l.s_bytes, &lin.scale)] {
-                if n != dst.buf.len() {
-                    return Err(Error(format!("block {index}: {n} bytes for a {}-byte card copy", dst.buf.len())));
-                }
-                host.resize(n, 0);
-                f.read_exact_at(&mut host[..n], off).ctx("reading a streamed block")?;
-                dst.buf.write(0, &host[..n])?;
+        let mut s = st.state.lock().map_err(|_| Error("the staging state's lock".into()))?;
+        if let Some(slot) = s.held.iter().position(|h| *h == index) {
+            if s.in_flight == Some(slot) {
+                st.dev.upload_wait()?;
+                s.in_flight = None;
             }
+            s.current = slot;
+            return Ok(());
         }
-        st.current.store(index, std::sync::atomic::Ordering::Relaxed);
+        // not prefetched: into the copy the last block did not use, synchronously
+        if let Some(slot) = s.in_flight.take() {
+            st.dev.upload_wait()?;
+            s.held[slot] = usize::MAX;
+        }
+        let slot = 1 - s.current;
+        let host = st.read(&self.blocks[index], index, slot)?;
+        for (w, lin) in self.blocks[index].linears().iter().zip(&st.slots[slot]) {
+            let Weight::Streamed(l) = w else { return Err(Error(format!("block {index}: a streamed block with a resident matrix"))) };
+            lin.weight.buf.write(0, &host[l.w_at..l.w_at + l.w_bytes])?;
+            lin.scale.buf.write(0, &host[l.s_at..l.s_at + l.s_bytes])?;
+        }
+        s.held[slot] = index;
+        s.current = slot;
         Ok(())
+    }
+
+    /// Block `index`'s matrices (a streamed block's) read and sent to the card copy the current block does not use, on
+    /// the copy queue, while the card runs the current block: `stage(index)` then only waits for it. The caller has
+    /// waited for the card to finish every block before the one it just queued (that block's copy is the one taken).
+    pub fn prefetch(&self, index: usize) -> Result<()> {
+        let Some(st) = &self.staging else { return Ok(()) };
+        if index >= self.blocks.len() || !matches!(self.blocks[index].qkv, Weight::Streamed(_)) {
+            return Ok(());
+        }
+        let mut s = st.state.lock().map_err(|_| Error("the staging state's lock".into()))?;
+        if s.held.contains(&index) || s.in_flight.is_some() {
+            return Ok(());
+        }
+        let slot = 1 - s.current;
+        st.read(&self.blocks[index], index, slot)?;
+        for (w, lin) in self.blocks[index].linears().iter().zip(&st.slots[slot]) {
+            let Weight::Streamed(l) = w else { return Err(Error(format!("block {index}: a streamed block with a resident matrix"))) };
+            lin.weight.buf.upload(0, &st.pinned[slot], l.w_at, l.w_bytes)?;
+            lin.scale.buf.upload(0, &st.pinned[slot], l.s_at, l.s_bytes)?;
+        }
+        s.held[slot] = index;
+        s.in_flight = Some(slot);
+        Ok(())
+    }
+
+    /// Whether the blocks stream from the file (`prefetch` has work to do)
+    pub fn streams(&self) -> bool {
+        self.staging.is_some()
     }
 
     /// `out = linear(x)` with one of the blocks' matrices.
@@ -542,7 +617,8 @@ impl Blocks {
             Weight::I8(l) => l.forward(x, out),
             Weight::Streamed(l) => {
                 let st = self.staging.as_ref().ok_or("a streamed matrix without its card copy")?;
-                let c = st.lins.iter().find(|c| c.outputs() == l.n && c.inputs() == l.k).ok_or("no card copy of that shape")?;
+                let slot = st.state.lock().map_err(|_| Error("the staging state's lock".into()))?.current;
+                let c = st.slots[slot].iter().find(|c| c.outputs() == l.n && c.inputs() == l.k).ok_or("no card copy of that shape")?;
                 c.forward(x, out)
             }
             Weight::K(l) => {

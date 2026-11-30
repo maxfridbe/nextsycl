@@ -219,16 +219,36 @@ pub fn check_block(e: &Engine, dump_path: &Path, ctl: &mut Ctl) -> Result<Value>
 }
 
 /// The block stack on made-up tokens at a chosen sequence length: what one denoiser step costs, and where.
-/// `blocks`: run only the first that many (all the loaded ones when `None`).
-pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, ctl: &mut Ctl) -> Result<Value> {
+/// `blocks`: run only the first that many (all the loaded ones when `None`). `mlp_rows`: the MLP that many rows at a time
+/// (a long sequence's memory, as regen2k runs it); `loras`: LoRA files kept in host memory and sent to the card a block
+/// at a time, as regen2k runs its HyperFlow + LMS Sharp + IC set (strength 1 each).
+pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: Option<usize>, loras: &[&Path], ctl: &mut Ctl) -> Result<Value> {
     let cfg = e.model.cfg;
     let dev = &e.dev;
+    let nb = e.model.blocks.len();
+    let mut lora: Option<crate::lora::LoraSet> = None;
+    for p in loras {
+        let l = crate::lora::LoraSet::load_to(dev, &Checkpoint::open(p)?, 1.0, nb, 2, true)?;
+        match lora.as_mut() {
+            Some(set) => set.stack(l),
+            None => lora = Some(l),
+        }
+    }
+    if let Some(l) = &lora {
+        ctl.say(format!("lora   : {} layers, rank up to {}, {:.2} GiB in host memory", l.layers, l.max_rank, gib(l.host_bytes() as u64)));
+    }
+    let staged = |i: usize| -> Result<Option<crate::lora::BlockLora>> {
+        match &lora {
+            Some(l) => l.device_block(dev, i),
+            None => Ok(None),
+        }
+    };
     let mut rng = Rng::new(0);
     let rows: Vec<i32> = (0..tokens).map(|i| if i < tokens / 20 { 1 } else { 0 }).collect();
     let positions: Vec<f64> = (0..tokens * 3).map(|_| (rng.uniform() * 64.0) as f64).collect();
     let t_emb: Vec<f32> = (0..cfg.t_dim).map(|_| rng.normal()).collect();
     let step = dit::Step::new(dev, &e.model, &rows, &positions, &e.inv_freq()?, &t_emb)?;
-    let scratch = dit::Scratch::new(dev, &cfg, tokens, DType::BF16)?;
+    let scratch = dit::Scratch::chunked(dev, &cfg, tokens, DType::BF16, mlp_rows.unwrap_or(tokens))?;
     // made-up input: a million random values repeated (drawing all 250 million at 47k tokens took the slow host
     // half a minute, during which a cancel could not get through)
     let (pattern, _) = activations(&mut rng, 1 << 20);
@@ -238,14 +258,20 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, ctl: &mut 
     let n = blocks.unwrap_or(e.model.blocks.len()).min(e.model.blocks.len());
 
     // warm-up: the first call of each kernel shape compiles it
-    e.model.block(0, &x, &step, &scratch, None, None)?;
+    e.model.block(0, &x, &step, &scratch, staged(0)?.as_ref(), None)?;
     dev.wait()?;
     x.buf.write(0, &xb)?;
     let t0 = Instant::now();
+    // as the denoiser runs them: the next block's streamed matrices and LoRAs sent while a block runs
     for i in 0..n {
         ctl.check_at(dev)?;
         ctl.step(i, 2 * n);
-        e.model.block(i, &x, &step, &scratch, None, None)?;
+        dev.wait()?;
+        e.model.block(i, &x, &step, &scratch, staged(i)?.as_ref(), None)?;
+        e.model.prefetch((i + 1) % n)?;
+        if let Some(l) = &lora {
+            l.prefetch(dev, (i + 1) % n)?;
+        }
     }
     dev.wait()?;
     let total = t0.elapsed().as_secs_f64();
@@ -276,10 +302,15 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, ctl: &mut 
             if let Some(p) = ctl.progress.as_mut() {
                 p(n + i, 2 * n);
             }
-            e.model.block(i, &x, &step, &scratch, None, Some(&mut tap))?;
+            // a streamed block's matrices and its LoRAs to the card, timed apart from the block's own stages
+            e.model.stage(i)?;
+            let l = staged(i)?;
+            tap("stream", &x)?;
+            e.model.block(i, &x, &step, &scratch, l.as_ref(), Some(&mut tap))?;
         }
     }
     let sum: f64 = stages.iter().map(|s| s.1).sum();
+    let chunked = mlp_rows.is_some_and(|m| m < tokens);
     let label = |n: &str| match n {
         "h1" | "h2" => "norm + scale/shift",
         "qkv" => "linear: q, k, v",
@@ -288,7 +319,9 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, ctl: &mut 
         "attn_out" => "linear: attention out",
         "x1" | "x2" => "gated add",
         "fc1" => "linear: MLP in",
+        "mlp" if chunked => "MLP in row chunks (both linears)",
         "mlp" => "gated activation + linear: MLP out",
+        "stream" => "streamed block + LoRAs to the card",
         _ => "other",
     };
     let mut merged: Vec<(&str, f64)> = Vec::new();
@@ -1056,7 +1089,8 @@ pub fn encode_pieces(dev: &Arc<Device>, threads: usize, pieces: &[Piece], files:
     ctl.progress = progress;
     let ctx = r?;
     let secs = t0.elapsed().as_secs_f64();
-    ctl.say(format!("encoded: {} x {} in {secs:.1} s (layers from {})", ids.len(), enc.hidden, enc.source.lock().map(|s| s.clone()).unwrap_or_default()));
+    ctl.say(format!("encoded: {} x {} in {secs:.1} s (layers from {}; {} attention)", ids.len(), enc.hidden, enc.source.lock().map(|s| s.clone()).unwrap_or_default(),
+                    enc.attention.lock().map(|s| *s).unwrap_or_default()));
     Ok((ctx, presented, enc.hidden, secs))
 }
 
@@ -2275,9 +2309,14 @@ fn write_preview(path: &Path, v: &[f32], shape: Shape) -> Result<()> {
 /// One job, as the daemon receives it: `{"kind": "bench-blocks", "tokens": 47173}` and so on.
 pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
     let kind = spec.get("kind").and_then(|k| k.as_str()).ok_or("a job needs a \"kind\"")?;
-    let num = |k: &str| spec.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+    // (`job --here` hands numbers over as floats: 177107 arrives as 177107.0)
+    let num = |k: &str| spec.get(k).and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))).map(|v| v as usize);
     match kind {
-        "bench-blocks" => bench_blocks(e, num("tokens").unwrap_or(16500), num("blocks"), ctl),
+        "bench-blocks" => {
+            let loras: Vec<&Path> = spec.get("loras").and_then(|v| v.as_str()).map(|v| v.split(',').filter(|p| !p.is_empty()).map(Path::new).collect())
+                .unwrap_or_default();
+            bench_blocks(e, num("tokens").unwrap_or(16500), num("blocks"), num("mlp_rows"), &loras, ctl)
+        }
         "check-block" => {
             let dump = spec.get("dump").and_then(|d| d.as_str()).ok_or("check-block needs \"dump\": a path the engine can read")?;
             check_block(e, Path::new(dump), ctl)
@@ -2494,6 +2533,7 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
                 },
                 mlp_rows: n("mlp_rows").map_or(16384, |v| v as usize),
                 check_dump: s("check_dump").map(Path::new),
+                stop_after: s("stop_after"),
             };
             crate::regen::regen2k(e, &r, out, ctl)
         }
