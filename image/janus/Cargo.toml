@@ -1,0 +1,13 @@
+[package]
+name = "nextsycl-image-janus"
+description = "Janus-Pro-7B (DeepSeek): its language model writes 24 x 24 picture tokens with guidance, LlamaGen's VQ-16 decoder makes the 384 x 384 picture; Rust and SYCL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-image.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-tok.workspace = true
