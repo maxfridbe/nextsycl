@@ -269,7 +269,9 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
     let n = blocks.unwrap_or(e.model.blocks.len()).min(e.model.blocks.len());
 
     // warm-up: the first call of each kernel shape compiles it
-    e.model.block(0, &x, &step, &scratch, staged(0)?.as_ref(), None)?;
+    // (the LoRAs in the merge form are no side path: the warm-up runs without them)
+    let warm = if delta.is_some() { None } else { staged(0)? };
+    e.model.block(0, &x, &step, &scratch, warm.as_ref(), None)?;
     dev.wait()?;
     x.buf.write(0, &xb)?;
     let t0 = Instant::now();
