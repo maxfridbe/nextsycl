@@ -1,0 +1,38 @@
+# Looped Qwen3.8-27B: UD-Q4_K_M + sliderforthewin's v3.1 loop adapter, T = 3 + LoopCD (either card, 32K + 8K) - an attempt, not registered
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: qwen3.8-27b-q4-looped
+kind: llm
+arch: qwen35
+license: apache-2.0
+commercial: true
+license_note: 'Qwen3.8-27B (Qwen, Apache-2.0; unsloth''s GGUF inherits it) and the Looped Qwen3.8-27B adapter (sliderforthewin, MIT).'
+base_model: Qwen3.8-27B             # image.describe: the language model it is (image.describers)
+title: Looped Qwen3.8-27B UD-Q4_K_M, T = 3 + LoopCD (either card, 32K + 8K)
+about: 'The Qwen3.8-27B UD-Q4_K_M card with sliderforthewin''s Looped adapter (v3.1, 240 MB): layers 24-39 run three times, the extra passes with a workspace entry, a cross-pass mixer and pass-gated rank-16 LoRAs and their own caches; LoopCD-Hidden (omega 0.15) before the coda. Checked against the plugin''s own code on the CPU (rel err 3.5e-4 at the last layer). 96 layers a token: on the B65 pp 544 / tg 23.4 at 2K with the GGUF MTP against the stock 845 / 37.9; it did not think less on our small AIME check (docs/ports/looped-qwen38.md). The GGUF MTP drafts better than the adapter''s calibrated head here, so it is the draft. Not registered: an attempt.'
+gpus: '0|1'                     # one of the cards: the whole model on whichever has the room
+vram_gib: 22.4                   # measured 2026-11-30 on the B65 with its 32K + 8K sessions made (build copy, llm serve): 22,956 MB used
+ctx: 32768,8192
+tools: true
+tasks: true
+env:
+  NS_Q35_LOOP: '3'                       # the core layers' passes in all (1: the stock model)
+  NS_Q35_LOOP_ADAPTER: '{loop_adapter}'  # its .json (loop_adapter_json) beside it
+silo:                   # its tuned kernels: kernels/llm/qwen35/silo (dist/silo/libnextsycl-qwen35.so; loop.cpp)
+  name: qwen35
+  required: true        # the loop's steps are the silo's
+files:
+  model: q27-q4
+  mtp: q27-mtp
+  loop_adapter:
+    key: looped-q38-v31
+    url: https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/121768407da1c98dc883dc5b2390cfaa06d234a3/v3.1/ckpt_200.safetensors
+    size: 251489886
+    sha256: f2f8e31f596384ce7ce04aba43aac76d0215a3db48dd9e9393b0cf42fd1ec1f6
+    path: looped-qwen3.8-27b/v3.1/ckpt_200.safetensors
+  loop_adapter_json:
+    key: looped-q38-v31-json
+    url: https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B/resolve/121768407da1c98dc883dc5b2390cfaa06d234a3/v3.1/ckpt_200.json
+    size: 528
+    sha256: 01e3d0977358d94aa873de978c932cde40e03293b8e870198fc62dff068d61fb
+    path: looped-qwen3.8-27b/v3.1/ckpt_200.json
+guide: guides/chat.md

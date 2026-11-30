@@ -6,6 +6,13 @@ passes, plus a calibrated copy of the model's own MTP head. Not a new architectu
 (`llm/qwen35`, `NS_Q35_LOOP*`), over the GGUFs nextsycl already serves. This is an *attempt* (the user's word): this file
 says what it is, how it was checked and whether it pays.
 
+**Verdict (2026-11-30, B65):** it works and it is exact - T = 1 is the stock engine byte for byte, T = 2 / 3 match the
+plugin's own code on the CPU to 3.5e-4 at the last layer, verify passes equal one-row decode, the prompt cache carries the
+extra passes. It does not pay here: T = 3 costs 35 % of pp and 38 % of tg (96 layers a token), the calibrated MTP head
+drafts worse than the GGUF MTP on our Q4_K_M target, and on a small greedy AIME / LiveCodeBench check the looped model did
+not think less (T = 3 +9 % tokens, T = 2 2x); it fixed the one problem stock got wrong. Cards `qwen3.8-27b-q4-looped` /
+`-q8-looped` exist, unregistered.
+
 Sources read (the code, not the READMEs' prose): github.com/jasontitus/loopedqwen at 7c8cecc -
 `vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen3_5.py` (the serving forward pass, its per-pass caches),
 `layers.py` (the pre-folded modules), `loop_guards.py` (LoopCD-Hidden), `looped_qwen38.py` (the MLX training model the
@@ -114,3 +121,167 @@ now including the extra passes' K / V and DeltaNet states, so `save` / `restore`
 stock layers' buffers) and a mounted prefix continues exactly. The cache fingerprint names the loop (T, the adapter file,
 omega, ref) and the MTP head, so a checkpoint made under one setting is never mounted under another (T = 1 keeps the
 stock fingerprint: it is the stock model). A checkpoint costs the table above more bytes.
+
+## What was built
+
+- `llm/qwen35/src/looped.rs`: the settings (`NS_Q35_LOOP`, `_ADAPTER`, `_OMEGA`, `_CD_REF`, `_MTP`, `NS_Q35_MTP_CHAIN`), the
+  checkpoint's json, the per-pass folding (`tanh(g_state)`, the mixers' gamma / delta_kappa, the LoRAs' `B * gate * alpha/r`),
+  the value-head reorder, the schedule, the upload (float32, 0.26 GiB for T = 3: A once, B once a pass), unit tests for each.
+- `engine.rs`: a pass walks `schedule` - (layer, pass) pairs: 0..39, 24..39 per extra pass, 40..63; before an extra pass the
+  entry, before each of its layers the mixer; the LoRAs are an optional argument of `full` / `linear` / the FFN; LoopCD after the
+  last pass. Sessions hold `loops` (an extra pass's 16 layer states), and the snapshots, rollback, copy, reset, save / restore
+  carry them. Looped: one conversation a pass (`steps_together` false, `forward_batch` one by one), no graphs, MTP only.
+- `kernels/llm/qwen35/silo/loop.cpp`: `ns_q35_loop_entry`, `_mix`, `_cd` (row-wise float32) and `_gemv`, the adapter's products
+  for decode and verify rows: each output summed in one order whatever the rows, so a verify pass equals one-row passes (with
+  oneMKL there, `spec-check` showed 1.25e-2 between a 4-row verify and one-row decode; with `_gemv`, 0). Prompt chunks use
+  oneMKL's `ns_gemm`. No shared kernel changed.
+- The calibrated MTP head: `model-mtp.safetensors` read as Qwen3.8's own MTP layer, its matrices made Q8_0 on the host (as the
+  DSpine draft's), its norms with the MLX offset rule (`+1` when the mean is under 0.5), the model's own embedding and head; it
+  reads the hidden state *before* the output norm (`looped_qwen38.py`: `mtp_hidden_state_mode = "pre_norm"`) and a chained
+  draft reads that same state again (`speculative.py: _draft_with_mtp`), where llama.cpp's MTP reads the normed state and chains
+  on its own output.
+
+## Parity
+
+All on the B65 (GPU 1), Q8_0 GGUF, the 17-token prompt of the stock check (`/var/mnt/2TBSSD/qwen38-27b/dump-q8`), v3.1 adapter.
+
+- **T = 1 is the stock engine**: the stock binary (1db46da) and this one, Q4_K_M, a 2,187-token prompt and 128 greedy tokens
+  with MTP: the prompt's logits byte for byte the same (md5 44f9a2cf...), the same text, the same drafts (86 of 106), with
+  `NS_Q35_LOOP=1` set or unset. The stock layer check against llama.cpp is unchanged (l_out-0..62 cos >= 0.99993).
+- **T = 2 and T = 3 against the CPU reference** (`reference/looped-qwen38/ref.py`: the plugin's own `PreFoldedWorkspaceEntry`,
+  `PreFoldedCrossPassMixer`, `fold_lora_pair`, `outlier_guarded_loopcd_hidden`; transformers-style Qwen3.5 layers in HF's head
+  order; the engine's own layer-23 state as the anchor), `nextsycl llm check` on every tap:
+
+  | | T = 2 (omega 0) | T = 3 (omega 0.15, prev) |
+  |---|---|---|
+  | pass 0, l_out-24..39 | rel err 8.2e-5 .. 2.5e-4 | the same |
+  | each entry (`loopP-entry`) | 5.0e-6 | 3.9e-6, 4.6e-6 |
+  | extra passes, `loopP-l_out-24..39` | 8.1e-5 .. 2.6e-4 | up to 2.6e-4 |
+  | `loop-cd` | - | 2.9e-4 |
+  | coda l_out-40..63 | 2.5e-4 .. 3.4e-4 | up to 3.5e-4 |
+  | next token | " climbed" = reference | " climbed" = reference |
+
+  (cosine 1.000000 everywhere.) The adapter moves the stream far more than that: T = 2's layer 63 against the stock model's is
+  6.5e-2 apart, its extra pass's output 8.9e-2 from pass 0's. And the check sees a wrong head order: the reference with the
+  DeltaNet LoRAs left in the GGUF's order (`LQ_SCRAMBLE_HEADS=1`) is 1.1e-2 from the right one at layer 63 - 30x the engine's
+  error.
+- **Verify rows**: `nextsycl llm spec-check` (4-row verify passes against one-row decode, 24 steps) at T = 3: max |diff| 0,
+  top-1 the same in 84 of 84 rows (as the stock engine). Rollback through the extra passes' snapshots is exact (MTP and plain
+  greedy text agree: below).
+
+## Speed (B65, GPU 1)
+
+Q4_K_M (`Qwen3.8-27B-UD-Q4_K_M.gguf`), one session, `nextsycl llm generate --prompt-file P --max 256 --ignore-eos` (greedy),
+prompts of 2,187 / 7,940 / 39,973 tokens (bench/v1's document, repeated), one run each (single runs on this card vary up
+to ~10 %). pp = the prompt's tokens / its time (load not counted), tg = the 256 generated tokens / their time; acceptance =
+drafts accepted of drafted (3 drafts a step). Script: the build copy's `work/bench.sh`, results `work/bench1/`.
+
+| | pp 2K | pp 8K | pp 40K | tg 2K | tg 8K | tg 40K | accepted 2K / 8K / 40K |
+|---|---:|---:|---:|---:|---:|---:|---|
+| stock (T = 1), no MTP | 743 | 831 | 491 | 17.8 | 16.1 | 13.2 | - |
+| stock, GGUF MTP | 845 | 816 | 474 | 37.9 | 32.7 | 28.4 | 83 / 83 / 85 % |
+| stock, calibrated MTP | 840 | 814 | 473 | 24.9 | 22.5 | 18.0 | 56 / 54 / 53 % |
+| T = 2, no MTP | 667 | 649 | 388 | 13.6 | 12.6 | 10.3 | - |
+| T = 2, GGUF MTP | 658 | 638 | 376 | 28.5 | 27.3 | 24.4 | 84 / 85 / 86 % |
+| T = 2, calibrated MTP | 657 | 637 | 376 | 20.8 | 18.4 | 15.8 | 58 / 55 / 56 % |
+| T = 3 + LoopCD, no MTP | 551 | 535 | 321 | 11.2 | 10.6 | 8.5 | - |
+| T = 3 + LoopCD, GGUF MTP | 544 | 528 | 313 | 23.4 | 24.9 | 19.4 | 82 / 87 / 83 % |
+| T = 3 + LoopCD, calibrated MTP | 545 | 528 | 313 | 18.0 | 16.0 | 13.1 | 58 / 56 / 56 % |
+
+(The first stock run, no MTP at 2K, read the model cold: its pp 743 against 845 warm.) The greedy text is the same with no
+MTP, the GGUF MTP and the calibrated one at each T (md5 of the 256 tokens, 2K and 8K): drafts and rollback through the extra
+passes are exact.
+
+- **The cost is the layers**: T = 2 runs 80 layers a token, T = 3 96 (+25 % / +50 %), and the speeds follow: pp -22 % / -35 %
+  against the stock model with MTP at 2K, 8K and 40K alike; tg -24 % / -37 % without MTP at 2K, -25 % / -38 % with the GGUF MTP
+  (whose acceptance the loop leaves at 82-87 %). The adapter's own work (rank-16 / 128 products, the row steps) is small beside 16 more layers of weights.
+- **The calibrated MTP head loses to the GGUF's on this engine**: 53-58 % of its drafts accepted against 82-87 %, at every T,
+  so tg 18.0 against 23.4 at T = 3, 2K. Its claim (3.57 accepted a round) was on MLX with bfloat16 weights; here the target is
+  Q4_K_M, the head Q8_0, and it reads the pre-norm state as its code says (diagnostics below).
+
+### The calibrated MTP head against the GGUF's
+
+T = 2, Q4_K_M, the 2K prompt, 256 greedy tokens (`work/mtpdiag.sh`, B65):
+
+| head | drafts a step | input / chain | accepted | tg |
+|---|---:|---|---:|---:|
+| GGUF MTP (Q4_0, its own Q3_K head) | 1 | normed / - | 122 of 134 (91 %) | 21.2 |
+| calibrated (Q8_0, the model's head) | 1 | pre-norm / - | 119 of 137 (87 %) | 19.8 |
+| calibrated | 1 | normed (`NS_Q35_MTP_INPUT=normed`) / - | 120 of 135 (89 %) | 20.5 |
+| GGUF MTP | 3 | normed / its own output | 177 of 210 (84 %) | 28.5 |
+| calibrated | 3 | pre-norm / the target's state again (their `_draft_with_mtp`, the default) | 146 of 250 (58 %) | 20.8 |
+| calibrated | 3 | pre-norm / its own output (`NS_Q35_MTP_CHAIN=own`) | 165 of 229 (72 %) | 24.9 |
+
+So the head itself works (its first draft is as good as the GGUF head's: 87-89 % against 91 %, and the pre-norm / normed
+input makes little difference), and what costs it is the chain: re-reading the target's last state for drafts 2 and 3 (what
+`speculative.py` does unless the head is "widened") is a poor guess at positions it was not trained for, and even chained
+on its own output it trails the GGUF head. The adapter's 3.57 accepted a round were measured on MLX against the bfloat16 /
+8-bit model; against our Q4_K_M target the GGUF MTP is the better draft at every T, so the cards use it.
+
+## Prompt caching on the box
+
+A T = 3 server of the build copy (127.0.0.1:8199, Q4_K_M, B65), three chat turns (`work/cache.sh`): the third turn's request
+`224 prompt tokens (168 reused from cache, 56 fed)`, and its answer byte for byte the same as with the cache off
+(`--prompt-cache-mib 0`: md5 06dd3490... both). (The second turn reused nothing because the 33-token first prompt was too
+short to be checkpointed - the server's rule, not the loop's.)
+
+## Memory
+
+Loaded on the B65 (`llm check`, Q8_0): 25.6 GiB with the adapter (0.26 GiB of it, float32). A session adds, per extra pass,
+16 KiB a position of half K / V (4 full-attention layers) and 37.4 MiB of DeltaNet state; with MTP the verify snapshots grow by
+3 x 37.4 MiB a pass (engine-wide). For one session:
+
+| | stock | T = 2 | T = 3 |
+|---|---:|---:|---:|
+| KV, 2K | 128 MiB | 160 MiB | 192 MiB |
+| KV, 8K | 512 MiB | 640 MiB | 768 MiB |
+| KV, 40K | 2.5 GiB | 3.1 GiB | 3.75 GiB |
+| DeltaNet states | 150 MiB | 187 MiB | 224 MiB |
+| snapshots (3 drafts) | 0.44 GiB | 0.55 GiB | 0.66 GiB |
+| adapter | - | 0.25 GiB (A once, B once a pass) | 0.26 GiB |
+
+A checkpoint (prompt cache) of a position grows the same way: +25 % of its KV bytes and +37.4 MiB a pass.
+
+## Thinking tokens and answers (a small check, not a benchmark)
+
+Q4_K_M on the B65 with the GGUF MTP, greedy (`generate`'s default: temperature 0), thinking on (the chat template opens
+`<think>`), up to 16,384 tokens, v3.1 adapter; eight AIME 2024 / 2025 problems with known answers and one LiveCodeBench-style
+program (exactly-k-distinct subarrays, n up to 2 x 10^5), judged against a brute force on 200 random cases plus a 2 x 10^5
+case for time. Tokens = everything generated (thinking and answer). Script `work/quality.sh` / `quality2.sh`, outputs
+`work/qual1/`, `work/qual2/`.
+
+| problem (answer) | stock: tokens, answer | T = 2: tokens, answer | T = 3 + LoopCD: tokens, answer |
+|---|---|---|---|
+| AIME 24 I-1 Aya's walk (204) | 1,225 204 | 1,559 204 | 1,280 204 |
+| AIME 24 I-2 log_x(y^x) (25) | 2,030 25 | 1,319 25 | 1,368 25 |
+| AIME 25 I-1 bases 17_b \| 97_b (70) | 630 70 | 1,029 70 | 1,055 70 |
+| AIME 24 II-1 Aimeville (73) | 1,251 73 | 1,273 73 | 1,243 73 |
+| LCB-style k-distinct subarrays | 1,045 right (200/200, 0.1 s) | 2,162 right | 2,021 right |
+| AIME 24 I-4 lottery (116) | 999 116 | 1,192 116 | 1,176 116 |
+| AIME 24 I-7 max Re (540) | 1,338 540 | 1,590 540 | 1,627 540 |
+| AIME 24 II-4 2x3 digit grid (45) | 2,471 **55 (wrong)** | 12,599 45 | 2,218 45 |
+| AIME 25 I-15 a^3+b^3+c^3 mod 3^7 (735) | 16,384, no answer (cap) | 16,384, no answer | 16,384, no answer |
+| the eight answered, tokens in all | 10,989 (7 right) | 22,723 (8 right) | 11,988 (8 right) |
+| time for the eight (s) | 270 | 665 | 419 |
+
+What this shows, and what it does not: on our Q4_K_M target, greedy, the stock model already thinks briefly on these
+problems (630-2,500 tokens, not the 20,000 of the adapter's 80K-budget sampled runs), and the loop does **not** cut thinking
+tokens: T = 3 used 9 % more on the eight it answered, T = 2 twice as many (one problem took 12.6K). It did turn the one stock
+miss into a right answer at both depths (the 2x3 grid: stock 55, looped 45), and nothing it had right went wrong. Nine
+problems at temperature 0 are far too few to call accuracy either way; the claimed ~50 % fewer thinking tokens does not show
+up here. Time per answer goes the other way: the extra layers make each token 25-38 % slower, so T = 3 took 1.55x the stock
+time for these eight (419 s against 270).
+
+## What is left
+
+- **Sampling**: the adapter's numbers are temperature-1 runs with 80K budgets; ours are greedy with 16K. A fair test of the
+  thinking-token claim is dozens of problems sampled several times each - not done.
+- **Speed**: the extra passes are full layers; nothing cheaper exists without changing the model. Smaller wins: the 48
+  adapter products a token (rank 16 / 128, one launch each) could be fused per layer; graphs stay off when looped.
+- **Batching and drafts**: looped engines step one conversation at a time (`steps_together` false) and draft with MTP only
+  (EAGLE / DSpine read layers the loop changes); a two-card split must keep layers 24-39 on one card (`NS_SPLIT` otherwise).
+- **The calibrated MTP head**: kept as an option (`NS_Q35_LOOP_MTP`, `NS_Q35_MTP_CHAIN=own` is its better chain); the GGUF
+  MTP is the default draft. The v3 checkpoint (`ckpt_final`, no `T_max`) loads the same way but was not checked separately.
+- **Not ported**: the outlier guard and the Riccati damper (off by default in the plugin), `<think>`-span gating of LoopCD
+  (the plugin applies it to every token by default; so does the engine), adaptive halting.
+- The cards are not registered; serving one needs the user's word.
