@@ -720,13 +720,17 @@ impl Studio {
     }
 }
 
-/// A 2K regeneration's whole time, before it has a history: measured on the B65 2026-11-17 with the fast decoder (the
-/// card's default; docs/ports/open-h3-regenerate-2k.md, 5.17 s and 15.08 s drafts) - per window ~180 s (text encoder,
-/// vision tower, latent upscaler) and ~625 s a step of 177k tokens, per draft frame ~1.05 s (the VAE encode ~0.75, the
-/// fast 2K decode with its load ~0.3), plus ~40 s of LoRAs and time tables. (The H3 video decoder adds ~0.8 s a frame.)
+/// A 2K regeneration's whole time, before it has a history: measured on the B65 2026-11-29 with the fast decoder (the
+/// card's default; docs/ports/open-h3-regenerate-2k.md, "Speed round") - per window ~30 s (text encoder on the silo,
+/// vision tower, latent upscaler) and ~580 s a step of 177k tokens, per draft frame ~0.71 s (the VAE encode ~0.42, the
+/// fast 2K decode with its load ~0.29), plus ~50 s of start, LoRAs and time tables. (The H3 video decoder adds ~0.8 s a
+/// frame.)
 pub fn regen_estimate_s(frames: f64, windows: f64, steps_per_window: f64) -> f64 {
-    40.0 + windows * (180.0 + 625.0 * steps_per_window) + 1.05 * frames
+    50.0 + windows * (REGEN_WINDOW_S + 580.0 * steps_per_window) + 0.71 * frames
 }
+
+/// A regeneration window's text encoder, vision tower and latent upscaler (B65, 2026-11-29)
+const REGEN_WINDOW_S: f64 = 30.0;
 
 /// A running regeneration's time left, the whole job's (never one stage's): before a step has ended, the first estimate
 /// less the time gone; once one has, the steps' own pace for the steps left (`frac`: the share of all windows' blocks
@@ -746,7 +750,7 @@ fn regen_eta(rec: &Value, elapsed: f64, sampling: bool, frac: Option<f64>, step_
             let per = step_s.iter().sum::<f64>() / step_s.len() as f64;
             let done = (f * steps).max(step_s.len() as f64).min(steps);
             let windows_started = ((done / (steps / windows)).floor() + 1.0).min(windows);
-            per * (steps - done) + 180.0 * (windows - windows_started) + decode
+            per * (steps - done) + REGEN_WINDOW_S * (windows - windows_started) + decode
         }
         _ => first,
     }
@@ -955,11 +959,11 @@ mod tests {
         let two = regen_eta(&rec, 1580.0, true, Some(0.67), &[580.0, 580.0], false);
         let decoding = regen_eta(&rec, 2160.0, true, Some(1.0), &[580.0, 580.0, 580.0], true);
         assert!(te > early && early > one && one > two && two > decoding, "{te} {early} {one} {two} {decoding}");
-        assert!(early > 1500.0, "before a step has ended: the estimate, not a fraction's pace ({early})");
+        assert!(early > 1400.0, "before a step has ended: the estimate, not a fraction's pace ({early})");
         assert!((1170.0..1230.0).contains(&one), "two steps of 580 s and the fast decode ({one})");
         let rec2 = json!({"frames": 185, "regen_windows": 2, "steps": 6});
         let w1 = regen_eta(&rec2, 1500.0, true, Some(0.30), &[600.0], false);
-        assert!(w1 > 4.0 * 600.0 + 180.0, "the second window's steps and text encoder still ahead ({w1})");
+        assert!(w1 > 4.0 * 600.0 + super::REGEN_WINDOW_S, "the second window's steps and text encoder still ahead ({w1})");
     }
 
     #[test]
