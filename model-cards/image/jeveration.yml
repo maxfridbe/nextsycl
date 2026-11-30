@@ -1,0 +1,79 @@
+# Jeveration (text to image in ONE forward pass, 512 x 512; Rust + SYCL)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
+# Jeveration (linlinlinlinsdada/Jeveration, Apache-2.0; arXiv 2611.24738): a frozen Qwen3.5-4B with rank-256 LoRAs
+# answers a prompt with 128 TA-TiTok codes at once (one pass, no denoising steps); TA-TiTok's text-aware decoder,
+# fine-tuned for 512 px, makes the picture, reading CLIP ViT-L/14's text states of the prompt. The backbone is
+# ggml-org's Q8_0 GGUF of Qwen3.5-4B (the checkpoint's LoRAs are added in float32 beside it, the DeltaNet ones in
+# llama.cpp's head order); the codebook is TA-TiTok VQ-128's, the CLIP text tower OpenAI's (open_clip's file), each at
+# the revision Jeveration's config.json pins.
+id: jeveration
+kind: image
+arch: jeveration
+license: apache-2.0
+commercial: true
+title: 'Jeveration (text to image in one forward pass, 512 x 512; Rust + SYCL)'
+about: 'Jeveration (Apache-2.0): a frozen vision-language model (Qwen3.5-4B + rank-256 LoRAs) that returns a whole 512 x 512 picture as one joint decision - 128 TA-TiTok codes drawn at once after a single forward pass, then TA-TiTok''s text-aware decoder. No steps, no guidance; fast small pictures (cover art). Everything on one card: the backbone Q8_0 (4.2 GiB), its LoRAs, the image head, the decoder and CLIP''s text tower'
+gpus: '0|1'
+vram_gib: 12.0                    # (to be measured: the backbone 4.2, LoRAs 1.9, head 1.9, decoder 1.2, CLIP 1.7 as float32, the work)
+defaults:
+  steps: 1
+  size: 512x512
+env: {}
+files:
+  backbone:
+    key: qwen35-4b-q80
+    url: https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/8d43d974efc48399cb58957ad49c8b26bf5a109c/Qwen3.5-4B-Q8_0.gguf
+    size: 4482403264
+    sha256: 1b19cef95f45262988c3a82319cc0018022ef4a930ee11182425023587cd2ca5
+    path: jeveration/Qwen3.5-4B-Q8_0.gguf
+  generator:
+    key: jeveration-generator
+    url: https://huggingface.co/linlinlinlinsdada/Jeveration/resolve/48c66dceebe76fbfa588072547d5360f8029ee29/jeveration.pt
+    size: 4007527327
+    sha256: 93ed4b40ac245922bb59159e8643f5444f8b028473e671227ded848eba27b694
+    path: jeveration/jeveration.pt
+  decoder:
+    key: jeveration-decoder512
+    url: https://huggingface.co/linlinlinlinsdada/Jeveration/resolve/48c66dceebe76fbfa588072547d5360f8029ee29/decoder512.pt
+    size: 1220959746
+    sha256: 362f6d6f27febacf55cfa28d4d09e0d0fe481117c2f120dc274ddc0a6f3d11d4
+    path: jeveration/decoder512.pt
+  codebook:
+    key: tatitok-bl128-vq
+    url: https://huggingface.co/turkeyju/tokenizer_tatitok_bl128_vq/resolve/7650d466a955c754265d20e57513518a4e049f00/model.safetensors
+    size: 1564268440
+    sha256: 4b7b4a6661285d6fb56565061712914a1458d39779f0d5a17f7ed87648f3f196
+    path: jeveration/tatitok_bl128_vq.safetensors
+  clip:
+    key: clip-vit-l14-336-openclip
+    url: https://huggingface.co/timm/vit_large_patch14_clip_336.openai/resolve/81e38efc4637de5023b10e75a7f9bd1c6fa6b010/open_clip_model.safetensors
+    size: 1711828444
+    sha256: fbc415c3d0d7b79faed8f5ccfb740c32b7c4f5ffe7283b851f89c6231c01a8e0
+    path: jeveration/open_clip_model.safetensors
+  clip-merges:
+    key: clip-vit-l14-336-merges
+    url: https://huggingface.co/timm/vit_large_patch14_clip_336.openai/resolve/81e38efc4637de5023b10e75a7f9bd1c6fa6b010/merges.txt
+    size: 524619
+    sha256: 9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a
+    path: jeveration/clip-merges.txt
+guide: guides/jeveration.md
+
+# The request rules (docs/models.md "Image controls", schema 1): the engine (image/jeveration/src/lib.rs) draws 512 x 512
+# only, in one pass (steps 1), with no guidance, negative prompt, LoRAs or pictures
+controls:
+  version: 1
+  steps: {min: 1, max: 1, default: 1}
+  cfg: null
+  negative: false
+  size:
+    min_side: 512
+    max_side: 512
+    multiple: 16
+    max_pixels: 262144
+    default: 512x512
+  seed: true
+  n: 8
+  loras: false
+  edit: null
+  transparent: false
+  sampler: {values: [euler], default: euler}

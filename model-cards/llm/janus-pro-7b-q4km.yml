@@ -1,0 +1,19 @@
+# Janus-Pro-7B language model Q4_K_M (DeepSeek-LLM 7B: plain chat; Rust + SYCL)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: janus-pro-7b-q4km
+kind: llm
+arch: llama
+license: other
+commercial: true
+license_note: 'DeepSeek Model License (deepseek-ai/Janus-Pro-7B); mradermacher''s GGUF is a quantization of its language model part'
+title: Janus-Pro-7B language model Q4_K_M (DeepSeek-LLM 7B, plain chat)
+about: 'The language model inside DeepSeek''s Janus-Pro-7B (30 layers of 4096, 32 heads, 102,400-token vocabulary), 4-bit (Q4_K_M) on one card; a small chat model - its picture path is the janus-pro-7b-image card'
+gpus: '0|1'
+vram_gib: 6.5                    # 3.7 GiB of weights, a 4096-token session 2 GiB, the work memory
+ctx: '4096'
+tools: false
+tasks: false
+env: {}
+files:
+  model: janus-pro-7b-lm-q4km   # defined in janus-pro-7b-image.yml
+guide: guides/chat.md

@@ -1,0 +1,13 @@
+[package]
+name = "nextsycl-image-jeveration"
+description = "Jeveration (linlinlinlinsdada): text to a 512 x 512 picture in one forward pass - Qwen3.5-4B + LoRAs, TA-TiTok codes and decoder; Rust and SYCL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-image.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-tok.workspace = true

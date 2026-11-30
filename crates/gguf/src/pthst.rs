@@ -336,9 +336,22 @@ pub fn open(path: &Path) -> Result<SafeTensors> {
         }
     }
     let V::Dict(d) = v else { return Err(Error(format!("{}: not a state dict", path.display()))) };
+    // a dict inside the dict (a checkpoint's "ema" beside its statistics) is read too, its tensors under dotted names
+    // ("ema.head.out.weight")
+    let mut flat = Vec::new();
+    let mut todo = vec![(String::new(), d)];
+    while let Some((prefix, d)) = todo.pop() {
+        for (k, t) in d {
+            let V::Str(name) = k else { continue };
+            match t {
+                V::Dict(inner) => todo.push((format!("{prefix}{name}."), inner)),
+                t => flat.push((format!("{prefix}{name}"), t)),
+            }
+        }
+    }
     let mut tensors = Vec::new();
-    for (k, t) in d {
-        let (V::Str(name), V::Tensor(ty, key, off, shape, stride)) = (k, t) else { continue };
+    for (name, t) in flat {
+        let V::Tensor(ty, key, off, shape, stride) = t else { continue };
         let Some((dt, es)) = dtype(&ty) else { continue };
         let numel: usize = shape.iter().product();
         let mut want = 1;
