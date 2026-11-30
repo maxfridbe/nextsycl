@@ -147,10 +147,19 @@ impl HostLin {
 
     /// y [m, n] = x [m, k] . W^T + b
     pub fn apply_rows(&self, x: &[f32], m: usize) -> Vec<f32> {
-        let mut out = Vec::with_capacity(m * self.n);
-        for r in 0..m {
-            out.extend(self.apply(&x[r * self.k..(r + 1) * self.k]));
-        }
+        // rows in parallel (the decision rows' z_in: 128 x 64 x 2560, 7 ms on one core), each row the same sums as alone
+        let mut out = vec![0f32; m * self.n];
+        let per = m.div_ceil(8).max(1);
+        std::thread::scope(|sc| {
+            for (i, chunk) in out.chunks_mut(per * self.n).enumerate() {
+                sc.spawn(move || {
+                    for (j, row) in chunk.chunks_mut(self.n).enumerate() {
+                        let r = i * per + j;
+                        row.copy_from_slice(&self.apply(&x[r * self.k..(r + 1) * self.k]));
+                    }
+                });
+            }
+        });
         out
     }
 }

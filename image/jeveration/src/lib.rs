@@ -38,6 +38,8 @@ pub const ARCH: &str = "jeveration";
 pub const ROLES: &[&str] = &["backbone", "generator", "decoder", "codebook", "clip", "clip-merges"];
 const NAME: &str = "Jeveration";
 pub const SIZE: u32 = decoder::SIZE as u32;
+/// the picture drawn at load to warm the kernels up
+const WARM_PROMPT: &str = "A small house by a lake.";
 
 pub fn kind() -> ImageKind {
     ImageKind { archs: &[ARCH], name: "Jeveration: one forward pass of Qwen3.5-4B + LoRAs -> TA-TiTok codes -> 512 x 512 (Rust + SYCL)", roles: ROLES, load, options: &[] }
@@ -109,7 +111,15 @@ impl Jeveration {
             decoder.bytes as f64 / 1e6,
             clip.bytes as f64 / 1e6
         ));
-        Ok(Jeveration { gpu: gpu.clone(), nsd: Nsd::new(gpu)?, backbone, head, codebook, clip, decoder, busy: Mutex::new(()), load_s })
+        let mut j = Jeveration { gpu: gpu.clone(), nsd: Nsd::new(gpu)?, backbone, head, codebook, clip, decoder, busy: Mutex::new(()), load_s };
+        // one picture at load: the first pass builds every oneDNN primitive and SYCL kernel of the head and the decoder
+        // (their shapes never change) and the backbone's (a pass of the same row count), which took 1.0 s more
+        // than a warm picture on the first request
+        let tw = Instant::now();
+        j.picture(WARM_PROMPT, 0)?;
+        j.load_s = t0.elapsed().as_secs_f64();
+        log(format!("{ARCH}: warmed up in {:.2} s", tw.elapsed().as_secs_f64()));
+        Ok(j)
     }
 
     /// One picture of a prompt for a seed: RGB bytes [512, 512, 3] and the times

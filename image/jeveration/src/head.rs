@@ -281,11 +281,14 @@ impl Head {
 
 /// One code a position, drawn from softmax(logits) [128, 8192]
 pub fn sample(logits: &[f32], rng: &mut Rng) -> Vec<usize> {
-    logits.chunks_exact(CODEBOOK).map(|row| {
+    // the draws in row order first, then the rows in parallel (1M exponentials): the same codes as one row at a time
+    let rows: Vec<&[f32]> = logits.chunks_exact(CODEBOOK).collect();
+    let us: Vec<f64> = rows.iter().map(|_| rng.uniform()).collect();
+    let one = |row: &[f32], u: f64| -> usize {
         let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let w: Vec<f64> = row.iter().map(|v| ((v - m) as f64).exp()).collect();
         let total: f64 = w.iter().sum();
-        let mut u = rng.uniform() * total;
+        let mut u = u * total;
         for (i, x) in w.iter().enumerate() {
             u -= x;
             if u < 0.0 {
@@ -293,7 +296,20 @@ pub fn sample(logits: &[f32], rng: &mut Rng) -> Vec<usize> {
             }
         }
         CODEBOOK - 1
-    }).collect()
+    };
+    let mut out = vec![0usize; rows.len()];
+    let per = rows.len().div_ceil(8).max(1);
+    std::thread::scope(|sc| {
+        for (i, chunk) in out.chunks_mut(per).enumerate() {
+            let (rows, us, one) = (&rows, &us, &one);
+            sc.spawn(move || {
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    *o = one(rows[i * per + j], us[i * per + j]);
+                }
+            });
+        }
+    });
+    out
 }
 
 #[cfg(test)]

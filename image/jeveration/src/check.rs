@@ -9,6 +9,7 @@
 //!   clip      prompt.txt                           -> clip.npy [77, 768]
 //!   decoder   codes.npy, clip.npy                  -> img_raw.npy [512, 512, 3] (before the clamp), img.npy (bytes as floats)
 //!   full      prompt.txt, seed.txt: all ours       -> ours_full.png (the picture to put beside ref.png)
+//!   prompts   four prompts of other lengths        -> the per-stage seconds of each one's first picture
 //!   bench     prompt.txt                           -> per-stage seconds of warm pictures
 //! ```
 
@@ -178,6 +179,17 @@ pub fn run(m: &Jeveration, dir: &Path, stages: &[&str], log: &mut dyn FnMut(Stri
         let (rgb, t) = m.picture(&prompt, seed)?;
         log(format!("full: seed {seed}: backbone {:.3} head {:.3} clip {:.3} decoder {:.3}", t.backbone, t.head, t.clip, t.decoder));
         Picture { width: 512, height: 512, channels: 3, data: rgb }.write_png(&dir.join("ours_full.png"), &[]).map_err(Error)?;
+    }
+    if stages.contains(&"prompts") {
+        // the first picture of prompts of other lengths (a request's usual case: a prompt not seen before)
+        for (i, p) in ["A red apple.", "An old wooden sailing ship on a stormy sea, waves crashing over the bow, lightning in the dark clouds, dramatic oil painting.",
+                       "A cat wearing a tiny wizard hat, reading a book by candlelight, cozy library, warm tones, detailed fur, illustration in the style of a children's storybook, soft shading.",
+                       "Mountains at dusk."].iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            let (_, t) = m.picture(p, 200 + i as u64)?;
+            log(format!("prompt {} ({} ids): {:.3} s (backbone {:.3}, head {:.3}, clip {:.3}, decoder {:.3})", i + 1, m.backbone.ids(p).len(), t0.elapsed().as_secs_f64(),
+                        t.backbone, t.head, t.clip, t.decoder));
+        }
     }
     if stages.contains(&"bench") {
         let mut sum = crate::Times::default();
