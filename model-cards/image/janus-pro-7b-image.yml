@@ -11,7 +11,7 @@ license_note: 'DeepSeek Model License (deepseek-ai/Janus-Pro-7B; use restriction
 title: 'Janus-Pro-7B (text to image, 384 x 384: DeepSeek''s language model writes the picture tokens; Rust + SYCL)'
 about: 'DeepSeek''s Janus-Pro-7B generation path: the 7B language model (Q4_K_M, expanded to half on the card) writes 576 picture tokens with classifier-free guidance 5, the generation head and aligner run in float32, LlamaGen''s VQ-16 decoder (half) makes the 384 x 384 picture'
 gpus: '0|1'
-vram_gib: 16.0
+vram_gib: 13.5                   # measured 2026-11-30 (B65): 12.95 GiB in use while a picture is drawn
 defaults:
   steps: 576
   cfg: 5.0

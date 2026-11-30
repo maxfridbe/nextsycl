@@ -89,6 +89,8 @@ pub struct Times {
     pub head: f64,
     /// the VQ decoder
     pub vq: f64,
+    /// the most card memory in use while the tokens were drawn (bytes; the card's own count, sampled once a row)
+    pub used: u64,
 }
 
 pub struct Janus {
@@ -237,6 +239,9 @@ impl Janus {
             out.push(y);
             t.head += t1.elapsed().as_secs_f64();
             if (k + 1) % side == 0 {
+                if let Ok((total, Some(free))) = self.gpu.memory() {
+                    t.used = t.used.max(total.saturating_sub(free));
+                }
                 progress((k + 1) / side)?;
             }
             if k + 1 < total {
@@ -341,8 +346,8 @@ impl ImageEngine for Janus {
             out.push(Picture { width: px as u32, height: px as u32, channels: 3, data: rgb });
         }
         *self.last.lock().unwrap_or_else(|p| p.into_inner()) = t;
-        eprintln!("{ARCH}: {n} picture(s) {w}x{h}, {} tokens each, cfg {cfg}, temperature {temp}: prefill {:.2} s, lm steps {:.2} s, head {:.2} s, vq decode {:.2} s, total {:.2} s",
-                  side * side, t.prefill, t.lm, t.head, t.vq, t0.elapsed().as_secs_f64());
+        eprintln!("{ARCH}: {n} picture(s) {w}x{h}, {} tokens each, cfg {cfg}, temperature {temp}: prefill {:.2} s, lm steps {:.2} s, head {:.2} s, vq decode {:.2} s, total {:.2} s, card in use {:.2} GiB (0: the driver does not say)",
+                  side * side, t.prefill, t.lm, t.head, t.vq, t0.elapsed().as_secs_f64(), t.used as f64 / (1u64 << 30) as f64);
         Ok(out)
     }
 

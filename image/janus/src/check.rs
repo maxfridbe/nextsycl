@@ -194,7 +194,7 @@ pub fn run(e: &Janus, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)) 
                 let codes = e.codes.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
                 std::fs::write(dir.join("ours_codes.txt"), codes).map_err(|x| Error(x.to_string()))?;
                 let t = e.times();
-                println!("full                     prefill {:.2} s, lm steps {:.2} s, head {:.2} s, vq {:.2} s; picture {}", t.prefill, t.lm, t.head, t.vq,
+                println!("full                     prefill {:.2} s, lm steps {:.2} s, head {:.2} s, vq {:.2} s, card in use {:.2} GiB; picture {}", t.prefill, t.lm, t.head, t.vq, t.used as f64 / (1u64 << 30) as f64,
                          dir.join("ours_full.png").display());
             }
             other => return Err(Error(format!("janus check: no stage {other} (tokens, lm, head, aligner, vq, full)"))),
