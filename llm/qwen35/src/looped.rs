@@ -162,6 +162,11 @@ pub fn fold_b(b: &[f32], rank: usize, gate: Option<(&[f32], &[f32])>, scale: f32
     b.chunks_exact(rank).flat_map(|row| row.iter().zip(&g).map(|(v, s)| v * s).collect::<Vec<_>>()).collect()
 }
 
+/// A [rows, w] matrix with column c scaled by norm[c]: (x / rms(x) * norm) . A^T = (x / rms(x)) . (A * norm)^T
+pub fn fold_norm_cols(a: &[f32], norm: &[f32]) -> Vec<f32> {
+    a.chunks_exact(norm.len()).flat_map(|row| row.iter().zip(norm).map(|(v, w)| v * w).collect::<Vec<_>>()).collect()
+}
+
 /// The rows of a [rows, w] matrix taken in the order `order` (row i of the result = row order[i])
 pub fn rows_in(m: &[f32], w: usize, order: &[usize]) -> Vec<f32> {
     order.iter().flat_map(|&r| m[r * w..(r + 1) * w].iter().copied()).collect()
@@ -196,12 +201,9 @@ pub struct LayerLoras {
     pub down: Option<Lora>,
 }
 
-/// A core layer's cross-pass mixer (its norm and rank-128 pair; the gates are the pass's)
+/// A core layer's cross-pass mixer: its mix_b [H, rank] (its mix_a, its norm's weight folded in, is a slice of
+/// `Looped::mix_a_all`; the gates are the pass's)
 pub struct Mixer {
-    pub norm: DevBuf,
-    /// mix_a [rank, H]
-    pub a: DevBuf,
-    /// mix_b [H, rank]
     pub b: DevBuf,
 }
 
@@ -233,6 +235,9 @@ pub struct Looped {
     pub entry_aa: DevBuf,
     pub entry_b: DevBuf,
     pub mixers: Vec<Mixer>,
+    /// every core layer's mix_a with its norm's weight folded into the columns, stacked: [layers x rank, H]. The 16
+    /// mixers of a pass read the same m_prev: one RMS (no weight) and one product a pass, not 16 of each
+    pub mix_a_all: DevBuf,
     pub passes: Vec<PassSet>,
     /// layers ce.. : their LoRAs (T > 1)
     pub coda: Vec<LayerLoras>,
@@ -349,11 +354,17 @@ impl Looped {
         let n_slots = |name: &str| st.tensor(name).map_or(1, |x| x.shape.first().copied().unwrap_or(1) as usize);
         // the mixers (shared by the passes)
         let mut mixers = Vec::with_capacity(ce - cs);
+        let mut a_all = Vec::new();
         for i in 0..ce - cs {
             let p = format!("core_steps.{i}.mixer.");
-            mixers.push(Mixer { norm: up(gpu, &f(&format!("{p}norm.weight"))?, &mut bytes)?, a: up(gpu, &f(&format!("{p}mix_a"))?, &mut bytes)?,
-                                b: up(gpu, &f(&format!("{p}mix_b"))?, &mut bytes)? });
+            let (w, a) = (f(&format!("{p}norm.weight"))?, f(&format!("{p}mix_a"))?);
+            if a.len() != rank * ne || w.len() != ne {
+                return Err(e(format!("{p}mix_a / norm: {} and {} values, not [{rank}, {ne}] and [{ne}]", a.len(), w.len())));
+            }
+            a_all.extend(fold_norm_cols(&a, &w));
+            mixers.push(Mixer { b: up(gpu, &f(&format!("{p}mix_b"))?, &mut bytes)? });
         }
+        let mix_a_all = up(gpu, &a_all, &mut bytes)?;
         // a layer's LoRA targets: (checkpoint key, slot in LayerLoras, in, out, fix)
         let per_k = shape.v_heads / shape.k_heads;
         let qkv_perm: Vec<usize> = {
@@ -465,7 +476,7 @@ impl Looped {
         }).sum::<usize>();
         log(format!("qwen35: looped - layers {cs}-{} run {t} times ({}), LoopCD omega {omega}{}, {n_loras} LoRAs folded, {:.2} GiB of adapter",
                     ce - 1, set.adapter.display(), if set.cd_ref == CdRef::First { " (ref: pass 0)" } else { "" }, bytes as f64 / (1u64 << 30) as f64));
-        Ok(Looped { set, meta, omega, cs, ce, rank, entry_norm_s, entry_norm_a, entry_as, entry_aa, entry_b, mixers, passes, coda, bytes })
+        Ok(Looped { set, meta, omega, cs, ce, rank, entry_norm_s, entry_norm_a, entry_as, entry_aa, entry_b, mixers, mix_a_all, passes, coda, bytes })
     }
 
     pub fn passes(&self) -> usize {
@@ -596,6 +607,8 @@ mod tests {
         assert_eq!(fold_b(&b, 2, None, 2.0), vec![2.0, 2.0, 4.0, 6.0]);
         assert_eq!(rows_in(&[1.0, 2.0, 3.0, 4.0], 2, &[1, 0]), vec![3.0, 4.0, 1.0, 2.0]);
         assert_eq!(cols_in(&[1.0, 2.0, 3.0, 4.0], 2, &[1, 0]), vec![2.0, 1.0, 4.0, 3.0]);
+        // the mixer's norm weight folded into mix_a's columns
+        assert_eq!(fold_norm_cols(&[1.0, 2.0, 3.0, 4.0], &[2.0, 0.5]), vec![2.0, 1.0, 6.0, 2.0]);
     }
 
     #[test]

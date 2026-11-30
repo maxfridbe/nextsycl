@@ -1735,20 +1735,26 @@ impl<'g> Qwen35<'g> {
     /// y [t, n] (+)= x [t, kk] . w [n, kk]^T in float32 (the adapter's rank-128 products)
     #[allow(clippy::too_many_arguments)]
     fn gemm32(&self, role: &'static str, t: usize, n: usize, kk: usize, x: &DevBuf, w: &DevBuf, y: &DevBuf, acc: bool) -> Result<()> {
+        self.gemm32x(role, t, n, kk, x, kk, w, y, n, acc)
+    }
+
+    /// `gemm32` with x's rows ldx apart and y's ldy apart
+    #[allow(clippy::too_many_arguments)]
+    fn gemm32x(&self, role: &'static str, t: usize, n: usize, kk: usize, x: &DevBuf, ldx: usize, w: &DevBuf, y: &DevBuf, ldy: usize, acc: bool) -> Result<()> {
         let k = self.k;
         let key = || format!("{n}x{kk}");
         // decode and verify rows (up to 8): the silo's gemv, each output summed the same way whatever the rows (a verify
         // pass then equals one-row passes, as the engine's other decode kernels); prompt chunks: oneMKL
         if t <= 8 {
             let lk = self.loop_k()?;
-            // SAFETY: x [t, kk], w [n, kk], y [t, n] float32.
+            // SAFETY: x [t, kk] (rows ldx apart), w [n, kk], y [t, n] (rows ldy apart) float32.
             return self.op(role, key, 4 * (t * kk + n * kk + t * n), 2 * t * n * kk, || unsafe {
-                (lk.gemv)(self.raw(), t as i64, n as i64, kk as i64, x.fp(), kk as i64, w.fp(), y.fp(), n as i64, acc as c_int)
+                (lk.gemv)(self.raw(), t as i64, n as i64, kk as i64, x.fp(), ldx as i64, w.fp(), y.fp(), ldy as i64, acc as c_int)
             });
         }
-        // SAFETY: x [t, kk], w [n, kk], y [t, n] float32.
+        // SAFETY: as above.
         self.op(role, key, 4 * (t * kk + n * kk + t * n), 2 * t * n * kk, || unsafe {
-            (k.gemm)(self.raw(), t as i64, n as i64, kk as i64, x.fp(), kk as i64, w.fp(), y.fp(), n as i64, acc as c_int)
+            (k.gemm)(self.raw(), t as i64, n as i64, kk as i64, x.fp(), ldx as i64, w.fp(), y.fp(), ldy as i64, acc as c_int)
         })
     }
 
@@ -1779,16 +1785,33 @@ impl<'g> Qwen35<'g> {
         Ok(())
     }
 
-    /// Pass p's mixer before core layer i: x = x + dk x + g . (rms_norm(m_prev) A^T) B^T (looped.rs)
-    fn loop_mix(&self, lp: &crate::looped::Looped, p: usize, i: usize, mprev: &DevBuf, x: &DevBuf, t: usize) -> Result<()> {
+    /// A pass's mixers' first half, once for its 16 layers (they all read m_prev): all [t, layers x rank] = (m_prev /
+    /// rms(m_prev)) . mix_a_all^T, each layer's norm weight folded into its rows of mix_a_all (looped.rs)
+    fn loop_mix_pre(&self, lp: &crate::looped::Looped, mprev: &DevBuf, all: &DevBuf, t: usize) -> Result<()> {
+        let ne = self.g.n_embd;
+        let n = lp.mixers.len() * lp.rank;
+        let mark = self.arena().mark();
+        let u = self.arena().f32(t * ne)?;
+        // SAFETY: mprev and u [t, ne]; no weight.
+        self.op("rms norm", String::new, 8 * t * ne, 4 * t * ne, || unsafe {
+            (self.k.rms_norm)(self.raw(), mprev.fp(), std::ptr::null(), u.fp(), t as i64, ne as i64, 1e-5)
+        })?;
+        self.gemm32x("loop mix a", t, n, ne, &u, ne, &lp.mix_a_all, all, n, false)?;
+        self.arena().rewind(mark);
+        Ok(())
+    }
+
+    /// Pass p's mixer before core layer i: x = x + dk x + g . (rms_norm(m_prev) A^T) B^T, its first half from
+    /// `loop_mix_pre`'s `all` (looped.rs)
+    fn loop_mix(&self, lp: &crate::looped::Looped, p: usize, i: usize, all: &DevBuf, x: &DevBuf, t: usize) -> Result<()> {
         let (ne, r) = (self.g.n_embd, lp.rank);
+        let n = lp.mixers.len() * r;
         let lk = self.loop_k()?;
         let mark = self.arena().mark();
-        let (u, delta, tmp) = (self.arena().f32(t * ne)?, self.arena().f32(t * ne)?, self.arena().f32(t * r)?);
+        let delta = self.arena().f32(t * ne)?;
         let mx = &lp.mixers[i];
-        self.rms_eps(mprev, &mx.norm, &u, t, ne, 1e-5)?;
-        self.gemm32("loop mix a", t, r, ne, &u, &mx.a, &tmp, false)?;
-        self.gemm32("loop mix b", t, ne, r, &tmp, &mx.b, &delta, false)?;
+        let ai = all.view(i * r * 4, ((t - 1) * n + r) * 4)?;
+        self.gemm32x("loop mix b", t, ne, r, &ai, n, &mx.b, &delta, ne, false)?;
         let ps = &lp.passes[p - 1];
         // SAFETY: x and delta [t, ne], the gates [ne].
         self.op("loop mix", String::new, 4 * 4 * t * ne, 4 * t * ne, || unsafe {
@@ -1966,8 +1989,9 @@ impl<'g> Qwen35<'g> {
             Some(x) => x.schedule(g.layers),
             None => (0..g.layers).map(|l| (l, 0)).collect(),
         };
-        // looped: the anchor (the stream entering the core), the last pass's output m_{p-1}, pass 0's (LoopCD's "first")
-        let mut lbufs: Option<(DevBuf, DevBuf, Option<DevBuf>)> = None;
+        // looped: the anchor (the stream entering the core), the last pass's output m_{p-1}, pass 0's (LoopCD's "first"),
+        // the pass's mixers' first halves (`loop_mix_pre`)
+        let mut lbufs: Option<(DevBuf, DevBuf, Option<DevBuf>, DevBuf)> = None;
         // looped: the core's DeltaNet layers a pass (the extra passes' snapshots), this pass's so far
         let per_pass = lp.map_or(0, |x| (x.cs..x.ce).filter(|l| !g.full(*l)).count());
         let mut lj = 0;
@@ -2001,11 +2025,12 @@ impl<'g> Qwen35<'g> {
                         crate::looped::CdRef::First => Some(self.arena().f32(t * ne)?),
                         crate::looped::CdRef::Prev => None,
                     };
-                    lbufs = Some((a, self.arena().f32(t * ne)?, m0));
+                    lbufs = Some((a, self.arena().f32(t * ne)?, m0, self.arena().f32(t * lpx.mixers.len() * lpx.rank)?));
                 } else {
                     // pass p starts from the entry over the anchor and the last pass's output
-                    let (a, m, _) = lbufs.as_ref().ok_or_else(|| e("qwen35: a loop pass before the core"))?;
+                    let (a, m, _, all) = lbufs.as_ref().ok_or_else(|| e("qwen35: a loop pass before the core"))?;
                     m.copy_within(0, &x, 0, t * ne * 4)?;
+                    self.loop_mix_pre(lpx, m, all, t)?;
                     self.loop_entry(lpx, p, a, m, &x, t)?;
                     tap(&format!("loop{p}-entry"), &x)?;
                     lj = 0;
@@ -2013,11 +2038,11 @@ impl<'g> Qwen35<'g> {
             }
             let mark = self.arena().mark();
             if let (Some(lpx), true) = (lp, p > 0) {
-                let (_, m, _) = lbufs.as_ref().ok_or_else(|| e("qwen35: a loop pass before the core"))?;
-                self.loop_mix(lpx, p, l - lpx.cs, m, &x, t)?;
+                let (_, _, _, all) = lbufs.as_ref().ok_or_else(|| e("qwen35: a loop pass before the core"))?;
+                self.loop_mix(lpx, p, l - lpx.cs, all, &x, t)?;
             }
             let lr = lp.and_then(|lpx| lpx.loras(l, p));
-            self.phase(if ly.full.is_some() { "attention" } else { "deltanet" });
+            self.phase(match (p > 0, ly.full.is_some()) { (false, true) => "attention", (false, false) => "deltanet", (true, true) => "loop attention", (true, false) => "loop deltanet" });
             let hq8 = self.norm(&x, &ly.attn_norm, &h, t, g.n_embd)?;
             let out = match (st, &ly.full, &ly.linear) {
                 (LState::Full { k, v }, Some(a), _) => {
@@ -2039,7 +2064,7 @@ impl<'g> Qwen35<'g> {
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
             };
             self.add(&x, &out, t * g.n_embd)?;
-            self.phase("ffn");
+            self.phase(if p > 0 { "loop ffn" } else { "ffn" });
             let hq8 = self.norm(&x, &ly.post_norm, &h, t, g.n_embd)?;
             self.matmul("gate", &ly.gate, &h, hq8.as_ref(), t, &ffn_g)?;
             self.matmul("up", &ly.up, &h, hq8.as_ref(), t, &ffn_u)?;
@@ -2072,12 +2097,12 @@ impl<'g> Qwen35<'g> {
             }
             self.arena().rewind(mark);
             if let Some(lpx) = lp.filter(|lpx| l + 1 == lpx.ce) {
-                if let (0, Some((_, _, Some(m0)))) = (p, &lbufs) {
+                if let (0, Some((_, _, Some(m0), _))) = (p, &lbufs) {
                     m0.copy_within(0, &x, 0, t * ne * 4)?;
                 }
                 if p + 1 == lpx.passes() && lpx.omega != 0.0 {
                     // LoopCD-Hidden: the last pass's output pushed away from m_{T-2} (or pass 0's), its RMS kept
-                    let (_, m, m0) = lbufs.as_ref().ok_or_else(|| e("qwen35: LoopCD before the core"))?;
+                    let (_, m, m0, _) = lbufs.as_ref().ok_or_else(|| e("qwen35: LoopCD before the core"))?;
                     let r = m0.as_ref().unwrap_or(m);
                     let lk = self.loop_k()?;
                     // SAFETY: x and r [t, ne].

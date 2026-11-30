@@ -89,15 +89,18 @@ int ns_q35_loop_cd(ns_gpu* g, float* m, const float* ref, float omega, int64_t r
 int ns_q35_loop_gemv(ns_gpu* g, int64_t T, int64_t N, int64_t K, const float* x, int64_t ldx, const float* w, float* y, int64_t ldy, int acc) {
     NS_TRY
     if (T <= 0 || N <= 0) return 0;
-    if (K >= WG) {
-        // a work-group an output: its lanes stride K, then one reduction - the order fixed by K alone
-        g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (T * N) * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+    if (K >= 32) {
+        // a work-group an output: its lanes stride K, then one reduction - the group's size, so the order, fixed by K alone
+        // (1,024 lanes from 4,096 values: the down LoRA's 16 outputs of 17,408 were 16 groups of 256, 25 us at 47 GB/s;
+        // 32 lanes below 256: the mixer's 5,120 outputs of 128 were a lane each, 19 us)
+        const size_t wg = K >= 4096 ? 1024 : K >= 256 ? 256 : 32;
+        g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (T * N) * wg), sycl::range<1>(wg)), [=](sycl::nd_item<1> it) {
             const int64_t o = it.get_group(0), t = o / N, n = o % N;
-            const int tid = (int) it.get_local_id(0);
+            const int64_t tid = (int64_t) it.get_local_id(0);
             const float* xr = x + t * ldx;
             const float* wr = w + n * K;
             float s = 0.f;
-            for (int64_t i = tid; i < K; i += WG) s += xr[i] * wr[i];
+            for (int64_t i = tid; i < K; i += (int64_t) wg) s += xr[i] * wr[i];
             s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
             if (tid == 0) y[t * ldy + n] = acc ? y[t * ldy + n] + s : s;
         });
