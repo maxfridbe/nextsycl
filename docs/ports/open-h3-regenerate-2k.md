@@ -110,6 +110,74 @@ Per denoiser block ~12.6 s at 177k tokens; the streaming itself (block read + up
 (measured at 4k tokens: one call 46.5 s for 50 blocks), i.e. ~7% of a 2K step. The B70 is the faster card and was not
 measured.
 
+### Speed round (2026-11-29)
+
+The same 5.17 s draft (`h3_20260919_033855.mp4`, 1344x768, seed 7, up3, the fast decoder), `video job regen2k --here`
+from a build copy, each card under its `gpu_lock`; "before" is main b7050b7 run the same day, "after" this round's
+default path (LoRAs beside the blocks). Seconds:
+
+| Stage | B65 before | B65 after | B70 before | B70 after |
+|---|---|---|---|---|
+| draft read + VAE encode (224 tiles) | 98.9 | 51.6 | 59.5 | 36.4 |
+| LoRAs to host memory | 20.7 | 6.7 | 20.3 | 7.0 |
+| latent upscaler | 6.9 | 6.6 | 4.9 | 4.5 |
+| vision tower + text encoder (6,507 tokens) | 6.7 + 164.1 | 6.8 + 12.6 | 4.7 + 89.2 | 5.8 + 12.6 |
+| HyperFlow's time tables (26 GB read) | 35.3 | 7.4 | 34.5 | 8.2 |
+| denoiser, 3 steps of 177,417 tokens | 1892.4 (635, 630, 627) | 1741.9 (581, 581, 580) | 1265.4 (431, 419, 415) | 1136.1 (380, 378, 378) |
+| fast decoder (load + 124 frames + mp4) | 42.4 | 35.7 | 32.8 | 32.7 |
+| **whole job** | **2271.1** | **1873.0 (-17.5%)** | **1515.3** | **1248.0 (-17.6%)** |
+
+The job's line excludes ~35 s of container start in `--here`. With `regen_loras merge` (below): B65 1769.7 s (steps 545,
+543, 543: -5.5% more), B70 1156.5 s (steps 348, 347, 347: -7.3% more).
+
+**Where a 2K block's time goes** (`video job bench-blocks --tokens 177107 --mlp_rows 16384 --blocks 3 --loras
+<HyperFlow, LMS, IC>`, B65, a wait after each stage): attention 9.94 s (82%; NSD_PROFILE: the sage kernel 9.6-9.8 s,
+q/k quantization and copies 0.22-0.26 s, the output 0.05 s), the MLP 0.86 s, qkv 0.65 s, out 0.16 s, the rest 0.16 s;
+the same without the LoRAs: MLP 0.55, qkv 0.24, out 0.10 - the side products are 0.77 s a block (7%). The attention is
+SageAttention v1 (int8 q k^T, half P V) on ARK's kernel at ~90 TOPS: 4 S^2 W = 9.0e14 operations a block, the floor
+of a step (~490 s on the B65, ~320 s on the B70) unless the attention itself changes - full attention over the whole
+sequence is the release's (`infer/ref2va_ic/cp.py`: no windows, no masks, no reference cache); ARK's int8 P V scales
+P by 127 (every probability under 1/254 of the row's largest is zero: the HV15 port's finding), so it was not tried.
+
+What changed:
+- **the text encoder's attention** (164 -> 13 s): the shared `nsd_attention_causal` is a work-group a head and query,
+  one key at a time - fine for a short prompt, ~3 s a layer at the draft's 6,507 tokens. The H3 video silo now has
+  `ns_video_h3_silo_causal` (ARK's half prefill kernel, its causal form, 64 query / 8 key heads); a regen card's
+  device is made on the core queue (as MPEG-Diffusion's) so the silo's kernels reach its memory. Against the shared
+  kernel (the `encode` job, the draft's six pictures + its prompt, 6,450 tokens): context cosine 0.9999947, rel 3.3e-3
+  (the engine against ComfyUI was 0.99994).
+- **the encoder's norm + padding** (98.9 -> 51.6 s on the B65): of the encoder's ~90 s (NSD_PROFILE), the shared
+  GroupNorm + SiLU took 31 s (its statistics pass keeps 4 of 64 lanes busy at 128 channels) and the shared pad 27 s
+  (64-bit index divisions a value), the convolutions ~31 s. The silo's `norm_pad` writes the normalized values straight
+  into the padded volume (16-byte vectors, 32-bit indices, partial sums by part of a frame). Latents against the shared
+  path (`stop_after encode`, the same posterior draw): cosine 0.9999998, rel 6.7e-4.
+- **streaming beside the compute**: the next block's int8 matrices (read into a pinned copy) and its host LoRAs go to a
+  second card copy on the copy queue while a block runs (`Blocks::prefetch`, `LoraSet::prefetch`; +0.8 GB of card
+  memory). The synchronous path cost 0.35 s a block at 2K (0.77 s at 16k tokens, where the copy is not hidden).
+- **HyperFlow's tables** (35 -> 8 s): the 26 GB of projections were read by one thread at ~1.5 GB/s; now 8 readers,
+  one block ahead of the products (the same arithmetic). The tables are also kept in the process for the next clip of
+  the same files and points (a daemon's second clip reads nothing).
+- **LoRAs to host memory** (20 -> 7 s): 8 threads read and round the blocks.
+
+**Quality** (`reference/regen2k/compare.py`: every 4th frame, luma SSIM and PSNR; the latents): H3 is not
+bit-reproducible, so two runs of the unchanged code are the floor.
+
+| Pair | SSIM mean (min) | PSNR mean (min) | latents cosine |
+|---|---|---|---|
+| floor: base (B65) vs the 2026-11-17 run r5 | 0.9936 (0.9927) | 44.82 (44.12) | 0.999863 |
+| floor: base B70 vs base B65 | 0.9935 (0.9927) | 44.79 (44.10) | 0.999862 |
+| after (B65) vs base (B65) | 0.9935 (0.9927) | 44.81 (44.09) | 0.999862 |
+| after (B70) vs base (B70) | 0.9935 (0.9927) | 44.78 (44.08) | 0.999861 |
+| merge (B70) vs base (B70) | 0.9858 (0.9840) | 39.73 (38.93) | 0.994984 |
+
+The default path is within the floor. **`regen_loras merge`** (card setting `H3_REGEN_LORAS`, an opt-in, not the
+default): the three LoRAs are merged into each streamed block's int8 copy before it runs (delta B (A H) in the ConvRot
+basis by the shared linear, each row quantized again by the silo's `requant`), so there are no side products; it saves
+38 s a step on the B65 and 31 on the B70 (6-7%), but every merged row is rounded to int8 a second time: further from the reference than the
+floor (PSNR 39.7 dB), and slightly softer - the face crop's Laplacian variance at frames 12/64/116: 18.2/17.4/17.3
+against 19.0/17.9/17.8 (side) and 19.1/18.0/17.4 (base). Same shot, pose and mouth by eye
+(`~/src/regenspeed/look/crop_f_*.png`: base | side | merge).
+
 ## Looking at it
 
 Draft: our own H3 (minimax-h3 int8 FL2VA, 1344x768, 124 frames, 8 steps, seed 7; 232 s on the B70, 27.6 GB peak): a
@@ -266,7 +334,9 @@ block boundaries (regen1's latents: +19% over the rest with the H3 decoder, +31%
 
 (F frames, W windows, S steps a window.) The old figure was within 4% but carried the H3 decoder's ~1.1 s a frame; with
 the fast decoder the frame term is the encode (0.74-0.80 s a frame) and the decode with its load (0.29-0.34): 1.05. A
-window's text encoder, vision tower and upscaler are ~180 s, a step 625 s (the mean of 12). The running ETA's decode term
+window's text encoder, vision tower and upscaler were ~180 s, a step 625 s (the mean of 12). **After the 2026-11-29 speed
+round**: 50 + W (30 + 580 S) + 0.71 F - the 5.17 s draft 50 + 1,770 + 88 = 1,908 against 1,873 s measured + ~35 s of
+container start. The running ETA's decode term
 is now 0.3 s a frame (was 1.1), its text encoder 180 s a window.
 
 ## Use
@@ -283,9 +353,13 @@ panel has "Regenerate 2K".
 
 ## Open
 
-- Speed: the streamed blocks and host LoRAs cost about 45 s per step (~7%); double-buffered uploads from pinned memory,
-  or merging HyperFlow + LMS + IC into the int8 weights once (requantized), would remove most of it. The time tables
-  include the audio stream's timesteps, which no row uses (pinned silence): a few wasted points.
+- Speed (after the 2026-11-29 round): a step is ~82% the attention (SageAttention v1 at ~90 TOPS over 177k tokens),
+  which nothing else here moves; the LoRA side products are ~7% (`regen_loras merge` removes them at a measured
+  quality cost); the q/k/v LoRAs' B is zero-padded to qkv's whole width (2/3 of those products are zeros: a strided
+  add would save ~0.2 s a block); sage's q/k quantization (0.22 s a block, its key mean one work-item a channel over
+  177k rows) could be a silo kernel (~2%). The time tables include the audio stream's timesteps, which no row uses
+  (pinned silence): a few wasted points; they are kept in the process between clips, not on disk (a one-shot job reads
+  the 26 GB each time, ~8 s).
 - 1080p (computed at 1088 rows, centre 1080 kept) and up4 / hf8 are wired but were not run on the box.
 - Host memory: ~10 GiB of LoRAs + the text encoder's pinned copy (14 GiB) while a clip runs; the backplane gates VRAM,
   not host RAM (`ram_gib` on the card).
