@@ -10,8 +10,11 @@ says what it is, how it was checked and whether it pays.
 plugin's own code on the CPU to 3.5e-4 at the last layer, verify passes equal one-row decode, the prompt cache carries the
 extra passes. It does not pay here: T = 3 costs 35 % of pp and 38 % of tg (96 layers a token), the calibrated MTP head
 drafts worse than the GGUF MTP on our Q4_K_M target, and on a small greedy AIME / LiveCodeBench check the looped model did
-not think less (T = 3 +9 % tokens, T = 2 2x); it fixed the one problem stock got wrong. Cards `qwen3.8-27b-q4-looped` /
-`-q8-looped` exist, unregistered.
+not think less (T = 3 +9 % tokens, T = 2 2x); it fixed the one problem stock got wrong. Sampled as the authors measured
+(temperature 1.0, top-p 0.95, top-k 20, 32K, 2 seeds x 9 problems, B70) it was no better: 15 of 18 right against stock's
+16, thinking tokens +38-49 % on the problems all solve, up to 1.5x the decode time. The GPU probe shows the extra time is the
+extra layers' own weights; the adapter's launches were trimmed (43ba112: its products 3.27 -> 1.70 ms a token), and the CPU
+flame graphs show the host waiting on the GPU. Cards `qwen3.8-27b-q4-looped` / `-q8-looped` exist, unregistered.
 
 Sources read (the code, not the READMEs' prose): github.com/jasontitus/loopedqwen at 7c8cecc -
 `vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen3_5.py` (the serving forward pass, its per-pass caches),
