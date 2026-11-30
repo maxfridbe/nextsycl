@@ -96,6 +96,40 @@ pub fn z_image_rules(edit: bool, b: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Jeveration's request rules: one pass, 512 x 512 only; no negative prompt, guidance, steps other than 1, LoRAs,
+/// transparency or picture; text to image only
+pub fn jeveration_rules(edit: bool, b: &Value) -> Result<(), String> {
+    if edit {
+        return Err("Jeveration makes pictures from text only: no image.edit".into());
+    }
+    if !b["negative_prompt"].as_str().unwrap_or("").trim().is_empty() {
+        return Err("Jeveration takes no negative prompt: one forward pass, no guidance".into());
+    }
+    match &b["cfg"] {
+        Value::Null => {}
+        v if v.as_f64() == Some(0.0) || v.as_f64() == Some(1.0) => {}
+        v => return Err(format!("cfg {v}: Jeveration runs without guidance (leave cfg out, or 0 or 1)")),
+    }
+    if let Some(sz) = b["size"].as_str().filter(|s| *s != "auto") {
+        if sz != "512x512" {
+            return Err(format!("size {sz}: Jeveration draws 512x512 only"));
+        }
+    }
+    if !b["steps"].is_null() && b["steps"].as_u64() != Some(1) {
+        return Err(format!("steps {}: Jeveration is one forward pass (steps 1)", b["steps"]));
+    }
+    if b["loras"].as_array().is_some_and(|l| !l.is_empty()) {
+        return Err("loras: Jeveration takes none".into());
+    }
+    if b["rgba"] == true || b["transparent"] == true {
+        return Err("rgba: Jeveration makes opaque pictures".into());
+    }
+    if ["image", "init_image"].iter().any(|k| b[*k].as_str().is_some_and(|v| !v.is_empty())) {
+        return Err("image: Jeveration makes pictures from text only (no init picture)".into());
+    }
+    Ok(())
+}
+
 /// The steps an image model takes (image.info's steps): its default, and the only count a few-step model runs
 pub fn steps_of(m: &Value) -> Value {
     let own = m["env"]["NS_QI_SIGMAS"].as_str().map(|v| v.split(',').filter(|x| !x.trim().is_empty()).count());
@@ -205,6 +239,9 @@ impl Home {
         let m = all.iter().find(|x| x["id"] == id.as_str()).cloned().unwrap_or(Value::Null);
         if m["arch"] == "z-image" {
             z_image_rules(edit, b).map_err(bad)?;
+        }
+        if m["arch"] == "jeveration" {
+            jeveration_rules(edit, b).map_err(bad)?;
         }
         whole(b, "n", 1, 8)?;
         if let Some(f) = b["response_format"].as_str() {
@@ -401,6 +438,16 @@ mod tests {
         assert_eq!(size_multiple(&json!({"arch": "moss-image"})), 16);
     }
     use serde_json::json;
+
+    #[test]
+    fn jeveration_takes_one_pass_at_512() {
+        let ok = |b: serde_json::Value| super::jeveration_rules(false, &b);
+        assert!(ok(json!({"prompt": "p", "size": "512x512", "steps": 1, "cfg": 1})).is_ok());
+        for bad in [json!({"size": "1024x1024"}), json!({"steps": 8}), json!({"negative_prompt": "x"}), json!({"cfg": 4}), json!({"loras": [{"name": "a"}]}), json!({"rgba": true})] {
+            assert!(ok(bad).is_err());
+        }
+        assert!(super::jeveration_rules(true, &json!({"prompt": "p"})).is_err());
+    }
 
     #[test]
     fn z_image_turbo_takes_the_platforms_shape() {
