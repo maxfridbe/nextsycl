@@ -12,14 +12,20 @@
 //!   last row of each session: rmsnorm(x) w_out
 //! ```
 //!
-//! Every matrix is expanded to half once at load (12 GB for the 7B: the Q4_K_M file is 4 GB); the products are oneDNN's
-//! (a decode step is two rows - the conditional and the unconditional - against every weight).
+//! Two ways to run it. With the engine's silo (`kernels/image/janus/silo`, the default when built) the weights stay in
+//! the file's Q4_K / Q6_K blocks on the card (3.6 GB: q | k (| v) and gate | up fused where their types agree) and a
+//! pass goes through the silo's two-row products from Q8_1 activations, its fused norm + quantize, rotary + cache store
+//! and flash-decode attention, at most 8 rows a launch (a prompt in chunks of 8, layer by layer); the rotary is
+//! llama.cpp's NORM form on the file's rows as they are. Without it (or NS_SILO=0) every matrix is expanded to half
+//! once at load (12 GB for the 7B) and the products are oneDNN's.
 
 use std::sync::{Arc, Mutex};
 
 use nextsycl_core::{DevBuf, Error, Gpu, Result};
 use nextsycl_diffusion::kernels::{none, Dt, Nsd};
 use nextsycl_gguf::{GType, Gguf};
+
+use crate::ffi;
 
 fn e(x: impl std::fmt::Display) -> Error {
     Error(x.to_string())
@@ -88,6 +94,50 @@ struct Layer {
     down: DevBuf,
 }
 
+/// A matrix [rows, cols] in its stored blocks (ggml type `ty`)
+struct QMat {
+    buf: DevBuf,
+    ty: i32,
+    rows: usize,
+}
+
+/// A layer on the silo: q | k (| v when v is the same type) fused, v apart otherwise; gate | up fused
+struct QLayer {
+    attn_norm: DevBuf,
+    qkv: QMat,
+    v: Option<QMat>,
+    o: QMat,
+    ffn_norm: DevBuf,
+    gu: QMat,
+    down: QMat,
+}
+
+/// The weights: half for nsd, or the file's blocks for the silo
+enum Weights {
+    Half(Vec<Layer>),
+    Quant(Vec<QLayer>, &'static ffi::Silo),
+}
+
+/// The silo pass's work memory (at most CHUNK rows)
+struct Scratch {
+    /// q | k | v rows [CHUNK, nq + 2 nkv] float32
+    qkv: DevBuf,
+    /// v rows apart [CHUNK, nkv] (a layer whose v is another type)
+    v: DevBuf,
+    att: DevBuf,
+    gu: DevBuf,
+    /// a product's activations in the split Q8_1 layout
+    xs: DevBuf,
+    /// the attention's partial sums (grown to the largest context seen)
+    attn: Option<DevBuf>,
+}
+
+/// The rows a silo launch takes
+const CHUNK: usize = 8;
+
+/// A session's rows in a launch: (the session, its first row in the launch, rows, the first one's position)
+type Part = (usize, usize, usize, usize);
+
 /// A conversation's cache: per layer its keys and values, half [max_ctx][kv heads x head]
 pub struct Session {
     pub pos: usize,
@@ -99,7 +149,8 @@ pub struct Lm {
     pub g: Geometry,
     gpu: Arc<Gpu>,
     file: Gguf,
-    layers: Vec<Layer>,
+    weights: Weights,
+    scratch: Mutex<Option<Scratch>>,
     out_norm: DevBuf,
     /// every weight's size on the card, bytes
     pub bytes: u64,
@@ -133,6 +184,18 @@ impl Lm {
             b.write(0, &raw)?;
             Ok(b)
         };
+        if let Some(silo) = ffi::silo()? {
+            let fits = (0..g.layers).all(|l| {
+                ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"].iter().all(|p| {
+                    // SAFETY: arithmetic only.
+                    f.tensor(&format!("blk.{l}.{p}.weight")).is_some_and(|t| t.shape.len() == 2 && unsafe { (silo.supported)(t.ty.code() as i32, t.shape[1] as i64) } != 0)
+                })
+            });
+            if fits {
+                return Self::load_quant(f, g, nsd, silo, log);
+            }
+            log("janus-pro lm: a matrix of a type the silo's products do not take: expanding to half (nsd)".into());
+        }
         let half_bytes = |rows: usize, cols: usize| rows * cols * 2;
         let mut tmp = DevBuf::new(&gpu, 64 << 20)?;
         let mut bytes = 0u64;
@@ -187,7 +250,80 @@ impl Lm {
         let out_norm = norm("output_norm.weight")?;
         log(format!("janus-pro lm: {} layers of {ne} on {}, {:.2} GiB of half weights in {:.1} s", g.layers, gpu.name, bytes as f64 / (1u64 << 30) as f64,
                     t0.elapsed().as_secs_f64()));
-        Ok(Lm { g, gpu, file: f, layers, out_norm, bytes, work: Mutex::new(()) })
+        Ok(Lm { g, gpu, file: f, weights: Weights::Half(layers), scratch: Mutex::new(None), out_norm, bytes, work: Mutex::new(()) })
+    }
+
+    /// The weights in the file's blocks for the silo's products
+    fn load_quant(f: Gguf, g: Geometry, nsd: &Nsd, silo: &'static ffi::Silo, log: &mut dyn FnMut(String)) -> Result<Lm> {
+        let t0 = std::time::Instant::now();
+        let gpu = nsd.gpu.clone();
+        let ne = g.n_embd;
+        let tensor = |n: &str| f.tensor(n).ok_or_else(|| e(format!("{n} missing")));
+        let raw = |n: &str| -> Result<(Vec<u8>, GType, usize)> {
+            let t = tensor(n)?;
+            let mut v = vec![0u8; t.bytes as usize];
+            f.read_into(t, 0, &mut v).map_err(|x| e(x.0))?;
+            Ok((v, t.ty, t.shape[0] as usize))
+        };
+        let up = |v: &[u8]| -> Result<DevBuf> {
+            let b = DevBuf::new(&gpu, v.len())?;
+            b.write(0, v)?;
+            Ok(b)
+        };
+        let norm = |n: &str| -> Result<DevBuf> {
+            let (v, ty, _) = raw(n)?;
+            if ty != GType::F32 || v.len() != ne * 4 {
+                return Err(e(format!("{n}: {} (a float32 norm of {ne} expected)", ty.name())));
+            }
+            up(&v)
+        };
+        let mut bytes = 0u64;
+        // matrices of one type stacked by rows: one product for all
+        let mut fused = |names: &[String]| -> Result<QMat> {
+            let mut all = Vec::new();
+            let (mut ty0, mut rows) = (None, 0);
+            for n in names {
+                let (v, ty, r) = raw(n)?;
+                if ty0.is_some_and(|t| t != ty) {
+                    return Err(e(format!("{n}: fused with a matrix of another type")));
+                }
+                ty0 = Some(ty);
+                rows += r;
+                all.extend_from_slice(&v);
+            }
+            let ty = ty0.ok_or_else(|| e("no matrix"))?;
+            let all = repack(&all, ty)?;
+            bytes += all.len() as u64;
+            Ok(QMat { buf: up(&all)?, ty: ty.code() as i32, rows })
+        };
+        let mut layers = Vec::with_capacity(g.layers);
+        for l in 0..g.layers {
+            let n = |p: &str| format!("blk.{l}.{p}.weight");
+            let same_v = tensor(&n("attn_v"))?.ty == tensor(&n("attn_q"))?.ty && tensor(&n("attn_k"))?.ty == tensor(&n("attn_q"))?.ty;
+            let (qkv, v) = if same_v {
+                (fused(&[n("attn_q"), n("attn_k"), n("attn_v")])?, None)
+            } else {
+                (fused(&[n("attn_q"), n("attn_k")])?, Some(fused(&[n("attn_v")])?))
+            };
+            let o = fused(&[n("attn_output")])?;
+            let gu = fused(&[n("ffn_gate"), n("ffn_up")])?;
+            let down = fused(&[n("ffn_down")])?;
+            layers.push(QLayer { attn_norm: norm(&n("attn_norm"))?, qkv, v, o, ffn_norm: norm(&n("ffn_norm"))?, gu, down });
+        }
+        let out_norm = norm("output_norm.weight")?;
+        let (nq, nkv, nf) = (g.nq(), g.nkv(), g.n_ff);
+        // SAFETY: arithmetic only.
+        let xs = [ne, nq, nf].iter().map(|c| unsafe { (silo.q8_bytes)(*c as i64, CHUNK as i64) }).max().unwrap_or(0);
+        let scratch = Scratch { qkv: DevBuf::f32(&gpu, CHUNK * (nq + 2 * nkv))?, v: DevBuf::f32(&gpu, CHUNK * nkv)?, att: DevBuf::f32(&gpu, CHUNK * nq)?,
+                                gu: DevBuf::f32(&gpu, CHUNK * 2 * nf)?, xs: DevBuf::new(&gpu, xs)?, attn: None };
+        log(format!("janus-pro lm: {} layers of {ne} on {}, {:.2} GiB of Q4_K / Q6_K weights (the silo's products) in {:.1} s", g.layers, gpu.name,
+                    bytes as f64 / (1u64 << 30) as f64, t0.elapsed().as_secs_f64()));
+        Ok(Lm { g, gpu, file: f, weights: Weights::Quant(layers, silo), scratch: Mutex::new(Some(scratch)), out_norm, bytes, work: Mutex::new(()) })
+    }
+
+    /// Whether the silo runs the passes (the weights in their blocks)
+    pub fn on_silo(&self) -> bool {
+        matches!(self.weights, Weights::Quant(..))
     }
 
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
@@ -248,6 +384,10 @@ impl Lm {
                 return Err(e(format!("the session's context is full ({} + {r} of {})", s.pos, s.max_ctx)));
             }
         }
+        let layers = match &self.weights {
+            Weights::Quant(layers, silo) => return self.run_q(nsd, layers, silo, ss, rows, x, tap),
+            Weights::Half(layers) => layers,
+        };
         let gpu = &self.gpu;
         let w = nq + 2 * nkv;
         let h = DevBuf::new(gpu, t * ne * 2)?;
@@ -259,7 +399,7 @@ impl Lm {
         // the rotary tables of each session's rows (the same for every layer)
         let tables: Vec<DevBuf> = ss.iter().zip(rows).map(|(s, n)| DevBuf::from_f32(gpu, &self.rope_table(s.pos, *n))).collect::<Result<_>>()?;
         tap("inp_embd", x, t)?;
-        for (l, ly) in self.layers.iter().enumerate() {
+        for (l, ly) in layers.iter().enumerate() {
             nsd.rms_norm_mod(x.ptr(), Dt::F32, t, ne, ly.attn_norm.ptr(), g.eps, none(), none(), none(), h.ptr(), Dt::F16)?;
             nsd.linear(h.ptr(), Dt::F16, t, ne, ly.qkv.ptr(), w, none(), qkv.ptr(), Dt::F16)?;
             let mut r0 = 0;
@@ -287,21 +427,156 @@ impl Lm {
             nsd.gate_add(x.ptr(), Dt::F32, t, ne, o.ptr(), Dt::F16, none(), none())?;
             tap(&format!("l_out-{l}"), x, t)?;
         }
-        // the last row of each session
-        let last = DevBuf::f32(gpu, ss.len() * ne)?;
-        let mut r0 = 0;
-        for (i, n) in rows.iter().enumerate() {
-            last.copy_within(i * ne * 4, x, (r0 + n - 1) * ne * 4, ne * 4)?;
-            r0 += n;
+        self.finish(nsd, ss, rows, x, tap)
+    }
+
+    /// The last row of each session after the final norm (float32 [sessions, n_embd]); the sessions move on by their rows
+    fn finish(&self, nsd: &Nsd, ss: &mut [&mut Session], rows: &[usize], x: &DevBuf, tap: Tap) -> Result<DevBuf> {
+        let ne = self.g.n_embd;
+        let out = DevBuf::f32(&self.gpu, ss.len() * ne)?;
+        if rows.iter().all(|r| *r == 1) {
+            // a decode step: the rows are the last rows
+            nsd.rms_norm_mod(x.ptr(), Dt::F32, ss.len(), ne, self.out_norm.ptr(), self.g.eps, none(), none(), none(), out.ptr(), Dt::F32)?;
+        } else {
+            let last = DevBuf::f32(&self.gpu, ss.len() * ne)?;
+            let mut r0 = 0;
+            for (i, n) in rows.iter().enumerate() {
+                last.copy_within(i * ne * 4, x, (r0 + n - 1) * ne * 4, ne * 4)?;
+                r0 += n;
+            }
+            nsd.rms_norm_mod(last.ptr(), Dt::F32, ss.len(), ne, self.out_norm.ptr(), self.g.eps, none(), none(), none(), out.ptr(), Dt::F32)?;
+            nsd.wait()?;
         }
-        let out = DevBuf::f32(gpu, ss.len() * ne)?;
-        nsd.rms_norm_mod(last.ptr(), Dt::F32, ss.len(), ne, self.out_norm.ptr(), g.eps, none(), none(), none(), out.ptr(), Dt::F32)?;
-        nsd.wait()?;
         tap("result_norm", &out, ss.len())?;
         for (s, n) in ss.iter_mut().zip(rows) {
             s.pos += n;
         }
         Ok(out)
+    }
+
+    /// `run` on the silo: layer by layer, each layer over the rows in launches of at most CHUNK rows (in order, so a
+    /// chunk's attention sees the keys the chunks before it stored)
+    #[allow(clippy::too_many_arguments)]
+    fn run_q(&self, nsd: &Nsd, layers: &[QLayer], silo: &ffi::Silo, ss: &mut [&mut Session], rows: &[usize], x: &DevBuf, tap: Tap) -> Result<DevBuf> {
+        let g = &self.g;
+        let (ne, nf, nq, nkv, hd) = (g.n_embd, g.n_ff, g.nq(), g.nkv(), g.head);
+        let t: usize = rows.iter().sum();
+        let mut guard = self.scratch.lock().unwrap_or_else(|p| p.into_inner());
+        let sc = guard.as_mut().ok_or_else(|| e("the silo's work memory"))?;
+        // the chunks: (first row, rows, then per session in it (session, its first row in the chunk, rows, position))
+        let mut chunks: Vec<(usize, usize, Vec<Part>)> = Vec::new();
+        let mut c0 = 0;
+        while c0 < t {
+            let n = CHUNK.min(t - c0);
+            let mut parts = Vec::new();
+            let mut r0 = 0;
+            for (si, (s, rn)) in ss.iter().zip(rows).enumerate() {
+                let (a, b) = (r0.max(c0), (r0 + rn).min(c0 + n));
+                if a < b {
+                    parts.push((si, a - c0, b - a, s.pos + (a - r0)));
+                }
+                r0 += rn;
+            }
+            if parts.len() > 8 {
+                return Err(e("a chunk of more than 8 sessions"));
+            }
+            chunks.push((c0, n, parts));
+            c0 += n;
+        }
+        let cap = ss.iter().map(|s| s.max_ctx).max().unwrap_or(1);
+        // SAFETY: arithmetic only.
+        let need = unsafe { (silo.attn_scratch)(CHUNK as i64, g.heads as i64, hd as i64, cap as i64) } as usize;
+        if sc.attn.as_ref().is_none_or(|b| b.len < need * 4) {
+            sc.attn = Some(DevBuf::f32(&self.gpu, need)?);
+        }
+        let attn = sc.attn.as_ref().ok_or_else(|| e("the attention's scratch"))?;
+        let gp = self.gpu.raw();
+        let (xs, qkv, vb, att, gu) = (sc.xs.ptr(), sc.qkv.fp(), sc.v.fp(), sc.att.fp(), sc.gu.fp());
+        let ck = |rc, what: &str| ffi::check(rc, what);
+        for (l, ly) in layers.iter().enumerate() {
+            for (c0, n, parts) in &chunks {
+                let (c0, n) = (*c0, *n as i64);
+                let xr = x.fp().wrapping_add(c0 * ne);
+                let mut sl = ffi::Slots::default();
+                for (i, (si, r0, rn, p0)) in parts.iter().enumerate() {
+                    let (kc, vc) = &ss[*si].kv[l];
+                    sl.k[i] = kc.ptr();
+                    sl.v[i] = vc.ptr();
+                    sl.p0[i] = *p0 as i32;
+                    sl.n[i] = *rn as i32;
+                    sl.r0[i] = *r0 as i32;
+                }
+                sl.count = parts.len() as i32;
+                let qw = ly.qkv.rows as i64;
+                // SAFETY: the buffers hold the sizes named (the scratch CHUNK rows, x t rows, the caches max_ctx rows).
+                unsafe {
+                    ck((silo.rms_q8)(gp, xr, ly.attn_norm.fp(), xs, n, ne as i64, g.eps), "rms q8")?;
+                    ck((silo.mmvq)(gp, ly.qkv.ty, ly.qkv.buf.ptr(), xs, qkv, ne as i64, qw, n, 0), "qkv")?;
+                    let (vp, vstride) = match &ly.v {
+                        Some(v) => {
+                            ck((silo.mmvq)(gp, v.ty, v.buf.ptr(), xs, vb, ne as i64, v.rows as i64, n, 0), "v")?;
+                            (vb.cast_const(), nkv as i64)
+                        }
+                        None => (qkv.wrapping_add(nq + nkv).cast_const(), qw),
+                    };
+                    ck((silo.rope_kv)(gp, qkv, qw, qkv.wrapping_add(nq).cast_const(), qw, vp, vstride, n, g.heads as i64, g.heads_kv as i64, hd as i64, g.theta as f32, &sl), "rope kv")?;
+                    ck((silo.attn)(gp, qkv, qw, n, g.heads as i64, g.heads_kv as i64, hd as i64, cap as i64, &sl, att, attn.fp()), "attention")?;
+                    ck((silo.quantize)(gp, att, xs, nq as i64, n), "quantize")?;
+                    ck((silo.mmvq)(gp, ly.o.ty, ly.o.buf.ptr(), xs, xr, nq as i64, ne as i64, n, 1), "o")?;
+                    ck((silo.rms_q8)(gp, xr, ly.ffn_norm.fp(), xs, n, ne as i64, g.eps), "rms q8")?;
+                    ck((silo.mmvq)(gp, ly.gu.ty, ly.gu.buf.ptr(), xs, gu, ne as i64, 2 * nf as i64, n, 0), "gate up")?;
+                    ck((silo.swiglu_q8)(gp, gu, gu.wrapping_add(nf), 2 * nf as i64, xs, n, nf as i64), "swiglu")?;
+                    ck((silo.mmvq)(gp, ly.down.ty, ly.down.buf.ptr(), xs, xr, nf as i64, ne as i64, n, 1), "down")?;
+                }
+            }
+            tap(&format!("l_out-{l}"), x, t)?;
+        }
+        drop(guard);
+        self.finish(nsd, ss, rows, x, tap)
+    }
+}
+
+/// Q4_K's packed 6-bit scale and min of sub-block j (ggml's get_scale_min_k4)
+fn k4_scale_min(sc: &[u8], j: usize) -> (u8, u8) {
+    if j < 4 {
+        (sc[j] & 63, sc[j + 4] & 63)
+    } else {
+        ((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4), (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4))
+    }
+}
+
+/// A matrix's blocks (the file's layout, rows in order) regrouped as the silo's products read them (silo.h, mmvq): each
+/// field its own aligned array, Q4_K's scales unpacked
+pub(crate) fn repack(raw: &[u8], ty: GType) -> Result<Vec<u8>> {
+    match ty {
+        GType::Q4K => {
+            let nb = raw.len() / 144;
+            let mut out = vec![0u8; nb * 148];
+            let (qs, meta) = out.split_at_mut(nb * 128);
+            for (b, blk) in raw.chunks_exact(144).enumerate() {
+                qs[b * 128..(b + 1) * 128].copy_from_slice(&blk[16..]);
+                let m = &mut meta[b * 20..(b + 1) * 20];
+                m[..4].copy_from_slice(&blk[..4]);
+                for j in 0..8 {
+                    let (s, mn) = k4_scale_min(&blk[4..16], j);
+                    m[4 + (j / 2) * 4 + j % 2] = s;
+                    m[4 + (j / 2) * 4 + 2 + j % 2] = mn;
+                }
+            }
+            Ok(out)
+        }
+        GType::Q6K => {
+            let nb = raw.len() / 210;
+            let mut out = vec![0u8; nb * 210];
+            for (b, blk) in raw.chunks_exact(210).enumerate() {
+                out[b * 128..(b + 1) * 128].copy_from_slice(&blk[..128]);
+                out[nb * 128 + b * 64..nb * 128 + (b + 1) * 64].copy_from_slice(&blk[128..192]);
+                out[nb * 192 + b * 16..nb * 192 + (b + 1) * 16].copy_from_slice(&blk[192..208]);
+                out[nb * 208 + b * 2..nb * 208 + (b + 1) * 2].copy_from_slice(&blk[208..210]);
+            }
+            Ok(out)
+        }
+        t => Err(e(format!("{}: no repacked layout for the silo", t.name()))),
     }
 }
 

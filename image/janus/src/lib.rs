@@ -346,13 +346,22 @@ impl ImageEngine for Janus {
             out.push(Picture { width: px as u32, height: px as u32, channels: 3, data: rgb });
         }
         *self.last.lock().unwrap_or_else(|p| p.into_inner()) = t;
+        if std::env::var("NS_PROFILE").is_ok_and(|v| v == "gpu") {
+            if let Ok(Some(s)) = ffi::silo() {
+                let mut ms = 0f64;
+                // SAFETY: the engine's GPU; an out-pointer to a local.
+                ffi::check(unsafe { (s.profile_report)(self.gpu.raw(), &mut ms) }, "profile")?;
+                eprintln!("{ARCH}: the silo's kernels {ms:.1} ms of device time");
+            }
+        }
         eprintln!("{ARCH}: {n} picture(s) {w}x{h}, {} tokens each, cfg {cfg}, temperature {temp}: prefill {:.2} s, lm steps {:.2} s, head {:.2} s, vq decode {:.2} s, total {:.2} s, card in use {:.2} GiB (0: the driver does not say)",
                   side * side, t.prefill, t.lm, t.head, t.vq, t0.elapsed().as_secs_f64(), t.used as f64 / (1u64 << 30) as f64);
         Ok(out)
     }
 
     fn report(&self) -> Vec<String> {
-        vec![format!("{ARCH} in Rust and SYCL on {}: the 7B language model (Q4_K_M expanded to half, {:.1} GiB), the generation head and aligner in float32, LlamaGen's VQ-16 decoder in half",
+        let lm = if self.lm.on_silo() { "Q4_K_M blocks on the silo's two-row products" } else { "Q4_K_M expanded to half" };
+        vec![format!("{ARCH} in Rust and SYCL on {}: the 7B language model ({lm}, {:.1} GiB), the generation head and aligner in float32, LlamaGen's VQ-16 decoder in half",
                      self.gpu.name, self.lm.bytes as f64 / (1u64 << 30) as f64)]
     }
 }

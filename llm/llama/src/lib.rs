@@ -213,6 +213,25 @@ fn read_checkpoint(r: &mut dyn std::io::Read) -> std::io::Result<LCheckpoint> {
     Ok(LCheckpoint { pos, bufs, bytes })
 }
 
+/// The silo passes' work memory
+struct Scratch {
+    /// a product's activations in the split Q8_1 layout (DEC rows)
+    xs: DevBuf,
+    /// a prompt pass's rows in half (CHUNK rows)
+    xh: DevBuf,
+    /// the attention's partial sums (grown to the largest context seen)
+    attn: Option<DevBuf>,
+    /// a decode pass's rows (DEC of each): q, k, v, the attention, gate, up, the last rows normed, the logits
+    q: DevBuf,
+    kr: DevBuf,
+    vr: DevBuf,
+    att: DevBuf,
+    gt: DevBuf,
+    up: DevBuf,
+    nr: DevBuf,
+    logits: DevBuf,
+}
+
 /// The engine: the weights on its GPU
 pub struct Llama<'g> {
     pub g: Geometry,
@@ -222,9 +241,14 @@ pub struct Llama<'g> {
     embd: Tensor,
     out_norm: DevBuf,
     output: Mat,
-    /// a prompt pass's matrix expanded: float32 (the expansion), then half (the GEMM's operand)
-    w32: DevBuf,
+    /// a prompt pass's matrix expanded: float32 (the expansion; none with the silo, which expands to half), then half
+    /// (the GEMM's operand)
+    w32: Option<DevBuf>,
     w16: DevBuf,
+    /// the engine's silo (kernels/llm/llama/silo) when built and every matrix is a type its products take: decode
+    /// passes on its two-row products, prompt passes' weights expanded straight to half
+    silo: Option<&'static ffi::Silo>,
+    scratch: Mutex<Option<Scratch>>,
     bytes: u64,
     load_s: f64,
     work: Mutex<()>,
@@ -241,6 +265,14 @@ impl<'g> Llama<'g> {
         let k = ffi::api()?;
         let g = Geometry::read(f).map_err(e)?;
         let tensor = |n: &str| f.tensor(n).ok_or_else(|| e(format!("{n} missing")));
+        // the silo, when built and every matrix is a type its products take (they read the blocks repacked: `repack`)
+        let out_name = if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
+        let names: Vec<String> = (0..g.layers).flat_map(|l| ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"].map(|p| format!("blk.{l}.{p}.weight")))
+                                              .chain([out_name.to_string()]).collect();
+        let silo = ffi::silo()?.filter(|s| {
+            // SAFETY: arithmetic only.
+            names.iter().all(|n| f.tensor(n).is_some_and(|t| t.shape.len() == 2 && unsafe { (s.supported)(t.ty.code() as i32, t.shape[1] as i64) } != 0))
+        });
         let mut bytes = 0u64;
         let mut mat = |n: &str, rows: usize, cols: usize| -> Result<Mat> {
             let t = tensor(n)?;
@@ -253,6 +285,9 @@ impl<'g> Llama<'g> {
             }
             let mut raw = vec![0u8; t.bytes as usize];
             f.read_into(t, 0, &mut raw).map_err(|x| e(x.0))?;
+            if silo.is_some() {
+                raw = repack(&raw, t.ty)?;
+            }
             let buf = DevBuf::new(&gpu, raw.len())?;
             buf.write(0, &raw)?;
             bytes += raw.len() as u64;
@@ -287,14 +322,28 @@ impl<'g> Llama<'g> {
             });
         }
         let out_norm = norm("output_norm.weight")?;
-        let output = mat(if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, g.vocab, ne)?;
+        let output = mat(out_name, g.vocab, ne)?;
         let embd = tensor("token_embd.weight")?.clone();
         let biggest = (ne * nf).max(g.vocab * ne).max(nq * ne);
-        let w32 = DevBuf::f32(&gpu, ne * nf.max(nq))?;
+        let w32 = if silo.is_some() { None } else { Some(DevBuf::f32(&gpu, ne * nf.max(nq))?) };
         let w16 = DevBuf::new(&gpu, ne * nf.max(nq) * 2)?;
         let _ = biggest;
+        let scratch = match silo {
+            Some(s) => {
+                // SAFETY: arithmetic only.
+                let xs = [ne, nq, nf].iter().map(|c| unsafe { (s.q8_bytes)(*c as i64, DEC as i64) }).max().unwrap_or(0);
+                Some(Scratch { xs: DevBuf::new(&gpu, xs)?, xh: DevBuf::new(&gpu, CHUNK * nf.max(nq).max(ne) * 2)?, attn: None, q: DevBuf::f32(&gpu, DEC * nq)?,
+                               kr: DevBuf::f32(&gpu, DEC * nkv)?, vr: DevBuf::f32(&gpu, DEC * nkv)?, att: DevBuf::f32(&gpu, DEC * nq)?, gt: DevBuf::f32(&gpu, DEC * nf)?,
+                               up: DevBuf::f32(&gpu, DEC * nf)?, nr: DevBuf::f32(&gpu, DEC * ne)?, logits: DevBuf::f32(&gpu, DEC * g.vocab)? })
+            }
+            None => None,
+        };
+        if silo.is_some() {
+            log(format!("{ARCH}: the silo's products (decode) and half expansion (prompt)"));
+        }
         log(format!("{ARCH}: {} layers of {ne} on {}, {:.2} GiB of weights in {:.1} s", g.layers, gpu.name, bytes as f64 / (1u64 << 30) as f64, t0.elapsed().as_secs_f64()));
-        Ok(Llama { g, gpu, file: f, layers, embd, out_norm, output, w32, w16, bytes, load_s: t0.elapsed().as_secs_f64(), work: Mutex::new(()) })
+        Ok(Llama { g, gpu, file: f, layers, embd, out_norm, output, w32, w16, silo, scratch: Mutex::new(scratch), bytes, load_s: t0.elapsed().as_secs_f64(),
+                   work: Mutex::new(()) })
     }
 
     fn raw(&self) -> *mut std::ffi::c_void {
@@ -315,6 +364,16 @@ impl<'g> Llama<'g> {
     fn matmul(&self, w: &Mat, x: &DevBuf, xq: Option<&DevBuf>, t: usize, y: &DevBuf) -> Result<()> {
         let k = ffi::api()?;
         let (n, kk) = (w.rows as i64, w.cols as i64);
+        if let (true, Some(s)) = (t <= DEC, self.silo) {
+            // the silo's blocks are repacked: its own product (a prompt pass's head rows)
+            let guard = self.scratch.lock().unwrap_or_else(|p| p.into_inner());
+            let xs = &guard.as_ref().ok_or_else(|| e("the silo's work memory"))?.xs;
+            // SAFETY: x [t, cols] -> the split layout (t <= DEC rows fit); the repacked matrix; y [t, rows].
+            unsafe {
+                ffi::check((s.quantize)(self.raw(), x.fp(), xs.ptr(), kk, t as i64), "quantize")?;
+                return ffi::check((s.mmvq)(self.raw(), w.ty.code() as i32, w.buf.ptr(), xs.ptr(), y.fp(), kk, n, t as i64, 0), "product");
+            }
+        }
         if t <= DEC {
             let own;
             let q = match xq {
@@ -329,14 +388,30 @@ impl<'g> Llama<'g> {
         }
         // a prompt pass: the matrix to float32 (its type's own expansion) then half, x to half, the half GEMM
         let elems = w.rows * w.cols;
-        if elems * 4 > self.w32.len {
+        if elems * 2 > self.w16.len {
             return Err(e(format!("a {}x{} matrix past the expansion buffer", w.rows, w.cols)));
         }
+        if let Some(s) = self.silo {
+            // the silo: the blocks straight to half, x to half in the work memory - no float32 copy, no wait
+            let guard = self.scratch.lock().unwrap_or_else(|p| p.into_inner());
+            let xh = &guard.as_ref().ok_or_else(|| e("the silo's work memory"))?.xh;
+            if t * w.cols * 2 > xh.len {
+                return Err(e(format!("a prompt pass of {t} rows past the work memory")));
+            }
+            // SAFETY: the matrix's blocks -> rows x cols halfs; x [t, cols] -> half; y [t, rows] = xh . w16^T.
+            unsafe {
+                ffi::check((s.dequant_f16)(self.raw(), w.ty.code() as i32, w.buf.ptr(), elems as i64, self.w16.ptr().cast()), "dequant")?;
+                ffi::check((k.to_f16)(self.raw(), x.fp(), xh.ptr().cast(), (t * w.cols) as i64), "to half")?;
+                ffi::check((k.gemm_f16)(self.raw(), t as i64, n, kk, xh.ptr().cast(), kk, self.w16.ptr().cast(), y.fp(), n, 0), "gemm")?;
+            }
+            return Ok(());
+        }
+        let w32 = self.w32.as_ref().ok_or_else(|| e("the expansion buffer"))?;
         let xh = DevBuf::new(&self.gpu, t * w.cols * 2)?;
         // SAFETY: the matrix's blocks -> rows x cols floats -> halfs; x [t, cols] -> half; y [t, rows] = xh . w16^T.
         unsafe {
-            ffi::check((k.dequant)(self.raw(), w.ty.code() as i32, w.buf.ptr(), elems, self.w32.fp()), "dequant")?;
-            ffi::check((k.to_f16)(self.raw(), self.w32.fp(), self.w16.ptr().cast(), elems as i64), "to half")?;
+            ffi::check((k.dequant)(self.raw(), w.ty.code() as i32, w.buf.ptr(), elems, w32.fp()), "dequant")?;
+            ffi::check((k.to_f16)(self.raw(), w32.fp(), self.w16.ptr().cast(), elems as i64), "to half")?;
             ffi::check((k.to_f16)(self.raw(), x.fp(), xh.ptr().cast(), (t * w.cols) as i64), "to half")?;
             ffi::check((k.gemm_f16)(self.raw(), t as i64, n, kk, xh.ptr().cast(), kk, self.w16.ptr().cast(), y.fp(), n, 0), "gemm")?;
         }
@@ -379,6 +454,9 @@ impl<'g> Llama<'g> {
         }
         if s.pos + t > s.max_ctx {
             return Err(e(format!("the context is full ({} + {t} of {})", s.pos, s.max_ctx)));
+        }
+        if let (true, Some(silo)) = (t <= DEC, self.silo) {
+            return self.pass_q(silo, s, tokens, n_out, tap);
         }
         let (ne, nf, nq, nkv) = (g.n_embd, g.n_ff, g.heads * g.head, g.heads_kv * g.head);
         let gpu = &self.gpu;
@@ -433,6 +511,78 @@ impl<'g> Llama<'g> {
         let logits = DevBuf::f32(gpu, n_out * g.vocab)?;
         self.matmul(&self.output, &nr, None, n_out, &logits)?;
         gpu.sync()?;
+        tap("result_output", &logits)?;
+        let all = logits.to_f32()?;
+        s.pos += t;
+        Ok(all.chunks(g.vocab).map(|c| c.to_vec()).collect())
+    }
+
+    /// A decode pass (at most DEC rows) on the silo: the norm + quantize, the two-row products from the stored blocks
+    /// (the residual adds folded into the o and down products), rotary + cache store, flash-decode attention, SwiGLU +
+    /// quantize; the head the same product
+    fn pass_q(&self, silo: &ffi::Silo, s: &mut LSession, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let g = &self.g;
+        let t = tokens.len();
+        let (ne, nf, nq, nkv) = (g.n_embd, g.n_ff, g.heads * g.head, g.heads_kv * g.head);
+        let x = self.embed(tokens)?;
+        tap("inp_embd", &x)?;
+        let mut guard = self.scratch.lock().unwrap_or_else(|p| p.into_inner());
+        let sc = guard.as_mut().ok_or_else(|| e("the silo's work memory"))?;
+        // SAFETY: arithmetic only.
+        let need = unsafe { (silo.attn_scratch)(DEC as i64, g.heads as i64, g.head as i64, s.max_ctx as i64) } as usize;
+        if sc.attn.as_ref().is_none_or(|b| b.len < need * 4) {
+            sc.attn = Some(DevBuf::f32(&self.gpu, need)?);
+        }
+        let attn = sc.attn.as_ref().ok_or_else(|| e("the attention's scratch"))?.fp();
+        let gp = self.raw();
+        let (xs, q, kr, vr, att, gt, up) = (sc.xs.ptr(), sc.q.fp(), sc.kr.fp(), sc.vr.fp(), sc.att.fp(), sc.gt.fp(), sc.up.fp());
+        let tt = t as i64;
+        let ck = |rc, what: &str| ffi::check(rc, what);
+        let mm = |m: &Mat, y: *mut f32, acc: i32| -> Result<()> {
+            // SAFETY: the matrix's blocks, the activations of t rows in xs, y [t, rows].
+            ck(unsafe { (silo.mmvq)(gp, m.ty.code() as i32, m.buf.ptr(), xs, y, m.cols as i64, m.rows as i64, tt, acc) }, "product")
+        };
+        for (l, ly) in self.layers.iter().enumerate() {
+            let (kc, vc) = &s.kv[l];
+            let mut sl = ffi::Slots::default();
+            sl.k[0] = kc.ptr();
+            sl.v[0] = vc.ptr();
+            sl.p0[0] = s.pos as i32;
+            sl.n[0] = t as i32;
+            sl.count = 1;
+            // SAFETY: the buffers hold DEC rows (t <= DEC), the caches max_ctx rows.
+            unsafe {
+                ck((silo.rms_q8)(gp, x.fp(), ly.attn_norm.fp(), xs, tt, ne as i64, g.eps), "rms q8")?;
+                mm(&ly.q, q, 0)?;
+                mm(&ly.k, kr, 0)?;
+                mm(&ly.v, vr, 0)?;
+                ck((silo.rope_kv)(gp, q, nq as i64, kr, nkv as i64, vr, nkv as i64, tt, g.heads as i64, g.heads_kv as i64, g.head as i64, g.theta, &sl), "rope kv")?;
+                ck((silo.attn)(gp, q, nq as i64, tt, g.heads as i64, g.heads_kv as i64, g.head as i64, s.max_ctx as i64, &sl, att, attn), "attention")?;
+                ck((silo.quantize)(gp, att, xs, nq as i64, tt), "quantize")?;
+                mm(&ly.o, x.fp(), 1)?;
+                ck((silo.rms_q8)(gp, x.fp(), ly.ffn_norm.fp(), xs, tt, ne as i64, g.eps), "rms q8")?;
+                mm(&ly.gate, gt, 0)?;
+                mm(&ly.up, up, 0)?;
+                ck((silo.swiglu_q8)(gp, gt, up, nf as i64, xs, tt, nf as i64), "swiglu")?;
+                mm(&ly.down, x.fp(), 1)?;
+            }
+            if l + 1 == g.layers && n_out < t {
+                let tail = x.view((t - n_out) * ne * 4, n_out * ne * 4)?;
+                tap(&format!("l_out-{l}"), &tail)?;
+            } else {
+                tap(&format!("l_out-{l}"), &x)?;
+            }
+        }
+        let last = x.view((t - n_out) * ne * 4, n_out * ne * 4)?;
+        let nr = sc.nr.view(0, n_out * ne * 4)?;
+        self.rms(&last, &self.out_norm, &nr, n_out)?;
+        tap("result_norm", &nr)?;
+        let logits = sc.logits.view(0, n_out * g.vocab * 4)?;
+        // SAFETY: n_out rows of n_embd -> the split layout; the head [vocab, n_embd] in its blocks.
+        unsafe {
+            ck((silo.quantize)(gp, nr.fp(), xs, ne as i64, n_out as i64), "quantize")?;
+            ck((silo.mmvq)(gp, self.output.ty.code() as i32, self.output.buf.ptr(), xs, logits.fp(), ne as i64, g.vocab as i64, n_out as i64, 0), "head")?;
+        }
         tap("result_output", &logits)?;
         let all = logits.to_f32()?;
         s.pos += t;
@@ -605,9 +755,79 @@ impl Engine for Llama<'_> {
     }
 }
 
+/// Q4_K's packed 6-bit scale and min of sub-block j (ggml's get_scale_min_k4)
+fn k4_scale_min(sc: &[u8], j: usize) -> (u8, u8) {
+    if j < 4 {
+        (sc[j] & 63, sc[j + 4] & 63)
+    } else {
+        ((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4), (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4))
+    }
+}
+
+/// A matrix's blocks (the file's layout, rows in order) regrouped as the silo's products read them
+/// (kernels/llm/llama/silo/silo.h, mmvq): each field its own aligned array, Q4_K's scales unpacked
+fn repack(raw: &[u8], ty: GType) -> Result<Vec<u8>> {
+    match ty {
+        GType::Q4K => {
+            let nb = raw.len() / 144;
+            let mut out = vec![0u8; nb * 148];
+            let (qs, meta) = out.split_at_mut(nb * 128);
+            for (b, blk) in raw.chunks_exact(144).enumerate() {
+                qs[b * 128..(b + 1) * 128].copy_from_slice(&blk[16..]);
+                let m = &mut meta[b * 20..(b + 1) * 20];
+                m[..4].copy_from_slice(&blk[..4]);
+                for j in 0..8 {
+                    let (s, mn) = k4_scale_min(&blk[4..16], j);
+                    m[4 + (j / 2) * 4 + j % 2] = s;
+                    m[4 + (j / 2) * 4 + 2 + j % 2] = mn;
+                }
+            }
+            Ok(out)
+        }
+        GType::Q6K => {
+            let nb = raw.len() / 210;
+            let mut out = vec![0u8; nb * 210];
+            for (b, blk) in raw.chunks_exact(210).enumerate() {
+                out[b * 128..(b + 1) * 128].copy_from_slice(&blk[..128]);
+                out[nb * 128 + b * 64..nb * 128 + (b + 1) * 64].copy_from_slice(&blk[128..192]);
+                out[nb * 192 + b * 16..nb * 192 + (b + 1) * 16].copy_from_slice(&blk[192..208]);
+                out[nb * 208 + b * 2..nb * 208 + (b + 1) * 2].copy_from_slice(&blk[208..210]);
+            }
+            Ok(out)
+        }
+        t => Err(e(format!("{}: no repacked layout for the silo", t.name()))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repacked_blocks_keep_every_field() {
+        // one Q4_K block: d | dmin, 12 scale bytes, 128 quant bytes
+        let mut b = vec![0u8; 144];
+        b[..4].copy_from_slice(&[1, 2, 3, 4]);
+        b[4..16].copy_from_slice(&[0x41, 0x82, 0xc3, 0x04, 0x45, 0x86, 0xc7, 0x08, 0x9a, 0xbc, 0xde, 0xf0]);
+        for (i, q) in b[16..].iter_mut().enumerate() {
+            *q = i as u8;
+        }
+        let r = repack(&b, GType::Q4K).unwrap();
+        assert_eq!(r.len(), 148);
+        assert_eq!(&r[..128], &b[16..]);
+        assert_eq!(&r[128..132], &[1, 2, 3, 4]);
+        // sub-blocks 0..3: the low 6 bits; 4..7: the nibbles of bytes 8..11 and the top bits of 0..7
+        let want: Vec<(u8, u8)> = (0..8).map(|j| k4_scale_min(&b[4..16], j)).collect();
+        assert_eq!(want[0], (0x01, 0x05));
+        assert_eq!(want[4], (0x0a | (1 << 4), 0x09 | (1 << 4)));
+        for (j, (s, m)) in want.iter().enumerate() {
+            assert_eq!((r[132 + (j / 2) * 4 + j % 2], r[132 + (j / 2) * 4 + 2 + j % 2]), (*s, *m));
+        }
+        // two Q6_K blocks: their fields grouped
+        let q6: Vec<u8> = (0..420).map(|i| (i % 251) as u8).collect();
+        let r = repack(&q6, GType::Q6K).unwrap();
+        assert_eq!((&r[128..256], &r[256 + 64..256 + 128], &r[384 + 16..384 + 32], &r[416 + 2..420]), (&q6[210..338], &q6[338..402], &q6[402..418], &q6[418..420]));
+    }
 
     #[test]
     fn a_checkpoint_round_trips() {
