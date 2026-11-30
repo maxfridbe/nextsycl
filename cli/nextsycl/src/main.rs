@@ -24,7 +24,7 @@ mod video;
 mod service;
 mod served;
 
-use nextsycl_llm::sampling::{dist, sample, Rng};
+use nextsycl_llm::sampling::{dist_top_k, sample_top_k, Rng};
 use nextsycl_models::{config, registry as models};
 use nextsycl_serve::{cache, http, serve};
 
@@ -100,7 +100,7 @@ language models (nextsycl llm ...; the names without `llm` still work):
                  [--cache-dir DIR [--cache-disk-gib G (32)] [--cache-ttl-hours H (24)]]
                                 the server itself (what start runs in its container)
   nextsycl llm generate <model.gguf> --prompt TEXT | --prompt-file PATH | --ids FILE [--ignore-eos] [--ctx N]
-                 [--effort low|medium|high|max] [--max N] [--temp T] [--top-p P] [--seed S] [--gpu N[,M]] [--no-mtp]
+                 [--effort low|medium|high|max] [--max N] [--temp T] [--top-p P] [--top-k K] [--seed S] [--gpu N[,M]] [--no-mtp]
                  [--image PATH ...]  pictures before the prompt (a vision model's)
                  [--logits-out PATH]  the prompt's last logits as float32 (a check against a reference)
                  [--score FILE [--score-max N (256)] [--dump OUT | --ref OUT]]  FILE's tokens teacher-forced after the
@@ -557,14 +557,16 @@ pub(crate) struct TempSampler<'a> {
     pub rng: &'a mut Rng,
     /// draws on the GPU (Sampler::device) from this seed
     pub seed: u64,
+    /// the likeliest tokens drawn from (256: all `dist` keeps; fewer - `generate --top-k` - draws on the host)
+    pub top_k: usize,
 }
 
 impl nextsycl_llm::Sampler for TempSampler<'_> {
     fn sample(&mut self, logits: &[f32]) -> u32 {
-        sample(logits, self.temp, self.top_p, self.rng)
+        sample_top_k(logits, self.temp, self.top_p, self.top_k, self.rng)
     }
     fn dist(&mut self, logits: &[f32]) -> Option<Vec<(u32, f32)>> {
-        dist(logits, self.temp, self.top_p)
+        dist_top_k(logits, self.temp, self.top_p, self.top_k)
     }
     fn uniform(&mut self) -> f32 {
         self.rng.next_f32()
@@ -573,7 +575,7 @@ impl nextsycl_llm::Sampler for TempSampler<'_> {
         self.temp <= 0.0
     }
     fn device(&self) -> Option<nextsycl_llm::DeviceSampling> {
-        (self.temp > 0.0).then_some(nextsycl_llm::DeviceSampling { temperature: self.temp, top_p: self.top_p, seed: self.seed })
+        (self.temp > 0.0 && self.top_k >= 256).then_some(nextsycl_llm::DeviceSampling { temperature: self.temp, top_p: self.top_p, seed: self.seed })
     }
 }
 
@@ -758,7 +760,9 @@ fn generate(args: &[String]) -> Result<(), String> {
     let seed: u64 = opt("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
     // the host's draws from the seed too (they were the same for every seed)
     let mut rng = Rng((0x9E3779B97F4A7C15u64 ^ seed.wrapping_mul(0xBF58476D1CE4E5B9)) | 1);
-    let mut draw = TempSampler { temp, top_p, rng: &mut rng, seed };
+    // --top-k K: the K likeliest only (Qwen3.8's thinking settings: temperature 1.0, top-p 0.95, top-k 20), drawn on the host
+    let top_k: usize = opt("--top-k").and_then(|v| v.parse().ok()).unwrap_or(256);
+    let mut draw = TempSampler { temp, top_p, rng: &mut rng, seed, top_k };
     let mut dec = eng.decoder(logits, mtp);
     dec.set_context(&ids);
     let mut pending: Vec<u8> = Vec::new();

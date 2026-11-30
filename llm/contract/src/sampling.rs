@@ -15,6 +15,12 @@ impl Rng {
 /// The distribution sampling draws from: softmax(logits / temp) over the 256 likeliest, restricted to the smallest set
 /// of top tokens holding top_p, normalized. None at temperature 0 (greedy).
 pub fn dist(logits: &[f32], temp: f32, top_p: f32) -> Option<Vec<(u32, f32)>> {
+    dist_top_k(logits, temp, top_p, 256)
+}
+
+/// `dist` over the `top_k` likeliest (at most 256) instead of 256: Qwen's recommended sampling (top_k 20) - the softmax and
+/// top-p over those, as transformers applies top-k before top-p
+pub fn dist_top_k(logits: &[f32], temp: f32, top_p: f32, top_k: usize) -> Option<Vec<(u32, f32)>> {
     if temp <= 0.0 {
         return None;
     }
@@ -23,7 +29,7 @@ pub fn dist(logits: &[f32], temp: f32, top_p: f32) -> Option<Vec<(u32, f32)>> {
     // 20.6 tok/s vs greedy's 23.1)
     let by = |a: &usize, b: &usize| logits[*b].total_cmp(&logits[*a]).then(a.cmp(b));
     let mut idx: Vec<usize> = (0..logits.len()).collect();
-    let k = 256.min(idx.len());
+    let k = top_k.clamp(1, 256).min(idx.len());
     if k < idx.len() {
         idx.select_nth_unstable_by(k - 1, by);
         idx.truncate(k);
@@ -52,7 +58,12 @@ pub fn dist(logits: &[f32], temp: f32, top_p: f32) -> Option<Vec<(u32, f32)>> {
 
 /// Greedy at temperature 0; else a token drawn from `dist`.
 pub fn sample(logits: &[f32], temp: f32, top_p: f32, rng: &mut Rng) -> u32 {
-    match dist(logits, temp, top_p) {
+    sample_top_k(logits, temp, top_p, 256, rng)
+}
+
+/// `sample` from `dist_top_k`
+pub fn sample_top_k(logits: &[f32], temp: f32, top_p: f32, top_k: usize, rng: &mut Rng) -> u32 {
+    match dist_top_k(logits, temp, top_p, top_k) {
         None => logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32),
         Some(p) => {
             let mut r = rng.next_f32();
@@ -67,3 +78,20 @@ pub fn sample(logits: &[f32], temp: f32, top_p: f32, rng: &mut Rng) -> u32 {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_k_keeps_the_likeliest_only() {
+        let logits: Vec<f32> = (0..100).map(|i| i as f32 * 0.1).collect();
+        let p = dist_top_k(&logits, 1.0, 1.0, 20).unwrap();
+        assert_eq!(p.len(), 20);
+        assert_eq!(p[0].0, 99);
+        assert!((p.iter().map(|x| x.1).sum::<f32>() - 1.0).abs() < 1e-5);
+        // 256 is the plain distribution
+        assert_eq!(dist_top_k(&logits, 1.0, 0.9, 256), dist(&logits, 1.0, 0.9));
+        assert_eq!(dist_top_k(&logits, 0.0, 0.9, 20), None);
+    }
+}
