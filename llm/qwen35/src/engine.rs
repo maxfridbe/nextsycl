@@ -3497,5 +3497,7 @@ fn load_mtp_cal(p: &std::path::Path, g: &Geometry, gpu: &Arc<Gpu>, _k: &ffi::Api
     }
     *loaded += bytes;
     let chain_own = std::env::var("NS_Q35_MTP_CHAIN").is_ok_and(|v| v == "own");
-    Ok(Mtp { eh_e, eh_h, enorm, hnorm, head_norm, attn_norm, post_norm, attn, gate, up, down, output: None, src: None, prenorm: true, chain_own })
+    // NS_Q35_MTP_INPUT=normed (a check): the hidden state after the output norm, as the GGUF MTP reads it
+    let prenorm = std::env::var("NS_Q35_MTP_INPUT").map_or(true, |v| v != "normed");
+    Ok(Mtp { eh_e, eh_h, enorm, hnorm, head_norm, attn_norm, post_norm, attn, gate, up, down, output: None, src: None, prenorm, chain_own })
 }
