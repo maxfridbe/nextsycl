@@ -1,0 +1,12 @@
+[package]
+name = "nextsycl-llm-llama"
+description = "llama-architecture models (llama.cpp's `llama`: DeepSeek-LLM / Janus-Pro's language model ...): their model description and engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-llm.workspace = true
+nextsycl-tok.workspace = true

@@ -124,11 +124,22 @@ pub fn run(e: &Janus, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)) 
                     let mut mine = b.to_f32()?;
                     mine.truncate(rows * (b.len / 4 / rows.max(1)));
                     let _ = n;
+                    // llama.cpp keeps only the output row in the last layer
+                    if theirs.len() < mine.len() && mine.len() % theirs.len() == 0 {
+                        mine = mine[mine.len() - theirs.len()..].to_vec();
+                    }
                     show(&format!("lm {name}"), &mine, &theirs, &mut worst);
                     Ok(())
                 };
                 let h = e.lm.run(&e.nsd, &mut [&mut s], &[total], &x, &mut tap)?;
-                let _ = h;
+                // the head on our last row against the head on llama.cpp's (head_logits row 0: the reference ran on it)
+                if let Ok(want) = npy_f32(&dir.join("head_logits.npy")) {
+                    let ours = e.head(&h, 1)?;
+                    let w = &want[..ours.len()];
+                    let arg = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(0);
+                    let (cos, rel, _) = compare(&ours, w);
+                    println!("lm -> head logits        cos {cos:.6}  rel {rel:.2e}  top-1 {} vs {}: {}", arg(&ours), arg(w), if arg(&ours) == arg(w) { "same" } else { "DIFFERENT" });
+                }
                 let _ = lm::quiet;
             }
             "head" => {
@@ -180,6 +191,8 @@ pub fn run(e: &Janus, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)) 
                 let req = ImageRequest { prompt: prompt.trim().to_string(), seed: 1, n: 1, ..Default::default() };
                 let pics = e.generate(&req, &mut |_| Ok(()))?;
                 pics[0].write_png(&dir.join("ours_full.png"), &[]).map_err(Error)?;
+                let codes = e.codes.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+                std::fs::write(dir.join("ours_codes.txt"), codes).map_err(|x| Error(x.to_string()))?;
                 let t = e.times();
                 println!("full                     prefill {:.2} s, lm steps {:.2} s, head {:.2} s, vq {:.2} s; picture {}", t.prefill, t.lm, t.head, t.vq,
                          dir.join("ours_full.png").display());

@@ -104,6 +104,8 @@ pub struct Janus {
     load_s: f64,
     busy: Mutex<()>,
     last: Mutex<Times>,
+    /// the last picture's codes (a check saves them for the reference)
+    pub(crate) codes: Mutex<Vec<u32>>,
 }
 
 /// xorshift64* from a seed (splitmix64'd so near seeds differ)
@@ -164,7 +166,7 @@ impl Janus {
         }
         log(format!("janus-pro: generation head, aligner table ({codes} codes) and VQ decoder ({:.0} MB) on {} in {:.1} s", vq.bytes as f64 / 1e6, gpu.name,
                     t0.elapsed().as_secs_f64()));
-        Ok(Janus { lm, tok, nsd, gpu, table, head1, head2, vq, load_s: t0.elapsed().as_secs_f64(), busy: Mutex::new(()), last: Mutex::new(Times::default()) })
+        Ok(Janus { lm, tok, nsd, gpu, table, head1, head2, vq, load_s: t0.elapsed().as_secs_f64(), busy: Mutex::new(()), last: Mutex::new(Times::default()), codes: Mutex::new(Vec::new()) })
     }
 
     /// The generation head over rows h [n][n_embd] on the GPU: logits [n][codes] on the host
@@ -332,6 +334,7 @@ impl ImageEngine for Janus {
             let grid = self.tokens(prompt, side, cfg, temp, req.seed.wrapping_add(p as u64), &mut t, &mut |row| {
                 progress(Step { picture: p, at: (row * side) as u32, of, seconds: t0.elapsed().as_secs_f64() })
             }).map_err(tag)?;
+            *self.codes.lock().unwrap_or_else(|p| p.into_inner()) = grid.clone();
             let t3 = Instant::now();
             let (rgb, px) = self.vq.decode(&self.nsd, &grid, side).map_err(tag)?;
             t.vq += t3.elapsed().as_secs_f64();
