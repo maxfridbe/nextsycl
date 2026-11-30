@@ -75,6 +75,8 @@ pub struct Kernels {
     pub norm_pad_scratch: unsafe extern "C" fn(i64, i64, i64) -> i64,
     pub norm_pad: unsafe extern "C" fn(*mut c_void, *const c_void, i64, i64, i64, i64, i64, *const f32, *const f32, f32, *mut f32, i64, i64, i64, i64, i64,
                                        i64, *mut c_void) -> c_int,
+    /// LoRAs merged into a streamed int8 block matrix (dit.rs `merge`)
+    pub requant: unsafe extern "C" fn(*mut c_void, *mut i8, *mut f32, *const c_void, i64, i64) -> c_int,
 }
 
 static KERNELS: OnceLock<Kernels> = OnceLock::new();

@@ -472,6 +472,9 @@ pub struct Denoiser<'a> {
     pub pure_noise: bool,
     /// DWD (pi-H3): the call at this noise level keeps the video rows' final hidden states and their timestep's curve point
     pub dwd: Option<DwdCapture>,
+    /// the buffer `Blocks::merge` builds each matrix's LoRA delta in (`merge_loras`): `lora` in the merge form goes into
+    /// the streamed blocks' weights rather than beside them
+    merge_delta: Option<Tensor>,
 }
 
 /// What a DWD head decodes: the video rows' hidden states after the last block at the last step, float32 [video rows,
@@ -633,7 +636,17 @@ impl<'a> Denoiser<'a> {
             base_lora: None,
             pure_noise: false,
             dwd: None,
+            merge_delta: None,
         })
+    }
+
+    /// LoRAs merged into the streamed blocks (`LoraSet::to_merge_form`, then `lora`): the delta buffer, as large as the
+    /// largest block matrix (bfloat16)
+    pub fn merge_loras(&mut self) -> Result<()> {
+        let dev = self.x.buf.device().clone();
+        let most = self.blocks.blocks.iter().flat_map(|b| b.linears()).map(|w| { let (n, k) = w.size(); n * k }).max().unwrap_or(0);
+        self.merge_delta = Some(Tensor::new(&dev, DType::BF16, &[most])?);
+        Ok(())
     }
 
     /// The distinct timesteps one net call at `sigma` uses, and the generated rows' one (hyperflow::points)
@@ -826,7 +839,20 @@ impl<'a> Denoiser<'a> {
                 None => None,
             };
             let lora = merged.as_ref().or(lora);
-            self.blocks.block(i, &self.x, &step, &self.scratch, lora, None)?;
+            match (&self.merge_delta, self.lora.filter(|l| l.merge_form)) {
+                // the LoRAs merged into the streamed block's int8 copy (Blocks::merge), no side paths
+                (Some(delta), Some(_)) => {
+                    let l = lora.ok_or_else(|| Error(format!("block {i}: merged LoRAs without the block's LoRAs")))?;
+                    self.blocks.stage(i)?;
+                    if !self.blocks.merge(i, l, delta)? {
+                        return Err(Error("the LoRAs merge only into streamed blocks on the H3 video silo's queue".into()));
+                    }
+                    self.blocks.block(i, &self.x, &step, &self.scratch, None, None)?;
+                    self.blocks.forget_merged()?;
+                }
+                (None, Some(_)) => return Err(Error("LoRAs in the merge form need the denoiser's merge buffer (merge_loras)".into())),
+                _ => self.blocks.block(i, &self.x, &step, &self.scratch, lora, None)?,
+            }
             if prefetch {
                 let next = (i + 1) % nb;
                 self.blocks.prefetch(next)?;

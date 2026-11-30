@@ -45,6 +45,58 @@ impl HostLora {
     fn bytes(&self) -> usize {
         self.a.len() + self.b.len()
     }
+
+    /// A [r, K] -> (A H)^T [K, r] (bfloat16), H the normalized regular Hadamard matrix of `group` features applied to each
+    /// group of A's rows (`hadamard_rows`)
+    fn rotate_a(&mut self, group: usize) -> Result<()> {
+        let [r, k] = self.sa;
+        let mut a: Vec<f32> = self.a.chunks_exact(2).map(|c| crate::dtype::bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+        hadamard_rows(&mut a, k, group)?;
+        let mut t = vec![0f32; r * k];
+        for i in 0..r {
+            for j in 0..k {
+                t[j * r + i] = a[i * k + j];
+            }
+        }
+        self.a = crate::denoiser::bf16_bytes(&t);
+        self.sa = [k, r];
+        Ok(())
+    }
+}
+
+/// Each row of `x` (rows of `k` values) times H per group of `group` features, in place: H = h4 (x) h4 (x) ... / sqrt(group)
+/// with h4 = [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]] (the int8 ConvRot checkpoints' matrix, symmetric:
+/// H[i][j] the product of h4 over the base-4 digits of i and j), one 4-point transform a digit
+pub(crate) fn hadamard_rows(x: &mut [f32], k: usize, group: usize) -> Result<()> {
+    const H4: [[f32; 4]; 4] = [[1.0, 1.0, 1.0, -1.0], [1.0, 1.0, -1.0, 1.0], [1.0, -1.0, 1.0, 1.0], [-1.0, 1.0, 1.0, 1.0]];
+    let mut digits = 0;
+    let mut g = 1;
+    while g < group {
+        g *= 4;
+        digits += 1;
+    }
+    if g != group || group == 0 || !k.is_multiple_of(group) {
+        return Err(Error(format!("a Hadamard group of {group} (a power of 4 dividing {k})")));
+    }
+    let norm = 1.0 / (group as f32).sqrt();
+    for v in x.chunks_exact_mut(group) {
+        let mut stride = 1;
+        for _ in 0..digits {
+            for base in 0..group {
+                if (base / stride) % 4 != 0 {
+                    continue;
+                }
+                let i = [base, base + stride, base + 2 * stride, base + 3 * stride];
+                let a = [v[i[0]], v[i[1]], v[i[2]], v[i[3]]];
+                for (jj, &ij) in i.iter().enumerate() {
+                    v[ij] = (0..4).map(|ii| a[ii] * H4[ii][jj]).sum();
+                }
+            }
+            stride *= 4;
+        }
+        v.iter_mut().for_each(|y| *y *= norm);
+    }
+    Ok(())
 }
 
 /// A block's host LoRAs, per linear
@@ -59,6 +111,8 @@ pub struct LoraSet {
     pub adaln: Vec<Option<Vec<f32>>>,
     /// the blocks' LoRAs in host memory instead of `blocks` (which is then empty per block): see `device_block`
     pub host: Option<Vec<HostBlock>>,
+    /// the host LoRAs in the merge form (`merge_form`): each A as (A H)^T [K, r], for `Blocks::merge`, not a side path
+    pub merge_form: bool,
     /// the card's two copies of a block's host LoRAs (made at the first `device_block`)
     stage: std::sync::Mutex<Option<Stage>>,
 }
@@ -170,7 +224,7 @@ impl LoraSet {
     pub fn empty(blocks: usize, refiner: usize) -> LoraSet {
         let none = || -> BlockLora { std::array::from_fn(|_| Vec::new()) };
         LoraSet { blocks: (0..blocks).map(|_| none()).collect(), refiner: (0..refiner).map(|_| none()).collect(), max_rank: 0, layers: 0,
-                  adaln: vec![None; blocks], host: None, stage: std::sync::Mutex::new(None) }
+                  adaln: vec![None; blocks], host: None, merge_form: false, stage: std::sync::Mutex::new(None) }
     }
 
     /// `blocks` / `refiner`: how many of each the model has; the LoRAs on the card.
@@ -378,6 +432,39 @@ impl LoraSet {
         Ok(())
     }
 
+    /// The host LoRAs turned into the form `Blocks::merge` adds into an int8 ConvRot matrix (W = (q s) H per `group`
+    /// features): each A [r, K] becomes (A H)^T [K, r], so B (A H) - the LoRA in the matrix's rotated basis - is one
+    /// product. Every LoRA of the set then goes into the weights, none beside them (`merge_form`).
+    pub fn to_merge_form(&mut self, group: usize) -> Result<()> {
+        if self.merge_form {
+            return Ok(());
+        }
+        let Some(host) = self.host.as_mut() else { return Err(Error("only LoRAs kept in host memory are merged block by block".into())) };
+        let mut all: Vec<&mut HostLora> = host.iter_mut().flatten().flatten().collect();
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).clamp(1, 8);
+        let per = all.len().div_ceil(threads).max(1);
+        let failed = std::sync::Mutex::new(None);
+        std::thread::scope(|s| {
+            for chunk in all.chunks_mut(per) {
+                let failed = &failed;
+                s.spawn(move || {
+                    for l in chunk.iter_mut() {
+                        if let Err(e) = l.rotate_a(group) {
+                            failed.lock().unwrap_or_else(|x| x.into_inner()).get_or_insert(e);
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.into_inner().unwrap_or_else(|x| x.into_inner()) {
+            return Err(e);
+        }
+        self.merge_form = true;
+        // the card copies hold the side-path form
+        *self.stage.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+
     /// The card copies, made the first time (each the largest block's host LoRAs)
     fn stage_for<'a>(&self, dev: &Arc<Device>, guard: &'a mut Option<Stage>) -> Result<&'a mut Stage> {
         if guard.is_none() {
@@ -447,6 +534,36 @@ fn pack(h: &HostBlock, pinned: &crate::device::Pinned) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The digit-by-digit transform is x H with H the full matrix (the int8 checkpoints' and nsd's hadamard_matrix)
+    #[test]
+    fn the_rows_rotate_by_the_convrot_matrix() {
+        let h4 = [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]];
+        for g in [4usize, 16, 256] {
+            let k = 2 * g;
+            let x: Vec<f32> = (0..2 * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0).collect();
+            let mut y = x.clone();
+            hadamard_rows(&mut y, k, g).unwrap();
+            for (r, (xr, yr)) in x.chunks(g).zip(y.chunks(g)).enumerate() {
+                for (j, got) in yr.iter().enumerate() {
+                    let want: f32 = (0..g)
+                        .map(|i| {
+                            let (mut a, mut b, mut s) = (i, j, 1);
+                            while a > 0 || b > 0 {
+                                s *= h4[a % 4][b % 4];
+                                a /= 4;
+                                b /= 4;
+                            }
+                            xr[i] * s as f32
+                        })
+                        .sum::<f32>()
+                        / (g as f32).sqrt();
+                    assert!((got - want).abs() < 1e-3, "group {g}, piece {r}, column {j}: {got} vs {want}");
+                }
+            }
+        }
+        assert!(hadamard_rows(&mut [0.0; 8], 8, 8).is_err());
+    }
 
     #[test]
     fn integer_alphas_read_as_their_value() {

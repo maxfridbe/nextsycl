@@ -89,6 +89,8 @@ pub struct RegenSpec<'a> {
     /// a timing check of the stages before the denoiser: stop after "encode" (the draft's latents) or "te" (the first
     /// window's text encoder)
     pub stop_after: Option<&'a str>,
+    /// the LoRAs merged into each streamed block's int8 copy before it runs (`Blocks::merge`) instead of beside it
+    pub merge_loras: bool,
 }
 
 
@@ -270,6 +272,16 @@ pub fn regen2k(e: &Engine, s: &RegenSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     if lora.max_rank > crate::dit::MAX_LORA_RANK {
         return Err(Error(format!("LoRA rank {} is over {}", lora.max_rank, crate::dit::MAX_LORA_RANK)));
     }
+    if s.merge_loras {
+        let group = e.model.blocks.first().and_then(|b| b.linears()[0].group())
+            .ok_or_else(|| Error("merged LoRAs need the int8 ConvRot blocks".into()))?;
+        if !e.model.streams() || crate::fastvae::kernels().is_none() || dev.queue().is_none() {
+            return Err(Error("merged LoRAs need streamed blocks and the H3 video silo (regen_loras side instead)".into()));
+        }
+        let t0 = Instant::now();
+        lora.to_merge_form(group)?;
+        ctl.say(format!("lora   : to be merged into each block's int8 copy as it streams (A rotated by the ConvRot matrix in {:.1} s)", t0.elapsed().as_secs_f64()));
+    }
     ctl.say(format!("lora   : HyperFlow + {}IC: {} layers, rank up to {}, {:.2} GiB in host memory, read in {:.1} s",
                     if s.sharp.is_some_and(|x| x.1 != 0.0) { "LMS Sharp + " } else { "" }, lora.layers, lora.max_rank,
                     jobs::gib(lora.host_bytes() as u64), t0.elapsed().as_secs_f64()));
@@ -350,7 +362,9 @@ pub fn regen2k(e: &Engine, s: &RegenSpec, out: &Path, ctl: &mut Ctl) -> Result<V
         // copies and a margin for the kernels' own buffers; refused when the card has less (a clear error, not a spill)
         let cfg = &e.model.cfg;
         let tokens = presented.ids.len() + wl * (zh / 2) * (zw / 2) + 2 * at + wl * (uh / 2) * (uw / 2);
-        let need = crate::dit::Scratch::bytes(cfg, tokens, s.mlp_rows) + tokens * cfg.hidden * 4 + tokens * cfg.heads * cfg.head_dim * 3 + (2usize << 30);
+        let merge_bytes = if s.merge_loras { 2 * cfg.ffn * 2 * cfg.hidden } else { 0 };
+        let need = crate::dit::Scratch::bytes(cfg, tokens, s.mlp_rows) + tokens * cfg.hidden * 4 + tokens * cfg.heads * cfg.head_dim * 3 + merge_bytes
+                   + (2usize << 30);
         if let Some(free) = dev.mem_free() {
             ctl.say(format!("memory : {tokens} tokens need about {:.1} GiB on the card, {:.1} GiB free", jobs::gib(need as u64), jobs::gib(free)));
             if (need as u64) + (3u64 << 29) > free {
@@ -360,6 +374,9 @@ pub fn regen2k(e: &Engine, s: &RegenSpec, out: &Path, ctl: &mut Ctl) -> Result<V
         }
         let mut d = Denoiser::new(&e.model, &e.outer, text, tags, shape, Schedule::default(), &cond)?;
         d.lora = Some(&lora);
+        if s.merge_loras {
+            d.merge_loras()?;
+        }
         let mut source_v = up.clone();
         let mut mask_v = vec![1.0; wl * nu];
         if keep > 0 {

@@ -86,7 +86,17 @@ pub enum Weight {
 }
 
 impl Weight {
-    fn size(&self) -> (usize, usize) {
+    /// The ConvRot group of an int8 matrix (None: not rotated, or a k-quant)
+    pub fn group(&self) -> Option<usize> {
+        match self {
+            Weight::I8(l) => l.group,
+            Weight::Streamed(l) => l.group,
+            Weight::K(_) => None,
+        }
+    }
+
+    /// (outputs, inputs)
+    pub fn size(&self) -> (usize, usize) {
         match self {
             Weight::I8(l) => (l.outputs(), l.inputs()),
             Weight::K(l) => (l.n, l.k),
@@ -126,6 +136,8 @@ struct StageState {
     held: [usize; 2],
     in_flight: Option<usize>,
     current: usize,
+    /// the copy `Blocks::merge` changed (read again before the block runs another time)
+    merged: Option<usize>,
 }
 
 impl Staging {
@@ -523,7 +535,7 @@ impl Blocks {
                     _ => 0,
                 }).max().unwrap_or(0);
                 Some(Staging { dev: dev.clone(), slots, pinned: [dev.alloc_pinned(bytes)?, dev.alloc_pinned(bytes)?], file: ck.path.clone(),
-                               state: std::sync::Mutex::new(StageState { held: [usize::MAX; 2], in_flight: None, current: 0 }) })
+                               state: std::sync::Mutex::new(StageState { held: [usize::MAX; 2], in_flight: None, current: 0, merged: None }) })
             }
             None => None,
         };
@@ -603,6 +615,61 @@ impl Blocks {
         }
         s.held[slot] = index;
         s.in_flight = Some(slot);
+        Ok(())
+    }
+
+    /// Block `index`'s LoRAs (`lora`, in `LoraSet::to_merge_form`'s form: A as (A H)^T) merged into its card copy just
+    /// staged (`stage(index)`), so the block runs with no side paths: per matrix, delta = sum of B (A H) (the shared
+    /// linear, bfloat16, into `delta`: at least the largest matrix's values), then the H3 video silo's `requant` (each row
+    /// quantized again). The copy is the block's for this run only (`forget_merged` after it). False (nothing done): a
+    /// resident block, or no silo on this device's queue.
+    pub fn merge(&self, index: usize, lora: &crate::lora::BlockLora, delta: &Tensor) -> Result<bool> {
+        let Some(st) = &self.staging else { return Ok(false) };
+        let (Some(k8), Some(queue)) = (crate::fastvae::kernels(), st.dev.queue()) else { return Ok(false) };
+        let mut s = st.state.lock().map_err(|_| Error("the staging state's lock".into()))?;
+        let slot = s.current;
+        if s.held[slot] != index || s.in_flight == Some(slot) {
+            return Err(Error(format!("merge: block {index} is not the staged one")));
+        }
+        let d = &st.dev;
+        let code = DType::BF16.kernel_code()?;
+        for (j, lin) in st.slots[slot].iter().enumerate() {
+            let (n, k) = (lin.outputs(), lin.inputs());
+            if lora[j].is_empty() {
+                continue;
+            }
+            if delta.elements() < n * k || delta.dtype != DType::BF16 {
+                return Err(Error(format!("merge: a {:?} {:?} delta buffer for a [{n}, {k}] matrix", delta.dtype, delta.shape)));
+            }
+            for (i, l) in lora[j].iter().enumerate() {
+                let (ln, r) = (l.b.shape[0], l.b.shape[1]);
+                if ln != n || l.a.shape != [k, r] || l.a.dtype != DType::BF16 || l.b.dtype != DType::BF16 {
+                    return Err(Error(format!("merge: a LoRA B {:?} with (A H)^T {:?} for a [{n}, {k}] matrix", l.b.shape, l.a.shape)));
+                }
+                // SAFETY: device buffers of this device: B [n, r], (A H)^T [k, r], delta at least [n, k].
+                let rc = unsafe {
+                    match i {
+                        0 => (d.api.linear)(d.ctx, l.b.buf.ptr(), code, n as i64, r as i64, l.a.buf.ptr(), k as i64, std::ptr::null(), delta.buf.ptr(), code),
+                        _ => (d.api.linear_acc)(d.ctx, l.b.buf.ptr(), code, n as i64, r as i64, l.a.buf.ptr(), k as i64, std::ptr::null(), delta.buf.ptr()),
+                    }
+                };
+                d.check(rc)?;
+            }
+            // SAFETY: the card copy's int8 [n, k] and scales [n], delta [n, k] bfloat16, all on this device's queue (the silo's).
+            let rc = unsafe { (k8.requant)(queue, lin.weight.buf.ptr().cast(), lin.scale.buf.ptr().cast(), delta.buf.ptr(), n as i64, k as i64) };
+            k8.check(rc, "merge: the silo's requant")?;
+        }
+        s.merged = Some(slot);
+        Ok(true)
+    }
+
+    /// The card copy `merge` changed is not the file's block any more: it is read again the next time the block runs
+    pub fn forget_merged(&self) -> Result<()> {
+        let Some(st) = &self.staging else { return Ok(()) };
+        let mut s = st.state.lock().map_err(|_| Error("the staging state's lock".into()))?;
+        if let Some(slot) = s.merged.take() {
+            s.held[slot] = usize::MAX;
+        }
         Ok(())
     }
 

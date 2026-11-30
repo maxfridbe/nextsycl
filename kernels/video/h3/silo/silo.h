@@ -70,6 +70,11 @@ int ns_video_h3_silo_norm_pad(void* queue, const void* x, int64_t T, int64_t H, 
                               const float* bias, float eps, float* scratch, int64_t scratch_floats, int64_t front, int64_t top,
                               int64_t bottom, int64_t left, int64_t right, void* out);
 
+/* A LoRA merged into an int8 ConvRot matrix (crates/h3/src/dit.rs `merge`), in place: w int8 [N, K] with scale float32
+ * [N] (W = (w s) H per 256 features) plus delta bfloat16 [N, K] (the LoRAs' B (A H): already in the rotated basis),
+ * quantized again a row at a time: s' = max|w s + delta| / 127, w' = round((w s + delta) / s'). */
+int ns_video_h3_silo_requant(void* queue, int8_t* w, float* scale, const void* delta, int64_t N, int64_t K);
+
 /* Whether `gather` takes these sizes (1): rows of `width` 16-bit values, width and both strides multiples of 8 (one
  * 16-byte load a work-item), all of them positive */
 int ns_video_h3_silo_gather_supported(int64_t width, int64_t src_stride, int64_t dst_stride);

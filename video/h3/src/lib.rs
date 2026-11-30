@@ -90,6 +90,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "regen_resolution", env: "", value: "2k|1080p", help: "with regen2k: 2560x1440 (default) or 1920x1080", at: At::Request },
     EngineOption { name: "sharp", env: "", value: "X", help: "with regen2k: LMS Sharp's strength (default 1; 0 off)", at: At::Request },
     EngineOption { name: "regen_vae", env: "", value: "fast|standard", help: "with regen2k: the decoder for this clip (default the model's H3_REGEN_VAE)", at: At::Request },
+    EngineOption { name: "regen-loras", env: "H3_REGEN_LORAS", value: "side|merge", help: "regen2k's LoRAs (HyperFlow, LMS Sharp, IC): beside the int8 blocks (side, default) or merged into each streamed block's int8 copy before it runs (merge: one row requantization more, no side products; needs the H3 video silo)", at: At::Load },
 ];
 
 /// This engine's registry entry
@@ -161,6 +162,7 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
     let mpeg = mpeg.then(|| MPEG_SETTINGS.iter().filter_map(|(var, key)| Some((key.to_string(), o.setting(var)?))).collect());
     // regen2k's decoder (the card's H3_REGEN_VAE): the fast one needs its file and this engine's silo
     let regen_vae = o.setting("H3_REGEN_VAE").filter(|v| !v.is_empty());
+    let regen_loras = o.setting("H3_REGEN_LORAS").filter(|v| !v.is_empty());
     if files.contains_key("fast-vae") || regen_vae.as_deref() == Some("fast") {
         match silo::install() {
             Ok(Some(p)) => log(format!("silo   : {} (the fast decoder's kernels)", p.display())),
@@ -168,7 +170,7 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
             Err(e) => log(format!("silo   : {e} - regen2k decodes with the H3 video decoder")),
         }
     }
-    Ok(Box::new(H3 { e, files: files.clone(), load_s: t0.elapsed().as_secs_f64(), mpeg, regen_vae, _gpu: gpus.first().cloned() }))
+    Ok(Box::new(H3 { e, files: files.clone(), load_s: t0.elapsed().as_secs_f64(), mpeg, regen_vae, regen_loras, _gpu: gpus.first().cloned() }))
 }
 
 fn ve(e: Error) -> nextsycl_video::Error {
@@ -185,6 +187,8 @@ pub struct H3 {
     _gpu: Option<Arc<Gpu>>,
     /// regen2k's decoder when a request does not say (H3_REGEN_VAE: fast | standard)
     regen_vae: Option<String>,
+    /// regen2k's LoRAs when a request does not say (H3_REGEN_LORAS: side | merge)
+    regen_loras: Option<String>,
 }
 
 impl H3 {
@@ -209,6 +213,9 @@ impl H3 {
                         m.insert(k.clone(), json!(v));
                     }
                 }
+            }
+            if let (None, Some(v)) = (m.get("regen_loras"), &self.regen_loras) {
+                m.insert("regen_loras".into(), json!(v));
             }
             if let (None, Some(v)) = (m.get("regen_vae"), &self.regen_vae) {
                 m.insert("regen_vae".into(), json!(v));

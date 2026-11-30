@@ -222,7 +222,8 @@ pub fn check_block(e: &Engine, dump_path: &Path, ctl: &mut Ctl) -> Result<Value>
 /// `blocks`: run only the first that many (all the loaded ones when `None`). `mlp_rows`: the MLP that many rows at a time
 /// (a long sequence's memory, as regen2k runs it); `loras`: LoRA files kept in host memory and sent to the card a block
 /// at a time, as regen2k runs its HyperFlow + LMS Sharp + IC set (strength 1 each).
-pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: Option<usize>, loras: &[&Path], ctl: &mut Ctl) -> Result<Value> {
+#[allow(clippy::too_many_arguments)]
+pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: Option<usize>, loras: &[&Path], merge: bool, ctl: &mut Ctl) -> Result<Value> {
     let cfg = e.model.cfg;
     let dev = &e.dev;
     let nb = e.model.blocks.len();
@@ -237,6 +238,16 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
     if let Some(l) = &lora {
         ctl.say(format!("lora   : {} layers, rank up to {}, {:.2} GiB in host memory", l.layers, l.max_rank, gib(l.host_bytes() as u64)));
     }
+    // `merge`: the LoRAs merged into each streamed block's int8 copy (as regen_loras merge runs them) in the timed pass
+    let delta = match (merge, lora.as_mut()) {
+        (true, Some(l)) => {
+            let group = e.model.blocks.first().and_then(|b| b.linears()[0].group()).ok_or("merge: int8 ConvRot blocks")?;
+            l.to_merge_form(group)?;
+            let most = e.model.blocks.iter().flat_map(|b| b.linears()).map(|w| { let (n, k) = w.size(); n * k }).max().unwrap_or(0);
+            Some(Tensor::new(dev, DType::BF16, &[most])?)
+        }
+        _ => None,
+    };
     let staged = |i: usize| -> Result<Option<crate::lora::BlockLora>> {
         match &lora {
             Some(l) => l.device_block(dev, i),
@@ -267,7 +278,18 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
         ctl.check_at(dev)?;
         ctl.step(i, 2 * n);
         dev.wait()?;
-        e.model.block(i, &x, &step, &scratch, staged(i)?.as_ref(), None)?;
+        match &delta {
+            Some(d) => {
+                let l = staged(i)?.ok_or("merge: no LoRAs for the block")?;
+                e.model.stage(i)?;
+                if !e.model.merge(i, &l, d)? {
+                    return Err(Error("merge: the blocks must stream, on the H3 video silo's queue".into()));
+                }
+                e.model.block(i, &x, &step, &scratch, None, None)?;
+                e.model.forget_merged()?;
+            }
+            None => e.model.block(i, &x, &step, &scratch, staged(i)?.as_ref(), None)?,
+        }
         e.model.prefetch((i + 1) % n)?;
         if let Some(l) = &lora {
             l.prefetch(dev, (i + 1) % n)?;
@@ -306,7 +328,15 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
             e.model.stage(i)?;
             let l = staged(i)?;
             tap("stream", &x)?;
-            e.model.block(i, &x, &step, &scratch, l.as_ref(), Some(&mut tap))?;
+            match (&delta, &l) {
+                (Some(d), Some(bl)) => {
+                    e.model.merge(i, bl, d)?;
+                    tap("merge", &x)?;
+                    e.model.block(i, &x, &step, &scratch, None, Some(&mut tap))?;
+                    e.model.forget_merged()?;
+                }
+                _ => e.model.block(i, &x, &step, &scratch, l.as_ref(), Some(&mut tap))?,
+            }
         }
     }
     let sum: f64 = stages.iter().map(|s| s.1).sum();
@@ -322,6 +352,7 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
         "mlp" if chunked => "MLP in row chunks (both linears)",
         "mlp" => "gated activation + linear: MLP out",
         "stream" => "streamed block + LoRAs to the card",
+        "merge" => "LoRAs merged into the block's int8 copy",
         _ => "other",
     };
     let mut merged: Vec<(&str, f64)> = Vec::new();
@@ -2315,7 +2346,8 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
         "bench-blocks" => {
             let loras: Vec<&Path> = spec.get("loras").and_then(|v| v.as_str()).map(|v| v.split(',').filter(|p| !p.is_empty()).map(Path::new).collect())
                 .unwrap_or_default();
-            bench_blocks(e, num("tokens").unwrap_or(16500), num("blocks"), num("mlp_rows"), &loras, ctl)
+            let merge = spec.get("merge").is_some_and(|v| v.as_bool() == Some(true) || v.as_f64() == Some(1.0));
+            bench_blocks(e, num("tokens").unwrap_or(16500), num("blocks"), num("mlp_rows"), &loras, merge, ctl)
         }
         "check-block" => {
             let dump = spec.get("dump").and_then(|d| d.as_str()).ok_or("check-block needs \"dump\": a path the engine can read")?;
@@ -2534,6 +2566,11 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
                 mlp_rows: n("mlp_rows").map_or(16384, |v| v as usize),
                 check_dump: s("check_dump").map(Path::new),
                 stop_after: s("stop_after"),
+                merge_loras: match s("regen_loras").unwrap_or("side") {
+                    "side" => false,
+                    "merge" => true,
+                    x => return Err(Error(format!("regen_loras {x}? (side, merge)"))),
+                },
             };
             crate::regen::regen2k(e, &r, out, ctl)
         }

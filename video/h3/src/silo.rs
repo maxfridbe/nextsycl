@@ -50,6 +50,7 @@ pub fn install() -> Result<Option<PathBuf>, String> {
         causal: sym!(lib, "ns_video_h3_silo_causal"),
         norm_pad_scratch: sym!(lib, "ns_video_h3_silo_norm_pad_scratch"),
         norm_pad: sym!(lib, "ns_video_h3_silo_norm_pad"),
+        requant: sym!(lib, "ns_video_h3_silo_requant"),
     });
     Ok(Some(lib.path.clone()))
 }
