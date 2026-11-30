@@ -261,6 +261,7 @@ Qwen-Image 2.1 (`image/qwenimage21`), HunyuanImage 2.1 (`image/hunyuanimage21`),
 | `NS_MOSS_CFG` | 3 | MOSS-Image's default guidance (a turbo LoRA's card sets 1: no unconditional branch) | image/mossimage |
 | `NS_MOSS_BENCH_SIZE` | 1024 | Debug: the picture side the `image check --stages bench` stage times a forward and the VAE at (a multiple of 16) | image mossimage (check) |
 | `NS_JANUS_TEMPERATURE` | 1 | Janus-Pro's sampling temperature for the picture tokens (the release's is 1; a request's `temperature` option wins) | image janus |
+| `NS_JV_DECODER` | bf16 | Jeveration's picture decoder: `bf16` (its 24 blocks' products and attention in bfloat16 on XMX; the picture 59 dB from the reference's) or `f32` (the reference's precision, 72 dB, 2.7x slower) (--opt-decoder) | image jeveration |
 | `NS_MOSS_BENCH_REPEAT` | 1 | Debug: the bench stage's prompt said this many times over (a long prompt through the text encoder, up to 4096 tokens) | image mossimage (check) |
 | `NS_MOSS_PROFILE` | off | Debug: set: a GPU wait after each part of a text-encoder layer, the seconds in full attention, DeltaNet and the FFN printed on stderr (slower) | image mossimage |
 | `NS_SVR_*` | - | every NS_SVR_ setting in nextsycl.conf is passed to the image server | cli (image serve) |

@@ -80,6 +80,22 @@ impl Lin {
     pub fn run(&self, nsd: &Nsd, x: P, m: usize, out: &DevBuf) -> Result<()> {
         nsd.linear(x, Dt::F32, m, self.k, self.w.ptr(), self.n, self.bias(), out.ptr(), Dt::F32)
     }
+
+    /// `run` with x and W in type `dt` (W made so by `to_bf16`), out in `out_dt`
+    pub fn run_dt(&self, nsd: &Nsd, x: P, dt: Dt, m: usize, out: &DevBuf, out_dt: Dt) -> Result<()> {
+        nsd.linear(x, dt, m, self.k, self.w.ptr(), self.n, self.bias(), out.ptr(), out_dt)
+    }
+
+    /// The weights rounded to bfloat16 on the card (the float32 copy freed)
+    pub fn to_bf16(&mut self, gpu: &Arc<Gpu>) -> Result<()> {
+        let k = crate::ffi::api()?;
+        let b = DevBuf::new(gpu, self.n * self.k * 2)?;
+        // SAFETY: n x k floats in, as many bfloat16 out.
+        crate::ffi::check(unsafe { (k.to_bf16)(gpu.raw(), self.w.fp(), b.ptr(), (self.n * self.k) as i64) }, "to bfloat16")?;
+        gpu.sync()?;
+        self.w = b;
+        Ok(())
+    }
 }
 
 /// Uploads, counting the bytes

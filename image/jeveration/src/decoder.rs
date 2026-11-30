@@ -50,10 +50,12 @@ pub struct Decoder {
     conv_b: DevBuf,
     pub codes: usize,
     pub bytes: usize,
+    /// the 24 blocks' products and attention in bfloat16 (the default), else float32 throughout (NS_JV_DECODER=f32)
+    pub bf16: bool,
 }
 
 impl Decoder {
-    pub fn load(s: &Src, gpu: &Arc<Gpu>) -> Result<Decoder> {
+    pub fn load(s: &Src, gpu: &Arc<Gpu>, bf16: bool) -> Result<Decoder> {
         let mut up = Up { gpu, bytes: 0 };
         let g2 = GRID * GRID;
         let cls = s.f32_n("class_embedding", WIDTH)?;
@@ -84,6 +86,14 @@ impl Decoder {
         if blocks.len() != 24 {
             return Err(Error(format!("the decoder: {} layers (TA-TiTok's large decoder has 24)", blocks.len())));
         }
+        if bf16 {
+            for b in &mut blocks {
+                for l in [&mut b.qkv, &mut b.out, &mut b.fc, &mut b.proj] {
+                    up.bytes -= l.n * l.k * 2;
+                    l.to_bf16(gpu)?;
+                }
+            }
+        }
         let ffn = up.lin(s, "ffn.0")?;
         if ffn.n != PATCH * PATCH * 3 || s.shape("conv_out.weight")? != [3, 3, 3, 3] {
             return Err(Error(format!("the decoder's pixel end: {} channels (RGB patches of 16 x 16 want 768)", ffn.n)));
@@ -102,6 +112,7 @@ impl Decoder {
             conv_b: up.vec(s, "conv_out.bias")?,
             codes,
             bytes: up.bytes,
+            bf16,
         })
     }
 
@@ -141,7 +152,28 @@ impl Decoder {
         let tmp = DevBuf::f32(gpu, n * WIDTH)?;
         let mid = DevBuf::f32(gpu, n * 4 * WIDTH)?;
         let d = WIDTH / HEADS;
-        for b in &self.blocks {
+        if self.bf16 {
+            // the blocks' products and attention in bfloat16 on XMX (float32's are compute-bound: 0.75 TFLOP a picture), the
+            // residual stream and the norms in float32
+            let hb = DevBuf::new(gpu, n * WIDTH * 2)?;
+            let qkvb = DevBuf::new(gpu, n * 3 * WIDTH * 2)?;
+            let attb = DevBuf::new(gpu, n * WIDTH * 2)?;
+            let midb = DevBuf::new(gpu, n * 4 * WIDTH * 2)?;
+            for b in &self.blocks {
+                nsd.layer_norm(p(&x), Dt::F32, n, WIDTH, p(&b.ln1w), p(&b.ln1b), EPS, hb.ptr(), Dt::BF16)?;
+                b.qkv.run_dt(nsd, p(&hb), Dt::BF16, n, &qkvb, Dt::BF16)?;
+                let q = qkvb.ptr().cast::<u16>();
+                nsd.attention(q.cast(), q.wrapping_add(WIDTH).cast(), q.wrapping_add(2 * WIDTH).cast(), Dt::BF16, n, HEADS, d, 3 * WIDTH, attb.ptr(), Dt::BF16)?;
+                b.out.run_dt(nsd, p(&attb), Dt::BF16, n, &tmp, Dt::F32)?;
+                add(&x, &tmp, n * WIDTH)?;
+                nsd.layer_norm(p(&x), Dt::F32, n, WIDTH, p(&b.ln2w), p(&b.ln2b), EPS, hb.ptr(), Dt::BF16)?;
+                b.fc.run_dt(nsd, p(&hb), Dt::BF16, n, &midb, Dt::BF16)?;
+                nsd.gelu(midb.ptr(), Dt::BF16, n * 4 * WIDTH, false)?;
+                b.proj.run_dt(nsd, p(&midb), Dt::BF16, n, &tmp, Dt::F32)?;
+                add(&x, &tmp, n * WIDTH)?;
+            }
+        }
+        for b in self.blocks.iter().filter(|_| !self.bf16) {
             nsd.layer_norm(p(&x), Dt::F32, n, WIDTH, p(&b.ln1w), p(&b.ln1b), EPS, h.ptr(), Dt::F32)?;
             b.qkv.run(nsd, p(&h), n, &qkv)?;
             let q = qkv.fp();

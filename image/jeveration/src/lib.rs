@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use nextsycl_core::{Error, Gpu, Result};
 use nextsycl_diffusion::kernels::Nsd;
-use nextsycl_image::{Defaults, ImageEngine, ImageKind, ImageRequest, LoadOptions, ModelFiles, Picture, Sampler, Schedule, Step};
+use nextsycl_image::{At, Defaults, EngineOption, ImageEngine, ImageKind, ImageRequest, LoadOptions, ModelFiles, Picture, Sampler, Schedule, Step};
 
 use crate::weights::Src;
 
@@ -38,11 +38,19 @@ pub const ARCH: &str = "jeveration";
 pub const ROLES: &[&str] = &["backbone", "generator", "decoder", "codebook", "clip", "clip-merges"];
 const NAME: &str = "Jeveration";
 pub const SIZE: u32 = decoder::SIZE as u32;
+const OPTIONS: &[EngineOption] = &[EngineOption {
+    name: "decoder",
+    env: "NS_JV_DECODER",
+    value: "f32|bf16",
+    help: "the picture decoder's 24 blocks: their products and attention in bfloat16 on XMX (the default; the picture 59 dB from the reference's) or float32 (the reference's precision, 72 dB, 2.7x slower)",
+    at: At::Load,
+}];
+
 /// the picture drawn at load to warm the kernels up
 const WARM_PROMPT: &str = "A small house by a lake.";
 
 pub fn kind() -> ImageKind {
-    ImageKind { archs: &[ARCH], name: "Jeveration: one forward pass of Qwen3.5-4B + LoRAs -> TA-TiTok codes -> 512 x 512 (Rust + SYCL)", roles: ROLES, load, options: &[] }
+    ImageKind { archs: &[ARCH], name: "Jeveration: one forward pass of Qwen3.5-4B + LoRAs -> TA-TiTok codes -> 512 x 512 (Rust + SYCL)", roles: ROLES, load, options: OPTIONS }
 }
 
 fn file(files: &ModelFiles, role: &str) -> Result<PathBuf> {
@@ -96,7 +104,12 @@ impl Jeveration {
             return Err(Error(format!("the checkpoint's decision rows are {} wide, the backbone's {}", head.hidden, backbone.hidden())));
         }
         let dec = Src::pt(&file(files, "decoder")?, &["ema_plain.", ""], "decoder_embed.weight")?;
-        let decoder = decoder::Decoder::load(&dec, gpu)?;
+        let bf16 = match std::env::var("NS_JV_DECODER").as_deref() {
+            Ok("bf16") | Err(_) => true,
+            Ok("f32") => false,
+            Ok(v) => return Err(Error(format!("NS_JV_DECODER={v}: f32 or bf16"))),
+        };
+        let decoder = decoder::Decoder::load(&dec, gpu, bf16)?;
         if decoder.codes != head::CODES {
             return Err(Error(format!("the decoder reads {} codes, the generator draws {}", decoder.codes, head::CODES)));
         }
@@ -180,6 +193,9 @@ impl ImageEngine for Jeveration {
     }
     fn load_seconds(&self) -> f64 {
         self.load_s
+    }
+    fn options(&self) -> &'static [EngineOption] {
+        OPTIONS
     }
 
     fn generate(&self, req: &ImageRequest, progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Vec<Picture>> {
