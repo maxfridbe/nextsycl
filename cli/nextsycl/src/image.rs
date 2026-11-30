@@ -38,7 +38,7 @@ nextsycl image engines | selftest [--gpu N]";
 pub fn engines() -> Vec<nextsycl_image::ImageKind> {
     vec![nextsycl_image_qwenimage21::kind(), nextsycl_image_unlimitedocr::kind(), nextsycl_image_paddleocrvl::kind(), nextsycl_image_olmocr2::kind(), nextsycl_image_hunyuanimage21::kind(),
          nextsycl_image_upscale::kind(), nextsycl_image_starvector::kind(), nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(),
-         nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(),
+         nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_jeveration::kind(),
          nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()]
 }
 
@@ -700,6 +700,16 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let e = nextsycl_image_mingimage::MingImage::load(&files, &gs, &mut log).map_err(|e| e.0)?;
         let st = opt(args, "--stages").unwrap_or("tokens,te,dit,steps,vae");
         let worst = nextsycl_image_mingimage::check::run(&e, dir, &st.split(',').collect::<Vec<_>>(), &mut log).map_err(|e| e.0)?;
+        println!("worst relative error {worst:.2e}");
+        return Ok(());
+    }
+    if m["arch"].as_str() == Some(nextsycl_image_jeveration::ARCH) {
+        let gs = gpus(args)?;
+        let mut log = |s: String| eprintln!("{s}");
+        let gpu = gs.first().ok_or("no GPU")?;
+        let e = nextsycl_image_jeveration::Jeveration::load(&files, gpu, &mut log).map_err(|e| e.0)?;
+        let st = opt(args, "--stages").unwrap_or("tokens,rows,backbone,head,clip,decoder");
+        let worst = nextsycl_image_jeveration::check::run(&e, dir, &st.split(',').collect::<Vec<_>>(), &mut log).map_err(|e| e.0)?;
         println!("worst relative error {worst:.2e}");
         return Ok(());
     }
