@@ -30,6 +30,18 @@ const DEEPSEEK3_SPLITS: [&str; 3] = [
     r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##,
 ];
 
+/// llama.cpp's LLAMA_VOCAB_PRE_TYPE_DEEPSEEK_LLM (DeepSeek-LLM 7B / 67B's `deepseek-llm`, Janus-Pro's language model): six
+/// patterns applied in turn as DEEPSEEK3_SPLITS are - line breaks alone, letter runs with a space before, punctuation runs,
+/// trailing spaces, CJK and Hangul runs, digit runs
+const DEEPSEEK_LLM_SPLITS: [&str; 6] = [
+    "[\r\n]",
+    "\\s?[A-Za-z\u{b5}\u{c0}-\u{d6}\u{d8}-\u{f6}\u{f8}-\u{1ba}\u{1bc}-\u{1bf}\u{1c4}-\u{293}\u{295}-\u{2af}\u{370}-\u{373}\u{376}\u{377}\u{37b}-\u{37d}\u{37f}\u{386}\u{388}-\u{38a}\u{38c}\u{38e}-\u{3a1}\u{3a3}-\u{3f5}\u{3f7}-\u{481}\u{48a}-\u{52f}\u{531}-\u{556}\u{10a0}-\u{10c5}\u{13a0}-\u{13f5}\u{13f8}-\u{13fd}\u{1c90}-\u{1cba}\u{1cbd}-\u{1cbf}\u{1d00}-\u{1d2b}\u{1d6b}-\u{1d77}\u{1d79}-\u{1d9a}\u{1e00}-\u{1f15}\u{1f18}-\u{1f1d}\u{1f20}-\u{1f45}\u{1f48}-\u{1f4d}\u{1f50}-\u{1f57}\u{1f59}\u{1f5b}\u{1f5d}\u{1f5f}-\u{1f7d}\u{1f80}-\u{1fb4}\u{1fb6}-\u{1fbc}\u{1fbe}\u{1fc2}-\u{1fc4}\u{1fc6}-\u{1fcc}\u{1fd0}-\u{1fd3}\u{1fd6}-\u{1fdb}\u{1fe0}-\u{1fec}\u{1ff2}-\u{1ff4}\u{1ff6}-\u{1ffc}\u{2102}\u{2107}\u{210a}-\u{2113}\u{2115}\u{2119}-\u{211d}\u{2124}\u{2126}\u{2128}\u{212a}-\u{212d}\u{212f}-\u{2134}\u{2139}\u{213c}-\u{213f}\u{2145}-\u{2149}\u{214e}\u{2183}\u{2184}\u{2c00}-\u{2c7b}\u{2c7e}-\u{2ce4}\u{2ceb}-\u{2cee}\u{2cf2}\u{2cf3}\u{a640}-\u{a66d}\u{a680}-\u{a69b}\u{a722}-\u{a76f}\u{a771}-\u{a787}\u{a78b}-\u{a78e}\u{ab70}-\u{abbf}\u{fb00}-\u{fb06}\u{fb13}-\u{fb17}\u{ff21}-\u{ff3a}\u{ff41}-\u{ff5a}\u{10400}-\u{1044f}\u{104b0}-\u{104d3}\u{104d8}-\u{104fb}\u{10c80}-\u{10cb2}\u{10cc0}-\u{10cf2}\u{118a0}-\u{118df}\u{1e900}-\u{1e943}]+",
+    "\\s?[!-/:-~\u{ff01}-\u{ff0f}\u{ff1a}-\u{ff5e}\u{2018}-\u{201f}\u{3000}-\u{3002}]+",
+    "\\s+$",
+    "[\u{4e00}-\u{9fa5}\u{800}-\u{4e00}\u{ac00}-\u{d7ff}]+",
+    "\\p{N}+",
+];
+
 /// transformers' Qwen2Tokenizer (the slow one, from vocab.json and merges.txt): case-insensitive contractions,
 /// letters, single digits
 /// Mistral's Tekken (llama.cpp's TEKKEN: tokenizer.json's own pattern - no contractions, single digits)
@@ -243,6 +255,7 @@ impl Tokenizer {
             "tekken" => (TEKKEN_SPLIT, &[]),
             // DeepSeek-V4's `joyai-llm`: llama.cpp gives it DeepSeek-V3's three patterns
             "deepseek-v3" | "joyai-llm" => (DEEPSEEK3_SPLITS[2], &DEEPSEEK3_SPLITS[..2]),
+            "deepseek-llm" => (DEEPSEEK_LLM_SPLITS[5], &DEEPSEEK_LLM_SPLITS[..5]),
             _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, dbrx, deepseek-v3, joyai-llm, llama4, tekken, minimax-m2)")),
         };
         let tokens = strs(g.meta("tokenizer.ggml.tokens"));
@@ -269,7 +282,7 @@ impl Tokenizer {
         let byte_dec = byte_enc.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
         let id_of = |k: &str| g.meta(k).and_then(Value::as_u64).map(|v| v as u32);
         let mut stop: Vec<u32> = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].iter().filter_map(|k| id_of(k)).collect();
-        for s in ["<|user|>", "<|observation|>", "<|endoftext|>", "<|im_end|>"] {
+        for s in ["<|user|>", "<|observation|>", "<|endoftext|>", "<|im_end|>", "<|User|>"] {
             if let Some(i) = ids.get(s) {
                 stop.push(*i);
             }
@@ -525,9 +538,9 @@ impl Effort {
 /// Where a user turn begins in each chat template's prompt (GLM; DeepSeek R1 and V4; ChatML: Qwen, Nemotron; Muse):
 /// the server checkpoints a prompt there, since a template rewrites what follows the last user turn's start for the
 /// next turn (CONTRIBUTING.md rule 1). A template whose user turns begin otherwise adds its marker here.
-pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "]~b]user", "<|message_user|>"];
+pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "]~b]user", "<|message_user|>", "<|User|>"];
 /// The same for the assistant's turns (where the reply a prompt asks for begins)
-pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "]~b]ai", "<|message_model|>"];
+pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "]~b]ai", "<|message_model|>", "<|Assistant|>"];
 
 /// One message of a conversation.
 #[derive(Default)]
@@ -729,6 +742,40 @@ pub fn deepseek_chat(messages: &[Message], _effort: Effort, _tools: &[String]) -
         }
     }
     s += "<\u{ff5c}Assistant\u{ff5c}>";
+    s
+}
+
+/// Janus-Pro's default system prompt (its VLChatProcessor's), used when a conversation brings none
+pub const JANUS_SYSTEM: &str = "You are a helpful language and vision assistant. You are able to understand the visual content that the user provides, and assist the user with a variety of tasks using natural language.";
+
+/// Janus-Pro's conversation format (its `deepseek` sft format, janus/utils/conversation.py's SeparatorStyle.DeepSeek): the
+/// BOS token, the system prompt and a blank line, each user turn `<|User|>: TEXT` and a blank line, each assistant turn
+/// `<|Assistant|>: TEXT<｜end▁of▁sentence｜>`, then `<|Assistant|>:` to generate (no space after it: the reply's first
+/// word brings its own). The GGUF's template puts a space there, which splits it from the word the model would write.
+pub fn janus_chat(messages: &[Message], _effort: Effort, _tools: &[String]) -> String {
+    let mut s = String::from("<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>");
+    let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content).collect();
+    let system = if system.is_empty() { JANUS_SYSTEM.to_string() } else { system.join("\n\n") };
+    if !system.is_empty() {
+        s += &system;
+        s += "\n\n";
+    }
+    for m in messages {
+        match m.role {
+            "user" => {
+                s += "<|User|>: ";
+                s += m.content;
+                s += "\n\n";
+            }
+            "assistant" => {
+                s += "<|Assistant|>: ";
+                s += m.content.rsplit("</think>").next().unwrap_or("").trim_start();
+                s += "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>";
+            }
+            _ => {}
+        }
+    }
+    s += "<|Assistant|>:";
     s
 }
 
