@@ -68,6 +68,13 @@ pub struct Kernels {
     pub glob_init: unsafe extern "C" fn(*mut c_void, *mut f32, i64) -> c_int,
     pub glob: unsafe extern "C" fn(*mut c_void, *const c_void, i64, *const c_void, *const c_void, i64, i64, i64, i64, *mut f32, *mut f32, i64) -> c_int,
     pub glob_out: unsafe extern "C" fn(*mut c_void, *const f32, i64, i64, *mut c_void, i64) -> c_int,
+    /// the text encoder's causal attention with grouped heads (te.rs), on a device made on the silo's queue
+    pub causal_supported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
+    pub causal: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *const c_void, *mut c_void, i64, i64, i64, i64, i64, i64, i64) -> c_int,
+    /// the video encoder's padding, with the GroupNorm + SiLU before it folded in (venc.rs)
+    pub norm_pad_scratch: unsafe extern "C" fn(i64, i64, i64) -> i64,
+    pub norm_pad: unsafe extern "C" fn(*mut c_void, *const c_void, i64, i64, i64, i64, i64, *const f32, *const f32, f32, *mut f32, i64, i64, i64, i64, i64,
+                                       i64, *mut c_void) -> c_int,
 }
 
 static KERNELS: OnceLock<Kernels> = OnceLock::new();

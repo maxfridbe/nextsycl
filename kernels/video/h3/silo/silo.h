@@ -50,6 +50,26 @@ int ns_video_h3_silo_glob(void* queue, const void* qg, int64_t qs, const void* k
 /* The state's result: out row s (bfloat16, rows `os` elements apart) = acc / sum, H heads of 64 */
 int ns_video_h3_silo_glob_out(void* queue, const float* state, int64_t H, int64_t S, void* out, int64_t os);
 
+/* Whether `causal` takes these heads (1): heads of 128, hq a multiple of hkv */
+int ns_video_h3_silo_causal_supported(int64_t hq, int64_t hkv, int64_t d);
+
+/* Causal attention with grouped heads for the text encoder (crates/h3/src/te.rs: Qwen3-VL 32B, 64 query / 8 key-value
+ * heads of 128), half precision: out row i, head h = softmax(q_i,h k_j,g^T / sqrt(D)) v_j,g over keys j <= i, g = h / (hq /
+ * hkv). q rows `qs` elements apart, k and v rows `kvs` apart, out rows `os` apart. ARK's half prefill kernel on sycl-tla,
+ * its causal form. */
+int ns_video_h3_silo_causal(void* queue, const void* q, const void* k, const void* v, void* out, int64_t L, int64_t Hq, int64_t Hkv,
+                            int64_t D, int64_t qs, int64_t kvs, int64_t os);
+
+/* The video encoder's padding (crates/h3/src/venc.rs), half precision, x [T, H, W, C] channels last, C a multiple of 8:
+ * out [T + front, H + top + bottom, W + left + right, C] with zeros in front along T and the spatial border reflected
+ * (PyTorch's "reflect"). With weight (float32 [C]) and bias: x first through GroupNorm (G groups, statistics per frame
+ * over its H W voxels and the group's channels) and SiLU, as nsd_group_norm_silu; scratch: float, at least
+ * norm_pad_scratch(T, C, G). weight NULL: the padding alone. */
+int64_t ns_video_h3_silo_norm_pad_scratch(int64_t T, int64_t C, int64_t G);
+int ns_video_h3_silo_norm_pad(void* queue, const void* x, int64_t T, int64_t H, int64_t W, int64_t C, int64_t G, const float* weight,
+                              const float* bias, float eps, float* scratch, int64_t scratch_floats, int64_t front, int64_t top,
+                              int64_t bottom, int64_t left, int64_t right, void* out);
+
 /* Whether `gather` takes these sizes (1): rows of `width` 16-bit values, width and both strides multiples of 8 (one
  * 16-byte load a work-item), all of them positive */
 int ns_video_h3_silo_gather_supported(int64_t width, int64_t src_stride, int64_t dst_stride);

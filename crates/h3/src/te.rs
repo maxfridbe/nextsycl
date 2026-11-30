@@ -49,6 +49,8 @@ pub struct TextEncoder {
     pub ffn: usize,
     /// where the last `encode` read its layers from (for the job's log)
     pub source: Mutex<String>,
+    /// whose attention the last `encode` ran (for the job's log)
+    pub attention: Mutex<&'static str>,
 }
 
 /// The layers' matrices in pinned host memory, kept by the process between encodes: for one file (path, size, mtime)
@@ -149,7 +151,8 @@ impl TextEncoder {
         let q = file.get("model.layers.0.self_attn.q_proj.weight")?.shape.clone(); // [heads * 128, hidden]
         let k = file.get("model.layers.0.self_attn.k_proj.weight")?.shape.clone();
         let ffn = file.get("model.layers.0.mlp.gate_proj.weight")?.shape[0];
-        Ok(TextEncoder { layers, hidden: q[1], heads: q[0] / HEAD_DIM, kv_heads: k[0] / HEAD_DIM, ffn, file, source: Mutex::new(String::new()) })
+        Ok(TextEncoder { layers, hidden: q[1], heads: q[0] / HEAD_DIM, kv_heads: k[0] / HEAD_DIM, ffn, file, source: Mutex::new(String::new()),
+                         attention: Mutex::new("") })
     }
 
     fn layer_mats(&self, i: usize) -> Result<Vec<GEntry>> {
@@ -240,6 +243,14 @@ impl TextEncoder {
         let act = Tensor::new(dev, dt, &[l, ffn])?;
         // one layer's largest matrix (gate and up together), expanded to half precision
         let w = Tensor::new(dev, dt, &[2 * ffn * c])?;
+        // the attention: the H3 video silo's (ARK's causal prefill kernel) when the engine has the silo and this device is
+        // on its queue; else the shared kernels' (a work-group a head and query: fine for a short prompt, most of the time
+        // at a Regenerate-2K prompt's ~6,500 tokens)
+        let silo_causal = crate::fastvae::kernels()
+            .zip(dev.queue())
+            // SAFETY: plain query of sizes.
+            .filter(|(k8, _)| unsafe { (k8.causal_supported)(hq as i64, hkv as i64, HEAD_DIM as i64) } == 1);
+        *self.attention.lock().unwrap_or_else(|e| e.into_inner()) = if silo_causal.is_some() { "the H3 video silo's" } else { "the shared kernels'" };
 
         let d = dev.clone();
         let lin = |input: &Tensor, n: usize, kk: usize, out: &Tensor| -> Result<()> {
@@ -371,12 +382,21 @@ impl TextEncoder {
                 lin(&h, wkv, c, &v)?;
                 ops::rms_rope(Rows { t: &q, offset: 0, stride: wq, tokens: l, heads: hq, dim: HEAD_DIM }, &qn, EPS, &cs, HEAD_DIM)?;
                 ops::rms_rope(Rows { t: &k, offset: 0, stride: wkv, tokens: l, heads: hkv, dim: HEAD_DIM }, &kn, EPS, &cs, HEAD_DIM)?;
-                // SAFETY: q [l, wq], k and v [l, wkv], att [l, wq], all half on this device.
-                let rc = unsafe {
-                    (d.api.attention_causal)(d.ctx, q.buf.ptr(), k.buf.ptr(), v.buf.ptr(), dt.kernel_code()?, l as i64, hq as i64, hkv as i64, HEAD_DIM as i64,
-                                             wq as i64, wkv as i64, att.buf.ptr())
-                };
-                d.check(rc)?;
+                match silo_causal {
+                    // SAFETY: q [l, wq], k and v [l, wkv], att [l, wq], all half on this device, whose queue the silo's kernel takes.
+                    Some((k8, queue)) => k8.check(unsafe {
+                        (k8.causal)(queue, q.buf.ptr(), k.buf.ptr(), v.buf.ptr(), att.buf.ptr(), l as i64, hq as i64, hkv as i64, HEAD_DIM as i64, wq as i64,
+                                    wkv as i64, wq as i64)
+                    }, "the text encoder's attention (silo)")?,
+                    None => {
+                        // SAFETY: q [l, wq], k and v [l, wkv], att [l, wq], all half on this device.
+                        let rc = unsafe {
+                            (d.api.attention_causal)(d.ctx, q.buf.ptr(), k.buf.ptr(), v.buf.ptr(), dt.kernel_code()?, l as i64, hq as i64, hkv as i64,
+                                                     HEAD_DIM as i64, wq as i64, wkv as i64, att.buf.ptr())
+                        };
+                        d.check(rc)?;
+                    }
+                }
                 expand(blob, e(3).1, e(3).0, 0)?;
                 lin(&att, c, wq, &o)?;
                 ops::add(&x, &o)?;

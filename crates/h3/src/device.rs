@@ -25,6 +25,8 @@ pub struct Device {
     pub(crate) ctx: *mut c_void,
     /// the GPU's index in `list()` (the vision tower opens the same card in a context of its own)
     pub index: usize,
+    /// the caller's queue the context was made on (`on_queue`); null for a context of its own
+    queue: *mut c_void,
 }
 
 // SAFETY: the context is a SYCL queue plus state guarded inside the library (h3sycl.h: the copy and allocation
@@ -62,7 +64,7 @@ impl Device {
         if ctx.is_null() {
             return Err(Error(format!("GPU {index}: {}", api.error())));
         }
-        Ok(Arc::new(Device { api, ctx, index }))
+        Ok(Arc::new(Device { api, ctx, index, queue: std::ptr::null_mut() }))
     }
 
     /// A context on GPU `index` around an existing in-order `sycl::queue*` (nextsycl-core's GPU: its queue), so this
@@ -77,7 +79,13 @@ impl Device {
         if ctx.is_null() {
             return Err(Error(format!("GPU {index}: {}", api.error())));
         }
-        Ok(Arc::new(Device { api, ctx, index }))
+        Ok(Arc::new(Device { api, ctx, index, queue }))
+    }
+
+    /// The `sycl::queue*` this context was made on (`on_queue`), which a silo's kernels take; None for a context of its
+    /// own (`open`, `open_index`), whose memory a kernel on another queue must not touch
+    pub fn queue(&self) -> Option<*mut c_void> {
+        (!self.queue.is_null()).then_some(self.queue)
     }
 
     /// Opens the first GPU.
@@ -88,7 +96,7 @@ impl Device {
         if ctx.is_null() {
             return Err(Error(format!("no usable GPU: {}", api.error())));
         }
-        Ok(Arc::new(Device { api, ctx, index: 0 }))
+        Ok(Arc::new(Device { api, ctx, index: 0, queue: std::ptr::null_mut() }))
     }
 
     pub fn name(&self) -> String {
@@ -355,6 +363,22 @@ impl Tensor {
         // SAFETY: in bounds, checked above.
         let ptr = unsafe { self.buf.ptr.cast::<u8>().add(row0 * rb).cast() };
         Ok(Tensor { buf: Buf { dev: self.buf.dev.clone(), ptr, bytes: rows * rb, owned: false }, dtype: self.dtype, shape })
+    }
+
+    /// `shape`'s elements of this tensor from element `at` on, as a tensor of their own of the same type, sharing its
+    /// memory (nothing is copied; the view frees nothing): the pieces of one upload (a block's LoRAs in one buffer).
+    ///
+    /// # Safety
+    /// The view must not outlive `self` (its memory is `self`'s).
+    pub unsafe fn view(&self, at: usize, shape: &[usize]) -> Result<Tensor> {
+        let n: usize = shape.iter().product();
+        let es = self.dtype.size();
+        if (at + n) * es > self.buf.len() {
+            return Err(Error(format!("view: {n} elements at {at} of {:?}", self.shape)));
+        }
+        // SAFETY: in bounds, checked above.
+        let ptr = unsafe { self.buf.ptr.cast::<u8>().add(at * es).cast() };
+        Ok(Tensor { buf: Buf { dev: self.buf.dev.clone(), ptr, bytes: n * es, owned: false }, dtype: self.dtype, shape: shape.to_vec() })
     }
 
     /// The tensor's bytes, read back from the device.

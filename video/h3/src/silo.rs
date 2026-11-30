@@ -46,6 +46,10 @@ pub fn install() -> Result<Option<PathBuf>, String> {
         glob_init: sym!(lib, "ns_video_h3_silo_glob_init"),
         glob: sym!(lib, "ns_video_h3_silo_glob"),
         glob_out: sym!(lib, "ns_video_h3_silo_glob_out"),
+        causal_supported: sym!(lib, "ns_video_h3_silo_causal_supported"),
+        causal: sym!(lib, "ns_video_h3_silo_causal"),
+        norm_pad_scratch: sym!(lib, "ns_video_h3_silo_norm_pad_scratch"),
+        norm_pad: sym!(lib, "ns_video_h3_silo_norm_pad"),
     });
     Ok(Some(lib.path.clone()))
 }

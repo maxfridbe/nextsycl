@@ -67,6 +67,7 @@ inline uint16_t to_bf(float f) {
 // the silo's other sources (tla/gather.cpp) say why they failed through the same ns_video_h3_silo_error
 namespace ns_video_h3_silo {
 int fail(const std::string& m) { return ::fail(m); }
+void use_queue(sycl::queue* q) { ::use_queue(q); }
 }  // namespace ns_video_h3_silo
 
 extern "C" {

@@ -105,11 +105,13 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
     let t0 = std::time::Instant::now();
     let mpeg = o.setting("H3_MPEG").is_some_and(|v| v == "1");
     let mpeg_silo = if mpeg { silo::mpeg().map_err(|e| nextsycl_video::Error(e.0))? } else { None };
-    // its own context on the GPU (H3's device), as each worker process had; with MPEG-Diffusion's silo, a context on the
-    // core's queue of the card, so the silo's kernels are ordered with the engine's
-    let dev = match (mpeg_silo, gpus.first()) {
+    // Regenerate-2K (a card with the IC LoRA): its text encoder's attention runs on the silo (a ~6,500-token prompt)
+    let regen_silo = files.contains_key("ic-lora") && matches!(silo::install(), Ok(Some(_)));
+    // its own context on the GPU (H3's device), as each worker process had; with MPEG-Diffusion's silo or Regenerate-2K's,
+    // a context on the core's queue of the card, so the silo's kernels are ordered with the engine's (and reach its memory)
+    let dev = match (mpeg_silo.is_some() || regen_silo, gpus.first()) {
         // SAFETY: the core's GPU (its queue's owner) is kept in the engine beside the device.
-        (Some(_), Some(g)) => unsafe { device::Device::on_queue(g.queue(), g.index) }.map_err(ve)?,
+        (true, Some(g)) => unsafe { device::Device::on_queue(g.queue(), g.index) }.map_err(ve)?,
         _ => device::Device::open_index(gpu).map_err(ve)?,
     };
     let resident = o.setting("H3_RESIDENT_BLOCKS").and_then(|v| v.parse().ok());

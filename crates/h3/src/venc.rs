@@ -82,6 +82,13 @@ pub struct VideoEncoder {
     quant_b: Vec<f32>,
     mean: Vec<f32>,
     std: Vec<f32>,
+    /// the H3 video silo's padding (with the norm folded in) and the queue its kernels take, when the engine has the silo
+    /// and this device is on that queue (the queue as an address)
+    silo: Option<(&'static crate::fastvae::Kernels, usize)>,
+    /// the silo padding's statistics scratch (float32), grown to the largest call
+    scratch: std::sync::Mutex<Option<Tensor>>,
+    /// NSD_PROFILE: seconds per kind of call (a wait after each), reported after an encode
+    prof: Option<std::sync::Mutex<std::collections::BTreeMap<String, (usize, f64)>>>,
 }
 
 /// A volume [t, h, w, c] channels-last on the device.
@@ -151,7 +158,22 @@ impl VideoEncoder {
             // MiniMax-H3-Image's VAE file carries no statistics: H3's (ComfyUI's LATENTS_MEAN / LATENTS_STD) then
             mean: if ck.entries.contains_key("latents_mean") { host(ck, "latents_mean")? } else { LATENTS_MEAN.to_vec() },
             std: if ck.entries.contains_key("latents_std") { host(ck, "latents_std")? } else { LATENTS_STD.to_vec() },
+            silo: crate::fastvae::kernels().zip(dev.queue().map(|q| q as usize)),
+            scratch: std::sync::Mutex::new(None),
+            prof: std::env::var_os("NSD_PROFILE").map(|_| std::sync::Mutex::new(std::collections::BTreeMap::new())),
         })
+    }
+
+    /// NSD_PROFILE: the call `what` since `t0` (after a wait)
+    fn lap(&self, what: String, t0: std::time::Instant) -> Result<()> {
+        if let Some(p) = &self.prof {
+            self.dev.wait()?;
+            let mut m = p.lock().unwrap_or_else(|e| e.into_inner());
+            let e = m.entry(what).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += t0.elapsed().as_secs_f64();
+        }
+        Ok(())
     }
 
     fn vol(&self, t: usize, h: usize, w: usize, c: usize) -> Result<V> {
@@ -159,41 +181,93 @@ impl VideoEncoder {
     }
 
     /// The causal convolution: pad (zeros in front along time, reflected border in space), then convolve.
-    fn conv(&self, v: &V, c: &C3, (front, top, bottom, left, right): (usize, usize, usize, usize, usize), (st, ss): (usize, usize)) -> Result<V> {
+    fn conv(&self, v: &V, c: &C3, pad: (usize, usize, usize, usize, usize), stride: (usize, usize)) -> Result<V> {
+        self.conv_n(v, None, c, pad, stride)
+    }
+
+    /// As `conv`, with the GroupNorm + SiLU `norm` before it: on the H3 video silo the norm is written straight into the
+    /// padded volume (one kernel pass for both), else the shared kernels' norm and then the padding
+    fn conv_n(&self, v: &V, norm: Option<&Norm>, c: &C3, (front, top, bottom, left, right): (usize, usize, usize, usize, usize), (st, ss): (usize, usize))
+              -> Result<V> {
         let d = &self.dev;
         let code = self.dt.kernel_code()?;
+        let padding = front + top + bottom + left + right > 0;
+        let silo = self.silo.filter(|_| padding && self.dt == DType::F16 && v.c.is_multiple_of(8));
+        let normed;
+        let v = match (norm, silo) {
+            (Some(n), None) => {
+                normed = self.norm_silu(v, n)?;
+                &normed
+            }
+            _ => v,
+        };
+        if self.prof.is_some() {
+            self.dev.wait()?;
+        }
+        let t0 = std::time::Instant::now();
         let padded;
-        let src = if front + top + bottom + left + right > 0 {
+        let src = if padding {
             padded = self.vol(v.t + front, v.h + top + bottom, v.w + left + right, v.c)?;
-            // SAFETY: device buffers of this device, sized as declared.
-            let rc = unsafe {
-                (d.api.pad3d)(d.ctx, v.x.buf.ptr(), code, v.t as i64, v.h as i64, v.w as i64, v.c as i64, front as i64, top as i64, bottom as i64,
-                              left as i64, right as i64, padded.x.buf.ptr())
-            };
-            d.check(rc)?;
+            match silo {
+                Some((k8, queue)) => {
+                    let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+                    // SAFETY: plain query of sizes.
+                    let need = unsafe { (k8.norm_pad_scratch)(v.t as i64, v.c as i64, GROUPS) } as usize;
+                    if guard.as_ref().is_none_or(|t| t.elements() < need) {
+                        *guard = Some(Tensor::new(d, DType::F32, &[need])?);
+                    }
+                    let sc = guard.as_ref().ok_or("the encoder's statistics scratch")?;
+                    // SAFETY: device buffers of this device (on the silo's queue), sized as declared; the norm vectors float32 [c].
+                    let rc = unsafe {
+                        (k8.norm_pad)(queue as *mut std::ffi::c_void, v.x.buf.ptr(), v.t as i64, v.h as i64, v.w as i64, v.c as i64, GROUPS,
+                                      norm.map_or(std::ptr::null(), |n| n.w.buf.ptr().cast()), norm.map_or(std::ptr::null(), |n| n.b.buf.ptr().cast()),
+                                      EPS, sc.buf.ptr().cast(), sc.elements() as i64, front as i64, top as i64, bottom as i64, left as i64, right as i64,
+                                      padded.x.buf.ptr())
+                    };
+                    k8.check(rc, "the encoder's padding (silo)")?;
+                    self.lap(format!("{}pad {} (silo)", if norm.is_some() { "norm + " } else { "" }, v.c), t0)?;
+                }
+                None => {
+                    // SAFETY: device buffers of this device, sized as declared.
+                    let rc = unsafe {
+                        (d.api.pad3d)(d.ctx, v.x.buf.ptr(), code, v.t as i64, v.h as i64, v.w as i64, v.c as i64, front as i64, top as i64, bottom as i64,
+                                      left as i64, right as i64, padded.x.buf.ptr())
+                    };
+                    d.check(rc)?;
+                    self.lap(format!("pad {}", v.c), t0)?;
+                }
+            }
             &padded
         } else {
             v
         };
         let (to, ho, wo) = ((src.t - c.k) / st + 1, (src.h - c.k) / ss + 1, (src.w - c.k) / ss + 1);
         let out = self.vol(to, ho, wo, c.co)?;
+        let t1 = std::time::Instant::now();
         // SAFETY: as above; w [co, ci, k, k, k].
         let rc = unsafe {
             (d.api.conv3d_ex)(d.ctx, src.x.buf.ptr(), code, src.t as i64, src.h as i64, src.w as i64, src.c as i64, c.w.buf.ptr(), c.co as i64,
                               c.k as i64, c.k as i64, c.k as i64, st as i64, ss as i64, ss as i64, c.b.buf.ptr().cast(), out.x.buf.ptr())
         };
         d.check(rc)?;
+        self.lap(format!("conv {}->{} k{} s{st}x{ss} {}x{}x{}", src.c, c.co, c.k, src.t, src.h, src.w), t1)?;
         Ok(out)
     }
 
     /// a 3x3x3 causal convolution with the default padding (one in space, two frames in front)
     fn conv3(&self, v: &V, c: &C3) -> Result<V> {
+        self.norm_conv3(v, None, c)
+    }
+
+    /// GroupNorm + SiLU, then `conv3`
+    fn norm_conv3(&self, v: &V, norm: Option<&Norm>, c: &C3) -> Result<V> {
         let p = c.k / 2;
-        self.conv(v, c, (2 * p, p, p, p, p), (1, 1))
+        self.conv_n(v, norm, c, (2 * p, p, p, p, p), (1, 1))
     }
 
     fn norm_silu(&self, v: &V, n: &Norm) -> Result<V> {
         let y = self.vol(v.t, v.h, v.w, v.c)?;
+        let t0 = std::time::Instant::now();
         let d = &self.dev;
         // SAFETY: as in `conv`; the norm vectors float32 [c].
         let rc = unsafe {
@@ -201,6 +275,7 @@ impl VideoEncoder {
                                     n.b.buf.ptr().cast(), EPS, std::ptr::null(), std::ptr::null(), y.x.buf.ptr())
         };
         d.check(rc)?;
+        self.lap(format!("norm {}", v.c), t0)?;
         Ok(y)
     }
 
@@ -211,14 +286,12 @@ impl VideoEncoder {
         v = self.conv3(&v, &self.conv_in)?;
         for l in &self.levels {
             for b in &l.blocks {
-                let hh = self.norm_silu(&v, &b.norm1)?;
-                let hh = self.conv3(&hh, &b.conv1)?;
+                let hh = self.norm_conv3(&v, Some(&b.norm1), &b.conv1)?;
                 let sc = match &b.nin {
                     Some(n) => self.conv(&v, n, (0, 0, 0, 0, 0), (1, 1))?,
                     None => v,
                 };
-                let hh = self.norm_silu(&hh, &b.norm2)?;
-                let out = self.conv3(&hh, &b.conv2)?;
+                let out = self.norm_conv3(&hh, Some(&b.norm2), &b.conv2)?;
                 crate::ops::add(&out.x, &sc.x)?;
                 v = out;
             }
@@ -228,8 +301,7 @@ impl VideoEncoder {
                 v = self.conv(&v, dc, pad, (l.time, l.space))?;
             }
         }
-        let v = self.norm_silu(&v, &self.norm_out)?;
-        let v = self.conv3(&v, &self.conv_out)?;
+        let v = self.norm_conv3(&v, Some(&self.norm_out), &self.conv_out)?;
         let (t2, h2, w2) = (v.t, v.h, v.w);
         Ok((v.x.to_f32()?, t2, h2, w2))
     }
@@ -264,6 +336,15 @@ impl VideoEncoder {
             let (m, ct) = self.tiled(&clip, len, h, w, tick)?;
             all.extend(m);
             total_t += ct;
+        }
+        if let Some(p) = &self.prof {
+            let mut m = p.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rows: Vec<_> = m.iter().map(|(k, (n, s))| (*s, *n, k.clone())).collect();
+            rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (s, n, k) in rows {
+                eprintln!("venc profile: {k:40} {n:5} calls {s:8.2} s");
+            }
+            m.clear();
         }
         let keep_t = if frames == 1 { 1 } else { total_t - TOKEN_DROP };
         // the 1x1x1 convolution, the mean (first 24 channels), normalized; to [24, T, lh, lw]
