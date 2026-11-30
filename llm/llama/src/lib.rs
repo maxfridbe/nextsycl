@@ -83,7 +83,7 @@ impl Geometry {
         if u("rope.dimension_count").is_some_and(|r| r != g.head) || f.arch_meta("rope.scaling.type").is_some_and(|v| v.as_str().is_some_and(|s| s != "none")) {
             return Err("a partial or scaled rotary embedding (not done here)".into());
         }
-        if g.heads % g.heads_kv != 0 || g.head % 2 != 0 || g.head > 256 || g.n_embd % 256 != 0 || g.n_ff % 256 != 0 {
+        if !g.heads.is_multiple_of(g.heads_kv) || !g.head.is_multiple_of(2) || g.head > 256 || !g.n_embd.is_multiple_of(256) || !g.n_ff.is_multiple_of(256) {
             return Err(format!("{} query heads over {} key heads of {}, {} wide / {} ff", g.heads, g.heads_kv, g.head, g.n_embd, g.n_ff));
         }
         Ok(g)

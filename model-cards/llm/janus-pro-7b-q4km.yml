@@ -10,7 +10,7 @@ title: Janus-Pro-7B language model Q4_K_M (DeepSeek-LLM 7B, plain chat)
 about: 'The language model inside DeepSeek''s Janus-Pro-7B (30 layers of 4096, 32 heads, 102,400-token vocabulary), 4-bit (Q4_K_M) on one card; a small chat model - its picture path is the janus-pro-7b-image card'
 gpus: '0|1'
 vram_gib: 8.0
-ctx: 4096
+ctx: '4096'
 tools: false
 tasks: false
 env: {}

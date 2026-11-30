@@ -41,12 +41,12 @@ fn every_llm_card_writes_ctx_as_text() {
 fn engines() -> Vec<(&'static str, Vec<&'static str>)> {
     let mut v: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
     for k in [nextsycl_llm_glm5next::kind(), nextsycl_llm_qwen4exp::kind(), nextsycl_llm_qwen35::kind(), nextsycl_llm_deepseek2::kind(), nextsycl_llm_deepseek4::kind(),
-              nextsycl_llm_deepseek41::kind(), nextsycl_llm_museglimmer::kind(), nextsycl_llm_inkling2::kind(), nextsycl_llm_nemotronh::kind(), nextsycl_llm_minimaxm3::kind(), nextsycl_llm_ricursive::kind(), nextsycl_llm_example::kind()] {
+              nextsycl_llm_deepseek41::kind(), nextsycl_llm_museglimmer::kind(), nextsycl_llm_inkling2::kind(), nextsycl_llm_nemotronh::kind(), nextsycl_llm_minimaxm3::kind(), nextsycl_llm_ricursive::kind(), nextsycl_llm_llama::kind(), nextsycl_llm_example::kind()] {
         v.push(("llm", k.archs.to_vec()));
     }
     for k in [nextsycl_image_qwenimage21::kind(), nextsycl_image_unlimitedocr::kind(), nextsycl_image_paddleocrvl::kind(), nextsycl_image_olmocr2::kind(),
               nextsycl_image_hunyuanimage21::kind(), nextsycl_image_upscale::kind(), nextsycl_image_starvector::kind(),
-              nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(), nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()] {
+              nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(), nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_janus::kind(), nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()] {
         v.push(("image", k.archs.to_vec()));
     }
     for k in [nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_breezetts2::kind(),
@@ -175,6 +175,10 @@ fn picture_cards_promise_no_more_than_their_engines_take() {
                 assert!(k["cfg"].is_null() && k["negative"] == false && num(&k["edit"]["images"]) as usize <= ph3::MAX_PICTURES, "{id}: no guidance, its pictures");
                 // it runs its grid's 8 steps (another grid: options.sigmas) and reads an edit's pictures at strength 1
                 assert!(k["steps"]["min"] == 8 && k["steps"]["max"] == 8 && k["edit"]["strength"] == false, "{id}: 8 fixed steps, no img2img");
+            }
+            "janus-pro" => {
+                assert!(lo >= 256 && hi <= 512 && mult.is_multiple_of(16), "{id}: janus-pro takes square sides of 256 to 512 on a 16 grid");
+                assert!(k["edit"].is_null() && k["negative"] == false && k["loras"] == false && k["transparent"] == false, "{id}: janus-pro: text to image, no negative prompt, LoRAs or alpha");
             }
             "hunyuanimage-2.1" | "ming-image" | "moss-image" => {
                 assert!(k["edit"].is_null() && hi <= 4096, "{id}: text to image only, 4096 a side at most");
