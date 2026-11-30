@@ -231,6 +231,8 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_Q35_LOOP_OMEGA` | the checkpoint's, else 0.15 from 3 passes on, 0 below | LoopCD-Hidden's weight (0: off) (--opt-loop-omega) | llm qwen35 |
 | `NS_Q35_LOOP_CD_REF` | prev | what LoopCD-Hidden extrapolates away from: `prev` (the pass before the last) or `first` (pass 0) (--opt-loop-cd-ref) | llm qwen35 |
 | `NS_Q35_LOOP_MTP` | unset | the Looped adapter's calibrated MTP head (`model-mtp.safetensors`, bfloat16; made Q8_0 at load) in the GGUF MTP's place: it reads the model's embedding and head and the hidden state before the output norm (--opt-loop-mtp) | llm qwen35 |
+| `LQ_REF_VENV` | /var/mnt/2TBSSD/nextsycl-ref/venv | Debug: the Python venv (torch, gguf, safetensors) `reference/looped-qwen38/run-ref.sh` mounts into its container | reference looped-qwen38 |
+| `LQ_SCRAMBLE_HEADS` | unset | Debug: 1 makes `reference/looped-qwen38/ref.py` apply the DeltaNet LoRAs in the GGUF's head order (a missing reorder), to show the check tells it apart | reference looped-qwen38 |
 | `NS_Q35_MTP_CHAIN` | target | the calibrated MTP head's chained drafts: `target` reads the target's last hidden state again (the adapter's own drafting), `own` the head's normed output (llama.cpp's MTP) (--opt-mtp-chain) | llm qwen35 |
 | `NS_Q35_VISION` | an `mmproj*.gguf` beside the model | the vision tower's file (the model's mmproj GGUF, Qwen3-VL's ViT and merger: pictures in chat); 0: none (the model reads no pictures) (--opt-vision) | llm qwen35 |
 | `NS_Q35_IMAGE_TOKENS` | 4096 | the most prompt positions a picture takes (2 x 2 patches of 16 pixels each; larger pictures are scaled down to fit, and to what the prompt arena holds) (--opt-image-tokens) | llm qwen35 |
