@@ -8,6 +8,7 @@ mod dspine;
 mod eagle;
 pub mod engine;
 mod ffi;
+pub mod looped;
 mod probe;
 pub mod vision;
 
@@ -30,6 +31,12 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "eagle", env: "NS_Q35_EAGLE", value: "DIR|auto", help: "the EAGLE-4 draft's folder (config.json, model.safetensors), or auto: an eagle4/ folder beside the model (default: none). One GPU; in MTP's place", at: At::Load },
     EngineOption { name: "dspine", env: "NS_Q35_DSPINE", value: "DIR|auto", help: "the DSpine draft's folder (config.json, model.safetensors: Qwen3.8-27B-DSpine-b16), or auto: a dspine/ folder beside the model (default: none). One GPU; in MTP's place", at: At::Load },
     EngineOption { name: "eagle-ctx", env: "NS_Q35_EAGLE_CTX", value: "TOKENS", help: "positions the EAGLE-4 draft's cache holds (default 32768, 20 KiB each); no drafts past them", at: At::Load },
+    EngineOption { name: "loop", env: "NS_Q35_LOOP", value: "N", help: "Looped Qwen3.8: run the adapter's core layers (24-39) N times in all, 2 to 8, with NS_Q35_LOOP_ADAPTER (default 1: the stock model)", at: At::Load },
+    EngineOption { name: "loop-adapter", env: "NS_Q35_LOOP_ADAPTER", value: "FILE", help: "the Looped Qwen3.8 adapter's ckpt_*.safetensors (its .json beside it: core layers, LoRA alpha, T_max)", at: At::Load },
+    EngineOption { name: "loop-omega", env: "NS_Q35_LOOP_OMEGA", value: "W", help: "LoopCD-Hidden's weight (default: the checkpoint's, else 0.15 from 3 passes on, 0 below; 0: off)", at: At::Load },
+    EngineOption { name: "loop-cd-ref", env: "NS_Q35_LOOP_CD_REF", value: "prev|first", help: "what LoopCD extrapolates away from: the pass before the last (default) or pass 0", at: At::Load },
+    EngineOption { name: "loop-mtp", env: "NS_Q35_LOOP_MTP", value: "FILE", help: "the Looped adapter's calibrated MTP head (model-mtp.safetensors) in the GGUF MTP's place: the model's embedding and head, the hidden state before the output norm", at: At::Load },
+    EngineOption { name: "mtp-chain", env: "NS_Q35_MTP_CHAIN", value: "target|own", help: "the calibrated MTP head's chained drafts read the target's hidden state again (default) or the head's own output", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -131,7 +138,14 @@ impl Engine for engine::Qwen35<'_> {
             (true, false, _) => " mtp",
             _ => "",
         };
-        format!("qwen35 {kv} nsq35-1{draft}")
+        // looped: the extra passes' states follow the layers' (and the MTP head the adapter calibrated reads its own input)
+        let lp = self.lp.as_ref().map_or(String::new(), |x| format!(" {}", x.fingerprint()));
+        let cal = if std::env::var_os("NS_Q35_LOOP_MTP").is_some_and(|v| !v.is_empty()) && self.has_draft() && !self.drafts_with_eagle() && !self.drafts_with_dspine() {
+            "-cal"
+        } else {
+            ""
+        };
+        format!("qwen35 {kv} nsq35-1{draft}{cal}{lp}")
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
         Ok(Session::new(engine::Qwen35::session(self, max_ctx)?))

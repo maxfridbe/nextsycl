@@ -266,7 +266,7 @@ fn quant_q8_0(x: &[f32], out: &mut [u8]) {
 }
 
 /// A bfloat16 matrix [rows, cols] with the columns `cols_of` (in that order) as a Q8_0 Mat [rows, cols_of.len()]
-fn q8_columns(st: &SafeTensors, name: &str, cols_of: &[usize], gpu: &Arc<Gpu>) -> Result<Mat> {
+pub(crate) fn q8_columns(st: &SafeTensors, name: &str, cols_of: &[usize], gpu: &Arc<Gpu>) -> Result<Mat> {
     let t = st.need(name).map_err(|x| e(x.0))?;
     if t.dtype != "BF16" || t.shape.len() != 2 {
         return Err(e(format!("{name}: {} {:?}, not a bfloat16 matrix", t.dtype, t.shape)));

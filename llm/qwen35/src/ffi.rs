@@ -167,6 +167,20 @@ pub struct Silo {
     pub xmx_covers: Option<unsafe extern "C" fn(c_int, i64, i64, i64) -> c_int>,
     /// the DSpine draft's kernels (silo/dspine.cpp); None: a silo built before them
     pub dsp: Option<Dsp>,
+    /// the Looped Qwen3.8 adapter's row-wise steps (silo/loop.cpp); None: a silo built before them
+    pub lp: Option<LoopK>,
+}
+
+/// The Looped Qwen3.8 adapter's steps (silo.h: ns_q35_loop_*)
+pub struct LoopK {
+    /// (a, ns, delta, gs, gm, out, rows, C, eps)
+    pub entry: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, i64, i64, f32) -> c_int,
+    /// (x, delta, g, dk, rows, C)
+    pub mix: unsafe extern "C" fn(G, *mut f32, *const f32, *const f32, *const f32, i64, i64) -> c_int,
+    /// (m, ref, omega, rows, C, eps)
+    pub cd: unsafe extern "C" fn(G, *mut f32, *const f32, f32, i64, i64, f32) -> c_int,
+    /// (T, N, K, x, ldx, w, y, ldy, accumulate): rows summed alike whatever T (decode and verify rows)
+    pub gemv: unsafe extern "C" fn(G, i64, i64, i64, *const f32, i64, *const f32, *mut f32, i64, c_int) -> c_int,
 }
 
 /// The DSpine draft's code bridge and refinement kernels (silo.h: ns_q35_dsp_*)
@@ -250,6 +264,11 @@ fn bind(lib: &nextsycl_core::SiloLib) -> std::result::Result<Silo, String> {
                 base: sym!("ns_q35_dsp_base"),
                 pick: sym!("ns_q35_dsp_pick"),
             })
+        },
+        lp: if lib.symbol("ns_q35_loop_cd").is_null() {
+            None
+        } else {
+            Some(LoopK { entry: sym!("ns_q35_loop_entry"), mix: sym!("ns_q35_loop_mix"), cd: sym!("ns_q35_loop_cd"), gemv: sym!("ns_q35_loop_gemv") })
         },
     })
 }

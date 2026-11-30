@@ -226,6 +226,12 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_Q35_MMVQ_GROUPS` | 512 | Experiment: work-groups of the silo's matrix-vector kernels with a lookup table | kernels:qwen35 silo |
 | `NS_Q35_MMVQ_ROWS` | 0 (each type's own) | Experiment: rows a sub-group (1, 2 or 4) for every 256-block type of the silo's matrix-vector kernels | kernels:qwen35 silo |
 | `NS_Q35_MTP` | the first .gguf in an MTP/ folder beside the model | the MTP draft block's GGUF (--opt-mtp) | llm qwen35 |
+| `NS_Q35_LOOP` | 1 (the stock model) | Looped Qwen3.8 (docs/ports/looped-qwen38.md): the adapter's core layers (24-39) run N times in all, 2 to 8, each extra pass with its own caches; needs `NS_Q35_LOOP_ADAPTER` and the silo (--opt-loop) | llm qwen35 |
+| `NS_Q35_LOOP_ADAPTER` | unset | the Looped Qwen3.8 adapter's `ckpt_*.safetensors` (sliderforthewin/Looped-Qwen3.8-27B: `v3.1/ckpt_200` or `ckpt_final`), its `.json` beside it (--opt-loop-adapter) | llm qwen35 |
+| `NS_Q35_LOOP_OMEGA` | the checkpoint's, else 0.15 from 3 passes on, 0 below | LoopCD-Hidden's weight (0: off) (--opt-loop-omega) | llm qwen35 |
+| `NS_Q35_LOOP_CD_REF` | prev | what LoopCD-Hidden extrapolates away from: `prev` (the pass before the last) or `first` (pass 0) (--opt-loop-cd-ref) | llm qwen35 |
+| `NS_Q35_LOOP_MTP` | unset | the Looped adapter's calibrated MTP head (`model-mtp.safetensors`, bfloat16; made Q8_0 at load) in the GGUF MTP's place: it reads the model's embedding and head and the hidden state before the output norm (--opt-loop-mtp) | llm qwen35 |
+| `NS_Q35_MTP_CHAIN` | target | the calibrated MTP head's chained drafts: `target` reads the target's last hidden state again (the adapter's own drafting), `own` the head's normed output (llama.cpp's MTP) (--opt-mtp-chain) | llm qwen35 |
 | `NS_Q35_VISION` | an `mmproj*.gguf` beside the model | the vision tower's file (the model's mmproj GGUF, Qwen3-VL's ViT and merger: pictures in chat); 0: none (the model reads no pictures) (--opt-vision) | llm qwen35 |
 | `NS_Q35_IMAGE_TOKENS` | 4096 | the most prompt positions a picture takes (2 x 2 patches of 16 pixels each; larger pictures are scaled down to fit, and to what the prompt arena holds) (--opt-image-tokens) | llm qwen35 |
 | `NS_Q35_VISION_DUMP` | unset | PREFIX: a picture's patches and rows written as raw float32 to PREFIX.patches.f32 and .rows.f32 (a check against llama.cpp's mtmd: reference/llama-dump/ns-mtmd-dump.cpp) | llm qwen35 |

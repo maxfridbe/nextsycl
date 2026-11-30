@@ -83,6 +83,19 @@ int ns_q35_dsp_base(ns_gpu* g, const float* raw, const float* norm_w, const void
 int ns_q35_dsp_pick(ns_gpu* g, const float* base, const float* rms, const float* q, int64_t qs, const int32_t* cand, int32_t anchor, const void* tsv_f16,
                     const void* tg_f16, const float* gate_bias, int32_t* idx, int64_t n, int64_t K, int64_t R);
 
+/* The Looped Qwen3.8 adapter's row-wise steps (loop.cpp; llm/qwen35/src/looped.rs, docs/ports/looped-qwen38.md), float32
+ * rows [rows, C], rms(v) = sqrt(mean v^2 + eps):
+ * entry: out = a + gs * (ns * rms(a) / rms(ns) - a) + gm * delta (the workspace entry; gs already tanh'd, gs / gm [C]).
+ * mix: x = x + dk * x + g * delta in place (the cross-pass mixer; g / dk [C]).
+ * cd: m = h * rms(m) / rms(h), h = m + omega * (m - ref), in place (LoopCD-Hidden with its RMS match). */
+int ns_q35_loop_entry(ns_gpu* g, const float* a, const float* ns, const float* delta, const float* gs, const float* gm, float* out, int64_t rows,
+                      int64_t C, float eps);
+int ns_q35_loop_mix(ns_gpu* g, float* x, const float* delta, const float* gv, const float* dk, int64_t rows, int64_t C);
+int ns_q35_loop_cd(ns_gpu* g, float* m, const float* ref, float omega, int64_t rows, int64_t C, float eps);
+/* gemv: y [T, N] (+)= x [T, K] . w [N, K]^T for decode and verify rows (T <= 8): each output summed in the same order
+ * whatever T (a work-group of 256 an output for K >= 256, else a work-item), so a verify pass's rows equal one-row passes */
+int ns_q35_loop_gemv(ns_gpu* g, int64_t T, int64_t N, int64_t K, const float* x, int64_t ldx, const float* w, float* y, int64_t ldy, int acc);
+
 #ifdef __cplusplus
 }
 #endif

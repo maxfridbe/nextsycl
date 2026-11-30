@@ -234,6 +234,8 @@ pub struct Session {
     id: u64,
     /// the draft block's cache and inputs (MTP loaded)
     mtp: Option<MtpState>,
+    /// looped (looped.rs): each extra pass's states of the core layers (pass p: loops[p - 1][l - core start])
+    loops: Vec<Vec<LState>>,
 }
 
 /// A session's draft block state: its cache ([heads][cap][head] half: MTP's the target's kv heads and max_ctx, EAGLE's
@@ -327,11 +329,16 @@ impl Decoder {
     }
 }
 
-/// The MTP draft block (its own file: block `layers`, its token embedding and head)
+/// The MTP draft block (its own file: block `layers`, its token embedding and head; or the Looped adapter's calibrated
+/// head - `NS_Q35_LOOP_MTP`, bfloat16 safetensors made Q8_0 at load - on the model's own embedding and head)
 struct Mtp {
-    file: Box<Gguf>,
-    embd: Tensor,
-    vocab: usize,
+    /// its GGUF, its token embedding and vocabulary (None: the model's)
+    src: Option<(Box<Gguf>, Tensor, usize)>,
+    /// it reads the hidden state before the output norm (the calibrated head was trained on it), else after
+    prenorm: bool,
+    /// a chained draft reads the block's own normed output (llama.cpp's MTP), else the target's hidden state again
+    /// (speculative.py's `_draft_with_mtp` for the calibrated head)
+    chain_own: bool,
     /// eh_proj's columns for the embedding and for the hidden state (split at load: two products, no concatenation)
     eh_e: Mat,
     eh_h: Mat,
@@ -344,7 +351,8 @@ struct Mtp {
     gate: Mat,
     up: Mat,
     down: Mat,
-    output: Mat,
+    /// its head (None: the model's)
+    output: Option<Mat>,
 }
 
 /// Each DeltaNet layer's state after each row of a verify pass but the last (its recurrence [rows-1][48][128][128],
@@ -356,6 +364,8 @@ struct Snaps {
     second: Option<Vec<(DevBuf, DevBuf)>>,
     /// the last pass's verify rows: (session, position, rows, set)
     of: Vec<(u64, usize, usize, usize)>,
+    /// looped: the extra passes' DeltaNet layers' snapshots (pass p's j-th core DeltaNet layer at (p - 1) x per pass + j)
+    loops: Vec<(DevBuf, DevBuf)>,
 }
 
 impl Snaps {
@@ -419,6 +429,8 @@ pub struct Qwen35<'g> {
     eagle: Option<crate::eagle::Eagle>,
     /// the DSpine draft (dspine.rs): a block drafted in parallel, in MTP's place when its folder is found (one GPU)
     dspine: Option<crate::dspine::Dspine>,
+    /// the Looped Qwen3.8 adapter (looped.rs; NS_Q35_LOOP >= 2): layers cs..ce run again with it
+    pub lp: Option<crate::looped::Looped>,
     /// drafts a step
     drafts: usize,
     /// the verify passes' DeltaNet snapshots (under `work`)
@@ -580,6 +592,13 @@ impl<'g> Qwen35<'g> {
             Some(s) => format!("qwen35: tuned kernels from its silo {}", s.path.display()),
             None => "qwen35: no silo - the shared kernels".into(),
         });
+        // the Looped adapter (NS_Q35_LOOP >= 2): its row-wise steps are the silo's
+        let loop_set = crate::looped::settings()?;
+        if loop_set.is_some() && !silo.is_some_and(|s| s.lp.is_some()) {
+            return Err(e("qwen35: NS_Q35_LOOP needs the silo's loop kernels (dist/silo/libnextsycl-qwen35.so with silo/loop.cpp)"));
+        }
+        // the calibrated MTP head (NS_Q35_LOOP_MTP), in the GGUF MTP's place
+        let cal_mtp = if draft && draft_count() > 0 { crate::looped::mtp_path() } else { None };
         // the attention cache's forms (the GPU filled first, the others): a quantized cache is read by the silo's attention
         let (mut kv_fill, mut kv_other) = kv_mode().map_err(e)?;
         if silo.is_none() && (kv_fill, kv_other) != (KvTy::F16, KvTy::F16) {
@@ -606,7 +625,7 @@ impl<'g> Qwen35<'g> {
         // the draft block: its file's tensors but its token embedding (rows read from the file), its snapshots
         let drafts = if draft { draft_count() } else { 0 };
         // the DSpine draft (one GPU): in MTP's place (and EAGLE's)
-        let dsp_dir = match (drafts > 0).then(|| f.paths.first().and_then(|p| crate::dspine::path(p))).flatten() {
+        let dsp_dir = match (drafts > 0 && loop_set.is_none() && cal_mtp.is_none()).then(|| f.paths.first().and_then(|p| crate::dspine::path(p))).flatten() {
             Some(d) if gpus.len() > 1 => {
                 log(format!("qwen35: the DSpine draft {} runs on one GPU: MTP instead", d.display()));
                 None
@@ -621,7 +640,7 @@ impl<'g> Qwen35<'g> {
             None => None,
         };
         // the EAGLE-4 draft (one GPU): in MTP's place
-        let eagle_dir = match (drafts > 0 && dsp_dir.is_none()).then(|| f.paths.first().and_then(|p| crate::eagle::path(p))).flatten() {
+        let eagle_dir = match (drafts > 0 && dsp_dir.is_none() && loop_set.is_none() && cal_mtp.is_none()).then(|| f.paths.first().and_then(|p| crate::eagle::path(p))).flatten() {
             Some(d) if gpus.len() > 1 => {
                 log(format!("qwen35: the EAGLE-4 draft {} runs on one GPU: MTP instead", d.display()));
                 None
@@ -635,7 +654,7 @@ impl<'g> Qwen35<'g> {
             },
             None => None,
         };
-        let mfile = match (drafts > 0 && eagle_dir.is_none() && dsp_dir.is_none()).then(|| mtp_path(f)).flatten() {
+        let mfile = match (drafts > 0 && eagle_dir.is_none() && dsp_dir.is_none() && cal_mtp.is_none()).then(|| mtp_path(f)).flatten() {
             Some(p) => match Gguf::open(&p) {
                 Ok(m) => Some(Box::new(m)),
                 Err(x) => {
@@ -647,22 +666,41 @@ impl<'g> Qwen35<'g> {
         };
         let lin_state = (g.v_heads * g.state * g.state + (g.conv - 1) * g.conv_dim()) * 4;
         let snap_bytes = (g.layers - (0..g.layers).filter(|l| g.full(*l)).count()) * drafts * lin_state;
+        let cal_w = match &cal_mtp {
+            Some(p) => mtp_cal_bytes(p)?,
+            None => 0,
+        };
         let mtp_w = mfile.as_ref().map_or(0, |m| m.tensors.iter().filter(|t| t.name != "token_embd.weight").map(|t| t.bytes).sum::<u64>())
-            + eagle_dir.as_ref().map_or(0, |d| d.1) + dsp_dir.as_ref().map_or(0, |d| d.1);
-        let mtp_bytes = mtp_w + if mfile.is_some() || eagle_dir.is_some() || dsp_dir.is_some() { snap_bytes as u64 } else { 0 };
+            + eagle_dir.as_ref().map_or(0, |d| d.1) + dsp_dir.as_ref().map_or(0, |d| d.1) + cal_w;
+        let mtp_bytes = mtp_w + if mfile.is_some() || eagle_dir.is_some() || dsp_dir.is_some() || cal_mtp.is_some() { snap_bytes as u64 } else { 0 };
         let margin: u64 = 1536 << 20;
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         // the draft block's pass behind a chunk's: its inputs and outputs beside the main pass's
-        let has_mtp = mfile.is_some();
+        let has_mtp = mfile.is_some() || cal_mtp.is_some();
+        // looped: the adapter (float32), the extra passes' DeltaNet snapshots; per core layer its extra passes' caches
+        let (loop_cs, loop_ce, loop_t) = match &loop_set {
+            Some(s) => {
+                let m = crate::looped::Meta::parse(&std::fs::read_to_string(s.adapter.with_extension("json")).unwrap_or_else(|_| "{}".into()))?;
+                (m.core_start, m.core_end, s.passes)
+            }
+            None => (0, 0, 1),
+        };
+        let core_lin = (loop_cs..loop_ce).filter(|l| !g.full(*l)).count();
+        let loop_w = match &loop_set {
+            Some(s) => crate::looped::gpu_bytes(&s.adapter, s.passes)? + ((loop_t - 1) * core_lin * drafts * lin_state) as u64,
+            None => 0,
+        };
+        let looping = loop_set.is_some();
         // EAGLE: the pass's three aux states, its rows' work (EAGLE_ROWS at a time)
         let has_eagle = eagle_dir.is_some();
         // DSpine: the pass's five aux states, its context rows' work (DSP_ROWS at a time)
         let has_dspine = dsp_dir.is_some();
         let arena_of = |c: usize| arena_bytes(&g, c) + if has_mtp { c * 8 * g.n_embd * 4 } else { 0 }
+            + if looping { c * 7 * g.n_embd * 4 + (16 << 20) } else { 0 }
             + if has_dspine { (5 * c * g.n_embd + DSP_ROWS.min(c) * 12 * g.n_embd) * 4 + (64 << 20) } else { 0 }
             + if has_eagle { (3 * c * g.n_embd + EAGLE_ROWS.min(c) * (18 * g.n_embd + 2 * EAGLE_FF)) * 4 + (64 << 20) } else { 0 };
         let (chunk, bounds) = if gpus.len() == 1 {
-            let fixed = weights + mtp_bytes + w16_bytes as u64 + margin;
+            let fixed = weights + mtp_bytes + loop_w + w16_bytes as u64 + margin;
             let chunk = chunk_setting().unwrap_or_else(|| {
                 [2048, 1024].into_iter().find(|c| fixed + arena_bytes(&g, *c) as u64 + SESSION_ROOM <= free[0]).unwrap_or(512)
             });
@@ -678,9 +716,13 @@ impl<'g> Qwen35<'g> {
             let ctx = if kv.0 > 0 { kv.0 } else { 32768 };
             let mtp_on = has_mtp;
             // a layer's cost with the cache's form of the GPU it lands on: the last GPU's (filled first), the others'
+            // (looped: a core layer's caches once a pass, the adapter with the first core layer)
             let cost_of = |ty: KvTy| -> Vec<u64> {
-                (0..g.layers).map(|l| layer_w[l] + if g.full(l) { (2 * g.heads_kv * ctx * ty.row(g.head)) as u64 } else {
-                    (lin_state * (1 + if mtp_on { drafts } else { 0 })) as u64
+                (0..g.layers).map(|l| {
+                    let reps = if (loop_cs..loop_ce).contains(&l) { loop_t as u64 } else { 1 };
+                    layer_w[l] + reps * if g.full(l) { (2 * g.heads_kv * ctx * ty.row(g.head)) as u64 } else {
+                        (lin_state * (1 + if mtp_on { drafts } else { 0 })) as u64
+                    } + if l == loop_cs && looping { loop_w } else { 0 }
                 }).collect()
             };
             let split_env: Option<Vec<usize>> = std::env::var("NS_SPLIT").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
@@ -835,8 +877,30 @@ impl<'g> Qwen35<'g> {
         }
         let output_norm = vec_mat(f, &lastg, k, "output_norm.weight", &mut loaded)?.buf;
         let output = vec_mat(f, &lastg, k, if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, &mut loaded)?;
-        let mtp = match mfile {
-            Some(m) => Some(load_mtp(m, &g, &lastg, k, &mut loaded)?),
+        let mtp = match (mfile, &cal_mtp) {
+            (Some(m), _) => Some(load_mtp(m, &g, &lastg, k, &mut loaded)?),
+            (None, Some(p)) => {
+                let m = load_mtp_cal(p, &g, &lastg, k, &mut loaded)?;
+                log(format!("qwen35: the calibrated MTP head {} (Q8_0 from bfloat16; reads the hidden state before the output norm, chains on it{})",
+                            p.display(), if m.chain_own { " - NS_Q35_MTP_CHAIN=own: on its own output" } else { "" }));
+                Some(m)
+            }
+            (None, None) => None,
+        };
+        // the Looped adapter on its core layers' GPU (all of them on one)
+        let lp = match loop_set {
+            Some(s) => {
+                let dev = layer_dev[loop_cs];
+                if (loop_cs..loop_ce).any(|l| layer_dev[l] != dev) {
+                    return Err(e(format!("qwen35: looped layers {loop_cs}-{} split over two GPUs; NS_SPLIT a first layer outside them", loop_ce - 1)));
+                }
+                let full = |l: usize| g.full(l);
+                let shape = crate::looped::Shape { layers: g.layers, n_embd: g.n_embd, n_ff: g.n_ff, full: &full, k_heads: g.k_heads, v_heads: g.v_heads,
+                                                   state: g.state, q_rows: g.heads * 2 * g.head, kv_rows: g.heads_kv * g.head, att: g.heads * g.head };
+                let x = crate::looped::Looped::load(s, &shape, &gpus[dev], log)?;
+                loaded += x.bytes;
+                Some(x)
+            }
             None => None,
         };
         let eagle = match eagle_dir {
@@ -863,10 +927,19 @@ impl<'g> Qwen35<'g> {
         };
         let drafts = if mtp.is_some() || eagle.is_some() || dspine.is_some() { drafts } else { 0 };
         let mut snap_layers = Vec::new();
+        let mut snap_loops = Vec::new();
         if drafts > 0 {
             for l in (0..g.layers).filter(|l| !g.full(*l)) {
                 let gpu = &gpus[layer_dev[l]];
                 snap_layers.push((DevBuf::f32(gpu, drafts * g.v_heads * g.state * g.state)?, DevBuf::f32(gpu, drafts * (g.conv - 1) * g.conv_dim())?));
+            }
+            if let Some(x) = &lp {
+                for _ in 1..x.passes() {
+                    for l in (x.cs..x.ce).filter(|l| !g.full(*l)) {
+                        let gpu = &gpus[layer_dev[l]];
+                        snap_loops.push((DevBuf::f32(gpu, drafts * g.v_heads * g.state * g.state)?, DevBuf::f32(gpu, drafts * (g.conv - 1) * g.conv_dim())?));
+                    }
+                }
             }
         }
         log(match (&mtp, &eagle) {
@@ -926,7 +999,7 @@ impl<'g> Qwen35<'g> {
             None => None,
         };
         Ok(Qwen35 { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(Vec::new()), k, layers, output_norm, output, embd, chunk,
-                    work: Mutex::new(()), mtp, eagle, dspine, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, second: None, of: Vec::new() }), vh, next_id: 0.into(), vision, capture: Mutex::new(None), kv_rot: kv_rot() && kv_tys.iter().any(|t| *t != KvTy::F16), kv_tys, graphs: Mutex::new(Graphs::default()), skip: false.into(), graphs_off: false.into(),
+                    work: Mutex::new(()), mtp, eagle, dspine, lp, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, second: None, of: Vec::new(), loops: snap_loops }), vh, next_id: 0.into(), vision, capture: Mutex::new(None), kv_rot: kv_rot() && kv_tys.iter().any(|t| *t != KvTy::F16), kv_tys, graphs: Mutex::new(Graphs::default()), skip: false.into(), graphs_off: false.into(),
                     probe,
                     load_s, load_bytes: loaded })
     }
@@ -1531,7 +1604,7 @@ impl<'g> Qwen35<'g> {
     /// A full-attention layer on h [t, n_embd]: its output [t, n_embd]. The rows are one conversation's or several's
     /// (`segs`: each its rows, position, rotary positions and cache): the products take all rows at once, the positions,
     /// caches and attention each conversation's own rows - each as its own pass would
-    fn full(&self, a: &Full, segs: &[FullSeg], h: &DevBuf, hq8: Option<&Q8>, t: usize) -> Result<DevBuf> {
+    fn full(&self, a: &Full, segs: &[FullSeg], h: &DevBuf, hq8: Option<&Q8>, t: usize, lr: Option<&crate::looped::LayerLoras>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hq, hk, d) = (g.heads, g.heads_kv, g.head);
         let qf = self.arena().f32(t * hq * 2 * d)?;
@@ -1540,6 +1613,11 @@ impl<'g> Qwen35<'g> {
         self.matmul("q", &a.q, h, hq8, t, &qf)?;
         self.matmul("k", &a.k, h, hq8, t, &kr)?;
         self.matmul("v", &a.v, h, hq8, t, &vr)?;
+        if let Some(lr) = lr {
+            self.lora(&lr.q, h, t, &qf)?;
+            self.lora(&lr.k, h, t, &kr)?;
+            self.lora(&lr.v, h, t, &vr)?;
+        }
         let q = self.arena().f32(t * hq * d)?;
         let kn = self.arena().f32(t * hk * d)?;
         let att = self.arena().f32(t * hq * d)?;
@@ -1634,13 +1712,96 @@ impl<'g> Qwen35<'g> {
                 || unsafe { (k.gate_mul)(self.raw(), att.fp(), qf.fp(), (hq * 2 * d) as i64, t as i64, hq as i64, d as i64) })?;
         let out = self.arena().f32(t * g.n_embd)?;
         self.matmul("o", &a.o, &att, None, t, &out)?;
+        if let Some(lr) = lr {
+            self.lora(&lr.o, &att, t, &out)?;
+        }
         Ok(out)
+    }
+
+    /// A LoRA's delta added to a projection's output: y [t, out] += (x [t, in] . A^T) . B_eff^T (looped.rs)
+    fn lora(&self, l: &Option<crate::looped::Lora>, x: &DevBuf, t: usize, y: &DevBuf) -> Result<()> {
+        let Some(l) = l else { return Ok(()) };
+        let tmp = self.arena().f32(t * l.rank)?;
+        self.gemm32("lora a", t, l.rank, l.inp, x, &l.a, &tmp, false)?;
+        self.gemm32("lora b", t, l.out, l.rank, &tmp, &l.b, y, true)
+    }
+
+    /// The RMS norm with its own eps (the adapter's norms: 1e-5)
+    fn rms_eps(&self, x: &DevBuf, w: &DevBuf, y: &DevBuf, rows: usize, c: usize, eps: f32) -> Result<()> {
+        // SAFETY: x and y [rows, c], w c floats.
+        self.op("rms norm", String::new, 8 * rows * c + 4 * c, 4 * rows * c, || unsafe { (self.k.rms_norm)(self.raw(), x.fp(), w.fp(), y.fp(), rows as i64, c as i64, eps) })
+    }
+
+    /// y [t, n] (+)= x [t, kk] . w [n, kk]^T in float32 (the adapter's rank-128 products)
+    #[allow(clippy::too_many_arguments)]
+    fn gemm32(&self, role: &'static str, t: usize, n: usize, kk: usize, x: &DevBuf, w: &DevBuf, y: &DevBuf, acc: bool) -> Result<()> {
+        let k = self.k;
+        let key = || format!("{n}x{kk}");
+        // decode and verify rows (up to 8): the silo's gemv, each output summed the same way whatever the rows (a verify
+        // pass then equals one-row passes, as the engine's other decode kernels); prompt chunks: oneMKL
+        if t <= 8 {
+            let lk = self.loop_k()?;
+            // SAFETY: x [t, kk], w [n, kk], y [t, n] float32.
+            return self.op(role, key, 4 * (t * kk + n * kk + t * n), 2 * t * n * kk, || unsafe {
+                (lk.gemv)(self.raw(), t as i64, n as i64, kk as i64, x.fp(), kk as i64, w.fp(), y.fp(), n as i64, acc as c_int)
+            });
+        }
+        // SAFETY: x [t, kk], w [n, kk], y [t, n] float32.
+        self.op(role, key, 4 * (t * kk + n * kk + t * n), 2 * t * n * kk, || unsafe {
+            (k.gemm)(self.raw(), t as i64, n as i64, kk as i64, x.fp(), kk as i64, w.fp(), y.fp(), n as i64, acc as c_int)
+        })
+    }
+
+    /// The loop's kernels (the silo's loop.cpp: checked at load)
+    fn loop_k(&self) -> Result<&'static ffi::LoopK> {
+        self.silo().and_then(|s| s.lp.as_ref()).ok_or_else(|| e("qwen35: the silo's loop kernels on this GPU"))
+    }
+
+    /// Pass p's workspace entry: x = anchor + gs (rms_match(ns, anchor) - anchor) + gm . ([ns | na] A^T) B^T, ns / na the
+    /// previous pass's output and the anchor normed (looped.rs)
+    fn loop_entry(&self, lp: &crate::looped::Looped, p: usize, anchor: &DevBuf, mprev: &DevBuf, x: &DevBuf, t: usize) -> Result<()> {
+        let (ne, r) = (self.g.n_embd, lp.rank);
+        let lk = self.loop_k()?;
+        let mark = self.arena().mark();
+        let (ns, na, delta) = (self.arena().f32(t * ne)?, self.arena().f32(t * ne)?, self.arena().f32(t * ne)?);
+        let tmp = self.arena().f32(t * r)?;
+        self.rms_eps(mprev, &lp.entry_norm_s, &ns, t, ne, 1e-5)?;
+        self.rms_eps(anchor, &lp.entry_norm_a, &na, t, ne, 1e-5)?;
+        self.gemm32("loop entry a", t, r, ne, &ns, &lp.entry_as, &tmp, false)?;
+        self.gemm32("loop entry a", t, r, ne, &na, &lp.entry_aa, &tmp, true)?;
+        self.gemm32("loop entry b", t, ne, r, &tmp, &lp.entry_b, &delta, false)?;
+        let ps = &lp.passes[p - 1];
+        // SAFETY: rows [t, ne] each, the gates [ne].
+        self.op("loop entry", String::new, 4 * 5 * t * ne, 10 * t * ne, || unsafe {
+            (lk.entry)(self.raw(), anchor.fp(), ns.fp(), delta.fp(), ps.gs.fp(), ps.gm.fp(), x.fp(), t as i64, ne as i64, 1e-6)
+        })?;
+        self.arena().rewind(mark);
+        Ok(())
+    }
+
+    /// Pass p's mixer before core layer i: x = x + dk x + g . (rms_norm(m_prev) A^T) B^T (looped.rs)
+    fn loop_mix(&self, lp: &crate::looped::Looped, p: usize, i: usize, mprev: &DevBuf, x: &DevBuf, t: usize) -> Result<()> {
+        let (ne, r) = (self.g.n_embd, lp.rank);
+        let lk = self.loop_k()?;
+        let mark = self.arena().mark();
+        let (u, delta, tmp) = (self.arena().f32(t * ne)?, self.arena().f32(t * ne)?, self.arena().f32(t * r)?);
+        let mx = &lp.mixers[i];
+        self.rms_eps(mprev, &mx.norm, &u, t, ne, 1e-5)?;
+        self.gemm32("loop mix a", t, r, ne, &u, &mx.a, &tmp, false)?;
+        self.gemm32("loop mix b", t, ne, r, &tmp, &mx.b, &delta, false)?;
+        let ps = &lp.passes[p - 1];
+        // SAFETY: x and delta [t, ne], the gates [ne].
+        self.op("loop mix", String::new, 4 * 4 * t * ne, 4 * t * ne, || unsafe {
+            (lk.mix)(self.raw(), x.fp(), delta.fp(), ps.mg[i].fp(), ps.mdk[i].fp(), t as i64, ne as i64)
+        })?;
+        self.arena().rewind(mark);
+        Ok(())
     }
 
     /// A DeltaNet layer on h [t, n_embd]: its output [t, n_embd]. `segs`: each conversation's rows with its state, conv
     /// inputs and where the state after each row but the last goes (a verify pass's snapshots: the recurrence's, the
     /// conv's) - the recurrence and the conv each conversation's own, the rest over all rows
-    fn linear(&self, a: &Linear, segs: &[LinSeg], h: &DevBuf, hq8: Option<&Q8>, t: usize) -> Result<DevBuf> {
+    fn linear(&self, a: &Linear, segs: &[LinSeg], h: &DevBuf, hq8: Option<&Q8>, t: usize, lr: Option<&crate::looped::LayerLoras>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hv, hk, d, cd) = (g.v_heads, g.k_heads, g.state, g.conv_dim());
         let qkv = self.arena().f32(t * cd)?;
@@ -1662,6 +1823,11 @@ impl<'g> Qwen35<'g> {
                 (alpha, beta)
             }
         };
+        if let Some(lr) = lr {
+            self.lora(&lr.qkv, h, t, &qkv)?;
+            self.lora(&lr.beta, h, t, &beta)?;
+            self.lora(&lr.alpha, h, t, &alpha)?;
+        }
         let eg = self.arena().f32(t * hv * d)?;
         let co = self.arena().f32(t * cd)?;
         let q = self.arena().f32(t * hv * d)?;
@@ -1702,6 +1868,9 @@ impl<'g> Qwen35<'g> {
         }
         let out = self.arena().f32(t * g.n_embd)?;
         self.matmul("out", &a.out, &y, None, t, &out)?;
+        if let Some(lr) = lr {
+            self.lora(&lr.out, &y, t, &out)?;
+        }
         Ok(out)
     }
 
@@ -1785,14 +1954,32 @@ impl<'g> Qwen35<'g> {
             Some(_) => Some(self.arena().f32(5 * t * g.n_embd)?),
             None => None,
         };
-        // decode rows (no pictures, no capture, no profile, no EAGLE): the layers as graphs
-        let graphed = t <= 8 && !pictures && !probing && self.probe.is_none() && self.eagle.is_none() && self.dspine.is_none() && graphs_on()
-            && !self.graphs_off.load(std::sync::atomic::Ordering::Relaxed);
+        // decode rows (no pictures, no capture, no profile, no EAGLE, not looped): the layers as graphs
+        let graphed = t <= 8 && !pictures && !probing && self.probe.is_none() && self.eagle.is_none() && self.dspine.is_none() && self.lp.is_none()
+            && graphs_on() && !self.graphs_off.load(std::sync::atomic::Ordering::Relaxed);
         if graphed {
             self.graph_start((s.id, t, snapping))?;
         }
+        // the layers in their order (looped: the core layers again for each extra pass - looped.rs `schedule`)
+        let lp = self.lp.as_ref();
+        let steps: Vec<(usize, usize)> = match lp {
+            Some(x) => x.schedule(g.layers),
+            None => (0..g.layers).map(|l| (l, 0)).collect(),
+        };
+        // looped: the anchor (the stream entering the core), the last pass's output m_{p-1}, pass 0's (LoopCD's "first")
+        let mut lbufs: Option<(DevBuf, DevBuf, Option<DevBuf>)> = None;
+        // looped: the core's DeltaNet layers a pass (the extra passes' snapshots), this pass's so far
+        let per_pass = lp.map_or(0, |x| (x.cs..x.ce).filter(|l| !g.full(*l)).count());
+        let mut lj = 0;
+        let ne = g.n_embd;
         // the arena past this point is the layer's own, made again each layer
-        for (l, (ly, st)) in self.layers.iter().zip(s.layers.iter()).enumerate() {
+        for &(l, p) in &steps {
+            let ly = &self.layers[l];
+            let st = match (p, lp) {
+                (0, _) => &s.layers[l],
+                (_, Some(x)) => &s.loops[p - 1][l - x.cs],
+                _ => return Err(e("qwen35: a loop pass without the loop")),
+            };
             // the next GPU's layers: the rows cross over, its own buffers for them
             if self.layer_dev[l] != self.cur.load(std::sync::atomic::Ordering::Relaxed) {
                 self.phase("GPU to GPU");
@@ -1804,18 +1991,50 @@ impl<'g> Qwen35<'g> {
                 ffn_u = self.arena().f32(t * g.n_ff)?;
                 ffn = self.arena().f32(t * g.n_embd)?;
             }
+            if let Some(lpx) = lp.filter(|lpx| l == lpx.cs) {
+                self.phase("loop");
+                if p == 0 {
+                    // the core's input, kept for every extra pass's entry
+                    let a = self.arena().f32(t * ne)?;
+                    a.copy_within(0, &x, 0, t * ne * 4)?;
+                    let m0 = match lpx.set.cd_ref {
+                        crate::looped::CdRef::First => Some(self.arena().f32(t * ne)?),
+                        crate::looped::CdRef::Prev => None,
+                    };
+                    lbufs = Some((a, self.arena().f32(t * ne)?, m0));
+                } else {
+                    // pass p starts from the entry over the anchor and the last pass's output
+                    let (a, m, _) = lbufs.as_ref().ok_or_else(|| e("qwen35: a loop pass before the core"))?;
+                    m.copy_within(0, &x, 0, t * ne * 4)?;
+                    self.loop_entry(lpx, p, a, m, &x, t)?;
+                    tap(&format!("loop{p}-entry"), &x)?;
+                    lj = 0;
+                }
+            }
             let mark = self.arena().mark();
+            if let (Some(lpx), true) = (lp, p > 0) {
+                let (_, m, _) = lbufs.as_ref().ok_or_else(|| e("qwen35: a loop pass before the core"))?;
+                self.loop_mix(lpx, p, l - lpx.cs, m, &x, t)?;
+            }
+            let lr = lp.and_then(|lpx| lpx.loras(l, p));
             self.phase(if ly.full.is_some() { "attention" } else { "deltanet" });
             let hq8 = self.norm(&x, &ly.attn_norm, &h, t, g.n_embd)?;
             let out = match (st, &ly.full, &ly.linear) {
                 (LState::Full { k, v }, Some(a), _) => {
-                    let seg = FullSeg { r0: 0, t, p0, rope: rope_at(self.layer_dev[l]), cap: s.max_ctx, k, v, probe: probing };
-                    self.full(a, &[seg], &h, hq8.as_ref(), t)?
+                    let seg = FullSeg { r0: 0, t, p0, rope: rope_at(self.layer_dev[l]), cap: s.max_ctx, k, v, probe: probing && p == 0 };
+                    self.full(a, &[seg], &h, hq8.as_ref(), t, lr)?
                 }
                 (LState::Linear { s: rs, conv }, _, Some(a)) => {
-                    let sn = snapping.then(|| (snaps.layers[li].0.fp(), snaps.layers[li].1.fp()));
-                    li += 1;
-                    self.linear(a, &[LinSeg { r0: 0, t, s: rs, conv, snap: sn }], &h, hq8.as_ref(), t)?
+                    let sn = if p == 0 {
+                        let v = snapping.then(|| (snaps.layers[li].0.fp(), snaps.layers[li].1.fp()));
+                        li += 1;
+                        v
+                    } else {
+                        let j = (p - 1) * per_pass + lj;
+                        lj += 1;
+                        snapping.then(|| (snaps.loops[j].0.fp(), snaps.loops[j].1.fp()))
+                    };
+                    self.linear(a, &[LinSeg { r0: 0, t, s: rs, conv, snap: sn }], &h, hq8.as_ref(), t, lr)?
                 }
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
             };
@@ -1824,13 +2043,23 @@ impl<'g> Qwen35<'g> {
             let hq8 = self.norm(&x, &ly.post_norm, &h, t, g.n_embd)?;
             self.matmul("gate", &ly.gate, &h, hq8.as_ref(), t, &ffn_g)?;
             self.matmul("up", &ly.up, &h, hq8.as_ref(), t, &ffn_u)?;
+            if let Some(lr) = lr {
+                self.lora(&lr.up, &h, t, &ffn_u)?;
+            }
             let nf = t * g.n_ff;
             // SAFETY: n floats each.
             self.op("swiglu", String::new, 12 * nf, 6 * nf,
                     || unsafe { (self.k.swiglu_clamp)(self.raw(), ffn_g.fp(), ffn_u.fp(), ffn_g.fp(), nf as i64, f32::INFINITY) })?;
             self.matmul("down", &ly.down, &ffn_g, None, t, &ffn)?;
+            if let Some(lr) = lr {
+                self.lora(&lr.down, &ffn_g, t, &ffn)?;
+            }
             self.add(&x, &ffn, t * g.n_embd)?;
-            tap(&format!("l_out-{l}"), &x)?;
+            if p == 0 {
+                tap(&format!("l_out-{l}"), &x)?;
+            } else {
+                tap(&format!("loop{p}-l_out-{l}"), &x)?;
+            }
             if let (Some((ea, _)), Some(a)) = (eagle, &aux) {
                 if let Some(j) = ea.ids.iter().position(|i| *i == l) {
                     a.copy_within(j * t * g.n_embd * 4, &x, 0, t * g.n_embd * 4)?;
@@ -1842,6 +2071,22 @@ impl<'g> Qwen35<'g> {
                 }
             }
             self.arena().rewind(mark);
+            if let Some(lpx) = lp.filter(|lpx| l + 1 == lpx.ce) {
+                if let (0, Some((_, _, Some(m0)))) = (p, &lbufs) {
+                    m0.copy_within(0, &x, 0, t * ne * 4)?;
+                }
+                if p + 1 == lpx.passes() && lpx.omega != 0.0 {
+                    // LoopCD-Hidden: the last pass's output pushed away from m_{T-2} (or pass 0's), its RMS kept
+                    let (_, m, m0) = lbufs.as_ref().ok_or_else(|| e("qwen35: LoopCD before the core"))?;
+                    let r = m0.as_ref().unwrap_or(m);
+                    let lk = self.loop_k()?;
+                    // SAFETY: x and r [t, ne].
+                    self.op("loop cd", String::new, 4 * 3 * t * ne, 8 * t * ne, || unsafe {
+                        (lk.cd)(self.raw(), x.fp(), r.fp(), lpx.omega, t as i64, ne as i64, 1e-6)
+                    })?;
+                    tap("loop-cd", &x)?;
+                }
+            }
         }
         if graphed {
             self.graph_finish()?;
@@ -1861,17 +2106,19 @@ impl<'g> Qwen35<'g> {
             let all = self.arena().f32(t * ne)?;
             let q = self.norm(&x, &self.output_norm, &all, t, ne)?;
             tap("result_norm", &all.view((t - n) * ne * 4, n * ne * 4)?)?;
+            // what the draft block reads: the normed rows, or (the calibrated head) the rows before the norm
+            let hsrc = if self.mtp.as_ref().is_some_and(|m| m.prenorm) { &x } else { &all };
             // the rows kept for a rollback; the draft block over this pass's rows: row i pairs token i with the hidden
             // state before it (the pending one, then this pass's)
-            self.vh.copy_within(0, &all, 0, t.min(8) * ne * 4)?;
+            self.vh.copy_within(0, hsrc, 0, t.min(8) * ne * 4)?;
             self.phase("mtp");
             let hs = self.arena().f32(t * ne)?;
             hs.copy_within(0, &ms.pending, 0, ne * 4)?;
             if t > 1 {
-                hs.copy_within(ne * 4, &all, 0, (t - 1) * ne * 4)?;
+                hs.copy_within(ne * 4, hsrc, 0, (t - 1) * ne * 4)?;
             }
             self.mtp_rows(ms, tokens, &hs, p0, s.max_ctx, false, rope_at(self.last()))?;
-            ms.pending.copy_within(0, &all, (t - 1) * ne * 4, ne * 4)?;
+            ms.pending.copy_within(0, hsrc, (t - 1) * ne * 4, ne * 4)?;
             self.phase("head");
             // the head reads the rows' Q8_1 forms when it takes them all; fewer rows (a short prompt's last) it quantizes
             // itself (the split layout does not slice by rows)
@@ -1934,12 +2181,13 @@ impl<'g> Qwen35<'g> {
         for (j, ms) in mss.iter().enumerate() {
             ms.chain.copy_within(0, &hn2, j * ne * 4, ne * 4)?;
         }
-        let logits = self.arena().f32(n * m.output.rows)?;
-        self.matmul("mtp head", &m.output, &hn2, q.as_ref(), n, &logits)?;
+        let head = m.output.as_ref().unwrap_or(&self.output);
+        let logits = self.arena().f32(n * head.rows)?;
+        self.matmul("mtp head", head, &hn2, q.as_ref(), n, &logits)?;
         let best = self.arena().bytes(4 * n)?;
         // SAFETY: logits [n, vocab] float32 -> each row's argmax (an int32 each).
-        self.op("argmax", String::new, n * m.output.rows * 4, 0,
-                || unsafe { (self.k.argmax)(self.raw(), logits.fp(), n as i64, m.output.rows as i64, best.ptr().cast()) })?;
+        self.op("argmax", String::new, n * head.rows * 4, 0,
+                || unsafe { (self.k.argmax)(self.raw(), logits.fp(), n as i64, head.rows as i64, best.ptr().cast()) })?;
         let mut b = vec![0u8; 4 * n];
         best.read(0, &mut b)?;
         Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
@@ -1950,7 +2198,10 @@ impl<'g> Qwen35<'g> {
     fn mtp_block(&self, m: &Mtp, segs: &[FullSeg], tokens: &[u32], hs: &DevBuf) -> Result<DevBuf> {
         let g = &self.g;
         let (t, ne) = (tokens.len(), g.n_embd);
-        let emb = self.embed_from(&m.file, &m.embd, m.vocab, tokens)?;
+        let emb = match &m.src {
+            Some((file, embd, vocab)) => self.embed_from(file, embd, *vocab, tokens)?,
+            None => self.embed(tokens)?,
+        };
         // a picture's positions read its rows here too
         if tokens.iter().any(|t| crate::vision::is_image(*t)) {
             self.put_images(tokens, &emb)?;
@@ -1967,7 +2218,7 @@ impl<'g> Qwen35<'g> {
         self.add(&cur, &tmp, t * ne)?;
         let h = self.arena().f32(t * ne)?;
         let hq8 = self.norm(&cur, &m.attn_norm, &h, t, ne)?;
-        let att = self.full(&m.attn, segs, &h, hq8.as_ref(), t)?;
+        let att = self.full(&m.attn, segs, &h, hq8.as_ref(), t, None)?;
         self.add(&cur, &att, t * ne)?;
         let hq8 = self.norm(&cur, &m.post_norm, &h, t, ne)?;
         let fg = self.arena().f32(t * g.n_ff)?;
@@ -2434,7 +2685,7 @@ impl<'g> Qwen35<'g> {
             let mut mss = Vec::with_capacity(n);
             for (r, &j) in live.iter().enumerate() {
                 let (s, ms) = (ss[j], ss[j].mtp.as_ref().ok_or_else(|| e("a draft without the draft block's state"))?);
-                hs.copy_within(r * ne * 4, if i == 0 { &ms.pending } else { &ms.chain }, 0, ne * 4)?;
+                hs.copy_within(r * ne * 4, if i == 0 || !m.chain_own { &ms.pending } else { &ms.chain }, 0, ne * 4)?;
                 segs.push(FullSeg { r0: r, t: 1, p0: s.pos + i, rope: Rope::From(s.pos + i - s.shift), cap: s.max_ctx, k: &ms.k, v: &ms.v, probe: false });
                 mss.push(ms);
             }
@@ -2461,12 +2712,13 @@ impl<'g> Qwen35<'g> {
         let k = self.drafts.min(s.max_ctx.saturating_sub(s.pos + 1));
         let mut out = Vec::with_capacity(k);
         let mut tok = tail;
+        let own = self.mtp.as_ref().is_none_or(|m| m.chain_own);
         // the draft block is on the last GPU
         self.on(self.last());
         for i in 0..k {
             self.arena().reset();
             self.phase("mtp draft");
-            let hs = if i == 0 { &ms.pending } else { &ms.chain };
+            let hs = if i == 0 || !own { &ms.pending } else { &ms.chain };
             let Some(t) = self.mtp_rows(ms, &[tok], hs, s.pos + i, s.max_ctx, true, Rope::From(s.pos + i - s.shift))? else { break };
             tok = t;
             out.push(tok);
@@ -2499,6 +2751,16 @@ impl<'g> Qwen35<'g> {
                 li += 1;
             }
         }
+        // looped: the extra passes' DeltaNet states (one snapshot set: no batch steps when looped)
+        let mut lj = 0;
+        for st in s.loops.iter().flatten() {
+            if let LState::Linear { s: rs, conv } = st {
+                let (ss, cs) = snaps.loops.get(lj).ok_or_else(|| e("qwen35: a looped rollback without the extra passes' snapshots"))?;
+                rs.copy_within(0, ss, (keep - 1) * sb, sb)?;
+                conv.copy_within(0, cs, (keep - 1) * cb, cb)?;
+                lj += 1;
+            }
+        }
         if let Some(ms) = &s.mtp {
             ms.pending.copy_within(0, &self.vh, (set * 8 + keep - 1) * g.n_embd * 4, g.n_embd * 4)?;
         }
@@ -2519,11 +2781,13 @@ impl<'g> Qwen35<'g> {
             (Some(_), _) => 2 * g.heads_kv * max_ctx * last_ty.row(g.head),
             _ => 0,
         };
-        // per GPU: its layers' share (the draft block's cache on the last)
+        // per GPU: its layers' share (the draft block's cache on the last; looped: the core layers' once a pass)
+        let reps = |l: usize| self.lp.as_ref().map_or(1, |x| if (x.cs..x.ce).contains(&l) { x.passes() } else { 1 });
         for (i, d) in self.devs.iter().enumerate() {
-            let full = (d.lb..d.le).filter(|l| g.full(*l)).count();
+            let full: usize = (d.lb..d.le).filter(|l| g.full(*l)).map(reps).sum();
+            let lin: usize = (d.lb..d.le).filter(|l| !g.full(*l)).map(reps).sum();
             let kv = if i == self.last() { mtp_kv } else { 0 };
-            let need = (full * 2 * g.heads_kv * max_ctx * self.kv_tys[i].row(g.head) + kv + (d.le - d.lb - full) * (g.v_heads * g.state * g.state + (g.conv - 1) * g.conv_dim()) * 4) as u64;
+            let need = (full * 2 * g.heads_kv * max_ctx * self.kv_tys[i].row(g.head) + kv + lin * (g.v_heads * g.state * g.state + (g.conv - 1) * g.conv_dim()) * 4) as u64;
             let (total, free) = d.gpu.memory()?;
             let free = free.unwrap_or(total);
             if need + (1536 << 20) > free {
@@ -2531,10 +2795,9 @@ impl<'g> Qwen35<'g> {
                                      d.gpu.name, free as f64 / (1u64 << 30) as f64)));
             }
         }
-        let mut layers = Vec::with_capacity(g.layers);
-        for l in 0..g.layers {
+        let state = |l: usize| -> Result<LState> {
             let gpu = &self.devs[self.layer_dev[l]].gpu;
-            layers.push(if g.full(l) {
+            Ok(if g.full(l) {
                 let n = g.heads_kv * max_ctx * self.kv_tys[self.layer_dev[l]].row(g.head);
                 LState::Full { k: DevBuf::new(gpu, n)?, v: DevBuf::new(gpu, n)? }
             } else {
@@ -2543,7 +2806,18 @@ impl<'g> Qwen35<'g> {
                 s.fill(0)?;
                 conv.fill(0)?;
                 LState::Linear { s, conv }
-            });
+            })
+        };
+        let mut layers = Vec::with_capacity(g.layers);
+        for l in 0..g.layers {
+            layers.push(state(l)?);
+        }
+        // looped: each extra pass's own caches of the core layers
+        let mut loops = Vec::new();
+        if let Some(x) = &self.lp {
+            for _ in 1..x.passes() {
+                loops.push((x.cs..x.ce).map(state).collect::<Result<Vec<_>>>()?);
+            }
         }
         // the draft's cache: MTP's in the target's form, EAGLE's [40][its positions][128] half
         let shape = match (&self.mtp, &self.eagle) {
@@ -2564,11 +2838,11 @@ impl<'g> Qwen35<'g> {
             None => None,
         };
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Session { pos: 0, max_ctx, shift: 0, layers, last_rows: 0, id, mtp })
+        Ok(Session { pos: 0, max_ctx, shift: 0, layers, last_rows: 0, id, mtp, loops })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
-        for st in &s.layers {
+        for st in s.layers.iter().chain(s.loops.iter().flatten()) {
             if let LState::Linear { s, conv } = st {
                 s.fill(0)?;
                 conv.fill(0)?;
@@ -2588,7 +2862,10 @@ impl<'g> Qwen35<'g> {
             return Err(e(format!("a session of {} tokens into one of {}", src.pos, dst.max_ctx)));
         }
         let g = &self.g;
-        for (d, s) in dst.layers.iter().zip(&src.layers) {
+        if dst.loops.len() != src.loops.len() {
+            return Err(e("sessions of other shapes"));
+        }
+        for (d, s) in dst.layers.iter().chain(dst.loops.iter().flatten()).zip(src.layers.iter().chain(src.loops.iter().flatten())) {
             match (d, s) {
                 (LState::Full { k: dk, v: dv }, LState::Full { k: sk, v: sv }) => {
                     for h in 0..g.heads_kv {
@@ -2670,6 +2947,13 @@ impl<'g> Qwen35<'g> {
     pub fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
         let mut out = Vec::with_capacity(tokens.len());
+        // looped: a conversation at a time (the batch pass runs the layers once)
+        if self.lp.is_some() {
+            for (s, t) in sessions.iter_mut().zip(tokens) {
+                out.push(self.pass_in(s, &[*t], 1, &mut *tap)?.pop().unwrap_or_default());
+            }
+            return Ok(out);
+        }
         for (ss, ts) in sessions.chunks_mut(8).zip(tokens.chunks(8)) {
             let rows: Vec<Vec<u32>> = ts.iter().map(|t| vec![*t]).collect();
             for mut l in self.pass_batch(ss, &rows, &mut *tap)? {
@@ -2706,7 +2990,7 @@ impl<'g> Qwen35<'g> {
 
     /// Whether `step_many` steps conversations together (else one after another)
     pub fn steps_together(&self) -> bool {
-        self.eagle.is_none() && self.dspine.is_none()
+        self.eagle.is_none() && self.dspine.is_none() && self.lp.is_none()
     }
 
     /// The next committed token(s) of several conversations, as `step` gives each alone: their verify rows ([token,
@@ -2717,7 +3001,7 @@ impl<'g> Qwen35<'g> {
         let n = ss.len();
         let drafting: Vec<bool> = (0..n).map(|i| ds[i].mtp && self.drafts > 0 && ss[i].mtp.is_some()).collect();
         // EAGLE: its features come from a single conversation's pass (`pass_batch` does not make them)
-        let together = (n <= 2 || !drafting.iter().any(|d| *d)) && self.eagle.is_none() && self.dspine.is_none();
+        let together = (n <= 2 || !drafting.iter().any(|d| *d)) && self.eagle.is_none() && self.dspine.is_none() && self.lp.is_none();
         if !together || (drafting.iter().any(|d| *d) && n == 2 && !self.second_set()?) {
             let mut out = Vec::with_capacity(n);
             for i in 0..n {
@@ -2858,7 +3142,7 @@ impl<'g> Qwen35<'g> {
                         let LState::Full { k, v } = &s.layers[l] else { return Err(e(format!("layer {l}: its state and its weights disagree"))) };
                         segs.push(FullSeg { r0: r0s[i], t: rows[i].len(), p0: s.pos, rope: Rope::From(s.pos - s.shift), cap: s.max_ctx, k, v, probe: false });
                     }
-                    self.full(a, &segs, &h, hq8.as_ref(), t)?
+                    self.full(a, &segs, &h, hq8.as_ref(), t, None)?
                 }
                 (_, Some(a)) => {
                     let mut segs = Vec::with_capacity(ss.len());
@@ -2871,7 +3155,7 @@ impl<'g> Qwen35<'g> {
                         segs.push(LinSeg { r0: r0s[i], t: rows[i].len(), s: rs, conv, snap });
                     }
                     li += 1;
-                    self.linear(a, &segs, &h, hq8.as_ref(), t)?
+                    self.linear(a, &segs, &h, hq8.as_ref(), t, None)?
                 }
                 _ => return Err(e(format!("layer {l}: no weights"))),
             };
@@ -2905,6 +3189,7 @@ impl<'g> Qwen35<'g> {
         tap("result_norm", &all)?;
         if let (Some(m), true) = (&self.mtp, ss.iter().all(|s| s.mtp.is_some())) {
             self.phase("mtp");
+            let hsrc = if m.prenorm { &x } else { &all };
             // the rows kept for a rollback (each set's); the draft block over all the rows in one pass: a conversation's
             // row j pairs its token j with the hidden state before it (its pending one, then this pass's)
             let hs = self.arena().f32(t * ne)?;
@@ -2913,18 +3198,18 @@ impl<'g> Qwen35<'g> {
                 let ms = s.mtp.as_ref().ok_or_else(|| e("a session without the draft block's state"))?;
                 let (r0, n) = (r0s[i], rows[i].len());
                 if let Some(k) = sets[i] {
-                    self.vh.copy_within(k * 8 * ne * 4, &all, r0 * ne * 4, n.min(8) * ne * 4)?;
+                    self.vh.copy_within(k * 8 * ne * 4, hsrc, r0 * ne * 4, n.min(8) * ne * 4)?;
                 }
                 hs.copy_within(r0 * ne * 4, &ms.pending, 0, ne * 4)?;
                 if n > 1 {
-                    hs.copy_within((r0 + 1) * ne * 4, &all, r0 * ne * 4, (n - 1) * ne * 4)?;
+                    hs.copy_within((r0 + 1) * ne * 4, hsrc, r0 * ne * 4, (n - 1) * ne * 4)?;
                 }
                 segs.push(FullSeg { r0, t: n, p0: p0s[i], rope: Rope::From(rope0[i]), cap: s.max_ctx, k: &ms.k, v: &ms.v, probe: false });
             }
             self.mtp_block(m, &segs, &tokens, &hs)?;
             for (i, s) in ss.iter().enumerate() {
                 if let Some(ms) = s.mtp.as_ref() {
-                    ms.pending.copy_within(0, &all, (r0s[i] + rows[i].len() - 1) * ne * 4, ne * 4)?;
+                    ms.pending.copy_within(0, hsrc, (r0s[i] + rows[i].len() - 1) * ne * 4, ne * 4)?;
                 }
             }
             self.phase("head");
@@ -2989,7 +3274,8 @@ impl<'g> Qwen35<'g> {
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {
         let g = &self.g;
         let mut bufs = Vec::new();
-        for st in &s.layers {
+        // the layers' states, then (looped) the extra passes' (the fingerprint names the loop: no other setting reads them)
+        for st in s.layers.iter().chain(s.loops.iter().flatten()) {
             match st {
                 LState::Full { k, v } => {
                     for c in [k, v] {
@@ -3039,7 +3325,7 @@ impl<'g> Qwen35<'g> {
             return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.max_ctx)));
         }
         let mut it = ck.bufs.iter();
-        for st in &s.layers {
+        for st in s.layers.iter().chain(s.loops.iter().flatten()) {
             match st {
                 LState::Full { k, v } => {
                     for c in [k, v] {
@@ -3159,5 +3445,57 @@ fn load_mtp(m: Box<Gguf>, g: &Geometry, gpu: &Arc<Gpu>, k: &ffi::Api, loaded: &m
     let embd = f.tensor("token_embd.weight").ok_or_else(|| e("the MTP file has no token_embd.weight"))?.clone();
     let vocab = embd.shape[0] as usize;
     Ok(Mtp { eh_e: Mat { buf: be, ty: t.ty, rows, cols: g.n_embd }, eh_h: Mat { buf: bh, ty: t.ty, rows, cols: g.n_embd }, enorm, hnorm, head_norm,
-             attn_norm, post_norm, attn, gate, up, down, output, embd, vocab, file: m })
+             attn_norm, post_norm, attn, gate, up, down, output: Some(output), src: Some((m, embd, vocab)), prenorm: false, chain_own: true })
+}
+
+/// The calibrated MTP head's bytes on the GPU (its matrices as Q8_0, its norms float32)
+fn mtp_cal_bytes(p: &std::path::Path) -> Result<u64> {
+    let st = nextsycl_gguf::safetensors::SafeTensors::open(p).map_err(|x| e(x.0))?;
+    Ok(st.tensors.iter().map(|t| if t.shape.len() == 2 { t.elements() / 32 * 34 } else { t.elements() * 4 }).sum())
+}
+
+/// The Looped adapter's calibrated MTP head (model-mtp.safetensors: Qwen3.8's own MTP layer, 15 bfloat16 tensors
+/// `mtp.*`): its matrices made Q8_0 on the host, its norms with the MLX offset rule (looped.rs `norm_fixup`); it reads the
+/// model's embedding and head and the hidden state before the output norm (looped_qwen38.py: mtp_hidden_state_mode
+/// "pre_norm"), and chains on that state (NS_Q35_MTP_CHAIN=own: on its own output, as llama.cpp's MTP)
+fn load_mtp_cal(p: &std::path::Path, g: &Geometry, gpu: &Arc<Gpu>, _k: &ffi::Api, loaded: &mut u64) -> Result<Mtp> {
+    let st = nextsycl_gguf::safetensors::SafeTensors::open(p).map_err(|x| e(x.0))?;
+    let name = |s: &str| -> Result<String> {
+        ["mtp.", "model.mtp.", "language_model.mtp.", ""].iter().map(|pf| format!("{pf}{s}")).find(|n| st.tensor(n).is_some())
+            .ok_or_else(|| e(format!("{}: no {s}", p.display())))
+    };
+    let mut bytes = 0u64;
+    let mut mat = |s: &str, c0: usize, nc: Option<usize>| -> Result<Mat> {
+        let n = name(s)?;
+        let t = st.need(&n).map_err(|x| e(x.0))?;
+        let cols = t.shape.get(1).copied().unwrap_or(0) as usize;
+        let nc = nc.unwrap_or(cols - c0);
+        let m = crate::dspine::q8_columns(&st, &n, &(c0..c0 + nc).collect::<Vec<_>>(), gpu)?;
+        bytes += m.buf.len as u64;
+        Ok(m)
+    };
+    let ne = g.n_embd;
+    let (eh_e, eh_h) = (mat("fc.weight", 0, Some(ne))?, mat("fc.weight", ne, Some(ne))?);
+    let attn_w = (mat("layers.0.self_attn.q_proj.weight", 0, None)?, mat("layers.0.self_attn.k_proj.weight", 0, None)?,
+                  mat("layers.0.self_attn.v_proj.weight", 0, None)?, mat("layers.0.self_attn.o_proj.weight", 0, None)?);
+    let (gate, up, down) = (mat("layers.0.mlp.gate_proj.weight", 0, None)?, mat("layers.0.mlp.up_proj.weight", 0, None)?,
+                            mat("layers.0.mlp.down_proj.weight", 0, None)?);
+    let mut norm = |s: &str| -> Result<DevBuf> {
+        let mut w = st.f32(&name(s)?).map_err(|x| e(x.0))?;
+        crate::looped::norm_fixup(&mut w);
+        let b = DevBuf::f32(gpu, w.len())?;
+        b.write(0, &f32_bytes(&w))?;
+        bytes += (w.len() * 4) as u64;
+        Ok(b)
+    };
+    let attn = Full { q: attn_w.0, k: attn_w.1, v: attn_w.2, o: attn_w.3, q_norm: norm("layers.0.self_attn.q_norm.weight")?,
+                      k_norm: norm("layers.0.self_attn.k_norm.weight")? };
+    let (enorm, hnorm, head_norm) = (norm("pre_fc_norm_embedding.weight")?, norm("pre_fc_norm_hidden.weight")?, norm("norm.weight")?);
+    let (attn_norm, post_norm) = (norm("layers.0.input_layernorm.weight")?, norm("layers.0.post_attention_layernorm.weight")?);
+    if attn.q.rows != g.heads * 2 * g.head || attn.k.rows != g.heads_kv * g.head || eh_e.rows != ne || gate.rows != g.n_ff || down.cols != g.n_ff {
+        return Err(e(format!("{}: its shapes do not fit the model's", p.display())));
+    }
+    *loaded += bytes;
+    let chain_own = std::env::var("NS_Q35_MTP_CHAIN").is_ok_and(|v| v == "own");
+    Ok(Mtp { eh_e, eh_h, enorm, hnorm, head_norm, attn_norm, post_norm, attn, gate, up, down, output: None, src: None, prenorm: true, chain_own })
 }
