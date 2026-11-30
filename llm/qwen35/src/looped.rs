@@ -490,10 +490,16 @@ impl Looped {
 
     /// For the cache fingerprint: what changes a checkpoint's contents
     pub fn fingerprint(&self) -> String {
-        let name = self.set.adapter.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
-        let parent = self.set.adapter.parent().and_then(|p| p.file_name()).map_or(String::new(), |n| n.to_string_lossy().to_string());
-        format!("loop{} {parent}/{name} cd{}{}", self.set.passes, self.omega, if self.set.cd_ref == CdRef::First { " first" } else { "" })
+        fingerprint(&self.set, self.omega)
     }
+}
+
+/// What a looped engine's checkpoints depend on beyond the stock model's (the cache fingerprint's loop part): the passes,
+/// the adapter file, LoopCD's weight and reference - a prompt cache made under one setting is never mounted under another
+pub fn fingerprint(set: &Settings, omega: f32) -> String {
+    let name = set.adapter.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
+    let parent = set.adapter.parent().and_then(|p| p.file_name()).map_or(String::new(), |n| n.to_string_lossy().to_string());
+    format!("loop{} {parent}/{name} cd{}{}", set.passes, omega, if set.cd_ref == CdRef::First { " first" } else { "" })
 }
 
 /// `Looped::schedule` as a function of the layer counts
@@ -598,6 +604,19 @@ mod tests {
         assert_eq!(schedule(6, 2, 4, 3), vec![(0, 0), (1, 0), (2, 0), (3, 0), (2, 1), (3, 1), (2, 2), (3, 2), (4, 0), (5, 0)]);
         // the 27B at T = 3: 64 + 2 x 16 layers
         assert_eq!(schedule(64, 24, 40, 3).len(), 96);
+    }
+
+    #[test]
+    fn prompt_caches_name_the_loop() {
+        // CONTRIBUTING rule 1: checkpoints of one loop setting are never mounted under another
+        let s = |t: &str, a: &str, r: Option<&str>| parse_settings(Some(t), Some(a), None, r).unwrap().unwrap();
+        let v31 = "/m/looped/v3.1/ckpt_200.safetensors";
+        let base = fingerprint(&s("3", v31, None), 0.15);
+        assert_eq!(base, "loop3 v3.1/ckpt_200.safetensors cd0.15");
+        assert_ne!(base, fingerprint(&s("2", v31, None), 0.15));
+        assert_ne!(base, fingerprint(&s("3", "/m/looped/ckpt_final.safetensors", None), 0.15));
+        assert_ne!(base, fingerprint(&s("3", v31, None), 0.0));
+        assert_ne!(base, fingerprint(&s("3", v31, Some("first")), 0.15));
     }
 
     #[test]
