@@ -304,6 +304,8 @@ impl Home {
 
     /// The daemon up with the enabled models' engines, for a video call: started when it is not, waited for (VIDEO_UP_S)
     pub(super) fn video_up(&self) -> Result<(), Fail> {
+        // the container made again first when the registry names folders it does not mount (and the studio is idle)
+        self.video_mounts();
         let enabled = video_enabled(&self.models());
         let running = self.video_daemon().map(|d| d.0);
         if !video_missing(&enabled, running.as_deref()) {
@@ -751,6 +753,9 @@ impl Home {
                         eprintln!("video: {e}");
                     }
                     gone = 0;
+                }
+                if gone == 0 {
+                    self.video_mounts();
                 }
             }
         }

@@ -19,6 +19,7 @@ const USAGE: &str = "the service (the daemon in its container; models are regist
 nextsycl video start [--model ID] [--engine ID]... [--all | --gpu N ...] [--shared-gpu N ...]
 nextsycl video serve [--bind ADDR] [--port N]   the studio: the web front end and its clip queue (default :8095; HTTPS on port + 1)
 nextsycl video stop [--web | --all] | status [--no-stream] | logs [--web] | gpus | unload [--gpu N]
+nextsycl video mounts   whether the running daemon's container mounts every folder its models name now (ok | stale + the folders)
 the jobs:
 nextsycl video job <kind> [--KEY VALUE]... [--engine ID] [--gpu N] [-f]   queue one (-f: follow its log)
 nextsycl video job <kind> [--model ID] [--KEY VALUE]... [--json SPEC|@FILE] [--gpu N] --here
@@ -411,6 +412,7 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("selftest") => selftest(rest),
         Some("gpus") => service::gpus(cfg, rest),
         Some("start") => service::start(cfg, rest),
+        Some("mounts") => service::mounts(cfg),
         Some("stop") => {
             let (web, all) = (rest.iter().any(|a| a == "--web"), rest.iter().any(|a| a == "--all"));
             if web || all {

@@ -1734,6 +1734,41 @@ impl Home {
         Err((504, format!("{id} did not answer in 10 minutes")))
     }
 
+    /// The video daemon's container made again when the registry names model folders it does not mount (`nextsycl
+    /// video mounts`: a file registered after the container was made - a pull, a refresh's optional files - is in a folder
+    /// it may not see; 2026-12-01 a stand-in's donor failed "No such file or directory"). Asked only when the registry
+    /// changed since the last answer that needed nothing; done when the studio is idle (a stop, then `video_apply`), else
+    /// asked again at the next call or watcher tick. Logged as the runs it makes.
+    pub(super) fn video_mounts(&self) {
+        static SEEN: std::sync::Mutex<Option<std::time::SystemTime>> = std::sync::Mutex::new(None);
+        let t = std::fs::metadata(registry::registry(&self.o.cfg)).and_then(|m| m.modified()).ok();
+        if t.is_none() || *SEEN.lock().unwrap() == t {
+            return;
+        }
+        let out = std::process::Command::new(&self.o.exe).args(["video", "mounts"]).stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let mut lines = text.lines();
+        if lines.next() != Some("stale") {
+            *SEEN.lock().unwrap() = t;
+            return;
+        }
+        let dirs: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+        if !self.video_idle() {
+            eprintln!("video: the daemon does not mount {} - made again once the studio is idle", dirs.join(", "));
+            return;
+        }
+        let why = format!("video stop (folders to mount: {})", dirs.join(", "));
+        let done = {
+            let _g = self.kind_lock["video"].lock().unwrap();
+            self.exec(why, &["video".into(), "stop".into()])
+        }.and_then(|_| self.video_apply(false));
+        match done {
+            Ok(()) => *SEEN.lock().unwrap() = t,
+            Err(e) => eprintln!("video: making the daemon again for its new folders: {e}"),
+        }
+    }
+
     /// The video daemon as the enabled video models say: their engines on their cards, or stopped when none is
     /// enabled; restarted only when that changes (and not while a clip renders, unless `force`)
     pub(crate) fn video_apply(&self, force: bool) -> Result<(), String> {

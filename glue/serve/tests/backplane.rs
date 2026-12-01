@@ -269,6 +269,7 @@ while [ $# -gt 0 ]; do case "$1" in --port) port=$2;; --slot) slot=$2;; --gpu) g
 case "$kind $cmd" in
   "video start") echo "video 0 video" > "$D/up-{video}";;
   "video stop") rm -f "$D/up-{video}";;
+  "video mounts") if [ -e "$D/stale" ]; then echo stale; cat "$D/stale"; else echo ok; fi;;
   *" start") [ -e "$D/slow-$id" ] && sleep "$(cat "$D/slow-$id")"; echo "$id $gpu $kind" > "$D/up-$port"; echo "$port" > "$D/slot-$kind-$slot"; sleep 0.2;;
   *" stop") p=$(cat "$D/slot-$kind-$slot" 2>/dev/null); rm -f "$D/up-$p";;
 esac
@@ -622,6 +623,42 @@ fn a_video_call_brings_the_daemon_up_and_a_clip_has_its_eta_hot_or_not() {
     b.until("the workers told to stay", 15, |b| b.seen().lines().any(|l| l.contains("/internal_api/engine/keep") && l.contains("\"seconds\":60")));
     assert_eq!(b.ok("system.pin", json!({"model": "clips"})), json!({"model": "clips", "pinned": true, "loading": true}));
     assert!(!b.seen().contains("/internal_api/engine/jobs"), "{}", b.seen());
+}
+
+#[test]
+fn a_daemon_that_does_not_mount_its_models_folders_is_made_again_when_idle() {
+    let b = start("mounts", vec![clip_model("clips")], None, None);
+    let up = b.dir.join(format!("up-{}", b.video));
+    b.until("the daemon up", 15, |_| up.exists());
+    let reg = b.dir.join("models.json");
+    let touch = |secs: u64| {
+        std::fs::write(&reg, "{}").unwrap();
+        std::fs::File::options().write(true).open(&reg).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    };
+    let stops = |b: &Box_| b.exec_log().lines().filter(|l| l.starts_with("video stop")).count();
+    // the registry names a folder the container does not mount, the studio is busy: asked, nothing stopped
+    std::fs::write(b.dir.join("stale"), "/new/te-standin\n").unwrap();
+    std::fs::write(b.dir.join("studio.json"), json!({"idle": false, "queue_items": []}).to_string()).unwrap();
+    touch(1_000);
+    assert_eq!(b.rpc("video.status", json!({}))["ok"], true);
+    assert!(b.exec_log().contains("video mounts"), "{}", b.exec_log());
+    assert_eq!(stops(&b), 0, "not while a clip renders: {}", b.exec_log());
+    // idle: the next call makes it again (stopped, started with its engines)
+    std::fs::write(b.dir.join("studio.json"), json!({"idle": true, "queue_items": []}).to_string()).unwrap();
+    assert_eq!(b.rpc("video.status", json!({}))["ok"], true);
+    assert_eq!(stops(&b), 1, "{}", b.exec_log());
+    let log = b.exec_log();
+    let (stop_at, start_at) = (log.rfind("video stop").unwrap(), log.rfind("video start").unwrap());
+    assert!(start_at > stop_at && up.exists(), "started again after the stop: {log}");
+    // the same registry again: not asked again; a changed one that mounts everything: asked, nothing stopped
+    let asked = |b: &Box_| b.exec_log().lines().filter(|l| l.starts_with("video mounts")).count();
+    let n = asked(&b);
+    assert_eq!(b.rpc("video.status", json!({}))["ok"], true);
+    assert_eq!(asked(&b), n, "the registry has not changed");
+    std::fs::remove_file(b.dir.join("stale")).unwrap();
+    touch(2_000);
+    assert_eq!(b.rpc("video.status", json!({}))["ok"], true);
+    assert_eq!((asked(&b), stops(&b)), (n + 1, 1), "{}", b.exec_log());
 }
 
 #[test]

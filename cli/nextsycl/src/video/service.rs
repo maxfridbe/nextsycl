@@ -1,6 +1,8 @@
 //! The video service from the host (H3's `sycl-h3 start | stop | gpus | logs`): the daemon in its container
 //! (`nextsycl-video`), the GPUs, the logs. The models are registry entries; their files, the registry and the output
-//! directory are mounted at their own paths, so a job's paths are the same inside and out.
+//! directory are mounted at their own paths, so a job's paths are the same inside and out. A file registered after the
+//! container was made can be in a folder it does not mount: `nextsycl video mounts` says so, and the front door makes
+//! the container again when the studio is idle (glue/serve/src/home/life.rs `video_mounts`).
 //!
 //! Settings (environment, or nextsycl.conf):
 //!
@@ -133,19 +135,8 @@ pub fn start(cfg: &Config, raw: &[String]) -> Result<(), String> {
     args.extend(mount(&cfg.dist, "/app", true));
     // the registry, the models' and their LoRAs' files, read-only at their own paths; the clips, writable
     let reg = models::registry(cfg);
-    let mut paths = vec![reg.clone()];
-    for e in &entries {
-        paths.extend(models::paths(e));
-    }
-    for l in models::all(cfg)?.iter().filter(|l| models::kind_of(l) == "lora" && l["arch"] == m["arch"]) {
-        paths.extend(models::paths(l));
-    }
-    let mut dirs = std::collections::BTreeSet::new();
-    for p in paths {
-        let d = if p.is_dir() { p } else { p.parent().map(PathBuf::from).unwrap_or_default() };
-        if !d.as_os_str().is_empty() && d.exists() && dirs.insert(d.clone()) {
-            args.extend(mount(&d, &d.to_string_lossy(), true));
-        }
+    for d in model_dirs(cfg, &entries)? {
+        args.extend(mount(&d, &d.to_string_lossy(), true));
     }
     args.extend(mount(&out, &out.to_string_lossy(), false));
     if let Some(m) = cfg.get("NS_VIDEO_MODELS_DIR") {
@@ -193,6 +184,74 @@ pub fn start(cfg: &Config, raw: &[String]) -> Result<(), String> {
     }
     wait_until("the video engine", 60, || socket_ready(cfg))?;
     client::status(&["--no-stream".into()], &|| String::new())
+}
+
+/// The folders the daemon's container mounts for its models (read-only, at their own paths): the registry's, each
+/// entry's files' (the optional ones too: a stand-in text encoder's donors and keys), and the LoRAs of the first
+/// entry's architecture
+pub fn model_dirs(cfg: &Config, entries: &[Value]) -> Result<std::collections::BTreeSet<PathBuf>, String> {
+    let mut paths = vec![models::registry(cfg)];
+    for e in entries {
+        paths.extend(models::paths(e));
+    }
+    if let Some(m) = entries.first() {
+        for l in models::all(cfg)?.iter().filter(|l| models::kind_of(l) == "lora" && l["arch"] == m["arch"]) {
+            paths.extend(models::paths(l));
+        }
+    }
+    let mut dirs = std::collections::BTreeSet::new();
+    for p in paths {
+        let d = if p.is_dir() { p } else { p.parent().map(PathBuf::from).unwrap_or_default() };
+        if !d.as_os_str().is_empty() && d.exists() {
+            dirs.insert(d);
+        }
+    }
+    Ok(dirs)
+}
+
+/// The folders `needed` that no mount in `mounted` (a container's mount sources) covers: the same folder or one above it
+pub fn uncovered(needed: &std::collections::BTreeSet<PathBuf>, mounted: &[PathBuf]) -> Vec<PathBuf> {
+    needed.iter().filter(|d| !mounted.iter().any(|m| d.starts_with(m))).cloned().collect()
+}
+
+/// The models a running daemon was started with, from its container's command (`--model ID`, `--engine ID`...)
+pub fn models_of_cmd(cmd: &[String]) -> Vec<String> {
+    cmd.windows(2).filter(|w| w[0] == "--model" || w[0] == "--engine").map(|w| w[1].clone()).collect()
+}
+
+/// `nextsycl video mounts`: whether the running daemon's container sees every folder its models' registry entries name
+/// now - a file registered after the container was made (a model pulled, an optional file refreshed) is in a folder it
+/// may not mount. Prints `ok`, `stopped`, or `stale` and the folders, one a line (the front door recreates the daemon
+/// when it is idle: glue/serve/src/home/life.rs `video_mounts`)
+pub fn mounts(cfg: &Config) -> Result<(), String> {
+    let ce = Ce::new(cfg)?;
+    if !ce.running(&engine()) {
+        println!("stopped");
+        return Ok(());
+    }
+    let inspect = |fmt: &str| -> Result<String, String> {
+        let o = ce.cmd().args(["container", "inspect", "-f", fmt, &engine()]).stderr(Stdio::null()).output().map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let cmd: Vec<String> = serde_json::from_str(inspect("{{json .Config.Cmd}}")?.trim()).unwrap_or_default();
+    let mounted: Vec<PathBuf> = inspect("{{range .Mounts}}{{.Source}}\n{{end}}")?.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect();
+    let mut entries = Vec::new();
+    for id in models_of_cmd(&cmd) {
+        // a model gone from the registry: nothing of it to mount
+        if let Ok((m, _)) = super::model(cfg, Some(&id)) {
+            entries.push(m);
+        }
+    }
+    let missing = uncovered(&model_dirs(cfg, &entries)?, &mounted);
+    if missing.is_empty() {
+        println!("ok");
+    } else {
+        println!("stale");
+        for d in missing {
+            println!("{}", d.display());
+        }
+    }
+    Ok(())
 }
 
 /// `nextsycl video stop`: the running jobs stop at their next step boundary, the engines unload, the daemon ends
@@ -433,4 +492,28 @@ pub fn logs_web(cfg: &Config) -> Result<(), String> {
     let f = studio_files(cfg).2;
     let st = std::process::Command::new("tail").args(["-n", "60", "-f"]).arg(&f).status().map_err(|e| e.to_string())?;
     if st.success() { Ok(()) } else { Err(format!("no log at {}", f.display())) }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_registered_after_the_container_was_made_is_uncovered() {
+        let needed: std::collections::BTreeSet<PathBuf> =
+            ["/m/minimax-h3/vae", "/m/minimax-h3/te-standin", "/d2/qwen3.5-donors", "/var/lib/nextsycl"].iter().map(PathBuf::from).collect();
+        let mounted = [PathBuf::from("/m/minimax-h3/vae"), PathBuf::from("/var/lib/nextsycl"), PathBuf::from("/d2")];
+        // a folder under a mounted one is seen; the new te-standin folder is not
+        assert_eq!(uncovered(&needed, &mounted), vec![PathBuf::from("/m/minimax-h3/te-standin")]);
+        // /m/minimax-h3/vae2 is not under /m/minimax-h3/vae (whole components)
+        let n2: std::collections::BTreeSet<PathBuf> = [PathBuf::from("/m/minimax-h3/vae2")].into_iter().collect();
+        assert_eq!(uncovered(&n2, &mounted).len(), 1);
+    }
+
+    #[test]
+    fn the_daemons_models_come_from_its_command() {
+        let cmd: Vec<String> = ["bash", "-c", "...", "nextsycl", "--socket", "/run/nextsycl/video.sock", "--model", "minimax-h3", "--idle", "120", "--engine",
+                                "minimax-h3-q6k", "--engine", "minimax-h3-ref2va", "--gpu", "0"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(models_of_cmd(&cmd), vec!["minimax-h3", "minimax-h3-q6k", "minimax-h3-ref2va"]);
+    }
 }
