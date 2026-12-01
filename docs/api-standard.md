@@ -21,7 +21,7 @@ and fails on anything else; the deprecated file links below are allow-listed by 
 | path | served by | why it keeps /v1 |
 |---|---|---|
 | `GET /v1/models` | front door; chat server (`llm serve`, :8085); switcher (:8001) | OpenAI's |
-| `POST /v1/chat/completions` | front door; chat server; switcher | OpenAI's |
+| `POST /v1/chat/completions` | front door (a vectorizer's chat forwarded to its image server's `/internal_api/v1/chat/completions`); chat server; switcher | OpenAI's |
 | `POST /v1/images/generations`, `POST /v1/images/edits` | front door; switcher (passed to the image server's `/internal_api/v1/images/...`) | OpenAI's |
 | `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` | front door | OpenAI's |
 | `GET /v1/realtime[?model=]` (WebSocket) | front door | OpenAI Realtime's (its `?model=` query is OpenAI's own) |
@@ -80,7 +80,9 @@ Every route but `/health` and the page's moved. The answers still link files by 
 | image | `POST /v1/images/generations`, `/images/generations`, `/v1/images/edits`, `/images/edits` | `POST /internal_api/v1/images/generations`, `/internal_api/v1/images/edits` |
 | image | `POST /v1/images/vectorize`, `/v1/images/remove-background`, `/v1/images/upscale` | `POST /internal_api/images/vectorize`, `.../remove-background`, `.../upscale` |
 | image | `POST /v1/videos/upscale`, `/v1/videos/depth` | `POST /internal_api/videos/upscale`, `/internal_api/videos/depth` |
-| image | `POST /v1/ocr` | `POST /internal_api/ocr` (the Unlimited-SVG port renames it too: merge) |
+| image | `POST /v1/ocr` | `POST /internal_api/ocr` (the Unlimited-SVG port made the same move) |
+| image | `POST /v1/svg` (Unlimited-SVG, removed by its port) | `POST /internal_api/svg`; public: `image.svg` on /rpc |
+| image | `POST /v1/chat/completions` (Unlimited-SVG's chat, `chat_svg`) | `POST /internal_api/v1/chat/completions`: the front door's public `/v1/chat/completions` naming a vectorizer (unlimited-svg) is forwarded there |
 | audio | `GET /api/gpu`, `/api/info`, `/api/progress`, `/api/history`, `/api/voices`; `POST /api/cancel`, `/api/voices/add`, `/api/voices/remove` | `/internal_api/...` the same names |
 | audio | `GET /v1/models`, `/models`; WS `/v1/realtime`, `/realtime` | `GET /internal_api/v1/models`; WS `/internal_api/v1/realtime` |
 | audio | `GET /v1/audio/files/{name}`, `/v1/audio/voices/{name}` | `GET /internal_api/files/{name}`, `/internal_api/voices/{name}` |
