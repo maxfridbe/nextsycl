@@ -1190,6 +1190,101 @@ export interface ImageStatusReq {
   [key: string]: unknown;
 }
 
+/** What image.svg takes. */
+export interface ImageSvgReq {
+  /**
+   * hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
+   * @minimum 0
+   */
+  rsvp_s?: number | null;
+  /**
+   * the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+   * @minimum 0
+   */
+  max_willing_to_wait_s?: number | null;
+  /**
+   * a group inside the project
+   * @maxLength 60
+   */
+  batch?: string | null;
+  /**
+   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+   * @default false
+   */
+  held?: boolean | null;
+  /** the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload); transparent pixels go onto white */
+  image: string;
+  /**
+   * names the job for image.status and image.cancel
+   * @maxLength 120
+   */
+  label?: string | null;
+  /**
+   * a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+   * @maxLength 120
+   */
+  title?: string | null;
+  /**
+   * the SVG's tokens at most (the picture's 1057 rows and the prompt not counted; the model has 32768 positions in all). When the limit stops the model the answer's SVG is closed and `truncated` is true
+   * @minimum 1
+   * @maximum 31700
+   * @default 30000
+   */
+  max_tokens?: number | null;
+  /** the model's id (a vectorizer: unlimited-svg, starvector-1b-im2svg); none: the loaded one, else the first enabled - Unlimited-SVG before StarVector */
+  model?: string | null;
+  /**
+   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+   * @minimum -9
+   * @maximum 9
+   * @default 0
+   */
+  priority?: number | null;
+  /**
+   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+   * @maxLength 60
+   */
+  project?: string | null;
+  /**
+   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+   * @default true
+   */
+  queue?: boolean | null;
+  /**
+   * idempotent submit (as image.generate)
+   * @maxLength 200
+   */
+  reentrant_id?: string | null;
+  /**
+   * true: the answer also has the SVG drawn on the server (png: a base64 PNG on white, its longer side render_size; resvg, the machine's fonts) - a preview without a browser
+   * @default false
+   */
+  render?: boolean | null;
+  /**
+   * render's longer side in pixels
+   * @minimum 16
+   * @maximum 4096
+   * @default 1024
+   */
+  render_size?: number | null;
+  /** the sampling's seed (a temperature above 0) */
+  seed?: number | null;
+  /**
+   * 0 (default): the likeliest token each step, as the model's own inference; the model's advice: 0 - 0.3 for diagrams, CAD, charts (exact geometry and text), 0.5 - 0.8 for photos (fewer loops, more varied strokes)
+   * @minimum 0.0
+   * @maximum 2.0
+   * @default 0.0
+   */
+  temperature?: number | null;
+  /**
+   * true: answer when it ends; false: answer at once with the job
+   * @default true
+   */
+  wait?: boolean | null;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What image.upload takes. */
 export interface ImageUploadReq {
   /** the picture, base64 (a data: URL too) */
@@ -3054,6 +3149,12 @@ export interface Methods {
    */
   "image.vectorize": { req: ImageVectorizeReq; resp: any };
   /**
+   * A picture redrawn as structured, editable SVG (Unlimited-SVG: the DeepSeek-OCR architecture - SAM-B + CLIP-L see the picture on white, padded to 2048 x 2048, as 1057 tokens; a 3B MoE decoder, 0.5B active, writes the SVG, often past 10,000 tokens). Greedy by default as the model's own inference; temperature 0 - 0.3 for diagrams and charts, 0.5 - 0.8 for photos. The answer's SVG is closed if the length stopped it and checked as XML (valid, parse_error); the SVG so far is in image.status's progress while it is written. A job like image.generate (wait, reentrant_id, status, cancel)
+   * @tags image
+   * @example {"image":"upload:up_1792400000_diagram.png","label":"diagram-svg","model":"unlimited-svg","temperature":0}
+   */
+  "image.svg": { req: ImageSvgReq; resp: any };
+  /**
    * A picture's background removed (BiRefNet, IS-Net general-use as rembg runs it): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; post_process_mask: rembg's hard mask; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
    * @tags image
    * @example {"image":"upload:up_1792400000_chair.png","mask":true,"model":"birefnet","post_process_mask":true}
@@ -3739,6 +3840,12 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"image":"upload:up_1792400000_logo.png","max_length":5000,"model":"starvector-1b-im2svg"}
      */
     "image.vectorize": (req: ImageVectorizeReq): Promise<any> => post("image.vectorize", req),
+    /**
+     * A picture redrawn as structured, editable SVG (Unlimited-SVG: the DeepSeek-OCR architecture - SAM-B + CLIP-L see the picture on white, padded to 2048 x 2048, as 1057 tokens; a 3B MoE decoder, 0.5B active, writes the SVG, often past 10,000 tokens). Greedy by default as the model's own inference; temperature 0 - 0.3 for diagrams and charts, 0.5 - 0.8 for photos. The answer's SVG is closed if the length stopped it and checked as XML (valid, parse_error); the SVG so far is in image.status's progress while it is written. A job like image.generate (wait, reentrant_id, status, cancel)
+     * @tags image
+     * @example {"image":"upload:up_1792400000_diagram.png","label":"diagram-svg","model":"unlimited-svg","temperature":0}
+     */
+    "image.svg": (req: ImageSvgReq): Promise<any> => post("image.svg", req),
     /**
      * A picture's background removed (BiRefNet, IS-Net general-use as rembg runs it): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; post_process_mask: rembg's hard mask; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
      * @tags image

@@ -274,3 +274,148 @@ fn seen_from_raws(d: &Dump, raws: &[String]) -> Result<prep::Seen> {
     }
     Ok(prep::Seen { tiles, grid: (per_row.max(1) as u32, rows.max(1) as u32), globals })
 }
+
+/// The index of the largest (the first of equals: torch.argmax)
+fn argmax(v: &[f32]) -> usize {
+    v.iter().enumerate().fold(0, |b, (i, x)| if *x > v[b] { i } else { b })
+}
+
+/// Unlimited-SVG against reference/unlimitedsvg/ref.py's dumps (the release's own code in float32 on the CPU): the view
+/// from `picture` against the reference's, the vision tower fed the reference's view (SAM's output, CLIP's last block,
+/// the projector), the image tokens from our own view, the prompt's tokens, the decoder over the reference's image
+/// tokens (every layer's rows, the final norm, the logits), then the reference's greedy tokens fed back one by one (our
+/// choice against its next at each step; near ties named) and our own greedy run from our own view. The worst
+/// relative error of the stages
+pub fn run_svg(m: &UnlimitedOcr, dir: &Path, picture: &nextsycl_image::Picture, log: &mut dyn FnMut(String)) -> Result<f64> {
+    let d = Dump::open(dir)?;
+    let mut worst = 0f64;
+    let need = |n: &str| d.get(n).ok_or_else(|| Error(format!("{}: no {n}.f32", dir.display())));
+    // the view
+    let ours_view = prep::svg_view(picture);
+    let ref_view = need("view")?;
+    let (mut md, mut diff) = (0f32, 0usize);
+    for (a, b) in ours_view.planes.iter().zip(&ref_view) {
+        md = md.max((a - b).abs());
+        diff += (a != b) as usize;
+    }
+    log(format!("view (2048, on white, padded): {diff} of {} values differ, by {md:.5} at most (one grey level = {:.5})", ref_view.len(), 2.0 / 255.0));
+    // the vision tower on the reference's own view
+    let mut report = Vec::new();
+    let mut tap = |name: &str, buf: &DevBuf| -> nextsycl_core::Result<()> {
+        if let Some(r) = d.get(name).filter(|_| matches!(name, "sam_output" | "layer_out-23" | "projected")) {
+            let (rel, cos) = compare(&buf.to_f32()?, &r);
+            report.push((name.to_string(), rel, cos));
+        }
+        Ok(())
+    };
+    let _ = m.vision.see(&m.nsd, &ref_view, 1, prep::SVG_SIDE as usize, &mut tap)?;
+    for (n, rel, cos) in &report {
+        log(format!("vision {n}: rel {rel:.2e} cos {cos:.6}"));
+        worst = worst.max(*rel);
+    }
+    // the image tokens from our own view
+    let seen = prep::Seen { tiles: Vec::new(), grid: (1, 1), globals: vec![ours_view] };
+    let (img, n_img) = m.image_tokens(&seen, &mut |_, _| Ok(()))?;
+    let ref_tokens = need("image_tokens")?;
+    let (rel, cos) = compare(&img.to_f32()?, &ref_tokens);
+    log(format!("image tokens ({n_img}, from our view): rel {rel:.2e} cos {cos:.6}"));
+    worst = worst.max(rel);
+    m.nsd.wait()?;
+    drop(img);
+    // the prompt
+    let ids = m.prompt_tokens(crate::SVG_PROMPT, n_img);
+    let tk = std::fs::read_to_string(dir.join("tokens.txt")).map_err(|e| Error(format!("tokens.txt: {e}")))?;
+    let mut ref_ids = Vec::new();
+    for l in tk.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        match f.first() {
+            Some(&"text") => ref_ids.extend(f[1..].iter().filter_map(|v| v.parse::<u32>().ok())),
+            Some(&"image") => ref_ids.extend(std::iter::repeat_n(IMAGE_TOKEN, f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0))),
+            _ => {}
+        }
+    }
+    log(format!("prompt: {} tokens, {} (the reference's {})", ids.len(), if ids == ref_ids { "the same" } else { "DIFFERENT" }, ref_ids.len()));
+    // the decoder over the reference's image tokens
+    let refimg = DevBuf::from_f32(&m.nsd.gpu, &ref_tokens)?;
+    let x = m.embed(&ref_ids, &refimg)?;
+    m.nsd.wait()?;
+    drop(refimg);
+    let gen: Vec<u32> = std::fs::read_to_string(dir.join("gen.txt")).unwrap_or_default().lines().filter_map(|v| v.trim().parse().ok()).collect();
+    let most = gen.len() + 2;
+    let mut cache = m.decoder.cache_with(ref_ids.len(), None, most)?;
+    let mut rows = Vec::new();
+    let mut tap = |name: &str, buf: &DevBuf| -> nextsycl_core::Result<()> {
+        if name.starts_with("l_out-") || name == "result_norm" {
+            if let Some(r) = d.get(name) {
+                let ours = buf.to_f32()?;
+                let (rel, cos) = compare(&ours[ours.len() - r.len().min(ours.len())..], &r);
+                rows.push((name.to_string(), rel, cos));
+            }
+        }
+        Ok(())
+    };
+    let logits = m.decoder.pass(&m.nsd, &mut cache, &x, ref_ids.len(), &mut tap)?;
+    drop(x);
+    for (n, rel, cos) in &rows {
+        log(format!("decoder {n}: rel {rel:.2e} cos {cos:.6}"));
+    }
+    if let Some((_, rel, _)) = rows.iter().rev().find(|r| r.0.starts_with("l_out-")) {
+        worst = worst.max(*rel);
+    }
+    let ref_logits = need("logits")?;
+    let (rel, cos) = compare(&logits, &ref_logits);
+    log(format!("logits: rel {rel:.2e} cos {cos:.6}, argmax ours {} reference {}", argmax(&logits), argmax(&ref_logits)));
+    worst = worst.max(rel);
+    // the reference's tokens fed back: does ours pick its next one at each step
+    let tops: Vec<f32> = std::fs::read_to_string(dir.join("gen_top.tsv")).unwrap_or_default().lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            Some(f.get(2)?.parse::<f32>().ok()? - f.get(4)?.parse::<f32>().ok()?)
+        })
+        .collect();
+    let mut lg = logits;
+    let (mut agree, mut near, mut firsts) = (0usize, 0usize, Vec::new());
+    for (i, &want) in gen.iter().enumerate() {
+        let ours = argmax(&lg) as u32;
+        if ours == want {
+            agree += 1;
+        } else {
+            let gap = tops.get(i).copied().unwrap_or(f32::NAN);
+            if gap < 0.05 {
+                near += 1;
+            }
+            if firsts.len() < 6 {
+                firsts.push(format!(" [step {i}: ours {ours} reference {want}, its top-2 gap {gap:.4}]"));
+            }
+        }
+        if want == m.eos || i + 1 == gen.len() {
+            break;
+        }
+        cache.written += 1;
+        let xe = m.decoder.embed(&m.nsd, &[want])?;
+        lg = m.decoder.pass(&m.nsd, &mut cache, &xe, 1, &mut |_, _| Ok(()))?;
+    }
+    log(format!("teacher-forced: {agree} of {} steps pick the reference's token ({near} of the others near ties under 0.05){}", gen.len(), firsts.concat()));
+    // our own greedy run from our own view
+    drop(cache);
+    let (x, ids) = m.svg_prompt(picture)?;
+    let mut cache = m.decoder.cache_with(ids.len(), None, most)?;
+    let mut lg = m.decoder.pass(&m.nsd, &mut cache, &x, ids.len(), &mut |_, _| Ok(()))?;
+    drop(x);
+    let mut ours = Vec::new();
+    for _ in 0..gen.len().max(1) {
+        let next = argmax(&lg) as u32;
+        ours.push(next);
+        if next == m.eos {
+            break;
+        }
+        cache.written += 1;
+        let xe = m.decoder.embed(&m.nsd, &[next])?;
+        lg = m.decoder.pass(&m.nsd, &mut cache, &xe, 1, &mut |_, _| Ok(()))?;
+    }
+    let same = ours.iter().zip(&gen).take_while(|(a, b)| a == b).count();
+    let first = if same < gen.len().min(ours.len()) { format!(" - first difference at {same}: ours {} reference {}", ours[same], gen[same]) } else { String::new() };
+    log(format!("free greedy (our view and tower): {same} of {} tokens as the reference's{first}", gen.len()));
+    log(format!("text: {}", m.tok.decode(&ours).chars().take(300).collect::<String>()));
+    Ok(worst)
+}

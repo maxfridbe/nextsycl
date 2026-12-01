@@ -433,7 +433,8 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
         "image" if arch == "seedvr2" => (vec!["upscale", "upscale_video", "temporal"], vec!["image.upscale", "video.upscale"]),
         // a clip upscaled as one stream (a KV cache over the frames before: no seams)
         "image" if arch == "flashvsr" => (vec!["upscale", "upscale_video", "temporal", "stream"], vec!["image.upscale", "video.upscale"]),
-        "image" if arch == "starvector" => (vec!["vectorize", "svg"], vec!["image.vectorize"]),
+        "image" if arch == "starvector" => (vec!["vectorize", "svg"], vec!["image.vectorize", "image.svg"]),
+        "image" if arch == "unlimited-svg" => (vec!["vectorize", "svg", "long_svg"], vec!["image.svg", "image.vectorize"]),
         "image" if arch == "birefnet" || arch == "isnet" => (vec!["remove_background", "mask", "rgba"], vec!["image.remove_background"]),
         // a depth estimator: video.control's depth control video
         "image" if arch == "depth-anything-v2" => (vec!["depth"], vec!["video.control"]),

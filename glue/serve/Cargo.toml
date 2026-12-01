@@ -19,6 +19,9 @@ serde = { version = "1", features = ["derive"] }
 # the RPC methods are their handlers: vendor/rpcgen, from vibe-creative-platform (tooling/sync_rpcgen.sh)
 rpcgen = { path = "../../vendor/rpcgen", default-features = false }
 sha2 = "0.10"
+# a vectorizer's SVG drawn to a PNG preview on the CPU (svgrender.rs): resvg is pure Rust (tiny-skia), the reference SVG
+# renderer of the Rust ecosystem - no GPU runtime, no C library
+resvg = "0.45"
 # an engine's inline markup kept by the speech text pass (AudioEngine::markup: regular expressions); the same crate
 # as the tokenizers'
 fancy-regex = "0.14"

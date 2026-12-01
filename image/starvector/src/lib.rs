@@ -9,7 +9,7 @@
 //! closed, "</svg>" last, checked to parse as XML - the answer says it was `truncated`.
 
 pub mod check;
-pub mod close;
+pub use nextsycl_image::svg as close;
 pub mod ffi;
 pub mod gen;
 pub mod model;
@@ -127,7 +127,11 @@ impl StarVector {
             return Err(Error(format!("beams {beams}: 1 to {MAX_BEAMS}")));
         }
         let prefix = model::QUERY + self.vocab.prompt.len();
-        let max_length = if req.max_length == 0 { default_max_length(edges) } else { req.max_length } as usize;
+        let max_length = match (req.max_length, req.max_tokens) {
+            (0, 0) => default_max_length(edges) as usize,
+            (0, n) => prefix + n as usize,
+            (l, _) => l as usize,
+        };
         // max_length counts the prefix (transformers: inputs_embeds' length comes off it); StarCoder has 8192 positions
         let max_new = max_length.min(model::POSITIONS).saturating_sub(prefix);
         if max_new == 0 {

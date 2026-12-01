@@ -37,7 +37,7 @@ const FEATURES: &[&str] = &[
     "video.negative_prompt.ignored", "image.canvases", "image.cancel", "spec.open",
     "image.edit.strength", "audio.speak.continue_from", "video.preview", "system.busy.parallel",
     "errors.retryable", "errors.no_room", "jobs.precheck", "image.info.steps", "image.generate.init_image", "image.edit.reference",
-    "video.failure", "video.gpu", "video.engines.ignored", "audio.speak.precheck.voice", "jobs.cancel.reentrant_id", "rpc.errors.body", "audio.transcribe", "image.upscale", "video.upscale", "image.vectorize", "image.remove_background",
+    "video.failure", "video.gpu", "video.engines.ignored", "audio.speak.precheck.voice", "jobs.cancel.reentrant_id", "rpc.errors.body", "audio.transcribe", "image.upscale", "video.upscale", "image.vectorize", "image.svg", "image.remove_background",
     "rpc.http200", "result.run", "models.capabilities", "system.cards", "jobs.list", "jobs.status.one", "jobs.queue", "jobs.priority", "jobs.held",
     "jobs.stage", "uploads", "voices.owner", "voices.ready", "room.free_idle", "room.wait", "llm.no_room", "llm.keep_up_s",
     "system.maintenance", "errors.maintenance", "jobs.model3d", "model3d.generate", "model3d.rig", "model3d.upload.mesh", "model3d.refine",
@@ -924,24 +924,30 @@ impl Home {
                 let path = if m.name == "edit" { "/v1/images/edits" } else { "/v1/images/generations" };
                 relay(&t, "POST", path, Some(&body), 3600)
             }
-            ("image", "vectorize") => {
+            ("image", "vectorize") | ("image", "svg") => {
+                let svg = m.name == "svg";
                 let id = if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
                     let id = self.pick("image", b, &all)?;
                     if all.iter().any(|m| m["id"] == id.as_str() && !vectorizes(m)) {
-                        return Err((400, format!("{id} does not write SVG; image.vectorize needs a vectorizer (starvector-1b-im2svg)")));
+                        return Err((400, format!("{id} does not write SVG; image.{} needs a vectorizer (unlimited-svg, starvector-1b-im2svg)", m.name)));
                     }
                     id
                 } else {
-                    let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && vectorizes(m)).collect();
+                    // the loaded vectorizer, else the first enabled - for image.svg Unlimited-SVG before StarVector
+                    let mut on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && vectorizes(m)).collect();
+                    if svg {
+                        on.sort_by_key(|m| s(m, "arch") != "unlimited-svg");
+                    }
                     self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
-                        .ok_or_else(|| (409, "no vectorizer is enabled (system.enable starvector-1b-im2svg)".to_string()))?
+                        .ok_or_else(|| (409, "no vectorizer is enabled (system.enable unlimited-svg)".to_string()))?
                 };
                 let job = b["request_id"].as_str();
                 let t = self.ensure_for(&id, job)?;
                 self.sent(job);
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/images/vectorize", Some(&body), 3600)
+                // the long writing (30000 tokens) gets two hours
+                relay(&t, "POST", if svg { "/v1/svg" } else { "/v1/images/vectorize" }, Some(&body), 7200)
             }
             ("image", "remove_background") => {
                 let id = self.remover_for(b, &all)?;
@@ -1353,7 +1359,7 @@ impl Home {
             "audio.generate" => ("audio", &[("audio", false)]),
             "audio.voices.add" => ("audio", &[("sample", false)]),
             "model3d.generate" => ("model3d", &[("image", false), ("images", true)]),
-            "image.upscale" | "image.vectorize" | "image.remove_background" | "image.describe" => ("image", &[("image", false)]),
+            "image.upscale" | "image.vectorize" | "image.svg" | "image.remove_background" | "image.describe" => ("image", &[("image", false)]),
             "model3d.rig" | "model3d.tool" => ("model3d", &[("mesh", false)]),
             "model3d.refine" => ("model3d", &[("image", false), ("mesh", false)]),
             _ => ("", &[]),
@@ -1958,7 +1964,7 @@ pub(super) fn upscales(m: &Value) -> bool {
 
 /// A registry entry that writes pictures as SVG (StarVector) rather than draws them
 pub(super) fn vectorizes(m: &Value) -> bool {
-    s(m, "arch") == "starvector"
+    matches!(s(m, "arch").as_str(), "starvector" | "unlimited-svg")
 }
 
 /// A background remover (image.remove_background: BiRefNet, IS-Net)

@@ -9,11 +9,22 @@
 //!   then greedy (or sampled) tokens, no 35-gram repeated within the last 128 tokens (1024 for several pages),
 //!   until the end of sentence
 //! ```
+//!
+//! The same engine runs baidu/Unlimited-SVG (arch `unlimited-svg`, `svg_kind`): the same DeepEncoder and decoder,
+//! from the release's own bf16 safetensors (`src.rs`), redrawing a picture as SVG (`vectorize`) as its README's
+//! infer_hf.py does:
+//!
+//! ```text
+//!   [BOS] <1057 image tokens> " SVG:"   (one 2048 view on white, no tiles - prep::svg_view)
+//!   then greedy tokens (a temperature samples), no repetition rule, every written token kept in the cache (no ring),
+//!   until the end of sentence or 30000 tokens (32768 positions in all)
+//! ```
 
 pub mod check;
 pub mod decoder;
 mod ffi;
 pub mod prep;
+pub mod src;
 pub mod vision;
 
 use std::sync::{Arc, Mutex};
@@ -22,8 +33,8 @@ use std::time::Instant;
 use nextsycl_core::{DevBuf, Gpu};
 use nextsycl_diffusion::kernels::Nsd;
 use nextsycl_gguf::Gguf;
-use nextsycl_image::{Defaults, Error, ImageEngine, ImageKind, ImageRequest, LoadOptions, ModelFiles, OcrOutput, OcrPrompt, OcrRequest, Picture, Result, Sampler,
-                     Schedule, Step};
+use nextsycl_image::{svg, Defaults, Error, ImageEngine, ImageKind, ImageRequest, LoadOptions, ModelFiles, OcrOutput, OcrPrompt, OcrRequest, Picture, Result,
+                     Sampler, Schedule, Step, VectorizeOutput, VectorizeRequest};
 use nextsycl_tok::Tokenizer;
 use nextsycl_image::layout;
 use vision::CopyF;
@@ -45,17 +56,102 @@ pub const NGRAM: u32 = 35;
 pub const NGRAM_WINDOW: u32 = 128;
 pub const NGRAM_WINDOW_PAGES: u32 = 1024;
 pub const MAX_TOKENS: u32 = 8192;
-/// the global view's patch rows (1024 / 16 / 4) and a tile's (640 / 16 / 4)
-const GQ: usize = 16;
+/// a tile's patch rows (640 / 16 / 4); a global view's are its side / 64
 const TQ: usize = 10;
+
+/// Unlimited-SVG: its architecture, files (the release's bf16 shard, tokenizer.json, config.json), instruction, and
+/// length - the README's max_new_tokens and the decoder's positions (max_position_embeddings)
+pub const ARCH_SVG: &str = "unlimited-svg";
+pub const ROLES_SVG: &[&str] = &["model", "tokenizer", "config"];
+pub const SVG_PROMPT: &str = "<image> SVG:";
+pub const SVG_MAX_TOKENS: u32 = 30000;
+pub const SVG_POSITIONS: u32 = 32768;
 
 pub fn kind() -> ImageKind {
     ImageKind { archs: ARCHS, name: "Unlimited-OCR (pages to Markdown: SAM-B + CLIP-L vision, a DeepSeek-V2 MoE decoder)", roles: ROLES, load, options: &[] }
 }
 
+/// Unlimited-SVG: the same engine (`UnlimitedOcr`) from the release's safetensors, writing SVG
+pub fn svg_kind() -> ImageKind {
+    ImageKind { archs: &[ARCH_SVG], name: "Unlimited-SVG (a picture redrawn as SVG: the Unlimited-OCR engine, one 2048 view, a whole-sequence cache)", roles: ROLES_SVG,
+                load: load_svg, options: &[] }
+}
+
 fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], _o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
     let gpu = gpus.first().ok_or_else(|| Error("no GPU".into()))?;
     Ok(Box::new(UnlimitedOcr::load(files, gpu, log)?))
+}
+
+/// Unlimited-SVG's files in the release's directory (as downloaded from baidu/Unlimited-SVG)
+pub fn files_in_svg(dir: &std::path::Path) -> Result<ModelFiles> {
+    let mut f = ModelFiles::new();
+    for (r, name) in [("model", "model-00001-of-000001.safetensors"), ("tokenizer", "tokenizer.json"), ("config", "config.json")] {
+        let p = dir.join(name);
+        if !p.is_file() {
+            return Err(Error(format!("{}: no {name} (baidu/Unlimited-SVG's directory)", dir.display())));
+        }
+        f.insert(r.into(), p);
+    }
+    Ok(f)
+}
+
+fn load_svg(files: &ModelFiles, gpus: &[Arc<Gpu>], _o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
+    let gpu = gpus.first().ok_or_else(|| Error("no GPU".into()))?;
+    Ok(Box::new(UnlimitedOcr::load_svg(files, gpu, log)?))
+}
+
+/// The SVG tokens a request may write after a prompt of `prompt` tokens: max_tokens, else max_length (the whole
+/// sequence) less the prompt, else 30000 - and never past the decoder's 32768 positions
+pub fn svg_budget(prompt: usize, max_length: u32, max_tokens: u32) -> Result<usize> {
+    let room = (SVG_POSITIONS as usize).saturating_sub(prompt);
+    let want = match (max_tokens, max_length) {
+        (0, 0) => SVG_MAX_TOKENS as usize,
+        (0, l) => (l as usize).saturating_sub(prompt),
+        (n, _) => n as usize,
+    };
+    if want == 0 {
+        return Err(Error(format!("max_length {max_length}: at least {} (the picture's rows and the prompt come first)", prompt + 1)));
+    }
+    Ok(want.min(room))
+}
+
+/// A bench run's record (`UnlimitedOcr::draw_timed`): each written token's time since the writing began
+#[derive(Default)]
+pub struct Bench {
+    pub times: Vec<f64>,
+}
+
+impl Bench {
+    /// tg at `n` written tokens: the rate over the `window` tokens before it
+    pub fn tg_at(&self, n: usize, window: usize) -> Option<f64> {
+        if n == 0 || n > self.times.len() || window == 0 || window >= n {
+            return None;
+        }
+        let dt = self.times[n - 1] - self.times[n - 1 - window];
+        (dt > 0.0).then(|| window as f64 / dt)
+    }
+}
+
+/// Text decoded a token at a time, given out up to its last whole character (a token can end inside one)
+#[derive(Default)]
+struct Utf8Out {
+    pending: Vec<u8>,
+}
+
+impl Utf8Out {
+    /// the next token's bytes in; the whole characters ready out
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(s) => s.len(),
+            // an invalid byte (not a cut character) goes out as U+FFFD so the text does not stall
+            Err(e) if e.error_len().is_some() => self.pending.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        let out = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
+        self.pending.drain(..valid);
+        out
+    }
 }
 
 pub struct UnlimitedOcr {
@@ -65,6 +161,8 @@ pub struct UnlimitedOcr {
     pub tok: Tokenizer,
     eos: u32,
     load_s: f64,
+    /// Unlimited-SVG (it writes SVG: `vectorize`) rather than Unlimited-OCR (it reads pages: `ocr`)
+    pub svg: bool,
     /// one reading at a time
     work: Mutex<()>,
 }
@@ -163,15 +261,40 @@ impl UnlimitedOcr {
         if fm.architecture() != "deepseek2-ocr" {
             return Err(Error(format!("{}: a {} model, not deepseek2-ocr", path("model")?.display(), fm.architecture())));
         }
-        let fp = Gguf::open(path("mmproj")?).map_err(|e| Error(e.0))?;
+        let fp = src::Weights::open(path("mmproj")?)?;
         let nsd = Nsd::new(gpu)?;
         let tok = Tokenizer::from_gguf(&fm).map_err(Error)?;
         let eos = fm.meta("tokenizer.ggml.eos_token_id").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
         let vision = vision::Vision::load(&fp, gpu, log)?;
-        let decoder = decoder::Decoder::load(&fm, gpu, &nsd, log)?;
+        let geo = decoder::Geometry::from_gguf(&fm)?;
+        let decoder = decoder::Decoder::load(&src::Weights::Gguf(fm), geo, gpu, &nsd, log)?;
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("unlimitedocr: loaded on {} in {load_s:.1} s", gpu.name));
-        Ok(UnlimitedOcr { nsd, vision, decoder, tok, eos, load_s, work: Mutex::new(()) })
+        Ok(UnlimitedOcr { nsd, vision, decoder, tok, eos, load_s, svg: false, work: Mutex::new(()) })
+    }
+
+    /// Unlimited-SVG from the release: its bf16 safetensors (vision, projector and decoder in one shard),
+    /// tokenizer.json and config.json
+    pub fn load_svg(files: &ModelFiles, gpu: &Arc<Gpu>, log: &mut dyn FnMut(String)) -> Result<UnlimitedOcr> {
+        let t0 = Instant::now();
+        let path = |r: &str| files.get(r).ok_or_else(|| Error(format!("{ARCH_SVG}: no {r} file")));
+        let w = src::Weights::open(path("model")?)?;
+        if !w.has("v.sam.patch_embd.weight") || !w.has("blk.0.attn_q.weight") {
+            return Err(Error(format!("{}: not Unlimited-SVG's checkpoint (no SAM patch embedding or decoder layer 0)", path("model")?.display())));
+        }
+        let cp = path("config")?;
+        let cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(cp).map_err(|e| Error(format!("{}: {e}", cp.display())))?)
+            .map_err(|e| Error(format!("{}: {e}", cp.display())))?;
+        let geo = decoder::Geometry::from_config(&cfg)?;
+        let nsd = Nsd::new(gpu)?;
+        // its pre-tokenizer is DeepSeek-V3's three Splits, every one applied
+        let tok = Tokenizer::from_hf_json_sequence(path("tokenizer")?).map_err(Error)?;
+        let eos = cfg["language_config"]["eos_token_id"].as_u64().unwrap_or(1) as u32;
+        let vision = vision::Vision::load(&w, gpu, log)?;
+        let decoder = decoder::Decoder::load(&w, geo, gpu, &nsd, log)?;
+        let load_s = t0.elapsed().as_secs_f64();
+        log(format!("unlimitedsvg: loaded on {} in {load_s:.1} s", gpu.name));
+        Ok(UnlimitedOcr { nsd, vision, decoder, tok, eos, load_s, svg: true, work: Mutex::new(()) })
     }
 
     /// The prompt's tokens: [BOS], the text before the image, `n_image` image tokens, the text after
@@ -190,7 +313,7 @@ impl UnlimitedOcr {
         let e = vision::OUT;
         let (gw, gh) = (seen.grid.0 as usize, seen.grid.1 as usize);
         let n_tiles = if seen.tiles.is_empty() { 0 } else { (TQ * gw + 1) * TQ * gh };
-        let n = n_tiles + seen.globals.len() * ((GQ + 1) * GQ + 1);
+        let n = n_tiles + seen.globals.iter().map(|v| (v.side as usize / 64 + 1) * (v.side as usize / 64) + 1).sum::<usize>();
         let gpu = &self.nsd.gpu;
         let out = DevBuf::f32(gpu, n * e)?;
         let nl = DevBuf::from_f32(gpu, &self.vision.newline)?;
@@ -217,10 +340,11 @@ impl UnlimitedOcr {
             }
         }
         for v in &seen.globals {
-            let f = self.vision.see(&self.nsd, &v.planes, 1, prep::BASE as usize, tap)?;
-            for y in 0..GQ {
-                out.copy_within_f(row * e, &f, y * GQ * e, GQ * e)?;
-                row += GQ;
+            let q = v.side as usize / 64;
+            let f = self.vision.see(&self.nsd, &v.planes, 1, v.side as usize, tap)?;
+            for y in 0..q {
+                out.copy_within_f(row * e, &f, y * q * e, q * e)?;
+                row += q;
                 out.copy_within_f(row * e, &nl, 0, e)?;
                 row += 1;
             }
@@ -257,6 +381,9 @@ impl UnlimitedOcr {
     /// A reading (one at a time); then, `figures` on, each picture the model only marked (an empty `image` block of a
     /// size that can hold text) read on its own and its text put in the block
     pub fn read(&self, req: &OcrRequest, text: &mut dyn FnMut(&str)) -> Result<OcrOutput> {
+        if self.svg {
+            return Err(Error(format!("{ARCH_SVG} redraws pictures as SVG (image.svg); it does not read pages")));
+        }
         let _w = self.work.lock().unwrap();
         if req.pages.len() > 1 && req.each_page.unwrap_or(true) {
             // page by page, each as a reading of its own (tiles, figures), joined with <PAGE> marks
@@ -452,9 +579,92 @@ impl UnlimitedOcr {
     }
 }
 
+impl UnlimitedOcr {
+    /// The image tokens and the prompt's embeddings of an SVG request: (embeddings, prompt ids)
+    pub fn svg_prompt(&self, pic: &Picture) -> Result<(DevBuf, Vec<u32>)> {
+        let seen = prep::Seen { tiles: Vec::new(), grid: (1, 1), globals: vec![prep::svg_view(pic)] };
+        let (img, n_img) = self.image_tokens(&seen, &mut |_, _| Ok(()))?;
+        let ids = self.prompt_tokens(SVG_PROMPT, n_img);
+        let x = self.embed(&ids, &img)?;
+        // the copies out of the image tokens first (sycl::free does not wait for queued work)
+        self.nsd.wait()?;
+        drop(img);
+        Ok((x, ids))
+    }
+
+    /// Unlimited-SVG: the picture redrawn as SVG - its README's infer_hf.py ("<image> SVG:" under one 2048 view;
+    /// greedy unless a temperature is asked for, no repetition rule, up to 30000 tokens), each piece of text to `text` as
+    /// it is written (an error from it stops the writing: a cancel). The model's text from "<svg" is returned closed and
+    /// checked to parse (`nextsycl_image::svg`)
+    pub fn draw(&self, req: &VectorizeRequest, text: &mut dyn FnMut(&str) -> Result<()>) -> Result<VectorizeOutput> {
+        self.draw_timed(req, text, None)
+    }
+
+    /// `draw`, and for a bench (`image vectorize --bench`): the end of sentence never chosen (the writing runs to the
+    /// length), each token's time since the writing began in `bench.times`
+    pub fn draw_timed(&self, req: &VectorizeRequest, text: &mut dyn FnMut(&str) -> Result<()>, mut bench: Option<&mut Bench>) -> Result<VectorizeOutput> {
+        if !self.svg {
+            return Err(Error(format!("{ARCH} reads pages; it does not write SVG (unlimited-svg does)")));
+        }
+        let _w = self.work.lock().unwrap();
+        let t0 = Instant::now();
+        let (x, ids) = self.svg_prompt(&req.picture)?;
+        let max = svg_budget(ids.len(), req.max_length, req.max_tokens)?;
+        let mut cache = self.decoder.cache_with(ids.len(), None, max)?;
+        let mut logits = self.decoder.pass(&self.nsd, &mut cache, &x, ids.len(), &mut |_, _| Ok(()))?;
+        drop(x);
+        let prompt_seconds = t0.elapsed().as_secs_f64();
+        let temperature = if req.sample == Some(false) { 0.0 } else { req.temperature.unwrap_or(0.0).max(0.0) };
+        let mut rng = Rng(req.seed ^ 0x7376675f);
+        let mut out_ids: Vec<u32> = Vec::new();
+        let mut utf8 = Utf8Out::default();
+        let mut ended = false;
+        let t1 = Instant::now();
+        let no_eos = [self.eos];
+        let ban: &[u32] = if bench.is_some() { &no_eos } else { &[] };
+        while out_ids.len() < max {
+            let next = pick(&mut logits, ban, temperature, &mut rng);
+            if next == self.eos {
+                ended = true;
+                break;
+            }
+            out_ids.push(next);
+            if let Some(b) = bench.as_deref_mut() {
+                b.times.push(t1.elapsed().as_secs_f64());
+            }
+            let piece = utf8.push(&self.tok.decode_bytes(&[next]));
+            if !piece.is_empty() {
+                text(&piece)?;
+            }
+            if out_ids.len() == max {
+                break;
+            }
+            cache.written += 1;
+            let xe = self.decoder.embed(&self.nsd, &[next])?;
+            logits = self.decoder.pass(&self.nsd, &mut cache, &xe, 1, &mut |_, _| Ok(()))?;
+        }
+        let seconds = t1.elapsed().as_secs_f64();
+        let all = String::from_utf8_lossy(&self.tok.decode_bytes(&out_ids)).into_owned();
+        let raw = svg::extract(&all).unwrap_or("");
+        let closed_by_model = raw.trim_end().ends_with("</svg>");
+        let fin = svg::finish(raw);
+        Ok(VectorizeOutput {
+            closed: fin.valid && fin.svg.trim_end().ends_with("</svg>"),
+            truncated: !ended && !closed_by_model,
+            repaired: fin.repaired || raw.len() != all.trim().len(),
+            svg: fin.svg,
+            max_length: (ids.len() + max) as u32,
+            tokens: out_ids.len() as u32,
+            prompt_tokens: ids.len() as u32,
+            prompt_seconds,
+            seconds,
+        })
+    }
+}
+
 impl ImageEngine for UnlimitedOcr {
     fn arch(&self) -> &'static str {
-        ARCH
+        if self.svg { ARCH_SVG } else { ARCH }
     }
     fn defaults(&self) -> Defaults {
         Defaults { width: prep::BASE, height: prep::BASE, steps: 0, cfg: 1.0, sampler: Sampler::Euler, schedule: Schedule::Shift, shift: 1.0 }
@@ -466,10 +676,19 @@ impl ImageEngine for UnlimitedOcr {
         self.load_s
     }
     fn generate(&self, _req: &ImageRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Vec<Picture>> {
+        if self.svg {
+            return Err(Error(format!("{ARCH_SVG} redraws pictures as SVG; it does not make pictures (image.svg)")));
+        }
         Err(Error(format!("{ARCH} reads pages; it does not make pictures (image.ocr)")))
     }
     fn reads(&self) -> bool {
-        true
+        !self.svg
+    }
+    fn vectorizes(&self) -> bool {
+        self.svg
+    }
+    fn vectorize(&self, req: &VectorizeRequest, text: &mut dyn FnMut(&str) -> Result<()>) -> Result<VectorizeOutput> {
+        self.draw(req, text)
     }
     fn ocr(&self, req: &OcrRequest, text: &mut dyn FnMut(&str)) -> Result<OcrOutput> {
         self.read(req, text)
@@ -484,7 +703,7 @@ impl ImageEngine for UnlimitedOcr {
         ]
     }
     fn report(&self) -> Vec<String> {
-        vec![format!("{ARCH}: decoder {} layers, {:.1} GiB of weights read, on {}", self.decoder.g.layers, self.decoder.loaded_bytes as f64 / (1u64 << 30) as f64,
+        vec![format!("{}: decoder {} layers, {:.1} GiB of weights read, on {}", self.arch(), self.decoder.g.layers, self.decoder.loaded_bytes as f64 / (1u64 << 30) as f64,
                      self.nsd.gpu.name)]
     }
 }
@@ -498,6 +717,25 @@ mod tests {
         // a crop of the right half of a 1000 x 1000 page: its whole width is the page's 500..1000
         let t = to_page("<|det|>text [0, 0, 999, 999]<|/det|>hello", (500, 0, 500, 1000), (1000, 1000));
         assert_eq!(t, "<|det|>text [500, 0, 999, 999]<|/det|>hello");
+    }
+
+    #[test]
+    fn svg_budget_counts_from_the_prompt() {
+        assert_eq!(svg_budget(1062, 0, 0).unwrap(), SVG_MAX_TOKENS as usize);
+        assert_eq!(svg_budget(1062, 0, 500).unwrap(), 500);
+        assert_eq!(svg_budget(1062, 2062, 0).unwrap(), 1000);
+        // never past the positions
+        assert_eq!(svg_budget(1062, 0, 40000).unwrap(), (SVG_POSITIONS - 1062) as usize);
+        assert!(svg_budget(1062, 100, 0).is_err());
+    }
+
+    #[test]
+    fn utf8_waits_for_whole_characters() {
+        let mut u = Utf8Out::default();
+        let e = "é".as_bytes();
+        assert_eq!(u.push(b"<svg"), "<svg");
+        assert_eq!(u.push(&e[..1]), "");
+        assert_eq!(u.push(&e[1..]), "é");
     }
 
     #[test]

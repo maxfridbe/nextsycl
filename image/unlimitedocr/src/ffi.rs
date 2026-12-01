@@ -18,6 +18,8 @@ pub struct Api {
     pub window: unsafe extern "C" fn(G, F, i64, i64, i64, i64, i64, c_int, FM) -> c_int,
     /// (qkv, B, Gh, Gw, heads, D, rh, rw, out)
     pub sam_attn: unsafe extern "C" fn(G, F, i64, i64, i64, i64, i64, F, F, FM) -> c_int,
+    /// the same over a grid past 64 x 64 (online softmax)
+    pub sam_attn_big: unsafe extern "C" fn(G, F, i64, i64, i64, i64, i64, F, F, FM) -> c_int,
     /// (Q5_0 blocks, n, half out)
     pub q5_0_half: unsafe extern "C" fn(G, *const c_void, i64, *mut c_void) -> c_int,
     /// (src, src stride, dst, dst stride, rows, cols)
@@ -53,6 +55,7 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             im2col3: sym!("ns_image_uocr_im2col3"),
             window: sym!("ns_image_uocr_window"),
             sam_attn: sym!("ns_image_uocr_sam_attn"),
+            sam_attn_big: sym!("ns_image_uocr_sam_attn_big"),
             q5_0_half: sym!("ns_image_uocr_q5_0_half"),
             copy_rows: sym!("ns_image_uocr_copy_rows"),
             gather: sym!("ns_image_uocr_gather"),
@@ -60,6 +63,58 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
         })
     })
     .as_ref()
+    .map_err(|e| nextsycl_core::Error(e.clone()))
+}
+
+/// The silo's name (`kernels/image/unlimitedocr/silo` -> `dist/silo/libnextsycl-unlimitedocr.so`)
+pub const SILO: &str = "unlimitedocr";
+
+/// The silo's writing step (silo.h): the router and experts of one token on the GPU, flash-decoding attention
+pub struct Silo {
+    /// (gpu, C, E, K, F, D): 1 when the silo runs a decoder of these sizes
+    pub decode_supported: unsafe extern "C" fn(G, i64, i64, i64, i64, i64) -> c_int,
+    /// (gpu, scores, E, K, ids, w)
+    pub route: unsafe extern "C" fn(G, F, i64, i64, *mut i32, FM) -> c_int,
+    /// (gpu, x half, w half, C, F, ids, n, out)
+    pub moe_gate_up: unsafe extern "C" fn(G, *const c_void, *const c_void, i64, i64, *const i32, i64, FM) -> c_int,
+    /// (gpu, gate_up, down half, C, F, ids, ws, n, x)
+    pub moe_down: unsafe extern "C" fn(G, F, *const c_void, i64, i64, *const i32, F, i64, FM) -> c_int,
+    /// (gpu, q, k, v, N, H, D, out)
+    pub decode_attn: unsafe extern "C" fn(G, F, F, F, i64, i64, i64, FM) -> c_int,
+}
+
+// SAFETY: function pointers into a library that stays loaded for the process.
+unsafe impl Send for Silo {}
+unsafe impl Sync for Silo {}
+
+/// The silo, when built (None: NS_SILO=0, or no file - the engine's own kernels and the host's routing throughout)
+pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
+    static S: OnceLock<std::result::Result<Option<Silo>, String>> = OnceLock::new();
+    S.get_or_init(|| {
+        let Some(lib) = nextsycl_core::silo(SILO).map_err(|e| e.0)? else { return Ok(None) };
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = lib.symbol($name);
+                if p.is_null() {
+                    return Err(format!("{}: no {} (rebuild it: ./build.sh kernels)", lib.path.display(), $name));
+                }
+                // SAFETY: the symbol is declared in silo.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }
+            }};
+        }
+        Ok(Some(Silo {
+            decode_supported: sym!("ns_image_unlimitedocr_silo_decode_supported"),
+            route: sym!("ns_image_unlimitedocr_silo_route"),
+            moe_gate_up: sym!("ns_image_unlimitedocr_silo_moe_gate_up"),
+            moe_down: sym!("ns_image_unlimitedocr_silo_moe_down"),
+            decode_attn: sym!("ns_image_unlimitedocr_silo_decode_attn"),
+        }))
+    })
+    .as_ref()
+    .map(|s| s.as_ref())
     .map_err(|e| nextsycl_core::Error(e.clone()))
 }
 

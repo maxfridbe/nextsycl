@@ -4,6 +4,7 @@
 //! entry names (`ImageKind`). Samplers, schedules, LoRAs and pictures are `nextsycl_diffusion`'s.
 
 pub mod layout;
+pub mod svg;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -141,14 +142,16 @@ pub struct UpscaleInfo {
     pub seconds: f64,
 }
 
-/// One vectorization (a picture-to-SVG model's request: StarVector). `None` fields take the model's own settings (its
-/// generate_im2svg's: 2 beams sampled, top_p 0.9, temperature 1)
+/// One vectorization (a picture-to-SVG model's request: StarVector, Unlimited-SVG). `None` fields take the model's own
+/// settings (StarVector's generate_im2svg: 2 beams sampled, top_p 0.9, temperature 1; Unlimited-SVG: greedy)
 #[derive(Clone, Debug)]
 pub struct VectorizeRequest {
     pub picture: Picture,
     /// the sequence's length at most, as the model's `max_length` counts it (the picture's embedding rows and the prompt
     /// included); 0: the engine's default
     pub max_length: u32,
+    /// the SVG's tokens at most (the picture and the prompt not counted); 0: from max_length, else the engine's default
+    pub max_tokens: u32,
     /// beams (1: no beam search)
     pub beams: Option<u32>,
     /// sample (true: the model's own setting) or take the most likely tokens
@@ -161,7 +164,7 @@ pub struct VectorizeRequest {
 
 impl Default for VectorizeRequest {
     fn default() -> Self {
-        VectorizeRequest { picture: Picture::new(1, 1, 3), max_length: 0, beams: None, sample: None, top_p: None, temperature: None, repetition_penalty: None, seed: 0 }
+        VectorizeRequest { picture: Picture::new(1, 1, 3), max_length: 0, max_tokens: 0, beams: None, sample: None, top_p: None, temperature: None, repetition_penalty: None, seed: 0 }
     }
 }
 

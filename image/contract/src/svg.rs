@@ -7,6 +7,8 @@
 //! model wrote a stray `</g>`, an undeclared prefix) is repaired once more (the usual `xlink` declaration) and
 //! failing that cut back to its root as an empty drawing, which parses. A text that already parses and ends with
 //! `</svg>` is returned untouched.
+//!
+//! Shared by the engines that write SVG (StarVector, Unlimited-SVG): it moved here from image/starvector.
 
 /// What `finish` made
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +42,27 @@ pub fn finish(svg: &str) -> Finished {
 /// Whether `s` is well-formed XML with an svg root
 pub fn parses(s: &str) -> bool {
     roxmltree::Document::parse(s).is_ok_and(|d| d.root_element().tag_name().name() == "svg")
+}
+
+/// Why `s` is not a well-formed SVG document (the parser's message with its line and column), or None when it is
+pub fn parse_error(s: &str) -> Option<String> {
+    match roxmltree::Document::parse(s) {
+        Ok(d) if d.root_element().tag_name().name() == "svg" => None,
+        Ok(d) => Some(format!("the root element is <{}>, not <svg>", d.root_element().tag_name().name())),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// The SVG document in a model's text: from the first "<svg" to the last "</svg>" after it (or to the end when the model
+/// stopped before closing it) - the release's own `re.search(r"<svg\b.*?</svg>")` takes the first close, which a nested
+/// <svg> would cut short; None when there is no "<svg" at all
+pub fn extract(text: &str) -> Option<&str> {
+    let start = text.find("<svg")?;
+    let rest = &text[start..];
+    Some(match rest.rfind("</svg>") {
+        Some(e) => &rest[..e + "</svg>".len()],
+        None => rest,
+    })
 }
 
 /// An empty drawing with the root's own safe attributes (size, view box) - the last resort

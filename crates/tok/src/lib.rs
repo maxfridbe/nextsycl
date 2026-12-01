@@ -107,6 +107,33 @@ impl Tokenizer {
         Self::from_hf_json_text(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// A tokenizer.json whose pre-tokenizer is a Sequence of several Splits ("Isolated"), every one applied in turn - the
+    /// stretches between one's matches split by the next (DeepSeek-V3's three: digits, CJK runs, then words and
+    /// punctuation - Unlimited-OCR / Unlimited-SVG's release ships it so; `from_hf_json` reads only the first Split)
+    pub fn from_hf_json_sequence(path: &std::path::Path) -> Result<Tokenizer, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_hf_json_sequence_text(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The same from the file's text
+    pub fn from_hf_json_sequence_text(text: &str) -> Result<Tokenizer, String> {
+        let mut t = Self::from_hf_json_text(text)?;
+        let j: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut splits: Vec<Regex> = Vec::new();
+        for p in j["pre_tokenizer"]["pretokenizers"].as_array().into_iter().flatten() {
+            if p["type"] == "Split" {
+                if let Some(r) = p["pattern"]["Regex"].as_str() {
+                    splits.push(Regex::new(r).map_err(|e| e.to_string())?);
+                }
+            }
+        }
+        if let Some(last) = splits.pop() {
+            t.split = last;
+            t.pre = splits;
+        }
+        Ok(t)
+    }
+
     /// A tokenizer.json whose Split pre-tokenizer ("Isolated") does not cover the text: the stretches between its
     /// matches are pieces too, as tokenizers' Split keeps them (SuperBPE's: digits, punctuation runs and lone spaces
     /// split off, the words with their spaces left whole for the superword merges - ZONOS3's text tokenizer)
@@ -1515,6 +1542,28 @@ pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sequence_of_splits_is_applied_in_turn() {
+        // DeepSeek-V3's pre-tokenizer: digits in threes first, then words and punctuation. The merges would make "12" +
+        // "34" of an unsplit "1234"; split first it is "123" + "4"
+        let j = serde_json::json!({
+            "model": {"type": "BPE", "vocab": {"1": 0, "2": 1, "3": 2, "4": 3, "12": 4, "34": 5, "123": 6, "\u{120}": 7, "S": 8, "V": 9, "G": 10, ":": 11},
+                      "merges": ["3 4", "1 2", "12 3"]},
+            "added_tokens": [],
+            "normalizer": {"type": "Sequence", "normalizers": []},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "\\p{N}{1,3}"}, "behavior": "Isolated", "invert": false},
+                {"type": "Split", "pattern": {"Regex": "[\u{4e00}-\u{9fa5}]+"}, "behavior": "Isolated", "invert": false},
+                {"type": "Split", "pattern": {"Regex": DEEPSEEK3_SPLITS[2]}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}]}
+        }).to_string();
+        let t = Tokenizer::from_hf_json_sequence_text(&j).unwrap();
+        assert_eq!(t.encode("1234"), vec![6, 3]);
+        assert_eq!(t.encode(" SVG:"), vec![7, 8, 9, 10, 11]);
+        // the first Split alone (from_hf_json) finds no piece in " SVG:"
+        assert!(Tokenizer::from_hf_json_text(&j).unwrap().encode(" SVG:").is_empty());
+    }
 
     #[test]
     fn janus_chat_template() {

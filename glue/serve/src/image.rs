@@ -20,6 +20,10 @@
 //!                                 the pictures it marks; default true), max_tokens, temperature, ngram (0: no
 //!                                 repetition rule) -> text (the model's markup kept), tokens, seconds; the text
 //!                                 so far is in /api/progress while it is written
+//!   POST /v1/images/vectorize, POST /v1/svg   a vectorizer's drawing (StarVector, Unlimited-SVG): {image, max_tokens,
+//!                                 max_length, temperature, seed, render, render_size} -> the SVG (closed, checked as XML: valid,
+//!                                 parse_error; render: true adds png, the SVG drawn here), tokens, seconds; the SVG so far is in
+//!                                 /api/progress while it is written
 //!   POST /v1/images/remove-background  {image, model, mask, post_process_mask, response_format}: the picture's
 //!                                 background removed by a remover (BiRefNet, IS-Net) - the RGBA PNG (its own colours,
 //!                                 the mask as straight alpha) and with mask the 8-bit grey mask, linked or as base64
@@ -29,7 +33,7 @@
 //!   GET  /api/progress            the request running: its picture, step, seconds; requests waiting
 //!   GET  /api/history             the pictures made since the server started, newest first
 //!   GET  /api/gpu                 the card: VRAM, power, temperatures
-//!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, or wfe/ocr for a model that reads, built into
+//!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, wfe/ocr for a model that reads, wfe/svg for one that writes SVG, built into
 //!                                 dist/wfe - TSX on snabbdom, H3's scheme; the page's CSS inlined at __CSS__ as H3's
 //!                                 server does)
 //! ```
@@ -338,7 +342,7 @@ impl ImageServer {
                     Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
                 }
             }
-            ("POST", "/v1/images/vectorize") => {
+            ("POST", "/v1/images/vectorize") | ("POST", "/v1/svg") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
@@ -405,9 +409,9 @@ impl ImageServer {
 
     /// The page: index.html with the stylesheet inlined (H3's server does the same)
     fn page(&self, s: &mut Conn, cors: &str) {
-        // a model that reads pictures gets the OCR page
-        let reads = self.engine.lock().map(|g| g.as_ref().is_some_and(|(e, _)| e.reads())).unwrap_or(false);
-        let (root, app) = (self.wfe.as_ref().expect("checked by the route"), if reads { "ocr" } else { "image" });
+        // a model that reads pictures gets the OCR page, one that writes them as SVG the SVG page
+        let (reads, vectorizes) = self.engine.lock().map(|g| g.as_ref().map_or((false, false), |(e, _)| (e.reads(), e.vectorizes()))).unwrap_or((false, false));
+        let (root, app) = (self.wfe.as_ref().expect("checked by the route"), if reads { "ocr" } else if vectorizes { "svg" } else { "image" });
         let dir = root.join(app);
         match (crate::wfe::text(root, &format!("{app}/index.html")), crate::wfe::text(root, &format!("{app}/style.css"))) {
             (Some(h), Some(c)) => http::respond_bytes(s, 200, "text/html; charset=utf-8", h.replace("__CSS__", &c).as_bytes(),
@@ -605,8 +609,10 @@ impl ImageServer {
                   "prompt_seconds": out.prompt_seconds, "read_tok_s": read_tok_s, "write_seconds": out.seconds, "tok_s": tok_s, "seconds": seconds, "wh": wh}))
     }
 
-    /// POST /v1/images/vectorize: {image (base64 / data URL), max_length, beams, sample, top_p, temperature,
-    /// repetition_penalty, seed} - the picture written as SVG by a vectorizer (StarVector)
+    /// POST /v1/images/vectorize (and POST /v1/svg, the same): {image (base64 / data URL), max_length, max_tokens, beams,
+    /// sample, top_p, temperature, repetition_penalty, seed} - the picture written as SVG by a vectorizer (StarVector,
+    /// Unlimited-SVG); the SVG so far and its tokens are in /api/progress while it is written; the answer says whether the
+    /// SVG parses as XML (valid, parse_error)
     fn vectorize(&self, b: &Value) -> Result<Value, (u16, String)> {
         let bad = |m: String| (400u16, m);
         let raw = b["image"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("image: the picture (base64 or a data: URL) is required".into()))?;
@@ -625,7 +631,9 @@ impl ImageServer {
         };
         let req = nextsycl_image::VectorizeRequest {
             picture: pic,
-            max_length: int("max_length")?.map(|v| v.clamp(1, 8192) as u32).unwrap_or(0),
+            // the engine holds it to its model's positions (StarCoder 8192, Unlimited-SVG 32768)
+            max_length: int("max_length")?.map(|v| v.clamp(1, 32768) as u32).unwrap_or(0),
+            max_tokens: int("max_tokens")?.map(|v| v.clamp(1, 32768) as u32).unwrap_or(0),
             beams: int("beams")?.map(|v| v.clamp(1, 64) as u32),
             sample: b["sample"].as_bool(),
             top_p: num("top_p")?,
@@ -652,9 +660,18 @@ impl ImageServer {
         let p = &self.progress;
         let what = format!("vectorize {}x{}", req.picture.width, req.picture.height);
         let mut n = 0u32;
-        let out = engine.vectorize(&req, &mut |_piece| {
+        // the SVG so far, in the progress (as /v1/ocr's text) at most ten times a second: a page draws it live
+        let mut text = String::new();
+        let mut shown = 0f64;
+        let of = if req.max_tokens > 0 { req.max_tokens } else { req.max_length };
+        let out = engine.vectorize(&req, &mut |piece| {
             n += 1;
-            *p.lock().unwrap() = json!({"busy": true, "prompt": what, "at": n, "of": req.max_length.max(n), "phase": "tokens", "seconds": t0.elapsed().as_secs_f64()});
+            text.push_str(piece);
+            let secs = t0.elapsed().as_secs_f64();
+            if secs - shown >= 0.1 || n == 1 {
+                shown = secs;
+                *p.lock().unwrap() = json!({"busy": true, "prompt": what, "at": n, "of": of.max(n), "phase": "tokens", "tokens": n, "text": text, "seconds": secs});
+            }
             if self.cancel.stopping() {
                 return Err(nextsycl_core::Error("cancelled".into()));
             }
@@ -673,9 +690,25 @@ impl ImageServer {
                                 "seconds": out.prompt_seconds + out.seconds, "wh": wh, "created": now()}));
             h.truncate(200);
         }
-        Ok(json!({"created": now(), "data": [{"svg": out.svg, "closed": out.closed, "truncated": out.truncated, "repaired": out.repaired, "tokens": out.tokens,
-                                              "max_length": out.max_length}],
-                  "nextsycl": {"seconds": out.prompt_seconds + out.seconds, "prompt_seconds": out.prompt_seconds, "tokens": out.tokens, "tok_s": tok_s, "wh": wh}}))
+        // the answer's SVG checked as XML here too (whatever the engine): valid, or the parser's reason
+        let parse_error = nextsycl_image::svg::parse_error(&out.svg);
+        let mut one = json!({"svg": out.svg, "closed": out.closed, "truncated": out.truncated, "repaired": out.repaired, "tokens": out.tokens,
+                             "max_length": out.max_length, "valid": parse_error.is_none(), "parse_error": parse_error});
+        // render: true - the SVG drawn here too (a PNG on white, its longer side render_size, default 1024)
+        if b["render"].as_bool() == Some(true) {
+            let side = b["render_size"].as_u64().unwrap_or(1024).clamp(16, crate::svgrender::MAX_SIDE as u64) as u32;
+            match crate::svgrender::png(&out.svg, side) {
+                Ok((png, w, h)) => {
+                    one["png"] = json!(http::base64(&png));
+                    one["png_width"] = json!(w);
+                    one["png_height"] = json!(h);
+                }
+                Err(e) => one["render_error"] = json!(e),
+            }
+        }
+        Ok(json!({"created": now(), "model": self.model, "data": [one],
+                  "nextsycl": {"seconds": out.prompt_seconds + out.seconds, "prompt_seconds": out.prompt_seconds, "prompt_tokens": out.prompt_tokens, "tokens": out.tokens,
+                               "tok_s": tok_s, "pp_tok_s": out.prompt_tokens as f64 / out.prompt_seconds.max(1e-9), "wh": wh}}))
     }
 
     /// POST /v1/images/remove-background: {image (base64 / data URL), model, mask, post_process_mask, response_format} -

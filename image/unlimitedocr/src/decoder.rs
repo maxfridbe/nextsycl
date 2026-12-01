@@ -4,17 +4,19 @@
 //! weights not renormalized) beside 2 shared experts (one SwiGLU of 1792). RMS norms (eps 1e-6). Weights are expanded
 //! to half once at load (oneDNN's half linears); the residual stream, the caches and the attention are float32.
 //!
-//! The cache keeps the whole prompt (pictures and text) and, of what is written, only the last 128 tokens: a ring the
-//! reference keeps the same way (`_ring_window`: generated token g at slot prompt + g % 128), so a page of any length
-//! is read in fixed memory. Rotary positions keep counting.
+//! Unlimited-OCR's cache keeps the whole prompt (pictures and text) and, of what is written, only the last 128 tokens:
+//! a ring the reference keeps the same way (`_ring_window`: generated token g at slot prompt + g % 128), so a page of any
+//! length is read in fixed memory. Rotary positions keep counting. Unlimited-SVG's attends to everything (transformers'
+//! LlamaAttention, a whole cache): `Cache::ring` None, the cache sized for the prompt and the most it may write.
 
 use std::sync::Arc;
 
 use nextsycl_core::{DevBuf, Error, Gpu, Result};
 use nextsycl_diffusion::kernels::{none, Dt, Nsd};
-use nextsycl_gguf::{GType, Gguf};
+use nextsycl_gguf::GType;
 
 use crate::ffi;
+use crate::src::Weights;
 
 pub const RING: usize = 128;
 const THETA: f64 = 10000.0;
@@ -67,36 +69,47 @@ pub struct Decoder {
     out_norm: DevBuf,
     head: DevBuf,
     pub loaded_bytes: u64,
+    /// the silo's writing step, when it is built and runs this geometry (None: NS_SILO=0, no file: the shared path)
+    silo: Option<&'static ffi::Silo>,
 }
 
-/// A reading's caches: per layer K and V [prompt + RING][n_embd] float32
+/// A reading's caches: per layer K and V [prompt + RING (or + the most written)][n_embd] float32
 pub struct Cache {
     k: Vec<DevBuf>,
     v: Vec<DevBuf>,
     /// the prompt's length (fixed after the prompt pass) and tokens written since
     pub prompt: usize,
     pub written: usize,
+    /// the ring of written tokens (Unlimited-OCR: 128), or None: every token kept (Unlimited-SVG)
+    pub ring: Option<usize>,
+    /// slots the cache holds
+    pub cap: usize,
 }
 
-fn ge(e: nextsycl_gguf::Error) -> Error {
-    Error(e.0)
-}
-
-/// The GGUF type code nsd_dequant takes
-fn qcode(t: GType) -> Result<u32> {
-    match t {
-        GType::Q8_0 | GType::Q4K | GType::Q6K | GType::BF16 => Ok(t.code()),
-        other => Err(Error(format!("{} weights are not read here (Q8_0, Q5_0, Q4_K, Q6_K, BF16)", other.name()))),
+impl Cache {
+    /// The written token `g`'s slot (0 = the first written; the prompt's rows come first)
+    pub fn slot(&self, g: usize) -> usize {
+        match self.ring {
+            Some(r) => self.prompt + g % r,
+            None => self.prompt + g,
+        }
+    }
+    /// The keys a written token attends to once `written` tokens are in (the prompt's and the cached written ones)
+    pub fn keys(&self) -> usize {
+        match self.ring {
+            Some(r) => self.prompt + self.written.min(r),
+            None => self.prompt + self.written,
+        }
     }
 }
 
-impl Decoder {
-    pub fn load(f: &Gguf, gpu: &Arc<Gpu>, nsd: &Nsd, log: &mut dyn FnMut(String)) -> Result<Decoder> {
-        let t0 = std::time::Instant::now();
+impl Geometry {
+    /// From the decoder GGUF's metadata
+    pub fn from_gguf(f: &nextsycl_gguf::Gguf) -> Result<Geometry> {
         let u = |k: &str| f.arch_meta(k).and_then(|v| v.as_u64()).map(|v| v as usize).ok_or_else(|| Error(format!("the model has no {k}")));
         let n_embd = u("embedding_length")?;
         let heads = u("attention.head_count")?;
-        let g = Geometry {
+        Ok(Geometry {
             layers: u("block_count")?,
             n_embd,
             heads,
@@ -109,14 +122,52 @@ impl Decoder {
             dense: u("leading_dense_block_count").unwrap_or(1),
             vocab: u("vocab_size")?,
             eps: f.arch_meta("attention.layer_norm_rms_epsilon").and_then(|v| v.as_f64()).unwrap_or(1e-6) as f32,
-        };
+        })
+    }
+
+    /// From the release's config.json (its language_config: DeepseekV2Config)
+    pub fn from_config(c: &serde_json::Value) -> Result<Geometry> {
+        let l = if c["language_config"].is_object() { &c["language_config"] } else { c };
+        let u = |k: &str| l[k].as_u64().map(|v| v as usize).ok_or_else(|| Error(format!("config.json: no language_config.{k}")));
+        let n_embd = u("hidden_size")?;
+        let heads = u("num_attention_heads")?;
+        if l["use_mla"].as_bool() == Some(true) || u("num_key_value_heads")? != heads {
+            return Err(Error("config.json: this decoder is plain multi-head attention (no MLA, as many key heads as query heads)".into()));
+        }
+        Ok(Geometry {
+            layers: u("num_hidden_layers")?,
+            n_embd,
+            heads,
+            head: n_embd / heads,
+            n_ff: u("intermediate_size")?,
+            experts: u("n_routed_experts")?,
+            used: u("num_experts_per_tok")?,
+            n_ff_exp: u("moe_intermediate_size")?,
+            shared: u("n_shared_experts")?,
+            dense: u("first_k_dense_replace").unwrap_or(1),
+            vocab: u("vocab_size")?,
+            eps: l["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32,
+        })
+    }
+}
+
+/// The GGUF type code nsd_dequant takes
+fn qcode(t: GType) -> Result<u32> {
+    match t {
+        GType::Q8_0 | GType::Q4K | GType::Q6K | GType::BF16 => Ok(t.code()),
+        other => Err(Error(format!("{} weights are not read here (Q8_0, Q5_0, Q4_K, Q6_K, BF16)", other.name()))),
+    }
+}
+
+impl Decoder {
+    /// From the decoder GGUF (`g` its metadata's geometry) or the release's safetensors (config.json's)
+    pub fn load(f: &Weights, g: Geometry, gpu: &Arc<Gpu>, nsd: &Nsd, log: &mut dyn FnMut(String)) -> Result<Decoder> {
+        let t0 = std::time::Instant::now();
+        let n_embd = g.n_embd;
         let mut loaded = 0u64;
         // a tensor's rows [r0, r0 + rows) of `cols` values expanded to half into `dst` at row `at`
         let mut expand = |name: &str, r0: usize, rows: usize, cols: usize, dst: &DevBuf, at: usize| -> Result<()> {
-            let t = f.tensor(name).ok_or_else(|| Error(format!("the model has no {name}")))?;
-            let rb = t.ty.bytes(cols as u64).ok_or_else(|| Error(format!("{name}: rows of {cols} do not fit its blocks")))? as usize;
-            let mut raw = vec![0u8; rows * rb];
-            f.read_into(t, (r0 * rb) as u64, &mut raw).map_err(ge)?;
+            let (raw, t) = f.rows(name, r0, rows, cols)?;
             loaded += raw.len() as u64;
             let src = DevBuf::new(gpu, raw.len())?;
             src.write(0, &raw)?;
@@ -130,7 +181,7 @@ impl Decoder {
             }
             nsd.wait()
         };
-        let f32buf = |name: &str| -> Result<DevBuf> { DevBuf::from_f32(gpu, &crate::vision::f32s(f, name)?) };
+        let f32buf = |name: &str| -> Result<DevBuf> { DevBuf::from_f32(gpu, &f.f32s(name)?) };
         let half = |rows: usize, cols: usize| DevBuf::new(gpu, rows * cols * 2);
         let (e, ffe) = (n_embd, g.n_ff_exp);
         let mut layers = Vec::with_capacity(g.layers);
@@ -168,27 +219,41 @@ impl Decoder {
             layers.push(Layer { attn_norm: f32buf(&n("attn_norm"))?, ffn_norm: f32buf(&n("ffn_norm"))?, qkv, o, ffn });
         }
         let head = half(g.vocab, e)?;
-        let hn = if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" };
+        let hn = if f.has("output.weight") { "output.weight" } else { "token_embd.weight" };
         expand(hn, 0, g.vocab, e, &head, 0)?;
-        let et = f.tensor("token_embd.weight").ok_or_else(|| Error("the model has no token_embd.weight".into()))?;
-        let raw = f.read(et).map_err(ge)?;
+        let (raw, et) = f.whole("token_embd.weight")?;
         let embd = DevBuf::new(gpu, raw.len())?;
         embd.write(0, &raw)?;
-        let d = Decoder { gpu: gpu.clone(), embd_ty: et.ty, embd, layers, out_norm: f32buf("output_norm.weight")?, head, g, loaded_bytes: loaded };
-        log(format!("unlimitedocr decoder: {} layers of {} ({} experts, {} used, {} shared), expanded to half on {} in {:.1} s", d.g.layers,
-                    d.g.n_embd, d.g.experts, d.g.used, d.g.shared, gpu.name, t0.elapsed().as_secs_f64()));
+        // the silo's writing step, when its sizes are this decoder's (every FFN width it runs: the dense, the shared, an expert's)
+        let silo = ffi::silo()?.filter(|sl| {
+            [g.n_ff, g.n_ff_exp * g.shared, g.n_ff_exp].iter().all(|&ff| {
+                // SAFETY: a plain query of the silo's sizes.
+                unsafe { (sl.decode_supported)(gpu.raw(), n_embd as i64, g.experts as i64, g.used as i64, ff as i64, g.head as i64) == 1 }
+            })
+        });
+        let d = Decoder { gpu: gpu.clone(), embd_ty: et.ty, embd, layers, out_norm: f32buf("output_norm.weight")?, head, g, loaded_bytes: loaded, silo };
+        log(format!("unlimitedocr decoder: {} layers of {} ({} experts, {} used, {} shared), expanded to half on {} in {:.1} s; writing step: {}", d.g.layers,
+                    d.g.n_embd, d.g.experts, d.g.used, d.g.shared, gpu.name, t0.elapsed().as_secs_f64(),
+                    if d.silo.is_some() { "the silo's (routing and experts on the GPU, flash-decoding)" } else { "the shared kernels (routing on the host)" }));
         Ok(d)
     }
 
+    /// Unlimited-OCR's cache: the prompt and a ring of the last 128 written
     pub fn cache(&self, prompt: usize) -> Result<Cache> {
-        let cap = (prompt + RING) * self.g.n_embd;
+        self.cache_with(prompt, Some(RING), RING)
+    }
+
+    /// A cache for the prompt and `ring` (a ring of that many written tokens) or every one of `most` written tokens
+    pub fn cache_with(&self, prompt: usize, ring: Option<usize>, most: usize) -> Result<Cache> {
+        let slots = prompt + ring.unwrap_or(most);
+        let cap = slots * self.g.n_embd;
         let mut k = Vec::with_capacity(self.g.layers);
         let mut v = Vec::with_capacity(self.g.layers);
         for _ in 0..self.g.layers {
             k.push(DevBuf::f32(&self.gpu, cap)?);
             v.push(DevBuf::f32(&self.gpu, cap)?);
         }
-        Ok(Cache { k, v, prompt, written: 0 })
+        Ok(Cache { k, v, prompt, written: 0, ring, cap: slots })
     }
 
     /// The tokens' embeddings [n][n_embd]
@@ -223,8 +288,11 @@ impl Decoder {
             return Err(Error("a pass is the prompt or one token".into()));
         }
         // positions and slots
-        let (p0, slot) = if prompt { (0, 0) } else { (c.prompt + c.written - 1, c.prompt + (c.written - 1) % RING) };
-        let keys = if prompt { t } else { c.prompt + c.written.min(RING) };
+        let (p0, slot) = if prompt { (0, 0) } else { (c.prompt + c.written - 1, c.slot(c.written - 1)) };
+        let keys = if prompt { t } else { c.keys() };
+        if slot + t > c.cap {
+            return Err(Error(format!("the cache holds {} tokens: no room for another", c.cap)));
+        }
         let mut cs = vec![0f32; t * hd];
         for r in 0..t {
             for i in 0..hd / 2 {
@@ -239,8 +307,17 @@ impl Decoder {
         let qkv = DevBuf::f32(gpu, t * 3 * e)?;
         let att = DevBuf::f32(gpu, t * e)?;
         let o = DevBuf::f32(gpu, t * e)?;
-        let wide = DevBuf::f32(gpu, t * 2 * g.n_ff.max(g.n_ff_exp * g.shared))?;
+        let wide = DevBuf::f32(gpu, t * 2 * g.n_ff.max(g.n_ff_exp * g.shared).max(g.n_ff_exp * g.used))?;
         let act = DevBuf::f32(gpu, t * g.n_ff.max(g.n_ff_exp * g.shared))?;
+        // the activations in half (swiglu's), the gathered rows, the router's scores and choice: made once a pass, so no
+        // buffer goes while work on it is queued (sycl::free does not wait) and nothing waits inside the layers
+        let ah = DevBuf::new(gpu, t * g.n_ff.max(g.n_ff_exp * g.shared) * 2)?;
+        let gx = DevBuf::f32(gpu, t * e)?;
+        let scores = DevBuf::f32(gpu, t * g.experts)?;
+        let ids = DevBuf::new(gpu, g.used.max(1) * 4)?;
+        let wts = DevBuf::f32(gpu, g.used.max(1))?;
+        // a written token on the silo: the router and experts on the GPU, flash-decoding attention
+        let sl = if prompt { None } else { self.silo };
         let none_rows = none();
         for (l, ly) in self.layers.iter().enumerate() {
             if l == 0 {
@@ -260,6 +337,9 @@ impl Decoder {
             }
             if prompt {
                 nsd.attention_causal(qkv.ptr(), c.k[l].ptr(), c.v[l].ptr(), Dt::F32, t, g.heads, g.heads, hd, 3 * e, e, att.ptr())?;
+            } else if let Some(sl) = sl {
+                // SAFETY: the row's query [heads][head] (roped), the caches [keys][n_embd], att [n_embd].
+                ffi::check(unsafe { (sl.decode_attn)(gpu.raw(), qkv.fp(), c.k[l].fp(), c.v[l].fp(), keys as i64, g.heads as i64, hd as i64, att.fp()) }, "decode attention")?;
             } else {
                 nsd.attention_qk(qkv.ptr(), 1, 3 * e, c.k[l].ptr(), c.v[l].ptr(), keys, e, Dt::F32, g.heads, hd, att.ptr(), Dt::F32)?;
             }
@@ -270,16 +350,37 @@ impl Decoder {
             tap(&format!("ffn_inp-{l}"), x)?;
             nsd.rms_norm_mod(x.ptr(), Dt::F32, t, e, ly.ffn_norm.ptr(), g.eps, none_rows, none(), none(), h.ptr(), Dt::F32)?;
             self.to_half(&h, t * e, &hh)?;
+            if let Some(sl) = sl {
+                // one written token, every product on the GPU: (gate | up) then down weighted into x
+                let ffn = |w_gu: &DevBuf, w_down: &DevBuf, ff: usize, ids: *const i32, ws: *const f32, n: usize| -> Result<()> {
+                    // SAFETY: hh [n_embd] half, the stacks [E][2 ff][n_embd] / [E][n_embd][ff] half, wide [n][2 ff], x [n_embd].
+                    unsafe {
+                        ffi::check((sl.moe_gate_up)(gpu.raw(), hh.ptr(), w_gu.ptr(), e as i64, ff as i64, ids, n as i64, wide.fp()), "experts' gate | up")?;
+                        ffi::check((sl.moe_down)(gpu.raw(), wide.fp(), w_down.ptr(), e as i64, ff as i64, ids, ws, n as i64, x.fp()), "experts' down")
+                    }
+                };
+                match &ly.ffn {
+                    Ffn::Dense { gu, down } => ffn(gu, down, g.n_ff, std::ptr::null(), std::ptr::null(), 1)?,
+                    Ffn::Moe { router, gu, down, sgu, sdown } => {
+                        ffn(sgu, sdown, g.n_ff_exp * g.shared, std::ptr::null(), std::ptr::null(), 1)?;
+                        nsd.linear(h.ptr(), Dt::F32, 1, e, router.ptr(), g.experts, none(), scores.ptr(), Dt::F32)?;
+                        // SAFETY: scores [E] -> ids [used], wts [used].
+                        ffi::check(unsafe { (sl.route)(gpu.raw(), scores.fp(), g.experts as i64, g.used as i64, ids.ptr().cast(), wts.fp()) }, "route")?;
+                        ffn(gu, down, g.n_ff_exp, ids.ptr().cast(), wts.fp(), g.used)?;
+                    }
+                }
+                tap(&format!("l_out-{l}"), x)?;
+                continue;
+            }
             match &ly.ffn {
                 Ffn::Dense { gu, down } => {
-                    self.swiglu(nsd, &hh, t, gu, down, g.n_ff, &wide, &act, &o)?;
+                    self.swiglu(nsd, &hh, t, gu, down, g.n_ff, &wide, &act, &ah, &o)?;
                     nsd.gate_add(x.ptr(), Dt::F32, t, e, o.ptr(), Dt::F32, none(), none())?;
                 }
                 Ffn::Moe { router, gu, down, sgu, sdown } => {
                     // the shared experts, then each routed expert over its rows, weighted into the residual
-                    self.swiglu(nsd, &hh, t, sgu, sdown, g.n_ff_exp * g.shared, &wide, &act, &o)?;
+                    self.swiglu(nsd, &hh, t, sgu, sdown, g.n_ff_exp * g.shared, &wide, &act, &ah, &o)?;
                     nsd.gate_add(x.ptr(), Dt::F32, t, e, o.ptr(), Dt::F32, none(), none())?;
-                    let scores = DevBuf::f32(gpu, t * g.experts)?;
                     nsd.linear(h.ptr(), Dt::F32, t, e, router.ptr(), g.experts, none(), scores.ptr(), Dt::F32)?;
                     nsd.wait()?;
                     let s = scores.to_f32()?;
@@ -297,26 +398,38 @@ impl Decoder {
                             by[xi].1.push(ex[xi] / sum);
                         }
                     }
-                    let gx = DevBuf::f32(gpu, t * e)?;
-                    for (xi, (rows, w)) in by.iter().enumerate() {
+                    // every expert's rows and weights in one upload (their offsets), then the experts one after another
+                    // with no wait between them (the queue keeps their order; the buffers live to the pass's end)
+                    let mut all_rows: Vec<i32> = Vec::with_capacity(t * g.used);
+                    let mut all_w: Vec<f32> = Vec::with_capacity(t * g.used);
+                    let mut at = Vec::with_capacity(g.experts);
+                    for (rows, w) in &by {
+                        at.push(all_rows.len());
+                        all_rows.extend_from_slice(rows);
+                        all_w.extend_from_slice(w);
+                    }
+                    let idx_all = DevBuf::new(gpu, all_rows.len().max(1) * 4)?;
+                    idx_all.write(0, &all_rows.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                    let w_all = DevBuf::from_f32(gpu, &if all_w.is_empty() { vec![0.0] } else { all_w })?;
+                    for (xi, (rows, _)) in by.iter().enumerate() {
                         if rows.is_empty() {
                             continue;
                         }
                         let m = rows.len();
-                        let idx = DevBuf::new(gpu, m * 4)?;
-                        idx.write(0, &rows.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
-                        let wb = DevBuf::from_f32(gpu, w)?;
+                        let idx = idx_all.view(at[xi] * 4, m * 4)?;
+                        let wb = w_all.view(at[xi] * 4, m * 4)?;
                         // SAFETY: m of the normed rows gathered [m][n_embd].
                         ffi::check(unsafe { (k.gather)(gpu.raw(), h.fp(), e as i64, idx.ptr().cast(), m as i64, gx.fp()) }, "gather")?;
                         self.to_half(&gx, m * e, &hh)?;
                         let (ffe, w2) = (g.n_ff_exp, 2 * g.n_ff_exp * e);
                         let guv = gu.view(xi * w2 * 2, w2 * 2)?;
                         let dv = down.view(xi * e * ffe * 2, e * ffe * 2)?;
-                        self.swiglu(nsd, &hh, m, &guv, &dv, ffe, &wide, &act, &o)?;
+                        self.swiglu(nsd, &hh, m, &guv, &dv, ffe, &wide, &act, &ah, &o)?;
                         // SAFETY: o [m][n_embd] weighted into x's rows.
                         ffi::check(unsafe { (k.scatter_add)(gpu.raw(), x.fp(), e as i64, o.fp(), idx.ptr().cast(), wb.fp(), m as i64) }, "scatter")?;
-                        nsd.wait()?;
                     }
+                    // the uploads go when this arm ends: their work first
+                    nsd.wait()?;
                 }
             }
             tap(&format!("l_out-{l}"), x)?;
@@ -337,15 +450,12 @@ impl Decoder {
 
     /// out [m][n_embd] = down(silu(gate(x)) * up(x)) for x [m][n_embd] in half, gate | up stacked
     #[allow(clippy::too_many_arguments)]
-    fn swiglu(&self, nsd: &Nsd, xh: &DevBuf, m: usize, gu: &DevBuf, down: &DevBuf, ff: usize, wide: &DevBuf, act: &DevBuf, out: &DevBuf) -> Result<()> {
+    fn swiglu(&self, nsd: &Nsd, xh: &DevBuf, m: usize, gu: &DevBuf, down: &DevBuf, ff: usize, wide: &DevBuf, act: &DevBuf, ah: &DevBuf, out: &DevBuf) -> Result<()> {
         let e = self.g.n_embd;
         nsd.linear(xh.ptr(), Dt::F16, m, e, gu.ptr(), 2 * ff, none(), wide.ptr(), Dt::F32)?;
         nsd.swiglu(wide.ptr(), Dt::F32, m, ff, act.ptr(), Dt::F32)?;
-        // the activations to half in the input's buffer (it is read no more by this call's caller after the gate)
-        let ah = DevBuf::new(&self.gpu, m * ff * 2)?;
-        self.to_half(act, m * ff, &ah)?;
-        nsd.linear(ah.ptr(), Dt::F16, m, ff, down.ptr(), e, none(), out.ptr(), Dt::F32)?;
-        // ah goes when this returns: its work first (sycl::free does not wait for queued work)
-        nsd.wait()
+        // the activations to half in the pass's own buffer (it lives to the pass's end: no wait here)
+        self.to_half(act, m * ff, ah)?;
+        nsd.linear(ah.ptr(), Dt::F16, m, ff, down.ptr(), e, none(), out.ptr(), Dt::F32)
     }
 }

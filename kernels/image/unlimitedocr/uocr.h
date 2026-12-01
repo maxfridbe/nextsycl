@@ -30,6 +30,11 @@ int ns_image_uocr_window(ns_gpu* g, const float* x, int64_t B, int64_t H, int64_
  * rh [2 Gh - 1][D], rw [2 Gw - 1][D] (the tables resampled to the grid). N at most 4096 */
 int ns_image_uocr_sam_attn(ns_gpu* g, const float* qkv, int64_t B, int64_t Gh, int64_t Gw, int64_t heads, int64_t D, const float* rh,
                            const float* rw, float* out);
+/* The same attention over a bigger grid (Unlimited-SVG's 2048 view: SAM's global blocks see 128 x 128 = 16384
+ * positions, past local memory for a query's scores): the keys in chunks of 256 with a running max and sum (online
+ * softmax). Gh, Gw at most 256, D 64 */
+int ns_image_uocr_sam_attn_big(ns_gpu* g, const float* qkv, int64_t B, int64_t Gh, int64_t Gw, int64_t heads, int64_t D, const float* rh,
+                               const float* rw, float* out);
 /* Q5_0 blocks (32 values: half d, 32 high bits, 16 bytes of low nibbles) -> n halfs: (q - 16) d */
 int ns_image_uocr_q5_0_half(ns_gpu* g, const void* src, int64_t n, void* out);
 /* dst [rows][..] (row stride ds) = src [rows][..] (row stride ss), cols values a row */

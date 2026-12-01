@@ -1051,6 +1051,83 @@ pub struct ImageVectorizeReq {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What image.svg takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct ImageSvgReq {
+    /// hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0)]
+    pub rsvp_s: Option<f64>,
+    /// the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0)]
+    pub max_willing_to_wait_s: Option<f64>,
+    /// a group inside the project
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 60)]
+    pub batch: Option<String>,
+    /// queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = false)]
+    pub held: Option<bool>,
+    /// the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload); transparent pixels go onto white
+    pub image: String,
+    /// names the job for image.status and image.cancel
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 120)]
+    pub label: Option<String>,
+    /// a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 120)]
+    pub title: Option<String>,
+    /// the SVG's tokens at most (the picture's 1057 rows and the prompt not counted; the model has 32768 positions in all). When the limit stops the model the answer's SVG is closed and `truncated` is true
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 1, max = 31700, default = 30000)]
+    pub max_tokens: Option<i64>,
+    /// the model's id (a vectorizer: unlimited-svg, starvector-1b-im2svg); none: the loaded one, else the first enabled - Unlimited-SVG before StarVector
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = -9, max = 9, default = 0)]
+    pub priority: Option<i64>,
+    /// a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 60)]
+    pub project: Option<String>,
+    /// false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub queue: Option<bool>,
+    /// idempotent submit (as image.generate)
+    #[serde(rename = "reentrant_id", default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 200)]
+    pub reentrant_id: Option<String>,
+    /// true: the answer also has the SVG drawn on the server (png: a base64 PNG on white, its longer side render_size; resvg, the machine's fonts) - a preview without a browser
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = false)]
+    pub render: Option<bool>,
+    /// render's longer side in pixels
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 16, max = 4096, default = 1024)]
+    pub render_size: Option<i64>,
+    /// the sampling's seed (a temperature above 0)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    pub seed: Option<i64>,
+    /// 0 (default): the likeliest token each step, as the model's own inference; the model's advice: 0 - 0.3 for diagrams, CAD, charts (exact geometry and text), 0.5 - 0.8 for photos (fewer loops, more varied strokes)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0.0, max = 2.0, default = 0.0)]
+    pub temperature: Option<f64>,
+    /// true: answer when it ends; false: answer at once with the job
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub wait: Option<bool>,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What video.upscale takes.
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
@@ -3478,6 +3555,12 @@ fn image_vectorize(h: &Arc<Home>, req: ImageVectorizeReq) -> Answer {
     h.legacy("image.vectorize", req)
 }
 
+/// A picture redrawn as structured, editable SVG (Unlimited-SVG: the DeepSeek-OCR architecture - SAM-B + CLIP-L see the picture on white, padded to 2048 x 2048, as 1057 tokens; a 3B MoE decoder, 0.5B active, writes the SVG, often past 10,000 tokens). Greedy by default as the model's own inference; temperature 0 - 0.3 for diagrams and charts, 0.5 - 0.8 for photos. The answer's SVG is closed if the length stopped it and checked as XML (valid, parse_error); the SVG so far is in image.status's progress while it is written. A job like image.generate (wait, reentrant_id, status, cancel)
+#[rpc(name = "image.svg", tags = "image", example = r#"{"image": "upload:up_1792400000_diagram.png", "label": "diagram-svg", "model": "unlimited-svg", "temperature": 0}"#)]
+fn image_svg(h: &Arc<Home>, req: ImageSvgReq) -> Answer {
+    h.legacy("image.svg", req)
+}
+
 /// A picture's background removed (BiRefNet, IS-Net general-use as rembg runs it): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; post_process_mask: rembg's hard mask; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
 #[rpc(name = "image.remove_background", tags = "image", example = r#"{"image": "upload:up_1792400000_chair.png", "mask": true, "model": "birefnet", "post_process_mask": true}"#)]
 fn image_remove_background(h: &Arc<Home>, req: ImageRemoveBackgroundReq) -> Answer {
@@ -3971,7 +4054,7 @@ rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     system_gpus, system_disable, system_load, system_unload, system_pin, system_unpin, system_eta, system_config, system_config_set,
     system_restart, system_maintenance, system_drives, system_drive_measure, system_move, system_move_cancel,
     llm_chat, llm_requests, llm_models, llm_describe_prompt_guide_md, image_generate, image_edit,
-    image_upscale, image_vectorize, image_remove_background, video_upscale, image_ocr, image_describe, image_describers, image_info, image_status,
+    image_upscale, image_vectorize, image_svg, image_remove_background, video_upscale, image_ocr, image_describe, image_describers, image_info, image_status,
     image_jobs, image_queue_list, image_queue_move, image_queue_pause, image_queue_resume, image_upload,
     image_cancel, image_canvases_list, image_progress, image_history, image_describe_prompt_guide_md, audio_generate,
     audio_speak, audio_transcribe, audio_edit, audio_voices_list, audio_voices_add, audio_voices_design, audio_voices_enroll, audio_voices_remove,

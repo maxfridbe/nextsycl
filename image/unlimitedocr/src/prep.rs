@@ -11,10 +11,16 @@
 //!
 //! The image tokens the decoder gets: the tiles first (a row of tiles' patch rows side by side, a newline after each),
 //! then each page's global view (16 rows of 16 and a newline), then the view separator.
+//!
+//! Unlimited-SVG (its README's infer_hf.py, then infer with base_size = image_size = 2048, crop_mode off): one view,
+//! the picture's transparent pixels composited onto white first (`flatten_alpha`), then ImageOps.pad to 2048 x 2048
+//! (bicubic, grey 127) - 32 rows of 32 tokens and a newline each, then the separator: 1057 image tokens.
 
 use nextsycl_image::Picture;
 
 pub const BASE: u32 = 1024;
+/// Unlimited-SVG's one view
+pub const SVG_SIDE: u32 = 2048;
 pub const TILE: u32 = 640;
 pub const MIN_TILES: u32 = 2;
 pub const MAX_TILES: u32 = 32;
@@ -116,6 +122,26 @@ pub fn planes(p: &Picture) -> Vec<f32> {
     out
 }
 
+/// The README's flatten_alpha: a picture with alpha (RGBA, LA) pasted onto white through its alpha - PIL's
+/// paste_mask_L, out = DIV255(white * (255 - a) + c * a) with DIV255(v) = ((v + 128) >> 8 + v + 128) >> 8 - and any
+/// other converted to RGB
+pub fn on_white(p: &Picture) -> Picture {
+    let blend = |c: u8, a: u8| -> u8 {
+        let t = 255u32 * (255 - a as u32) + c as u32 * a as u32 + 128;
+        (((t >> 8) + t) >> 8) as u8
+    };
+    match p.channels {
+        4 => Picture { width: p.width, height: p.height, channels: 3, data: p.data.chunks_exact(4).flat_map(|c| [blend(c[0], c[3]), blend(c[1], c[3]), blend(c[2], c[3])]).collect() },
+        2 => Picture { width: p.width, height: p.height, channels: 3, data: p.data.chunks_exact(2).flat_map(|c| { let v = blend(c[0], c[1]); [v, v, v] }).collect() },
+        _ => rgb(p),
+    }
+}
+
+/// Unlimited-SVG's view of a picture: on white, padded to 2048 x 2048
+pub fn svg_view(p: &Picture) -> View {
+    View { side: SVG_SIDE, planes: planes(&pad(&on_white(p), SVG_SIDE)) }
+}
+
 /// The views of a request's pages: one page with `tiles` - its global view and (a side over 640) its tiles; else
 /// each page's global view
 pub fn see(pages: &[Picture], tiles: bool) -> Seen {
@@ -151,6 +177,21 @@ mod tests {
         assert_eq!(grid(1240, 1754), (2, 3));
         assert_eq!(grid(3000, 700), (9, 2));
         assert_eq!(grid(1275, 1650), (3, 4));
+    }
+
+    #[test]
+    fn alpha_goes_onto_white_as_pil_pastes() {
+        // PIL: Image.new("RGB", (1, 1), "white").paste(rgba, mask=alpha) - opaque keeps the colour, clear is white,
+        // half-way blends (values from PIL 12)
+        let mut p = Picture::new(3, 1, 4);
+        p.data.copy_from_slice(&[10, 20, 30, 255, 10, 20, 30, 0, 0, 100, 200, 128]);
+        let q = on_white(&p);
+        assert_eq!(q.channels, 3);
+        assert_eq!(&q.data[..6], &[10, 20, 30, 255, 255, 255]);
+        assert_eq!(&q.data[6..], &[127, 177, 227]);
+        // no alpha: as it is
+        let r = Picture { width: 1, height: 1, channels: 3, data: vec![1, 2, 3] };
+        assert_eq!(on_white(&r).data, vec![1, 2, 3]);
     }
 
     #[test]

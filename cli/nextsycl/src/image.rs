@@ -28,6 +28,8 @@ nextsycl image upscale PICTURE [--model real-esrgan|waifu2x | --dir NCNN_DIR] [-
 nextsycl image upscale-check PICTURE REFERENCE.png [upscale's options]   (against realesrgan- / waifu2x-ncnn-vulkan's output: PSNR, worst pixel)
 nextsycl image vectorize PICTURE [--model starvector-1b-im2svg | --dir CHECKPOINT_DIR] [--max-length N] [--beams N] [--greedy] [--top-p P] [--seed S] [--out FILE.svg] [--gpu N]
 nextsycl image vectorize PICTURE --check REFERENCE_DIR [--stages pixels,encoder,prefill,logits,greedy] [--dir ...]   (against reference/starvector/ref.py's dumps)
+nextsycl image vectorize PICTURE --model unlimited-svg | --svg-dir RELEASE_DIR [--temp T] [--max-tokens N] [--seed S] [--stream] [--bench] [--out FILE.svg] [--png FILE.png] [--gpu N]
+                   (Unlimited-SVG; --check REFERENCE_DIR: against reference/unlimitedsvg/ref.py's dumps; --bench: runs to the length, tg at 1K/5K/10K/20K)
 nextsycl image remove-background PICTURE [--model birefnet|isnet-general-use | --file MODEL_FILE] [--post-process] [--out FILE.png] [--mask FILE.png] [--gpu N]
 nextsycl image depth PICTURE [--model ID | --file MODEL.safetensors] [--out DEPTH.png] [--gpu N]   (the picture's relative depth, 8-bit grey)
 nextsycl image depth --check REFERENCE_DIR [--model ID | --file ...] [--gpu N]   (against reference/depthanything/ref.py's dumps)
@@ -36,7 +38,7 @@ nextsycl image engines | selftest [--gpu N]";
 
 /// The image engines this program has (image/<arch>)
 pub fn engines() -> Vec<nextsycl_image::ImageKind> {
-    vec![nextsycl_image_qwenimage21::kind(), nextsycl_image_unlimitedocr::kind(), nextsycl_image_paddleocrvl::kind(), nextsycl_image_olmocr2::kind(), nextsycl_image_hunyuanimage21::kind(),
+    vec![nextsycl_image_qwenimage21::kind(), nextsycl_image_unlimitedocr::kind(), nextsycl_image_unlimitedocr::svg_kind(), nextsycl_image_paddleocrvl::kind(), nextsycl_image_olmocr2::kind(), nextsycl_image_hunyuanimage21::kind(),
          nextsycl_image_upscale::kind(), nextsycl_image_starvector::kind(), nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(),
          nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_janus::kind(), nextsycl_image_jeveration::kind(),
          nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()]
@@ -485,12 +487,80 @@ fn upscale_cmd(cfg: &Config, args: &[String], check: bool) -> Result<(), String>
     Ok(())
 }
 
-/// `image vectorize`: StarVector in this process (`--check DIR`: its stages against the reference's dumps)
+/// `image vectorize` with Unlimited-SVG: a picture redrawn as SVG in this process (`--check DIR`: its stages against
+/// reference/unlimitedsvg/ref.py's dumps; `--bench`: the end of sentence never taken, tg at 1K / 5K / 10K / 20K written)
+fn svg_cmd(input: &str, files: &ModelFiles, args: &[String]) -> Result<(), String> {
+    let gs = gpus(args)?;
+    let mut log = |s: String| eprintln!("{s}");
+    let e = nextsycl_image_unlimitedocr::UnlimitedOcr::load_svg(files, &gs[0], &mut log).map_err(|e| e.0)?;
+    let pic = nextsycl_image::Picture::decode(&std::fs::read(input).map_err(|e| format!("{input}: {e}"))?)?;
+    if let Some(d) = opt(args, "--check") {
+        let worst = nextsycl_image_unlimitedocr::check::run_svg(&e, Path::new(d), &pic, &mut log).map_err(|e| e.0)?;
+        println!("worst relative error {worst:.2e}");
+        return Ok(());
+    }
+    let req = nextsycl_image::VectorizeRequest {
+        picture: pic,
+        max_length: opt(args, "--max-length").and_then(|v| v.parse().ok()).unwrap_or(0),
+        max_tokens: opt(args, "--max-tokens").and_then(|v| v.parse().ok()).unwrap_or(0),
+        temperature: opt(args, "--temp").and_then(|v| v.parse().ok()),
+        seed: opt(args, "--seed").and_then(|v| v.parse().ok()).unwrap_or(0),
+        ..Default::default()
+    };
+    let stream = args.iter().any(|a| a == "--stream");
+    let mut bench = nextsycl_image_unlimitedocr::Bench::default();
+    let want_bench = args.iter().any(|a| a == "--bench");
+    if want_bench {
+        // the picture seen alone (the tower and the embeddings), twice: the first run includes the kernels' first use
+        for i in 0..2 {
+            let t = std::time::Instant::now();
+            let (x, ids) = e.svg_prompt(&req.picture).map_err(|e| e.0)?;
+            e.nsd.wait().map_err(|e| e.0)?;
+            eprintln!("bench: the picture seen ({} rows) in {:.3} s{}", ids.len(), t.elapsed().as_secs_f64(), if i == 0 { " (first)" } else { "" });
+            drop(x);
+        }
+    }
+    let out = e.draw_timed(&req, &mut |piece| {
+        if stream {
+            eprint!("{piece}");
+        }
+        Ok(())
+    }, want_bench.then_some(&mut bench)).map_err(|e| e.0)?;
+    if stream {
+        eprintln!();
+    }
+    eprintln!("pp {} tokens in {:.2} s (the picture seen and the prompt read: {:.0} tok/s); tg {} tokens in {:.2} s ({:.1} tok/s) on {}{}", out.prompt_tokens,
+              out.prompt_seconds, out.prompt_tokens as f64 / out.prompt_seconds.max(1e-9), out.tokens, out.seconds, out.tokens as f64 / out.seconds.max(1e-9), gs[0].name,
+              if out.truncated { ", stopped at the length (the SVG closed)" } else { ", ended by the model" });
+    eprintln!("svg: {} bytes, closed {}, repaired {}, parses: {}", out.svg.len(), out.closed, out.repaired,
+              nextsycl_image::svg::parse_error(&out.svg).map(|e| format!("no ({e})")).unwrap_or_else(|| "yes".into()));
+    if want_bench {
+        let marks: Vec<String> = [1000usize, 5000, 10000, 20000].iter()
+            .filter_map(|&n| bench.tg_at(n, 256).map(|r| format!("tg@{}K {r:.1} tok/s", n / 1000))).collect();
+        eprintln!("bench: {}", marks.join(", "));
+    }
+    if let Some(p) = opt(args, "--png") {
+        let (png, w, h) = nextsycl_serve::svgrender::png(&out.svg, 1024)?;
+        std::fs::write(p, png).map_err(|e| format!("{p}: {e}"))?;
+        eprintln!("drawn {w}x{h}: {p}");
+    }
+    match opt(args, "--out") {
+        Some(o) => {
+            std::fs::write(o, &out.svg).map_err(|e| format!("{o}: {e}"))?;
+            eprintln!("saved {o}");
+        }
+        None => println!("{}", out.svg),
+    }
+    Ok(())
+}
+
+/// `image vectorize`: StarVector in this process (`--check DIR`: its stages against the reference's dumps); Unlimited-SVG
+/// for a model of that arch or `--svg-dir` (the release's directory)
 fn vectorize_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     let mut pos = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--greedy" {
+        if a == "--greedy" || a == "--bench" || a == "--stream" {
             continue;
         }
         if a.starts_with("--") {
@@ -501,6 +571,17 @@ fn vectorize_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     }
     let input = pos.first().ok_or(USAGE)?;
     nextsycl_core::use_kind("image");
+    let svg_files = match (opt(args, "--svg-dir"), opt(args, "--model")) {
+        (Some(d), _) => Some(nextsycl_image_unlimitedocr::files_in_svg(Path::new(d)).map_err(|e| e.0)?),
+        (None, Some(id)) if !Path::new(id).is_file() => {
+            let (m, f) = model(cfg, Some(id))?;
+            (m["arch"].as_str() == Some(nextsycl_image_unlimitedocr::ARCH_SVG)).then_some(f)
+        }
+        _ => None,
+    };
+    if let Some(files) = svg_files {
+        return svg_cmd(input, &files, args);
+    }
     let files = match opt(args, "--dir") {
         Some(d) => nextsycl_image_starvector::files_in(Path::new(d)).map_err(|e| e.0)?,
         None => model(cfg, Some(opt(args, "--model").unwrap_or("starvector-1b-im2svg")))?.1,

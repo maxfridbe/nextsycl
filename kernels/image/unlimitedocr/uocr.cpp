@@ -144,6 +144,74 @@ int ns_image_uocr_sam_attn(ns_gpu* g, const float* qkv, int64_t B, int64_t Gh, i
     NS_CATCH
 }
 
+int ns_image_uocr_sam_attn_big(ns_gpu* g, const float* qkv, int64_t B, int64_t Gh, int64_t Gw, int64_t heads, int64_t D, const float* rh,
+                               const float* rw, float* out) {
+    NS_TRY
+    if (D != 64 || Gh > 256 || Gw > 256 || Gh < 1 || Gw < 1) return ns_fail("ns_image_uocr_sam_attn_big: at most 256 x 256 tokens, heads of 64");
+    constexpr int WG = 256, DD = 64, PARTS = WG / DD;
+    const int64_t N = Gh * Gw, C = heads * D, row = 3 * C;
+    const float scale = 1.0f / sycl::sqrt((float) D);
+    // a work-group a (grid, head, query): each chunk of 256 keys scored (a work-item a key), the running max and sum
+    // updated, the chunk's values weighted in (64 dims x 4 key groups, the partial sums kept a work-item each)
+    g->q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> qv(sycl::range<1>(DD), h);
+        sycl::local_accessor<float, 1> rel(sycl::range<1>(512), h);
+        sycl::local_accessor<float, 1> pl(sycl::range<1>(WG), h);
+        sycl::local_accessor<float, 1> red(sycl::range<1>(WG), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (B * heads * N) * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+            const int t = (int) it.get_local_id(0);
+            const int64_t gi = it.get_group(0);
+            const int64_t qi = gi % N, hd = (gi / N) % heads, b = gi / (N * heads);
+            const int64_t qy = qi / Gw, qx = qi % Gw;
+            const float* base = qkv + b * N * row;
+            if (t < DD) qv[t] = base[qi * row + hd * D + t];
+            sycl::group_barrier(it.get_group());
+            for (int64_t r = t; r < Gh + Gw; r += WG) {
+                const bool hgt = r < Gh;
+                const int64_t kk = hgt ? r : r - Gh;
+                const float* tab = hgt ? rh + (qy - kk + Gh - 1) * D : rw + (qx - kk + Gw - 1) * D;
+                float s = 0.0f;
+                for (int d = 0; d < DD; ++d) s += qv[d] * tab[d];
+                rel[r] = s;
+            }
+            sycl::group_barrier(it.get_group());
+            const int d = t % DD, part = t / DD;
+            float m = -INFINITY, sum = 0.0f, acc = 0.0f;
+            for (int64_t c0 = 0; c0 < N; c0 += WG) {
+                const int64_t j = c0 + t;
+                float s = -INFINITY;
+                if (j < N) {
+                    const float* kr = base + j * row + C + hd * D;
+                    float a = 0.0f;
+                    for (int dd = 0; dd < DD; ++dd) a += qv[dd] * kr[dd];
+                    s = a * scale + rel[j / Gw] + rel[Gh + j % Gw];
+                }
+                const float mc = sycl::reduce_over_group(it.get_group(), s, sycl::maximum<float>());
+                const float mn = sycl::fmax(m, mc);
+                const float corr = sycl::exp(m - mn);   // 0 on the first chunk (m = -inf)
+                const float p = j < N ? sycl::exp(s - mn) : 0.0f;
+                pl[t] = p;
+                sum = sum * corr + sycl::reduce_over_group(it.get_group(), p, sycl::plus<float>());
+                acc *= corr;
+                m = mn;
+                sycl::group_barrier(it.get_group());
+                const int64_t lim = sycl::min((int64_t) WG, N - c0);
+                for (int64_t jj = part; jj < lim; jj += PARTS) acc += pl[jj] * base[(c0 + jj) * row + 2 * C + hd * D + d];
+                sycl::group_barrier(it.get_group());
+            }
+            red[t] = acc;
+            sycl::group_barrier(it.get_group());
+            if (t < DD) {
+                float v = 0.0f;
+                for (int p = 0; p < PARTS; ++p) v += red[p * DD + t];
+                out[(b * N + qi) * C + hd * D + t] = v / sum;
+            }
+        });
+    });
+    return 0;
+    NS_CATCH
+}
+
 int ns_image_uocr_q5_0_half(ns_gpu* g, const void* src, int64_t n, void* out) {
     NS_TRY
     if (n % 32) return ns_fail("ns_image_uocr_q5_0_half: whole blocks of 32");

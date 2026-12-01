@@ -20,6 +20,7 @@ use nextsycl_diffusion::kernels::{none, Dt, Nsd};
 use nextsycl_gguf::{GType, Gguf};
 
 use crate::ffi;
+use crate::src::Weights;
 
 const SAM_EPS: f32 = 1e-6;
 /// deepencoder.py's vit_model_cfg: layernorm_epsilon, pre_layernorm_epsilon
@@ -214,13 +215,17 @@ fn at(b: &DevBuf, i: usize) -> *mut std::ffi::c_void {
 }
 
 impl Vision {
-    pub fn load(g: &Gguf, gpu: &Arc<Gpu>, log: &mut dyn FnMut(String)) -> Result<Vision> {
+    /// From the projector GGUF, or the release's safetensors (the same tensors under its names: `src::hf_name`)
+    pub fn load(g: &Weights, gpu: &Arc<Gpu>, log: &mut dyn FnMut(String)) -> Result<Vision> {
         let t0 = std::time::Instant::now();
-        if g.meta("clip.projector_type").and_then(|v| v.as_str()) != Some("deepseekocr") {
-            return Err(Error("the projector file is not DeepSeek-OCR's (clip.projector_type deepseekocr)".into()));
+        if let Weights::Gguf(f) = g {
+            if f.meta("clip.projector_type").and_then(|v| v.as_str()) != Some("deepseekocr") {
+                return Err(Error("the projector file is not DeepSeek-OCR's (clip.projector_type deepseekocr)".into()));
+            }
         }
-        let up = |n: &str| -> Result<DevBuf> { DevBuf::from_f32(gpu, &f32s(g, n)?) };
-        let n_sam = (0..).take_while(|i| g.tensor(&format!("v.sam.blk.{i}.attn.qkv.weight")).is_some()).count();
+        let f32s = |_: &Weights, n: &str| g.f32s(n);
+        let up = |n: &str| -> Result<DevBuf> { DevBuf::from_f32(gpu, &g.f32s(n)?) };
+        let n_sam = (0..).take_while(|i| g.has(&format!("v.sam.blk.{i}.attn.qkv.weight"))).count();
         let mut sam = Vec::with_capacity(n_sam);
         for i in 0..n_sam {
             let p = |s: &str| format!("v.sam.blk.{i}.{s}");
@@ -238,7 +243,7 @@ impl Vision {
                 lin2: up(&p("mlp.lin2.weight"))?, lin2_b: up(&p("mlp.lin2.bias"))?,
             });
         }
-        let n_clip = (0..).take_while(|i| g.tensor(&format!("v.blk.{i}.attn_qkv.weight")).is_some()).count();
+        let n_clip = (0..).take_while(|i| g.has(&format!("v.blk.{i}.attn_qkv.weight"))).count();
         let mut clip = Vec::with_capacity(n_clip);
         for i in 0..n_clip {
             let p = |s: &str| format!("v.blk.{i}.{s}");
@@ -357,8 +362,10 @@ impl Vision {
             };
             nsd.linear(src.ptr(), Dt::F32, rows, SAM_W, blk.qkv.ptr(), 3 * SAM_W, blk.qkv_b.ptr(), qkv.ptr(), Dt::F32)?;
             let (rh, rw) = self.rel(blk, ag)?;
+            // a grid past 64 x 64 (Unlimited-SVG's 2048 view: 128 x 128) needs the online-softmax kernel
+            let attn = if ag * ag > 4096 { k.sam_attn_big } else { k.sam_attn };
             // SAFETY: qkv [gb][ag^2][3][12][64], the tables [2 ag - 1][64], att [gb][ag^2][768].
-            ffi::check(unsafe { (k.sam_attn)(gpu.raw(), qkv.fp(), gb as i64, ag as i64, ag as i64, SAM_HEADS as i64, 64, rh, rw, att.fp()) }, "sam attention")?;
+            ffi::check(unsafe { attn(gpu.raw(), qkv.fp(), gb as i64, ag as i64, ag as i64, SAM_HEADS as i64, 64, rh, rw, att.fp()) }, "sam attention")?;
             nsd.linear(att.ptr(), Dt::F32, rows, SAM_W, blk.out.ptr(), SAM_W, blk.out_b.ptr(), o.ptr(), Dt::F32)?;
             if blk.global {
                 nsd.gate_add(x.ptr(), Dt::F32, b * n, SAM_W, o.ptr(), Dt::F32, none(), none())?;

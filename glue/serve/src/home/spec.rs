@@ -41,6 +41,8 @@ const VECTORIZED: &str = r#"{"type": "object", "properties": {"created": {"type"
   "data": {"type": "array", "items": {"type": "object", "properties": {"svg": {"type": "string", "description": "the SVG: complete and well-formed (from <svg to </svg>). When max_length stopped the model it is what it had written, cut back to its last whole element or attribute and closed"},
     "closed": {"type": "boolean", "description": "svg ends with </svg> and parses as XML (true unless even the closed text did not parse)"},
     "truncated": {"type": "boolean", "description": "max_length stopped the model before it wrote </svg>: the picture may be unfinished (raise max_length to give it room)"},
+    "valid": {"type": "boolean", "description": "svg parses as XML with an <svg> root (checked by the server on every answer)"},
+    "parse_error": {"type": "string", "nullable": true, "description": "why svg does not parse (the parser's message, line and column); null when valid"},
     "repaired": {"type": "boolean", "description": "the engine changed the model's text (cut, closed, added the SVG namespace)"},
     "max_length": {"type": "integer", "description": "the sequence length the request was held to (the one asked for, else derived from the picture)"}, "tokens": {"type": "integer"}}}},
   "run": {"type": "object", "properties": {"seconds": {"type": "number"}, "prompt_seconds": {"type": "number"}, "tokens": {"type": "integer"}, "tok_s": {"type": "number"}, "wh": {"type": "number", "nullable": true}}}}}"#;
@@ -387,7 +389,7 @@ pub fn result(method: &str) -> Option<String> {
         "llm.models" => r#"{"type": "object", "properties": {"models": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "gpus": {"type": "array", "items": {"type": "integer"}}, "gpus_one_of": {"type": "boolean", "description": "its gpus are a choice: it loads on one of them"}, "loaded": {"type": "boolean"}}}}}}"#.into(),
         "image.generate" | "image.edit" => format!(r#"{{"oneOf": [{{"allOf": [{PICTURES}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the pictures, and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}} for the rest)"}}]}}"#),
-        "image.vectorize" => format!(r#"{{"oneOf": [{{"allOf": [{VECTORIZED}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the SVG, and the job"}},
+        "image.vectorize" | "image.svg" => format!(r#"{{"oneOf": [{{"allOf": [{VECTORIZED}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the SVG, and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}} for the rest)"}}]}}"#),
         "image.remove_background" => format!(r#"{{"oneOf": [{{"allOf": [{CUT_OUT}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the cut-out picture (and mask), and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}} for the rest)"}}]}}"#),
@@ -577,7 +579,7 @@ pub fn errors(method: &str) -> &'static [(u16, &'static str, &'static str)] {
         "system.models.pull" => &[(404, "not_found", "no model card of that id"), (409, "conflict", "it is downloaded already"),
                                   (503, "no_room", "no models folder has the room for it (with 1% of the drive, at least 4 GiB, kept free)")],
         "system.models.pull.cancel" => &[(409, "conflict", "no download of that model is under way")],
-        "image.generate" | "image.edit" | "image.ocr" | "image.upscale" | "image.vectorize" | "image.remove_background" | "image.describe" | "video.upscale" | "audio.generate" | "audio.speak" | "audio.transcribe" | "audio.edit" | "audio.voices.design" | "audio.voices.enroll" | "model3d.generate" | "model3d.rig" | "model3d.refine" =>
+        "image.generate" | "image.edit" | "image.ocr" | "image.upscale" | "image.vectorize" | "image.svg" | "image.remove_background" | "image.describe" | "video.upscale" | "audio.generate" | "audio.speak" | "audio.transcribe" | "audio.edit" | "audio.voices.design" | "audio.voices.enroll" | "model3d.generate" | "model3d.rig" | "model3d.refine" =>
             &[(400, "invalid_params", "a value refused, when the job is submitted (wait false too): steps a few-step model does not run, a size, a sampler, a picture that does not decode, a voice or language the speech model does not have, a model that cannot do it (image.remove_background: \"<id> does not remove backgrounds (birefnet, isnet-general-use do)\"), a priority outside -9..9 ..."),
               (404, "not_found", "no such model; a continue_from or upload:<name> that is not here (error.field names which)"), (409, "conflict", "the model is disabled, or none that can do it is enabled (never retry as is)"),
               (409, "busy", "queue: false and the job would not start at once (retryable)"),
@@ -631,7 +633,7 @@ pub const LABELS: &str = "Every job-making request takes a title (120 characters
 Video labels: \"<series> NN/MM: text\" (\"Harbour 03/12: the lamp\"). NN orders video.timeline (the edit order); \
 the series (the text before NN) is where the anchors prev / prev_cam / first / first_cam look, and the project when the request names none. \
 video.cancel, video.queue.move and video.queue.remove name clips by label.\n\n\
-Jobs: image.generate, image.edit, image.upscale, image.vectorize, image.remove_background, image.describe, video.upscale and video.control with control depth (in the image queue), audio.generate, audio.speak, audio.transcribe and audio.edit run as jobs here - the call can drop and the job goes on; \
+Jobs: image.generate, image.edit, image.upscale, image.vectorize, image.svg, image.remove_background, image.describe, video.upscale and video.control with control depth (in the image queue), audio.generate, audio.speak, audio.transcribe and audio.edit run as jobs here - the call can drop and the job goes on; \
 label one (else its id is its label), read it with <kind>.status {label} (stage and waiting_for say what it waits for), list them with <kind>.jobs, \
 stop it with <kind>.cancel {label}; wait: false answers at once. A kind makes as many jobs at once as it has servers (one a card); the rest wait \
 in a queue as video's: priority, held, project and batch on submit, <kind>.queue.list / move / pause / resume. \
