@@ -1169,9 +1169,9 @@ pub fn encode_with(dev: &Arc<Device>, threads: usize, pictures: &[&Path], prompt
         pieces.push(Piece::Vision(Frames { frames: vec![px], w, h }));
     }
     pieces.push(Piece::Text(prompt.to_string()));
-    let (ctx, presented, hidden, secs) = encode_pieces(dev, threads, &pieces, files, ctl)?;
+    let (ctx, presented, hidden, secs, te) = encode_pieces_as(dev, threads, &pieces, files, ctl)?;
     let ids = presented.ids.clone();
-    let mut report = json!({"tokens": ids.len(), "seconds": secs});
+    let mut report = json!({"tokens": ids.len(), "seconds": secs, "text_encoder": te});
     if let Some(c) = check {
         let d = Checkpoint::open(c)?;
         let want = crate::dtype::bytes_to_f32(&d.read("context")?, d.get("context")?.dtype)?;
