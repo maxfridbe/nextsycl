@@ -304,6 +304,90 @@ from run to run: silo 9.96e-2 - 1.40e-1 (mean 1.25e-1, worst cosine 0.99023), AR
   ones (`silo/tla/*.cpp`) now builds the latter as `dist/silo/libnextsycl-<arch>-tla.so` (FlashVSR's tla-only silo keeps
   its name); its up-to-date check now also sees headers below `tla/` (`ark/*.hpp`).
 
+## The grid at 1 MP: MiniMax's min_generation_area (2026-12-01)
+
+A bug report: every card (Q4_K_M, Q3_K_M, Q5_K_M, Q8_0, int8, pdmd2) left a grid texture on pictures at 1024 x 1024,
+not at 20 MP. The cause is the model, not the port: **it leaves a 16-pixel grid when drawn below its working size, in the
+float32 reference too**, and MiniMax's own pipeline never draws that small - its `min_generation_area` (default
+4,194,304 = 2048 x 2048; the model card: "The effective working range ... is about 4 MP to 20 MP"; diffusers'
+`MiniMaxH3ImagePrepareCanvasStep` / `get_image_canvas_size`) draws a smaller request on a canvas of that area at the same
+aspect (sides x sqrt(area / (w h)), rounded to 32) and resizes the picture back with Lanczos. ComfyUI's
+MiniMaxH3ImageConditioning, which the port followed, has no such step (it only says "tuned for 2048x2048"). The engine
+now does what MiniMax's pipeline does (`canvas_for`, `NS_H3I_MIN_AREA` / the request's `min-area` or
+`min_generation_area`, 1024 = off; every card).
+
+**How it was measured.** The fox prompt of the parity dumps, seed 3, `image gen --local` on the B70, and
+`reference/h3-image/ref.py` (bf16 in float32, CPU) at 1024 x 1024 (6 steps) and for pdmd2 (`--lora --shift 12 --steps
+2`) at 1024 and 2048. The grid: the luminance minus a 9 x 9 box blur (the high-pass), its 2D FFT; "line contrast" is the
+energy on the spectrum's rows / columns at the period's harmonics (k N / 16; period 32: its odd harmonics, which period
+16 lacks) over the rows / columns 1 - 3 bins beside them (1.00 = no grid), "fold 16" the share of the high-pass that
+repeats every 16 pixels (the picture folded modulo 16, noise floor subtracted). The period is **16 px** (one latent
+pixel = one VAE token), plus a 32 px (the DiT's 2 x 2 patch) component on Q3_K_M and pdmd2; no tile-stride (~192 px)
+peak in any picture.
+
+| 1024 x 1024 | P16 contrast | P32 (odd) contrast | fold 16 | after (drawn at 2048, Lanczos to 1024): P16 / P32 / fold 16 |
+|---|---|---|---|---|
+| ref.py, 6 steps (bf16, float32) | 1.60 | 1.02 | 0.33 % | |
+| minimax-h3-image (Q4_K_M) | 1.79 | 1.07 | 0.37 % | 1.03 / 1.01 / 0.05 % |
+| minimax-h3-image-q3 | 1.82 | 1.22 | 0.37 % | 1.38 / 0.97 / 0.51 % |
+| minimax-h3-image-q5 | 1.52 | 1.05 | 0.28 % | 0.99 / 0.99 / 0.06 % |
+| minimax-h3-image-q8 | 1.64 | 1.04 | 0.31 % | 1.01 / 0.99 / 0.05 % |
+| minimax-h3-image-int8 | 1.63 | 1.05 | 0.35 % | 1.02 / 0.99 / 0.05 % |
+| ref.py, pdmd2 (LoRA merged, shift 12, 2 steps) | 2.81 | 1.40 | 2.24 % | |
+| minimax-h3-image-pdmd2 | 3.46 | 1.72 | 2.75 % | 1.88 / 0.99 / 1.60 % |
+
+| 2048 x 2048 (drawn as asked) | P16 | P32 (odd) | fold 16 |
+|---|---|---|---|
+| minimax-h3-image (Q4_K_M) | 1.17 | 1.02 | 0.11 % |
+| minimax-h3-image-int8 | 1.37 | 1.02 | 0.13 % |
+| minimax-h3-image-pdmd2 | 2.12 | 1.52 | 2.27 % |
+| ref.py, pdmd2 | 2.15 | 1.57 | 2.59 % |
+| pdmd2, head 0 alone (NS_H3I_HEADS=first) | 2.15 | 1.46 | 2.09 % |
+
+Another aspect, int8, 1344 x 768 (1.0 MP): drawn at 2720 x 1536 and resized back, P16 1.05 / P32 1.02 / fold 16 0.03 %;
+with `NS_H3I_MIN_AREA=1024` (off) drawn at 1344 x 768, 1.23 / 0.97 / 0.20 %.
+
+**Ruled out, with the evidence:**
+
+- *Something size-dependent in the reference that the engine fixed* (hypothesis 1): none in the image path. ComfyUI's
+  MiniMaxH3ImageModelSampling has no shift ("the flow shift is unused"), diffusers' image pipeline passes
+  `pdd_config.json`'s sigmas verbatim, the rotary positions are area-normalized in both (`_axis_from_sqrt_area`, 0 - 32
+  across at any size), and at 1024 the engine's positions, table rows, noise and head weights equal ref.py's exactly
+  (`image check`, below).
+- *The VAE decoder* (hypothesis 2): ref.py's 1024 latents through our decoder: 2.8e-4 relative, 98.98 % of the bytes
+  equal (pdmd2: 3.0e-4, 98.87 %); the engine's own latents through ref.py's decoder give the engine's grid (Q4_K_M P16
+  1.70, int8 1.62, pdmd2 3.51) - the grid is in the latents, whichever decoder draws them. No seam at the tile stride.
+- *An engine fault in the DiT* (hypothesis 3, as ours): teacher-forced at 1024 the per-step errors are near the 576 x
+  384 table's (below; the worst step a little higher: Q4_K_M 2.2e-1 against 1.3e-1, int8 8.8e-2 against 5.9e-2, both at
+  step 1, cosine 0.976 / 0.996), and the reference, with no quantization at all, shows the same grid; quantization adds a little (Q4_K_M 1.79, Q3_K_M 1.82 / 1.22
+  against 1.60 / 1.02; pdmd2 3.46 against 2.81 at 1024, but 2.12 against 2.15 at 2048).
+- So hypothesis 4 holds: the model's own behaviour below its working size, which its makers handle with
+  min_generation_area. It costs what a 4 MP picture costs: a 1 MP picture is now 10.4 s of steps (Q4_K_M; was 3.7) and
+  6.5 s (int8; was 1.8) on the B70.
+
+**pdmd2 is a second, separate texture.** The pDMD 2-step LoRA leaves a 16 / 32 px crosshatch at every size, the
+reference as much as the engine (2048: 2.15 / 1.57 against 2.12 / 1.52), with either head choice. The canvas brings it
+from 3.46 to 1.88 at 1024 (the Lanczos halving averages it), not to 1. The LoRA's demo Space runs a detail pass by
+default (a half-size draft, resized up, encoded, 3 steps from sigma 0.7 on its refiner grid); written and measured here, it
+did not help: 1024 1.32 but the picture redrawn (bokeh turned to painted blobs), 2048 3.02 at sigma 0.7 and 2.26 at 0.5 -
+not kept. 4 steps instead of 2 (the card's 3 - 4 "when 2 drifts") at 2048: 2.17 / 1.19 - the 32 px part goes, the 16 px
+stays. What is left on pdmd2 is the LoRA's own; the 6-step cards are the clean ones. The live editor's frames (1024) are now drawn at 2048 too (steps 0.70 -> 2.61 s on the
+B70): a preview that wants the old speed passes `min_generation_area: 1024`.
+
+**Parity at 1024 x 1024** (ref.py dumps above, teacher-forced, B70; `image check --stages dit,steps,vae`):
+
+| | Q4_K_M | int8 | pdmd2 (int8 + LoRA, 2 steps) |
+|---|---|---|---|
+| refined text | 5.8e-2 | 5.8e-3 | 5.8e-3 |
+| stream after block 49, step 0 | 2.3e-1 | 1.0e-1 | 3.1e-1 |
+| velocity, each step | 6.2e-2 - 2.2e-1 | 2.1e-2 - 8.8e-2 | 1.7e-1 / 1.5e-1 |
+| velocity cosine, worst | 0.97629 | 0.99614 | 0.98515 |
+| positions, rows, noise, head weights | exact | exact | exact |
+| decoder on ref.py's latents | 2.8e-4, 98.98 % bytes equal | same | 3.0e-4, 98.87 % |
+
+The fix does not touch the network: these hold with it (the drawn canvas is an ordinary 2048 x 2048 picture, the 576 x
+384 tables above). The crops: `~/src/grid-out/crops/` on hardac1 (before, after, and their high-pass, per card).
+
 ## Kept and lost
 
 - Kept: text to image and edits (up to 16 pictures), 1 - 16.9 MP, the heads' 6-step grid and other step counts read off

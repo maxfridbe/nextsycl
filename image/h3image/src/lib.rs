@@ -56,6 +56,12 @@ pub const ROLES: &[&str] = &["denoiser", "text-encoder", "tokenizer", "vae", "vi
 pub const GRID: u32 = 32;
 /// the default canvas: 2048 x 2048, the area the model is tuned for (ComfyUI's IMAGE_SIZE)
 pub const DEFAULT_SIDE: u32 = 2048;
+/// MiniMax's min_generation_area default (the model card, diffusers' MiniMaxH3ImagePrepareCanvasStep): a smaller
+/// picture is drawn on a canvas of this area at its aspect and resized back with Lanczos. The model works from about
+/// 4 MP; drawn at 1 MP itself it leaves a fine grid on flat areas, in the reference too (docs/ports/minimax-h3-image.md)
+pub const MIN_AREA: u64 = 4_194_304;
+/// the range MiniMax takes for it (1,024: off, the size as asked)
+pub const MIN_AREA_RANGE: std::ops::RangeInclusive<u64> = 1024..=16_777_216;
 /// the largest canvas: 20 MiPx (3872 x 5056 = 19.6 M, 5024 x 4160 = 20.9 M)
 pub const MAX_PIXELS: u64 = 20 * 1024 * 1024;
 /// the longest side (3872 x 5056 is the 20 MP workflow's portrait), the shortest is MIN_SIDE
@@ -93,6 +99,7 @@ const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "heads", env: "NS_H3I_HEADS", value: "bank|first", help: "the output heads: the bank weighted by the grid (default, as ComfyUI) or head 0 alone (the diffusers route's single head)", at: At::Both },
     EngineOption { name: "text-cache", env: "NS_H3I_TEXT_CACHE", value: "N", help: "keep the text encoder's result (and the token refiner's) for the last N prompts (+ their pictures): a repeat skips the 32B encoder (default 0: off; the 2-step card: 8)", at: At::Load },
     EngineOption { name: "image-cache", env: "NS_H3I_IMAGE_CACHE", value: "N", help: "keep the VAE latents of the last N pictures (an edit's references, an img2img start) at each size: an edit of the same picture skips the VAE encoder (default 0: off; the 2-step card: 8)", at: At::Load },
+    EngineOption { name: "min-area", env: "NS_H3I_MIN_AREA", value: "PIXELS", help: "MiniMax's min_generation_area: a picture smaller than this is drawn on a canvas of this area at its aspect (sides on the 32 grid) and resized back with Lanczos (default 4194304 = 2048 x 2048, as MiniMax's own pipeline: below ~4 MP the model leaves a fine grid; 1024: off, drawn at the size asked)", at: At::Both },
     EngineOption { name: "start-sigma", env: "", value: "S", help: "an init picture's denoise starts at sigma S exactly (the demo Space's detail pass: S, 0.943 S, 0.733 S, 0 at 3 steps); without it a strength below 1 is ComfyUI's denoise", at: At::Request },
 ];
 
@@ -125,6 +132,29 @@ pub fn size_short_edge(w: u32, h: u32, low: u32, high: u32) -> (u32, u32) {
     let short = w.min(h) as f64;
     let scale = short.clamp(low as f64, high as f64) / short;
     (round_side(w as f64 * scale), round_side(h as f64 * scale))
+}
+
+/// The canvas a `w` x `h` picture is drawn on (diffusers' get_image_canvas_size, MiniMax's min_generation_area):
+/// below `min_area` both sides scaled by sqrt(min_area / (w h)), each rounded to the grid (half to even, as Python's
+/// round); at or above it the size itself
+pub fn canvas_for(w: u32, h: u32, min_area: u64) -> (u32, u32) {
+    let scale = (min_area as f64 / (w as f64 * h as f64)).sqrt().max(1.0);
+    if scale == 1.0 {
+        return (w, h);
+    }
+    (round_side(w as f64 * scale), round_side(h as f64 * scale))
+}
+
+/// The min_generation_area of a request (its `min-area` or `min_generation_area` option), else the engine's
+pub fn min_area_of(req: &ImageRequest, engine: u64) -> Result<u64> {
+    let v = match extra_number::<u64>(req, "min-area")? {
+        Some(v) => v,
+        None => extra_number::<u64>(req, "min_generation_area")?.unwrap_or(engine),
+    };
+    if !MIN_AREA_RANGE.contains(&v) {
+        return Err(Error(format!("min-area {v}: 1024 (off) to 16777216")));
+    }
+    Ok(v)
 }
 
 /// A budget of `pixels` at aspect `ratio` (W / H), each side rounded to the grid
@@ -238,6 +268,8 @@ pub struct H3Image {
     pub shift: Option<f32>,
     /// head 0 alone (NS_H3I_HEADS=first)
     pub first_head: bool,
+    /// the smallest area a picture is drawn at (NS_H3I_MIN_AREA, MiniMax's min_generation_area; `canvas_for`)
+    pub min_area: u64,
     /// the text encoder's results by prompt (NS_H3I_TEXT_CACHE), the pictures' latents (NS_H3I_IMAGE_CACHE)
     texts: Mutex<live::Lru<TextEntry>>,
     latents: Mutex<live::Lru<Arc<Vec<f32>>>>,
@@ -363,6 +395,10 @@ impl H3Image {
             Some("first") => true,
             Some(v) => return Err(Error(format!("NS_H3I_HEADS={v}: bank or first"))),
         };
+        let min_area: u64 = number(o, "NS_H3I_MIN_AREA")?.unwrap_or(MIN_AREA);
+        if !MIN_AREA_RANGE.contains(&min_area) {
+            return Err(Error(format!("NS_H3I_MIN_AREA={min_area}: 1024 (off) to 16777216")));
+        }
         let texts = live::Lru::new(number(o, "NS_H3I_TEXT_CACHE")?.unwrap_or(0));
         let latents = live::Lru::new(number(o, "NS_H3I_IMAGE_CACHE")?.unwrap_or(0));
         log(format!("{ARCH}: {steps} steps by default on {}{}; caches: {} prompts, {} pictures' latents", match shift {
@@ -371,7 +407,7 @@ impl H3Image {
         }, if first_head { ", head 0 alone" } else { "" }, texts.cap(), latents.cap()));
         Ok(H3Image { gpu, dev, ck, blocks, outer, decoder, files: files.clone(), threads, loaded: Instant::now(), load_s: t0.elapsed().as_secs_f64(),
                      busy: Mutex::new(()), profile, refiner, q8_repacked, loras: Mutex::new(live::Loras::new(set)), steps, shift, first_head,
-                     texts: Mutex::new(texts), latents: Mutex::new(latents) })
+                     min_area, texts: Mutex::new(texts), latents: Mutex::new(latents) })
     }
 
     /// The default schedule of `steps` steps at `denoise` (1: from noise): the shifted one when the card sets a
@@ -629,6 +665,12 @@ impl ImageEngine for H3Image {
         if !size_ok(w, h) {
             return Err(Error(format!("{w}x{h}: from {MIN_SIDE} to {MAX_SIDE} a side, up to 20 MP (4096x4096, 3872x5056 ...); the model is tuned for 2048x2048")));
         }
+        // the picture is drawn on a canvas of at least min_generation_area at its aspect and resized back (MiniMax's
+        // pipeline): (w, h) is what is returned, (cw, ch) what is drawn
+        let (cw, ch) = canvas_for(w, h, min_area_of(req, self.min_area)?);
+        if !size_ok(cw, ch) {
+            return Err(Error(format!("{w}x{h} would be drawn at {cw}x{ch} (min-area), past the limits: give a lower min-area")));
+        }
         let sigmas = plan.sigmas;
         let of = (sigmas.len() - 1) as u32;
         progress(Step { picture: 0, at: 0, of, seconds: t0.elapsed().as_secs_f64() })?;
@@ -644,12 +686,12 @@ impl ImageEngine for H3Image {
         let mut enc = None;
         let (refs, ref_hits) = if plan.condition { self.references(&pics, &mut enc)? } else { (Vec::new(), 0) };
         let init = match plan.init {
-            true => Some(self.latents_of(&pics[0], w, h, "init", &mut enc)?),
+            true => Some(self.latents_of(&pics[0], cw, ch, "init", &mut enc)?),
             false => None,
         };
         drop(enc);
         let t_refs = t0.elapsed().as_secs_f64() - t_text;
-        let (lh, lw) = (h as usize / 16, w as usize / 16);
+        let (lh, lw) = (ch as usize / 16, cw as usize / 16);
         let mut out = Vec::new();
         let n = req.n.max(1);
         for p in 0..n {
@@ -674,13 +716,15 @@ impl ImageEngine for H3Image {
             let lat = self.sample(mine, &cond.tags, &refs, init.as_ref().map(|(l, _)| l.as_slice()), plan.first_head.unwrap_or(self.first_head), lh, lw, req.seed + p as u64, &sigmas, &mut step)?;
             let t_steps = t1.elapsed().as_secs_f64();
             let rgb = self.decoder.decode(&lat, lh, lw, &mut |_, _| Ok(())).map_err(h3e)?;
+            let drawn = Picture { width: cw, height: ch, channels: 3, data: rgb };
             let cached = |hit: bool| if hit { " (cached)" } else { "" };
-            log(format!("{ARCH} {w}x{h} picture {p}: text + refiner {:.2} s ({} tokens, {} pictures; encoder{}, refiner{}), pictures' latents {:.2} s ({} of {} cached{}), \
+            let canvas = if (cw, ch) == (w, h) { String::new() } else { format!(" (drawn at {cw}x{ch}, resized back)") };
+            log(format!("{ARCH} {w}x{h}{canvas} picture {p}: text + refiner {:.2} s ({} tokens, {} pictures; encoder{}, refiner{}), pictures' latents {:.2} s ({} of {} cached{}), \
                          {of} steps from sigma {:.3} {t_steps:.2} s, decode {:.2} s",
                         if p == 0 { t_text } else { 0.0 }, cond.tags.len(), shown.len(), cached(te_hit), cached(refined_hit), if p == 0 { t_refs } else { 0.0 },
                         ref_hits + init.as_ref().is_some_and(|(_, h)| *h) as usize, refs.len() + init.is_some() as usize,
                         if init.is_some() { ", one the start" } else { "" }, sigmas[0], t1.elapsed().as_secs_f64() - t_steps));
-            out.push(Picture { width: w, height: h, channels: 3, data: rgb });
+            out.push(drawn.resize_lanczos(w, h));
         }
         Ok(out)
     }
@@ -770,6 +814,40 @@ mod tests {
         assert_eq!(size_short_edge(6000, 4000, 1024, 2048), (3072, 2048));
         // the vision tower's copy: a 1,024 short edge
         assert_eq!(size_short_edge(6000, 4000, 1024, 1024), (1536, 1024));
+    }
+
+    #[test]
+    fn a_small_picture_is_drawn_on_minimaxs_minimum_canvas() {
+        // diffusers' get_image_canvas_size at the default 4194304: 1 MP pictures are drawn at 4 MP, aspect kept
+        assert_eq!(canvas_for(1024, 1024, MIN_AREA), (2048, 2048));
+        assert_eq!(canvas_for(768, 768, MIN_AREA), (2048, 2048));
+        assert_eq!(canvas_for(1344, 768, MIN_AREA), (2720, 1536));
+        assert_eq!(canvas_for(1024, 1536, MIN_AREA), (1664, 2496));
+        // at or past the area, and with min-area 1024 (off), the size itself
+        assert_eq!(canvas_for(2048, 2048, MIN_AREA), (2048, 2048));
+        assert_eq!(canvas_for(4096, 4096, MIN_AREA), (4096, 4096));
+        assert_eq!(canvas_for(2304, 1824, MIN_AREA), (2304, 1824));
+        assert_eq!(canvas_for(1024, 1024, 1024), (1024, 1024));
+        for (w, h) in [(256, 256), (512, 1024), (1024, 576), (1920, 1088), (256, 5056)] {
+            let (cw, ch) = canvas_for(w, h, MIN_AREA);
+            assert!(cw % GRID == 0 && ch % GRID == 0 && cw >= w && ch >= h, "{w}x{h} -> {cw}x{ch}");
+            let (a, b) = (w as f64 / h as f64, cw as f64 / ch as f64);
+            assert!((a / b - 1.0).abs() < 0.03, "{w}x{h} -> {cw}x{ch}: aspect");
+            assert!((cw as u64 * ch as u64) as f64 >= 0.95 * MIN_AREA as f64, "{w}x{h} -> {cw}x{ch}: area");
+        }
+    }
+
+    #[test]
+    fn a_request_sets_its_own_min_area() {
+        let mut req = ImageRequest::default();
+        assert_eq!(min_area_of(&req, MIN_AREA).unwrap(), MIN_AREA);
+        assert_eq!(min_area_of(&req, 1024).unwrap(), 1024);
+        req.extra.insert("min_generation_area".into(), "1024".into());
+        assert_eq!(min_area_of(&req, MIN_AREA).unwrap(), 1024);
+        req.extra.insert("min-area".into(), "8388608".into());
+        assert_eq!(min_area_of(&req, MIN_AREA).unwrap(), 8_388_608);
+        req.extra.insert("min-area".into(), "100".into());
+        assert!(min_area_of(&req, MIN_AREA).is_err());
     }
 
     #[test]

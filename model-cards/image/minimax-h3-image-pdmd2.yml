@@ -58,4 +58,5 @@ controls:                        # its request rules (model-cards/README.md, Ima
   sampler: {values: [euler], default: euler}
   options:
     - {name: start-sigma, type: number, min: 0.05, max: 1, help: 'with a picture: the denoise starts at this sigma of its latents (the detail pass: 0.4 - 0.55, steps 3)'}
+    - {name: min-area, type: number, min: 1024, max: 16777216, help: 'MiniMax''s min_generation_area (default 4194304): a smaller picture is drawn at this area and resized back with Lanczos (below ~4 MP the model leaves a fine grid); 1024: off, drawn at the size asked (cheaper)'}
   note: 'The live editor''s card: 2 steps (int8 + the pDMD LoRA), prompts and pictures cached; edits and a detail pass from a picture'
