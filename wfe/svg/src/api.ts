@@ -20,7 +20,7 @@ export const api = {
 
   /** A drawing: the picture as a data URL; an error carries the server's message. */
   async svg(body: Record<string, unknown>): Promise<SvgAnswer> {
-    const r = await fetch("v1/svg", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await fetch("internal_api/svg", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const j = (await r.json()) as SvgAnswer;
     if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
     return j;

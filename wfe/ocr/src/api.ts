@@ -15,7 +15,7 @@ export const api = {
 
   /** A reading: the pages as data URLs; an error carries the server's message. */
   async ocr(body: Record<string, unknown>): Promise<Reading> {
-    const r = await fetch("v1/ocr", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await fetch("internal_api/ocr", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const j = (await r.json()) as Reading & { error?: { message: string } };
     if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
     return j;

@@ -13,17 +13,20 @@
 //!                                 default 1): below 1 the picture starts from the first one, noised that far;
 //!                                 reference (default true; false: a plain img2img, the pictures do not condition)
 //!                                 generations take image (an init picture: a plain img2img, strength below 1)
-//!   POST /v1/ocr                  an OCR model's reading: images [base64 or data URLs: pictures or PDFs, split into
+//!   POST /internal_api/ocr                 an OCR model's reading: images [base64 or data URLs: pictures or PDFs, split into
 //!                                 their pages here] (pages, in order), each_page (several pages each read on its
 //!                                 own; default true - false: the model's one-pass multi-page reading), prompt,
 //!                                 tiles (a single page's tiles too; default true), figures (read the text inside
 //!                                 the pictures it marks; default true), max_tokens, temperature, ngram (0: no
 //!                                 repetition rule) -> text (the model's markup kept), tokens, seconds; the text
 //!                                 so far is in /api/progress while it is written
-//!   POST /v1/images/vectorize, POST /v1/svg   a vectorizer's drawing (StarVector, Unlimited-SVG): {image, max_tokens,
+//!   POST /v1/images/vectorize, POST /internal_api/svg   a vectorizer's drawing (StarVector, Unlimited-SVG): {image, max_tokens,
 //!                                 max_length, temperature, seed, render, render_size} -> the SVG (closed, checked as XML: valid,
 //!                                 parse_error; render: true adds png, the SVG drawn here), tokens, seconds; the SVG so far is in
 //!                                 /api/progress while it is written
+//!   POST /v1/chat/completions     OpenAI's chat, for a vectorizer: the picture an image_url part of the last user
+//!                                 message (a data: URL), the SVG the assistant's content; stream (SSE), temperature,
+//!                                 max_tokens (max_completion_tokens), seed
 //!   POST /v1/images/remove-background  {image, model, mask, post_process_mask, response_format}: the picture's
 //!                                 background removed by a remover (BiRefNet, IS-Net) - the RGBA PNG (its own colours,
 //!                                 the mask as straight alpha) and with mask the 8-bit grey mask, linked or as base64
@@ -342,7 +345,7 @@ impl ImageServer {
                     Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
                 }
             }
-            ("POST", "/v1/images/vectorize") | ("POST", "/v1/svg") => {
+            ("POST", "/v1/images/vectorize") | ("POST", "/internal_api/svg") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
@@ -385,7 +388,7 @@ impl ImageServer {
                     Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
                 }
             }
-            ("POST", "/v1/ocr") => {
+            ("POST", "/internal_api/ocr") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
@@ -394,6 +397,13 @@ impl ImageServer {
                     Ok(v) => http::respond_with(&mut s, 200, &v, &cors),
                     Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
                 }
+            }
+            ("POST", "/v1/chat/completions") => {
+                let body: Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
+                };
+                self.chat_svg(&mut s, &body, &cors)
             }
             ("POST", "/v1/images/edits") | ("POST", "/images/edits") => {
                 let base = req.host.as_deref().map(|h| format!("http://{h}")).unwrap_or_default();
@@ -609,11 +619,76 @@ impl ImageServer {
                   "prompt_seconds": out.prompt_seconds, "read_tok_s": read_tok_s, "write_seconds": out.seconds, "tok_s": tok_s, "seconds": seconds, "wh": wh}))
     }
 
-    /// POST /v1/images/vectorize (and POST /v1/svg, the same): {image (base64 / data URL), max_length, max_tokens, beams,
+    /// POST /v1/images/vectorize (and POST /internal_api/svg, the same): {image (base64 / data URL), max_length, max_tokens, beams,
     /// sample, top_p, temperature, repetition_penalty, seed} - the picture written as SVG by a vectorizer (StarVector,
     /// Unlimited-SVG); the SVG so far and its tokens are in /api/progress while it is written; the answer says whether the
     /// SVG parses as XML (valid, parse_error)
     fn vectorize(&self, b: &Value) -> Result<Value, (u16, String)> {
+        self.vectorize_with(b, &mut |_| true)
+    }
+
+    /// POST /v1/chat/completions for a vectorizer (OpenAI's chat): the picture is an `image_url` part of the last user
+    /// message (a data: URL or base64), its text ignored (the model's instruction is its own); the SVG comes back as the
+    /// assistant's content - whole (`choices[0].message`, the SVG closed and checked: `nextsycl.valid`, `parse_error`) or,
+    /// `stream: true`, as server-sent chunks as it is written (the model's own text, then `finish_reason` stop or length).
+    /// temperature, max_tokens / max_completion_tokens and seed are the drawing's.
+    fn chat_svg(&self, s: &mut Conn, b: &Value, cors: &str) {
+        use std::io::Write;
+        let fail = |s: &mut Conn, code: u16, m: String| http::respond_with(s, code, &err(m), cors);
+        let picture = b["messages"].as_array().into_iter().flatten().rev().filter(|m| m["role"] == "user").find_map(|m| {
+            m["content"].as_array().into_iter().flatten().find_map(|p| {
+                (p["type"] == "image_url").then(|| p["image_url"]["url"].as_str().or_else(|| p["image_url"].as_str())).flatten().map(str::to_string)
+            })
+        });
+        let Some(picture) = picture else {
+            return fail(s, 400, "messages: the last user message needs the picture as an image_url part (a data: URL)".into());
+        };
+        let mut body = json!({"image": picture, "seed": b["seed"], "temperature": b["temperature"], "model": b["model"], "request_id": b["request_id"]});
+        if let Some(n) = b["max_completion_tokens"].as_u64().or_else(|| b["max_tokens"].as_u64()) {
+            body["max_tokens"] = json!(n);
+        }
+        let id = format!("chatcmpl-svg-{}", now());
+        let model = self.model.clone();
+        if b["stream"].as_bool() != Some(true) {
+            return match self.vectorize_with(&body, &mut |_| true) {
+                Ok(v) => {
+                    let d = &v["data"][0];
+                    let (pt, ct) = (v["nextsycl"]["prompt_tokens"].as_u64().unwrap_or(0), d["tokens"].as_u64().unwrap_or(0));
+                    http::respond_with(s, 200, &json!({"id": id, "object": "chat.completion", "created": now(), "model": model,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": d["svg"]}, "finish_reason": if d["truncated"] == true { "length" } else { "stop" }}],
+                        "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
+                        "nextsycl": {"valid": d["valid"], "parse_error": d["parse_error"], "closed": d["closed"], "truncated": d["truncated"], "repaired": d["repaired"],
+                                     "seconds": v["nextsycl"]["seconds"], "prompt_seconds": v["nextsycl"]["prompt_seconds"], "tok_s": v["nextsycl"]["tok_s"],
+                                     "pp_tok_s": v["nextsycl"]["pp_tok_s"]}}), cors)
+                }
+                Err((code, m)) => fail(s, code, m),
+            };
+        }
+        // streamed: the chunks as the model writes them; a client that goes away stops the drawing
+        if write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{cors}Connection: close\r\n\r\n").is_err() {
+            return;
+        }
+        let chunk = |delta: Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": now(), "model": model,
+                                                               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+        let mut first = true;
+        let r = self.vectorize_with(&body, &mut |piece| {
+            let delta = if first { json!({"role": "assistant", "content": piece}) } else { json!({"content": piece}) };
+            first = false;
+            write!(s, "data: {}\n\n", chunk(delta, None)).and_then(|_| s.flush()).is_ok()
+        });
+        let _ = match r {
+            Ok(v) => {
+                let d = &v["data"][0];
+                let mut last = chunk(json!({}), Some(if d["truncated"] == true { "length" } else { "stop" }));
+                last["nextsycl"] = json!({"valid": d["valid"], "parse_error": d["parse_error"], "repaired": d["repaired"], "tokens": d["tokens"]});
+                write!(s, "data: {last}\n\ndata: [DONE]\n\n")
+            }
+            Err((code, m)) => write!(s, "data: {}\n\ndata: [DONE]\n\n", json!({"error": {"message": m, "code": code}})),
+        };
+    }
+
+    /// `vectorize`, each piece of text written also handed to `sink` (false: the client went away - the drawing stops)
+    fn vectorize_with(&self, b: &Value, sink: &mut dyn FnMut(&str) -> bool) -> Result<Value, (u16, String)> {
         let bad = |m: String| (400u16, m);
         let raw = b["image"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("image: the picture (base64 or a data: URL) is required".into()))?;
         let pic = init_picture(raw).map_err(bad)?;
@@ -660,7 +735,7 @@ impl ImageServer {
         let p = &self.progress;
         let what = format!("vectorize {}x{}", req.picture.width, req.picture.height);
         let mut n = 0u32;
-        // the SVG so far, in the progress (as /v1/ocr's text) at most ten times a second: a page draws it live
+        // the SVG so far, in the progress (as /internal_api/ocr's text) at most ten times a second: a page draws it live
         let mut text = String::new();
         let mut shown = 0f64;
         let of = if req.max_tokens > 0 { req.max_tokens } else { req.max_length };
@@ -672,7 +747,7 @@ impl ImageServer {
                 shown = secs;
                 *p.lock().unwrap() = json!({"busy": true, "prompt": what, "at": n, "of": of.max(n), "phase": "tokens", "tokens": n, "text": text, "seconds": secs});
             }
-            if self.cancel.stopping() {
+            if self.cancel.stopping() || !sink(piece) {
                 return Err(nextsycl_core::Error("cancelled".into()));
             }
             Ok(())

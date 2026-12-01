@@ -611,7 +611,7 @@ pub fn describe(t: &Target, model: &str, ask: &Ask, picture: &[u8], cancelled: &
 }
 
 impl Ask {
-    /// The image server's `/v1/ocr` body for a native describer (an image model's own text encoder, served as a reading
+    /// The image server's `/internal_api/ocr` body for a native describer (an image model's own text encoder, served as a reading
     /// model: image/vldescribe): the same instruction - the system turn as `system`, the user turn as `prompt` -, the
     /// picture, the same limits
     pub fn ocr_body(&self, describer: &str, png_b64: &str) -> Value {
@@ -625,7 +625,7 @@ impl Ask {
     }
 }
 
-/// A reading server's answer (`/v1/ocr`) as a stream's would have been: its text, and the numbers in the chat
+/// A reading server's answer (`/internal_api/ocr`) as a stream's would have been: its text, and the numbers in the chat
 /// server's names (nothing reused: a native describer keeps no prompt cache; `length` when it wrote `max_tokens`)
 pub fn streamed_of_ocr(v: &Value, max_tokens: usize) -> Streamed {
     let generated = v["tokens"].as_u64().unwrap_or(0);
@@ -639,12 +639,12 @@ pub fn streamed_of_ocr(v: &Value, max_tokens: usize) -> Streamed {
 }
 
 /// A whole describe by a native describer: the picture prepared, `describer` (served by the image server at `t`) asked
-/// through `/v1/ocr`, the answer with `model` the words for what ran ("qwen-image-2.1-q8 text encoder (Qwen3-VL-8B-Instruct)")
+/// through `/internal_api/ocr`, the answer with `model` the words for what ran ("qwen-image-2.1-q8 text encoder (Qwen3-VL-8B-Instruct)")
 pub fn describe_native(t: &Target, describer: &str, model: &str, ask: &Ask, picture: &[u8]) -> Result<Value, Fail> {
     let t0 = Instant::now();
     let (png, size, shown) = prepare(picture, ask.max_pixels).map_err(|e| (400, e))?;
     let body = ask.ocr_body(describer, &http::base64(&png));
-    let v = match http::call_status(t, "POST", "/v1/ocr", Some(&body), 1800) {
+    let v = match http::call_status(t, "POST", "/internal_api/ocr", Some(&body), 1800) {
         Ok((200, v)) => v,
         Ok((st, v)) => return Err((status_of(st), v["error"]["message"].as_str().or_else(|| v["error"].as_str()).unwrap_or("the describer failed").to_string())),
         Err(e) => return Err((502, format!("the image server: {e}"))),

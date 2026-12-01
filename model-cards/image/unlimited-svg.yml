@@ -6,9 +6,9 @@ arch: unlimited-svg
 license: mit
 commercial: true
 title: 'Unlimited-SVG (a picture redrawn as structured, editable SVG: diagrams, charts, logos, photos)'
-about: 'Baidu''s Unlimited-SVG (the DeepSeek-OCR architecture, MIT): SAM-B + CLIP-L see the picture on white, padded to 2048 x 2048, as 1057 tokens, and a 3B DeepSeek-V2 MoE decoder (64 experts, 6 a token: 0.5B active) writes the SVG - often past 10,000 tokens, every one kept in the cache. The release''s own bf16 safetensors, the decoder in half on the GPU; Rust and SYCL (the Unlimited-OCR engine, image/unlimitedocr, with its silo). image.svg (and image.vectorize). Checked against the release''s code in float32: the view exact, the image tokens 2.4e-3, the logits cos 0.999998, 200 greedy tokens the same'
+about: 'Baidu''s Unlimited-SVG (the DeepSeek-OCR architecture, MIT): SAM-B + CLIP-L see the picture on white, padded to 2048 x 2048, as 1057 tokens, and a 3B DeepSeek-V2 MoE decoder (64 experts, 6 a token: 0.5B active) writes the SVG - often past 10,000 tokens, every one kept in the cache (half, with the silo). The release''s own bf16 safetensors, the decoder in half on the GPU; Rust and SYCL (the Unlimited-OCR engine, image/unlimitedocr, with its silo). image.svg (and image.vectorize). Checked against the release''s code in float32: the view exact, the image tokens 3.6e-3, the logits cos 0.999998, 200 greedy tokens the same'
 gpus: '0'
-vram_gib: 12                    # 5.8 GB decoder (half) + 1.6 GB tower (float32) + the cache for 31700 tokens (3.9 GB, float32)
+vram_gib: 10                    # 5.8 GB decoder (half) + 1.6 GB tower (float32) + the cache for 31700 tokens (1.9 GB, half) + the tower scratch at 2048
 defaults: {}
 env: {}
 files:

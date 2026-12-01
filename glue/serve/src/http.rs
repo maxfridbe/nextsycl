@@ -169,6 +169,24 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
+/// The request with another body (to pass on changed): its headers as received but Content-Length the new body's
+/// (and no chunked transfer: the body is whole)
+pub fn with_body(req: &Request, body: Vec<u8>) -> Request {
+    let head = String::from_utf8_lossy(&req.head);
+    let mut out = String::with_capacity(head.len());
+    for l in head.split("\r\n").filter(|l| !l.is_empty()) {
+        let name = l.split(':').next().unwrap_or("").trim();
+        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding") {
+            continue;
+        }
+        out.push_str(l);
+        out.push_str("\r\n");
+    }
+    out.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    Request { method: req.method.clone(), path: req.path.clone(), target: req.target.clone(), head: out.into_bytes(), origin: req.origin.clone(),
+              host: req.host.clone(), scheme: req.scheme, body }
+}
+
 /// Reads one request from a connection.
 pub fn read_request(stream: impl Read) -> Result<Request, String> {
     read_request_at(stream).map_err(|e| e.1)
@@ -591,6 +609,17 @@ pub fn call(t: &Target, method: &str, path: &str, body: Option<&Value>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_body_gets_its_own_length() {
+        let raw = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nAuthorization: Bearer t\r\n\r\n{}";
+        let r = read_request(&raw[..]).unwrap();
+        let w = with_body(&r, b"{\"a\":1}".to_vec());
+        let head = String::from_utf8_lossy(&w.head);
+        assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1\r\n") && head.ends_with("Content-Length: 7\r\n\r\n"));
+        assert!(head.contains("Authorization: Bearer t\r\n") && !head.contains("Content-Length: 2"));
+        assert_eq!(w.body, b"{\"a\":1}");
+    }
 
     #[test]
     fn status_lines_carry_their_own_reason_phrase() {

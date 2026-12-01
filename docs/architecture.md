@@ -43,7 +43,7 @@ image/                     IMAGES
   qwenimage21 nextsycl-image-qwenimage21  Qwen-Image 2.1: DiT, VAE, pipeline, stage checks
   hunyuanimage21 nextsycl-image-hunyuanimage21  HunyuanImage 2.1: the 17B DiT (base or MeanFlow-distilled), Qwen2.5-VL and
                                  byT5 text encoders, the 32x VAE, APG guidance, stage checks
-  unlimitedocr nextsycl-image-unlimitedocr  Unlimited-OCR: pages to Markdown (SAM-B + CLIP-L, a DeepSeek-V2 MoE decoder)
+  unlimitedocr nextsycl-image-unlimitedocr  Unlimited-OCR: pages to Markdown (SAM-B + CLIP-L, a DeepSeek-V2 MoE decoder); Unlimited-SVG: pictures to SVG
   flashvsr   nextsycl-image-flashvsr  FlashVSR v1.1: streaming one-step video super-resolution (Wan 2.1 1.3B, block-sparse
                                  attention over a KV ring, the LQ projection, the tiny conditional decoder), stage checks
   zimage     nextsycl-image-zimage  Z-Image-Turbo: the 6B single-stream DiT (Ming-Image's transformer) on Qwen3-4B's
@@ -450,7 +450,7 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   channel-repeat shortcuts. Settings: `NS_HI_GUIDANCE` (apg | cfg), `NS_HI_PROFILE`. Checked against the official
   modules (reference/hunyuanimage21): every stage rel <= 3e-3.
 - **unlimited-ocr** (`image/unlimitedocr`) - Baidu's Unlimited-OCR (the DeepSeek-OCR architecture): it reads pictures
-  rather than makes them (`ImageEngine::reads`, `ocr`; the image server's `POST /v1/ocr`, the front door's `image.ocr`,
+  rather than makes them (`ImageEngine::reads`, `ocr`; the image server's `POST /internal_api/ocr`, the front door's `image.ocr`,
   the page wfe/ocr). From two GGUFs: the projector (SAM ViT-B + CLIP-L + a linear, F16, float32 here) and the
   decoder (12 layers of 1280: MHA of 10 x 128 with NEOX rotary positions, layer 0 a SwiGLU, then 64 experts of 896
   - softmax gate, top 6 - beside 2 shared; expanded to half at load, Q8_0 / Q4_K / Q6_K / Q5_0). The reading is the
@@ -472,6 +472,15 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   region by region; PDFs split into pages by hayro (pure Rust, Picture::from_pdf) on
   the server and by a vendored pdf.js on the page. B70: a page (tiles) seen and read at ~600-900 tok/s, written at ~120-145 tok/s;
   tests/api/test-ocr.py (three public transcripts, pictures only) passes on Q8_0 and Q4_K_M.
+  **Unlimited-SVG** (arch `unlimited-svg`, `svg_kind()`) is the same engine writing SVG (`ImageEngine::vectorize`; the
+  image server's `POST /internal_api/svg`, the front door's `image.svg` and `/v1/chat/completions` (an image_url part), the page wfe/svg): from the release's own bf16 safetensors
+  (`src.rs` reads every tensor under its GGUF name), one 2048 view on white (no tiles: 1057 image tokens), "<image> SVG:",
+  greedy or a temperature, no repetition rule, every written token kept (`Cache::ring` None; in half with the silo), up
+  to 30000 tokens; `--opt-weights q8` Q8_0 copies of the routed experts and the head. Its silo
+  (`kernels/image/unlimitedocr/silo`, both models): the router and experts of a written token on the GPU, flash-decoding
+  over a half cache, SAM's big-grid attention as two oneDNN products around a row softmax, a tiled SAM attention for the
+  windows. Checked against the release's code (reference/unlimitedsvg/ref.py): the view exact, the image tokens 3.6e-3,
+  the logits cos 0.999998, 200 greedy tokens the same. docs/ports/unlimited-svg.md.
 - **paddleocr-vl** (`image/paddleocrvl`) - PaddlePaddle's PaddleOCR-VL 1.6: an element reader (text, tables, formulas,
   charts, seals, spotting - each its instruction, `ImageEngine::ocr_prompts` names them for the page). From two BF16
   GGUFs and the original tokenizer.json (ERNIE's SentencePiece-shaped BPE: spaces as "▁", no prefix - nextsycl-tok

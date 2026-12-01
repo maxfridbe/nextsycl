@@ -18,10 +18,13 @@ for the photo, as the model's README advises) with render: true, so the answer c
   thumbnails (layout) and the intersection of their colour histograms (4 x 4 x 4 bins) - at least --min-layout and
   --min-colour (the photo: --min-layout-photo, a photo redrawn in strokes is looser).
 
+Then OpenAI's way (unless --no-chat): POST /v1/chat/completions with the logo as an image_url part, whole (the content an
+SVG that parses, finish_reason stop) and streamed at temperature 0.3 (server-sent chunks to [DONE] that add up to an SVG).
+
     tests/api/test-svg.py                                       # unlimited-svg, :8000
     tests/api/test-svg.py --photo fox.png --only photo,logo
     tests/api/test-svg.py --url http://127.0.0.1:18000 --token e2etok --api door
-    tests/api/test-svg.py --api server --url http://127.0.0.1:18086   # an image server directly (POST /v1/svg)
+    tests/api/test-svg.py --api server --url http://127.0.0.1:18086   # an image server directly (its POST /internal_api/svg)
 
 Needs Python 3.9+ (no packages). Writes into --out: each picture, its SVG, the server's drawing of it, a side-by-side
 sheet (picture | drawing), report.json. Exits 1 when a check fails.
@@ -357,7 +360,58 @@ def svg_of(args, token, png, temperature, name):
         if r.get("error"):
             raise SystemExit(f"image.svg: {r['error']}")
         return r["result"]
-    return post(f"{args.url}/v1/svg", body, token, args.timeout)
+    return post(f"{args.url}/internal_api/svg", body, token, args.timeout)
+
+
+def chat_checks(args, token, failed):
+    """OpenAI's way: POST /v1/chat/completions, the logo as an image_url part - whole, then streamed (SSE) at a
+    temperature; the SVG is the assistant's content, and the streamed pieces add up to an SVG too"""
+    from xml.etree import ElementTree
+    url = "data:image/png;base64," + base64.b64encode(logo()).decode()
+    msg = [{"role": "user", "content": [{"type": "text", "text": "Redraw this as SVG."}, {"type": "image_url", "image_url": {"url": url}}]}]
+    out = {}
+    t0 = time.time()
+    r = post(f"{args.url}/v1/chat/completions", {"model": args.model, "messages": msg, "max_tokens": 4000}, token, args.timeout)
+    content = r["choices"][0]["message"]["content"]
+    (args.out / "chat.svg").write_text(content)
+    try:
+        ElementTree.fromstring(content)
+        parses = True
+    except ElementTree.ParseError:
+        parses = False
+    out["whole"] = {"parses": parses, "finish_reason": r["choices"][0]["finish_reason"], "usage": r.get("usage"), "seconds": round(time.time() - t0, 1)}
+    if not (parses and content.lstrip().startswith("<svg") and r["choices"][0]["finish_reason"] == "stop"):
+        failed.append("chat: the whole answer is not a finished SVG")
+    # streamed, sampled
+    req = urllib.request.Request(f"{args.url}/v1/chat/completions", method="POST",
+                                 data=json.dumps({"model": args.model, "messages": msg, "stream": True, "temperature": 0.3, "seed": 2, "max_tokens": 4000}).encode(),
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    pieces, finish, events, done = [], None, 0, False
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                done = True
+                break
+            ev = json.loads(data)
+            if "error" in ev:
+                failed.append(f"chat stream: {ev['error']}")
+                break
+            events += 1
+            ch = ev["choices"][0]
+            pieces.append(ch["delta"].get("content") or "")
+            finish = ch.get("finish_reason") or finish
+    text = "".join(pieces)
+    (args.out / "chat-stream.svg").write_text(text)
+    out["stream"] = {"events": events, "finish_reason": finish, "chars": len(text), "done": done, "seconds": round(time.time() - t0, 1)}
+    if not (done and events > 10 and "<svg" in text and "</svg>" in text):
+        failed.append("chat: the stream did not carry an SVG to [DONE]")
+    print(f"chat     whole: parses {parses}, {out['whole']['usage']}; stream: {events} chunks, {len(text)} characters, finish {finish}")
+    return out
 
 
 ELEMENTS = re.compile(r"<(path|rect|circle|ellipse|line|polygon|polyline|text)\b")
@@ -367,13 +421,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--token", default="")
-    ap.add_argument("--api", choices=["door", "server"], default="door", help="door: the front door's image.svg; server: an image server's POST /v1/svg")
+    ap.add_argument("--api", choices=["door", "server"], default="door", help="door: the front door's image.svg; server: an image server's own POST /internal_api/svg")
     ap.add_argument("--model", default="unlimited-svg")
     ap.add_argument("--only", default="", help="comma-separated: diagram, logo, chart, photo")
     ap.add_argument("--photo", type=Path, help="the photo (PNG); else --render, else a drawn landscape")
     ap.add_argument("--render", default="", help="an image model id: the photo rendered by the box (image.generate)")
     ap.add_argument("--photo-temp", type=float, default=0.6)
     ap.add_argument("--max-tokens", type=int, default=30000)
+    ap.add_argument("--no-chat", action="store_true", help="skip the OpenAI check (POST /v1/chat/completions, whole and streamed)")
     ap.add_argument("--min-elements", type=int, default=3)
     ap.add_argument("--max-repeats", type=int, default=8)
     ap.add_argument("--min-layout", type=float, default=0.8)
@@ -444,6 +499,8 @@ def main():
         print(f"{name:8s} {w}x{h} T={temp}: {d.get('tokens')} tokens, {n_el} elements, valid {d.get('valid')}, "
               f"layout {layout if layout is None else round(layout, 3)}, colour {colour if colour is None else round(colour, 3)}, "
               f"pp {ns.get('pp_tok_s', 0):.0f} tok/s, tg {ns.get('tok_s', 0):.0f} tok/s, {secs:.1f} s - {'ok' if not bad else 'FAILED ' + ', '.join(bad)}")
+    if not args.no_chat:
+        report["chat"] = chat_checks(args, token, failed)
     (args.out / "report.json").write_text(json.dumps(report, indent=2))
     if failed:
         print("failed: " + "; ".join(failed))

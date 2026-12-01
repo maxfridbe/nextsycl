@@ -835,7 +835,7 @@ impl Home {
                 let t = self.ensure(&id)?;
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/ocr", Some(&body), 3600)
+                relay(&t, "POST", "/internal_api/ocr", Some(&body), 3600)
             }
             ("image", "describe") => {
                 // the describer (a chat model that reads pictures, or the target's own text encoder), the prompt's style
@@ -947,7 +947,7 @@ impl Home {
                 let mut body = b.clone();
                 body["model"] = json!(id);
                 // the long writing (30000 tokens) gets two hours
-                relay(&t, "POST", if svg { "/v1/svg" } else { "/v1/images/vectorize" }, Some(&body), 7200)
+                relay(&t, "POST", if svg { "/internal_api/svg" } else { "/v1/images/vectorize" }, Some(&body), 7200)
             }
             ("image", "remove_background") => {
                 let id = self.remover_for(b, &all)?;
@@ -1536,6 +1536,23 @@ impl Home {
             }
             ("POST", "/v1/chat/completions") => {
                 let model = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v["model"].as_str().map(str::to_string));
+                // a picture-to-SVG model (unlimited-svg): its image server answers OpenAI's chat itself (the picture an
+                // image_url part; "upload:<name>" read in here as a data: URL), streamed or whole
+                if let Some(id) = model.as_deref().filter(|m| all.iter().any(|x| x["id"] == *m && registry::kind_of(x) == "image" && vectorizes(x))) {
+                    let mut body: Value = serde_json::from_slice(&req.body).map_err(|e| (400u16, format!("the body is not JSON: {e}")))?;
+                    for m in body["messages"].as_array_mut().into_iter().flatten() {
+                        for p in m["content"].as_array_mut().into_iter().flatten() {
+                            let up = p["image_url"]["url"].as_str().and_then(|u| u.strip_prefix("upload:")).map(str::to_string);
+                            if let Some(n) = up {
+                                let b64 = self.uploads_in("image.svg", &json!({"image": format!("upload:{n}")}))?.map(|v| v["image"].clone()).unwrap_or_default();
+                                p["image_url"]["url"] = json!(format!("data:application/octet-stream;base64,{}", b64.as_str().unwrap_or("")));
+                            }
+                        }
+                    }
+                    let t = self.ensure(id)?;
+                    let fwd = http::with_body(req, serde_json::to_vec(&body).unwrap_or_default());
+                    return http::forward(s, &t, &fwd).map_err(|e| (502, e));
+                }
                 // a card's model not downloaded is said as such (chat_target refuses or fetches it), not "none enabled"
                 if !model.as_deref().is_some_and(|m| self.not_downloaded(m).is_some()) {
                     need("llm")?;
@@ -1833,7 +1850,7 @@ impl Home {
         };
         paths.insert("/v1/models".into(), json!({"get": {"tags": ["openai"], "summary": "The enabled chat, image and audio models", "responses": {"200": {"description": "OpenAI's list"}}}}));
         if on.contains(&"llm") {
-            paths.insert("/v1/chat/completions".into(), json!({"post": oa("Chat (streams with stream: true; tools)",
+            paths.insert("/v1/chat/completions".into(), json!({"post": oa("Chat (streams with stream: true; tools); a picture-to-SVG model (unlimited-svg): the picture an image_url part of the last user message (a data: URL or upload:<name>), the SVG the answer",
                 json!({"model": ids("llm").first(), "messages": [{"role": "user", "content": "Hello"}], "stream": false}), "llm.chat")}));
         }
         if on.contains(&"image") {

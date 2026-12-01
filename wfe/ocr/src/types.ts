@@ -29,7 +29,7 @@ export interface Gpu {
   temp_vram?: number | null;
 }
 
-/** A reading: what /v1/ocr answers (and /api/history keeps) */
+/** A reading: what POST /internal_api/ocr answers (and /api/history keeps) */
 export interface Reading {
   text: string;
   prompt?: string;

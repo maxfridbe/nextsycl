@@ -26,7 +26,7 @@ export interface Gpu {
   temp_pkg?: number | null;
 }
 
-/** One drawing: what POST /v1/svg answers */
+/** One drawing: what POST /internal_api/svg answers */
 export interface Drawn {
   svg: string;
   closed: boolean;
