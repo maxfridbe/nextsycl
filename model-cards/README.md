@@ -74,7 +74,8 @@ file), and without one stops, saying which terms to accept (`model3d/budget3d-id
 
 Files a request may choose among, too many to download with the model, go under `optional_files` (role -> a file or
 another card's key, as `files`): `pull` registers the ones already in place and skips the rest unless given
-`--optional`; `refresh` keeps the ones an entry has; they do not count in the model's download size. H3's stand-in text
+`--optional`; `refresh` adds the ones in place at their path under a models folder (NS_MODELS, NS_MODEL_DIRS) and
+drops the ones whose file is gone; they do not count in the model's download size. H3's stand-in text
 encoders are so (`video/minimax-h3.yml`: `te-donor-<donor>-<quant>`, `te-key-<donor>-<kind>`, `te-sink`).
 
 A file published as byte ranges of itself (`name.gguf.part01-of-40` ...) lists them under `parts`, in order, each

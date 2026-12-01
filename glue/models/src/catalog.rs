@@ -207,7 +207,7 @@ pub fn search(cfg: &Config, installed: &[Value], text: Option<&str>, kind: Optio
 
 /// The file a path names, through a symbolic link (one to another filesystem, from `pull`): a container sees the
 /// directories it is given, not where a link inside them points
-fn real(p: &Path) -> PathBuf {
+pub(crate) fn real(p: &Path) -> PathBuf {
     if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
         return p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     }
