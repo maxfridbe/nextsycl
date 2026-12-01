@@ -32,9 +32,31 @@ int ns_image_unlimitedocr_silo_moe_gate_up(ns_gpu* g, const void* x, const void*
 int ns_image_unlimitedocr_silo_moe_down(ns_gpu* g, const float* gu, const void* down, int64_t C, int64_t F, const int32_t* ids, const float* ws, int64_t n, float* x);
 
 /* Decode attention of one query over a cache: q f32 [H][D], k / v f32 [N][H D] (row stride C = H D);
- * out f32 [H][D] = softmax(q.k / sqrt(D)) v. Flash-decoding: the keys in chunks of 256 across work-groups (a sub-group a
+ * out f32 [H][D] = softmax(q.k / sqrt(D)) v. Flash-decoding: the keys in chunks of 256 across work-groups (a work-item a
  * key), a combine pass. The shared kernel (nsd_attention_qk) walks every key in one work-group a head. N up to 65536. */
 int ns_image_unlimitedocr_silo_decode_attn(ns_gpu* g, const float* q, const float* k, const float* v, int64_t N, int64_t H, int64_t D, float* out);
+/* The same over a half cache (k, v half [N][H D]): Unlimited-SVG's whole-sequence cache, read every token */
+int ns_image_unlimitedocr_silo_decode_attn_half(ns_gpu* g, const float* q, const void* k, const void* v, int64_t N, int64_t H, int64_t D, float* out);
+/* Rows into a half cache: dst half [rows][ds] (its first cols) = src f32 [rows][ss] */
+int ns_image_unlimitedocr_silo_kv_store(ns_gpu* g, const float* src, int64_t ss, void* dst, int64_t ds, int64_t rows, int64_t cols);
+
+/* Whether the SAM attention below runs these sizes: heads of 64 (D), grid sides up to 256 */
+int ns_image_unlimitedocr_silo_sam_attn_supported(ns_gpu* g, int64_t B, int64_t Gh, int64_t Gw, int64_t heads, int64_t D);
+
+/* SAM's attention with decomposed relative positions (uocr.h's ns_image_uocr_sam_attn, the same arguments): qkv f32
+ * [B][N][3][heads][D], out [B][N][heads][D] = softmax_j(q.k_j / sqrt(D) + q.Rh[qy - ky + Gh - 1] + q.Rw[qx - kx + Gw - 1]) v_j.
+ * Tiled: 64 queries a work-group, the keys through local memory 32 at a time, a running softmax (windows, small grids). */
+int ns_image_unlimitedocr_silo_sam_attn(ns_gpu* g, const float* qkv, int64_t B, int64_t Gh, int64_t Gw, int64_t heads, int64_t D, const float* rh,
+                                        const float* rw, float* out);
+
+/* A big grid's attention as two products (the engine's oneDNN linears) and these between them. sam_rel: the relative
+ * terms rel f32 [B][heads][N][Gh + Gw] = (q . Rh[qy - r + Gh - 1] for r < Gh, q . Rw[qx - (r - Gh) + Gw - 1] after) */
+int ns_image_unlimitedocr_silo_sam_rel(ns_gpu* g, const float* qkv, int64_t B, int64_t Gh, int64_t Gw, int64_t heads, int64_t D, const float* rh,
+                                       const float* rw, float* rel);
+/* Rows of scores s f32 [M][N = Gh Gw] (q . k) in place to softmax(s scale + rel[m][ky] + rel[m][Gh + kx]); rel [M][Gh + Gw] */
+int ns_image_unlimitedocr_silo_sam_softmax_rows(ns_gpu* g, float* s, int64_t M, int64_t N, const float* rel, int64_t Gh, int64_t Gw, float scale);
+/* out f32 [cols][rows] = x [rows][cols] (row stride `stride`) transposed */
+int ns_image_unlimitedocr_silo_transpose(ns_gpu* g, const float* x, int64_t rows, int64_t cols, int64_t stride, float* out);
 
 #ifdef __cplusplus
 }

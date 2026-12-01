@@ -316,6 +316,54 @@ impl Vision {
         Ok((h.fp(), w.fp()))
     }
 
+    /// SAM's attention over a big grid (`ag` x `ag` positions, `gb` of them) as two float32 products a head and a slab of
+    /// queries - S = Q K^T and O = P V on oneDNN - with the silo's row softmax (the relative terms added) between them:
+    /// qkv [gb][ag^2][3][12][64] -> att [gb][ag^2][768]
+    #[allow(clippy::too_many_arguments)]
+    fn big_attention(&self, nsd: &Nsd, sl: &ffi::Silo, qkv: &DevBuf, gb: usize, ag: usize, rh: *const f32, rw: *const f32, att: &DevBuf) -> Result<()> {
+        let k = ffi::api()?;
+        let gpu = &self.gpu;
+        let (n, d, c) = (ag * ag, 64usize, SAM_W);
+        let row = 3 * c;
+        // queries a slab: the scores [slab][n] (16384 x 4096 x 4 = 256 MB at most)
+        let slab = n.min(4096);
+        let rel = DevBuf::f32(gpu, gb * SAM_HEADS * n * 2 * ag)?;
+        let q = DevBuf::f32(gpu, n * d)?;
+        let kk = DevBuf::f32(gpu, n * d)?;
+        let vt = DevBuf::f32(gpu, d * n)?;
+        let s = DevBuf::f32(gpu, slab * n)?;
+        let o = DevBuf::f32(gpu, slab * d)?;
+        let scale = 1.0 / (d as f32).sqrt();
+        // SAFETY: qkv [gb][n][3][12][64], the tables [2 ag - 1][64], rel [gb][12][n][2 ag].
+        ffi::check(unsafe { (sl.sam_rel)(gpu.raw(), qkv.fp(), gb as i64, ag as i64, ag as i64, SAM_HEADS as i64, d as i64, rh, rw, rel.fp()) }, "sam rel")?;
+        for b in 0..gb {
+            for hd in 0..SAM_HEADS {
+                let base = qkv.fp().wrapping_add(b * n * row + hd * d);
+                // SAFETY: the head's q and k rows [n][64] out of qkv (row stride 3 x 768), v transposed [64][n].
+                unsafe {
+                    ffi::check((k.copy_rows)(gpu.raw(), base, row as i64, q.fp(), d as i64, n as i64, d as i64), "sam q")?;
+                    ffi::check((k.copy_rows)(gpu.raw(), base.wrapping_add(c), row as i64, kk.fp(), d as i64, n as i64, d as i64), "sam k")?;
+                    ffi::check((sl.transpose)(gpu.raw(), base.wrapping_add(2 * c), n as i64, d as i64, row as i64, vt.fp()), "sam v")?;
+                }
+                let mut m0 = 0;
+                while m0 < n {
+                    let mm = slab.min(n - m0);
+                    nsd.linear(at(&q, m0 * d), Dt::F32, mm, d, kk.ptr(), n, none(), s.ptr(), Dt::F32)?;
+                    let relq = rel.fp().wrapping_add(((b * SAM_HEADS + hd) * n + m0) * 2 * ag);
+                    // SAFETY: s [mm][n], its rows' relative terms [mm][2 ag].
+                    ffi::check(unsafe { (sl.sam_softmax_rows)(gpu.raw(), s.fp(), mm as i64, n as i64, relq, ag as i64, ag as i64, scale) }, "sam softmax")?;
+                    nsd.linear(s.ptr(), Dt::F32, mm, n, vt.ptr(), d, none(), o.ptr(), Dt::F32)?;
+                    // SAFETY: o [mm][64] into att's rows at the head's columns (row stride 768).
+                    ffi::check(unsafe { (k.copy_rows)(gpu.raw(), o.fp(), d as i64, att.fp().wrapping_add((b * n + m0) * c + hd * d), c as i64, mm as i64, d as i64) },
+                               "sam out")?;
+                    m0 += mm;
+                }
+            }
+        }
+        // the temporaries go when this returns: their work first (sycl::free does not wait for queued work)
+        nsd.wait()
+    }
+
     /// Views of one side - `planes` [B][3][S][S] - to their tokens [B][(S / 64)^2][1280]; `tap` sees the stages
     /// (sam_layer_out-L [B][G][G][768], sam_output [B][g][g][1024], layer_out-L [B][1 + g^2][1024], dsocr_output)
     pub fn see(&self, nsd: &Nsd, planes: &[f32], b: usize, side: usize, tap: &mut dyn FnMut(&str, &DevBuf) -> Result<()>) -> Result<DevBuf> {
@@ -362,10 +410,25 @@ impl Vision {
             };
             nsd.linear(src.ptr(), Dt::F32, rows, SAM_W, blk.qkv.ptr(), 3 * SAM_W, blk.qkv_b.ptr(), qkv.ptr(), Dt::F32)?;
             let (rh, rw) = self.rel(blk, ag)?;
-            // a grid past 64 x 64 (Unlimited-SVG's 2048 view: 128 x 128) needs the online-softmax kernel
-            let attn = if ag * ag > 4096 { k.sam_attn_big } else { k.sam_attn };
-            // SAFETY: qkv [gb][ag^2][3][12][64], the tables [2 ag - 1][64], att [gb][ag^2][768].
-            ffi::check(unsafe { attn(gpu.raw(), qkv.fp(), gb as i64, ag as i64, ag as i64, SAM_HEADS as i64, 64, rh, rw, att.fp()) }, "sam attention")?;
+            // the silo's tiled attention when it runs these sizes; else a grid past 64 x 64 (Unlimited-SVG's 2048 view:
+            // 128 x 128) needs the online-softmax kernel
+            let sl = ffi::silo()?.filter(|sl| {
+                // SAFETY: a plain query of the silo's sizes.
+                unsafe { (sl.sam_attn_supported)(gpu.raw(), gb as i64, ag as i64, ag as i64, SAM_HEADS as i64, 64) == 1 }
+            });
+            match sl {
+                // a big grid (Unlimited-SVG's 128 x 128): two float32 products on oneDNN, the silo's row softmax between
+                Some(sl) if ag * ag > 4096 => self.big_attention(nsd, sl, &qkv, gb, ag, rh, rw, &att)?,
+                _ => {
+                    let attn = match sl {
+                        Some(sl) => sl.sam_attn,
+                        None if ag * ag > 4096 => k.sam_attn_big,
+                        None => k.sam_attn,
+                    };
+                    // SAFETY: qkv [gb][ag^2][3][12][64], the tables [2 ag - 1][64], att [gb][ag^2][768].
+                    ffi::check(unsafe { attn(gpu.raw(), qkv.fp(), gb as i64, ag as i64, ag as i64, SAM_HEADS as i64, 64, rh, rw, att.fp()) }, "sam attention")?;
+                }
+            }
             nsd.linear(att.ptr(), Dt::F32, rows, SAM_W, blk.out.ptr(), SAM_W, blk.out_b.ptr(), o.ptr(), Dt::F32)?;
             if blk.global {
                 nsd.gate_add(x.ptr(), Dt::F32, b * n, SAM_W, o.ptr(), Dt::F32, none(), none())?;

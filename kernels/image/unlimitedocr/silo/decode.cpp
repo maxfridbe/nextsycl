@@ -40,6 +40,79 @@ State& state(ns_gpu* g) {
 }
 }  // namespace
 
+template <typename T>
+int decode_attn_t(ns_gpu* g, const float* q, const T* k, const T* v, int64_t N, int64_t H, int64_t D, float* out) {
+    if (D != HD || N < 1 || N > MAXN || H < 1 || H > MAXH) return ns_fail("ns_image_unlimitedocr_silo_decode_attn: heads of 128, up to 64 heads, 65536 keys");
+    std::lock_guard<std::mutex> lock(mu);
+    float* part = state(g).part;
+    const int64_t nc = (N + CH - 1) / CH, C = H * D;
+    const float scale = 1.0f / sycl::sqrt((float) D);
+    g->q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> ql(sycl::range<1>(HD), h);
+        sycl::local_accessor<float, 1> sl(sycl::range<1>(CH), h);
+        sycl::local_accessor<float, 1> red(sycl::range<1>(4 * HD), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (H * nc * WG)), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const int64_t gi = it.get_group(0), c = gi % nc, hh = gi / nc;
+            const int t = (int) it.get_local_id(0);
+            if (t < HD) ql[t] = q[hh * HD + t];
+            sycl::group_barrier(it.get_group());
+            // the chunk's scores: a work-item a key, its 128 values read as 16 vectors of 8 (the query from local memory, the
+            // same address for every work-item); no reduction a key
+            const int64_t jt = c * CH + t;
+            float s = -INFINITY;
+            if (jt < N) {
+                const T* kr = k + jt * C + hh * HD;
+                float d = 0.0f;
+                for (int i = 0; i < HD; i += 8) {
+                    const sycl::vec<T, 8> a = *reinterpret_cast<const sycl::vec<T, 8>*>(kr + i);
+                    for (int u = 0; u < 8; ++u) d += (float) a[u] * ql[i + u];
+                }
+                s = d * scale;
+            }
+            const float m = sycl::reduce_over_group(it.get_group(), s, sycl::maximum<float>());
+            const float p = jt < N ? sycl::exp(s - m) : 0.0f;
+            sl[t] = p;
+            const float l = sycl::reduce_over_group(it.get_group(), p, sycl::plus<float>());
+            sycl::group_barrier(it.get_group());
+            // the weighted values: a work-item two features of every fourth key (a key's row read whole by 64 work-items)
+            const int dp = t % (HD / 2), kq = t / (HD / 2);
+            const int64_t lim = sycl::min((int64_t) CH, N - c * CH);
+            float a0 = 0.0f, a1 = 0.0f;
+            for (int64_t jl = kq; jl < lim; jl += WG / (HD / 2)) {
+                const sycl::vec<T, 2> vv = *reinterpret_cast<const sycl::vec<T, 2>*>(v + (c * CH + jl) * C + hh * HD + 2 * dp);
+                a0 += sl[jl] * (float) vv[0];
+                a1 += sl[jl] * (float) vv[1];
+            }
+            red[kq * HD + 2 * dp] = a0;
+            red[kq * HD + 2 * dp + 1] = a1;
+            sycl::group_barrier(it.get_group());
+            float* pp = part + (hh * nc + c) * (2 + HD);
+            if (t < HD) pp[2 + t] = red[t] + red[HD + t] + red[2 * HD + t] + red[3 * HD + t];
+            if (t == 0) {
+                pp[0] = m;
+                pp[1] = l;
+            }
+        });
+    });
+    // each head's chunks combined with the usual max-rescaling
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (H * HD)), sycl::range<1>(HD)), [=](sycl::nd_item<1> it) {
+        const int64_t hh = it.get_group(0);
+        const int d = (int) it.get_local_id(0);
+        const float* base = part + hh * nc * (2 + HD);
+        float M = -INFINITY;
+        for (int64_t c = 0; c < nc; ++c) M = sycl::fmax(M, base[c * (2 + HD)]);
+        float L = 0.0f, acc = 0.0f;
+        for (int64_t c = 0; c < nc; ++c) {
+            const float f = sycl::exp(base[c * (2 + HD)] - M);
+            L += base[c * (2 + HD) + 1] * f;
+            acc += base[c * (2 + HD) + 2 + d] * f;
+        }
+        out[hh * HD + d] = acc / L;
+    });
+    return 0;
+}
+
+
 extern "C" {
 
 int ns_image_unlimitedocr_silo_decode_supported(ns_gpu*, int64_t C, int64_t E, int64_t K, int64_t F, int64_t D) {
@@ -140,73 +213,25 @@ int ns_image_unlimitedocr_silo_moe_down(ns_gpu* g, const float* gu, const void* 
 
 int ns_image_unlimitedocr_silo_decode_attn(ns_gpu* g, const float* q, const float* k, const float* v, int64_t N, int64_t H, int64_t D, float* out) {
     NS_TRY
-    if (D != HD || N < 1 || N > MAXN || H < 1 || H > MAXH) return ns_fail("ns_image_unlimitedocr_silo_decode_attn: heads of 128, up to 64 heads, 65536 keys");
-    std::lock_guard<std::mutex> lock(mu);
-    float* part = state(g).part;
-    const int64_t nc = (N + CH - 1) / CH, C = H * D;
-    const float scale = 1.0f / sycl::sqrt((float) D);
-    g->q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> ql(sycl::range<1>(HD), h);
-        sycl::local_accessor<float, 1> sl(sycl::range<1>(CH), h);
-        sycl::local_accessor<float, 1> red(sycl::range<1>(WG), h);
-        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (H * nc * WG)), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-            const int64_t gi = it.get_group(0), c = gi % nc, hh = gi / nc;
-            const int t = (int) it.get_local_id(0);
-            const auto sg = it.get_sub_group();
-            const int sgi = (int) sg.get_group_linear_id(), lane = (int) sg.get_local_linear_id();
-            if (t < HD) ql[t] = q[hh * HD + t];
-            sycl::group_barrier(it.get_group());
-            // the chunk's scores: a sub-group a key, each lane 8 of its 128 values
-            for (int jl = sgi; jl < CH; jl += WG / SG) {
-                const int64_t j = c * CH + jl;
-                float s = -INFINITY;
-                if (j < N) {
-                    const float* kr = k + j * C + hh * HD + lane * 8;
-                    const sycl::vec<float, 4> a0 = *reinterpret_cast<const sycl::vec<float, 4>*>(kr);
-                    const sycl::vec<float, 4> a1 = *reinterpret_cast<const sycl::vec<float, 4>*>(kr + 4);
-                    float d = 0.0f;
-                    for (int i = 0; i < 4; ++i) d += a0[i] * ql[lane * 8 + i] + a1[i] * ql[lane * 8 + 4 + i];
-                    s = sycl::reduce_over_group(sg, d, sycl::plus<float>()) * scale;
-                }
-                if (lane == 0) sl[jl] = s;
-            }
-            sycl::group_barrier(it.get_group());
-            const float m = sycl::reduce_over_group(it.get_group(), sl[t], sycl::maximum<float>());
-            const float p = (c * CH + t < N) ? sycl::exp(sl[t] - m) : 0.0f;
-            sycl::group_barrier(it.get_group());
-            sl[t] = p;
-            const float l = sycl::reduce_over_group(it.get_group(), p, sycl::plus<float>());
-            sycl::group_barrier(it.get_group());
-            // the weighted values: a work-item a feature, the chunk's keys in two halves
-            const int d = t % HD, half_ = t / HD;
-            const int64_t lim = sycl::min((int64_t) CH, N - c * CH);
-            float acc = 0.0f;
-            for (int64_t jl = half_; jl < lim; jl += WG / HD) acc += sl[jl] * v[(c * CH + jl) * C + hh * HD + d];
-            red[t] = acc;
-            sycl::group_barrier(it.get_group());
-            float* pp = part + (hh * nc + c) * (2 + HD);
-            if (t < HD) pp[2 + t] = red[t] + red[t + HD];
-            if (t == 0) {
-                pp[0] = m;
-                pp[1] = l;
-            }
+    return decode_attn_t<float>(g, q, k, v, N, H, D, out);
+    NS_CATCH
+}
+
+int ns_image_unlimitedocr_silo_decode_attn_half(ns_gpu* g, const float* q, const void* k, const void* v, int64_t N, int64_t H, int64_t D, float* out) {
+    NS_TRY
+    return decode_attn_t<half>(g, q, static_cast<const half*>(k), static_cast<const half*>(v), N, H, D, out);
+    NS_CATCH
+}
+
+int ns_image_unlimitedocr_silo_kv_store(ns_gpu* g, const float* src, int64_t ss, void* dst, int64_t ds, int64_t rows, int64_t cols) {
+    NS_TRY
+    if (rows < 0 || cols < 0 || ss < cols || ds < cols) return ns_fail("ns_image_unlimitedocr_silo_kv_store: strides at least the row");
+    half* o = static_cast<half*>(dst);
+    if (rows * cols > 0)
+        g->q.parallel_for(sycl::range<1>((size_t) (rows * cols)), [=](sycl::id<1> id) {
+            const int64_t r = id[0] / cols, c = id[0] % cols;
+            o[r * ds + c] = (half) src[r * ss + c];
         });
-    });
-    // each head's chunks combined with the usual max-rescaling
-    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (H * HD)), sycl::range<1>(HD)), [=](sycl::nd_item<1> it) {
-        const int64_t hh = it.get_group(0);
-        const int d = (int) it.get_local_id(0);
-        const float* base = part + hh * nc * (2 + HD);
-        float M = -INFINITY;
-        for (int64_t c = 0; c < nc; ++c) M = sycl::fmax(M, base[c * (2 + HD)]);
-        float L = 0.0f, acc = 0.0f;
-        for (int64_t c = 0; c < nc; ++c) {
-            const float f = sycl::exp(base[c * (2 + HD)] - M);
-            L += base[c * (2 + HD) + 1] * f;
-            acc += base[c * (2 + HD) + 2 + d] * f;
-        }
-        out[hh * HD + d] = acc / L;
-    });
     return 0;
     NS_CATCH
 }

@@ -71,6 +71,27 @@ pub struct Decoder {
     pub loaded_bytes: u64,
     /// the silo's writing step, when it is built and runs this geometry (None: NS_SILO=0, no file: the shared path)
     silo: Option<&'static ffi::Silo>,
+    /// a written token's buffers, kept from one token to the next
+    step: std::sync::Mutex<Option<Bufs>>,
+}
+
+/// A pass's working buffers for `t` rows
+struct Bufs {
+    cs: DevBuf,
+    h: DevBuf,
+    hh: DevBuf,
+    qkv: DevBuf,
+    att: DevBuf,
+    o: DevBuf,
+    wide: DevBuf,
+    act: DevBuf,
+    /// the activations in half (swiglu's), the gathered rows, the router's scores and choice: made once a pass, so no
+    /// buffer goes while work on it is queued (sycl::free does not wait) and nothing waits inside the layers
+    ah: DevBuf,
+    gx: DevBuf,
+    scores: DevBuf,
+    ids: DevBuf,
+    wts: DevBuf,
 }
 
 /// A reading's caches: per layer K and V [prompt + RING (or + the most written)][n_embd] float32
@@ -84,6 +105,8 @@ pub struct Cache {
     pub ring: Option<usize>,
     /// slots the cache holds
     pub cap: usize,
+    /// K and V stored as half (the silo's, for a whole-sequence cache), else float32
+    pub half: bool,
 }
 
 impl Cache {
@@ -231,7 +254,8 @@ impl Decoder {
                 unsafe { (sl.decode_supported)(gpu.raw(), n_embd as i64, g.experts as i64, g.used as i64, ff as i64, g.head as i64) == 1 }
             })
         });
-        let d = Decoder { gpu: gpu.clone(), embd_ty: et.ty, embd, layers, out_norm: f32buf("output_norm.weight")?, head, g, loaded_bytes: loaded, silo };
+        let d = Decoder { gpu: gpu.clone(), embd_ty: et.ty, embd, layers, out_norm: f32buf("output_norm.weight")?, head, g, loaded_bytes: loaded, silo,
+                          step: std::sync::Mutex::new(None) };
         log(format!("unlimitedocr decoder: {} layers of {} ({} experts, {} used, {} shared), expanded to half on {} in {:.1} s; writing step: {}", d.g.layers,
                     d.g.n_embd, d.g.experts, d.g.used, d.g.shared, gpu.name, t0.elapsed().as_secs_f64(),
                     if d.silo.is_some() { "the silo's (routing and experts on the GPU, flash-decoding)" } else { "the shared kernels (routing on the host)" }));
@@ -247,13 +271,17 @@ impl Decoder {
     pub fn cache_with(&self, prompt: usize, ring: Option<usize>, most: usize) -> Result<Cache> {
         let slots = prompt + ring.unwrap_or(most);
         let cap = slots * self.g.n_embd;
+        // a whole-sequence cache on the silo is kept in half: the decode attention reads it all every token (30000 keys:
+        // 3.7 GB in float32 a token), half the bytes; a ring stays float32 (Unlimited-OCR's cache as it was)
+        let half = ring.is_none() && self.silo.is_some();
+        let size = if half { 2 } else { 4 };
         let mut k = Vec::with_capacity(self.g.layers);
         let mut v = Vec::with_capacity(self.g.layers);
         for _ in 0..self.g.layers {
-            k.push(DevBuf::f32(&self.gpu, cap)?);
-            v.push(DevBuf::f32(&self.gpu, cap)?);
+            k.push(DevBuf::new(&self.gpu, cap * size)?);
+            v.push(DevBuf::new(&self.gpu, cap * size)?);
         }
-        Ok(Cache { k, v, prompt, written: 0, ring, cap: slots })
+        Ok(Cache { k, v, prompt, written: 0, ring, cap: slots, half })
     }
 
     /// The tokens' embeddings [n][n_embd]
@@ -268,6 +296,27 @@ impl Decoder {
             nsd.dequant(self.embd.view(*t as usize * rb, rb)?.ptr(), qcode(self.embd_ty)?, e, x.view(i * e * 4, e * 4)?.ptr(), Dt::F32)?;
         }
         Ok(x)
+    }
+
+    /// A pass's buffers for `t` rows
+    fn bufs(&self, t: usize) -> Result<Bufs> {
+        let (gpu, g, e) = (&self.gpu, &self.g, self.g.n_embd);
+        let ff = g.n_ff.max(g.n_ff_exp * g.shared);
+        Ok(Bufs {
+            cs: DevBuf::f32(gpu, t * g.head)?,
+            h: DevBuf::f32(gpu, t * e)?,
+            hh: DevBuf::new(gpu, t * g.n_ff.max(2 * g.n_ff_exp * g.shared).max(e) * 2)?,
+            qkv: DevBuf::f32(gpu, t * 3 * e)?,
+            att: DevBuf::f32(gpu, t * e)?,
+            o: DevBuf::f32(gpu, t * e)?,
+            wide: DevBuf::f32(gpu, t * 2 * ff.max(g.n_ff_exp * g.used))?,
+            act: DevBuf::f32(gpu, t * ff)?,
+            ah: DevBuf::new(gpu, t * ff * 2)?,
+            gx: DevBuf::f32(gpu, t * e)?,
+            scores: DevBuf::f32(gpu, t * g.experts)?,
+            ids: DevBuf::new(gpu, g.used.max(1) * 4)?,
+            wts: DevBuf::f32(gpu, g.used.max(1))?,
+        })
     }
 
     fn to_half(&self, x: &DevBuf, n: usize, out: &DevBuf) -> Result<()> {
@@ -301,21 +350,23 @@ impl Decoder {
                 cs[r * hd + 2 * i + 1] = a.sin() as f32;
             }
         }
-        let cs = DevBuf::from_f32(gpu, &cs)?;
-        let h = DevBuf::f32(gpu, t * e)?;
-        let hh = DevBuf::new(gpu, t * g.n_ff.max(2 * g.n_ff_exp * g.shared).max(e) * 2)?;
-        let qkv = DevBuf::f32(gpu, t * 3 * e)?;
-        let att = DevBuf::f32(gpu, t * e)?;
-        let o = DevBuf::f32(gpu, t * e)?;
-        let wide = DevBuf::f32(gpu, t * 2 * g.n_ff.max(g.n_ff_exp * g.shared).max(g.n_ff_exp * g.used))?;
-        let act = DevBuf::f32(gpu, t * g.n_ff.max(g.n_ff_exp * g.shared))?;
-        // the activations in half (swiglu's), the gathered rows, the router's scores and choice: made once a pass, so no
-        // buffer goes while work on it is queued (sycl::free does not wait) and nothing waits inside the layers
-        let ah = DevBuf::new(gpu, t * g.n_ff.max(g.n_ff_exp * g.shared) * 2)?;
-        let gx = DevBuf::f32(gpu, t * e)?;
-        let scores = DevBuf::f32(gpu, t * g.experts)?;
-        let ids = DevBuf::new(gpu, g.used.max(1) * 4)?;
-        let wts = DevBuf::f32(gpu, g.used.max(1))?;
+        // the pass's buffers: a written token's kept from one token to the next (made once: 15 allocations a token
+        // otherwise), the prompt's made for it
+        let mut kept;
+        let made;
+        let b: &Bufs = if t == 1 {
+            kept = self.step.lock().unwrap();
+            if kept.is_none() {
+                *kept = Some(self.bufs(1)?);
+            }
+            kept.as_ref().unwrap()
+        } else {
+            made = self.bufs(t)?;
+            &made
+        };
+        b.cs.write(0, &cs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let (cs, h, hh, qkv, att, o, wide, act) = (&b.cs, &b.h, &b.hh, &b.qkv, &b.att, &b.o, &b.wide, &b.act);
+        let (ah, gx, scores, ids, wts) = (&b.ah, &b.gx, &b.scores, &b.ids, &b.wts);
         // a written token on the silo: the router and experts on the GPU, flash-decoding attention
         let sl = if prompt { None } else { self.silo };
         let none_rows = none();
@@ -324,32 +375,52 @@ impl Decoder {
                 tap("inp_embd", x)?;
             }
             nsd.rms_norm_mod(x.ptr(), Dt::F32, t, e, ly.attn_norm.ptr(), g.eps, none_rows, none(), none(), h.ptr(), Dt::F32)?;
-            tap(&format!("attn_norm-{l}"), &h)?;
-            self.to_half(&h, t * e, &hh)?;
+            tap(&format!("attn_norm-{l}"), h)?;
+            self.to_half(h, t * e, hh)?;
             nsd.linear(hh.ptr(), Dt::F16, t, e, ly.qkv.ptr(), 3 * e, none(), qkv.ptr(), Dt::F32)?;
-            tap(&format!("qkv-{l}"), &qkv)?;
+            tap(&format!("qkv-{l}"), qkv)?;
             nsd.rope(qkv.ptr(), Dt::F32, t, g.heads, hd, 3 * e, cs.ptr(), hd)?;
             nsd.rope(qkv.fp().wrapping_add(e).cast(), Dt::F32, t, g.heads, hd, 3 * e, cs.ptr(), hd)?;
-            // SAFETY: the rows' k and v into their cache slots (row stride n_embd).
-            unsafe {
-                ffi::check((k.copy_rows)(gpu.raw(), qkv.fp().add(e), 3 * e as i64, c.k[l].fp().add(slot * e), e as i64, t as i64, e as i64), "k cache")?;
-                ffi::check((k.copy_rows)(gpu.raw(), qkv.fp().add(2 * e), 3 * e as i64, c.v[l].fp().add(slot * e), e as i64, t as i64, e as i64), "v cache")?;
+            match (c.half, self.silo) {
+                // a half cache (the silo's): the rows stored as half
+                (true, Some(s)) => {
+                    let hk = c.k[l].ptr().wrapping_byte_add(slot * e * 2);
+                    let hv = c.v[l].ptr().wrapping_byte_add(slot * e * 2);
+                    // SAFETY: the rows' k and v [t][n_embd] (stride 3 n_embd) into their half cache slots.
+                    unsafe {
+                        ffi::check((s.kv_store)(gpu.raw(), qkv.fp().add(e), 3 * e as i64, hk, e as i64, t as i64, e as i64), "k cache")?;
+                        ffi::check((s.kv_store)(gpu.raw(), qkv.fp().add(2 * e), 3 * e as i64, hv, e as i64, t as i64, e as i64), "v cache")?;
+                    }
+                }
+                // SAFETY: the rows' k and v into their cache slots (row stride n_embd).
+                _ => unsafe {
+                    ffi::check((k.copy_rows)(gpu.raw(), qkv.fp().add(e), 3 * e as i64, c.k[l].fp().add(slot * e), e as i64, t as i64, e as i64), "k cache")?;
+                    ffi::check((k.copy_rows)(gpu.raw(), qkv.fp().add(2 * e), 3 * e as i64, c.v[l].fp().add(slot * e), e as i64, t as i64, e as i64), "v cache")?;
+                },
             }
-            if prompt {
+            if prompt && c.half {
+                // the prompt's own rows (the same values the half cache keeps, unrounded)
+                nsd.attention_causal(qkv.ptr(), qkv.fp().wrapping_add(e).cast(), qkv.fp().wrapping_add(2 * e).cast(), Dt::F32, t, g.heads, g.heads, hd, 3 * e, 3 * e,
+                                     att.ptr())?;
+            } else if prompt {
                 nsd.attention_causal(qkv.ptr(), c.k[l].ptr(), c.v[l].ptr(), Dt::F32, t, g.heads, g.heads, hd, 3 * e, e, att.ptr())?;
+            } else if let (Some(sl), true) = (sl, c.half) {
+                // SAFETY: the row's query [heads][head] (roped), the half caches [keys][n_embd], att [n_embd].
+                ffi::check(unsafe { (sl.decode_attn_half)(gpu.raw(), qkv.fp(), c.k[l].ptr(), c.v[l].ptr(), keys as i64, g.heads as i64, hd as i64, att.fp()) },
+                           "decode attention")?;
             } else if let Some(sl) = sl {
                 // SAFETY: the row's query [heads][head] (roped), the caches [keys][n_embd], att [n_embd].
                 ffi::check(unsafe { (sl.decode_attn)(gpu.raw(), qkv.fp(), c.k[l].fp(), c.v[l].fp(), keys as i64, g.heads as i64, hd as i64, att.fp()) }, "decode attention")?;
             } else {
                 nsd.attention_qk(qkv.ptr(), 1, 3 * e, c.k[l].ptr(), c.v[l].ptr(), keys, e, Dt::F32, g.heads, hd, att.ptr(), Dt::F32)?;
             }
-            self.to_half(&att, t * e, &hh)?;
+            self.to_half(att, t * e, hh)?;
             nsd.linear(hh.ptr(), Dt::F16, t, e, ly.o.ptr(), e, none(), o.ptr(), Dt::F32)?;
-            tap(&format!("attn_out-{l}"), &o)?;
+            tap(&format!("attn_out-{l}"), o)?;
             nsd.gate_add(x.ptr(), Dt::F32, t, e, o.ptr(), Dt::F32, none(), none())?;
             tap(&format!("ffn_inp-{l}"), x)?;
             nsd.rms_norm_mod(x.ptr(), Dt::F32, t, e, ly.ffn_norm.ptr(), g.eps, none_rows, none(), none(), h.ptr(), Dt::F32)?;
-            self.to_half(&h, t * e, &hh)?;
+            self.to_half(h, t * e, hh)?;
             if let Some(sl) = sl {
                 // one written token, every product on the GPU: (gate | up) then down weighted into x
                 let ffn = |w_gu: &DevBuf, w_down: &DevBuf, ff: usize, ids: *const i32, ws: *const f32, n: usize| -> Result<()> {
@@ -374,12 +445,12 @@ impl Decoder {
             }
             match &ly.ffn {
                 Ffn::Dense { gu, down } => {
-                    self.swiglu(nsd, &hh, t, gu, down, g.n_ff, &wide, &act, &ah, &o)?;
+                    self.swiglu(nsd, hh, t, gu, down, g.n_ff, wide, act, ah, o)?;
                     nsd.gate_add(x.ptr(), Dt::F32, t, e, o.ptr(), Dt::F32, none(), none())?;
                 }
                 Ffn::Moe { router, gu, down, sgu, sdown } => {
                     // the shared experts, then each routed expert over its rows, weighted into the residual
-                    self.swiglu(nsd, &hh, t, sgu, sdown, g.n_ff_exp * g.shared, &wide, &act, &ah, &o)?;
+                    self.swiglu(nsd, hh, t, sgu, sdown, g.n_ff_exp * g.shared, wide, act, ah, o)?;
                     nsd.gate_add(x.ptr(), Dt::F32, t, e, o.ptr(), Dt::F32, none(), none())?;
                     nsd.linear(h.ptr(), Dt::F32, t, e, router.ptr(), g.experts, none(), scores.ptr(), Dt::F32)?;
                     nsd.wait()?;
@@ -420,11 +491,11 @@ impl Decoder {
                         let wb = w_all.view(at[xi] * 4, m * 4)?;
                         // SAFETY: m of the normed rows gathered [m][n_embd].
                         ffi::check(unsafe { (k.gather)(gpu.raw(), h.fp(), e as i64, idx.ptr().cast(), m as i64, gx.fp()) }, "gather")?;
-                        self.to_half(&gx, m * e, &hh)?;
+                        self.to_half(gx, m * e, hh)?;
                         let (ffe, w2) = (g.n_ff_exp, 2 * g.n_ff_exp * e);
                         let guv = gu.view(xi * w2 * 2, w2 * 2)?;
                         let dv = down.view(xi * e * ffe * 2, e * ffe * 2)?;
-                        self.swiglu(nsd, &hh, m, &guv, &dv, ffe, &wide, &act, &ah, &o)?;
+                        self.swiglu(nsd, hh, m, &guv, &dv, ffe, wide, act, ah, o)?;
                         // SAFETY: o [m][n_embd] weighted into x's rows.
                         ffi::check(unsafe { (k.scatter_add)(gpu.raw(), x.fp(), e as i64, o.fp(), idx.ptr().cast(), wb.fp(), m as i64) }, "scatter")?;
                     }
@@ -438,7 +509,7 @@ impl Decoder {
         let last = x.view((t - 1) * e * 4, e * 4)?;
         nsd.rms_norm_mod(last.ptr(), Dt::F32, 1, e, self.out_norm.ptr(), g.eps, none_rows, none(), none(), h.ptr(), Dt::F32)?;
         tap("result_norm", &h.view(0, e * 4)?)?;
-        self.to_half(&h, e, &hh)?;
+        self.to_half(h, e, hh)?;
         let logits = DevBuf::f32(gpu, g.vocab)?;
         nsd.linear(hh.ptr(), Dt::F16, 1, e, self.head.ptr(), g.vocab, none(), logits.ptr(), Dt::F32)?;
         nsd.wait()?;

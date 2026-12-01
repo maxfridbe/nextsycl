@@ -519,6 +519,18 @@ fn svg_cmd(input: &str, files: &ModelFiles, args: &[String]) -> Result<(), Strin
             eprintln!("bench: the picture seen ({} rows) in {:.3} s{}", ids.len(), t.elapsed().as_secs_f64(), if i == 0 { " (first)" } else { "" });
             drop(x);
         }
+        // the tower's stages, the queue drained after each
+        let view = nextsycl_image_unlimitedocr::prep::svg_view(&req.picture);
+        let mut last = std::time::Instant::now();
+        let mut stages: Vec<String> = Vec::new();
+        let side = view.side as usize;
+        let _ = e.vision.see(&e.nsd, &view.planes, 1, side, &mut |name, _| {
+            e.nsd.wait()?;
+            stages.push(format!("{name} {:.0} ms", last.elapsed().as_secs_f64() * 1000.0));
+            last = std::time::Instant::now();
+            Ok(())
+        }).map_err(|e| e.0)?;
+        eprintln!("bench: the tower's stages: {}", stages.join(", "));
     }
     let out = e.draw_timed(&req, &mut |piece| {
         if stream {

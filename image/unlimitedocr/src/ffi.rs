@@ -81,6 +81,20 @@ pub struct Silo {
     pub moe_down: unsafe extern "C" fn(G, F, *const c_void, i64, i64, *const i32, F, i64, FM) -> c_int,
     /// (gpu, q, k, v, N, H, D, out)
     pub decode_attn: unsafe extern "C" fn(G, F, F, F, i64, i64, i64, FM) -> c_int,
+    /// the same over a half cache: (gpu, q, k half, v half, N, H, D, out)
+    pub decode_attn_half: unsafe extern "C" fn(G, F, *const c_void, *const c_void, i64, i64, i64, FM) -> c_int,
+    /// rows of float32 into a half cache: (gpu, src, src stride, dst half, dst stride, rows, cols)
+    pub kv_store: unsafe extern "C" fn(G, F, i64, *mut c_void, i64, i64, i64) -> c_int,
+    /// (gpu, B, Gh, Gw, heads, D): 1 when the silo's SAM attention runs these sizes
+    pub sam_attn_supported: unsafe extern "C" fn(G, i64, i64, i64, i64, i64) -> c_int,
+    /// uocr.h's sam_attn, tiled (the same arguments)
+    pub sam_attn: unsafe extern "C" fn(G, F, i64, i64, i64, i64, i64, F, F, FM) -> c_int,
+    /// (gpu, qkv, B, Gh, Gw, heads, D, rh, rw, rel)
+    pub sam_rel: unsafe extern "C" fn(G, F, i64, i64, i64, i64, i64, F, F, FM) -> c_int,
+    /// (gpu, s, M, N, rel, Gh, Gw, scale)
+    pub sam_softmax_rows: unsafe extern "C" fn(G, FM, i64, i64, F, i64, i64, f32) -> c_int,
+    /// (gpu, x, rows, cols, stride, out)
+    pub transpose: unsafe extern "C" fn(G, F, i64, i64, i64, FM) -> c_int,
 }
 
 // SAFETY: function pointers into a library that stays loaded for the process.
@@ -111,6 +125,13 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             moe_gate_up: sym!("ns_image_unlimitedocr_silo_moe_gate_up"),
             moe_down: sym!("ns_image_unlimitedocr_silo_moe_down"),
             decode_attn: sym!("ns_image_unlimitedocr_silo_decode_attn"),
+            decode_attn_half: sym!("ns_image_unlimitedocr_silo_decode_attn_half"),
+            kv_store: sym!("ns_image_unlimitedocr_silo_kv_store"),
+            sam_attn_supported: sym!("ns_image_unlimitedocr_silo_sam_attn_supported"),
+            sam_attn: sym!("ns_image_unlimitedocr_silo_sam_attn"),
+            sam_rel: sym!("ns_image_unlimitedocr_silo_sam_rel"),
+            sam_softmax_rows: sym!("ns_image_unlimitedocr_silo_sam_softmax_rows"),
+            transpose: sym!("ns_image_unlimitedocr_silo_transpose"),
         }))
     })
     .as_ref()
