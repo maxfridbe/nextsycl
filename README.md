@@ -56,6 +56,7 @@ for a chat model. Measured speeds: tg (token generation, decode) / pp (prompt pr
 | `p-h3-image` (also `-q8`, `-lora`) | **P-H3-Image** text to image at 8 MP and edits with up to 8 pictures (MiniMax H3's denoiser, 8 steps) | B65: 2912x2912 34 s, 2048x2048 15.6 s, 1024x1024 4.6 s |
 | `minimax-h3-image` (also `-q5`, `-q8`, `-q3`, `-int8`) | **MiniMax-H3-Image** text to image and edits up to 16 MP in 6 steps (H3's denoiser) | B70, 6 steps: 2048x2048 11.0 s (int8 7.2 s), 4096x4096 52 s (int8 37.6 s) |
 | `unlimited-ocr-q8`, `-q4` | **Unlimited-OCR** pictures and PDFs to Markdown (tables as HTML, boxes), its own page | a page: ~2-3 s to see, ~130 tok/s written |
+| `unlimited-svg` (also `-q8`) | **Unlimited-SVG** any picture redrawn as structured, editable SVG (diagrams, charts, logos, photos), `image.svg` and `/v1/chat/completions` (an image_url part), its own page | B70: the picture seen 0.93 s; tg 252 / 222 / 183 / 141 tok/s at 1K / 5K / 10K / 20K written (`-q8` 287 / 249 / 201 / 152); B65 236 / 195 / 156 / 114; [notes](docs/ports/unlimited-svg.md) |
 | `paddleocr-vl-1.6` | **PaddleOCR-VL** text, tables (HTML), formulas (LaTeX), charts, seals, spotting; the same OCR page | a page: ~1.2 s to see, ~200-250 tok/s written |
 | `olmocr-2-7b-q8` | **olmOCR-2** whole pages to Markdown (tables HTML, equations LaTeX), turned pages righted; the same OCR page | a page: ~3 s to see, ~55 tok/s written |
 | `unirig` | **UniRig** a skeleton and skin weights for any mesh (`model3d.rig`) | a 7.6K-vertex humanoid: 3.2 s |
