@@ -1025,6 +1025,123 @@ pub struct TeFiles<'a> {
     pub visual: Option<&'a Path>,
     /// where `embedding:NAME` finds its rows (the effect embeddings)
     pub embeddings: Option<&'a Path>,
+    /// a smaller model in the 32B's place through a Plato's Key (standin.rs: a request's `te_key`); a prompt that shows
+    /// the encoder pictures or effect embeddings still takes the 32B
+    pub standin: Option<crate::standin::Plan>,
+}
+
+/// A presentation the stand-in can read: no pictures or clips, no `embedding:NAME` (rows made for the 32B alone)
+pub fn text_only(pieces: &[Piece]) -> bool {
+    pieces.iter().all(|p| matches!(p, Piece::Text(t) if !t.contains("embedding:")))
+}
+
+/// The stand-in a job asks for (`te_key`, `te_donor`, `te_quant`; the model's files under te_donor_* / te_key_* /
+/// te_sink): None for the 32B. With `te_key: auto` every stand-in the model has, best first
+pub fn standin_of(spec: &Value) -> Result<Option<crate::standin::Plan>> {
+    use crate::standin::{self, Choice};
+    let s = |k: &str| spec.get(k).and_then(|d| d.as_str()).filter(|v| !v.is_empty()).map(str::to_string);
+    let get = |k: &str| s(k);
+    match standin::choice_of(s("te_key").as_deref(), s("te_donor").as_deref(), s("te_quant").as_deref())? {
+        Choice::Native => Ok(None),
+        Choice::StandIn { donor, quant, kind } => Ok(Some(standin::Plan { picks: vec![standin::standin_files(&get, &donor, &quant, Some(&kind), None)?], auto: false })),
+        Choice::File { key, donor, quant } => Ok(Some(standin::Plan { picks: vec![standin::standin_files(&get, &donor, &quant, None, Some(&key))?], auto: false })),
+        Choice::Auto => {
+            let picks: Vec<standin::StandIn> = standin::auto_order().into_iter()
+                .filter_map(|(d, q, k)| standin::standin_files(&get, d, q, Some(k), None).ok())
+                .filter(|si| si.donor.exists() && si.key.exists())
+                .collect();
+            Ok(Some(standin::Plan { picks, auto: true }))
+        }
+    }
+}
+
+/// The stand-in that encodes this presentation, or None for the 32B (with the reason in the log and `why`): the one
+/// asked, or with `auto` the 32B when it fits the card's room now, else the best stand-in that does
+/// (nextsycl_diffusion::encoder_fit)
+fn standin_pick(dev: &Arc<Device>, pieces: &[Piece], files: &TeFiles, ctl: &mut Ctl, why: &mut String) -> Result<Option<crate::standin::StandIn>> {
+    use nextsycl_diffusion::encoder_fit::{pick, Fit};
+    let Some(plan) = files.standin.as_ref() else { return Ok(None) };
+    if !text_only(pieces) {
+        *why = "the prompt shows the encoder pictures or effect embeddings: the 32B".into();
+        ctl.say(format!("te     : {why}"));
+        return Ok(None);
+    }
+    if !plan.auto {
+        return Ok(plan.picks.first().cloned());
+    }
+    // what the 32B and each stand-in take on the card, against what can be had now (the card's free memory over the
+    // reserve, and the kernels' book under its cap)
+    let text: String = pieces.iter().filter_map(|p| match p {
+        Piece::Text(t) => Some(t.as_str()),
+        _ => None,
+    }).collect();
+    let tokens = crate::tokenizer::Tokenizer::load(files.tokenizer).and_then(|t| t.encode(&text)).map_or(512, |v| v.len().max(1));
+    let native = crate::te::TextEncoder::open(files.te).map_or(u64::MAX, |t| t.card_bytes(tokens));
+    let r = crate::budget::reserve();
+    let book = crate::budget::room(dev.mem_cap(), dev.mem_used(), dev.mem_free(), r, dev.mem_scratch());
+    let room = dev.mem_free().map_or(book, |f| f.saturating_sub(r).min(book));
+    let needs: Vec<u64> = plan.picks.iter().map(crate::standin::card_bytes).collect();
+    let fit = pick(native, &needs, room);
+    *why = match fit {
+        Fit::Native => format!("auto: the 32B fits ({:.1} GiB of the {:.1} GiB that can be had)", gib(native), gib(room)),
+        Fit::Other(i) => format!("auto: the 32B needs {:.1} GiB, {:.1} GiB can be had: the stand-in {} ({:.1} GiB)", gib(native), gib(room), plan.picks[i].label,
+                                 gib(needs[i])),
+        Fit::None => format!("auto: neither the 32B ({:.1} GiB) nor a stand-in fits the {:.1} GiB that can be had: the 32B", gib(native), gib(room)),
+    };
+    ctl.say(format!("te     : {why}"));
+    Ok(match fit {
+        Fit::Other(i) => plan.picks.get(i).cloned(),
+        _ => None,
+    })
+}
+
+/// The stand-in's conditioning for a text-only presentation, from the prompt cache when it has it (keyed on the
+/// stand-in's files and the text): (conditioning, what it stands for: the rows' ids, no vision; seconds, the answer's
+/// `text_encoder`)
+fn standin_pieces(dev: &Arc<Device>, si: &crate::standin::StandIn, pieces: &[Piece], files: &TeFiles, why: &str, ctl: &mut Ctl)
+                  -> Result<(Vec<f32>, crate::vision::Presented, usize, f64, Value)> {
+    use crate::standin::TARGET;
+    let text: String = pieces.iter().filter_map(|p| match p {
+        Piece::Text(t) => Some(t.as_str()),
+        _ => None,
+    }).collect();
+    let presented = |ids: Vec<u32>| crate::vision::Presented { tags: vec![1; ids.len()], ids, seen: Vec::new(), embeds: Vec::new() };
+    let mut report = json!({"ran": "standin", "standin": si.label, "donor": si.donor.display().to_string(), "key": si.key.display().to_string()});
+    if !why.is_empty() {
+        report["why"] = json!(why);
+    }
+    // the prompt cache: the stand-in's files and the text
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (si.identity(), &text).hash(&mut h);
+    let dir = std::env::var("H3_PROMPT_CACHE").map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".cache/nextsycl/h3-prompts"));
+    let file = dir.join(format!("{:016x}.standin.f32", h.finish()));
+    let ids_file = file.with_extension("ids");
+    if let (Ok(b), Ok(ib)) = (std::fs::read(&file), std::fs::read(&ids_file)) {
+        let ids: Vec<u32> = ib.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        if !ids.is_empty() && b.len() == ids.len() * TARGET * 4 {
+            ctl.say(format!("encoded: {} x {TARGET} by the stand-in {}, from the prompt cache ({})", ids.len(), si.label, file.display()));
+            let ctx = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            report["cached"] = json!(true);
+            report["seconds"] = json!(0.0);
+            return Ok((ctx, presented(ids), TARGET, 0.0, report));
+        }
+    }
+    let cancel = ctl.cancel;
+    let (ctx, ids, st) = crate::standin::encode(dev, si, &text, files.tokenizer, &|| cancel.load(Ordering::Relaxed), &mut |l| ctl.say(l))?;
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(&file, ctx.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let _ = std::fs::write(&ids_file, ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    }
+    report["seconds"] = json!(st.seconds);
+    report["load_seconds"] = json!(st.load_s);
+    report["pass_seconds"] = json!(st.pass_s);
+    report["donor_tokens"] = json!(st.donor_tokens);
+    if let Some(b) = st.card_used {
+        report["card_used_gib"] = json!(gib(b));
+    }
+    Ok((ctx, presented(ids), TARGET, st.seconds, report))
 }
 
 /// A prompt -> the denoiser's text conditioning: the tokenizer and the text encoder, streamed layer by layer.
@@ -1095,6 +1212,16 @@ pub fn encode_presentation(dev: &Arc<Device>, threads: usize, labels: &[String],
 /// The presentation's pieces - text, and pictures through the vision tower - to the conditioning: (conditioning
 /// [L, hidden], what was presented: ids, modality tags, vision blocks; hidden, seconds)
 pub fn encode_pieces(dev: &Arc<Device>, threads: usize, pieces: &[Piece], files: &TeFiles, ctl: &mut Ctl) -> Result<(Vec<f32>, crate::vision::Presented, usize, f64)> {
+    encode_pieces_as(dev, threads, pieces, files, ctl).map(|(c, p, h, s, _)| (c, p, h, s))
+}
+
+/// `encode_pieces`, and which encoder ran (the answer's `text_encoder`: the 32B or the stand-in, and why)
+pub fn encode_pieces_as(dev: &Arc<Device>, threads: usize, pieces: &[Piece], files: &TeFiles, ctl: &mut Ctl)
+                        -> Result<(Vec<f32>, crate::vision::Presented, usize, f64, Value)> {
+    let mut why = String::new();
+    if let Some(si) = standin_pick(dev, pieces, files, ctl, &mut why)? {
+        return standin_pieces(dev, &si, pieces, files, &why, ctl);
+    }
     let (te, tokenizer) = (files.te, files.tokenizer);
     let tok = crate::tokenizer::Tokenizer::load(tokenizer)?;
     let presented = crate::vision::present(pieces, &tok, files.visual, files.embeddings, dev.index, &mut |l| ctl.say(l))?;
@@ -1124,7 +1251,148 @@ pub fn encode_pieces(dev: &Arc<Device>, threads: usize, pieces: &[Piece], files:
     let secs = t0.elapsed().as_secs_f64();
     ctl.say(format!("encoded: {} x {} in {secs:.1} s (layers from {}; {} attention)", ids.len(), enc.hidden, enc.source.lock().map(|s| s.clone()).unwrap_or_default(),
                     enc.attention.lock().map(|s| *s).unwrap_or_default()));
-    Ok((ctx, presented, enc.hidden, secs))
+    let mut report = json!({"ran": "native", "seconds": secs});
+    if !why.is_empty() {
+        report["why"] = json!(why);
+    }
+    Ok((ctx, presented, enc.hidden, secs, report))
+}
+
+/// `f()` with the card's memory watched: (its result, the most the card's use rose over its level before, bytes) -
+/// every process's use counted (the driver's free memory, polled every 10 ms)
+fn watched<T>(dev: &Arc<Device>, f: impl FnOnce() -> Result<T>) -> Result<(T, u64)> {
+    let before = dev.mem_free().unwrap_or(0);
+    let low = std::sync::atomic::AtomicU64::new(before);
+    let done = AtomicBool::new(false);
+    let r = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if let Some(f) = dev.mem_free() {
+                    low.fetch_min(f, Ordering::Relaxed);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let r = f();
+        done.store(true, Ordering::Relaxed);
+        r
+    })?;
+    Ok((r, before.saturating_sub(low.load(Ordering::Relaxed))))
+}
+
+/// Each token's end in bytes of the text, from its pieces
+fn token_ends(pieces: &[Vec<u8>]) -> Vec<usize> {
+    pieces.iter().scan(0, |o, p| {
+        *o += p.len();
+        Some(*o)
+    }).collect()
+}
+
+/// For each target token (its end `t`), the donor row that covers its last byte: the first donor token ending at or
+/// after it (a stand-in on the donor's own tokens - a ridge key - has other boundaries than the 32B's)
+fn align_rows(target_ends: &[usize], donor_ends: &[usize]) -> Vec<usize> {
+    target_ends.iter().map(|t| donor_ends.iter().position(|d| d >= t).unwrap_or(donor_ends.len().saturating_sub(1))).collect()
+}
+
+/// `te-check`: the stand-ins against the 32B on prompts (`prompts`: texts; `standins`: "donor:quant:kind" each), per
+/// token: the cosine of each mapped row to the 32B's row of the same token (token 0 apart: the sink), the encode's time
+/// and the card's peak use. `out`: each prompt's rows dumped there (`p<i>.native.f32`, `p<i>.<donor>-<quant>-<kind>.f32`,
+/// with `.ids`), for the reference's check (reference/h3-platos-key)
+fn te_check(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
+    use crate::standin::{self, TARGET};
+    let s = |k: &str| spec.get(k).and_then(|d| d.as_str()).filter(|v| !v.is_empty()).map(str::to_string);
+    let prompts: Vec<String> = match (spec.get("prompts").and_then(Value::as_array), s("prompts_file")) {
+        (Some(a), _) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        (None, Some(f)) => serde_json::from_str(&std::fs::read_to_string(&f).ctx(&f)?).map_err(|x| Error(format!("{f}: {x}")))?,
+        _ => return Err("te-check needs \"prompts\" (texts) or \"prompts_file\" (a JSON list)".into()),
+    };
+    let standins: Vec<String> = spec.get("standins").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let te = s("te").ok_or("te-check needs \"te\": the 32B's GGUF")?;
+    let tokenizer = s("tokenizer").ok_or("te-check needs \"tokenizer\"")?;
+    let out = s("out").map(PathBuf::from);
+    if let Some(o) = &out {
+        std::fs::create_dir_all(o).ctx(o.display())?;
+    }
+    let write = |name: &str, rows: &[f32], ids: &[u32]| -> Result<()> {
+        if let Some(o) = &out {
+            std::fs::write(o.join(format!("{name}.f32")), rows.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            std::fs::write(o.join(format!("{name}.ids")), ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        }
+        Ok(())
+    };
+    let qwen = crate::tokenizer::Tokenizer::load_qwen(Path::new(&tokenizer))?;
+    let get = |k: &str| s(k);
+    let native_on = spec.get("native").and_then(Value::as_bool).unwrap_or(true);
+    let mut table = Vec::new();
+    for (i, prompt) in prompts.iter().enumerate() {
+        let pieces = vec![Piece::Text(prompt.clone())];
+        let files = TeFiles { te: Path::new(&te), tokenizer: Path::new(&tokenizer), visual: None, embeddings: None, standin: None };
+        let (native, ids_n) = if native_on {
+            let t0 = Instant::now();
+            let ((ctx, p, _, _), peak) = watched(&e.dev, || encode_pieces(&e.dev, e.threads, &pieces, &files, ctl))?;
+            let secs = t0.elapsed().as_secs_f64();
+            write(&format!("p{i}.native"), &ctx, &p.ids)?;
+            ctl.say(format!("te-check: prompt {i}: the 32B {} tokens in {secs:.2} s, the card up {:.2} GiB", p.ids.len(), gib(peak)));
+            table.push(json!({"prompt": i, "encoder": "native", "tokens": p.ids.len(), "seconds": secs, "peak_gib": gib(peak)}));
+            (ctx, p.ids)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let t_ends = token_ends(&qwen.tokens_bytes(&ids_n));
+        for one in &standins {
+            let parts: Vec<&str> = one.split(':').collect();
+            let [donor, quant, kind] = parts[..] else { return Err(Error(format!("standins: {one:?} is not donor:quant:kind"))) };
+            let si = match standin::standin_files(&get, donor, quant, Some(kind), None) {
+                Ok(x) => x,
+                Err(x) => {
+                    ctl.say(format!("te-check: {one}: {x}"));
+                    table.push(json!({"prompt": i, "encoder": one, "error": x.0}));
+                    continue;
+                }
+            };
+            let cancel = ctl.cancel;
+            let r = watched(&e.dev, || standin::encode(&e.dev, &si, prompt, Path::new(&tokenizer), &|| cancel.load(Ordering::Relaxed), &mut |l| ctl.say(l)));
+            let ((ctx, ids, st), peak) = match r {
+                Ok(x) => x,
+                Err(x) => {
+                    ctl.say(format!("te-check: {one}: {x}"));
+                    table.push(json!({"prompt": i, "encoder": one, "error": x.0}));
+                    continue;
+                }
+            };
+            write(&format!("p{i}.{donor}-{quant}-{kind}"), &ctx, &ids)?;
+            let mut row = json!({"prompt": i, "encoder": one, "rows": ids.len(), "seconds": st.seconds, "load_seconds": st.load_s, "pass_seconds": st.pass_s,
+                                 "peak_gib": gib(peak), "card_used_gib": st.card_used.map(gib)});
+            if native_on {
+                // the rows each 32B token is compared with: the same token (one row a Qwen token), else the donor row over its
+                // last byte
+                let map: Vec<usize> = if ids == ids_n {
+                    (0..ids.len()).collect()
+                } else {
+                    let tok = nextsycl_gguf::Gguf::open(&si.donor).map_err(|x| Error(x.0)).and_then(|f| nextsycl_tok::Tokenizer::from_gguf(&f).map_err(Error))?;
+                    let d_ends = token_ends(&ids.iter().map(|d| tok.decode_bytes(&[*d])).collect::<Vec<_>>());
+                    align_rows(&t_ends, &d_ends)
+                };
+                let cos: Vec<f64> = map.iter().enumerate().map(|(t, r)| {
+                    reference::compare(&ctx[r * TARGET..(r + 1) * TARGET], &native[t * TARGET..(t + 1) * TARGET]).1
+                }).collect();
+                let rest: Vec<f64> = cos.iter().skip(1).copied().collect();
+                let mut sorted = rest.clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let mean = rest.iter().sum::<f64>() / rest.len().max(1) as f64;
+                row["aligned"] = json!(if ids == ids_n { "same tokens" } else { "by last byte" });
+                row["cos_token0"] = json!(cos.first());
+                row["cos_mean"] = json!(mean);
+                row["cos_min"] = json!(sorted.first());
+                row["cos_p10"] = json!(sorted.get(sorted.len() / 10));
+                ctl.say(format!("te-check: prompt {i}: {one}: cos mean {mean:.4} (p10 {:.4}, min {:.4}; token 0 {:.4}), {:.2} s, the card up {:.2} GiB",
+                                sorted.get(sorted.len() / 10).unwrap_or(&0.0), sorted.first().unwrap_or(&0.0), cos.first().unwrap_or(&0.0), st.seconds, gib(peak)));
+            }
+            table.push(row);
+        }
+    }
+    Ok(json!({"rows": table}))
 }
 
 /// What a `generate` job makes: the prompt, the canvas, the length, the sampling, the files it reads.
@@ -1873,7 +2141,7 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
         }
     }
     pieces.push(Piece::Text(c.prompt.clone()));
-    let (ctx, presented, hidden, te_secs) = encode_pieces(&e.dev, e.threads, &pieces, &c.te, ctl)?;
+    let (ctx, presented, hidden, te_secs, te_report) = encode_pieces_as(&e.dev, e.threads, &pieces, &c.te, ctl)?;
     let ids = &presented.ids;
     ctl.check()?;
     let mut lora: Option<crate::lora::LoraSet> = None;
@@ -2146,6 +2414,7 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
     }
     let total = t_all.elapsed().as_secs_f64();
     rep["text_encoder_seconds"] = json!(te_secs);
+    rep["text_encoder"] = te_report;
     rep["sample_seconds"] = json!(sample_secs);
     rep["total_seconds"] = json!(total);
     ctl.say(format!("clip   : {} in {total:.1} s", out.display()));
@@ -2414,6 +2683,7 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
                     tokenizer: Path::new(s("tokenizer").unwrap_or("/app/tokenizer")),
                     visual: s("te_visual").map(Path::new).filter(|p| p.exists()),
                     embeddings: s("embeddings").map(Path::new).filter(|p| p.is_dir()),
+                    standin: standin_of(spec)?,
                 },
                 vaes: Vaes {
                     video: Path::new(s("vae").unwrap_or("/models/Comfy-Org-MiniMax-H3/vae/minimax_h3_video_vae_fp16.safetensors")),
@@ -2550,6 +2820,7 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
                     tokenizer: Path::new(s("tokenizer").unwrap_or("/app/tokenizer")),
                     visual: s("te_visual").map(Path::new).filter(|p| p.exists()),
                     embeddings: None,
+                    standin: None,
                 },
                 vae: need("vae", "the H3 video VAE")?,
                 upscaler: need("upscaler", "the 3D-conv latent upscaler")?,
@@ -2576,6 +2847,7 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
             };
             crate::regen::regen2k(e, &r, out, ctl)
         }
+        "te-check" => te_check(e, spec, ctl),
         "encode" => {
             let s = |k: &str| spec.get(k).and_then(|d| d.as_str());
             let prompt = match (s("prompt"), s("prompt_file")) {
@@ -2586,10 +2858,45 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
             let te = s("te").ok_or("encode needs \"te\": the text encoder's GGUF file")?;
             let tokenizer = s("tokenizer").unwrap_or("/app/tokenizer");
             let pictures: Vec<&Path> = s("pictures").map(|r| r.split(',').filter(|x| !x.is_empty()).map(Path::new).collect()).unwrap_or_default();
-            let files = TeFiles { te: Path::new(te), tokenizer: Path::new(tokenizer), visual: s("te_visual").map(Path::new), embeddings: s("embeddings").map(Path::new) };
+            let files = TeFiles { te: Path::new(te), tokenizer: Path::new(tokenizer), visual: s("te_visual").map(Path::new), embeddings: s("embeddings").map(Path::new),
+                                  standin: standin_of(spec)? };
             encode_with(&e.dev, e.threads, &pictures, &prompt, &files, s("out").map(Path::new), s("check").map(Path::new), ctl)
         }
-        other => Err(Error(format!("unknown job kind {other:?} (known: bench-blocks, check-block, denoise, decode, encode, generate, regen2k)"))),
+        other => Err(Error(format!("unknown job kind {other:?} (known: bench-blocks, check-block, denoise, decode, encode, generate, regen2k, te-check)"))),
+    }
+}
+
+#[cfg(test)]
+mod standin_tests {
+    use super::*;
+
+    #[test]
+    fn rows_align_by_the_byte_each_token_ends_on() {
+        // target "a| big| dog" (ends 1, 5, 9) against donor "a big| do|g" (ends 5, 8, 9)
+        assert_eq!(align_rows(&[1, 5, 9], &[5, 8, 9]), vec![0, 0, 2]);
+        assert_eq!(token_ends(&[b"a".to_vec(), b" big".to_vec(), b" dog".to_vec()]), vec![1, 5, 9]);
+    }
+
+    #[test]
+    fn pictures_and_embeddings_keep_the_32b() {
+        assert!(text_only(&[Piece::Text("a fox".into())]));
+        assert!(!text_only(&[Piece::Text("a fox embedding:bullet_time".into())]));
+        assert!(!text_only(&[Piece::Text("<Picture 1>: ".into()), Piece::Vision(Frames { frames: vec![], w: 32, h: 32 })]));
+    }
+
+    #[test]
+    fn a_job_names_its_stand_in_from_the_models_files() {
+        let spec = json!({"te_key": "lora", "te_donor": "0.8b", "te_quant": "q4_k_m", "te_donor_0p8b_q4_k_m": "/m/d.gguf", "te_key_0p8b_lora": "/m/k.safetensors",
+                          "te_sink": "/m/s.safetensors"});
+        let p = standin_of(&spec).unwrap().unwrap();
+        assert!(!p.auto);
+        assert_eq!(p.picks[0].label, "0.8b-q4_k_m lora");
+        assert!(standin_of(&json!({"te_key": "native"})).unwrap().is_none());
+        assert!(standin_of(&json!({})).unwrap().is_none());
+        assert!(standin_of(&json!({"te_key": "lora"})).is_err(), "no donor file");
+        // auto: only the stand-ins whose files are there (none here)
+        let a = standin_of(&json!({"te_key": "auto", "te_donor_9b_q8_0": "/nonexistent.gguf", "te_key_9b_lora": "/nonexistent.st"})).unwrap().unwrap();
+        assert!(a.auto && a.picks.is_empty());
     }
 }
 

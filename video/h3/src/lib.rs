@@ -24,7 +24,9 @@ pub const ARCH: &str = "minimax-h3";
 
 /// The files it takes, by role (the denoiser at load; the others go into each job, where a job does not name its own)
 pub const ROLES: &[&str] = &["denoiser", "text-encoder", "tokenizer", "vae", "audio-vae", "vision", "controlnet", "ic-lora", "hyperflow", "adaln", "sharp-lora",
-                             "silence", "fast-vae", "mpeg-maps", "region-head", "adapter", "curve"];
+                             "silence", "fast-vae", "mpeg-maps", "region-head", "adapter", "curve",
+                             // the stand-in text encoder (te_key; also its te-donor-<donor>-<quant> and te-key-<donor>-<kind> roles, any number)
+                             "te-sink"];
 
 /// A role and the job key it fills
 const ROLE_KEYS: &[(&str, &str)] = &[("text-encoder", "te"), ("tokenizer", "tokenizer"), ("vae", "vae"), ("audio-vae", "audio_vae"),
@@ -84,6 +86,9 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "refine_sigmas", env: "", value: "S,S,..", help: "with refine_from: the noise levels (default 0.909375,0.857143,0.666667,0)", at: At::Request },
     EngineOption { name: "shift_video", env: "", value: "X", help: "the video schedule's shift (default 12)", at: At::Request },
     EngineOption { name: "shift_audio", env: "", value: "X", help: "the audio schedule's shift (default 3)", at: At::Request },
+    EngineOption { name: "te_key", env: "", value: "native|ridge|lora|legacy|auto|FILE", help: "the text encoder: the 32B (native, the default) or a stand-in - a Qwen3.5 / Qwen3.8 model through a Plato's Key (ridge: one layer; lora: six layers and a LoRA on the donor, the closer one; legacy: Qwen3.8-27B's first key); auto: the 32B when it fits the card now, else the best stand-in that does. Text-only prompts: one that shows the encoder pictures or an embedding:NAME takes the 32B", at: At::Request },
+    EngineOption { name: "te_donor", env: "", value: "0.8b|2b|4b|9b|27b", help: "with te_key: the stand-in's model (default 9b; the model's te-donor-* files)", at: At::Request },
+    EngineOption { name: "te_quant", env: "", value: "q8_0|q6_k|q5_k_m|q4_k_m|q3_k_m|bf16", help: "with te_key: the stand-in's quantization (default q8_0)", at: At::Request },
     EngineOption { name: "pixel_upscaler", env: "", value: "FILE", help: "an ESRGAN network to enlarge the frames (instead of the latents)", at: At::Request },
     EngineOption { name: "regen2k", env: "", value: "MP4", help: "Open-H3-Regenerate-2K-IC: this 768p draft made again at 2560x1440 (the regen2k job; the model's ic-lora, hyperflow, adaln and silence files; its own sound kept)", at: At::Request },
     EngineOption { name: "regen_sampler", env: "", value: "up3|up4|hf8", help: "with regen2k: 3 or 4 steps from the upscaled draft, or 8 from noise (default up3)", at: At::Request },
@@ -220,6 +225,14 @@ impl H3 {
             if let (None, Some(v)) = (m.get("regen_vae"), &self.regen_vae) {
                 m.insert("regen_vae".into(), json!(v));
             }
+            // the stand-in text encoder's files (roles te-donor-<donor>-<quant>, te-key-<donor>-<kind>, te-sink: a request's
+            // te_key / te_donor / te_quant pick among them - crates/h3/src/standin.rs) under their job keys
+            for (role, p) in self.files.iter().filter(|(r, _)| r.starts_with("te-donor-") || r.starts_with("te-key-") || r.as_str() == "te-sink") {
+                let key = role.replace('-', "_");
+                if !m.contains_key(&key) {
+                    m.insert(key, json!(p));
+                }
+            }
             // the effect embeddings (roles embedding-NAME): `embedding:NAME` in a prompt finds them in their directory
             if !m.contains_key("embeddings") {
                 if let Some(d) = self.files.iter().find(|(r, _)| r.starts_with("embedding")).and_then(|(_, p)| p.parent()) {
@@ -246,7 +259,7 @@ impl VideoEngine for H3 {
         OPTIONS
     }
     fn jobs(&self) -> &'static [&'static str] {
-        &["generate", "encode", "decode", "denoise", "check-block", "bench-blocks", "regen2k"]
+        &["generate", "encode", "decode", "denoise", "check-block", "bench-blocks", "regen2k", "te-check"]
     }
     fn run_job(&self, spec: &Value, ctl: &mut JobCtl) -> nextsycl_video::Result<Value> {
         let spec = self.with_files(spec);

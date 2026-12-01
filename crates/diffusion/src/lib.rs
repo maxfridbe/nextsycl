@@ -9,6 +9,7 @@
 //! - `kernels`: the shared diffusion kernels (kernels/diffusion, H3's) on a GPU - linears (int8 ConvRot too), norms,
 //!   RoPE, attention, convolutions - for the engines and the text encoders to compose.
 
+pub mod encoder_fit;
 pub mod kernels;
 pub mod lora;
 pub mod picture;

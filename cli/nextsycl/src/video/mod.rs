@@ -5,6 +5,7 @@
 pub mod client;
 pub mod plan;
 pub mod service;
+pub mod standin;
 pub mod tools;
 
 use std::path::PathBuf;
@@ -73,6 +74,8 @@ pub fn kind_and_options(m: &Value) -> Result<(&'static VideoKind, LoadOptions), 
 /// The engine of entry `m`, loaded on GPU `gpu`
 pub fn load(m: &Value, files: &ModelFiles, gpu: usize, log: &mut dyn FnMut(String)) -> Result<Box<dyn VideoEngine>, String> {
     nextsycl_core::use_kind("video");
+    // H3's stand-in text encoder (te_key): its donor is the language kind's qwen35 engine
+    standin::install();
     let (k, mut o) = kind_and_options(m)?;
     // the engine's own variables (the kernels read them with getenv): set before anything opens the GPU
     for (var, v) in &o.settings {

@@ -33,6 +33,7 @@ pub mod reference;
 pub mod regen;
 pub mod rng;
 pub mod safetensors;
+pub mod standin;
 pub mod sys;
 pub mod te;
 pub mod tokenizer;

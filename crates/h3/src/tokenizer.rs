@@ -45,6 +45,18 @@ impl Tokenizer {
         let text: String = text.nfc().collect();
         Ok(self.0.encode(&text))
     }
+
+    /// Qwen2's tokenizer alone, without MiniMax's added tokens: what the stand-in encoder's keys were aligned on
+    /// (ComfyUI's qwen25_tokenizer, the reference's target tokenizer - standin.rs)
+    pub fn load_qwen(dir: &Path) -> Result<Tokenizer> {
+        Ok(Tokenizer(nextsycl_tok::Tokenizer::from_vocab_merges(dir).map_err(Error)?))
+    }
+
+    /// Each token's UTF-8 bytes (a special token's text) - one can end inside a character, as a byte-level token can:
+    /// what transformers' `decode([id])` reads before it makes text of it
+    pub fn tokens_bytes(&self, ids: &[u32]) -> Vec<Vec<u8>> {
+        ids.iter().map(|i| self.0.decode_bytes(&[*i])).collect()
+    }
 }
 
 #[cfg(test)]

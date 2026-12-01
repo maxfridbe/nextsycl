@@ -403,7 +403,7 @@ impl H3Image {
         if !pics.is_empty() && visual.is_none() {
             return Err(Error(format!("{ARCH}: an edit needs the vision tower (role vision)")));
         }
-        let files = TeFiles { te: role(&self.files, "text-encoder")?, tokenizer: &tok, visual, embeddings: None };
+        let files = TeFiles { te: role(&self.files, "text-encoder")?, tokenizer: &tok, visual, embeddings: None, standin: None };
         let cancel = AtomicBool::new(false);
         let mut ctl = Ctl { log, cancel: &cancel, progress: None };
         let (rows, presented, _, seconds) = nextsycl_h3::jobs::encode_pieces(&self.dev, self.threads, &pieces, &files, &mut ctl).map_err(h3e)?;

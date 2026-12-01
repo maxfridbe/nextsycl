@@ -80,6 +80,12 @@ for k in $KINDS; do
     objs="$objs $(ls "$OBJ"/diffusion_*.o)"
     extra=(-L"$DNNL/lib" -ldnnl -Wl,-rpath,'$ORIGIN')
   fi
+  if [ "$k" = video ]; then
+    # H3's stand-in text encoder (crates/h3/src/standin.rs) runs Qwen3.5 on the language kind's qwen35 engine: its
+    # kernels and the generic ones it binds (llm/common, llm/glm5next) in the video library too - the engine binds them
+    # from the process's library, as it does in the language kind's
+    objs="$objs $(ls "$OBJ"/llm_common_*.o "$OBJ"/llm_glm5next_*.o "$OBJ"/llm_qwen35_*.o 2>/dev/null | grep -v '_silo_' || true)"
+  fi
   echo "==> linking libnextsycl-$k.so"
   icpx "${LINK[@]}" $objs "${extra[@]}" -o "$OUT/.libnextsycl-$k.so.new" && mv -f "$OUT/.libnextsycl-$k.so.new" "$OUT/libnextsycl-$k.so"
 done

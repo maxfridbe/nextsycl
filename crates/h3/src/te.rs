@@ -155,6 +155,15 @@ impl TextEncoder {
                          attention: Mutex::new("") })
     }
 
+    /// The card memory an encode of `tokens` takes (`encode`'s buffers): two layers' stored blocks, the widest
+    /// matrices expanded to half, the activations, and 512 MiB for the kernels' own (the stand-in's `auto` weighs it)
+    pub fn card_bytes(&self, tokens: usize) -> u64 {
+        let max_l = (0..self.layers).filter_map(|i| self.layer_mats(i).ok()).map(|m| m.iter().map(|e| e.bytes).sum::<usize>()).max().unwrap_or(0);
+        let (c, wq, wkv) = (self.hidden, self.heads * HEAD_DIM, self.kv_heads * HEAD_DIM);
+        let acts = tokens * (3 * c + 2 * wq + 2 * wkv + 3 * self.ffn) * 2;
+        (2 * max_l + 2 * self.ffn * c * 2 + acts) as u64 + (512 << 20)
+    }
+
     fn layer_mats(&self, i: usize) -> Result<Vec<GEntry>> {
         MATS.iter().map(|m| self.file.get(&format!("model.layers.{i}.{m}.weight")).cloned()).collect()
     }
