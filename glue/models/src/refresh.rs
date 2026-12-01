@@ -132,15 +132,18 @@ fn refresh_with(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep: &[S
     for (role, _, f) in cat.optional_of(card) {
         let size = f["size"].as_u64();
         let there = |p: &Path| std::fs::metadata(p).is_ok_and(|m| size.is_none_or(|s| m.len() == s));
-        match have.get(role) {
-            Some(p) if there(p) => {
-                paths.insert(role.to_string(), p.clone());
+        if let Some(p) = have.get(role).filter(|p| there(p)) {
+            paths.insert(role.to_string(), p.clone());
+            continue;
+        }
+        let rel = f["path"].as_str().unwrap_or("");
+        match roots.iter().map(|r| r.join(rel)).find(|p| !rel.is_empty() && there(p)) {
+            Some(p) => {
+                paths.insert(role.to_string(), crate::catalog::real(&p));
             }
-            Some(p) => notes.push(format!("{role}: {} is gone: dropped", p.display())),
             None => {
-                let rel = f["path"].as_str().unwrap_or("");
-                if let Some(p) = roots.iter().map(|r| r.join(rel)).find(|p| !rel.is_empty() && there(p)) {
-                    paths.insert(role.to_string(), crate::catalog::real(&p));
+                if let Some(p) = have.get(role) {
+                    notes.push(format!("{role}: {} is gone: dropped", p.display()));
                 }
             }
         }
@@ -442,6 +445,11 @@ mod tests {
         assert!(new["files"].get("te-c").is_none(), "a file gone is dropped: {new}");
         assert!(notes.iter().any(|n| n.contains("te-c") && n.contains("gone")), "{notes:?}");
         assert_eq!(new["files"]["denoiser"], json!("/x/d.bin"));
+        // one registered at a path that is gone, in place at its card path: repointed in one pass
+        let mut moved = new.clone();
+        moved["files"]["te-a"] = json!("/gone/a.bin");
+        let (back, _, _) = refresh_entry_in(&c, card, &moved, "/cards", &[], &[], &[r1.clone(), r2.clone()]);
+        assert_eq!(back["files"]["te-a"], new["files"]["te-a"]);
         // again: nothing more to do
         let (again, _, _) = refresh_entry_in(&c, card, &new, "/cards", &[], &[], &[r1, r2]);
         assert_eq!(again["files"], new["files"]);
