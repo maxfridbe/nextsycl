@@ -2219,6 +2219,15 @@ export interface SystemVersionReq {
   [key: string]: unknown;
 }
 
+/** The stand-in text encoder's model: Qwen3.5 0.8b | 2b | 4b | 9b, Qwen3.8 27b */
+export type TeDonor = "0.8b" | "2b" | "4b" | "9b" | "27b";
+
+/** H3's text encoder: native (the 32B) | ridge | lora | legacy (a stand-in through a Plato's Key) | auto */
+export type TeKey = "native" | "ridge" | "lora" | "legacy" | "auto";
+
+/** The stand-in text encoder's quantization (its GGUF's): bf16 | q8_0 | q6_k | q5_k_m | q4_k_m | q3_k_m */
+export type TeQuant = "bf16" | "q8_0" | "q6_k" | "q5_k_m" | "q4_k_m" | "q3_k_m";
+
 /** The text encoder: teacher | student */
 export type TextEncoder = "teacher" | "student";
 
@@ -2631,6 +2640,15 @@ export interface VideoGenerateReq {
   te?: TextEncoder | null;
   /** the text encoder sees the reference pictures */
   te_pictures?: boolean | null;
+  /**
+   * H3's text encoder: native (the Qwen3-VL 32B, the default) or a stand-in - a smaller Qwen through a Plato's Key mapping its hidden states into the 32B's (ComfyUI-H3-Text-Encoders' keys): lora (six layers and a LoRA on the stand-in: the closest, per-token cosine ~0.9 to the 32B), ridge (one layer), legacy (Qwen3.8-27B's first key, te_donor 27b; a poor match); auto: the 32B when it fits the card now, else the closest stand-in that does. Text alone: a prompt that shows the encoder pictures (first_frame, te_pictures) or an embedding:NAME takes the 32B whatever is asked. The answer's text_encoder says which ran. H3 engines only; video.describePromptGuideMD has the numbers
+   * @default "native"
+   */
+  te_key?: TeKey | null;
+  /** with te_key ridge | lora | legacy: the stand-in's model (default 9b); the model must have its files (its card's te-donor-* roles) */
+  te_donor?: TeDonor | null;
+  /** with te_key ridge | lora | legacy: the stand-in's quantization (default q8_0; bf16 for 0.8b and 2b) */
+  te_quant?: TeQuant | null;
   /**
    * upscale at decode (1.5: the canvas 1.5 times); above 1 only
    * @minimum 1
