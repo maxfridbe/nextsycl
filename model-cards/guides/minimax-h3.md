@@ -46,6 +46,15 @@ non_diegetic_music: <a score the people in the scene cannot hear, or "None.">
   **Don't**: plot summaries, abstract adjectives, lines longer than the shot can hold.
 
 ## Keys that change what the prompt can say
+- `te_key: lora | ridge | auto` (default `native`): a stand-in text encoder - a smaller Qwen (`te_donor`: 0.8b, 2b, 4b,
+  9b (default), 27b; `te_quant`: q8_0 (default), q6_k, q5_k_m, q4_k_m, q3_k_m, bf16 for 0.8b / 2b) mapped into the 32B's
+  space by a Plato's Key (ComfyUI-H3-Text-Encoders' keys; `crates/h3/src/standin.rs`). `lora` (six layers and a LoRA on
+  the donor) follows the 32B closest, `ridge` (one layer) less; `legacy` is Qwen3.8-27B's first key (a poor match).
+  The denoiser is the same. On nextsycl the 32B streams through ~1 GiB of the card, so a stand-in does not save card
+  memory (the 9B holds ~8 GiB while it encodes; 0.8B ~1 GiB): it saves the 32B's 16.5 GB of host memory and, from a
+  cold file, time. `auto` takes the 32B whenever it fits the card at that moment, else the closest stand-in that does.
+  Text alone: a prompt that shows the encoder pictures (`first_frame`, `te_pictures`) or an `embedding:NAME` takes the
+  32B whatever is asked. The answer's `text_encoder` says which ran (docs/ports/h3-platos-key.md has the numbers).
 - `first_frame` / `last_frame` (a picture): pinned at the first / last frame and shown to the text encoder as
   `<Picture 1>` / `<Picture 2>`: describe what happens from / to it.
 - References (the Ref2VA model, `minimax-h3-ref2va`): `ref_images` (up to 9), `ref_videos` (3, their sound too),

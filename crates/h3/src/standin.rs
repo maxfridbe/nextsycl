@@ -318,10 +318,9 @@ pub fn encode(dev: &Arc<Device>, si: &StandIn, text: &str, qwen_dir: &Path, canc
     let mut st = Stats { donor_tokens: ids.len(), ..Stats::default() };
     let mut at: Vec<Vec<f32>> = Vec::new();
     let mut width = 0;
-    let mut msgs = Vec::new();
     let mut lora_note = None;
     let t_load = Instant::now();
-    open(&si.donor, dev.index, ctx_len, &mut |l| msgs.push(format!("donor  : {l}")), &mut |m: &dyn Donor| {
+    open(&si.donor, dev.index, ctx_len, &mut |l| say(format!("donor  : {l}")), &mut |m: &dyn Donor| {
         st.load_s = t_load.elapsed().as_secs_f64();
         width = m.width();
         if key.d_in != key.layers.len() * width {
@@ -342,7 +341,7 @@ pub fn encode(dev: &Arc<Device>, si: &StandIn, text: &str, qwen_dir: &Path, canc
         st.card_used = m.card_used();
         Ok(())
     })?;
-    for l in msgs.into_iter().chain(lora_note) {
+    if let Some(l) = lora_note {
         say(l);
     }
     say(format!("te     : stand-in {} - {} over {} ({} donor tokens -> {} rows; donor loaded in {:.1} s, its pass {:.2} s)", si.label, key.about,
