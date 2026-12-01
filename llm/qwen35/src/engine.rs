@@ -178,6 +178,36 @@ pub struct Q8 {
     split: Option<DevBuf>,
 }
 
+/// The projections an adapter's LoRA can add to (`set_lora`): a full-attention layer's q (with its output gate: [heads x
+/// 2 x head] rows, as the file stores them), k, v and o; every layer's FFN gate, up and down
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proj {
+    Q,
+    K,
+    V,
+    O,
+    Gate,
+    Up,
+    Down,
+}
+
+/// One projection's LoRA as the host has it: A [rank, inputs] and B [outputs, rank], row-major float32; `scale` (alpha /
+/// rank) multiplies B at upload
+pub struct HostLora {
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub rank: usize,
+    pub scale: f32,
+}
+
+/// A token's rows into the first layer (the embedding table's), as a tap names them: llama.cpp's `inp_embd`,
+/// transformers' `hidden_states[0]`
+pub const TAP_EMBD: &str = "inp_embd";
+
+/// `n_out` for a pass that ends with the output norm over every row (its `result_norm` tap) and no head: a text
+/// encoder's (`hidden_rows`)
+const HIDDEN_ONLY: usize = usize::MAX;
+
 /// A matrix [rows (outputs), cols (inputs)]: its stored blocks, or float32 (small or unquantized tensors)
 pub struct Mat {
     pub buf: DevBuf,
@@ -453,6 +483,10 @@ pub struct Qwen35<'g> {
     graphs_off: std::sync::atomic::AtomicBool,
     /// NS_Q35_PROFILE=1: every kernel timed on the device, with its bytes and arithmetic (probe.rs)
     probe: Option<Probe>,
+    /// an adapter's LoRAs on the layers' projections (`set_lora`: a text encoder's), a layer each; empty: none
+    adapter: std::sync::RwLock<Vec<crate::looped::LayerLoras>>,
+    /// loaded as a text encoder (`load_encoder`): no head, no vision tower, no drafts
+    encoder: bool,
     load_s: f64,
     load_bytes: u64,
 }
@@ -581,6 +615,17 @@ impl<'g> Qwen35<'g> {
     /// head and the draft block on the last. `kv`: the context the sessions reserve (tokens in all; 0: 32K) - a split
     /// plans their caches on the GPUs of their layers.
     pub fn load(f: &'g Gguf, gpus: &[Arc<Gpu>], draft: bool, kv: (usize, usize), log: &mut dyn FnMut(String)) -> Result<Qwen35<'g>> {
+        Self::load_as(f, gpus, draft, kv, false, log)
+    }
+
+    /// The model as a text encoder (another model's conditioning from its hidden states: `hidden_rows`, `set_lora`):
+    /// its layers and output norm on `gpu`, no head (the output matrix is not read), no vision tower, no drafts; `ctx`
+    /// the context its sessions reserve
+    pub fn load_encoder(f: &'g Gguf, gpu: &Arc<Gpu>, ctx: usize, log: &mut dyn FnMut(String)) -> Result<Qwen35<'g>> {
+        Self::load_as(f, std::slice::from_ref(gpu), false, (ctx, 1), true, log)
+    }
+
+    fn load_as(f: &'g Gguf, gpus: &[Arc<Gpu>], draft: bool, kv: (usize, usize), encoder: bool, log: &mut dyn FnMut(String)) -> Result<Qwen35<'g>> {
         let t0 = Instant::now();
         if gpus.is_empty() {
             return Err(e("no GPU"));
@@ -608,7 +653,9 @@ impl<'g> Qwen35<'g> {
         // the plan: every tensor but the token embedding, a prompt chunk's work, 1.5 GiB to spare (the xe driver has
         // no out-of-memory error: past the card it spills to host memory)
         let embd = f.tensor("token_embd.weight").ok_or_else(|| e("no token_embd.weight"))?.clone();
-        let weights: u64 = f.tensors.iter().filter(|t| t.name != "token_embd.weight" && !t.name.starts_with(&format!("blk.{}.", g.layers))).map(|t| t.bytes).sum();
+        // (a text encoder reads no head)
+        let weights: u64 = f.tensors.iter().filter(|t| t.name != "token_embd.weight" && !t.name.starts_with(&format!("blk.{}.", g.layers)))
+            .filter(|t| !(encoder && t.name == "output.weight")).map(|t| t.bytes).sum();
         let layer_w: Vec<u64> = (0..g.layers).map(|l| {
             let p = format!("blk.{l}.");
             f.tensors.iter().filter(|t| t.name.starts_with(&p)).map(|t| t.bytes).sum()
@@ -876,7 +923,12 @@ impl<'g> Qwen35<'g> {
             }
         }
         let output_norm = vec_mat(f, &lastg, k, "output_norm.weight", &mut loaded)?.buf;
-        let output = vec_mat(f, &lastg, k, if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, &mut loaded)?;
+        // a text encoder's pass ends at the output norm (`hidden_rows`): no head, a matrix of no rows in its place
+        let output = if encoder {
+            Mat { buf: DevBuf::f32(&lastg, 1)?, ty: GType::F32, rows: 0, cols: g.n_embd }
+        } else {
+            vec_mat(f, &lastg, k, if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, &mut loaded)?
+        };
         let mtp = match (mfile, &cal_mtp) {
             (Some(m), _) => Some(load_mtp(m, &g, &lastg, k, &mut loaded)?),
             (None, Some(p)) => {
@@ -981,7 +1033,7 @@ impl<'g> Qwen35<'g> {
         };
         // the vision tower: its file's settings and learned positions here, its weights read a layer at a time when a
         // picture comes (into the first GPU's prompt arena, which bounds a picture's patches)
-        let vision = match crate::vision::sidecar(&f.paths[0]) {
+        let vision = match crate::vision::sidecar(&f.paths[0]).filter(|_| !encoder) {
             Some(path) => {
                 let room = devs[0].arena.len().saturating_sub(VIT_FIXED) / VIT_PER_PATCH / 4;
                 let most = crate::vision::max_tokens().min(room);
@@ -1001,6 +1053,7 @@ impl<'g> Qwen35<'g> {
         Ok(Qwen35 { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(Vec::new()), k, layers, output_norm, output, embd, chunk,
                     work: Mutex::new(()), mtp, eagle, dspine, lp, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, second: None, of: Vec::new(), loops: snap_loops }), vh, next_id: 0.into(), vision, capture: Mutex::new(None), kv_rot: kv_rot() && kv_tys.iter().any(|t| *t != KvTy::F16), kv_tys, graphs: Mutex::new(Graphs::default()), skip: false.into(), graphs_off: false.into(),
                     probe,
+                    adapter: std::sync::RwLock::new(Vec::new()), encoder,
                     load_s, load_bytes: loaded })
     }
 
@@ -1957,6 +2010,7 @@ impl<'g> Qwen35<'g> {
         snaps.of.clear();
         self.phase("embed");
         let mut x = self.embed(tokens)?;
+        tap(TAP_EMBD, &x)?;
         if pictures {
             self.put_images(tokens, &x)?;
         }
@@ -1978,7 +2032,7 @@ impl<'g> Qwen35<'g> {
             None => None,
         };
         // decode rows (no pictures, no capture, no profile, no EAGLE, not looped): the layers as graphs
-        let graphed = t <= 8 && !pictures && !probing && self.probe.is_none() && self.eagle.is_none() && self.dspine.is_none() && self.lp.is_none()
+        let graphed = t <= 8 && n_out != HIDDEN_ONLY && !pictures && !probing && self.probe.is_none() && self.eagle.is_none() && self.dspine.is_none() && self.lp.is_none()
             && graphs_on() && !self.graphs_off.load(std::sync::atomic::Ordering::Relaxed);
         if graphed {
             self.graph_start((s.id, t, snapping))?;
@@ -1997,6 +2051,8 @@ impl<'g> Qwen35<'g> {
         let mut lj = 0;
         let ne = g.n_embd;
         // the arena past this point is the layer's own, made again each layer
+        // an adapter's LoRAs (`set_lora`), on the first pass over each layer
+        let adapter = self.adapter.read().unwrap();
         for &(l, p) in &steps {
             let ly = &self.layers[l];
             let st = match (p, lp) {
@@ -2041,7 +2097,7 @@ impl<'g> Qwen35<'g> {
                 let (_, _, _, all) = lbufs.as_ref().ok_or_else(|| e("qwen35: a loop pass before the core"))?;
                 self.loop_mix(lpx, p, l - lpx.cs, all, &x, t)?;
             }
-            let lr = lp.and_then(|lpx| lpx.loras(l, p));
+            let lr = lp.and_then(|lpx| lpx.loras(l, p)).or_else(|| if p == 0 { adapter.get(l) } else { None });
             self.phase(match (p > 0, ly.full.is_some()) { (false, true) => "attention", (false, false) => "deltanet", (true, true) => "loop attention", (true, false) => "loop deltanet" });
             let hq8 = self.norm(&x, &ly.attn_norm, &h, t, g.n_embd)?;
             let out = match (st, &ly.full, &ly.linear) {
@@ -2069,6 +2125,7 @@ impl<'g> Qwen35<'g> {
             self.matmul("gate", &ly.gate, &h, hq8.as_ref(), t, &ffn_g)?;
             self.matmul("up", &ly.up, &h, hq8.as_ref(), t, &ffn_u)?;
             if let Some(lr) = lr {
+                self.lora(&lr.gate, &h, t, &ffn_g)?;
                 self.lora(&lr.up, &h, t, &ffn_u)?;
             }
             let nf = t * g.n_ff;
@@ -2127,6 +2184,13 @@ impl<'g> Qwen35<'g> {
         let n = n_out.clamp(1, t);
         let ne = g.n_embd;
         self.phase("head");
+        if n_out == HIDDEN_ONLY {
+            // a text encoder's pass: every row normed for the tap, no head
+            let normed = self.arena().f32(t * ne)?;
+            self.norm(&x, &self.output_norm, &normed, t, ne)?;
+            tap("result_norm", &normed)?;
+            return Ok(Vec::new());
+        }
         let (normed, nq8) = if let Some(ms) = s.mtp.as_ref().filter(|_| self.mtp.is_some()) {
             let all = self.arena().f32(t * ne)?;
             let q = self.norm(&x, &self.output_norm, &all, t, ne)?;
@@ -2938,6 +3002,66 @@ impl<'g> Qwen35<'g> {
 
     pub fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         self.pass(s, tokens, n_out, tap)
+    }
+
+    /// A text encoder's pass (at most `prefill_chunk` rows): the rows through every layer and the output norm, no head.
+    /// What it gives is what `tap` reads: `TAP_EMBD` (the embedding rows), `l_out-N` (layer N's output), `result_norm`
+    /// (every row normed)
+    pub fn hidden_rows(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<()> {
+        self.pass(s, tokens, HIDDEN_ONLY, tap).map(|_| ())
+    }
+
+    /// An adapter's LoRAs on the layers' projections from now on, in place of any set before (empty: none): (layer,
+    /// projection, its A and B). Each goes onto its layer's GPU as float32 (B scaled); q, k, v and o only on a
+    /// full-attention layer. A text encoder's adapter (H3's stand-in encoder keys), a few hundred MB beside the model.
+    /// Returns the bytes uploaded.
+    pub fn set_lora(&self, adds: Vec<(usize, Proj, HostLora)>) -> Result<u64> {
+        let _w = self.work.lock().unwrap();
+        if self.lp.is_some() && !adds.is_empty() {
+            return Err(e("qwen35: an adapter's LoRAs on a looped model"));
+        }
+        let g = &self.g;
+        let mut by: Vec<crate::looped::LayerLoras> = (0..g.layers).map(|_| crate::looped::LayerLoras::default()).collect();
+        let mut bytes = 0u64;
+        for (l, p, h) in adds {
+            let ly = self.layers.get(l).ok_or_else(|| e(format!("a LoRA for layer {l}; the model has {}", g.layers)))?;
+            let m = match (p, &ly.full) {
+                (Proj::Q, Some(f)) => &f.q,
+                (Proj::K, Some(f)) => &f.k,
+                (Proj::V, Some(f)) => &f.v,
+                (Proj::O, Some(f)) => &f.o,
+                (Proj::Gate, _) => &ly.gate,
+                (Proj::Up, _) => &ly.up,
+                (Proj::Down, _) => &ly.down,
+                (p, None) => return Err(e(format!("a {p:?} LoRA for layer {l}, a DeltaNet layer (attention LoRAs go on the full-attention layers)"))),
+            };
+            let (n, k, r) = (m.rows, m.cols, h.rank);
+            if r == 0 || h.a.len() != r * k || h.b.len() != n * r {
+                return Err(e(format!("layer {l} {p:?}: A of {} and B of {} values for rank {r} over a [{n}, {k}] matrix", h.a.len(), h.b.len())));
+            }
+            let gpu = &self.devs[self.layer_dev[l]].gpu;
+            let b = crate::looped::fold_b(&h.b, r, None, h.scale);
+            let lo = crate::looped::Lora { a: Arc::new(crate::looped::up(gpu, &h.a, &mut bytes)?), b: crate::looped::up(gpu, &b, &mut bytes)?, rank: r, inp: k,
+                                           out: n };
+            let slot = &mut by[l];
+            *match p {
+                Proj::Q => &mut slot.q,
+                Proj::K => &mut slot.k,
+                Proj::V => &mut slot.v,
+                Proj::O => &mut slot.o,
+                Proj::Gate => &mut slot.gate,
+                Proj::Up => &mut slot.up,
+                Proj::Down => &mut slot.down,
+            } = Some(lo);
+        }
+        let none = |x: &crate::looped::LayerLoras| [&x.q, &x.k, &x.v, &x.o, &x.gate, &x.up, &x.down].iter().all(|v| v.is_none());
+        *self.adapter.write().unwrap() = if by.iter().all(none) { Vec::new() } else { by };
+        Ok(bytes)
+    }
+
+    /// Whether this copy was loaded as a text encoder (`load_encoder`)
+    pub fn is_encoder(&self) -> bool {
+        self.encoder
     }
 
     pub fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {

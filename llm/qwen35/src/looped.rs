@@ -186,7 +186,8 @@ pub struct Lora {
     pub out: usize,
 }
 
-/// A layer's LoRAs, by the engine's matrices (DeltaNet qkv / beta / alpha / out, attention q / k / v / o, FFN up / down)
+/// A layer's LoRAs, by the engine's matrices (DeltaNet qkv / beta / alpha / out, attention q / k / v / o, FFN gate / up /
+/// down; the FFN gate's only from an adapter set by `Qwen35::set_lora`)
 #[derive(Default)]
 pub struct LayerLoras {
     pub qkv: Option<Lora>,
@@ -197,6 +198,7 @@ pub struct LayerLoras {
     pub k: Option<Lora>,
     pub v: Option<Lora>,
     pub o: Option<Lora>,
+    pub gate: Option<Lora>,
     pub up: Option<Lora>,
     pub down: Option<Lora>,
 }
@@ -281,7 +283,7 @@ pub fn gpu_bytes(path: &Path, passes: usize) -> Result<u64> {
     Ok(b + 2 * ne * 4 * (passes - 1) as u64)
 }
 
-fn up(gpu: &Arc<Gpu>, v: &[f32], bytes: &mut u64) -> Result<DevBuf> {
+pub(crate) fn up(gpu: &Arc<Gpu>, v: &[f32], bytes: &mut u64) -> Result<DevBuf> {
     let b = DevBuf::f32(gpu, v.len().max(1))?;
     b.write(0, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
     *bytes += (v.len() * 4) as u64;
