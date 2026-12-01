@@ -25,6 +25,8 @@ pub const ARCH: &str = "minimax-h3";
 /// The files it takes, by role (the denoiser at load; the others go into each job, where a job does not name its own)
 pub const ROLES: &[&str] = &["denoiser", "text-encoder", "tokenizer", "vae", "audio-vae", "vision", "controlnet", "ic-lora", "hyperflow", "adaln", "sharp-lora",
                              "silence", "fast-vae", "mpeg-maps", "region-head", "adapter", "curve",
+                             // the Agnes shared + 8 routed experts of blocks 15-34 (crates/h3/src/moe.rs: the minimax-h3-moe cards)
+                             "experts",
                              // the stand-in text encoder (te_key; also its te-donor-<donor>-<quant> and te-key-<donor>-<kind> roles, any number)
                              "te-sink"];
 
@@ -49,6 +51,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "pi-steps", env: "H3_PI_STEPS", value: "2|4", help: "with a pi-H3 adapter (the card's adapter file): the steps it was distilled for (default: from the file's name)", at: At::Load },
     EngineOption { name: "pi-refs", env: "H3_PI_REFS", value: "0|1", help: "EXPERIMENTAL, with a pi-H3 adapter: let reference pictures, clips and voices through (the adapter over the Ref2VA denoiser, which it was not trained on)", at: At::Load },
     EngineOption { name: "pi-curve", env: "H3_PI_CURVE", value: "FILE", help: "EXPERIMENTAL, with a pi-H3 adapter over another base (Ref2VA): the FL2VA checkpoint whose timestep curve (adaln_t_table) the adapter's AdaLN projections are on", at: At::Load },
+    EngineOption { name: "moe", env: "H3_MOE", value: "0|1", help: "with an experts file (the minimax-h3-moe cards): run blocks 15-34's MLP on the shared + 8 routed experts (1, default) or on the dense MLP (0: the base model, the same card - an A/B)", at: At::Load },
+    EngineOption { name: "moe-resident", env: "H3_MOE_RESIDENT", value: "N", help: "with the experts: keep the first N MoE blocks' experts on the card (0.79 GiB each), the rest in pinned host memory, each sent to a card slot while the block before runs (default 0: all streamed - the card then holds 2.7 GiB less than the dense model)", at: At::Load },
     EngineOption { name: "regen-vae", env: "H3_REGEN_VAE", value: "fast|standard", help: "regen2k's decoder: Open-H3-Regenerate-2K's fast decoder (the card's fast-vae file; the H3 video silo's kernels) or the H3 video decoder (default standard)", at: At::Load },
     EngineOption { name: "vae-attn-per-tile", env: "H3_VAE_ATTN_PER_TILE", value: "0|1", help: "the video decoder's attention a tile at a time", at: At::Load },
     EngineOption { name: "attn", env: "NSD_ATTN", value: "sage|onednn", help: "long sequences' attention: SageAttention (int8 q, k) or oneDNN's", at: At::Load },
@@ -113,9 +117,22 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
     let mpeg_silo = if mpeg { silo::mpeg().map_err(|e| nextsycl_video::Error(e.0))? } else { None };
     // Regenerate-2K (a card with the IC LoRA): its text encoder's attention runs on the silo (a ~6,500-token prompt)
     let regen_silo = files.contains_key("ic-lora") && matches!(silo::install(), Ok(Some(_)));
+    // the MoE experts (a card's experts file, unless H3_MOE=0): their scores, gather and scatter-add on the silo
+    let experts = files.get("experts").filter(|_| o.setting("H3_MOE").is_none_or(|v| v != "0"));
+    let moe_silo = match experts {
+        Some(_) => match (silo::moe(), silo::mpeg()) {
+            (Ok(Some(m)), Ok(Some(g))) => Some((m, g)),
+            (Err(x), _) | (_, Err(x)) => {
+                log(format!("silo   : {} - the MoE runs on the shared kernels", x.0));
+                None
+            }
+            _ => None,
+        },
+        None => None,
+    };
     // its own context on the GPU (H3's device), as each worker process had; with MPEG-Diffusion's silo or Regenerate-2K's,
     // a context on the core's queue of the card, so the silo's kernels are ordered with the engine's (and reach its memory)
-    let dev = match (mpeg_silo.is_some() || regen_silo, gpus.first()) {
+    let dev = match (mpeg_silo.is_some() || regen_silo || moe_silo.is_some(), gpus.first()) {
         // SAFETY: the core's GPU (its queue's owner) is kept in the engine beside the device.
         (true, Some(g)) => unsafe { device::Device::on_queue(g.queue(), g.index) }.map_err(ve)?,
         _ => device::Device::open_index(gpu).map_err(ve)?,
@@ -149,6 +166,20 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
         }
         log(format!("pi-h3  : {} applied in {:.1} s", a.describe(), t0.elapsed().as_secs_f64()));
         e.pi = Some(a);
+    }
+    // the MoE: blocks 15-34's MLP on the experts file (its dense MLPs given back)
+    if let Some(path) = experts {
+        if e.pi.is_some() {
+            return Err(nextsycl_video::Error(format!("{ARCH}: the MoE experts and a pi-H3 adapter do not compose: the adapter's fc1 / fc2 LoRAs on blocks 15-34                                                      were distilled on the dense MLP the experts replace (docs/ports/h3-moe.md)")));
+        }
+        let resident = o.setting("H3_MOE_RESIDENT").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let kernels = match (moe_silo, gpus.first()) {
+            (Some((m, g)), Some(gpu)) => Some(silo::moe_kernels(gpu, m, g)),
+            _ => None,
+        };
+        nextsycl_h3::moe::Experts::apply(&mut e.model, path, Some(denoiser.as_path()), resident, kernels, threads, log).map_err(ve)?;
+    } else if files.contains_key("experts") {
+        log(format!("{ARCH}: H3_MOE=0 - the experts file is not loaded, blocks 15-34 run their dense MLP"));
     }
     if mpeg {
         for role in ["mpeg-maps", "region-head"] {

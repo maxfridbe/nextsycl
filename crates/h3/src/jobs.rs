@@ -272,12 +272,27 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
     // (the LoRAs in the merge form are no side path: the warm-up runs without them)
     let warm = if delta.is_some() { None } else { staged(0)? };
     e.model.block(0, &x, &step, &scratch, warm.as_ref(), None)?;
+    // and the MoE's first block (its experts' shapes)
+    if let Some(first) = e.model.moe.as_ref().and_then(|m| m.layers.first().copied()).filter(|f| *f < n) {
+        x.buf.write(0, &xb)?;
+        e.model.block(first, &x, &step, &scratch, None, None)?;
+        if let Some(m) = &e.model.moe {
+            m.take_routes();
+        }
+    }
     dev.wait()?;
     x.buf.write(0, &xb)?;
     let t0 = Instant::now();
+    // each block's time from the end of the one before (the waits below), the MoE blocks' apart
+    let mut per_block = vec![0f64; n];
+    let mut mark = Instant::now();
     // as the denoiser runs them: the next block's streamed matrices and LoRAs sent while a block runs
     for i in 0..n {
         ctl.check_at(dev)?;
+        if i > 0 {
+            per_block[i - 1] = mark.elapsed().as_secs_f64();
+            mark = Instant::now();
+        }
         ctl.step(i, 2 * n);
         dev.wait()?;
         match &delta {
@@ -299,12 +314,21 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
     }
     dev.wait()?;
     let total = t0.elapsed().as_secs_f64();
+    per_block[n - 1] = mark.elapsed().as_secs_f64();
     ctl.say(format!(
         "speed  : {n} blocks on {tokens} tokens in {total:.2} s ({:.1} ms per block), {:.1} of {:.1} GiB in use",
         total * 1e3 / n as f64,
         gib(dev.mem_used()),
         gib(dev.mem_cap())
     ));
+    let moe_blocks: Vec<usize> = (0..n).filter(|i| e.model.moe.as_ref().is_some_and(|m| m.has(*i))).collect();
+    if !moe_blocks.is_empty() {
+        let in_moe: f64 = moe_blocks.iter().map(|i| per_block[*i]).sum();
+        ctl.say(format!("moe    : the {} MoE blocks {:.1} ms per block, the other {} {:.1} ms per block; routing (tokens per expert, summed over the blocks): {:?}",
+                        moe_blocks.len(), in_moe * 1e3 / moe_blocks.len() as f64, n - moe_blocks.len(),
+                        (total - in_moe) * 1e3 / (n - moe_blocks.len()).max(1) as f64,
+                        e.model.moe.as_ref().map(|m| m.take_routes().values().fold(vec![0u64; m.experts], |a, v| a.iter().zip(v).map(|(x, y)| x + y).collect::<Vec<u64>>()))));
+    }
 
     // where it goes: the same again, waiting for the device after every stage
     x.buf.write(0, &xb)?;
@@ -326,8 +350,11 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
             if let Some(p) = ctl.progress.as_mut() {
                 p(n + i, 2 * n);
             }
-            // a streamed block's matrices and its LoRAs to the card, timed apart from the block's own stages
+            // a streamed block's matrices (or its MoE experts) and its LoRAs to the card, timed apart from the block's own stages
             e.model.stage(i)?;
+            if let Some(m) = &e.model.moe {
+                m.stage(i)?;
+            }
             let l = staged(i)?;
             tap("stream", &x)?;
             match (&delta, &l) {
@@ -352,7 +379,10 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
         "x1" | "x2" => "gated add",
         "fc1" => "linear: MLP in",
         "mlp" if chunked => "MLP in row chunks (both linears)",
-        "mlp" => "gated activation + linear: MLP out",
+        "mlp" => "gated activation + linear: MLP out (MoE blocks: the experts' rows added back)",
+        "route" => "MoE: router scores, read back",
+        "shared" => "MoE: index lists, gather, shared expert",
+        "experts" => "MoE: the routed experts",
         "stream" => "streamed block + LoRAs to the card",
         "merge" => "LoRAs merged into the block's int8 copy",
         _ => "other",
@@ -383,7 +413,12 @@ pub fn bench_blocks(e: &Engine, tokens: usize, blocks: Option<usize>, mlp_rows: 
 /// frames written as bytes to hash, and two `[prompt ...]` speed lines. A replayed dump is the deterministic H3 run: the
 /// generate job's clips differ a little run to run (its latents cosine ~0.999 for the base model at 8 steps; a distilled
 /// model carries that further), the denoise job's do not.
-pub fn denoise(e: &Engine, dump_path: &Path, out: Option<&Path>, gate: Option<(&Path, &Path)>, ctl: &mut Ctl) -> Result<Value> {
+///
+/// `trace`: (a file, blocks): instead of sampling, the first call alone, written as the reference checks of
+/// reference/h3-moe/ref.py replay it (`denoiser::Trace`: the stream before every block, the stages of those blocks, each
+/// MoE block's experts per token, the call's velocities).
+pub fn denoise(e: &Engine, dump_path: &Path, out: Option<&Path>, gate: Option<(&Path, &Path)>, trace: Option<(&Path, Vec<usize>)>, ctl: &mut Ctl)
+               -> Result<Value> {
     let t_all = Instant::now();
     let dump = Checkpoint::open(dump_path)?;
     let f32s = |name: &str| -> Result<Vec<f32>> { crate::dtype::bytes_to_f32(&dump.read(name)?, dump.get(name)?.dtype) };
@@ -522,6 +557,47 @@ pub fn denoise(e: &Engine, dump_path: &Path, out: Option<&Path>, gate: Option<(&
         let got = d.capture.take().map(|c| c.1).unwrap_or_default();
         let (rel, cos) = reference::compare(&got, &f32s(&format!("tap.{b}"))?);
         ctl.say(format!("tap    : after block {b:2}: the video rows' stream against the reference's: rel err {rel:.2e}, cosine {cos:.6}"));
+    }
+    if let Some((path, stages)) = trace {
+        let s0 = sigmas[0];
+        let s0_a = crate::layout::time_shift_sigma(s0 as f64, schedule.shift_video as f64, schedule.shift_audio as f64) as f32;
+        let (xv, xa): (Vec<f32>, Vec<f32>) = match pure {
+            true => (noise_v.clone(), noise_a.clone()),
+            false => (noise_v.iter().map(|n| n * s0).collect(), noise_a.iter().map(|n| n * s0_a).collect()),
+        };
+        d.trace = Some(denoiser::Trace { stages: stages.clone(), ..Default::default() });
+        if let Some(m) = &e.model.moe {
+            *m.keep.lock().unwrap_or_else(|x| x.into_inner()) = Some(BTreeMap::new());
+        }
+        let t0 = Instant::now();
+        let (vv, va) = d.net(&xv, &xa, s0, &mut |_| Ok(()))?;
+        let secs = t0.elapsed().as_secs_f64();
+        let t = d.trace.take().ok_or("the trace went missing")?;
+        let (tokens, c) = (t.rows.len(), e.model.cfg.hidden);
+        let mut out: BTreeMap<String, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
+        out.insert("rows".into(), (vec![tokens], t.rows.iter().map(|r| *r as f32).collect()));
+        out.insert("positions".into(), (vec![tokens, 3], t.positions.iter().map(|p| *p as f32).collect()));
+        out.insert("t_emb".into(), (vec![t.t_emb.len() / e.model.cfg.t_dim, e.model.cfg.t_dim], t.t_emb));
+        for (i, x) in t.x.into_iter().enumerate() {
+            out.insert(format!("x.{i:02}"), (vec![tokens, c], x));
+        }
+        for (name, shape, v) in t.taps {
+            out.insert(name, (shape, v));
+        }
+        if let Some(m) = &e.model.moe {
+            for (b, ch) in m.keep.lock().unwrap_or_else(|x| x.into_inner()).take().unwrap_or_default() {
+                out.insert(format!("chosen.{b:02}"), (vec![ch.len()], ch.iter().map(|x| *x as f32).collect()));
+            }
+        }
+        out.insert("velocity.video".into(), (vec![vv.len()], vv));
+        out.insert("velocity.audio".into(), (vec![va.len()], va));
+        let mut meta = BTreeMap::new();
+        meta.insert("sigma".to_string(), s0.to_string());
+        meta.insert("moe".to_string(), e.model.moe.as_ref().map_or("none".to_string(), |m| m.path.display().to_string()));
+        meta.insert("denoiser".to_string(), e.ck.path.display().to_string());
+        crate::safetensors::write_f32(path, &out, &meta)?;
+        ctl.say(format!("trace  : the first call ({tokens} tokens, {secs:.1} s with the reads) written to {}", path.display()));
+        return Ok(json!({"trace": path, "tokens": tokens}));
     }
     let mut per_step = Vec::new();
     let mut worst = 1f64;
@@ -2631,7 +2707,10 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
             let dump = spec.get("dump").and_then(|d| d.as_str()).ok_or("denoise needs \"dump\": a run dump the engine can read")?;
             let out = spec.get("out").and_then(|d| d.as_str()).map(Path::new);
             let s = |k: &str| spec.get(k).and_then(|d| d.as_str()).map(Path::new);
-            denoise(e, Path::new(dump), out, s("logits-out").zip(s("gen-out")), ctl)
+            // "trace": the first call written for reference/h3-moe/ref.py, with the stages of "trace_blocks" (comma-separated)
+            let blocks: Vec<usize> = spec.get("trace_blocks").and_then(|v| v.as_str()).map(|v| v.split(',').filter_map(|b| b.trim().parse().ok()).collect())
+                .unwrap_or_default();
+            denoise(e, Path::new(dump), out, s("logits-out").zip(s("gen-out")), s("trace").map(|p| (p, blocks)), ctl)
         }
         "decode" => {
             let s = |k: &str| spec.get(k).and_then(|d| d.as_str()).map(Path::new);

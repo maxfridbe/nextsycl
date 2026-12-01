@@ -5,7 +5,9 @@
  *    running softmax state), and an indexed row copy (the window order in and out); without the silo the regen2k job
  *    decodes with the full H3 decoder;
  *  - MPEG-Diffusion's gather for the two-track steps (crates/h3/src/mpeg.rs), opened when a model card turns the
- *    two-track mode on (H3_MPEG); without it (or with NS_SILO=0) those steps copy one row at a time.
+ *    two-track mode on (H3_MPEG); without it (or with NS_SILO=0) those steps copy one row at a time;
+ *  - the MoE MLP's router scores and its experts' rows added back (crates/h3/src/moe.rs, the minimax-h3-moe cards), with
+ *    the gather; without them the MoE scores on the shared linear (bfloat16) and moves rows a run at a time.
  * Built apart from the kind's library with sycl-tla's flags (kernels/build.sh: the silo's tla/ sources, all of them -
  * tla/fastvae.cpp, tla/gather.cpp), so it does not use the shared part's ns_gpu: calls take the GPU's SYCL queue
  * (nextsycl-core's Gpu::queue) and say why they failed in ns_video_h3_silo_error(). Every call is queued on that queue
@@ -86,6 +88,25 @@ int ns_video_h3_silo_gather_supported(int64_t width, int64_t src_stride, int64_t
  * values from the qkv buffer (rows of 3 H D, k at H D, v at 2 H D) without one copy a row. */
 int ns_video_h3_silo_gather(void* queue, void* dst, int64_t dst_stride, const void* src, int64_t src_stride, const int32_t* idx, int64_t rows,
                             int64_t width, int64_t src_rows);
+
+/* The MoE MLP of MiniMax H3's Agnes shared + 8 routed experts conversion (crates/h3/src/moe.rs, tla/moe.cpp; the rows
+ * reach the experts through `gather` above). */
+enum { ns_video_h3_silo_moe_max_experts = 16 };
+
+/* Whether the MoE kernels take these sizes (1): rows of `width` values, width a multiple of 8, 1 to 16 experts */
+int ns_video_h3_silo_moe_supported(int64_t width, int64_t experts);
+
+/* The router's scores in float32: out[r * E + e] = sum_k h[r, k] router[e, k], h bfloat16 [S, C], router float32 [E, C],
+ * out float32 [S, E]. (The reference scores normalize(h) @ router^T: a positive factor a row, which never changes the
+ * row's highest score - the expert it takes.) */
+int ns_video_h3_silo_moe_logits(void* queue, const void* h, int64_t S, int64_t C, const float* router, int64_t E, float* out);
+
+/* The routed experts' rows added back in token order, bfloat16 (the sum in float32, rounded to nearest even):
+ *   dst[didx[i] * dst_stride + c] += src[sidx[i] * src_stride + c]      i < n, c < width
+ * didx, sidx int32 [n] in device memory, didx without repeats (each token takes one expert); a pair with an index
+ * outside [0, dst_rows) or [0, src_rows) is skipped. */
+int ns_video_h3_silo_moe_scatter_add(void* queue, void* dst, int64_t dst_stride, const int32_t* didx, const void* src, int64_t src_stride,
+                                     const int32_t* sidx, int64_t n, int64_t width, int64_t dst_rows, int64_t src_rows);
 
 #ifdef __cplusplus
 }

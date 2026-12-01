@@ -464,6 +464,8 @@ pub struct Denoiser<'a> {
     /// (block, taps): the next two-track call (`net_two_track`) keeps that block's raw qkv and attention output as
     /// float32 ("qkv" [rows, 3 H D], "att" [rows, H D]) - the reference checks of docs/ports/mpeg-diffusion.md
     pub taps: Option<(usize, Taps)>,
+    /// what the next `net` call keeps for a reference check (the denoise job's `trace`: reference/h3-moe/ref.py)
+    pub trace: Option<Trace>,
     /// LoRAs of the loaded model itself (pi-H3's adapter, `piflow::Adapter`), run beside a request's `lora` in every
     /// call
     pub base_lora: Option<&'a crate::lora::LoraSet>,
@@ -485,6 +487,20 @@ pub struct DwdCapture {
     pub at: f32,
     pub hidden: Vec<f32>,
     pub temb: Vec<f32>,
+}
+
+/// One `net` call as the reference checks replay it (`Denoiser::trace`): each token's table row, its positions and the
+/// call's timestep embeddings; the stream before every block and after the last (float32 [tokens, hidden]); and the
+/// named stages (the blocks' taps: "b15.h2", "b15.route", "b15.mlp" ...) of the blocks in `stages`
+#[derive(Default)]
+pub struct Trace {
+    pub stages: Vec<usize>,
+    pub rows: Vec<i32>,
+    pub positions: Vec<f64>,
+    pub t_emb: Vec<f32>,
+    pub x: Vec<Vec<f32>>,
+    /// (name, shape, values)
+    pub taps: Vec<(String, Vec<usize>, Vec<f32>)>,
 }
 
 /// Named float32 copies of a block's buffers (`Denoiser::taps`)
@@ -633,6 +649,7 @@ impl<'a> Denoiser<'a> {
             hyperflow: None,
             capture: None,
             taps: None,
+            trace: None,
             base_lora: None,
             pure_noise: false,
             dwd: None,
@@ -777,6 +794,9 @@ impl<'a> Denoiser<'a> {
         let dev = self.x.buf.device().clone();
         let (ts, final_v, final_a) = self.timesteps(sigma);
         let t_emb = ts.embeddings(&o.t_table, cfg.t_dim);
+        if let Some(t) = self.trace.as_mut() {
+            (t.rows, t.positions, t.t_emb) = (ts.rows.clone(), self.layout.positions.clone(), t_emb.clone());
+        }
         let (step, hf_final) = match self.hyperflow {
             Some(hf) => {
                 let (tables, shift, scale) = hf.tables_at(&ts.values, ts.values[ts.video_index], sigma, cfg.hidden, cfg.modalities)?;
@@ -851,6 +871,25 @@ impl<'a> Denoiser<'a> {
                     self.blocks.forget_merged()?;
                 }
                 (None, Some(_)) => return Err(Error("LoRAs in the merge form need the denoiser's merge buffer (merge_loras)".into())),
+                _ if self.trace.is_some() => {
+                    // a reference check: the stream before the block, and the block's stages when it is one of those asked for
+                    let staged = self.trace.as_ref().is_some_and(|t| t.stages.contains(&i));
+                    let before = self.x.to_f32()?;
+                    let mut kept: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+                    let mut keep = |name: &str, t: &Tensor| -> Result<()> {
+                        kept.push((format!("b{i}.{name}"), t.shape.clone(), t.to_f32()?));
+                        Ok(())
+                    };
+                    let tap: Option<crate::dit::Tap> = if staged { Some(&mut keep) } else { None };
+                    self.blocks.block(i, &self.x, &step, &self.scratch, lora, tap)?;
+                    if let Some(t) = self.trace.as_mut() {
+                        t.x.push(before);
+                        t.taps.extend(kept);
+                        if i + 1 == nb {
+                            t.x.push(self.x.to_f32()?);
+                        }
+                    }
+                }
                 _ => self.blocks.block(i, &self.x, &step, &self.scratch, lora, None)?,
             }
             if prefetch {

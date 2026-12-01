@@ -83,6 +83,8 @@ pub enum Weight {
     I8(Int8Linear),
     K(KLinear),
     Streamed(StreamedLinear),
+    /// a matrix the block no longer runs: its MLP replaced by experts (moe.rs), the dense matrix given back
+    Replaced { n: usize, k: usize },
 }
 
 impl Weight {
@@ -91,7 +93,7 @@ impl Weight {
         match self {
             Weight::I8(l) => l.group,
             Weight::Streamed(l) => l.group,
-            Weight::K(_) => None,
+            Weight::K(_) | Weight::Replaced { .. } => None,
         }
     }
 
@@ -101,6 +103,7 @@ impl Weight {
             Weight::I8(l) => (l.outputs(), l.inputs()),
             Weight::K(l) => (l.n, l.k),
             Weight::Streamed(l) => (l.n, l.k),
+            Weight::Replaced { n, k } => (*n, *k),
         }
     }
 }
@@ -264,6 +267,14 @@ impl Block {
         }
         *slot = w;
         Ok(())
+    }
+
+    /// The MLP's two matrices given back (the block's MLP runs on experts: moe.rs)
+    pub fn replace_mlp(&mut self) {
+        for w in [&mut self.fc1, &mut self.fc2] {
+            let (n, k) = w.size();
+            *w = Weight::Replaced { n, k };
+        }
     }
 
     /// The four block matrices, in product order: qkv, out, fc1, fc2
@@ -486,6 +497,9 @@ pub struct Blocks {
     /// rows gathered by index from a strided buffer, when an engine brings the kernel (the H3 video silo's, for
     /// MPEG-Diffusion's two-track attention); else one copy a row
     pub gather: Option<crate::mpeg::GatherFn>,
+    /// the MoE experts of some blocks (the minimax-h3-moe cards: moe.rs), which run those blocks' MLP in place of the
+    /// dense one
+    pub moe: Option<crate::moe::Experts>,
 }
 
 impl Blocks {
@@ -547,7 +561,8 @@ impl Blocks {
             }
             None => None,
         };
-        Ok(Blocks { cfg, blocks, load_seconds: loaded.seconds, load_bytes: loaded.bytes, kquant, wbuf, attention: None, product: None, staging, gather: None })
+        Ok(Blocks { cfg, blocks, load_seconds: loaded.seconds, load_bytes: loaded.bytes, kquant, wbuf, attention: None, product: None, staging, gather: None,
+                    moe: None })
     }
 
     /// The card the blocks are on
@@ -675,7 +690,7 @@ impl Blocks {
 
     /// Whether the blocks stream from the file (`prefetch` has work to do)
     pub fn streams(&self) -> bool {
-        self.staging.is_some()
+        self.staging.is_some() || self.moe.as_ref().is_some_and(|m| m.streams())
     }
 
     /// `out = linear(x)` with one of the blocks' matrices.
@@ -688,6 +703,7 @@ impl Blocks {
                 let c = st.slots[slot].iter().find(|c| c.outputs() == l.n && c.inputs() == l.k).ok_or("no card copy of that shape")?;
                 c.forward(x, out)
             }
+            Weight::Replaced { .. } => Err(Error("a matrix the experts replaced (moe.rs) was asked for".into())),
             Weight::K(l) => {
                 let wbuf = self.wbuf.as_ref().ok_or("a k-quant matrix without its expansion buffer")?;
                 if let Some(f) = &self.product {
@@ -718,6 +734,9 @@ impl Blocks {
         let cfg = &self.cfg;
         let b = &self.blocks[index];
         self.stage(index)?;
+        if let Some(m) = &self.moe {
+            m.stage(index)?;
+        }
         let [shift_a, scale_a, gate_a, shift_m, scale_m, gate_m] = &step.tables[index];
         let mut tap = |name: &str, t: &Tensor| -> Result<()> {
             match tap.as_mut() {
@@ -754,7 +773,14 @@ impl Blocks {
         // MLP half
         ops::rms_norm_mod(x, &b.norm2, cfg.norm_eps, Some(&Mod { rows: &step.rows, scale: scale_m, shift: shift_m }), &s.h)?;
         tap("h2", &s.h)?;
+        let moe = self.moe.as_ref().filter(|m| m.has(index));
         match &s.mlp_chunk {
+            // the experts in place of the dense MLP (a request's LoRAs on fc1 / fc2 have no matrix to act on here, as in
+            // ComfyUI-H3-MoE: those of the other blocks, and every attention LoRA, still run)
+            _ if moe.is_some() => {
+                let m = moe.ok_or("the MoE went missing")?;
+                m.mlp(index, s, step.tokens, &mut tap)?;
+            }
             None => {
                 self.mm(&b.fc1, &s.h, &s.fc1)?;
                 side(lora, 2, &s.h, &s.fc1, &s.lora)?;

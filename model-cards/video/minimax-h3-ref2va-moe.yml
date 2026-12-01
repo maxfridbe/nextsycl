@@ -1,0 +1,82 @@
+# MiniMax H3 Ref2VA MoE (int8 ConvRot Ref2VA, blocks 15-34 on a shared + 8 routed experts)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+# the experts work only with the base they were built from: this file's metadata names minimax_h3_ref2va_pruned_int8_convrot.safetensors;
+# Agnes-AI trained the router and the LoRA on FL2VA, not on Ref2VA (docs/ports/h3-moe.md)
+id: minimax-h3-ref2va-moe
+kind: video
+arch: minimax-h3
+license: minimax-h3-community
+commercial: true
+license_note: 'The experts file is a derived work: slices of MiniMax H3''s dense MLP neurons (its minimax_h3_ref2va_pruned_int8_convrot denoiser, MiniMax H3 Community License: not licensed in the European Union, the United Kingdom, the Republic of Korea or the United States of America; written authorization from MiniMax above US$20 million yearly revenue; products show "Powered by MiniMax H3"; its Acceptable Use Policy; outputs may not improve another model) gathered by Agnes-AI''s neuron partition (init.json) with Agnes-AI''s trained router and rank-64 LoRA (step-60) merged in (Agnes-AI/Agnes-Video-H3-MoE: its model card names the MiniMax H3 Community License; its DiffSynth code snapshot Apache-2.0), built and requantized by Winnougan''s ComfyUI-H3-MoE (MIT) - the MiniMax H3 Community License applies to the whole. The rest is the minimax-h3-ref2va card''s files under their own terms (the Qwen3-VL-32B encoder underneath Apache-2.0; the latent upscaler Apache-2.0; the Qwen2.5 tokenizer files from ComfyUI''s GPL-3.0 repository). Not an official MiniMax or Agnes-AI product.'
+title: 'MiniMax H3 Ref2VA MoE (int8 ConvRot Ref2VA, blocks 15-34 on a shared + 8 routed experts)'
+about: the minimax-h3-ref2va card's int8 Ref2VA denoiser with Agnes-AI's shared + 8 routed experts conversion of blocks 15-34 (the router and LoRA were trained on FL2VA); everything else the minimax-h3-ref2va card's
+gpus: '0'
+defaults:
+  steps: 8
+  seconds: 2.0
+  size: 384x288
+env: {}
+files:
+  denoiser: h3-denoiser-ref2va-int8
+  text-encoder: h3-te-32b-q4km
+  tokenizer: h3-tokenizer-vocab
+  tokenizer-merges: h3-tokenizer-merges
+  tokenizer-config: h3-tokenizer-config
+  vae: h3-vae
+  audio-vae: h3-audio-vae
+  upscaler: h3-upscaler
+  vision: h3-te-visual
+  embedding-art-is-explosion: h3-embedding-art-is-explosion
+  embedding-blooming-flowers: h3-embedding-blooming-flowers
+  embedding-bullet-time: h3-embedding-bullet-time
+  embedding-dark-magic: h3-embedding-dark-magic
+  embedding-fire-breath: h3-embedding-fire-breath
+  embedding-four-seasons: h3-embedding-four-seasons
+  embedding-kiss-camera: h3-embedding-kiss-camera
+  embedding-spiral-ascent: h3-embedding-spiral-ascent
+  embedding-storm-magic: h3-embedding-storm-magic
+  embedding-truman-show: h3-embedding-truman-show
+  experts:
+    key: h3-moe-experts-ref2va-int8
+    url: https://huggingface.co/Winnougan/MiniMax-H3-MoE-Experts/resolve/100a79f23acaa03c8a91a79fe90fae018bd249a6/h3_moe_minimax-h3_ref2va_pruned_int8_convrot.safetensors
+    size: 16861190232
+    sha256: 3675595668141ae648bc9db81cecbeba13bc9f7876e064f5b9efb92417c132da
+    path: minimax-h3-moe/h3_moe_minimax-h3_ref2va_pruned_int8_convrot.safetensors
+optional_files:
+  te-donor-0p8b-bf16: h3-te-donor-qwen35-0p8b-bf16
+  te-donor-0p8b-q3_k_m: h3-te-donor-qwen35-0p8b-q3km
+  te-donor-0p8b-q4_k_m: h3-te-donor-qwen35-0p8b-q4km
+  te-donor-0p8b-q5_k_m: h3-te-donor-qwen35-0p8b-q5km
+  te-donor-0p8b-q6_k: h3-te-donor-qwen35-0p8b-q6k
+  te-donor-0p8b-q8_0: h3-te-donor-qwen35-0p8b-q80
+  te-donor-2b-bf16: h3-te-donor-qwen35-2b-bf16
+  te-donor-2b-q3_k_m: h3-te-donor-qwen35-2b-q3km
+  te-donor-2b-q4_k_m: h3-te-donor-qwen35-2b-q4km
+  te-donor-2b-q5_k_m: h3-te-donor-qwen35-2b-q5km
+  te-donor-2b-q6_k: h3-te-donor-qwen35-2b-q6k
+  te-donor-2b-q8_0: h3-te-donor-qwen35-2b-q80
+  te-donor-4b-q3_k_m: h3-te-donor-qwen35-4b-q3km
+  te-donor-4b-q4_k_m: h3-te-donor-qwen35-4b-q4km
+  te-donor-4b-q5_k_m: h3-te-donor-qwen35-4b-q5km
+  te-donor-4b-q6_k: h3-te-donor-qwen35-4b-q6k
+  te-donor-4b-q8_0: h3-te-donor-qwen35-4b-q80
+  te-donor-9b-q3_k_m: h3-te-donor-qwen35-9b-q3km
+  te-donor-9b-q4_k_m: h3-te-donor-qwen35-9b-q4km
+  te-donor-9b-q5_k_m: h3-te-donor-qwen35-9b-q5km
+  te-donor-9b-q6_k: h3-te-donor-qwen35-9b-q6k
+  te-donor-9b-q8_0: moss-image-qwen35-9b-q8
+  te-donor-27b-q8_0: q27-q8
+  te-donor-27b-q4_k_m: q27-q4
+  te-key-0p8b-lora: h3-te-key-lora-0p8b
+  te-key-2b-lora: h3-te-key-lora-2b
+  te-key-4b-lora: h3-te-key-lora-4b
+  te-key-9b-lora: h3-te-key-lora-9b
+  te-key-27b-lora: h3-te-key-lora-27b
+  te-key-0p8b-ridge: h3-te-key-ridge-0p8b
+  te-key-2b-ridge: h3-te-key-ridge-2b
+  te-key-4b-ridge: h3-te-key-ridge-4b
+  te-key-9b-ridge: h3-te-key-ridge-9b
+  te-key-27b-ridge: h3-te-key-ridge-27b
+  te-key-27b-legacy: h3-te-key-legacy-27b
+  te-sink: h3-te-token0-sink
+guide: guides/minimax-h3.md

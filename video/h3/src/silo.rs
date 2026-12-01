@@ -4,7 +4,9 @@
 //!   (`nextsycl_h3::fastvae::install`); without the silo the regen2k job decodes with the H3 video decoder;
 //! - the indexed row copy MPEG-Diffusion's two-track attention assembles the full-resolution queries' keys and values
 //!   with (crates/h3/src/mpeg.rs); without it (or with NS_SILO=0) the two-track steps copy one row at a time through
-//!   the shared kernels (slower, the same bits).
+//!   the shared kernels (slower, the same bits);
+//! - the MoE MLP's router scores and scatter-add (with the gather; crates/h3/src/moe.rs, the minimax-h3-moe cards);
+//!   without them the MoE scores on the shared bfloat16 linear and moves rows a run at a time.
 //!
 //! Every call takes the GPU's SYCL queue and reports failures through `ns_video_h3_silo_error`.
 
@@ -97,4 +99,75 @@ pub fn gather(gpu: &Arc<Gpu>, s: &'static Mpeg) -> GatherFn {
         }
         Ok(true)
     })
+}
+
+/// The MoE's part of the silo (the minimax-h3-moe cards: crates/h3/src/moe.rs)
+#[allow(clippy::type_complexity)]
+pub struct Moe {
+    pub error: unsafe extern "C" fn() -> *const c_char,
+    pub supported: unsafe extern "C" fn(i64, i64) -> i32,
+    pub logits: unsafe extern "C" fn(*mut c_void, *const c_void, i64, i64, *const f32, i64, *mut f32) -> i32,
+    pub scatter_add: unsafe extern "C" fn(*mut c_void, *mut c_void, i64, *const i32, *const c_void, i64, *const i32, i64, i64, i64, i64) -> i32,
+}
+
+/// The MoE's part of the silo, when built (None: NS_SILO=0, or no file)
+pub fn moe() -> nextsycl_core::Result<Option<&'static Moe>> {
+    static S: OnceLock<Result<Option<Moe>, String>> = OnceLock::new();
+    S.get_or_init(|| {
+        let Some(lib) = nextsycl_core::silo(SILO).map_err(|e| e.0)? else { return Ok(None) };
+        Ok(Some(Moe {
+            error: sym!(lib, "ns_video_h3_silo_error"),
+            supported: sym!(lib, "ns_video_h3_silo_moe_supported"),
+            logits: sym!(lib, "ns_video_h3_silo_moe_logits"),
+            scatter_add: sym!(lib, "ns_video_h3_silo_moe_scatter_add"),
+        }))
+    })
+    .as_ref()
+    .map(Option::as_ref)
+    .map_err(|e| nextsycl_core::Error(e.clone()))
+}
+
+fn why(error: unsafe extern "C" fn() -> *const c_char) -> String {
+    // SAFETY: the silo's error is a NUL-terminated string it keeps (thread-local, until its next failure)
+    unsafe { CStr::from_ptr(error()) }.to_string_lossy().into_owned()
+}
+
+/// The MoE's kernels on the silo, for an engine whose device shares `gpu`'s queue (`Device::on_queue`): the router's
+/// scores, the gather (MPEG-Diffusion's) and the scatter-add
+pub fn moe_kernels(gpu: &Arc<Gpu>, m: &'static Moe, g: &'static Mpeg) -> nextsycl_h3::moe::Kernels {
+    let (g1, g2) = (gpu.clone(), gpu.clone());
+    nextsycl_h3::moe::Kernels {
+        logits: Box::new(move |h, tokens, router, out| {
+            let (c, e) = (router.shape[1], router.shape[0]);
+            // SAFETY: plain query of sizes.
+            if unsafe { (m.supported)(c as i64, e as i64) } == 0 || h.elements() < tokens * c || out.elements() < tokens * e {
+                return Ok(false);
+            }
+            // SAFETY: h bfloat16 [tokens, c], router float32 [e, c], out float32 [tokens, e], all on the card; one queue with the device
+            let rc = unsafe {
+                (m.logits)(g1.queue(), h.buf.ptr().cast_const(), tokens as i64, c as i64, router.buf.ptr().cast_const().cast(), e as i64, out.buf.ptr().cast())
+            };
+            if rc != 0 {
+                return Err(Error(format!("the silo's MoE scores: {}", why(m.error))));
+            }
+            Ok(true)
+        }),
+        gather: gather(gpu, g),
+        scatter_add: Box::new(move |dst, didx, src, sidx, n| {
+            let c = *dst.shape.last().unwrap_or(&0);
+            // SAFETY: plain query of sizes.
+            if unsafe { (m.supported)(c as i64, 1) } == 0 || src.shape.last() != Some(&c) || didx.elements() < n || sidx.elements() < n {
+                return Ok(false);
+            }
+            // SAFETY: dst and src bfloat16 rows of c values, the index lists int32 [n], all on the card; one queue with the device
+            let rc = unsafe {
+                (m.scatter_add)(g2.queue(), dst.buf.ptr(), c as i64, didx.buf.ptr().cast_const().cast(), src.buf.ptr().cast_const(), c as i64,
+                                sidx.buf.ptr().cast_const().cast(), n as i64, c as i64, (dst.elements() / c) as i64, (src.elements() / c) as i64)
+            };
+            if rc != 0 {
+                return Err(Error(format!("the silo's MoE scatter-add: {}", why(m.error))));
+            }
+            Ok(true)
+        }),
+    }
 }
