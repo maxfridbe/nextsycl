@@ -232,6 +232,53 @@ impl Audio {
     }
 }
 
+impl Audio {
+    /// As a 32-bit float WAV file's bytes (WAVE_FORMAT_IEEE_FLOAT): the samples as they are, past full scale too;
+    /// `info` as `wav`'s
+    pub fn wav_f32(&self, info: &[(&str, &str)]) -> Vec<u8> {
+        let data: Vec<u8> = self.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut list = Vec::new();
+        for (id, text) in info {
+            let mut t = text.as_bytes().to_vec();
+            t.push(0);
+            if t.len() % 2 == 1 {
+                t.push(0);
+            }
+            list.extend_from_slice(&id.as_bytes()[..4]);
+            list.extend_from_slice(&(t.len() as u32).to_le_bytes());
+            list.extend_from_slice(&t);
+        }
+        let ch = self.channels.max(1);
+        // a non-PCM format: an 18-byte fmt chunk (cbSize 0) and a fact chunk (the frames)
+        let riff = 4 + (8 + 18) + (8 + 4) + (8 + data.len()) + if list.is_empty() { 0 } else { 12 + list.len() };
+        let mut out = Vec::with_capacity(riff + 8);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(riff as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&18u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&ch.to_le_bytes());
+        out.extend_from_slice(&self.rate.to_le_bytes());
+        out.extend_from_slice(&(self.rate * ch as u32 * 4).to_le_bytes());
+        out.extend_from_slice(&(ch * 4).to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(b"fact");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&((self.samples.len() / ch as usize) as u32).to_le_bytes());
+        if !list.is_empty() {
+            out.extend_from_slice(b"LIST");
+            out.extend_from_slice(&((4 + list.len()) as u32).to_le_bytes());
+            out.extend_from_slice(b"INFO");
+            out.extend_from_slice(&list);
+        }
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    }
+}
+
 /// Samples in [-1, 1] as 16-bit little-endian PCM (a WAV's data, a streamed answer's bytes)
 pub fn pcm16(samples: &[f32]) -> Vec<u8> {
     samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()).collect()
@@ -465,6 +512,42 @@ pub struct EditedRegion {
     pub new_words: String,
 }
 
+/// A voice isolation (`AudioEngine::isolate`): a recording whose voice to take from its background
+#[derive(Clone, Debug, Default)]
+pub struct IsolateRequest {
+    /// the recording (mono, any rate: the engine resamples to its own and back)
+    pub samples: Vec<f32>,
+    pub rate: u32,
+    /// a streaming model's look-ahead in milliseconds (one of its trained positions; None: its default)
+    pub lookahead_ms: Option<u32>,
+    /// an offline model's render windows and their crossfade in seconds (None: the checkpoint's own)
+    pub chunk_seconds: Option<f64>,
+    pub overlap_seconds: Option<f64>,
+    /// the engine's own options for this request, by name (as `AudioRequest::extra`)
+    pub extra: Given,
+}
+
+/// What a voice isolator takes (`AudioEngine::isolator`)
+#[derive(Clone, Debug, Default)]
+pub struct Isolator {
+    /// a streaming model's trained look-ahead positions in ms (empty: an offline model) and the one it takes by default
+    pub lookahead_ms: Vec<u32>,
+    pub default_lookahead_ms: Option<u32>,
+    /// an offline model's render windows and crossfade in seconds (the checkpoint's)
+    pub chunk_seconds: Option<f64>,
+    pub overlap_seconds: Option<f64>,
+}
+
+/// An isolation's answer: the voice and the background (the recording less the voice), both mono at the recording's
+/// rate and length, sample-aligned with it, at its own level (float: a voice may peak past full scale)
+#[derive(Clone, Debug)]
+pub struct Isolated {
+    pub voice: Audio,
+    pub background: Audio,
+    /// the look-ahead a streaming model ran with (ms; None offline)
+    pub lookahead_ms: Option<u32>,
+}
+
 /// What a full-duplex speech model offers a live conversation (`AudioEngine::realtime`): the front door's
 /// /v1/realtime WebSocket (OpenAI Realtime's events, docs/api/realtime.md) drives it through `Conversation`
 #[derive(Clone, Debug, Default)]
@@ -610,6 +693,14 @@ pub trait AudioEngine: Send + Sync {
     fn edit(&self, _req: &EditRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Edited> {
         Err(Error(format!("{} does not edit speech (audio.edit needs a speech model whose card says edit: zonos3-mini)", self.arch())))
     }
+    /// a voice isolator's look-ahead positions (None: it does not take voices from recordings; `isolate`: audio.isolate)
+    fn isolator(&self) -> Option<Isolator> {
+        None
+    }
+    /// the voice of a recording and its background, aligned with it at its rate (a voice isolator)
+    fn isolate(&self, _req: &IsolateRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Isolated> {
+        Err(Error(format!("{} does not isolate voices (audio.isolate needs a voice isolator: voice-isolator)", self.arch())))
+    }
     /// a recogniser's languages and abilities (None: it makes sound, it does not listen)
     fn recogniser(&self) -> Option<Recogniser> {
         None
@@ -709,6 +800,22 @@ mod tests {
         let k = read_audio(&w).unwrap();
         assert_eq!((k.rate, k.channels, k.samples.len()), (44100, 2, 4));
         assert!((k.samples[1] - 1.0).abs() < 1e-3 && (k.samples[2] + 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_float_wav_keeps_samples_past_full_scale() {
+        let a = Audio { rate: 48000, channels: 1, samples: vec![0.0, 1.5, -2.25, 0.125] };
+        let w = a.wav_f32(&[("ICMT", "{}")]);
+        assert_eq!(u32::from_le_bytes([w[4], w[5], w[6], w[7]]) as usize, w.len() - 8);
+        let back = read_wav(&w).unwrap();
+        assert_eq!((back.rate, back.channels), (48000, 1));
+        assert_eq!(back.samples, a.samples);
+        let p = std::env::temp_dir().join(format!("nsaudio-f32-{}.wav", std::process::id()));
+        std::fs::write(&p, &w).unwrap();
+        let (info, secs) = wav_info(&p).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert_eq!(info, vec![("ICMT".to_string(), "{}".to_string())]);
+        assert!((secs - 4.0 / 48000.0).abs() < 1e-12);
     }
 
     #[test]

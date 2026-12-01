@@ -1,0 +1,12 @@
+[package]
+name = "nextsycl-audio-voiceisolator"
+description = "Inworld's Voice Isolator on SYCL: a recording's voice and background at 48 kHz (a band-split dual-path network: time attention and Mamba, offline or as a stream renders it)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-audio.workspace = true
+serde_json.workspace = true

@@ -365,6 +365,23 @@ nextsycl audio check <reference dump dir> --model zonos3-mini --stages prompt,lm
 Checked against Zyphra's ggml runtime and FuseAlign's CLI on the CPU; numbers, speed and VRAM in
 [docs/ports/zonos3.md](ports/zonos3.md).
 
+## Voice Isolator
+
+Inworld's Voice Isolator (`audio/voiceisolator`, cards `voice-isolator` and `voice-isolator-realtime`; Apache-2.0): a
+recording in, its voice and its background out, at 48 kHz inside, at the recording's rate and length outside, float
+WAVs at its own level. `audio.isolate` on the front door (`/internal_api/audio/isolate` on the audio server; the
+audio page's Isolate panel). The offline model sees each whole 8 s chunk (2 s crossfades); the realtime one renders
+the clip exactly as its live stream would, with 0, 20 or 40 ms of look-ahead (`lookahead_ms`).
+
+```sh
+nextsycl audio isolate interview.wav --model voice-isolator [--out DIR]            # interview-voice.wav, interview-background.wav
+nextsycl audio isolate interview.wav --model voice-isolator-realtime --lookahead-ms 40
+nextsycl audio check <reference dump dir> --model voice-isolator --stages prep,stft,blocks,raw,chunk,voice
+```
+
+Checked against Inworld's own package on the CPU; numbers, speed and memory in
+[docs/ports/voice-isolator.md](ports/voice-isolator.md).
+
 ## Voxtral TTS
 
 Voxtral 4B TTS 2603 (`audio/voxtraltts`, Mistral; CrispASR's GGUF of it): speech at 24 kHz in English, French,

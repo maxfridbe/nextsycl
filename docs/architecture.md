@@ -95,6 +95,9 @@ audio/                     AUDIO
                                  Q4_0 latent MoE, the ZAC MR-iSTFT decoders, the MECT-B2 speaker encoder, raw-reference
                                  cloning (the reference encoder + W2V-BERT teacher), steering, markup, LACI, short texts,
                                  streaming, speech editing (FuseAlign, the edit LoRA), stage checks
+  voiceisolator nextsycl-audio-voiceisolator  Inworld's Voice Isolator: a recording's voice and background at 48 kHz
+                                 (band-split dual-path network: time attention + band attention, bidirectional Mamba),
+                                 offline chunks or the realtime model's stream rendered lane by lane, stage checks
   example    nextsycl-audio-example  a template
 
 model3d/                   3D
@@ -653,6 +656,17 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   the edit LoRA's terms), the decoder's lookups, convolutions, iSTFT and resampler, the speaker encoder's grouped
   convolutions and pooling, LACI's windowed attention, FuseAlign's table RoPE and col2im. Host code from nextcuda's
   crate (docs/ports/zonos3.md). Debug variables: `NS_Z3_ENC_F32`, `NS_Z3_ENC_DUMP`, `NS_Z3_EDIT_DUMP`.
+- **voiceisolator** - Inworld's Voice Isolator from its released safetensors (cards voice-isolator, the two-sided
+  64.0M checkpoint, and voice-isolator-realtime, the causal 58.2M one), float32 throughout as the reference runs off
+  CUDA. Its kernels (`kernels/audio/voiceisolator/vi.cpp`): oneMKL's products (the 46 band encoders and decoder heads
+  as one strided batch each, padded to the widest band; the time attention's scores and outputs a head at a time),
+  layer norms (a band's own weights for the heads), rotary positions, the exclusive projection, a frame's 46-band
+  attention in local memory, Mamba's depthwise convolution with SiLU and the selective scan (forward or reversed, the
+  carried state in and out). The STFT, its inverse, the bounded correction, the chunks' crossfade and torchaudio's
+  kaiser_best resampling are host code (float64 FFT). The realtime model renders a clip as the package's stream does:
+  lanes of 6 s windows with 2 s crossfades, each lane's attention from empty and its time Mamba from the previous
+  lane's state, the decoder's outputs blended and read the look-ahead later (docs/ports/voice-isolator.md). Options:
+  `NS_VI_CHUNKS`, `NS_VI_THREADS`.
 - **voxtraltts** - Voxtral 4B TTS 2603 from CrispASR's GGUF (q8_0 served, f16 for parity; F16 / Q8_0 / Q4_0 / Q4_K
   expanded to half at load; the Tekken vocabulary, the 20 preset voices and the codec in the file; the text embedding
   and the voices read from the file a row at a time). The backbone (Ministral 3B, adjacent-pair RoPE made rotate-half

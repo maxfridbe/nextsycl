@@ -1,0 +1,22 @@
+# Inworld Voice Isolator realtime (the causal checkpoint: a recording rendered as its stream would, look-ahead 0 / 20
+# / 40 ms; Apache-2.0)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: voice-isolator-realtime
+kind: audio
+arch: voice-isolator
+title: 'Voice Isolator realtime (Inworld, causal: a recording''s voice and background as its live stream gives them, look-ahead 0 / 20 / 40 ms)'
+about: 'Inworld''s voice-isolator v1 realtime (58.2M parameters): the offline model''s band-split dual-path network made causal - its time attention sees only the past (a window of 1,200 frames, 12 s), its time Mamba runs forward only, and a frame''s output is read 0, 2 or 4 frames (0, 20, 40 ms) later, a trained embedding per position. audio.isolate renders the whole recording exactly as the package''s stream would (6 s attention windows with 2 s crossfades, the Mamba state carried across them), so the answer is what a live session would have given; the latency a live session would have is the 2048-sample window plus the look-ahead (42.7 + 20 ms by default). The voice and the background, sample-aligned, at the recording''s rate and level, as float WAVs. WebSocket streaming is not offered yet'
+license: apache-2.0
+commercial: true
+license_note: 'weights and code Apache-2.0 (Inworld AI); the reference package inworld-voice-isolation 1.0.0'
+gpus: '0,1'                     # whole on one of them, the first with room
+vram_gib: 2.5                   # measured on the B70: 2.18 GiB in use during a lane (docs/ports/voice-isolator.md)
+env: {}
+files:
+  model:
+    key: voice-isolator-realtime
+    url: https://huggingface.co/inworld/voice-isolator/resolve/9b0285b3fe8403aa8e2f1dbb2165a80a4294c970/denoiser_realtime.safetensors
+    size: 232780800
+    sha256: 76598f05523c0669e76562a8b2f31c9d395fca316e80c907ee11775e7497ae0f
+    path: voice-isolator/denoiser_realtime.safetensors
+guide: guides/voice-isolator.md

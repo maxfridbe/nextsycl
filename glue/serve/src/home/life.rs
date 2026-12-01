@@ -452,6 +452,14 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
             (c, vec!["image.generate", "image.edit"])
         }
         "audio" if arch == "whisper" => (vec!["transcribe", "speech_to_text", "word_timestamps", "language_detection", "translate_to_english"], vec!["audio.transcribe"]),
+        // a voice isolator: a recording's voice and background; the causal one renders it as its live stream would
+        "audio" if arch == "voice-isolator" => {
+            let mut c = vec!["isolate", "voice_isolation", "background", "48khz"];
+            if m["id"].as_str().is_some_and(|id| id.contains("realtime")) {
+                c.extend(["causal", "lookahead"]);
+            }
+            (c, vec!["audio.isolate"])
+        }
         // a live conversation only (Haru-4B): /v1/realtime, nothing read aloud - no audio.speak; `lockstep` a frame in, a frame out
         "audio" if speech("realtime") && m["speech"].as_array().is_some_and(|a| a.iter().all(|x| x == "realtime" || x == "lockstep")) => {
             let mut c = vec!["realtime"];
@@ -2135,6 +2143,14 @@ mod tests {
         assert!(caps.contains(&"speech_edit") && methods.contains(&"audio.edit") && methods.contains(&"audio.speak"));
         let (caps, methods) = capabilities(&json!({"id": "voxcpm2", "kind": "audio", "arch": "voxcpm2", "speech": ["clone"]}));
         assert!(!caps.contains(&"speech_edit") && !methods.contains(&"audio.edit"));
+    }
+
+    #[test]
+    fn a_voice_isolator_isolates_and_speaks_nothing() {
+        let (caps, methods) = capabilities(&json!({"id": "voice-isolator", "kind": "audio", "arch": "voice-isolator"}));
+        assert!(caps.contains(&"isolate") && !caps.contains(&"causal") && methods == ["audio.isolate"]);
+        let (caps, methods) = capabilities(&json!({"id": "voice-isolator-realtime", "kind": "audio", "arch": "voice-isolator"}));
+        assert!(caps.contains(&"lookahead") && methods == ["audio.isolate"]);
     }
 
     #[test]

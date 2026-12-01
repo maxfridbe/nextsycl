@@ -787,6 +787,7 @@ dependencies = [
  "nextsycl-audio-s2pro",
  "nextsycl-audio-sophon",
  "nextsycl-audio-vibevoice",
+ "nextsycl-audio-voiceisolator",
  "nextsycl-audio-voxcpm2",
  "nextsycl-audio-voxtraltts",
  "nextsycl-audio-whisper",
@@ -983,6 +984,16 @@ dependencies = [
  "nextsycl-diffusion",
  "nextsycl-gguf",
  "nextsycl-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextsycl-audio-voiceisolator"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-gguf",
  "serde_json",
 ]
 

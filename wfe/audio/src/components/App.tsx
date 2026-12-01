@@ -5,6 +5,7 @@ import { state } from "../state.js";
 import { Spinner } from "./Spinner.js";
 import { Converse } from "./Converse.js";
 import { Create } from "./Create.js";
+import { Isolate } from "./Isolate.js";
 import { Panel } from "./Panel.js";
 import { Progress } from "./Progress.js";
 import { SongCard, Songs } from "./Songs.js";
@@ -48,9 +49,13 @@ export function App() {
             <Converse />
           </Panel>
         : null}
-      <Panel id="create" icon="&#xf040;" title="Create" hint={info?.arch ?? "connecting…"}>
-        {info?.speech ? <Speak /> : <Create />}
-      </Panel>
+      {info?.isolator
+        ? <Panel id="isolate" icon="&#xf130;" title="Isolate" hint="a recording's voice and its background">
+            <Isolate />
+          </Panel>
+        : <Panel id="create" icon="&#xf040;" title="Create" hint={info?.arch ?? "connecting…"}>
+            {info?.speech ? <Speak /> : <Create />}
+          </Panel>}
       <Progress />
       {state.result
         ? <Panel id="result" icon="&#xf001;" title="Result" hint={state.result.prompt.slice(0, 80)}>

@@ -221,6 +221,98 @@ export interface AudioInfoReq {
   [key: string]: unknown;
 }
 
+/** What audio.isolate takes. */
+export interface AudioIsolateReq {
+  /**
+   * hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
+   * @minimum 0
+   */
+  rsvp_s?: number | null;
+  /**
+   * the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+   * @minimum 0
+   */
+  max_willing_to_wait_s?: number | null;
+  /**
+   * a group inside the project
+   * @maxLength 60
+   */
+  batch?: string | null;
+  /**
+   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+   * @default false
+   */
+  held?: boolean | null;
+  /**
+   * names the job for <kind>.status and <kind>.cancel (default: its id)
+   * @maxLength 120
+   */
+  label?: string | null;
+  /**
+   * a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+   * @maxLength 120
+   */
+  title?: string | null;
+  /**
+   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+   * @minimum -9
+   * @maximum 9
+   * @default 0
+   */
+  priority?: number | null;
+  /**
+   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+   * @maxLength 60
+   */
+  project?: string | null;
+  /**
+   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+   * @default true
+   */
+  queue?: boolean | null;
+  /**
+   * idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)
+   * @maxLength 200
+   */
+  reentrant_id?: string | null;
+  /**
+   * true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
+   * @default true
+   */
+  wait?: boolean | null;
+  /** the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, channels mixed to mono */
+  audio: string;
+  /** the model's id (a voice isolator: voice-isolator, offline; voice-isolator-realtime, causal); none: the loaded one, else voice-isolator, else the first enabled */
+  model?: string | null;
+  /**
+   * voice-isolator-realtime: the look-ahead in ms, 0, 20 or 40 (default 20) - the stream it renders reads each frame's output this much later
+   * @minimum 0
+   * @maximum 40
+   */
+  lookahead_ms?: number | null;
+  /**
+   * voice-isolator: the render's chunk in seconds (default the checkpoint's 8)
+   * @minimum 0.05
+   * @maximum 60
+   */
+  chunk_seconds?: number | null;
+  /**
+   * voice-isolator: the chunks' crossfade in seconds (default 2; at most half a chunk)
+   * @minimum 0
+   * @maximum 30
+   */
+  overlap_seconds?: number | null;
+  /**
+   * false: the voice alone (no background file)
+   * @default true
+   */
+  background?: boolean | null;
+  /** the engine's own (chunks, threads) */
+  options?: Record<string, unknown> | null;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What audio.jobs takes. */
 export interface AudioJobsReq {
   /**
@@ -3327,6 +3419,12 @@ export interface Methods {
    */
   "audio.edit": { req: AudioEditReq; resp: any };
   /**
+   * Voice isolation (a voice isolator: Inworld's voice-isolator, offline, or voice-isolator-realtime, rendered as its live stream would be): a recording in, its voice and its background (the recording less the voice) out - two float WAVs at the recording's rate and length, sample-aligned, at its level (system.files.get {kind: audio}). Speech, singing and laughter are voice; music and noise background. A job like audio.speak
+   * @tags audio
+   * @example {"audio":"upload:up_1792400000_interview.wav","model":"voice-isolator"}
+   */
+  "audio.isolate": { req: AudioIsolateReq; resp: any };
+  /**
    * The saved voices (cloned or designed): name, owner, what the sample says, its description, length, whether it can be spoken now (ready) and by which enabled models; sample: its WAV
    * @tags audio
    * @example {"owner":"film-app"}
@@ -4024,6 +4122,12 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"audio":"upload:up_1792400000_take2.wav","original_text":"It runs on weaker hardware.","target_text":"It runs on older laptops."}
      */
     "audio.edit": (req: AudioEditReq): Promise<any> => post("audio.edit", req),
+    /**
+     * Voice isolation (a voice isolator: Inworld's voice-isolator, offline, or voice-isolator-realtime, rendered as its live stream would be): a recording in, its voice and its background (the recording less the voice) out - two float WAVs at the recording's rate and length, sample-aligned, at its level (system.files.get {kind: audio}). Speech, singing and laughter are voice; music and noise background. A job like audio.speak
+     * @tags audio
+     * @example {"audio":"upload:up_1792400000_interview.wav","model":"voice-isolator"}
+     */
+    "audio.isolate": (req: AudioIsolateReq): Promise<any> => post("audio.isolate", req),
     /**
      * The saved voices (cloned or designed): name, owner, what the sample says, its description, length, whether it can be spoken now (ready) and by which enabled models; sample: its WAV
      * @tags audio

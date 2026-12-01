@@ -181,6 +181,20 @@ impl Home {
             }
             "audio.speak" => self.precheck_speak(b, all),
             "audio.voices.enroll" => self.precheck_enroll(b, all),
+            // a model that is not an isolator, and the numbers, refused at submit (wait: false too)
+            "audio.isolate" => {
+                if let Some(id) = b["model"].as_str().filter(|id| !id.is_empty()) {
+                    if all.iter().any(|m| m["id"] == id) && !all.iter().any(|m| m["id"] == id && super::api::is_isolator(m)) {
+                        return Err(bad(format!("{id} does not isolate voices (voice-isolator, voice-isolator-realtime do)")));
+                    }
+                }
+                if b["audio"].as_str().is_none_or(|a| a.trim().is_empty()) {
+                    return Err(bad("audio: the recording (base64, a data: URL or upload:<name>)".into()));
+                }
+                number(b, "lookahead_ms", 0.0, 40.0)?;
+                number(b, "chunk_seconds", 0.05, 60.0)?;
+                number(b, "overlap_seconds", 0.0, 30.0).map(|_| ())
+            }
             "audio.generate" => {
                 number(b, "seconds", 1.0, 600.0)?;
                 whole(b, "steps", 1, 200)?;

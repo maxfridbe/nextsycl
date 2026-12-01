@@ -27,6 +27,22 @@ export interface Info {
   streams?: boolean;
   /** a full-duplex speech model: a live conversation over /v1/realtime (none: it does not converse) */
   realtime?: Realtime | null;
+  /** a voice isolator: its look-ahead positions (a streaming model's) or its chunks (an offline one's) */
+  isolator?: Isolator | null;
+}
+
+export interface Isolator {
+  lookahead_ms: number[];
+  default_lookahead_ms: number | null;
+  chunk_seconds: number | null;
+  overlap_seconds: number | null;
+}
+
+/** POST internal_api/audio/isolate's answer */
+export interface IsolateAnswer {
+  created: number;
+  data: { url: string; role: string; seconds?: number; rate?: number; format?: string }[];
+  nextsycl: { took: number; seconds: number; rate: number; lookahead_ms: number | null };
 }
 
 export interface Realtime {

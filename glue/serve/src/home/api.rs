@@ -1012,6 +1012,28 @@ impl Home {
                 body["model"] = json!(id);
                 relay(&t, "POST", "/internal_api/audio/edit", Some(&body), 3600)
             }
+            ("audio", "isolate") => {
+                // a voice isolator: the one named, else the loaded one, else the first enabled (the offline one first)
+                let isolators: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "audio" && m["enabled"] != false && is_isolator(m)).collect();
+                let id = match b["model"].as_str().filter(|x| !x.is_empty()) {
+                    Some(x) => {
+                        if !all.iter().any(|m| m["id"] == x && is_isolator(m)) && all.iter().any(|m| m["id"] == x) {
+                            return Err((400, format!("{x} does not isolate voices (voice-isolator, voice-isolator-realtime do)")));
+                        }
+                        x.to_string()
+                    }
+                    None => self.loaded_of("audio").into_iter().find(|l| isolators.iter().any(|m| m["id"] == l.as_str()))
+                        .or_else(|| isolators.iter().find(|m| m["id"] == "voice-isolator").or(isolators.first()).map(|m| s(m, "id")))
+                        .ok_or_else(|| (409u16, "audio.isolate: no voice isolator is enabled (voice-isolator, voice-isolator-realtime)".to_string()))?,
+                };
+                let job = b["request_id"].as_str();
+                let t = self.ensure_for(&id, job)?;
+                self.sent(job);
+                let mut body = b.clone();
+                body["model"] = json!(id);
+                body["response_format"] = json!("url");
+                relay(&t, "POST", "/internal_api/audio/isolate", Some(&body), 7200)
+            }
             ("audio", "generate" | "speak") => {
                 let mut b = b.clone();
                 if m.name == "speak" {
@@ -1019,7 +1041,7 @@ impl Home {
                 } else if b["model"].as_str().is_none_or(|x| x.is_empty()) {
                     // a song: the loaded or first enabled audio model that makes songs (not a speech model, not a recogniser)
                     let songs: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "audio" && m["enabled"] != false && !m["speech"].is_array()
-                        && s(m, "arch") != "whisper").collect();
+                        && s(m, "arch") != "whisper" && !is_isolator(m)).collect();
                     if let Some(id) = self.loaded_of("audio").into_iter().find(|l| songs.iter().any(|m| m["id"] == l.as_str())).or_else(|| songs.first().map(|m| s(m, "id"))) {
                         b["model"] = json!(id);
                     }
@@ -1357,6 +1379,7 @@ impl Home {
             "audio.speak" => ("audio", &[("ref_audio", false), ("ref_audios", true)]),
             "audio.transcribe" => ("audio", &[("audio", false)]),
             "audio.edit" => ("audio", &[("audio", false)]),
+            "audio.isolate" => ("audio", &[("audio", false)]),
             "audio.generate" => ("audio", &[("audio", false)]),
             "audio.voices.add" => ("audio", &[("sample", false)]),
             "model3d.generate" => ("model3d", &[("image", false), ("images", true)]),
@@ -2039,6 +2062,11 @@ pub(super) fn enrolled_for(lib: &crate::voices::Library, voice: &str, m: &Value)
 pub(super) fn speaks(m: &Value, voice: &str) -> bool {
     let (own, _) = super::precheck::speech_lists(m);
     own.is_empty() || own.contains(&voice.to_lowercase())
+}
+
+/// A voice isolator (audio.isolate): it takes a recording's voice from its background and makes no sound of its own
+pub(crate) fn is_isolator(m: &Value) -> bool {
+    registry::kind_of(m) == "audio" && s(m, "arch") == "voice-isolator"
 }
 
 /// A chat model that reads pictures: its vision tower among its files (a card's `vision` file), or beside its model by

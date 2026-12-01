@@ -1,5 +1,5 @@
 /** The only module that talks to the server. */
-import type { EnrollJob, EnrollState, GenAnswer, Gpu, Info, Progress, SavedVoice, Song } from "./types.js";
+import type { EnrollJob, EnrollState, GenAnswer, Gpu, Info, IsolateAnswer, Progress, SavedVoice, Song } from "./types.js";
 
 async function getJSON<T>(path: string): Promise<T> {
   const r = await fetch(path);
@@ -41,6 +41,14 @@ export const api = {
   async removeVoice(name: string): Promise<void> {
     const r = await fetch("internal_api/voices/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }) });
     if (!r.ok) throw new Error(((await r.json()) as { error?: { message: string } }).error?.message ?? `HTTP ${r.status}`);
+  },
+
+  /** A voice isolator's answer: the voice's and the background's links (made relative to this page) */
+  async isolate(body: Record<string, unknown>): Promise<IsolateAnswer> {
+    const r = await fetch("internal_api/audio/isolate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const j = (await r.json()) as IsolateAnswer & { error?: { message: string } };
+    if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
+    return { ...j, data: (j.data ?? []).map((d) => ({ ...d, url: here(d.url) })) };
   },
 
   /** The speech endpoint (the reference server's), its answer as JSON with the song's link; an error carries the

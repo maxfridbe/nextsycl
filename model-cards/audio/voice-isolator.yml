@@ -1,0 +1,21 @@
+# Inworld Voice Isolator (offline: a recording's voice and background at 48 kHz; Apache-2.0)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: voice-isolator
+kind: audio
+arch: voice-isolator
+title: 'Voice Isolator (Inworld, offline: a recording''s voice and its background, 48 kHz, float32)'
+about: 'Inworld''s voice-isolator v1 (2026, 64.0M parameters): a band-split dual-path network over the 48 kHz STFT (n_fft 2048, hop 480) - 46 band tokens a frame of width 512 through seven blocks (four of time attention with rotary positions and exclusive self-attention, then attention across the bands; three of bidirectional Mamba along time, then across the bands), per-band heads that give each bin a bounded complex mask and a bounded residual. The two-sided checkpoint: every frame sees its whole 8 s chunk; long recordings go in 8 s chunks overlapping by 2 s, crossfaded. audio.isolate answers the voice and the background (the recording less the voice), sample-aligned, at the recording''s rate and level, as float WAVs. Any rate in (kaiser_best resampling to 48 kHz and back), mono (channels mixed). Speech, singing and laughter are voice; music, noise and other sounds are background'
+license: apache-2.0
+commercial: true
+license_note: 'weights and code Apache-2.0 (Inworld AI); the reference package inworld-voice-isolation 1.0.0'
+gpus: '0,1'                     # whole on one of them, the first with room
+vram_gib: 2.5                   # measured on the B70: 2.18 GiB in use during a pass (0.27 GiB of weights, one 8 s chunk of work; docs/ports/voice-isolator.md)
+env: {}
+files:
+  model:
+    key: voice-isolator-offline
+    url: https://huggingface.co/inworld/voice-isolator/resolve/9b0285b3fe8403aa8e2f1dbb2165a80a4294c970/denoiser.safetensors
+    size: 256260128
+    sha256: 647335a6aeb4dc706b895532c209d51e0e84a4849d17b339f00d4392a050ae53
+    path: voice-isolator/denoiser.safetensors
+guide: guides/voice-isolator.md

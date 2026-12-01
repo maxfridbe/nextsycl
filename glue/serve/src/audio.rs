@@ -32,6 +32,11 @@
 //!                                 original_text, target_text, model?, seed?, language?, options?, response_format
 //!                                 (url, the default: JSON {created, data [{url ...}], regions [{original, edited,
 //!                                 old_words}], nextsycl {took, seconds, seed}} | wav)}
+//!   POST /internal_api/audio/isolate a recording's voice and background (a voice isolator: voice-isolator): {audio,
+//!                                 model?, lookahead_ms? (a streaming model's), chunk_seconds?, overlap_seconds? (an
+//!                                 offline model's), background? (default true), options?, response_format (url, the
+//!                                 default: JSON {created, data [{url, role: voice | background ...}], nextsycl {took,
+//!                                 seconds, rate, lookahead_ms}} | wav: the voice's float WAV)}
 //!   GET  /internal_api/files/<f>  a song made here (saved in the output directory; byte ranges for seeking)
 //!   GET  /internal_api/v1/realtime a live conversation with a full-duplex speech model (Sophon-Realtime): the request
 //!                                 upgraded to a WebSocket of OpenAI Realtime's events (crate::realtime)
@@ -280,6 +285,19 @@ impl AudioServer {
                 }
                 self.maybe_retire();
             }
+            ("POST", "/internal_api/audio/isolate") => {
+                let body: Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
+                };
+                let base = req.host.as_deref().map(|h| format!("http://{h}")).unwrap_or_default();
+                match self.isolate_voice(&body, &base) {
+                    Ok((Some(v), _)) => http::respond_with(&mut s, 200, &v, &cors),
+                    Ok((None, wav)) => http::respond_bytes(&mut s, 200, "audio/wav", &wav, &cors),
+                    Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
+                }
+                self.maybe_retire();
+            }
             ("POST", "/internal_api/v1/audio/transcriptions") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
@@ -405,6 +423,8 @@ impl AudioServer {
             "report": e.report(),
             "saves": self.out_dir.is_some(),
             "streams": e.streams(),
+            "isolator": e.isolator().map(|i| json!({"lookahead_ms": i.lookahead_ms, "default_lookahead_ms": i.default_lookahead_ms,
+                                                   "chunk_seconds": i.chunk_seconds, "overlap_seconds": i.overlap_seconds})),
             "realtime": e.realtime().map(|r| json!({"input_rate": r.input_rate, "output_rate": r.output_rate, "frame_ms": r.frame_ms, "voices": r.voices,
                                                     "clone": r.clone, "languages": r.languages, "tools": r.tools})),
         })
@@ -561,6 +581,95 @@ impl AudioServer {
             answer = Some(json!({"created": created, "data": [v], "regions": regions, "nextsycl": {"took": took, "seconds": e.audio.seconds(), "seed": seed}}));
         }
         Ok((answer, wav))
+    }
+
+    /// A recording's voice and background (a voice isolator): JSON linking the two float WAVs (response_format wav: the
+    /// voice's bytes)
+    fn isolate_voice(&self, b: &Value, base: &str) -> Result<(Option<Value>, Vec<u8>), (u16, String)> {
+        let bad = |m: String| (400u16, m);
+        if let Some(m) = b["model"].as_str().filter(|m| !m.is_empty() && *m != self.model) {
+            return Err((404, format!("model {m} is not served here (this server: {})", self.model)));
+        }
+        let a = b["audio"].as_str().map(str::trim).filter(|x| !x.is_empty())
+            .ok_or_else(|| bad("audio (the recording: base64 or a data URL): required".into()))?;
+        let bytes = http::unbase64(a).map_err(|e| bad(format!("audio: {e}")))?;
+        let (samples, rate) = nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("audio: {e}")))?;
+        let num = |k: &str| -> Result<Option<f64>, (u16, String)> {
+            match &b[k] {
+                Value::Null => Ok(None),
+                v => v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(Some).ok_or_else(|| bad(format!("{k}: a number of at least 0"))),
+            }
+        };
+        let lookahead_ms = num("lookahead_ms")?.map(|v| v.round() as u32);
+        let (chunk_seconds, overlap_seconds) = (num("chunk_seconds")?, num("overlap_seconds")?);
+        let keep_background = b["background"] != false;
+        let given: nextsycl_core::options::Given = b["options"].as_object().into_iter().flatten()
+            .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect();
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let engine = self.engine.read().unwrap_or_else(|p| p.into_inner());
+        let _slot = Slot::take(&self.slots, engine.batch());
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        let Some(_running) = self.cancel.begin(b["request_id"].as_str()) else {
+            return Err((499, "cancelled".into()));
+        };
+        if engine.isolator().is_none() {
+            return Err(bad(format!("{} does not isolate voices (audio.isolate needs a voice isolator: voice-isolator, voice-isolator-realtime)", self.model)));
+        }
+        let mut req = nextsycl_audio::IsolateRequest { samples, rate, lookahead_ms, chunk_seconds, overlap_seconds, extra: Default::default() };
+        if !given.is_empty() {
+            nextsycl_core::options::resolve(&given, engine.options(), nextsycl_core::At::Request, &self.model).map_err(bad)?;
+            req.extra = nextsycl_core::options::by_name(&given, engine.options());
+        }
+        let seconds = req.samples.len() as f64 / rate.max(1) as f64;
+        let t0 = Instant::now();
+        let p = &self.progress;
+        *p.lock().unwrap() = json!({"busy": true, "prompt": "isolate", "phase": "isolate", "at": 0, "of": 1, "seconds": 0});
+        let out = engine.isolate(&req, &mut |st| {
+            *p.lock().unwrap() = json!({"busy": true, "prompt": "isolate", "phase": st.phase, "at": st.at, "of": st.of, "seconds": st.seconds});
+            if self.cancel.stopping() {
+                return Err(nextsycl_core::Error("cancelled".into()));
+            }
+            Ok(())
+        });
+        *p.lock().unwrap() = json!({"busy": false});
+        drop(engine);
+        if let Err(e) = &out {
+            if gpu_failed(&e.0) {
+                eprintln!("nextsycl audio: a GPU error ({}) - ending after this answer", e.0);
+                self.retire.store(true, Ordering::Relaxed);
+            }
+        }
+        let iso = out.map_err(|e| crate::engine_status(e, 400))?;
+        let took = t0.elapsed().as_secs_f64();
+        let created = now();
+        let meta = |role: &str| json!({"model": self.model, "took": took, "created": created, "role": role, "lookahead_ms": iso.lookahead_ms}).to_string();
+        if b["response_format"].as_str() == Some("wav") {
+            return Ok((None, iso.voice.wav_f32(&[("INAM", "voice"), ("ICMT", &meta("voice"))])));
+        }
+        let dir = self.out_dir.as_ref().ok_or_else(|| bad("response_format url: this server keeps no files (response_format wav)".into()))?;
+        let tag = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() % 1_000_000).unwrap_or(0);
+        let model = self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let mut data = Vec::new();
+        let parts: Vec<(&str, &nextsycl_audio::Audio)> = if keep_background { vec![("voice", &iso.voice), ("background", &iso.background)] } else { vec![("voice", &iso.voice)] };
+        for (role, a) in parts {
+            let name = format!("{created}-{model}-{role}-{tag}.wav");
+            let path = dir.join(&name);
+            std::fs::write(&path, a.wav_f32(&[("INAM", role), ("ICMT", &meta(role))])).map_err(|x| (500u16, format!("{}: {x}", dir.display())))?;
+            let mut v = entry(&path, created).unwrap_or_default();
+            if let Some(e) = entry(&path, created) {
+                let mut h = self.history.lock().unwrap();
+                h.push_front(e);
+                h.truncate(200);
+            }
+            v["url"] = json!(format!("{base}/v1/audio/files/{name}"));
+            v["role"] = json!(role);
+            v["rate"] = json!(a.rate);
+            v["format"] = json!("wav, 32-bit float, mono");
+            data.push(v);
+        }
+        Ok((Some(json!({"created": created, "data": data,
+                        "nextsycl": {"took": took, "seconds": seconds, "rate": rate, "lookahead_ms": iso.lookahead_ms,
+                                     "realtime_factor": if took > 0.0 { seconds / took } else { 0.0 }}})), Vec::new()))
     }
 
     /// A recording written down: the engine's transcript as JSON

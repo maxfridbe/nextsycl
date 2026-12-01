@@ -2083,6 +2083,83 @@ pub struct AudioEditReq {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What audio.isolate takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct AudioIsolateReq {
+    /// hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0)]
+    pub rsvp_s: Option<f64>,
+    /// the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0)]
+    pub max_willing_to_wait_s: Option<f64>,
+    /// a group inside the project
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 60)]
+    pub batch: Option<String>,
+    /// queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = false)]
+    pub held: Option<bool>,
+    /// names the job for <kind>.status and <kind>.cancel (default: its id)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 120)]
+    pub label: Option<String>,
+    /// a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 120)]
+    pub title: Option<String>,
+    /// a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = -9, max = 9, default = 0)]
+    pub priority: Option<i64>,
+    /// a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 60)]
+    pub project: Option<String>,
+    /// false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub queue: Option<bool>,
+    /// idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)
+    #[serde(rename = "reentrant_id", default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 200)]
+    pub reentrant_id: Option<String>,
+    /// true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub wait: Option<bool>,
+    /// the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, channels mixed to mono
+    pub audio: String,
+    /// the model's id (a voice isolator: voice-isolator, offline; voice-isolator-realtime, causal); none: the loaded one, else voice-isolator, else the first enabled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// voice-isolator-realtime: the look-ahead in ms, 0, 20 or 40 (default 20) - the stream it renders reads each frame's output this much later
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0, max = 40)]
+    pub lookahead_ms: Option<f64>,
+    /// voice-isolator: the render's chunk in seconds (default the checkpoint's 8)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0.05, max = 60)]
+    pub chunk_seconds: Option<f64>,
+    /// voice-isolator: the chunks' crossfade in seconds (default 2; at most half a chunk)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0, max = 30)]
+    pub overlap_seconds: Option<f64>,
+    /// false: the voice alone (no background file)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub background: Option<bool>,
+    /// the engine's own (chunks, threads)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<serde_json::Map<String, serde_json::Value>>,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What audio.voices.list takes.
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
@@ -3780,6 +3857,12 @@ fn audio_edit(h: &Arc<Home>, req: AudioEditReq) -> Answer {
     h.legacy("audio.edit", req)
 }
 
+/// Voice isolation (a voice isolator: Inworld's voice-isolator, offline, or voice-isolator-realtime, rendered as its live stream would be): a recording in, its voice and its background (the recording less the voice) out - two float WAVs at the recording's rate and length, sample-aligned, at its level (system.files.get {kind: audio}). Speech, singing and laughter are voice; music and noise background. A job like audio.speak
+#[rpc(name = "audio.isolate", tags = "audio", example = r#"{"audio": "upload:up_1792400000_interview.wav", "model": "voice-isolator"}"#)]
+fn audio_isolate(h: &Arc<Home>, req: AudioIsolateReq) -> Answer {
+    h.legacy("audio.isolate", req)
+}
+
 /// The saved voices (cloned or designed): name, owner, what the sample says, its description, length, whether it can be spoken now (ready) and by which enabled models; sample: its WAV
 #[rpc(name = "audio.voices.list", tags = "audio", example = r#"{"owner": "film-app"}"#)]
 fn audio_voices_list(h: &Arc<Home>, req: AudioVoicesListReq) -> Answer {
@@ -4144,7 +4227,7 @@ rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     image_upscale, image_vectorize, image_svg, image_remove_background, video_upscale, image_ocr, image_describe, image_describers, image_info, image_status,
     image_jobs, image_queue_list, image_queue_move, image_queue_pause, image_queue_resume, image_upload,
     image_cancel, image_canvases_list, image_progress, image_history, image_describe_prompt_guide_md, audio_generate,
-    audio_speak, audio_transcribe, audio_edit, audio_voices_list, audio_voices_add, audio_voices_design, audio_voices_enroll, audio_voices_remove,
+    audio_speak, audio_transcribe, audio_edit, audio_isolate, audio_voices_list, audio_voices_add, audio_voices_design, audio_voices_enroll, audio_voices_remove,
     audio_info, audio_progress, audio_history, audio_status, audio_jobs, audio_queue_list,
     audio_queue_move, audio_queue_pause, audio_queue_resume, audio_upload, audio_cancel, audio_describe_prompt_guide_md,
     model3d_generate, model3d_refine, model3d_rig, model3d_tool, model3d_info, model3d_progress, model3d_history,
