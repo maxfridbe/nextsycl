@@ -490,13 +490,16 @@ pub fn standin_files(get: &dyn Fn(&str) -> Option<String>, donor: &str, quant: &
     Ok(StandIn { donor: PathBuf::from(dfile), key, sink: get("te_sink").map(PathBuf::from), label })
 }
 
-/// The stand-ins `auto` tries, best first (by the per-token cosine to the 32B measured on hardac1, docs/ports/h3-platos-key.md):
-/// LoRA keys before ridge, larger donors before smaller, finer quantizations before coarser
+/// The stand-ins `auto` tries, best first, by the per-token cosine to the 32B measured on hardac1 (four prompts,
+/// docs/ports/h3-platos-key.md): every LoRA key before any ridge key (0.8B's LoRA 0.91 against the best ridge's 0.88);
+/// among LoRA keys 9B (0.938) and 27B (0.939, three times the card) before 4B (0.933), 2B (0.926), 0.8B (0.911); among ridge
+/// keys 2B and 9B (0.88) before 0.8B and 4B (0.87) and 27B (0.82). Within a donor the finer quantization first - the LoRA
+/// keys hold to Q4_K_M (0.001 below Q8_0), bfloat16 equals Q8_0 in twice the card, Q3_K_M last
 pub fn auto_order() -> Vec<(&'static str, &'static str, &'static str)> {
     let mut v = Vec::new();
-    for kind in ["lora", "ridge"] {
-        for donor in ["27b", "9b", "4b", "2b", "0.8b"] {
-            for quant in ["q8_0", "bf16", "q6_k", "q5_k_m", "q4_k_m", "q3_k_m"] {
+    for (kind, donors) in [("lora", ["9b", "27b", "4b", "2b", "0.8b"]), ("ridge", ["2b", "9b", "0.8b", "4b", "27b"])] {
+        for donor in donors {
+            for quant in ["q8_0", "q6_k", "q5_k_m", "q4_k_m", "bf16", "q3_k_m"] {
                 v.push((donor, quant, kind));
             }
         }
@@ -505,20 +508,22 @@ pub fn auto_order() -> Vec<(&'static str, &'static str, &'static str)> {
 }
 
 /// The card memory a stand-in takes while it encodes, before it runs: the donor's matrices (its file less the token
-/// embedding, read a row a token, and the head, not read), the key's map and LoRA in float32, and the pass's work
-/// (`WORK`, measured)
+/// embedding, read a row a token, and the head, not read; a half or bfloat16 matrix is held as float32), the key's map
+/// and LoRA in float32, and the pass's work (`WORK`, measured)
 pub fn card_bytes(si: &StandIn) -> u64 {
+    use nextsycl_gguf::GType;
     let donor = nextsycl_gguf::Gguf::open(&si.donor).ok().map_or(0, |f| {
-        f.tensors.iter().filter(|t| t.name != "token_embd.weight" && t.name != "output.weight").map(|t| t.bytes).sum::<u64>()
+        f.tensors.iter().filter(|t| t.name != "token_embd.weight" && t.name != "output.weight")
+            .map(|t| if matches!(t.ty, GType::F16 | GType::BF16) { 2 * t.bytes } else { t.bytes }).sum::<u64>()
     });
     let key = std::fs::metadata(&si.key).map_or(0, |m| m.len());
     // the key's half R and LoRA as float32 on the card (twice its bytes, at most) and the donor's pass
     donor + 2 * key + WORK
 }
 
-/// The donor's pass beside its weights: the engine's prompt arena (2,048 rows: its chunk), a session's caches and the
-/// runtime's own (measured: docs/ports/h3-platos-key.md)
-pub const WORK: u64 = 3 << 30;
+/// The donor's pass beside its weights and key: the engine's prompt arena, a session's caches, the runtime's own - the
+/// card's peak over that count measured 0.3-0.5 GiB from 0.8B to 27B (B65, docs/ports/h3-platos-key.md)
+pub const WORK: u64 = 768 << 20;
 
 #[cfg(test)]
 mod tests {
@@ -598,9 +603,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_tries_lora_keys_and_larger_donors_first() {
+    fn auto_tries_lora_keys_first_then_by_measured_cosine() {
         let o = auto_order();
-        assert_eq!(o[0], ("27b", "q8_0", "lora"));
+        assert_eq!(o[0], ("9b", "q8_0", "lora"));
+        assert!(o.iter().position(|x| *x == ("0.8b", "q4_k_m", "lora")) < o.iter().position(|x| *x == ("2b", "q8_0", "ridge")));
         assert!(o.iter().position(|x| *x == ("9b", "q8_0", "lora")) < o.iter().position(|x| *x == ("9b", "q8_0", "ridge")));
         assert!(o.iter().position(|x| *x == ("9b", "q4_k_m", "lora")) < o.iter().position(|x| *x == ("4b", "q8_0", "lora")));
     }

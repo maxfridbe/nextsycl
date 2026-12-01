@@ -1079,14 +1079,17 @@ fn standin_pick(dev: &Arc<Device>, pieces: &[Piece], files: &TeFiles, ctl: &mut 
     let native = crate::te::TextEncoder::open(files.te).map_or(u64::MAX, |t| t.card_bytes(tokens));
     let r = crate::budget::reserve();
     let book = crate::budget::room(dev.mem_cap(), dev.mem_used(), dev.mem_free(), r, dev.mem_scratch());
-    let room = dev.mem_free().map_or(book, |f| f.saturating_sub(r).min(book));
+    // the 32B allocates in the kernels' book (capped), a stand-in through its own context: the card's free memory
+    let free = dev.mem_free().map(|f| f.saturating_sub(r));
+    let room = free.map_or(book, |f| f.min(book));
+    let other_room = free.unwrap_or(book);
     let needs: Vec<u64> = plan.picks.iter().map(crate::standin::card_bytes).collect();
-    let fit = pick(native, &needs, room);
+    let fit = pick(native, room, &needs, other_room);
     *why = match fit {
         Fit::Native => format!("auto: the 32B fits ({:.1} GiB of the {:.1} GiB that can be had)", gib(native), gib(room)),
-        Fit::Other(i) => format!("auto: the 32B needs {:.1} GiB, {:.1} GiB can be had: the stand-in {} ({:.1} GiB)", gib(native), gib(room), plan.picks[i].label,
-                                 gib(needs[i])),
-        Fit::None => format!("auto: neither the 32B ({:.1} GiB) nor a stand-in fits the {:.1} GiB that can be had: the 32B", gib(native), gib(room)),
+        Fit::Other(i) => format!("auto: the 32B needs {:.1} GiB, {:.1} GiB can be had: the stand-in {} ({:.1} GiB of the card's {:.1} GiB free)", gib(native),
+                                 gib(room), plan.picks[i].label, gib(needs[i]), gib(other_room)),
+        Fit::None => format!("auto: neither the 32B ({:.1} GiB of {:.1}) nor a stand-in ({:.1} GiB free) fits: the 32B", gib(native), gib(room), gib(other_room)),
     };
     ctl.say(format!("te     : {why}"));
     Ok(match fit {

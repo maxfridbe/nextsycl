@@ -632,7 +632,13 @@ impl<'g> Qwen35<'g> {
         }
         let g = Geometry::read(f).map_err(e)?;
         let k = ffi::api()?;
-        let silo = ffi::silo()?;
+        // a text encoder over Q3_K matrices runs on the shared kernels: 2026-12-01 the silo's prompt pass over
+        // Qwen3.5-9B Q3_K_M never returned on the B65 (0.8B's did; NS_SILO=0 ran it) - not found yet (h3-platos-key.md)
+        let q3 = encoder && f.tensors.iter().any(|t| t.ty == GType::Q3K);
+        if q3 {
+            log("qwen35: Q3_K matrices in a text encoder: the shared kernels (the silo's prompt pass over them hangs: docs/ports/h3-platos-key.md)".into());
+        }
+        let silo = if q3 { None } else { ffi::silo()? };
         log(match silo {
             Some(s) => format!("qwen35: tuned kernels from its silo {}", s.path.display()),
             None => "qwen35: no silo - the shared kernels".into(),
@@ -1798,8 +1804,8 @@ impl<'g> Qwen35<'g> {
         let key = || format!("{n}x{kk}");
         // decode and verify rows (up to 8): the silo's gemv, each output summed the same way whatever the rows (a verify
         // pass then equals one-row passes, as the engine's other decode kernels); prompt chunks: oneMKL
-        if t <= 8 {
-            let lk = self.loop_k()?;
+        // (a model without the silo's loop kernels - a text encoder on the shared kernels - takes oneMKL's for any rows)
+        if let Some(lk) = self.silo().and_then(|s| s.lp.as_ref()).filter(|_| t <= 8) {
             // SAFETY: x [t, kk] (rows ldx apart), w [n, kk], y [t, n] (rows ldy apart) float32.
             return self.op(role, key, 4 * (t * kk + n * kk + t * n), 2 * t * n * kk, || unsafe {
                 (lk.gemv)(self.raw(), t as i64, n as i64, kk as i64, x.fp(), ldx as i64, w.fp(), y.fp(), ldy as i64, acc as c_int)

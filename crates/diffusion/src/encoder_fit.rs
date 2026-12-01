@@ -17,13 +17,14 @@ pub enum Fit {
     None,
 }
 
-/// `native`: the bytes the model's own encoder takes on the card; `others`: each stand-in's, best first; `room`: what can
-/// be had now
-pub fn pick(native: u64, others: &[u64], room: u64) -> Fit {
-    if native <= room {
+/// `native`: the bytes the model's own encoder takes on the card, against `native_room` (what its allocator can still
+/// have: an engine's book may be capped below the card); `others`: each stand-in's, best first, against `other_room` (a
+/// stand-in that allocates outside that book: the card's free memory)
+pub fn pick(native: u64, native_room: u64, others: &[u64], other_room: u64) -> Fit {
+    if native <= native_room {
         return Fit::Native;
     }
-    others.iter().position(|b| *b <= room).map_or(Fit::None, Fit::Other)
+    others.iter().position(|b| *b <= other_room).map_or(Fit::None, Fit::Other)
 }
 
 #[cfg(test)]
@@ -32,13 +33,15 @@ mod tests {
 
     #[test]
     fn the_own_encoder_first_then_the_best_stand_in_that_fits() {
-        assert_eq!(pick(10, &[8, 4, 2], 12), Fit::Native);
-        assert_eq!(pick(10, &[8, 4, 2], 10), Fit::Native);
-        assert_eq!(pick(10, &[8, 4, 2], 9), Fit::Other(0));
-        assert_eq!(pick(10, &[8, 4, 2], 5), Fit::Other(1));
+        assert_eq!(pick(10, 12, &[8, 4, 2], 12), Fit::Native);
+        assert_eq!(pick(10, 10, &[8, 4, 2], 10), Fit::Native);
+        assert_eq!(pick(10, 9, &[8, 4, 2], 9), Fit::Other(0));
+        assert_eq!(pick(10, 5, &[8, 4, 2], 5), Fit::Other(1));
         // the order given is the preference, not the size
-        assert_eq!(pick(10, &[3, 1], 5), Fit::Other(0));
-        assert_eq!(pick(10, &[8, 4], 3), Fit::None);
-        assert_eq!(pick(10, &[], 3), Fit::None);
+        assert_eq!(pick(10, 5, &[3, 1], 5), Fit::Other(0));
+        assert_eq!(pick(10, 3, &[8, 4], 3), Fit::None);
+        assert_eq!(pick(10, 3, &[], 3), Fit::None);
+        // the own encoder's room capped (its engine's book) while the card has room for a stand-in outside it
+        assert_eq!(pick(10, 2, &[8, 4], 9), Fit::Other(0));
     }
 }
