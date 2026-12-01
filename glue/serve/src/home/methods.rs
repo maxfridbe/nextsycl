@@ -258,6 +258,53 @@ pub enum TextEncoder {
     Student,
 }
 
+/// H3's text encoder: native (the 32B) | ridge | lora | legacy (a stand-in through a Plato's Key) | auto
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
+pub enum TeKey {
+    #[serde(rename = "native")]
+    Native,
+    #[serde(rename = "ridge")]
+    Ridge,
+    #[serde(rename = "lora")]
+    Lora,
+    #[serde(rename = "legacy")]
+    Legacy,
+    #[serde(rename = "auto")]
+    Auto,
+}
+
+/// The stand-in text encoder's model: Qwen3.5 0.8b | 2b | 4b | 9b, Qwen3.8 27b
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
+pub enum TeDonor {
+    #[serde(rename = "0.8b")]
+    D0p8b,
+    #[serde(rename = "2b")]
+    D2b,
+    #[serde(rename = "4b")]
+    D4b,
+    #[serde(rename = "9b")]
+    D9b,
+    #[serde(rename = "27b")]
+    D27b,
+}
+
+/// The stand-in text encoder's quantization (its GGUF's): bf16 | q8_0 | q6_k | q5_k_m | q4_k_m | q3_k_m
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
+pub enum TeQuant {
+    #[serde(rename = "bf16")]
+    Bf16,
+    #[serde(rename = "q8_0")]
+    Q8_0,
+    #[serde(rename = "q6_k")]
+    Q6K,
+    #[serde(rename = "q5_k_m")]
+    Q5KM,
+    #[serde(rename = "q4_k_m")]
+    Q4KM,
+    #[serde(rename = "q3_k_m")]
+    Q3KM,
+}
+
 /// The upscaler: esrgan-general | esrgan-anime | latent
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
 pub enum Upscaler {
@@ -3024,6 +3071,16 @@ pub struct VideoGenerateReq {
     /// the text encoder sees the reference pictures
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub te_pictures: Option<bool>,
+    /// H3's text encoder: native (the Qwen3-VL 32B, the default) or a stand-in - a smaller Qwen through a Plato's Key mapping its hidden states into the 32B's (ComfyUI-H3-Text-Encoders' keys): lora (six layers and a LoRA on the stand-in: the closest, per-token cosine ~0.9 to the 32B), ridge (one layer), legacy (Qwen3.8-27B's first key, te_donor 27b; a poor match); auto: the 32B when it fits the card now, else the closest stand-in that does. Text alone: a prompt that shows the encoder pictures (first_frame, te_pictures) or an embedding:NAME takes the 32B whatever is asked. The answer's text_encoder says which ran. H3 engines only; video.describePromptGuideMD has the numbers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = "native")]
+    pub te_key: Option<TeKey>,
+    /// with te_key ridge | lora | legacy: the stand-in's model (default 9b); the model must have its files (its card's te-donor-* roles)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub te_donor: Option<TeDonor>,
+    /// with te_key ridge | lora | legacy: the stand-in's quantization (default q8_0; bf16 for 0.8b and 2b)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub te_quant: Option<TeQuant>,
     /// upscale at decode (1.5: the canvas 1.5 times); above 1 only
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min = 1)]

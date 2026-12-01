@@ -399,8 +399,45 @@ fn mpeg_check(it: &Map<String, Value>) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// H3's text encoder (crates/h3/src/standin.rs): te_key, and with a stand-in its model and quantization
+pub const TE_KEYS: [&str; 5] = ["native", "ridge", "lora", "legacy", "auto"];
+pub const TE_DONORS: [&str; 5] = ["0.8b", "2b", "4b", "9b", "27b"];
+pub const TE_QUANTS: [&str; 6] = ["bf16", "q8_0", "q6_k", "q5_k_m", "q4_k_m", "q3_k_m"];
+
+/// A request's text encoder (te_key, te_donor, te_quant), checked for engine `engine`: (te_key, te_donor, te_quant) as
+/// the queue item keeps them (null: not given). A stand-in is H3's (HunyuanVideo-1.5, MovieRoll and Regenerate-2K have
+/// their own encoders); te_donor / te_quant choose a stand-in, so they need te_key ridge, lora or legacy.
+pub fn te_choice(p: &Value, engine: &str) -> Result<[Value; 3], RpcError> {
+    let one = |k: &str, of: &[&str]| -> Result<Option<String>, RpcError> {
+        match p.get(k).and_then(|v| v.as_str()).map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) {
+            None if p.get(k).is_some_and(|v| !v.is_null() && !v.is_string()) => Err(RpcError::param(&format!("{k}: one of {}", of.join(", ")))),
+            None => Ok(None),
+            Some(v) if of.contains(&v.as_str()) => Ok(Some(v)),
+            Some(v) => Err(RpcError::param(&format!("{k} {v}? ({})", of.join(", ")))),
+        }
+    };
+    let key = one("te_key", &TE_KEYS)?;
+    let donor = one("te_donor", &TE_DONORS)?;
+    let quant = one("te_quant", &TE_QUANTS)?;
+    let standin = matches!(key.as_deref(), Some("ridge" | "lora" | "legacy"));
+    if (donor.is_some() || quant.is_some()) && !standin {
+        return Err(RpcError::param(match key.as_deref() {
+            Some("auto") => "te_key auto picks the stand-in itself: no te_donor or te_quant with it",
+            _ => "te_donor and te_quant choose a stand-in text encoder: give te_key ridge, lora or legacy with them",
+        }));
+    }
+    if key.as_deref() == Some("legacy") && donor.as_deref() != Some("27b") {
+        return Err(RpcError::param("te_key legacy is Qwen3.8-27B's first key: te_donor 27b"));
+    }
+    if key.as_deref().is_some_and(|k| k != "native") && (engine_rules(engine).is_some() || engine == "REGEN2K") {
+        return Err(RpcError::param(&format!("te_key {}: a stand-in for H3's 32B text encoder - engine {engine} has its own", key.as_deref().unwrap_or(""))));
+    }
+    let v = |o: Option<String>| o.map_or(Value::Null, |s| json!(s));
+    Ok([v(key), v(donor), v(quant)])
+}
+
 pub fn inputs_of(quant: &str) -> Value {
-    let common = ["prompt", "title", "seconds", "frames", "steps", "seed", "width", "height", "te", "first_frame", "last_frame", "exposure_ref", "guide_clip",
+    let common = ["prompt", "title", "seconds", "frames", "steps", "seed", "width", "height", "te", "te_key", "te_donor", "te_quant", "first_frame", "last_frame", "exposure_ref", "guide_clip",
                   "first_audio", "first_audio_s", "soundtrack", "soundtrack_start", "exposure_fix", "exposure_offset", "exposure_ease", "exposure_target", "ref_audios", "loras", "upscale", "upscaler", "shift_video", "shift_audio", "sampler", "schedule", "knots", "speed", "chain", "source", "regen", "regen_box"];
     if quant == "REGEN2K" {
         json!({"takes": ["prompt", "title", "seed", "regen2k", "regen_sampler", "regen_resolution", "sharp"],
@@ -689,6 +726,10 @@ impl Studio {
         it.insert("steps".into(), steps);
         it.insert("seed".into(), num(p, "seed", 0.0, -2147483648.0, 2147483648.0, true)?);
         it.insert("te".into(), json!(te));
+        let [te_key, te_donor, te_quant] = te_choice(p, &requested)?;
+        it.insert("te_key".into(), te_key);
+        it.insert("te_donor".into(), te_donor);
+        it.insert("te_quant".into(), te_quant);
         it.insert("title".into(), title_of(p));
         it.insert("label".into(), json!(clean_label(&p.get("label").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default())));
         let engine = requested;

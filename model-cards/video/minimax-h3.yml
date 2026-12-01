@@ -136,4 +136,209 @@ files:
     size: 4531220608
     sha256: 890af58bb350f0c2f6c409b1c67ea8f4196654297d037769b72de1e6f504c612
     path: minimax-h3/model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors
+# the stand-in text encoder (a request's te_key / te_donor / te_quant; crates/h3/src/standin.rs, docs/ports/h3-platos-key.md):
+# Qwen3.5 0.8B-9B (unsloth's GGUFs) and Qwen3.8-27B through ComfyUI-H3-Text-Encoders' Plato's Keys, and the 32B's token-0
+# row. Optional: `nextsycl models pull <id> --optional` fetches them (~60 GiB); registered when already in place
+optional_files:
+  te-donor-0p8b-bf16:
+    key: h3-te-donor-qwen35-0p8b-bf16
+    url: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-BF16.gguf
+    size: 1516744736
+    sha256: cedf89af31c9041b601fa58303285bc46d99c51baee1b13f5e919626ca526ee5
+    path: qwen3.5-donors/Qwen3.5-0.8B-BF16.gguf
+  te-donor-0p8b-q3_k_m:
+    key: h3-te-donor-qwen35-0p8b-q3km
+    url: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q3_K_M.gguf
+    size: 470167808
+    sha256: c49ad509cd0a3f8584c4eff50d84202336bf9475b8a724c89f4061687c1fb510
+    path: qwen3.5-donors/Qwen3.5-0.8B-Q3_K_M.gguf
+  te-donor-0p8b-q4_k_m:
+    key: h3-te-donor-qwen35-0p8b-q4km
+    url: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf
+    size: 532517120
+    sha256: bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517
+    path: qwen3.5-donors/Qwen3.5-0.8B-Q4_K_M.gguf
+  te-donor-0p8b-q5_k_m:
+    key: h3-te-donor-qwen35-0p8b-q5km
+    url: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q5_K_M.gguf
+    size: 590057728
+    sha256: c3ef5827b322c4be08a3a26ce424460d8b37daf593356c2cc1f4e40a7ab0581b
+    path: qwen3.5-donors/Qwen3.5-0.8B-Q5_K_M.gguf
+  te-donor-0p8b-q6_k:
+    key: h3-te-donor-qwen35-0p8b-q6k
+    url: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q6_K.gguf
+    size: 639029504
+    sha256: 8408c5c222111cec253682b49eece2a02ed641ded68490001ec4ee160e71098e
+    path: qwen3.5-donors/Qwen3.5-0.8B-Q6_K.gguf
+  te-donor-0p8b-q8_0:
+    key: h3-te-donor-qwen35-0p8b-q80
+    url: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q8_0.gguf
+    size: 811843840
+    sha256: 0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c
+    path: qwen3.5-donors/Qwen3.5-0.8B-Q8_0.gguf
+  te-donor-2b-bf16:
+    key: h3-te-donor-qwen35-2b-bf16
+    url: https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-BF16.gguf
+    size: 3775709216
+    sha256: dc11be2ca4519954a3e4b013ef59497b5522209987d67891851113eda89619f1
+    path: qwen3.5-donors/Qwen3.5-2B-BF16.gguf
+  te-donor-2b-q3_k_m:
+    key: h3-te-donor-qwen35-2b-q3km
+    url: https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q3_K_M.gguf
+    size: 1107149056
+    sha256: 8b049f98461020b7e15797e13413fc63b9b500ffa883c74618b618ecbc2bfccf
+    path: qwen3.5-donors/Qwen3.5-2B-Q3_K_M.gguf
+  te-donor-2b-q4_k_m:
+    key: h3-te-donor-qwen35-2b-q4km
+    url: https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf
+    size: 1280835840
+    sha256: aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223
+    path: qwen3.5-donors/Qwen3.5-2B-Q4_K_M.gguf
+  te-donor-2b-q5_k_m:
+    key: h3-te-donor-qwen35-2b-q5km
+    url: https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q5_K_M.gguf
+    size: 1435238656
+    sha256: 1885b3a9195f8cc09da9a7a7a75afdc1e8d5cbf9fc4a499c3961dddea37098ac
+    path: qwen3.5-donors/Qwen3.5-2B-Q5_K_M.gguf
+  te-donor-2b-q6_k:
+    key: h3-te-donor-qwen35-2b-q6k
+    url: https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q6_K.gguf
+    size: 1574961408
+    sha256: fc90339420b4298887aafb307a4291c55440b730133bbffe6ba9630503dcb548
+    path: qwen3.5-donors/Qwen3.5-2B-Q6_K.gguf
+  te-donor-2b-q8_0:
+    key: h3-te-donor-qwen35-2b-q80
+    url: https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q8_0.gguf
+    size: 2012012800
+    sha256: 1b04acba824817554f4ce23639bc8495ff70453b8fcb047900c731521021f2c1
+    path: qwen3.5-donors/Qwen3.5-2B-Q8_0.gguf
+  te-donor-4b-q3_k_m:
+    key: h3-te-donor-qwen35-4b-q3km
+    url: https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q3_K_M.gguf
+    size: 2293388448
+    sha256: d6981ab4d77ba712b48ef69d69042d75b5e39b9dce5fb5a5b054fd08e06afb95
+    path: qwen3.5-donors/Qwen3.5-4B-Q3_K_M.gguf
+  te-donor-4b-q4_k_m:
+    key: h3-te-donor-qwen35-4b-q4km
+    url: https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf
+    size: 2740937888
+    sha256: 00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4
+    path: qwen3.5-donors/Qwen3.5-4B-Q4_K_M.gguf
+  te-donor-4b-q5_k_m:
+    key: h3-te-donor-qwen35-4b-q5km
+    url: https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q5_K_M.gguf
+    size: 3143656608
+    sha256: 8814232b85594dcd46c50e5b8b29324a7efe9e746edbe8a3d1df3d3fce7aad39
+    path: qwen3.5-donors/Qwen3.5-4B-Q5_K_M.gguf
+  te-donor-4b-q6_k:
+    key: h3-te-donor-qwen35-4b-q6k
+    url: https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q6_K.gguf
+    size: 3525956768
+    sha256: fdedd781c9ce676ab66b018ca247ff78e8a33c98098a822c1e2d5075e7718f66
+    path: qwen3.5-donors/Qwen3.5-4B-Q6_K.gguf
+  te-donor-4b-q8_0:
+    key: h3-te-donor-qwen35-4b-q80
+    url: https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q8_0.gguf
+    size: 4482403488
+    sha256: 10cc391b403021dd11c614679d2fd92f611c3681d29e29651b717316965d61e1
+    path: qwen3.5-donors/Qwen3.5-4B-Q8_0.gguf
+  te-donor-9b-q3_k_m:
+    key: h3-te-donor-qwen35-9b-q3km
+    url: https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q3_K_M.gguf
+    size: 4673643744
+    sha256: 8fed90306e4f019e2bf35f3766470b7bc59ea1a9dae00f5ceb20b43cb5514393
+    path: qwen3.5-donors/Qwen3.5-9B-Q3_K_M.gguf
+  te-donor-9b-q4_k_m:
+    key: h3-te-donor-qwen35-9b-q4km
+    url: https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf
+    size: 5680522464
+    sha256: 03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8
+    path: qwen3.5-donors/Qwen3.5-9B-Q4_K_M.gguf
+  te-donor-9b-q5_k_m:
+    key: h3-te-donor-qwen35-9b-q5km
+    url: https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q5_K_M.gguf
+    size: 6577841376
+    sha256: dc2a39aef291f91a9116ad214058da0d86eb648743a124bd8c333787c4b9c91c
+    path: qwen3.5-donors/Qwen3.5-9B-Q5_K_M.gguf
+  te-donor-9b-q6_k:
+    key: h3-te-donor-qwen35-9b-q6k
+    url: https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q6_K.gguf
+    size: 7458301152
+    sha256: 91898433cf5ce0a8f45516a4cc3e9343b6e01d052d01f684309098c66a326c59
+    path: qwen3.5-donors/Qwen3.5-9B-Q6_K.gguf
+  te-donor-9b-q8_0: moss-image-qwen35-9b-q8
+  te-donor-27b-q8_0: q27-q8
+  te-donor-27b-q4_k_m: q27-q4
+  te-key-0p8b-lora:
+    key: h3-te-key-lora-0p8b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.5/minimax_h3_32b_pk_lora_qwen3.5_0.8b.safetensors
+    size: 88517732
+    sha256: 79ffbfb9e2a2751a2a84cd026ef41b238c954a30fc46a22fbdb6e4dbbc23189b
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_lora_qwen3.5_0.8b.safetensors
+  te-key-2b-lora:
+    key: h3-te-key-lora-2b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.5/minimax_h3_32b_pk_lora_qwen3.5_2b.safetensors
+    size: 169532908
+    sha256: 4a111a0f72ed155ecc5da7adb3b4dd0ea18ac09c5f2b5c148531f55826de27fa
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_lora_qwen3.5_2b.safetensors
+  te-key-4b-lora:
+    key: h3-te-key-lora-4b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.5/minimax_h3_32b_pk_lora_qwen3.5_4b.safetensors
+    size: 242291212
+    sha256: ba8bc70966b9165af741f905e35789cafea4b95c4be7f8584247e58eba0e4864
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_lora_qwen3.5_4b.safetensors
+  te-key-9b-lora:
+    key: h3-te-key-lora-9b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.5/minimax_h3_32b_pk_lora_qwen3.5_9b.safetensors
+    size: 368138860
+    sha256: 613965b585002ab461ec6552077902435800a93551318d7181c657bf7fc72bba
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_lora_qwen3.5_9b.safetensors
+  te-key-27b-lora:
+    key: h3-te-key-lora-27b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.8/minimax_h3_32b_pk_lora_qwen3.8_27b.safetensors
+    size: 581030676
+    sha256: 8a7c2d52ff3f755ac16361a00bb9b97ace3f6788ffcf439fb8568bd7902140bc
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_lora_qwen3.8_27b.safetensors
+  te-key-0p8b-ridge:
+    key: h3-te-key-ridge-0p8b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.5/minimax_h3_32b_pk_ridge_qwen3.5_0.8b.safetensors
+    size: 20997108
+    sha256: ac7800190af65e7dd51f6286d851c6cf362b93177106daddde1a5d744e43de34
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_ridge_qwen3.5_0.8b.safetensors
+  te-key-2b-ridge:
+    key: h3-te-key-ridge-2b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.5/minimax_h3_32b_pk_ridge_qwen3.5_2b.safetensors
+    size: 41972740
+    sha256: 3bf309ffa40ed10fd173fe066fa1db087e2477fef92211433f22b3595c77ff97
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_ridge_qwen3.5_2b.safetensors
+  te-key-4b-ridge:
+    key: h3-te-key-ridge-4b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.5/minimax_h3_32b_pk_ridge_qwen3.5_4b.safetensors
+    size: 52460548
+    sha256: e37df0b80691505ad4798c5d9913193e7ea3c5588162651f8b11f24b1f0d5270
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_ridge_qwen3.5_4b.safetensors
+  te-key-9b-ridge:
+    key: h3-te-key-ridge-9b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.5/minimax_h3_32b_pk_ridge_qwen3.5_9b.safetensors
+    size: 83923972
+    sha256: de45f4d045ea88eefa48f68f2332c0c356ea52f74eeca3b01eadb917aea37da3
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_ridge_qwen3.5_9b.safetensors
+  te-key-27b-ridge:
+    key: h3-te-key-ridge-27b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.8/minimax_h3_32b_pk_ridge_qwen3.8_27b.safetensors
+    size: 104899580
+    sha256: 7558b7b954f6fd5396d6e25c3e8e051274f55f4253f6f1d65b3bc64c056c6363
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_ridge_qwen3.8_27b.safetensors
+  te-key-27b-legacy:
+    key: h3-te-key-legacy-27b
+    url: https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/resolve/973b0fb2c7a758f31c8874982070e94ad2fa1226/qwen3.8/minimax_h3_32b_pk_qwen3.8_27b.safetensors
+    size: 104899500
+    sha256: da2cced1b28881fd141605acc6003f680a6bee5939eae3d685a14c2ab9f8196c
+    path: minimax-h3/te-standin/minimax_h3_32b_pk_qwen3.8_27b.safetensors
+  te-sink:
+    key: h3-te-token0-sink
+    url: https://raw.githubusercontent.com/alisson-anjos/ComfyUI-H3-Text-Encoders/f48530f5b198c353e4a6c4af1ac6b0f5487649da/keys/h3_qwen32b_token0_sink.safetensors
+    size: 20648
+    sha256: 164b7dff19ba643afe45664960770e197c39639c29a758d77d1e6df27736f285
+    path: minimax-h3/te-standin/h3_qwen32b_token0_sink.safetensors
 guide: guides/minimax-h3.md

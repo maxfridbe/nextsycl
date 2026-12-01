@@ -102,6 +102,12 @@ pub fn refresh_entry(cat: &Catalog, card: &Value, cur: &Value, cards: &str, keep
             None => notes.push(format!("its card names a file it does not have ({role}): nextsycl models pull {id} --again fetches it")),
         }
     }
+    // its optional files: the ones it has (pull --optional adds the rest)
+    for (role, _, _) in cat.optional_of(card) {
+        if let Some(p) = have.get(role) {
+            paths.insert(role.to_string(), p.clone());
+        }
+    }
     // its made-locally parts: what its settings name for them now
     let mut local = BTreeMap::new();
     for (role, _) in card["local"].as_object().into_iter().flatten() {

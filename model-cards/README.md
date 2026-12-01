@@ -72,6 +72,11 @@ A file on a gated Hugging Face repository names the page whose terms its account
 https://huggingface.co/<repo>`): `pull` downloads it with the account's token (`HF_TOKEN`, else huggingface_hub's token
 file), and without one stops, saying which terms to accept (`model3d/budget3d-idol.yml`'s DINOv3).
 
+Files a request may choose among, too many to download with the model, go under `optional_files` (role -> a file or
+another card's key, as `files`): `pull` registers the ones already in place and skips the rest unless given
+`--optional`; `refresh` keeps the ones an entry has; they do not count in the model's download size. H3's stand-in text
+encoders are so (`video/minimax-h3.yml`: `te-donor-<donor>-<quant>`, `te-key-<donor>-<kind>`, `te-sink`).
+
 A file published as byte ranges of itself (`name.gguf.part01-of-40` ...) lists them under `parts`, in order, each
 with its `url`, `size` and `sha256` (the file keeps its own `size`, `sha256` and `path`, no `url`): `pull` downloads
 and checks each, joins them, checks the whole and removes the parts (`llm/deepseek-v4.1-flash-vq.yml`).

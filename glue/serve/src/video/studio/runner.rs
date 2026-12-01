@@ -185,7 +185,7 @@ impl Studio {
                 spec[k] = json!(v);
             }
         }
-        for k in ["regen", "regen_box", "sampler", "schedule", "knots"] {
+        for k in ["regen", "regen_box", "sampler", "schedule", "knots", "te_key", "te_donor", "te_quant"] {
             if item[k].is_string() {
                 spec[k] = item[k].clone();
             }
