@@ -8,7 +8,7 @@ again by the target's image model at the suggested size, and the copy compared w
 
 - **colour**: the intersection of their colour histograms (4 x 4 x 4 bins; 1 = the same colours in the same amounts);
 - **layout**: the correlation of their 16 x 16 grey thumbnails (1 = the same light and dark in the same places);
-- **judge** (optional, --judge HOST:PORT: a chat server that reads pictures, `/api/chat`): 0-10, "how closely picture 2
+- **judge** (optional, --judge HOST:PORT: a chat server that reads pictures, its `/internal_api/chat`): 0-10, "how closely picture 2
   reproduces picture 1".
 
 The same scores for each original against another picture's copy are the baseline: what "unrelated" scores here.
@@ -297,13 +297,13 @@ def generate(door, model, prompt, size, seed):
 
 
 def judge(server, a, b):
-    """0-10 from a chat model that reads pictures (its /api/chat), or None"""
+    """0-10 from a chat model that reads pictures (its /internal_api/chat), or None"""
     body = {"stream": False, "max_tokens": 8, "temperature": 0, "think_budget": 0,
             "messages": [{"role": "user", "content": "Picture 1 is an original; picture 2 was drawn from a text description of it. "
                           "Score from 0 to 10 how closely picture 2 reproduces picture 1 in subject, layout, colours and style "
                           "(10: the same picture, 0: unrelated). Answer with the number only.",
                           "images": [base64.b64encode(a).decode(), base64.b64encode(b).decode()]}]}
-    q = urllib.request.Request(f"http://{server}/api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    q = urllib.request.Request(f"http://{server}/internal_api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"})
     try:
         t = json.load(urllib.request.urlopen(q, timeout=600)).get("content", "")
         return float("".join(c for c in t if c.isdigit() or c == ".")[:4])

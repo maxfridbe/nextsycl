@@ -5,7 +5,7 @@ A painting (image.generate, or --picture) is the first frame of three chained cl
 rises from the sea, wades to the cliff and knocks the lighthouse over, every frame kept in the painting's style.
 Each later clip carries on the one before it - its motion (guide_clip: that clip's last frames as a moving keyframe
 at frame 0) and its sound (first_audio: that clip's sound tail) - and so begins with that much of it again, and runs
-that much longer. The finished clips are fetched with GET /v1/video/files/<file> and joined here: the shared part
+that much longer. The finished clips are fetched with system.files.get and joined here: the shared part
 cut in the middle for the picture and cross-faded for the sound. Then it checks what it made: the clips' sizes,
 lengths and sound, the film's length, that clip 1 starts on the painting and that each clip begins with the last
 one's end.
@@ -103,7 +103,18 @@ class Api:
         return v["result"]
 
     def get(self, path, dst):
-        Path(dst).write_bytes(self._req("GET", path))
+        """A file an answer linked, by its link's path (/v1/<kind>/files/<name>, /v1/video/thumbs/<name>,
+        /v1/audio/voices/<name>): read with system.files.get, a chunk (16 MiB at most) at a time until done"""
+        name = path.split("?")[0].rsplit("/", 1)[-1]
+        kind = "voice" if "/voices/" in path else {"images": "image", "audio": "audio", "video": "video", "model3d": "model3d"}[path.split("/")[2]]
+        offset = 0
+        with open(dst, "wb") as f:
+            while True:
+                r = self.rpc("system.files.get", {"kind": kind, "name": name, "offset": offset})
+                f.write(base64.b64decode(r["data_base64"]))
+                offset += r["length"]
+                if r["done"]:
+                    break
         return dst
 
 

@@ -22,7 +22,7 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
     link-local aside). `GET /cert.pem` on either port hands it out (application/x-pem-file): trust it once in the
     browser or the system (a new one means trusting again; the log says when one is made). Answers that link files
     say https over HTTPS. HTTPS that cannot start (the port taken) is said in the log and left out; :8000 serves
-    regardless. This-box-only routes (`/chat/held`, `/video/blocked`) judge an HTTPS client by its TCP address as
+    regardless. This-box-only routes (`/internal_api/chat/held`, `/internal_api/video/blocked`) judge an HTTPS client by its TCP address as
     on :8000 (`glue/serve/src/tls.rs`: the session is decrypted onto an anonymous socket pair, the connection keeps
     the accepted socket's peer address; no header counts). The chat page's redirect (`/open/<chat model>`) still
     names Open WebUI's own http port: it is a server of its own.
@@ -47,7 +47,7 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
     holders neither pinned nor held; nothing running is ever stopped for room. A load needs its `vram_gib` + 1.5 GiB
     free on a card, and its `ram_gib` + 4 GiB of host memory where it says one. Any `video.*` call brings a stopped
     daemon up (120 s at most). A clip that names no card keeps off a card a pin or hold has taken while another can run
-    it (the daemon asks the door's `GET /video/blocked`), and one already waiting for such a card's memory moves.
+    it (the daemon asks the door's `GET /internal_api/video/blocked`), and one already waiting for such a card's memory moves.
     - `system.pin` / `system.unpin {model}`: loaded now in the background (`{model, pinned: true, loading: true}`), never
       stopped for room or idleness, `pinned` in the registry, loaded again after a restart (not during maintenance or a
       GPU run). A load that fails leaves the pin set: a run on the page, tried again every 5 minutes. A video pin keeps the
@@ -59,7 +59,7 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
       clamped to `NS_MAX_RSVP_S` (86400; unset or 0: that), never shortened by a later one. 0 releases: the model goes as
       soon as it is idle, unless an earlier hold stands. The result says `rsvp_granted_s`. A clip's hold starts when it
       leaves the studio's queue. X-Keep-Up-S and `keep_up_s` are kept beside it in `holds.json` (read by the switcher;
-      `/chat/held` and the switcher's `/keep` answer as before): they stop other kinds taking a chat model, while another
+      `/internal_api/chat/held` and the switcher's `/internal_api/keep` answer as before): they stop other kinds taking a chat model, while another
       chat model may still take a kept one, as Open WebUI's picker always could. A pinned or `rsvp_s`-held chat model gives
       way to nothing (503 `no_room`).
     - ETA: the last 100 requests per shape and per model in `history/*.jsonl` beside serve.json, clips read in from the
@@ -71,7 +71,7 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
     - **Clips**: the studio makes one clip per usable card at once. `video.generate` (with `queue` absent or true) starts at
       once on a free card, else it is queued (`queued: true`) and starts on whichever card frees first; a clip of a paused project or batch waits with them; only `queue: false`
       answers `busy`. A client sends no `queue`, a `reentrant_id`, and follows `video.status {reentrant_id}`.
-      A usable card is served by the daemon, runs and waits for nothing, and no pin or hold has it (`GET /video/blocked`).
+      A usable card is served by the daemon, runs and waits for nothing, and no pin or hold has it (`GET /internal_api/video/blocked`).
       The studio reads that route itself every 3 s (`NS_VIDEO_DOOR`). Host memory: a further clip must leave 8 GiB of the door's
       host figure (`host_free_mb` beside `blocked`, the warm cache not counted; no door: MemAvailable) with a worker counted as 15 GiB, those still loading too; the first
       clip has no such check. `video/studio/slots.rs` decides, since a queued clip starts without passing the door.
@@ -118,7 +118,7 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
     working ones stay; a model without `ram_gib` skips the check. A video job waiting on any card, shared or not,
     gets the room rule too: idle chat on that card goes (however it was started), a kept or answering one stays and
     `video.status` says `waiting_for` until the 30-minute limit fails the job with `no_room`. On the shared GPU the
-    daemon first asks the door (`GET /chat/held`, no token, this machine only; serve starts it with `--door`): a held
+    daemon first asks the door (`GET /internal_api/chat/held`, no token, this machine only; serve starts it with `--door`): a held
     chat model is not told to stop and its mode is not saved, so nothing reloads after the job, which waits as above; a
     door that does not answer counts as held. One not held is stopped and restored as ever, and a daemon started
     by hand has no door and does the same. The lock file is taken either way; chat does not read it. **Disabled**: unloaded, gone
@@ -140,7 +140,7 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
     history), `audio` (generate, speak, status, jobs, cancel, queue.*, upload, voices.*, info, progress, history), `video` (the studio's: generate, status, wait, cancel {label}, queue.* - move and remove by label,
     generate's priority - jobs.*, timeline, upload ...), each kind with
     `describePromptGuideMD {model}`; and the OpenAI-compatible `/v1/models`, `/v1/chat/completions`,
-    `/v1/images/generations|edits`, `/v1/audio/speech` and the files they link (and `/v1/video/files/<clip>`, `/v1/video/thumbs/<clip>.webp`). `GET /openapi.yml` describes the
+    `/v1/images/generations|edits`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/realtime`. A file an answer links is read with `system.files.get {kind, name, offset}` (base64 in the envelope, 16 MiB a chunk); the link routes (`/v1/<kind>/files/<name>`, `/v1/video/thumbs/<clip>.webp`, `/v1/audio/voices/<name>`) are deprecated aliases until the platform switches (docs/api-standard.md). Every other route of the box is internal, under `/internal_api/` (docs/api-standard.md lists them all). `GET /openapi.yml` describes the
     kinds that have an enabled model (enabling one adds its methods): every body key with its limits and names (the
     video engines as the daemon lists them), each answer's shape (glue/serve/src/home/spec.rs), each method's errors,
     and the video label convention ("Series NN/MM: text"); the API tab lists them with a curl each. The document
@@ -223,11 +223,11 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
       `/open/<id>` (opened, or a POST - not the page's polling or files), a `/v1/realtime` session (busy while it
       lasts), chat through the switcher or the door (the chat server's own requests), a clip on the video daemon.
       `system.load`, the door's keep-alive touches for pins and holds, and health probes are not.
-    - Where they come from: an image, audio or 3D server's `/api/info` says `loaded_at` and its idle exit
+    - Where they come from: an image, audio or 3D server's `/internal_api/info` says `loaded_at` and its idle exit
       (`idle_exit_s`, `idle_since`); the door counts the requests it sends on (a door restarted knows none until the
-      next); the chat server's `/server/requests` says `loaded_at` and `last_request_at`; the switcher's `GET /idle`
+      next); the chat server's `/internal_api/server/requests` says `loaded_at` and `last_request_at`; the switcher's `GET /internal_api/idle`
       its idle unload's clock (without a switcher, the door's own `idle_minutes`); the video daemon's
-      `/engine/status` each card's `loaded_at`, `last_request_at` and `unload_in_seconds`.
+      `/internal_api/engine/status` each card's `loaded_at`, `last_request_at` and `unload_in_seconds`.
     `/api/...` is the page's own.
   - **The settings** (the Config tab; `system.config`, `system.configSet {set: {NAME: value | null}} | {text}`,
     `system.restart {service}`): `nextsycl.conf` as every setting the program reads - what it does, its default,

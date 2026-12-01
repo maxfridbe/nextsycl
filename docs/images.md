@@ -78,7 +78,7 @@ Q3_K files do not (no Q3_K in the dequant yet).
 **Sizes.** Any multiples of 16 from 64 to 4096 a side; the page offers OpenMOSS's own presets (its Gradio app's
 `gradio_presets.py`): 15 aspect ratios (1:8 to 8:1) and the budgets 512², 1M, 1.5M, 2M and 4M pixels, a size being the
 budget's root at the ratio with each side rounded to 16 (`fit_size`: 16:9 at 1M 1360x768, 2:3 at 1.5M 1024x1536; a
-side past 4096 is capped there). `/api/info` reports them as `sizes` (`ratios`, `pixels`).
+side past 4096 is capped there). `/internal_api/info` reports them as `sizes` (`ratios`, `pixels`).
 
 **Turbo LoRAs.** Four few-step LoRAs for MOSS-Image (the Civitai page "Moss Image Turbo LoRAs", the weights lodestones'
 and akhaliq's) run it without guidance in 4 or 8 steps:
@@ -202,10 +202,10 @@ its LoRAs' files read-only, the output directory - default `~/.local/share/nexts
   `image.remove_background`) - `image`, `mask`, `post_process_mask`, `response_format`: the RGBA picture at its size
   (its own colours, the mask as straight alpha) and with `mask` the 8-bit grey mask, as `b64_json` / `mask_b64_json`
   or `url` / `mask_url`; `nextsycl.seconds`. docs/ports/remove-background.md has the checks against rembg.
-- `GET /v1/models`, `/health`, `/v1/images/files/<f>`, `/api/info` (the model, its defaults, samplers, schedules,
+- `GET /v1/models`, `/health`, `/v1/images/files/<f>`, `/internal_api/info` (the model, its defaults, samplers, schedules,
   LoRAs, and what the engine takes: `guidance` (cfg and a negative prompt), `grid` (the sides' multiple: 16, HunyuanImage's
   32), `sizes` (the ratios and pixel budgets a page offers: MOSS-Image's), `transparent` (an alpha channel: Qwen-Image, Ming, HunyuanImage; not MOSS-Image's), `shift`: the page snaps its
-  size fields to the grid and shows only the controls the engine takes), `/api/progress`, `/api/history`, `/api/gpu`.
+  size fields to the grid and shows only the controls the engine takes), `/internal_api/progress`, `/internal_api/history`, `/internal_api/gpu`.
 - `--wfe`: the web front end at `/` (`wfe/image`, built into `dist/wfe` by `./build.sh wfe`): H3's scheme - TSX on
   vendored snabbdom, compiled offline by the vendored TypeScript, one state object, panels, H3's stylesheet - with
   every option of a request, live progress (step, s/step, time left), the card's power, VRAM and temperatures, and

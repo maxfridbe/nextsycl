@@ -33,8 +33,8 @@ the lyrics and the settings (its INFO chunk).
 - **The server** (`nextsycl audio serve`, the container `nextsycl-audio`): the reference server's endpoint - `POST
   /v1/audio/speech` with `input` (the lyrics), `instructions` (the description), `seed`, `max_new_tokens` (frames,
   25 a second) or `seconds`, and ours: `steps`, `cfg`, `options` - answering the WAV, or with `"response_format":
-  "url"` JSON with its link; `/api/progress` (the phase: prompt, tokens, flow, decode), `/api/cancel`,
-  `/api/history`, `/v1/audio/files/<f>` (byte ranges, for the player).
+  "url"` JSON with its link; `/internal_api/progress` (the phase: prompt, tokens, flow, decode), `/internal_api/cancel`,
+  `/internal_api/history`, `/v1/audio/files/<f>` (byte ranges, for the player).
 
 ```sh
 curl localhost:8087/v1/audio/speech -H 'content-type: application/json' -o song.wav -d '{"input": "[verse]\nCity

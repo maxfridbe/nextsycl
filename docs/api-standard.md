@@ -1,235 +1,193 @@
 # The API standard: every HTTP route, classified
 
-The user's rule (docs/host-services.md "The API", amended 2026-12-01):
+The user's rule (docs/host-services.md "The API"; settled 2026-12-01):
 
-- **Public**: `POST /rpc/<kind>.<method>` only - dotted names, POST, fixed routes, every variable in the JSON body (no
+- **Public**: `POST /rpc/<kind>.<method>` - dotted names, POST only, fixed routes, every variable in the JSON body (no
   path variables, no query strings), answers `{"ok": true, "result": ...}` / `{"ok": false, "error": {code, message,
   retryable, status, method, field}}`, every /rpc answer HTTP 200 (errors too), `Authorization: Bearer <token>`.
-- **Established standards** are the only public exceptions: the real OpenAI paths we serve and the OpenAPI document
-  `GET /openapi.yml`.
-- **Internal** routes (called only by hardac1's own processes: the front door, the studio, the daemon, the switcher,
-  the CLI) live under **`/internal_api/`**. They are not /rpc and may use GET, POST ... as fits.
-- `/api/*` is reserved for the :8000 site's own page. Web pages and their static assets are not API routes.
+- **Established standards** are the only other public routes: the real OpenAI paths we serve and `GET /openapi.yml`.
+- `/health` and `/cert.pem` stay as they are, everywhere (the user's word).
+- Pages - what a browser navigates to (`/`, `/index.html`, `/roll`, `/open/<id>/...`) - and their static files
+  (`/ui/*`, `/static/*`) are not API routes.
+- **Everything else is internal and lives under `/internal_api/`**: called only by hardac1's own processes (the
+  front door, the switcher, the studio, the daemon, the CLI) and by the pages for their own back ends. It is not
+  /rpc: GET / POST, path ids and query strings are allowed there.
 
-Checked against OpenAI's API reference: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/images/generations`,
-`POST /v1/images/edits`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` and the Realtime WebSocket
-`wss://.../v1/realtime?model=...` (the `?model=` query is OpenAI's own) are OpenAI's. `POST /v1/completions` is
-OpenAI's too, but **nothing here serves it**. OpenAI has no `/v1/images/files/...`, `/v1/audio/files/...`,
-`/v1/audio/voices/...`, `/v1/audio/edit`, `/v1/ocr`, `/v1/images/vectorize|remove-background|upscale`,
-`/v1/videos/upscale|depth`, `/v1/video/...` or `/v1/model3d/...`.
+`cli/nextsycl/tests/architecture.rs` `every_route_follows_the_api_standard` reads every route the servers register
+and fails on anything else; the deprecated file links below are allow-listed by name.
 
-Classes: **C** conforming /rpc · **S** established standard · **P** page or page asset · **R** the site's reserved
-`/api/*` · **I** internal, moves under `/internal_api/` · **X** public violation, removed · **D** public violation kept
-as a deprecated alias until the platform switches · **B** borderline (recommendation below).
+## OpenAI's paths, checked against OpenAI's API reference
 
-## Summary (distinct method + path pairs; an alias such as `/images/generations` beside `/v1/images/generations` is its own row)
+| path | served by | why it keeps /v1 |
+|---|---|---|
+| `GET /v1/models` | front door; chat server (`llm serve`, :8085); switcher (:8001) | OpenAI's |
+| `POST /v1/chat/completions` | front door; chat server; switcher | OpenAI's |
+| `POST /v1/images/generations`, `POST /v1/images/edits` | front door; switcher (passed to the image server's `/internal_api/v1/images/...`) | OpenAI's |
+| `POST /v1/audio/speech`, `POST /v1/audio/transcriptions` | front door | OpenAI's |
+| `GET /v1/realtime[?model=]` (WebSocket) | front door | OpenAI Realtime's (its `?model=` query is OpenAI's own) |
 
-| server | C | S | P | R | I | X | D | B |
-|---|---|---|---|---|---|---|---|---|
-| front door :8000/:8443 | 1 family (~120 methods) | 8 | 4 | 5 | 2 | 4 | 6 | 3 |
-| image server | | | 5 | | 18 (6 OpenAI-shaped) | | | 1 |
-| audio server | | | 5 | | 20 (8 OpenAI-shaped) | | | 1 |
-| 3D server | | | 5 | | 10 (2 OpenAI-shaped) | | | 1 |
-| chat server (llm serve) | | | 1 | | 12 (4 OpenAI-shaped) | | | 1 |
-| switcher :8001 | | 2 | | | 2 | 1 family | | 1 |
-| video studio | | | 6 | | 22 (incl. its unprefixed `/rpc/*`) | | | 3 |
-| video daemon (socket) | | | | | 10 | | | |
-| **total** | 1 | 10 | 26 | 5 | **96** | 5 | 6 | 10 |
+`POST /v1/completions` is OpenAI's too, but nothing here serves it: not allow-listed.
 
-## Front door (`nextsycl serve`; glue/serve/src/home/{mod,api}.rs) - public
+Outside OpenAI clients that call a server other than the front door directly: Open WebUI calls the **switcher**
+(:8001, its connection); the **chat server** is the standalone OpenAI server `nextsycl llm start` documents
+(README.md, B70_Startup_guide.md: `curl 127.0.0.1:8085/v1/chat/completions`), and the switcher and the studio's chat
+modes call it as any OpenAI server. Those keep `/v1/models` and `/v1/chat/completions`. The image, audio and 3D
+servers are reached only through the front door and the switcher: their OpenAI-shaped routes moved to
+`/internal_api/v1/...`.
 
-| method | path | callers | class | replacement / note |
+## Summary of the change (distinct method + path pairs)
+
+| server | public kept | moved under /internal_api/ | removed | deprecated alias |
 |---|---|---|---|---|
-| POST | `/rpc/<kind>.<method>` | platform, the site page, OWUI filter, tests/api | C | - |
-| GET | `/v1/models` | OWUI, platform | S | - |
-| POST | `/v1/chat/completions` | OWUI, platform, tests/api | S | - |
-| POST | `/v1/images/generations`, `/v1/images/edits` | platform, tests/api | S | - |
-| POST | `/v1/audio/speech`, `/v1/audio/transcriptions` | platform | S | - |
-| GET (WS) | `/v1/realtime[?model=]` | audio page, clients | S | OpenAI Realtime's own query |
-| GET | `/openapi.yml` | anyone | S | - |
-| GET | `/openapi.yaml` | nothing found | X | remove (the same document as /openapi.yml) |
-| GET | `/openapi.json` | front_door.rs tests only | X | remove; tests read `/api/spec` (the page's copy) |
-| POST | `/v1/model3d/generate`, `/v1/model3d/rig` | nothing outside (the 3D page reaches its own server through `/open/`) | X | remove: duplicates of `model3d.generate` / `model3d.rig` |
-| GET | `/v1/images/files/{name}` | platform (`data[].url` of image.*) | D | `system.files.get {kind: "image", name}` |
-| GET | `/v1/audio/files/{name}` | platform (`data[].url` of audio.*) | D | `system.files.get {kind: "audio", name}` |
-| GET | `/v1/video/files/{name}` (+Range) | platform, tests/api/*.py | D | `system.files.get {kind: "video", name, offset?, length?}` |
-| GET | `/v1/video/thumbs/{name}` | platform (video.timeline `thumb`) | D | `system.files.get {kind: "video", name: "<clip>.webp"}` |
-| GET | `/v1/model3d/files/{name}` | platform (`data[].url` of model3d.*) | D | `system.files.get {kind: "model3d", name}` |
-| GET | `/v1/audio/voices/{name}` | platform (audio.voices.list `sample`) | D | `system.files.get {kind: "voice", name}` |
-| GET | `/`, `/index.html`, `/ui/*`, `/static/*` | browsers | P | - |
-| GET/POST | `/api/state`, `/api/config`, `/api/spec`, `/api/action` | the site page; **also the CLI** (host.rs, drives.rs, audio.rs) | R | see B7 |
-| GET | `/api/runs/{id}` | nothing found | R | a path variable even in the reserved space: remove |
-| GET | `/chat/held` | video daemon (daemon.rs); same box only, no token | I | `GET /internal_api/chat/held` |
-| GET | `/video/blocked` | video daemon, studio; same box only, no token | I | `GET /internal_api/video/blocked` |
-| GET | `/health` | CLI drives.rs, front_door.rs test | B1 | |
-| GET | `/cert.pem` | browsers | B2 | |
-| any | `/open/<id>/<sub>` | browsers on other machines: a model's page and its calls, proxied to its server | B3 | |
+| front door :8000/:8443 | `/rpc/*`, 7 OpenAI, `/openapi.yml`, `/health`, `/cert.pem`, pages, `/open/` | 6 (`state`, `config`, `spec`, `action`, `chat/held`, `video/blocked`) | 5 (`/openapi.yaml`, `/openapi.json`, `/v1/model3d/generate`, `/v1/model3d/rig`, `/api/runs/{id}`) | 6 file links |
+| image server | `/health`, pages | 15 | 3 aliases (`/models`, `/images/generations`, `/images/edits`) | - |
+| audio server | `/health`, pages | 16 | 4 aliases (`/models`, `/realtime`, `/audio/edit`, `/audio/transcriptions`, `/audio/speech` - one pair each) | - |
+| 3D server | `/health`, pages | 9 | 1 alias (`/models`) | - |
+| chat server | `/health`, `/v1/models`, `/v1/chat/completions` | 8 | 2 aliases (`/models`, `/chat/completions`) | - |
+| switcher :8001 | `/v1/models`, `/v1/chat/completions`, `/v1/images/generations|edits` | 2 (`idle`, `keep`) | its `*/models` match, `/images/*` and `/v1/images/files/*` passthrough, any other path passed on | - |
+| video studio | `/cert.pem`, pages | 27 (its methods, `/api/*`, `/engine/*`, `out/`, `thumb/`) | - | - |
+| video daemon (socket) | - | 10 (`/engine/*`) | - | - |
 
-Under `/open/<id>/` the door answers two page calls itself: `api/voices/enroll` (enroll.rs, the audio page) and
-`api/describe`, `api/describe/status?label=`, `api/describe/cancel` (describe_page.rs, the image page's Describe
-panel). The status call carries a query string; if the page calls stay as they are, it becomes
-`POST api/describe/status {label}`.
+## Front door (`nextsycl serve`; glue/serve/src/home/{mod,api}.rs)
 
-## Engine servers (bound 127.0.0.1; the door's relay and forward, `/open/<id>/`, the CLI) - internal
-
-Image server (`nextsycl image serve`, :8086 / :8096; glue/serve/src/image.rs; pages wfe/image, wfe/ocr):
-
-| method | path | callers | class | replacement |
+| method | path | class | callers | note |
 |---|---|---|---|---|
-| OPTIONS / GET | `*` (CORS), `/`, `/index.html`, `/ui/*`, `/static/*` | browsers | P | - |
-| GET | `/api/gpu`, `/api/info`, `/api/progress`, `/api/history` | its page; door api.rs, life.rs, jobs.rs; CLI served.rs, modelbench.rs | I | `/internal_api/gpu` ... |
-| POST | `/api/cancel` | its page; door jobs.rs | I | `/internal_api/cancel` |
-| GET | `/health` | CLI served.rs | B1 | |
-| GET | `/v1/models`, `/models` | switcher (lists the image model) | I (OpenAI-shaped) | Q2 |
-| GET | `/v1/images/files/{name}` | its page (img src), switcher passthrough | I | `/internal_api/files/{name}` |
-| POST | `/v1/images/generations`, `/images/generations`, `/v1/images/edits`, `/images/edits` | door (the public route forwarded; image.generate/edit relayed), its page, switcher, CLI modelbench | I (OpenAI-shaped) | Q2 |
-| POST | `/v1/images/vectorize`, `/v1/images/remove-background`, `/v1/images/upscale` | door relay | I | `/internal_api/images/vectorize` ... |
-| POST | `/v1/videos/upscale`, `/v1/videos/depth` | door relay (api.rs, control.rs) | I | `/internal_api/videos/upscale`, `.../depth` |
-| POST | `/v1/ocr` | door relay, describe.rs, the ocr page | I | `/internal_api/ocr` (the Unlimited-SVG port renames it too: a merge) |
+| POST | `/rpc/<kind>.<method>` | public | platform, the site page, OWUI filter, tests/api | the standard |
+| GET, POST | the 7 OpenAI routes above | public | OWUI, platform, tests/api | images, speech, transcriptions and realtime forwarded to the kind's server at `/internal_api/v1/...` |
+| GET | `/openapi.yml` | public | anyone | `/openapi.yaml` and `/openapi.json` removed |
+| GET | `/health`, `/cert.pem` | public | probes, browsers | kept as they are |
+| GET | `/`, `/index.html`, `/ui/*`, `/static/*` | page | browsers | |
+| any | `/open/<id>/<sub>` | page | browsers | a model's page through the door; its calls go to `/open/<id>/internal_api/...` |
+| GET | `/internal_api/state`, `/internal_api/config`, `/internal_api/spec` | internal | the site page; CLI drives.rs, audio.rs | were `/api/*` |
+| POST | `/internal_api/action` | internal | the site page; CLI host.rs, drives.rs | was `/api/action` |
+| GET | `/internal_api/chat/held`, `/internal_api/video/blocked` | internal | the video daemon, the studio | same box only, no token (as before); were `/chat/held`, `/video/blocked` |
+| any | `/open/<id>/internal_api/voices/enroll`, `/open/<id>/internal_api/describe[/status?label=|/cancel]` | internal | the audio and image pages | answered by the door itself (enroll.rs, describe_page.rs); were `api/...` |
+| GET | `/v1/images/files/{name}`, `/v1/audio/files/{name}`, `/v1/video/files/{name}`, `/v1/video/thumbs/{name}`, `/v1/model3d/files/{name}`, `/v1/audio/voices/{name}` | **deprecated** | platform | see below |
+| - | `/v1/model3d/generate`, `/v1/model3d/rig` | removed | nothing outside | duplicates of `model3d.generate` / `model3d.rig` |
+| - | `/api/runs/{id}` | removed | nothing | |
 
-Audio server (`nextsycl audio serve`, :8087 / :8097; glue/serve/src/audio.rs; page wfe/audio):
+## Engine servers (bound 127.0.0.1; the door's relay and forward, `/open/<id>/`, the CLI)
 
-| method | path | callers | class | replacement |
-|---|---|---|---|---|
-| OPTIONS / GET | CORS and page routes | browsers | P | - |
-| GET | `/api/gpu`, `/api/info`, `/api/progress`, `/api/history`, `/api/voices` | its page, door, CLI | I | `/internal_api/...` |
-| POST | `/api/cancel`, `/api/voices/add`, `/api/voices/remove` | its page, door | I | `/internal_api/...` |
-| GET | `/health` | CLI | B1 | |
-| GET | `/v1/models`, `/models` | probes | I (OpenAI-shaped) | Q2 |
-| GET (WS) | `/v1/realtime`, `/realtime` | door splice, its page | I (OpenAI-shaped) | Q2 |
-| GET | `/v1/audio/files/{name}` | its page (audio src) | I | `/internal_api/files/{name}` |
-| GET | `/v1/audio/voices/{name}` | its page | I | `/internal_api/voices/{name}` |
-| POST | `/v1/audio/edit`, `/audio/edit` | door relay | I | `/internal_api/audio/edit` |
-| POST | `/v1/audio/transcriptions`, `/audio/transcriptions`, `/v1/audio/speech`, `/audio/speech` | door forward and relay, its page, CLI modelbench | I (OpenAI-shaped) | Q2 |
+Every route but `/health` and the page's moved. The answers still link files by the door's public (deprecated)
+`/v1/<kind>/files/<name>`; each server serves its files to its page at `/internal_api/files/<name>` (the pages'
+`here()` maps one to the other).
 
-3D server (`nextsycl model3d serve`; glue/serve/src/model3d.rs; page wfe/model3d):
+| server | before | now |
+|---|---|---|
+| image | `GET /api/gpu`, `/api/info`, `/api/progress`, `/api/history`; `POST /api/cancel` | `/internal_api/gpu` ... `/internal_api/cancel` |
+| image | `GET /v1/models`, `/models` | `GET /internal_api/v1/models` |
+| image | `GET /v1/images/files/{name}` | `GET /internal_api/files/{name}` |
+| image | `POST /v1/images/generations`, `/images/generations`, `/v1/images/edits`, `/images/edits` | `POST /internal_api/v1/images/generations`, `/internal_api/v1/images/edits` |
+| image | `POST /v1/images/vectorize`, `/v1/images/remove-background`, `/v1/images/upscale` | `POST /internal_api/images/vectorize`, `.../remove-background`, `.../upscale` |
+| image | `POST /v1/videos/upscale`, `/v1/videos/depth` | `POST /internal_api/videos/upscale`, `/internal_api/videos/depth` |
+| image | `POST /v1/ocr` | `POST /internal_api/ocr` (the Unlimited-SVG port renames it too: merge) |
+| audio | `GET /api/gpu`, `/api/info`, `/api/progress`, `/api/history`, `/api/voices`; `POST /api/cancel`, `/api/voices/add`, `/api/voices/remove` | `/internal_api/...` the same names |
+| audio | `GET /v1/models`, `/models`; WS `/v1/realtime`, `/realtime` | `GET /internal_api/v1/models`; WS `/internal_api/v1/realtime` |
+| audio | `GET /v1/audio/files/{name}`, `/v1/audio/voices/{name}` | `GET /internal_api/files/{name}`, `/internal_api/voices/{name}` |
+| audio | `POST /v1/audio/edit`, `/audio/edit` | `POST /internal_api/audio/edit` |
+| audio | `POST /v1/audio/speech`, `/audio/speech`, `/v1/audio/transcriptions`, `/audio/transcriptions` | `POST /internal_api/v1/audio/speech`, `/internal_api/v1/audio/transcriptions` |
+| 3D | `GET /api/gpu`, `/api/info`, `/api/progress`, `/api/history`; `POST /api/cancel` | `/internal_api/...` |
+| 3D | `GET /v1/models`, `/models`; `GET /v1/model3d/files/{name}` | `GET /internal_api/v1/models`; `GET /internal_api/files/{name}` |
+| 3D | `POST /v1/model3d/generate`, `/v1/model3d/rig` | `POST /internal_api/model3d/generate`, `/internal_api/model3d/rig` |
 
-| method | path | callers | class | replacement |
-|---|---|---|---|---|
-| OPTIONS / GET | CORS and page routes | browsers | P | - |
-| GET/POST | `/api/gpu`, `/api/info`, `/api/progress`, `/api/history`, `/api/cancel` | its page, door | I | `/internal_api/...` |
-| GET | `/health` | CLI | B1 | |
-| GET | `/v1/models`, `/models` | probes | I (OpenAI-shaped) | Q2 |
-| GET | `/v1/model3d/files/{name}` | its page (the viewer's fetch) | I | `/internal_api/files/{name}` |
-| POST | `/v1/model3d/generate`, `/v1/model3d/rig` | door relay (model3d.*), its page | I | `/internal_api/model3d/generate`, `.../rig` |
+## Chat server (`nextsycl llm serve`, :8085 TCP + Unix socket; glue/serve/src/serve.rs)
 
-## Chat server (`nextsycl llm serve`, :8085 TCP + Unix socket nextsycl.sock; glue/serve/src/serve.rs) - internal
+| before | now |
+|---|---|
+| `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` | kept (public: see the OpenAI table) |
+| `GET /models`, `POST /chat/completions` | removed (aliases) |
+| `GET /status` | `GET /internal_api/status` (the switcher's busy check) |
+| `GET /server/status`, `/server/requests`, `/server/requests/{id}`, `/server/cache`; `POST /server/cache/clear`, `/server/shutdown` (socket only) | `/internal_api/server/...` (still socket only) |
+| `POST /api/chat` (line-delimited answers) | `POST /internal_api/chat` |
 
-| method | path | callers | class | replacement |
-|---|---|---|---|---|
-| OPTIONS | `*` | browsers | P | - |
-| GET | `/health` | the studio's chat modes (registry.rs writes `"health": "/health"`), CLI | B1 | |
-| GET | `/status` | switcher (busy) | I | `/internal_api/status` |
-| GET | `/server/status`, `/server/requests`, `/server/requests/{id}`, `/server/cache` (socket only) | door life.rs, api.rs; CLI client.rs, bench.rs | I | `/internal_api/server/...` |
-| POST | `/server/cache/clear`, `/server/shutdown` (socket only) | CLI client.rs, bench.rs, service.rs | I | `/internal_api/server/...` |
-| GET | `/v1/models`, `/models` | switcher, door life.rs, CLI | I (OpenAI-shaped) | Q2 |
-| POST | `/v1/chat/completions`, `/chat/completions` | switcher, door (forward, llm.chat relay), CLI, bench | I (OpenAI-shaped) | Q2 |
-| POST | `/api/chat` (our line-delimited answers, not Ollama's) | tests/api/test-describe.py (its judge) | I | `/internal_api/chat` |
+## Switcher (`nextsycl switch`, :8001; glue/serve/src/switch.rs)
 
-## Switcher (`nextsycl switch`, :8001: Open WebUI's endpoint; glue/serve/src/switch.rs)
+Answers `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/images/generations|edits` (to the image server's
+`/internal_api/v1/images/...`) and 404 to anything else (before: any path ending `/models`, every `/images/*` and
+`/v1/images/*` path including the file links, and any other request passed to the chat server). `GET /idle` and
+`GET /keep` moved to `/internal_api/idle` and `/internal_api/keep` (the front door reads them). Its studio URL
+default is `http://127.0.0.1:8090/internal_api/studio/llm.mode`.
 
-| method | path | callers | class | replacement |
-|---|---|---|---|---|
-| GET | any path ending `/models` | OWUI (`/v1/models`) | S | match `/v1/models` only |
-| POST | `/v1/chat/completions` (any other POST is passed on too) | OWUI | S | refuse other paths |
-| any | `/v1/images/*`, `/images/*` passed to the image server (`/v1/images/files/{name}` included) | OWUI | X family | B5 |
-| GET | `/idle` | door life.rs | I | `/internal_api/idle` |
-| GET | `/keep` | door life.rs, operators | I | `/internal_api/keep` |
+## Video studio (:8090 / :8091, 127.0.0.1; glue/serve/src/video/studio/mod.rs; pages wfe/video, wfe/roll)
 
-## Video studio (:8090 HTTP, :8091 HTTPS, 127.0.0.1; glue/serve/src/video/studio/mod.rs; pages wfe/video, wfe/roll) - internal
+| before | now |
+|---|---|
+| `POST /rpc/<method>` (status, generate, admission, llm.mode, queue.*, jobs.*, files.stat ...) | `POST /internal_api/studio/<method>` (the envelope with HTTP statuses, as before) |
+| `/engine/*` (passed to the daemon) | `/internal_api/engine/*` |
+| `POST /api/upload?name=` | `POST /internal_api/upload?name=` |
+| `POST /api/queue/pause`, `/api/queue/clear`, `/api/join`, `/api/scene/import`, `/api/gen` | `/internal_api/...` the same names |
+| `GET /api/gpu`, `summary`, `engines`, `canvases`, `plan`, `status`, `list`, `templates`, `films`, `join`, `timeline?project=`, `scene?project=`, `clip?label=`, `job/{name}`, `types.ts` | `GET /internal_api/...` the same names |
+| `GET /out/{file}` (mp4 with Range; stills; live HLS), `GET /thumb/{name}` | `GET /internal_api/out/{file}`, `/internal_api/thumb/{name}` (the answers' links say so; old records' `/out/` links are still read) |
+| `GET /`, `/index.html`, `/roll`, `/ui/*`, `/static/*`, `/cert.pem` | kept (pages) |
 
-| method | path | callers | class | replacement |
-|---|---|---|---|---|
-| POST | `/rpc/<method>` (unprefixed: status, generate, admission, llm.mode ...; errors with HTTP statuses) | door studio_rpc, life.rs, backplane.rs, maint.rs; roll and video pages | I | `/internal_api/rpc/<method>` (Q4) |
-| any | `/engine/*` (passed to the daemon) | door life.rs, backplane.rs | I | `/internal_api/engine/...` |
-| POST | `/api/upload?name=` (raw bytes) | door studio_upload | I | `/internal_api/upload?name=` |
-| POST | `/api/queue/pause`, `/api/queue/clear`, `/api/join`, `/api/scene/import`, `/api/gen` | video page | I | `/internal_api/...` |
-| GET | `/api/gpu`, `/api/summary`, `/api/engines`, `/api/canvases`, `/api/plan`, `/api/status`, `/api/list`, `/api/templates`, `/api/films`, `/api/join` | video page | I | `/internal_api/...` |
-| GET | `/api/timeline?project=`, `/api/scene?project=`, `/api/clip?label=`, `/api/job/{name}` | video page | I | `/internal_api/...` |
-| GET | `/api/types.ts`, `/`, `/index.html`, `/roll`, `/ui/*`, `/static/*` | browsers, developers | P | - |
-| GET | `/out/{file}` (mp4 with Range; `.preview.png`, `.last.png`; HLS `.live.m3u8` / `.m4s`) | the pages' players; door's `/v1/video/files` | B4 | |
-| GET | `/thumb/{name}` | video page; door's `/v1/video/thumbs` | B4 | |
-| GET | `/cert.pem` | browsers | B2 | |
+## Video daemon (Unix socket; glue/serve/src/video/daemon.rs)
 
-## Video daemon (Unix socket; glue/serve/src/video/daemon.rs) - internal
-
-`GET /engine/status`, `GET /engine/gpus`, `GET /engine/jobs`, `GET /engine/jobs/{id}`, `POST /engine/jobs`,
-`POST /engine/jobs/{id}/cancel`, `POST /engine/jobs/{id}/remove`, `POST /engine/keep`, `POST /engine/unload`,
-`POST /engine/shutdown`. Callers: the studio (runner.rs, library.rs, mod.rs), the door through the studio (life.rs,
-backplane.rs), the CLI (video/client.rs, plan.rs, service.rs). Class I: `/internal_api/engine/...` (Q3).
-
-## Callers that change with the routes
-
-Door: api.rs relay paths (`/v1/ocr`, `/v1/images/*`, `/v1/videos/*`, `/v1/audio/*`, `/v1/model3d/*`,
-`/api/info|progress|history`, `/server/requests`, the studio's `/rpc/<m>`, `/api/upload?name=`), control.rs
-(`/v1/videos/depth`), jobs.rs (`/api/progress`, `/api/cancel`, the file-URL parsing), life.rs (`/engine/*`, `/idle`,
-`/keep`, `/server/requests`, `/api/info|progress`, `/v1/models`), backplane.rs (`/engine/keep`, the studio's
-`/rpc/*`), maint.rs (the studio's `/rpc/queue.*`); describe.rs (`/v1/ocr`); the CLI's served.rs, modelbench.rs,
-drives.rs, client.rs, bench.rs, service.rs, video/{client,plan,service}.rs; the pages wfe/{image,audio,model3d,ocr,
-video,roll}/src/api.ts and wfe/audio/src/converse.ts; the tests glue/serve/tests/{front_door,backplane}.rs,
-cli/nextsycl/tests/two_clips.rs, tests/api/*.py.
+`/engine/status`, `/engine/gpus`, `/engine/jobs`, `/engine/jobs/{id}`, `/engine/jobs/{id}/cancel`,
+`/engine/jobs/{id}/remove`, `/engine/keep`, `/engine/unload`, `/engine/shutdown` -> the same under
+`/internal_api/engine/`. The studio, the door (through the studio) and the CLI (video client, plan, service) changed
+with it. The daemon and the studio come from the same binary, so they move together on a deploy.
 
 ## The public file replacement: `system.files.get`
 
-`POST /rpc/system.files.get {"kind": "image" | "audio" | "video" | "model3d" | "voice", "name": "<file>",
-"offset"?: bytes, "length"?: bytes}` - the names `system.files.stat` takes (the last part of an answer's URL; an
-upload's `up_...` too).
+`POST /rpc/system.files.get` `{"kind": "image" | "audio" | "video" | "model3d" | "voice", "name": "<file>",
+"offset"?: bytes (default 0), "length"?: bytes (default and at most 16 MiB)}` - `name` is the last part of the link
+an answer gave (what `system.files.stat` takes; an upload's `up_...` too). The answer is the envelope:
 
-How the bytes travel: **the answer's body is the file itself**, HTTP 200, `Content-Type` the file's type,
-`Content-Length`, and `X-Nextsycl-Size` / `X-Nextsycl-Sha256` (the whole file's); `offset` / `length` read a part
-(a clip of hundreds of MB resumes as it did with Range). A failure is the usual envelope (`Content-Type:
-application/json`, HTTP 200, `{"ok": false, "error": {...}}`), so a client branches on the content type:
-`application/json` is always the envelope (a 3D settings `.json` is answered as `application/octet-stream` here).
-Why not base64 in the envelope: it inflates the bytes by a third and has a client hold a whole clip as text; the
-platform already downloads raw bytes from the link routes, so only its request changes. `"encoding": "base64"`
-answers the envelope instead (`result: {name, kind, content_type, size, sha256, offset, data}`), for a transport that
-carries only JSON.
+```json
+{"ok": true, "result": {"kind": "video", "name": "h3_20261011_220723.mp4", "size": 48214377,
+  "sha256": "9f2c...e1 (offset 0 only; null after, and for a clip's stills and live parts)",
+  "content_type": "video/mp4", "offset": 0, "length": 16777216, "data_base64": "AAAAIGZ0eXBpc29t...", "done": false}}
+```
 
-## Deprecated aliases (allow-listed by name in the architecture test)
+`done` is true when `offset + length` reaches `size`. A file over one chunk is read by asking again from
+`offset + length`. Errors are the usual envelope (`not_found` 404 when the file is gone - a retry of the request that
+made it may bring it back; `invalid_params` 400 for a bad kind, a name that is not a plain file name, or an offset past
+the end; `conflict` 409 for a clip while no video model is enabled).
 
-| alias | replacement | removal |
+The loop (Python, as tests/api/kaiju_lighthouse.py `Api.get` does it):
+
+```python
+def fetch(api, kind, name, dst):
+    offset, h = 0, hashlib.sha256()
+    with open(dst, "wb") as f:
+        while True:
+            r = api.rpc("system.files.get", {"kind": kind, "name": name, "offset": offset})
+            b = base64.b64decode(r["data_base64"])
+            f.write(b); h.update(b)
+            if offset == 0:
+                want = r["sha256"]            # the whole file's, given with the first chunk
+            offset += r["length"]
+            if r["done"]:
+                break
+    assert want is None or h.hexdigest() == want
+```
+
+## Deprecated aliases (allow-listed by name in the architecture test's `DEPRECATED_ROUTES`)
+
+| alias | what the platform sends instead | example |
 |---|---|---|
-| `GET /v1/images/files/{name}` | `system.files.get {kind: "image", name}` | R1 |
-| `GET /v1/audio/files/{name}` | `system.files.get {kind: "audio", name}` | R1 |
-| `GET /v1/video/files/{name}` | `system.files.get {kind: "video", name, offset, length}` | R1 |
-| `GET /v1/video/thumbs/{name}` | `system.files.get {kind: "video", name: "<clip>.webp"}` | R1 |
-| `GET /v1/model3d/files/{name}` | `system.files.get {kind: "model3d", name}` | R1 |
-| `GET /v1/audio/voices/{name}` | `system.files.get {kind: "voice", name}` | R1 |
+| `GET /v1/images/files/{name}` | `system.files.get {kind: "image", name}` | `{"kind": "image", "name": "1795461609-qwen-image-42-0.png"}` |
+| `GET /v1/audio/files/{name}` | `system.files.get {kind: "audio", name}` | `{"kind": "audio", "name": "1795461609-omnivoice-665511.wav"}` |
+| `GET /v1/video/files/{name}` (Range) | `system.files.get {kind: "video", name, offset}` in a loop | `{"kind": "video", "name": "h3_20261011_220723.mp4", "offset": 16777216}`; also `<clip>.preview.png`, `<clip>.last.png`, a live film's `.live.m3u8` / `.m4s` |
+| `GET /v1/video/thumbs/{name}` | `system.files.get {kind: "video", name: "<clip>.webp"}` | `{"kind": "video", "name": "h3_20261011_220723.webp"}` |
+| `GET /v1/model3d/files/{name}` | `system.files.get {kind: "model3d", name}` | `{"kind": "model3d", "name": "1792132541-trellis2-42.glb"}` |
+| `GET /v1/audio/voices/{name}` | `system.files.get {kind: "voice", name}` | `{"kind": "voice", "name": "narrator.wav"}` |
 
-R1: once the brainiac-nvidia platform downloads only through `system.files.get` (its owner confirms, and the door's
-log shows no hit on these paths for 14 days): delete the six routes from home/api.rs and their openapi entries, and
-their names from the architecture test's deprecated list.
+The answers keep linking these URLs meanwhile (the platform takes the name from the link's last part); the
+OpenAPI document marks the six routes `deprecated: true`.
 
-## Borderline cases
+**R1, the removal step**: once the brainiac-nvidia platform reads files only through `system.files.get` (its owner
+confirms, and the front door's log shows no request on these six paths for 14 days): delete the six routes from
+home/api.rs `openai()` and their `paths.insert` entries, the six names from `DEPRECATED_ROUTES`, and make the answers
+carry `{kind, name}` instead of the URLs (the servers' `{base}/v1/<kind>/files/` links, home/api.rs and control.rs's
+`http://nextsycl/v1/...`, the pages' `here()`).
 
-- **B1 `/health`** (door, image, audio, 3D, chat server): a liveness probe, no standard behind it. Recommend: the
-  door's goes (the CLI probes `POST /rpc/system.ping`: even an unauthorised envelope proves the door is up); the
-  engine servers' and the chat server's become `GET /internal_api/health` (the studio's chat modes keep probing; an
-  old `/health` in a nextsycl-managed mode is read as the new path).
-- **B2 `/cert.pem`** (door, studio): the self-signed certificate a browser downloads once to trust the HTTPS port: a
-  page asset. Recommend: keep, class P.
-- **B3 `/open/<id>/<sub>`**: the door's proxy serving a model's page (and the page's calls) to another machine; the id
-  is the page's address. Recommend: keep as a page route; the calls it forwards land on the server's
-  `/internal_api/...`. It checks no token, as now - say if that should change.
-- **B4 the studio's `/out/{file}` and `/thumb/{name}`**: media for `<video>` / `<img>`: an mp4 with HTTP Range for
-  seeking, and HLS (RFC 8216, a playlist and segments fetched by GET path) for the live film; a POST cannot feed a
-  `<video>` element. Recommend: internal, moved to `/internal_api/out/` and `/internal_api/thumb/`.
-- **B5 the switcher's image passthrough**: Open WebUI uses `/v1/images/generations` (and edits); the
-  `/v1/images/files/{name}` links in its answers are the image server's. Recommend: pass on only the two OpenAI
-  routes, and answer Open WebUI's pictures as `b64_json` so no file link is needed.
-- **B6 the page calls under `/open/<id>/`** (`api/voices/enroll`, `api/describe*`, and every engine page's own
-  `api/*`, `v1/...`): page-to-own-server calls. With Q1 = internal they become `internal_api/...` relative paths.
-- **B7 the CLI on the site's `/api/action`, `/api/state`**: the reserved namespace used by a non-page client.
-  Recommend: `/internal_api/action` and `/internal_api/state` on the door for same-box callers (no token, as
-  `/chat/held`), the page keeping `/api/*`.
+## Borderline cases, decided
 
-## Open questions (to the user, 2026-12-01)
-
-- Q1: the engine servers' debug pages' `api/*` - internal (`/internal_api/`) even though another machine reaches
-  them through `/open/<id>/`?
-- Q2: the engine servers' and chat server's OpenAI-shaped routes (`/v1/images/generations`, `/v1/audio/speech`,
-  `/v1/chat/completions`, `/v1/realtime`, `/v1/models` on 127.0.0.1): keep `/v1` (a standard, the door forwards the
-  public request unchanged), or `/internal_api/v1/...`?
-- Q3: the daemon's Unix-socket `/engine/*` -> `/internal_api/engine/*`?
-- Q4: the studio's own `/rpc/<method>` (unprefixed names, HTTP error statuses): `/internal_api/rpc/<method>`, or make it
-  real /rpc (`/rpc/video.<method>`, HTTP 200 envelopes)?
+- `/health` (door, engine servers, chat server) and `/cert.pem` (door, studio): kept as they are (the user).
+- `/open/<id>/<sub>`: a page route (what a browser navigates to); the API calls inside a proxied page go to
+  `/open/<id>/internal_api/...`. It checks no token, as before.
+- The studio's media (`/internal_api/out/`, `/internal_api/thumb/`): GET by path, as `<video>` seeking (HTTP Range)
+  and HLS (RFC 8216) need; internal like the rest.
+- The CLI uses the site's back end (`/internal_api/action`, `/internal_api/state`): same-box callers of an internal
+  route.
