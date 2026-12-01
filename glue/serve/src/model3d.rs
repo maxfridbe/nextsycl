@@ -1,24 +1,28 @@
 //! The 3D server: one 3D engine (`nextsycl_model3d::Model3dEngine`) over HTTP, and with `wfe` a web page that drives
 //! it (a viewer of what it made).
 //!
+//! Every route but the page's and /health is internal (docs/api-standard.md): the front door calls it, the page reaches
+//! it through the door's /open/<id>/. The answers link files by the door's public (deprecated) /v1/model3d/files/<f>;
+//! this server serves them at /internal_api/files/<f>.
+//!
 //! ```text
-//!   POST /v1/model3d/generate     a mesh from pictures: {image (PNG / JPEG / WebP as base64 or a data: URL) | images
+//!   POST /internal_api/model3d/generate a mesh from pictures: {image (PNG / JPEG / WebP as base64 or a data: URL) | images
 //!                                 [{image, side}] (several views of the object), texture (bool), seed, steps, cfg,
 //!                                 resolution, faces, texture_size, remove_background (bool), options {NAME: value},
 //!                                 response_format: glb (the file) | url (JSON with its link)}; a splatting model
 //!                                 (abilities.splats: Budget3D-Idol) answers with 3D Gaussian splats, a PLY (response_format
 //!                                 ply, or url); with mesh (GLB / OBJ, base64 or a data: URL) | file (a GLB made here) it
 //!                                 paints that mesh (abilities.texture) or refines it (abilities.refine: Hi3D)
-//!   POST /v1/model3d/rig          a mesh rigged (a skeleton and skin weights) or animated (prompt: the motion):
+//!   POST /internal_api/model3d/rig a mesh rigged (a skeleton and skin weights) or animated (prompt: the motion):
 //!                                 {mesh (GLB or OBJ, base64 / a data: URL) | file (a GLB made here), prompt, frames,
 //!                                 fps, seed, steps, cfg, options, response_format}
-//!   GET  /v1/model3d/files/<f>    a GLB or a PLY (splats) made here (and its picture, <f>.png; its settings, <f>.json)
-//!   POST /api/cancel              stops the request running (between steps)
-//!   GET  /v1/models, /health
-//!   GET  /api/info                the model, what it does, its defaults, its options
-//!   GET  /api/progress            the request running: its phase, how far, seconds
-//!   GET  /api/history             the meshes in the output directory, newest first (read from it each time)
-//!   GET  /api/gpu                 the card: VRAM, power, temperatures
+//!   GET  /internal_api/files/<f>  a GLB or a PLY (splats) made here (and its picture, <f>.png; its settings, <f>.json)
+//!   POST /internal_api/cancel              stops the request running (between steps)
+//!   GET  /internal_api/v1/models, /health
+//!   GET  /internal_api/info                the model, what it does, its defaults, its options
+//!   GET  /internal_api/progress            the request running: its phase, how far, seconds
+//!   GET  /internal_api/history             the meshes in the output directory, newest first (read from it each time)
+//!   GET  /internal_api/gpu                 the card: VRAM, power, temperatures
 //!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/model3d, built into dist/wfe)
 //! ```
 //!
@@ -208,22 +212,22 @@ impl Model3dServer {
             }
             ("GET", "/") | ("GET", "/index.html") if self.wfe.is_some() => self.page(&mut s, &cors),
             ("GET", p) if self.wfe.is_some() && (p.starts_with("/ui/") || p.starts_with("/static/")) => self.asset(&mut s, p, &cors),
-            ("GET", "/api/gpu") => http::respond_with(&mut s, 200, &self.gpu_json(), &cors),
+            ("GET", "/internal_api/gpu") => http::respond_with(&mut s, 200, &self.gpu_json(), &cors),
             ("GET", "/health") => http::respond_with(&mut s, 200, &json!({"status": "ok"}), &cors),
-            ("GET", "/v1/models") | ("GET", "/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
+            ("GET", "/internal_api/v1/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
                 {"id": self.model, "object": "model", "owned_by": "nextsycl", "created": 0}]}), &cors),
-            ("GET", "/api/info") => {
+            ("GET", "/internal_api/info") => {
                 let mut info = self.info();
                 crate::idle::stamp(&mut info, self.loaded_at, self.idle);
                 http::respond_with(&mut s, 200, &info, &cors)
             }
-            ("GET", "/api/progress") => {
+            ("GET", "/internal_api/progress") => {
                 let mut p = self.progress.lock().unwrap().clone();
                 p["waiting"] = json!(self.waiting.load(Ordering::Relaxed));
                 p["request_id"] = json!(self.cancel.current());
                 http::respond_with(&mut s, 200, &p, &cors)
             }
-            ("GET", "/api/history") => {
+            ("GET", "/internal_api/history") => {
                 // read again: the front door's model3d.tool writes meshes here too, and deleted ones drop out
                 let mut h = self.history.lock().unwrap();
                 if let Some(d) = &self.out_dir {
@@ -231,14 +235,14 @@ impl Model3dServer {
                 }
                 http::respond_with(&mut s, 200, &json!({"data": h.iter().collect::<Vec<_>>()}), &cors)
             }
-            ("POST", "/api/cancel") => {
+            ("POST", "/internal_api/cancel") => {
                 let busy = self.progress.lock().unwrap()["busy"] == true;
                 let id = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v["id"].as_str().map(str::to_string));
                 let running = self.cancel.request(id.as_deref(), busy);
                 http::respond_with(&mut s, 200, &json!({"cancelled": running, "id": id}), &cors)
             }
-            ("GET", p) if p.starts_with("/v1/model3d/files/") => self.file(&mut s, &p["/v1/model3d/files/".len()..], &cors),
-            ("POST", p @ ("/v1/model3d/generate" | "/v1/model3d/rig")) => {
+            ("GET", p) if p.starts_with("/internal_api/files/") => self.file(&mut s, &p["/internal_api/files/".len()..], &cors),
+            ("POST", p @ ("/internal_api/model3d/generate" | "/internal_api/model3d/rig")) => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),

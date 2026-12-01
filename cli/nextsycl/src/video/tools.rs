@@ -75,7 +75,7 @@ fn studio_url(cfg: &Config, o: &Opts) -> String {
 }
 
 fn rpc(base: &str, method: &str, body: &Value) -> Result<Value> {
-    let (host, path) = h3_http::split_url(&format!("{}/rpc/{method}", base.trim_end_matches('/')))?;
+    let (host, path) = h3_http::split_url(&format!("{}/internal_api/studio/{method}", base.trim_end_matches('/')))?;
     let v = h3_http::call(&Target::Tcp(host), "POST", &path, Some(body))?;
     if v["ok"] == true {
         Ok(v["result"].clone())

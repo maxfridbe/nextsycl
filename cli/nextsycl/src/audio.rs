@@ -736,7 +736,7 @@ fn enroll(cfg: &Config, lib: &nextsycl_serve::voices::Library, name: &str, args:
     let gpu: usize = num(args, "--gpu")?.unwrap_or(0);
     // the card's memory by the front door's count: the fit runs only with its share and 1.5 GiB more free
     let port = cfg.get("NS_SERVE_PORT").unwrap_or_else(|| "8000".into());
-    let st = nextsycl_serve::http::call_for(&nextsycl_serve::http::Target::Tcp(format!("127.0.0.1:{port}")), "GET", "/api/state", None, 5)
+    let st = nextsycl_serve::http::call_for(&nextsycl_serve::http::Target::Tcp(format!("127.0.0.1:{port}")), "GET", "/internal_api/state", None, 5)
         .map_err(|e| format!("the front door (:{port}) did not answer ({e}): its card count is the memory check"))?;
     let card = st["cards"].as_array().and_then(|c| c.get(gpu)).ok_or_else(|| format!("no GPU {gpu}"))?;
     let free = (card["vram_total_mb"].as_f64().unwrap_or(0.0) - card["vram_used_mb"].as_f64().unwrap_or(0.0)) / 1024.0;

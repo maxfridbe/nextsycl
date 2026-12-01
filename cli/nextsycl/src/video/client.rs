@@ -114,7 +114,7 @@ pub fn status(raw: &[String], extra: &dyn Fn() -> String) -> Result<()> {
     let once = raw.iter().any(|a| a == "--no-stream");
     let tty = std::io::stdout().is_terminal();
     loop {
-        let table = match get("/engine/status") {
+        let table = match get("/internal_api/engine/status") {
             Ok(st) => status_table(&st),
             Err(e) => format!("engine: {e}\n"),
         } + &extra();
@@ -164,7 +164,7 @@ fn jobs_table(list: &[Value]) -> String {
 /// `nextsycl video ps [-a]`
 pub fn ps(rest: &[String]) -> Result<()> {
     let all = rest.iter().any(|a| a == "-a" || a == "--all");
-    let list = get("/engine/jobs")?;
+    let list = get("/internal_api/engine/jobs")?;
     let list: Vec<Value> = list
         .as_array()
         .cloned()
@@ -186,7 +186,7 @@ fn ids(cmd: &str, rest: &[String]) -> Result<Vec<u64>> {
 /// `nextsycl video cancel <id>...`
 pub fn cancel(rest: &[String]) -> Result<()> {
     for id in ids("cancel", rest)? {
-        let v = post(&format!("/engine/jobs/{id}/cancel"), None)?;
+        let v = post(&format!("/internal_api/engine/jobs/{id}/cancel"), None)?;
         println!("{id}: {}", v["state"].as_str().unwrap_or("?"));
     }
     Ok(())
@@ -196,7 +196,7 @@ pub fn cancel(rest: &[String]) -> Result<()> {
 pub fn rm(rest: &[String]) -> Result<()> {
     let mut failed = false;
     for id in ids("rm", rest)? {
-        match post(&format!("/engine/jobs/{id}/remove"), None) {
+        match post(&format!("/internal_api/engine/jobs/{id}/remove"), None) {
             Ok(_) => println!("{id}: removed"),
             Err(e) => {
                 eprintln!("{id}: {e}");
@@ -214,7 +214,7 @@ pub fn rm(rest: &[String]) -> Result<()> {
 /// `nextsycl video inspect <id>`
 pub fn inspect(rest: &[String]) -> Result<()> {
     let id = ids("inspect", rest)?;
-    let v = get(&format!("/engine/jobs/{}", id[0]))?;
+    let v = get(&format!("/internal_api/engine/jobs/{}", id[0]))?;
     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     Ok(())
 }
@@ -235,7 +235,7 @@ pub fn add(raw: &[String]) -> Result<()> {
         let val = v.parse::<u64>().map(Value::from).or_else(|_| v.parse::<f64>().map(Value::from)).unwrap_or_else(|_| json!(v));
         spec.insert(name.to_string(), val);
     }
-    let id = post("/engine/jobs", Some(&Value::Object(spec)))?["id"].as_u64().ok_or("no job id in the answer")?;
+    let id = post("/internal_api/engine/jobs", Some(&Value::Object(spec)))?["id"].as_u64().ok_or("no job id in the answer")?;
     println!("{id}");
     if !follow {
         return Ok(());
@@ -244,7 +244,7 @@ pub fn add(raw: &[String]) -> Result<()> {
     let mut shown = 0;
     let mut engine_shown = String::new();
     loop {
-        let j = get(&format!("/engine/jobs/{id}"))?;
+        let j = get(&format!("/internal_api/engine/jobs/{id}"))?;
         let log = j["log"].as_array().cloned().unwrap_or_default();
         for l in &log[shown.min(log.len())..] {
             println!("{}", l.as_str().unwrap_or(""));
@@ -252,7 +252,7 @@ pub fn add(raw: &[String]) -> Result<()> {
         shown = log.len();
         let state = j["state"].as_str().unwrap_or("");
         if state == "queued" || (state == "running" && shown == 0) {
-            let e = get("/engine/status")?["engine"].as_str().unwrap_or("").to_string();
+            let e = get("/internal_api/engine/status")?["engine"].as_str().unwrap_or("").to_string();
             if e != engine_shown && e != "loaded" {
                 println!("({state}; engine: {e})");
                 engine_shown = e;
@@ -273,7 +273,7 @@ pub fn unload(raw: &[String]) -> Result<()> {
         [flag, n] if flag == "--gpu" => json!({"gpu": n.parse::<u64>().map_err(|_| format!("--gpu {n}: not a GPU number"))?}),
         _ => return Err("usage: nextsycl video unload [--gpu N]".into()),
     };
-    let v = post("/engine/unload", Some(&body))?;
+    let v = post("/internal_api/engine/unload", Some(&body))?;
     for u in v["unload"].as_array().cloned().unwrap_or_default() {
         println!("GPU {}: unload {}", u["gpu"], u["unload"].as_str().unwrap_or("?"));
     }

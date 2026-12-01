@@ -38,7 +38,7 @@ pub fn mem_available_mb(meminfo: &str) -> Option<u64> {
     meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb / 1024)
 }
 
-/// The room now. `engine`: the daemon's /engine/status (None: it does not answer); `running`: the studio's clips running,
+/// The room now. `engine`: the daemon's /internal_api/engine/status (None: it does not answer); `running`: the studio's clips running,
 /// `loading`: those whose worker has not loaded yet; `host_mb`: host memory free (the door's figure through the daemon,
 /// else MemAvailable; None: not known, no check)
 pub fn room(engine: Option<&Value>, running: usize, loading: usize, host_mb: Option<u64>) -> Room {

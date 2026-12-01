@@ -239,7 +239,7 @@ impl Studio {
     pub(super) fn launch(&self, st: &mut State, item: Value) -> Result<(), String> {
         let name = super::stamp();
         let (spec, resolved) = self.spec(st, &item, &name);
-        let r = self.engine("POST", "/engine/jobs", Some(&spec))?;
+        let r = self.engine("POST", "/internal_api/engine/jobs", Some(&spec))?;
         let id = r["id"].as_u64().ok_or("the engine gave no job id")?;
         let mut rec = item.clone();
         for (k, v) in resolved.as_object().into_iter().flatten() {
@@ -270,7 +270,7 @@ impl Studio {
 
     /// The daemon's state, once a pass, with the door's word on the cards and the host beside it
     pub(super) fn engine_state(&self) -> Option<Value> {
-        let mut e = self.engine("GET", "/engine/status", None).ok()?;
+        let mut e = self.engine("GET", "/internal_api/engine/status", None).ok()?;
         let word = self.door_word.lock().unwrap().clone();
         e["blocked"] = word["blocked"].clone();
         e["host_free_mb"] = word["host_free_mb"].clone();
@@ -345,7 +345,7 @@ impl Studio {
     fn view(&self, job: &mut Job, es: Option<&Value>, last_file: &mut Option<String>) -> Value {
         let mut out = serde_json::Map::new();
         if !job.finished {
-            match self.engine("GET", &format!("/engine/jobs/{}", job.engine_id), None) {
+            match self.engine("GET", &format!("/internal_api/engine/jobs/{}", job.engine_id), None) {
                 Ok(j) => job.last = j,
                 Err(e) => {
                     if job.last.is_null() || !matches!(job.last["state"].as_str(), Some("done" | "failed" | "cancelled")) {
@@ -565,7 +565,7 @@ impl Studio {
         out.insert("steps_total".into(), json!(steps_total));
         out.insert("per_step".into(), Value::Null);
         out.insert("metrics".into(), json!([]));
-        out.insert("file".into(), if done { json!(format!("/out/{name}.mp4")) } else { Value::Null });
+        out.insert("file".into(), if done { json!(format!("/internal_api/out/{name}.mp4")) } else { Value::Null });
         // a MovieRoll film (video.roll): its live HLS playlist, growing while it is made (fragmented-MP4 segments of 2 s),
         // from its first segment on
         out.insert("live".into(), live_url(&self.out, &name, job.rec["hls"] == true));
@@ -573,7 +573,7 @@ impl Studio {
         let pv = self.out.join(format!("{name}.preview.png"));
         let pv_at = (!idle).then(|| std::fs::metadata(&pv).and_then(|m| m.modified()).ok()).flatten()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-        out.insert("preview".into(), pv_at.map_or(Value::Null, |t| json!(format!("/out/{name}.preview.png?t={t}"))));
+        out.insert("preview".into(), pv_at.map_or(Value::Null, |t| json!(format!("/internal_api/out/{name}.preview.png?t={t}"))));
         out.insert("engine_log".into(), json!(log.iter().rev().take(12).rev().collect::<Vec<_>>()));
         Value::Object(out)
     }
@@ -587,7 +587,7 @@ impl Studio {
         let mut n = 0;
         for j in st.running.iter_mut().filter(|j| pick(j)) {
             j.item = None; // no retry
-            self.engine("POST", &format!("/engine/jobs/{}/cancel", j.engine_id), None)?;
+            self.engine("POST", &format!("/internal_api/engine/jobs/{}/cancel", j.engine_id), None)?;
             n += 1;
         }
         Ok(n)
@@ -668,7 +668,7 @@ impl Studio {
                 // not a user's cancel: the clip ends as a retryable failure, engine_hung (`failure`), never as cancelled
                 j.rec["watchdog_stopped"] = json!(self.stall_s / 60);
                 let id = j.engine_id;
-                let _ = self.engine("POST", &format!("/engine/jobs/{id}/cancel"), None);
+                let _ = self.engine("POST", &format!("/internal_api/engine/jobs/{id}/cancel"), None);
                 j.stall.1 = now();
             }
         }
@@ -847,12 +847,12 @@ pub fn film_progress(rec: &Value, progress: &Value, log: &[String]) -> Option<Fi
     Some(FilmProgress { done, total, pct, stage, waiting, first_s })
 }
 
-/// A film's live HLS playlist (`/out/<name>.live.m3u8`) once it lists a segment, else null: a player given it sooner
+/// A film's live HLS playlist (`/internal_api/out/<name>.live.m3u8`) once it lists a segment, else null: a player given it sooner
 /// gets a 404 or an empty list. 2026-11-24: status said nothing of it (running_clips' rows left it out)
 pub fn live_url(out: &std::path::Path, name: &str, hls: bool) -> Value {
     let m3u8 = format!("{name}.live.m3u8");
     let listed = hls && std::fs::read_to_string(out.join(&m3u8)).is_ok_and(|t| t.lines().any(|l| l.starts_with("#EXTINF")));
-    if listed { json!(format!("/out/{m3u8}")) } else { Value::Null }
+    if listed { json!(format!("/internal_api/out/{m3u8}")) } else { Value::Null }
 }
 
 /// A clip's line in `running_clips` and `ended_clips`
@@ -935,12 +935,12 @@ mod tests {
         assert!(live_url(&d, name, true).is_null());
         // the first segment listed: the playlist
         std::fs::write(d.join(format!("{name}.live.m3u8")), "#EXTM3U\n#EXTINF:2.0,\nx.live.0000.m4s\n").unwrap();
-        assert_eq!(live_url(&d, name, true), json!(format!("/out/{name}.live.m3u8")));
+        assert_eq!(live_url(&d, name, true), json!(format!("/internal_api/out/{name}.live.m3u8")));
         // a clip without HLS has none
         assert!(live_url(&d, name, false).is_null());
         // and running_clips' rows carry it (the watcher matched rows by label and never saw it)
         let v = json!({"job": {"label": "fox film", "name": name}, "live": live_url(&d, name, true)});
-        assert_eq!(row(&v)["live"], json!(format!("/out/{name}.live.m3u8")));
+        assert_eq!(row(&v)["live"], json!(format!("/internal_api/out/{name}.live.m3u8")));
         let _ = std::fs::remove_dir_all(&d);
     }
 

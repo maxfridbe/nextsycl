@@ -202,9 +202,9 @@ fn https_serves_what_the_plain_port_does() {
     let (st, _, body) = tls_req("GET", "/health", None, None);
     assert_eq!(st, 200, "{body}");
     // its links say https: the specification's server
-    let (_, _, body) = tls_req("GET", "/openapi.json", None, None);
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["servers"][0]["url"], "https://localhost", "{body}");
-    assert_eq!(serde_json::from_str::<Value>(&http(&plain, "GET", "/openapi.json", None, None).1).unwrap()["servers"][0]["url"], format!("http://{plain}"));
+    let (_, _, body) = tls_req("GET", "/internal_api/spec", None, None);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["spec"]["servers"][0]["url"], "https://localhost", "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&http(&plain, "GET", "/internal_api/spec", None, None).1).unwrap()["spec"]["servers"][0]["url"], format!("http://{plain}"));
     // the API: the token checked, the envelope the same
     let (_, _, body) = tls_req("POST", "/rpc/system.ping", Some(TOKEN), Some(&json!({})));
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], true, "{body}");
@@ -213,8 +213,8 @@ fn https_serves_what_the_plain_port_does() {
     let (st, _, body) = tls_req("POST", "/v1/chat/completions", None, Some(&json!({"model": "chat", "messages": []})));
     assert_eq!(st, 401, "{body}");
     // a this-box-only route: from loopback over HTTPS too, as on the plain port
-    let (st, _, body) = tls_req("GET", "/chat/held", None, None);
-    assert_eq!((st, http(&plain, "GET", "/chat/held", None, None).0), (200, 200), "{body}");
+    let (st, _, body) = tls_req("GET", "/internal_api/chat/held", None, None);
+    assert_eq!((st, http(&plain, "GET", "/internal_api/chat/held", None, None).0), (200, 200), "{body}");
 
     // a restart: the same certificate
     let (plain2, _) = start(&dir);
@@ -272,7 +272,7 @@ fn maintenance_refuses_work_and_answers_the_rest() {
         let e = err(&a, method, json!({"image": "AAAA"}));
         assert_eq!(e["code"], "maintenance", "{method} starts work: {e}");
     }
-    for path in ["/v1/images/upscale", "/v1/images/vectorize", "/v1/images/remove-background", "/v1/videos/upscale", "/v1/audio/transcriptions"] {
+    for path in ["/v1/images/edits", "/v1/audio/speech", "/v1/audio/transcriptions"] {
         let (st, text) = http(&a, "POST", path, Some(TOKEN), Some(&json!({"image": "AAAA"})));
         assert_eq!(st, 503, "{path} starts work: {text}");
     }
@@ -525,19 +525,20 @@ fn state_and_busy_answer_with_nothing_loaded() {
 #[test]
 fn the_specification_describes_every_method_the_box_offers() {
     let a = door("spec", vec![entry("chat", "llm", &[], true), entry("pic", "image", &[], true), entry("m3d", "model3d", &["generate", "paint"], true)], vec![]);
-    // the YAML and the JSON describe the same box
+    // the YAML and the page's copy describe the same box
     let (st, yaml) = http(&a, "GET", "/openapi.yml", Some(TOKEN), None);
     assert_eq!(st, 200);
     assert!(yaml.lines().any(|l| l.starts_with("openapi:")) && yaml.lines().any(|l| l.starts_with("paths:")), "a YAML OpenAPI document");
-    let (st, text) = http(&a, "GET", "/openapi.json", Some(TOKEN), None);
+    let (st, page) = http(&a, "GET", "/internal_api/spec", Some(TOKEN), None);
     assert_eq!(st, 200);
-    let spec: Value = serde_json::from_str(&text).expect("openapi.json is JSON");
+    let spec: Value = serde_json::from_str::<Value>(&page).expect("/internal_api/spec is JSON")["spec"].clone();
+    let text = spec.to_string();
     assert!(spec["openapi"].as_str().is_some_and(|v| v.starts_with("3.")), "{}", spec["openapi"]);
     let paths = spec["paths"].as_object().expect("paths");
     let v = ok(&a, "system.version", json!({}));
     for m in v["methods"].as_array().unwrap().iter().filter_map(Value::as_str) {
         // each callable method is a path of the specification (/rpc/<method>)
-        assert!(paths.contains_key(&format!("/rpc/{m}")), "{m} is callable but not in /openapi.json");
+        assert!(paths.contains_key(&format!("/rpc/{m}")), "{m} is callable but not in the specification");
     }
     assert!(paths.contains_key("/rpc/system.ping"));
     assert!(text.contains("model_not_downloaded"), "the not-downloaded error is documented");
@@ -587,8 +588,8 @@ fn fake_image_server(model: &'static str, loaded_at: f64) -> (u16, Arc<Mutex<Vec
             let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
             seen.lock().unwrap().push(path.clone());
             let (ty, body) = match path.as_str() {
-                "/api/info" => ("application/json", json!({"model": model, "loaded_at": loaded_at, "idle_exit_s": 600, "idle_since": loaded_at}).to_string()),
-                "/api/progress" => ("application/json", json!({"busy": false, "waiting": 0}).to_string()),
+                "/internal_api/info" => ("application/json", json!({"model": model, "loaded_at": loaded_at, "idle_exit_s": 600, "idle_since": loaded_at}).to_string()),
+                "/internal_api/progress" => ("application/json", json!({"busy": false, "waiting": 0}).to_string()),
                 _ => ("text/html", "<html>the page</html>".to_string()),
             };
             let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -622,7 +623,7 @@ fn a_loaded_model_says_when_it_loaded_and_when_it_was_last_asked() {
     let o = row("other");
     assert_eq!((o["loaded_at"].clone(), o["unload_in_s"].clone(), o["instances"].clone()), (Value::Null, Value::Null, json!([])), "{o}");
     // the page's polling through /open is no request
-    let (st, _) = http(&a, "GET", "/open/pic/api/progress", Some(TOKEN), None);
+    let (st, _) = http(&a, "GET", "/open/pic/internal_api/progress", Some(TOKEN), None);
     assert_eq!(st, 200);
     assert_eq!(row("pic")["last_request_at"], Value::Null, "polling is not a request");
     // the page opened through the door is

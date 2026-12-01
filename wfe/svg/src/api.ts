@@ -14,9 +14,9 @@ export interface SvgAnswer {
 }
 
 export const api = {
-  info: () => getJSON<Info>("api/info"),
-  progress: () => getJSON<Progress>("api/progress"),
-  gpu: () => getJSON<Gpu>("api/gpu"),
+  info: () => getJSON<Info>("internal_api/info"),
+  progress: () => getJSON<Progress>("internal_api/progress"),
+  gpu: () => getJSON<Gpu>("internal_api/gpu"),
 
   /** A drawing: the picture as a data URL; an error carries the server's message. */
   async svg(body: Record<string, unknown>): Promise<SvgAnswer> {
@@ -28,6 +28,6 @@ export const api = {
 
   /** Stop the drawing running (the image server's cancel: the page's own stop) */
   async cancel(): Promise<void> {
-    await fetch("api/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    await fetch("internal_api/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   },
 };

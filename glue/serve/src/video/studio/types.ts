@@ -146,7 +146,7 @@ export interface TimelineClip {
   n: number; name: string | null; state: ClipState;
   seconds: number; camera: string | null; label: string;
   dialogue: string;              // spoken words only, for alt text
-  thumb: string | null;          // "/thumb/<name>.webp"
+  thumb: string | null;          // "/internal_api/thumb/<name>.webp"
 }
 
 export interface Film { file: string; mb: number; seconds: number | null; mtime: number; }
@@ -201,7 +201,7 @@ export interface HoldResult {
 export async function rpc<M extends keyof Methods>(
   base: string, method: M, params: Methods[M][0],
 ): Promise<Methods[M][1]> {
-  const r = await fetch(`${base}/rpc/${method}`, {
+  const r = await fetch(`${base}/internal_api/studio/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(params ?? {}),

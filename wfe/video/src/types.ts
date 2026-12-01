@@ -1,4 +1,4 @@
-/** Shapes the server actually returns. Mirrors wfe/server.py; also served at /api/types.ts. */
+/** Shapes the server actually returns. Mirrors wfe/server.py; also served at /internal_api/types.ts. */
 
 export type Envelope<T> =
   | { ok: true; result: T }
@@ -186,7 +186,7 @@ export interface TimelineClip {
 
 export interface Film { file: string; mb: number; seconds: number | null; mtime: number }
 
-/** A film being joined, or joined since the studio started (GET /api/join; POST /api/join {project} starts one) */
+/** A film being joined, or joined since the studio started (GET /internal_api/join; POST /internal_api/join {project} starts one) */
 export interface Join { project: string; clips: number; file: string; state: "running" | "done" | "failed"; started: number; finished?: number; message: string }
 
 
@@ -207,7 +207,7 @@ export interface ListRow {
   mtime?: number;
 }
 
-/** /api/plan: everything the canvas grid needs to price and disqualify a combination. */
+/** /internal_api/plan: everything the canvas grid needs to price and disqualify a combination. */
 export interface Canvas {
   width: number;
   height: number;

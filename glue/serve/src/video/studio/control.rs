@@ -559,7 +559,7 @@ pub fn settings(p: &Value, (w, h, seconds): (u32, u32, f64)) -> Result<Settings,
 
 /// The answer's record of a control video made (`given`: the frames the source gave)
 pub fn answer(name: &str, s: &Settings, given: u32, seconds: f64, took: f64) -> Value {
-    json!({"name": name, "file": format!("/out/{name}"), "control": s.control, "width": s.width, "height": s.height, "frames": s.frames,
+    json!({"name": name, "file": format!("/internal_api/out/{name}"), "control": s.control, "width": s.width, "height": s.height, "frames": s.frames,
            "fps": 24, "seconds": s.frames as f64 / 24.0, "source_frames": given.min(s.frames), "source_seconds": seconds, "start_s": s.start_s,
            "low": s.low, "high": s.high, "levels": s.levels.map(|(a, b)| json!([a, b])), "took_s": (took * 100.0).round() / 100.0})
 }

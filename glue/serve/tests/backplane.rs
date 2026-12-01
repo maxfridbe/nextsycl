@@ -141,27 +141,27 @@ fn serve_one(dir: &Path, port: u16, is_video: bool, id: &str, mut s: TcpStream) 
         let status = std::fs::read(dir.join("studio.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or(json!({"idle": true, "queue_items": []}));
         let v = match path.as_str() {
-            "/engine/status" => {
+            "/internal_api/engine/status" => {
                 let names: Vec<Value> = std::fs::read_to_string(dir.join("engines")).unwrap_or_default().split_whitespace().map(|n| json!({"name": n})).collect();
                 let w = std::fs::read_to_string(dir.join("worker")).unwrap_or_default();
                 let gpus = if w.trim().is_empty() { json!([{"gpu": 0, "engine": "unloaded"}]) } else { json!([{"gpu": 0, "engine": "loaded", "denoiser": w.trim()}]) };
                 json!({"engines": names, "gpus": gpus})
             }
-                        "/engine/keep" => json!({"kept": [0]}),
-            "/rpc/llm.mode" => json!({"ok": true, "result": {}}),
-            "/rpc/jobs.list" => json!({"ok": true, "result": {"jobs": std::fs::read(dir.join("clips.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(json!([]))}}),
-            "/rpc/admission" => json!({"ok": true, "result": std::fs::read(dir.join("admission.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(json!({"reentered": false, "gate": "free"}))}),
-            "/rpc/generate" if dir.join("admission.json").exists() => json!({"ok": true, "result": {"queued": false, "state": "running", "reentered": true, "job": {"label": "the first"}}}),
-            "/rpc/generate" => json!({"ok": true, "result": {"queued": body["queue"] == true, "label": body["label"]}}),
+                        "/internal_api/engine/keep" => json!({"kept": [0]}),
+            "/internal_api/studio/llm.mode" => json!({"ok": true, "result": {}}),
+            "/internal_api/studio/jobs.list" => json!({"ok": true, "result": {"jobs": std::fs::read(dir.join("clips.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(json!([]))}}),
+            "/internal_api/studio/admission" => json!({"ok": true, "result": std::fs::read(dir.join("admission.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(json!({"reentered": false, "gate": "free"}))}),
+            "/internal_api/studio/generate" if dir.join("admission.json").exists() => json!({"ok": true, "result": {"queued": false, "state": "running", "reentered": true, "job": {"label": "the first"}}}),
+            "/internal_api/studio/generate" => json!({"ok": true, "result": {"queued": body["queue"] == true, "label": body["label"]}}),
             _ => json!({"ok": true, "result": status}),
         };
         return answer(&mut s, 200, &v);
     }
     let v = match (method.as_str(), path.as_str()) {
-        ("GET", "/api/info") => json!({"model": id, "loading": false}),
-        ("GET", "/api/progress") => json!({"busy": file("busy").exists(), "waiting": 0}),
+        ("GET", "/internal_api/info") => json!({"model": id, "loading": false}),
+        ("GET", "/internal_api/progress") => json!({"busy": file("busy").exists(), "waiting": 0}),
         ("GET", "/v1/models") => json!({"data": [{"id": id, "status": {"value": "loaded"}}]}),
-                ("POST", p) if p.starts_with("/v1/") => {
+                ("POST", p) if p.starts_with("/v1/") || p.starts_with("/internal_api/") => {
             if let Ok(t) = std::fs::read_to_string(file("slow")) {
                 std::thread::sleep(Duration::from_secs_f64(t.trim().parse().unwrap_or(0.0)));
             }
@@ -607,7 +607,7 @@ fn a_video_call_brings_the_daemon_up_and_a_clip_has_its_eta_hot_or_not() {
     // over a limit it is declined without reaching the studio
     let e = b.err("video.generate", json!({"prompt": "x", "max_willing_to_wait_s": 10}));
     assert_eq!((e["code"].clone(), e["eta"]["wait_s"].as_f64()), (json!("wait_too_long"), Some(1000.0)), "{e}");
-    assert!(!b.seen().contains("/rpc/generate"));
+    assert!(!b.seen().contains("/internal_api/studio/generate"));
     let s = b.ok("video.status", json!({}));
     assert_eq!((s["eta"].clone(), s["eta_remaining_s"].clone()), (json!(1000), json!(1000)), "its number stays, what every job has is added: {s}");
 
@@ -615,13 +615,13 @@ fn a_video_call_brings_the_daemon_up_and_a_clip_has_its_eta_hot_or_not() {
     std::fs::write(b.dir.join("studio.json"), json!({"idle": true, "queue_items": []}).to_string()).unwrap();
     let r = b.ok("video.generate", json!({"prompt": "x", "rsvp_s": 300}));
     assert_eq!(r["rsvp_granted_s"].as_f64(), Some(300.0), "{r}");
-    assert!(b.seen().lines().filter(|l| l.contains("/rpc/generate")).all(|l| !l.contains("rsvp_s") && !l.contains("max_willing")), "the door's fields stay here");
+    assert!(b.seen().lines().filter(|l| l.contains("/internal_api/studio/generate")).all(|l| !l.contains("rsvp_s") && !l.contains("max_willing")), "the door's fields stay here");
     b.until("the hold starts as the clip ends", 10, |b| b.model_state("clips")["held_s"].as_f64().unwrap_or(0.0) > 0.0);
 
     // a hold or pin asks the daemon to keep its workers; a pin loads no weights by itself
-    b.until("the workers told to stay", 15, |b| b.seen().lines().any(|l| l.contains("/engine/keep") && l.contains("\"seconds\":60")));
+    b.until("the workers told to stay", 15, |b| b.seen().lines().any(|l| l.contains("/internal_api/engine/keep") && l.contains("\"seconds\":60")));
     assert_eq!(b.ok("system.pin", json!({"model": "clips"})), json!({"model": "clips", "pinned": true, "loading": true}));
-    assert!(!b.seen().contains("/engine/jobs"), "{}", b.seen());
+    assert!(!b.seen().contains("/internal_api/engine/jobs"), "{}", b.seen());
 }
 
 #[test]
@@ -629,7 +629,7 @@ fn a_card_is_blocked_for_clips_only_by_a_pin_or_hold_that_leaves_no_room() {
     let mut clips = clip_model("clips");
     clips["gpus"] = json!("0,1");
     let b = start_on("blocked", vec![clips, image("p", 20.0), image("small", 1.0)], None, None, 2);
-    let blocked = |b: &Box_| json!({"blocked": b.raw("GET", "/video/blocked", "", &json!({})).1["blocked"]});
+    let blocked = |b: &Box_| json!({"blocked": b.raw("GET", "/internal_api/video/blocked", "", &json!({})).1["blocked"]});
     assert_eq!(blocked(&b), json!({"blocked": []}), "nothing held");
     // idle and in the way: it would go, so the card is not blocked
     assert_eq!(b.make("p", json!({}))["ok"], true);
@@ -719,7 +719,7 @@ fn a_re_submit_of_a_clip_already_there_beats_the_limit() {
     // not a clip it has: the limit declines it (the live failure's answer), the studio never sees it
     let e = b.err("video.generate", again.clone());
     assert_eq!(e["code"], "wait_too_long", "{e}");
-    assert!(!b.seen().contains("/rpc/generate"));
+    assert!(!b.seen().contains("/internal_api/studio/generate"));
     let v = b.ok("system.eta", json!({"method": "video.generate", "params": {"reentrant_id": "run#7"}, "max_willing_to_wait_s": 10}));
     assert_eq!(v["would_accept"], false, "{v}");
 
@@ -729,16 +729,16 @@ fn a_re_submit_of_a_clip_already_there_beats_the_limit() {
     assert_eq!((v["would_accept"].clone(), v["reentered"].clone(), v["eta"]["wait_s"].as_f64()), (json!(true), json!(true), Some(0.0)), "{v}");
     let r = b.ok("video.generate", again.clone());
     assert_eq!((r["reentered"].clone(), r["job"]["label"].clone(), r["eta"]["wait_s"].as_f64()), (json!(true), json!("the first"), Some(0.0)), "{r}");
-    assert!(b.seen().contains("/rpc/generate"));
+    assert!(b.seen().contains("/internal_api/studio/generate"));
     // and nothing withdraws it at the limit afterwards
     std::thread::sleep(Duration::from_millis(1500));
-    assert!(!b.seen().contains("/rpc/cancel") && !b.seen().contains("/rpc/queue.remove"), "{}", b.seen());
+    assert!(!b.seen().contains("/internal_api/studio/cancel") && !b.seen().contains("/internal_api/studio/queue.remove"), "{}", b.seen());
 }
 
 #[test]
 fn the_door_tells_the_studio_its_host_figure() {
     let b = start("video-host", vec![clip_model("clips")], None, None);
-    let v = b.raw("GET", "/video/blocked", "", &json!({})).1;
+    let v = b.raw("GET", "/internal_api/video/blocked", "", &json!({})).1;
     assert!(v["blocked"].is_array() && v["host_free_mb"].as_u64().is_some_and(|m| m > 0), "{v}");
     // and each card's free memory, for the daemon's choice of a card
     assert!(v["cards"].as_array().is_some_and(|c| c.iter().all(|c| c["gpu"].is_u64() && c["free_mb"].is_u64())), "{v}");
@@ -751,7 +751,7 @@ fn a_clip_with_no_history_that_queued_past_its_limit_is_taken_out() {
     std::fs::write(b.dir.join("studio.json"), json!({"idle": true, "queue_items": [{"label": "late", "held": false}]}).to_string()).unwrap();
     let r = b.ok("video.generate", json!({"prompt": "x", "label": "late", "queue": true, "max_willing_to_wait_s": 1}));
     assert!(r["eta"]["wait_s"].is_null(), "{r}");
-    b.until("the clip is withdrawn", 15, |b| b.seen().contains("/rpc/queue.remove") && b.rpc("video.status", json!({"label": "late"}))["ok"] == false);
+    b.until("the clip is withdrawn", 15, |b| b.seen().contains("/internal_api/studio/queue.remove") && b.rpc("video.status", json!({"label": "late"}))["ok"] == false);
     let e = b.err("video.status", json!({"label": "late"}));
     assert_eq!(e["code"], "wait_too_long", "{e}");
     assert!(e["waited_s"].as_f64().unwrap() >= 1.0);
@@ -766,7 +766,7 @@ fn a_keep_yields_to_chat_and_stays_from_other_work_and_a_reservation_yields_to_n
     assert_eq!(st, 200);
     assert!(b.up("a"));
     assert_eq!(b.model_state("a")["held_s"].as_f64(), Some(0.0));
-    let (st, v) = b.raw("GET", "/chat/held", "", &json!({}));
+    let (st, v) = b.raw("GET", "/internal_api/chat/held", "", &json!({}));
     assert_eq!((st, v), (200, json!({"held": true, "model": "a"})));
     // a kept chat model is not stopped for a picture ...
     b.ok("image.generate", json!({"model": "pic", "prompt": "x", "label": "pic1", "wait": false}));
@@ -789,7 +789,7 @@ fn a_keep_yields_to_chat_and_stays_from_other_work_and_a_reservation_yields_to_n
     b.ok("system.pin", json!({"model": "b"}));
     let e = b.err("llm.chat", json!({"model": "a", "messages": msg}));
     assert!(e["message"].as_str().unwrap().contains("pinned: b (unpin to free the room)"), "{e}");
-    let (_, v) = b.raw("GET", "/chat/held", "", &json!({}));
+    let (_, v) = b.raw("GET", "/internal_api/chat/held", "", &json!({}));
     assert_eq!(v, json!({"held": true, "model": "b"}), "the video daemon's --door check");
 }
 

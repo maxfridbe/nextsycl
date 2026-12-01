@@ -56,13 +56,13 @@ fn now() -> f64 {
 }
 
 fn add(spec: Value) -> Result<u64> {
-    client::post("/engine/jobs", Some(&spec))?["id"].as_u64().ok_or_else(|| Error("no job id in the answer".into()))
+    client::post("/internal_api/engine/jobs", Some(&spec))?["id"].as_u64().ok_or_else(|| Error("no job id in the answer".into()))
 }
 
 /// Wait for a job to end; its record, or the reason it did not finish.
 fn wait(id: u64) -> Result<Value> {
     loop {
-        let j = client::get(&format!("/engine/jobs/{id}"))?;
+        let j = client::get(&format!("/internal_api/engine/jobs/{id}"))?;
         match j["state"].as_str().unwrap_or("") {
             "done" => return Ok(j),
             s @ ("failed" | "cancelled") => return Err(Error(format!("job {id} {s}: {}", j["error"].as_str().unwrap_or("")))),
@@ -163,7 +163,7 @@ fn measure(cfg: &Config, raw: &[String]) -> Result<()> {
             other => return Err(Error(format!("nextsycl video plan measure: unknown option {other}"))),
         }
     }
-    let status = client::get("/engine/status")?;
+    let status = client::get("/internal_api/engine/status")?;
     let served: Vec<Value> = status["gpus"].as_array().cloned().unwrap_or_default();
     if gpus.is_empty() {
         gpus = served.iter().filter_map(|g| g["gpu"].as_u64()).collect();

@@ -17,7 +17,7 @@ import { Panel } from "./Panel.js";
 
 function exportScene(): void {
   if (state.timelineProject) {
-    location.href = `api/scene?project=${encodeURIComponent(state.timelineProject)}`;
+    location.href = `internal_api/scene?project=${encodeURIComponent(state.timelineProject)}`;
   }
 }
 
@@ -196,7 +196,7 @@ export function Timeline() {
         tool(state.joins.some((j) => j.project === state.timelineProject && j.state === "running") ? "joining…" : "join film", () => void joinFilm()),
         tool("export JSON", exportScene),
         tool("import JSON", () => document.getElementById("sceneFile")?.click()),
-        tool("types.ts", () => { location.href = "api/types.ts"; }),
+        tool("types.ts", () => { location.href = "internal_api/types.ts"; }),
       ]}
     >
       <ClipProgress />

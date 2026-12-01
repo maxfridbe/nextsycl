@@ -184,7 +184,7 @@ impl Studio {
                 continue;
             }
             out.push(json!({"n": n, "name": stem, "state": "done", "seconds": j["seconds"], "camera": j["camera"], "label": j["label"], "title": j["title"],
-                            "dialogue": dialogue_of(&s(j, "prompt")), "thumb": format!("/thumb/{stem}.webp")}));
+                            "dialogue": dialogue_of(&s(j, "prompt")), "thumb": format!("/internal_api/thumb/{stem}.webp")}));
         }
         let running: Vec<Value> = st.running.iter().map(|j| j.rec.clone()).collect();
         for (it, state) in running.iter().map(|r| (r, "running")).chain(st.q.items.iter().map(|i| (i, if st.q.held(i) { "held" } else { "queued" }))) {
@@ -242,7 +242,7 @@ impl Studio {
             }
         }
         json!({"version": 1, "title": project, "project": project, "batch": format!("{project}-import"), "exported": now().round() as i64,
-               "notes": "Prompts are final: a runner only needs to merge defaults and POST each clip to /rpc/generate. Clip numbers are the edit order.",
+               "notes": "Prompts are final: a runner only needs to merge defaults and POST each clip to the front door's /rpc/video.generate. Clip numbers are the edit order.",
                "defaults": defaults, "clips": clips})
     }
 
@@ -319,7 +319,7 @@ impl Studio {
     /// The denoisers the engine daemon has (its `--model`, INT8, and the GGUF forms of its `--engine`s), in the legacy
     /// shape, by the front end's names; INT8 alone when the daemon does not answer.
     pub fn engines(&self) -> Vec<Value> {
-        let raw: Vec<Value> = super::http::call(&super::http::Target::Unix(self.socket.clone()), "GET", "/engine/status", None)
+        let raw: Vec<Value> = super::http::call(&super::http::Target::Unix(self.socket.clone()), "GET", "/internal_api/engine/status", None)
             .ok()
             .and_then(|v| v["engines"].as_array().cloned())
             .unwrap_or_default();

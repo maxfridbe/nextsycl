@@ -376,7 +376,7 @@ impl Home {
         if !super::listening(self.o.ports.video) {
             return None;
         }
-        let v = call_for(&self.target("video"), "POST", "/rpc/admission", Some(&stripped(b)), 4).ok()?;
+        let v = call_for(&self.target("video"), "POST", "/internal_api/studio/admission", Some(&stripped(b)), 4).ok()?;
         Some(v.get("result").cloned().unwrap_or(v))
     }
 
@@ -387,7 +387,7 @@ impl Home {
         if !super::listening(self.o.ports.video) {
             return Some(0.0);
         }
-        let v = call_for(&self.target("video"), "POST", "/rpc/status", Some(&json!({})), 4).ok()?;
+        let v = call_for(&self.target("video"), "POST", "/internal_api/studio/status", Some(&json!({})), 4).ok()?;
         let st = v.get("result").cloned().unwrap_or(v);
         let rows = clip_rows(&st);
         let remaining = rows.iter().map(|c| c["eta"].as_f64().map(|e| e.max(0.0))).collect::<Option<Vec<f64>>>()?;
@@ -406,7 +406,7 @@ impl Home {
 
     /// A worker holding `model` on a card free now, with nothing queued for it
     fn clip_hot(&self, model: &str) -> bool {
-        let Ok(v) = call_for(&self.target("video"), "POST", "/rpc/status", Some(&json!({})), 4) else { return false };
+        let Ok(v) = call_for(&self.target("video"), "POST", "/internal_api/studio/status", Some(&json!({})), 4) else { return false };
         let st = v.get("result").cloned().unwrap_or(v);
         let queued = st["queue_items"].as_array().is_some_and(|a| a.iter().any(|i| i["held"] != true));
         self.video_daemon().is_some_and(|d| d.0.iter().any(|e| e == model)) && slots_free(&st) > 0 && !queued
@@ -600,7 +600,7 @@ impl Home {
         if self.video_watch.lock().unwrap().is_empty() {
             return;
         }
-        let Ok(v) = call_for(&self.target("video"), "POST", "/rpc/status", Some(&json!({})), 4) else { return };
+        let Ok(v) = call_for(&self.target("video"), "POST", "/internal_api/studio/status", Some(&json!({})), 4) else { return };
         let st = v.get("result").cloned().unwrap_or(v);
         let queued = |l: &str| st["queue_items"].as_array().into_iter().flatten().any(|i| i["label"] == l);
         let rows = clip_rows(&st);
@@ -612,7 +612,7 @@ impl Home {
                 let waiting = q || row(&w.label).is_some_and(|c| !c["waiting_for"].is_null());
                 let waited = now() - w.t0;
                 if waiting && waited > limit {
-                    let call = if q { "/rpc/queue.remove" } else { "/rpc/cancel" };
+                    let call = if q { "/internal_api/studio/queue.remove" } else { "/internal_api/studio/cancel" };
                     let _ = call_for(&self.target("video"), "POST", call, Some(&json!({"label": w.label})), 15);
                     let f = eta::wait_expired(&self.eta_for("video.generate", &w.params, None), limit, waited);
                     self.withdrawn.lock().unwrap().insert(w.label.clone(), super::api::rpc_error("video.generate", f.0, None, &f.1));
@@ -639,7 +639,7 @@ impl Home {
         if !super::listening(self.o.ports.video) {
             return;
         }
-        let Ok(v) = call_for(&self.target("video"), "POST", "/rpc/jobs.list", Some(&json!({"limit": 100})), 15) else { return };
+        let Ok(v) = call_for(&self.target("video"), "POST", "/internal_api/studio/jobs.list", Some(&json!({"limit": 100})), 15) else { return };
         let all = self.models();
         let file = self.history_dir.join("clips.seen");
         let mut seen: std::collections::BTreeSet<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().map(str::to_string).collect();
@@ -680,7 +680,7 @@ impl Home {
             }
         }
         if all.iter().any(|m| registry::kind_of(m) == "video" && m["enabled"] != false && kept(&s(m, "id"))) {
-            let _ = call_for(&self.target("video"), "POST", "/engine/keep", Some(&json!({"seconds": 60})), 3);
+            let _ = call_for(&self.target("video"), "POST", "/internal_api/engine/keep", Some(&json!({"seconds": 60})), 3);
         }
         for id in releasing {
             if self.chat_idle().as_deref() == Some(id.as_str()) {

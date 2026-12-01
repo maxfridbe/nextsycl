@@ -99,8 +99,8 @@ impl Home {
         let t = self.ensure_for(&id, job)?;
         self.sent(job);
         // the engine's own no room: idle work on its card stops for it, then once more
-        let r = match relay(&t, "POST", "/v1/videos/depth", Some(&body), 86400) {
-            Err((503, why)) if self.room_for_request(&id, &why) => relay(&t, "POST", "/v1/videos/depth", Some(&body), 86400)?,
+        let r = match relay(&t, "POST", "/internal_api/videos/depth", Some(&body), 86400) {
+            Err((503, why)) if self.room_for_request(&id, &why) => relay(&t, "POST", "/internal_api/videos/depth", Some(&body), 86400)?,
             r => r?,
         };
         let made_at = PathBuf::from(r["path"].as_str().unwrap_or(""));

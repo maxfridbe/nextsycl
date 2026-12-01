@@ -538,35 +538,27 @@ impl Home {
             // the HTTPS port's self-signed certificate, to trust once (both ports)
             ("GET", "/cert.pem") => crate::tls::respond_cert(&mut s, self.tls.get().map(|t| &**t)),
             // for the video daemon, which has no token: read-only and from this box only
-            ("GET", "/chat/held") => {
+            ("GET", "/internal_api/chat/held") => {
                 if !s.same_box() {
                     return http::respond(&mut s, 404, &err("not found".to_string()));
                 }
                 http::respond(&mut s, 200, &self.chat_held_answer())
             }
             // likewise: the cards a pin or hold has taken, for a clip that names no card
-            ("GET", "/video/blocked") => {
+            ("GET", "/internal_api/video/blocked") => {
                 if !s.same_box() {
                     return http::respond(&mut s, 404, &err("not found".to_string()));
                 }
                 http::respond(&mut s, 200, &self.video_blocked())
             }
-            ("GET", "/openapi.yml") | ("GET", "/openapi.yaml") => {
+            ("GET", "/openapi.yml") => {
                 let spec = self.openapi(&req, false);
                 http::respond_bytes(&mut s, 200, "application/yaml; charset=utf-8", yaml::to_yaml(&spec).as_bytes(), "Cache-Control: no-cache\r\n")
             }
-            ("GET", "/openapi.json") => http::respond(&mut s, 200, &self.openapi(&req, false)),
-            ("GET", "/api/state") => http::respond(&mut s, 200, &self.state()),
-            ("GET", "/api/config") => http::respond(&mut s, 200, &self.config()),
-            ("GET", "/api/spec") => http::respond(&mut s, 200, &json!({"token": self.token, "spec": self.openapi(&req, true)})),
-            ("GET", p) if p.starts_with("/api/runs/") => {
-                let id: u64 = p["/api/runs/".len()..].parse().unwrap_or(0);
-                match self.run_json(id, 64 * 1024) {
-                    Some(v) => http::respond(&mut s, 200, &v),
-                    None => http::respond(&mut s, 404, &err(format!("no run {id}"))),
-                }
-            }
-            ("POST", "/api/action") => {
+            ("GET", "/internal_api/state") => http::respond(&mut s, 200, &self.state()),
+            ("GET", "/internal_api/config") => http::respond(&mut s, 200, &self.config()),
+            ("GET", "/internal_api/spec") => http::respond(&mut s, 200, &json!({"token": self.token, "spec": self.openapi(&req, true)})),
+            ("POST", "/internal_api/action") => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 match self.action(&body) {
                     Ok(v) => http::respond(&mut s, 200, &v),
@@ -602,11 +594,11 @@ impl Home {
                     return http::respond_bytes(s, 302, "text/plain; charset=utf-8", b"", &format!("Location: {to}\r\nCache-Control: no-cache\r\n"));
                 };
                 // a saved voice enrolled for Voxtral: this door's job (enroll.rs), not the page's server
-                if sub == "api/voices/enroll" {
+                if sub == "internal_api/voices/enroll" {
                     return self.open_enroll(s, req);
                 }
                 // the image page's Describe panel: this door's methods (describe_page.rs), not the page's server
-                if kind == "image" && sub.starts_with("api/describe") {
+                if kind == "image" && sub.starts_with("internal_api/describe") {
                     return self.open_describe(s, req, sub);
                 }
                 // the page opened, its work (a POST) and its live conversation are requests of the model; the page's
@@ -649,7 +641,7 @@ impl Home {
         http::respond_bytes(s, 302, "text/plain; charset=utf-8", b"", &format!("Location: http://{host}:{port}/\r\nCache-Control: no-cache\r\n"));
     }
 
-    /// An audio page's enrolments (`api/voices/enroll` under /open/<id>/): GET - the models that speak enrolled voices
+    /// An audio page's enrolments (`internal_api/voices/enroll` under /open/<id>/): GET - the models that speak enrolled voices
     /// and the enrolment jobs; POST {name, model, gpu} - one queued (audio.voices.enroll, as the API's)
     fn open_enroll(self: &Arc<Self>, s: &mut Conn, req: &http::Request) {
         if req.method != "POST" {
@@ -715,7 +707,7 @@ impl Home {
                        "port": p.switch, "up": m.is_some(), "detail": n.map(|n| format!("{n} chat models listed")), "api": "/v1"})
             }),
             Box::new(move || {
-                let up = call_for(&Target::Tcp(format!("127.0.0.1:{}", p.video)), "POST", "/rpc/status", Some(&json!({})), 3).is_ok();
+                let up = call_for(&Target::Tcp(format!("127.0.0.1:{}", p.video)), "POST", "/internal_api/studio/status", Some(&json!({})), 3).is_ok();
                 json!({"id": "studio", "title": "Video studio", "what": "nextsycl video studio (MiniMax H3): clips, queue, projects", "port": p.video,
                        "up": up, "link": "/", "href": studio})
             }),
@@ -735,7 +727,7 @@ impl Home {
         let mut cards = cards;
         // what the processes are making, by the names people gave it
         let clips = if cards.to_string().contains("\"kind\":\"video\"") {
-            call_for(&self.target("video"), "POST", "/rpc/status", Some(&json!({})), 3).ok().map(|v| backplane::clip_rows(&v["result"])).unwrap_or_default()
+            call_for(&self.target("video"), "POST", "/internal_api/studio/status", Some(&json!({})), 3).ok().map(|v| backplane::clip_rows(&v["result"])).unwrap_or_default()
         } else {
             Vec::new()
         };

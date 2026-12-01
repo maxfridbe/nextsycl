@@ -629,8 +629,8 @@ export type ControlKind = "canny" | "gray" | "depth" | "pose";
 /** How long a prompt image.describe writes: short | medium | long */
 export type DescribeDetail = "short" | "medium" | "long";
 
-/** A file's kind (where it lives): image | audio | video | model3d */
-export type FileKind = "image" | "audio" | "video" | "model3d";
+/** A file's kind (where it lives): image | audio | video | model3d | voice (a saved voice's sample: system.files.get and system.files.stat) */
+export type FileKind = "image" | "audio" | "video" | "model3d" | "voice";
 
 /** H3's pace: standard (the options as named) | pika-flex (the model's six-step mode in one word) */
 export type H3Speed = "standard" | "pika-flex";
@@ -2054,6 +2054,26 @@ export interface SystemFilesDeleteReq {
   [key: string]: unknown;
 }
 
+/** What system.files.get takes. */
+export interface SystemFilesGetReq {
+  kind: FileKind;
+  /** the file's name (the last part of the URL an answer gave; what system.files.stat takes) */
+  name: string;
+  /**
+   * the first byte sent (default 0)
+   * @minimum 0
+   */
+  offset?: number | null;
+  /**
+   * at most this many bytes: one chunk (default and largest 16 MiB, files::CHUNK); a larger file is read by asking again from offset + length until done
+   * @minimum 1
+   * @maximum 16777216
+   */
+  length?: number | null;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What system.files.stat takes. */
 export interface SystemFilesStatReq {
   kind: FileKind;
@@ -2977,6 +2997,12 @@ export interface Methods {
    */
   "system.files.stat": { req: SystemFilesStatReq; resp: any };
   /**
+   * A file an answer linked, its bytes in base64: one chunk of at most 16 MiB from offset (done: true when it reaches the end; ask again from offset + length for the rest), with the whole file's size, type and SHA-256. Replaces the deprecated GET /v1/<kind>/files/<name> links
+   * @tags system
+   * @example {"kind":"image","name":"img_1792400000_0.png"}
+   */
+  "system.files.get": { req: SystemFilesGetReq; resp: any };
+  /**
    * Delete a file: a picture, a song or speech, a clip (with its record, last frame, latents and sound tail; not while it is made) or an upload (ref_...)
    * @tags system
    * @example {"kind":"video","name":"h3_20261011_220723"}
@@ -3668,6 +3694,12 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"kind":"video","name":"h3_20261011_220723.mp4"}
      */
     "system.files.stat": (req: SystemFilesStatReq): Promise<any> => post("system.files.stat", req),
+    /**
+     * A file an answer linked, its bytes in base64: one chunk of at most 16 MiB from offset (done: true when it reaches the end; ask again from offset + length for the rest), with the whole file's size, type and SHA-256. Replaces the deprecated GET /v1/<kind>/files/<name> links
+     * @tags system
+     * @example {"kind":"image","name":"img_1792400000_0.png"}
+     */
+    "system.files.get": (req: SystemFilesGetReq): Promise<any> => post("system.files.get", req),
     /**
      * Delete a file: a picture, a song or speech, a clip (with its record, last frame, latents and sound tail; not while it is made) or an upload (ref_...)
      * @tags system

@@ -429,7 +429,7 @@ impl Home {
                 q[k] = b[k].clone();
             }
         }
-        let r = relay(&t, "POST", "/v1/audio/speech", Some(&q), 600)?;
+        let r = relay(&t, "POST", "/internal_api/v1/audio/speech", Some(&q), 600)?;
         let url = r["data"][0]["url"].as_str().ok_or_else(|| (502, format!("the speech server answered {r}")))?;
         let file = lib.dir.parent().map(|d| d.join(url.rsplit('/').next().unwrap_or(""))).unwrap_or_default();
         let bytes = std::fs::read(&file).map_err(|e| (500, format!("{}: {e}", file.display())))?;
@@ -502,7 +502,7 @@ impl Home {
             None
         };
         let body = admitted.as_ref().unwrap_or(b);
-        let (st, mut v) = match http::call_status(&self.target("video"), "POST", &format!("/rpc/{method}"), Some(body), 120) {
+        let (st, mut v) = match http::call_status(&self.target("video"), "POST", &format!("/internal_api/studio/{method}"), Some(body), 120) {
             Ok(r) => r,
             Err(e) => return Some(envelope(502, format!("the video studio does not answer: {e}"))),
         };
@@ -530,12 +530,12 @@ impl Home {
         let url = |kind: &str, n: &str| format!("{base}/v1/video/{kind}/{n}");
         let r = &mut v["result"];
         for k in ["file", "preview", "live"] {
-            if let Some(f) = r[k].as_str().and_then(|f| f.strip_prefix("/out/")).map(str::to_string) {
+            if let Some(f) = r[k].as_str().and_then(|f| f.strip_prefix("/internal_api/out/").or_else(|| f.strip_prefix("/out/"))).map(str::to_string) {
                 r[k] = json!(url("files", &f));
             }
             for list in ["running_clips", "ended_clips"] {
                 for c in r.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
-                    if let Some(f) = c[k].as_str().and_then(|f| f.strip_prefix("/out/")).map(str::to_string) {
+                    if let Some(f) = c[k].as_str().and_then(|f| f.strip_prefix("/internal_api/out/").or_else(|| f.strip_prefix("/out/"))).map(str::to_string) {
                         c[k] = json!(url("files", &f));
                     }
                 }
@@ -578,7 +578,7 @@ impl Home {
         }
         let mut slots = self.work_slots(all, &cards);
         let video = if self.kinds_on(all).contains(&"video") {
-            let st = call_for(&self.target("video"), "POST", "/rpc/status", Some(&json!({})), 10).ok().map(|v| v["result"].clone()).unwrap_or(Value::Null);
+            let st = call_for(&self.target("video"), "POST", "/internal_api/studio/status", Some(&json!({})), 10).ok().map(|v| v["result"].clone()).unwrap_or(Value::Null);
             let items = st["queue_items"].as_array().cloned().unwrap_or_default();
             let held = items.iter().filter(|i| i["held"] == true).count();
             let rows = super::backplane::clip_rows(&st);
@@ -734,6 +734,7 @@ impl Home {
                           "maintenance": self.maintenance().map(|n| super::maint::public(&n))}))
             }
             ("system", "files.stat" | "files.delete") => self.file_op(m.name, b),
+            ("system", "files.get") => self.file_get(b).map(|f| f.as_value()),
             ("system", "models") => {
                 let cards = self.named_cards(&all);
                 // the registered ones (downloaded), then the cards' that are not downloaded (added: no field renamed)
@@ -804,7 +805,7 @@ impl Home {
                 let dir = self.o.cfg.get("NS_SOCKET_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("nextsycl")
                 });
-                let v = call_for(&crate::http::Target::Unix(dir.join("nextsycl.sock")), "GET", "/server/requests", None, 5)
+                let v = call_for(&crate::http::Target::Unix(dir.join("nextsycl.sock")), "GET", "/internal_api/server/requests", None, 5)
                     .map_err(|e| (502, format!("the chat server does not answer: {e}")))?;
                 let keep = ["id", "model", "state", "via", "started", "ended", "finish", "prompt_tokens", "reused", "source", "read", "read_tok_s", "read_seconds",
                             "generated", "max_tokens", "tok_s", "generate_seconds", "drafts", "energy_j", "avg_watts"];
@@ -921,7 +922,7 @@ impl Home {
                 if body.get("response_format").is_none() {
                     body["response_format"] = json!("url");
                 }
-                let path = if m.name == "edit" { "/v1/images/edits" } else { "/v1/images/generations" };
+                let path = if m.name == "edit" { "/internal_api/v1/images/edits" } else { "/internal_api/v1/images/generations" };
                 relay(&t, "POST", path, Some(&body), 3600)
             }
             ("image", "vectorize") | ("image", "svg") => {
@@ -947,7 +948,7 @@ impl Home {
                 let mut body = b.clone();
                 body["model"] = json!(id);
                 // the long writing (30000 tokens) gets two hours
-                relay(&t, "POST", if svg { "/internal_api/svg" } else { "/v1/images/vectorize" }, Some(&body), 7200)
+                relay(&t, "POST", if svg { "/internal_api/svg" } else { "/internal_api/images/vectorize" }, Some(&body), 7200)
             }
             ("image", "remove_background") => {
                 let id = self.remover_for(b, &all)?;
@@ -956,7 +957,7 @@ impl Home {
                 self.sent(job);
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/images/remove-background", Some(&body), 3600)
+                relay(&t, "POST", "/internal_api/images/remove-background", Some(&body), 3600)
             }
             ("image", "upscale") | ("video", "upscale") => {
                 let id = self.upscaler_for(b, &all)?;
@@ -969,7 +970,7 @@ impl Home {
                     if body.get("response_format").is_none() {
                         body["response_format"] = json!("url");
                     }
-                    return relay(&t, "POST", "/v1/images/upscale", Some(&body), 3600);
+                    return relay(&t, "POST", "/internal_api/images/upscale", Some(&body), 3600);
                 }
                 // a clip made here: its path (the same machine), not its bytes
                 if let Some(f) = b["file"].as_str().filter(|f| !f.is_empty()) {
@@ -982,8 +983,8 @@ impl Home {
                     body["path"] = json!(path.to_string_lossy());
                 }
                 // the engine's own no room for this clip's size: idle work on its card stops for it, then once more
-                match relay(&t, "POST", "/v1/videos/upscale", Some(&body), 86400) {
-                    Err((503, why)) if self.room_for_request(&id, &why) => relay(&t, "POST", "/v1/videos/upscale", Some(&body), 86400),
+                match relay(&t, "POST", "/internal_api/videos/upscale", Some(&body), 86400) {
+                    Err((503, why)) if self.room_for_request(&id, &why) => relay(&t, "POST", "/internal_api/videos/upscale", Some(&body), 86400),
                     r => r,
                 }
             }
@@ -994,7 +995,7 @@ impl Home {
                 self.sent(job);
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/audio/transcriptions", Some(&body), 7200)
+                relay(&t, "POST", "/internal_api/v1/audio/transcriptions", Some(&body), 7200)
             }
             ("audio", "edit") => {
                 // a speech model that edits (its card's speech: edit): the one named, else the first enabled
@@ -1009,7 +1010,7 @@ impl Home {
                 self.sent(job);
                 let mut body = b.clone();
                 body["model"] = json!(id);
-                relay(&t, "POST", "/v1/audio/edit", Some(&body), 3600)
+                relay(&t, "POST", "/internal_api/audio/edit", Some(&body), 3600)
             }
             ("audio", "generate" | "speak") => {
                 let mut b = b.clone();
@@ -1031,7 +1032,7 @@ impl Home {
                 let mut body = b.clone();
                 body["model"] = json!(id);
                 body["response_format"] = json!("url");
-                relay(&t, "POST", "/v1/audio/speech", Some(&body), 3600)
+                relay(&t, "POST", "/internal_api/v1/audio/speech", Some(&body), 3600)
             }
             ("model3d", "tool") => self.mesh_tool(b),
             ("model3d", "generate" | "rig") => {
@@ -1064,7 +1065,7 @@ impl Home {
                 body["response_format"] = json!("url");
                 // the engine's own no room for a stage (Budget3D's image encoders load per request): idle work on its
                 // card stops for it, then once more
-                let path = format!("/v1/model3d/{}", m.name);
+                let path = format!("/internal_api/model3d/{}", m.name);
                 match relay(&t, "POST", &path, Some(&body), 7200) {
                     Err((503, why)) if self.room_for_request(&id, &why) => relay(&t, "POST", &path, Some(&body), 7200),
                     r => r,
@@ -1112,7 +1113,7 @@ impl Home {
                     self.sent(job);
                     let cb = json!({"model": cid, "image": b["image"], "seed": b["seed"], "texture": false, "remove_background": b["remove_background"],
                                     "response_format": "url", "request_id": b["request_id"]});
-                    coarse = relay(&ct, "POST", "/v1/model3d/generate", Some(&cb), 7200)?;
+                    coarse = relay(&ct, "POST", "/internal_api/model3d/generate", Some(&cb), 7200)?;
                     let file = coarse["data"][0]["url"].as_str().and_then(|u| u.rsplit('/').next()).map(str::to_string)
                         .ok_or_else(|| (502, format!("{cid} answered without a mesh file")))?;
                     body["file"] = json!(file);
@@ -1125,8 +1126,8 @@ impl Home {
                 if let Some(o) = body.as_object_mut() {
                     o.remove("coarse_model");
                 }
-                let mut r = match relay(&t, "POST", "/v1/model3d/generate", Some(&body), 7200) {
-                    Err((503, why)) if self.room_for_request(&id, &why) => relay(&t, "POST", "/v1/model3d/generate", Some(&body), 7200),
+                let mut r = match relay(&t, "POST", "/internal_api/model3d/generate", Some(&body), 7200) {
+                    Err((503, why)) if self.room_for_request(&id, &why) => relay(&t, "POST", "/internal_api/model3d/generate", Some(&body), 7200),
                     r => r,
                 }?;
                 if !coarse.is_null() {
@@ -1144,7 +1145,7 @@ impl Home {
                 } else {
                     json!({"max_request_bytes": 256u64 << 20})
                 };
-                let mut v = match call_for(&t, "GET", "/api/info", None, 5) {
+                let mut v = match call_for(&t, "GET", "/internal_api/info", None, 5) {
                     Ok(i) if s(&i, "model") == id => json!({"loaded": true, "model": id, "info": i}),
                     _ => json!({"loaded": false, "model": id, "title": e["title"], "defaults": e["defaults"], "voices": e["voices"], "languages": e["languages"],
                                 "note": "not loaded: the server's own details (info) come once it is (system.load); steps and the limits are known now"}),
@@ -1154,8 +1155,8 @@ impl Home {
                 }
                 Ok(v)
             }
-            ("image" | "audio" | "model3d", "progress") => Ok(call_for(&t, "GET", "/api/progress", None, 5).unwrap_or(json!({"busy": false, "loaded": false}))),
-            ("image" | "audio" | "model3d", "history") => Ok(call_for(&t, "GET", "/api/history", None, 10).unwrap_or(json!({"data": []}))),
+            ("image" | "audio" | "model3d", "progress") => Ok(call_for(&t, "GET", "/internal_api/progress", None, 5).unwrap_or(json!({"busy": false, "loaded": false}))),
+            ("image" | "audio" | "model3d", "history") => Ok(call_for(&t, "GET", "/internal_api/history", None, 10).unwrap_or(json!({"data": []}))),
             ("image" | "audio" | "model3d", "status") => self.job_status(m.kind, b),
             ("image" | "audio" | "model3d", "jobs") => self.job_list(m.kind, b),
             ("image" | "audio" | "model3d", "queue.list") => Ok(self.queue_list(m.kind)),
@@ -1223,7 +1224,7 @@ impl Home {
             }
             ("video", "control") if super::control::by_model(name, b) => self.control_by_model(b, &all),
             ("video", method) => {
-                let v = call_for(&t, "POST", &format!("/rpc/{method}"), Some(b), 120).map_err(|e| (502, e))?;
+                let v = call_for(&t, "POST", &format!("/internal_api/studio/{method}"), Some(b), 120).map_err(|e| (502, e))?;
                 Ok(v.get("result").cloned().unwrap_or(v))
             }
             _ => Err((404, format!("no method {name}"))),
@@ -1434,8 +1435,17 @@ impl Home {
     fn file_op(&self, op: &str, b: &Value) -> Result<Value, Fail> {
         let kind = s(b, "kind");
         let name = crate::files::plain(&s(b, "name")).map(str::to_string).ok_or_else(|| (400, "name: a plain file name (the last part of its URL)".to_string()))?;
+        // a saved voice's sample: stat only (audio.voices.remove removes a voice)
+        if kind == "voice" {
+            if op != "files.stat" {
+                return Err((400, "kind voice: system.files.delete does not remove voices (audio.voices.remove does)".into()));
+            }
+            let v = name.trim_end_matches(".wav");
+            let p = self.voices().sample_path(v).ok_or_else(|| (404, format!("no saved voice {v}")))?;
+            return crate::files::stat(&p).map_err(|e| (404, e));
+        }
         if kind == "video" {
-            let (st, v) = http::call_status(&self.target("video"), "POST", &format!("/rpc/{op}"), Some(&json!({"name": name})), 120)
+            let (st, v) = http::call_status(&self.target("video"), "POST", &format!("/internal_api/studio/{op}"), Some(&json!({"name": name})), 120)
                 .map_err(|e| (502, format!("the video studio does not answer: {e}")))?;
             if v["ok"] != true {
                 return Err((st, s(&v["error"], "message")));
@@ -1479,10 +1489,135 @@ impl Home {
         Ok(json!({"deleted": [name]}))
     }
 
+    /// system.files.get: where a file is - a path here (pictures, sound, meshes, uploads, a voice's sample), or the
+    /// studio's route for a clip's files (its mp4, stills, live film parts and thumbnail) - and its type
+    fn file_source(&self, kind: &str, name: &str) -> Result<(FileSource, &'static str), Fail> {
+        let missing = || (404, format!("no {kind} file {name}"));
+        let plain = crate::files::plain(name).ok_or_else(|| (400, "name: a plain file name (the last part of its URL)".to_string()))?;
+        let ext = plain.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        let local = |dir: std::path::PathBuf, t: &'static str| {
+            let up = plain.starts_with("up_");
+            let p = if up { dir.join("uploads").join(plain) } else { dir.join(plain) };
+            if p.is_file() { Ok((FileSource::Path(p), t)) } else { Err(missing()) }
+        };
+        match kind {
+            "image" => {
+                let t = match ext.as_str() {
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    "mp4" => "video/mp4",
+                    _ => return Err(missing()),
+                };
+                local(self.out_dir("image"), t)
+            }
+            "audio" if ext == "wav" => local(self.out_dir("audio"), "audio/wav"),
+            "model3d" => {
+                // a settings .json beside a mesh goes out as bytes: application/json is the envelope's alone
+                let t = match ext.as_str() {
+                    "glb" => "model/gltf-binary",
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    "ply" | "obj" | "json" => "application/octet-stream",
+                    _ => return Err(missing()),
+                };
+                local(self.out_dir("model3d"), t)
+            }
+            "voice" => {
+                let v = plain.trim_end_matches(".wav");
+                self.voices().sample_path(v).map(|p| (FileSource::Path(p), "audio/wav")).ok_or_else(|| (404, format!("no saved voice {v}")))
+            }
+            "video" => {
+                let t = if ext == "mp4" && !plain.contains(".live.") {
+                    "video/mp4"
+                } else if plain.ends_with(".preview.png") || plain.ends_with(".last.png") {
+                    "image/png"
+                } else if plain.ends_with(".live.m3u8") {
+                    "application/vnd.apple.mpegurl"
+                } else if plain.contains(".live.") && ext == "m4s" {
+                    "video/iso.segment"
+                } else if plain.contains(".live.") && plain.ends_with(".init.mp4") {
+                    "video/mp4"
+                } else if ext == "webp" {
+                    return Ok((FileSource::Studio(format!("/internal_api/thumb/{plain}")), "image/webp"));
+                } else {
+                    return Err(missing());
+                };
+                Ok((FileSource::Studio(format!("/internal_api/out/{plain}")), t))
+            }
+            "audio" => Err(missing()),
+            _ => Err((400, "kind: image, audio, video, model3d or voice".into())),
+        }
+    }
+
+    /// system.files.get: one chunk of a file (at most crate::files::CHUNK bytes from offset), with the whole file's size;
+    /// its SHA-256 with the first chunk (offset 0: hashing a clip of hundreds of MB again for each chunk would cost
+    /// seconds each), null after - and null for a clip's still or live part, which the studio does not hash
+    fn file_get(&self, b: &Value) -> Result<FileBytes, Fail> {
+        let kind = s(b, "kind");
+        let name = s(b, "name");
+        let offset = b["offset"].as_u64().unwrap_or(0);
+        let length = b["length"].as_u64().unwrap_or(crate::files::CHUNK).clamp(1, crate::files::CHUNK);
+        let (src, ctype) = self.file_source(&kind, &name)?;
+        let past = |size: u64| (400u16, format!("offset {offset}: past the end ({size} bytes)"));
+        match src {
+            FileSource::Path(p) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let size = std::fs::metadata(&p).map_err(|e| (404, format!("{name}: {e}")))?.len();
+                if offset > size {
+                    return Err(past(size));
+                }
+                let sha = if offset == 0 { crate::files::stat(&p).ok().and_then(|st| st["sha256"].as_str().map(str::to_string)) } else { None };
+                let mut f = std::fs::File::open(&p).map_err(|e| (404, format!("{name}: {e}")))?;
+                f.seek(SeekFrom::Start(offset)).map_err(|e| (500, e.to_string()))?;
+                let mut bytes = Vec::new();
+                f.take(length).read_to_end(&mut bytes).map_err(|e| (500, e.to_string()))?;
+                Ok(FileBytes { name, kind, content_type: ctype, bytes, size, sha256: sha, offset })
+            }
+            FileSource::Studio(path) => {
+                if !self.kinds_on(&self.models()).contains(&"video") {
+                    return Err((409, "no video model is enabled".into()));
+                }
+                let range = format!("bytes={offset}-{}", offset + length - 1);
+                let (st, head, body) = studio_get(&self.target("video"), &path, Some(&range)).map_err(|e| (502, format!("the video studio does not answer: {e}")))?;
+                let sha = |f: &FileBytes| if f.offset == 0 && f.content_type == "video/mp4" { self.studio_sha(&f.name) } else { None };
+                match st {
+                    // the part asked for: its place in the whole from Content-Range
+                    206 => {
+                        let size = http::header(&head, "content-range").and_then(|r| r.rsplit('/').next().and_then(|t| t.trim().parse().ok())).unwrap_or(0);
+                        let mut f = FileBytes { name, kind, content_type: ctype, bytes: body, size, sha256: None, offset };
+                        f.sha256 = sha(&f);
+                        Ok(f)
+                    }
+                    // the whole file (a still, a live part: no ranges there), cut here
+                    200 => {
+                        let size = body.len() as u64;
+                        if offset > size {
+                            return Err(past(size));
+                        }
+                        let end = (offset + length).min(size);
+                        let mut f = FileBytes { name, kind, content_type: ctype, bytes: body[offset as usize..end as usize].to_vec(), size, sha256: None, offset };
+                        f.sha256 = sha(&f);
+                        Ok(f)
+                    }
+                    416 => Err((400, format!("offset {offset}: past the end of {name}"))),
+                    _ => Err((404, format!("no video file {name}"))),
+                }
+            }
+        }
+    }
+
+    /// A finished clip's SHA-256 as the studio's files.stat gives it
+    fn studio_sha(&self, name: &str) -> Option<String> {
+        let (_, v) = http::call_status(&self.target("video"), "POST", "/internal_api/studio/files.stat", Some(&json!({"name": name})), 120).ok()?;
+        v["result"]["sha256"].as_str().map(str::to_string)
+    }
+
     /// image.canvases.list: the model's tested sizes, with the time measured on the pictures kept
     fn image_canvases(&self, b: &Value, all: &[Value]) -> Result<Value, Fail> {
         let id = self.pick("image", b, all)?;
-        let hist = call_for(&self.file_target("image"), "GET", "/api/history", None, 10).unwrap_or(json!({"data": []}));
+        let hist = call_for(&self.file_target("image"), "GET", "/internal_api/history", None, 10).unwrap_or(json!({"data": []}));
         let def = all.iter().find(|m| m["id"] == id.as_str()).and_then(|m| m["defaults"]["size"].as_str().map(str::to_string)).unwrap_or_else(|| "1024x1024".into());
         let model = all.iter().find(|m| m["id"] == id.as_str()).cloned().unwrap_or(Value::Null);
         let grid = super::precheck::size_multiple(&model);
@@ -1510,7 +1645,7 @@ impl Home {
         use std::io::{Read, Write};
         let mut c = Conn::connect(&self.target("video")).map_err(|e| (502, format!("the studio does not answer: {e}")))?;
         let q: String = name.chars().map(|ch| if ch.is_ascii_alphanumeric() || "._-".contains(ch) { ch.to_string() } else { format!("%{:02X}", ch as u32 & 0xff) }).collect();
-        write!(c, "POST /api/upload?name={q} HTTP/1.1\r\nHost: studio\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len())
+        write!(c, "POST /internal_api/upload?name={q} HTTP/1.1\r\nHost: studio\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len())
             .and_then(|_| c.write_all(data)).map_err(|e| (502, e.to_string()))?;
         let mut out = Vec::new();
         c.read_to_end(&mut out).map_err(|e| (502, e.to_string()))?;
@@ -1525,6 +1660,8 @@ impl Home {
         let on = self.kinds_on(&all);
         let need = |k: &str| if on.contains(&k) { Ok(()) } else { Err((409u16, format!("no {k} model is enabled"))) };
         let pass = |s: &mut Conn, t: &crate::http::Target| http::forward(s, t, req).map_err(|e| (502, e));
+        // the image and audio servers answer OpenAI's routes under /internal_api/ (only this door calls them)
+        let pass_inside = |s: &mut Conn, t: &crate::http::Target| http::forward_to(s, t, req, &format!("/internal_api{}", req.target)).map_err(|e| (502, e));
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/models") => {
                 let mut data: Vec<Value> = Vec::new();
@@ -1551,7 +1688,8 @@ impl Home {
                     }
                     let t = self.ensure(id)?;
                     let fwd = http::with_body(req, serde_json::to_vec(&body).unwrap_or_default());
-                    return http::forward(s, &t, &fwd).map_err(|e| (502, e));
+                    // the image server's own chat route, internal (only this door calls it)
+                    return http::forward_to(s, &t, &fwd, "/internal_api/v1/chat/completions").map_err(|e| (502, e));
                 }
                 // a card's model not downloaded is said as such (chat_target refuses or fetches it), not "none enabled"
                 if !model.as_deref().is_some_and(|m| self.not_downloaded(m).is_some()) {
@@ -1567,7 +1705,7 @@ impl Home {
                 r
             }
             ("POST", p @ ("/v1/images/generations" | "/v1/images/edits" | "/v1/audio/speech")) => {
-                let kind = if p.starts_with("/v1/images") { "image" } else { "audio" };
+                let kind = if p == "/v1/audio/speech" { "audio" } else { "image" };
                 // the model the body names (a JSON field, or a multipart part)
                 let ctype = http::header(&req.head, "content-type").unwrap_or_default();
                 let named = if let Some(b) = ctype.split("boundary=").nth(1) {
@@ -1596,7 +1734,7 @@ impl Home {
                     self.pick(kind, &json!({"model": named}), &all)?
                 };
                 let t = self.ensure(&id)?;
-                pass(s, &t)
+                pass_inside(s, &t)
             }
             ("GET", "/v1/realtime") => {
                 // a live conversation: the WebSocket passed on to the server of the model asked for (?model=), else the
@@ -1616,7 +1754,7 @@ impl Home {
                         .ok_or((409, "no full-duplex speech model is enabled (a card whose speech list says realtime: sophon-realtime-32b-flash, haru-4b)".to_string()))?,
                 };
                 let t = self.ensure(&id)?;
-                let target = if query.is_empty() { "/v1/realtime".to_string() } else { format!("/v1/realtime?{query}") };
+                let target = if query.is_empty() { "/internal_api/v1/realtime".to_string() } else { format!("/internal_api/v1/realtime?{query}") };
                 http::splice(s, &t, req, &target).map_err(|e| (502, e))
             }
             ("POST", "/v1/audio/transcriptions") => {
@@ -1626,14 +1764,14 @@ impl Home {
                 let named = body["model"].as_str().filter(|n| all.iter().any(|m| m["id"] == *n));
                 let id = self.recogniser(&json!({"model": named}), &all)?;
                 let t = self.ensure(&id)?;
-                pass(s, &t)
+                pass_inside(s, &t)
             }
             ("GET", p) if p.starts_with("/v1/images/files/") || p.starts_with("/v1/audio/files/") => {
                 // from the directory, by the door itself: no server need run (handing it to the kind's server answered
                 // 502 whenever none was listening - after an idle unload or a restart - though the file was there,
                 // 2026-11-23); gone: a 404 that says so, and that a retry of the request that made it (a cached or
                 // deduplicated answer named it) may bring it back
-                let (kind, pre) = if p.starts_with("/v1/images/") { ("image", "/v1/images/files/") } else { ("audio", "/v1/audio/files/") };
+                let (kind, pre) = if p.starts_with("/v1/images/files/") { ("image", "/v1/images/files/") } else { ("audio", "/v1/audio/files/") };
                 let name = p[pre.len()..].split('?').next().unwrap_or("");
                 let found = crate::files::plain(name).and_then(|n| file_type(kind, n).map(|t| (n, t)))
                     .and_then(|(n, t)| std::fs::read(self.out_dir(kind).join(n)).ok().map(|b| (b, t)));
@@ -1664,28 +1802,6 @@ impl Home {
                 http::respond_bytes(s, 200, kind, &b, "Cache-Control: max-age=31536000, immutable\r\n");
                 Ok(())
             }
-            ("POST", p @ ("/v1/model3d/generate" | "/v1/model3d/rig")) => {
-                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                // a card's 3D model not downloaded: refused, or with NS_AUTO_PULL fetched first
-                let fetched = body["model"].as_str().filter(|n| self.not_downloaded(n).is_some()).map(str::to_string);
-                if let Some(n) = &fetched {
-                    self.need_downloaded(n, None, true)?;
-                } else {
-                    need("model3d")?;
-                }
-                let all = if fetched.is_some() { self.models() } else { all.clone() };
-                let named = body["model"].as_str().filter(|n| all.iter().any(|m| m["id"] == *n)).map(str::to_string);
-                let painting = !p.ends_with("/rig") && ["mesh", "file"].iter().any(|k| body[*k].as_str().is_some_and(|v| !v.is_empty()));
-                let want = if p.ends_with("/rig") { "rig" } else if painting { "paint" } else { "generate" };
-                let id = match named {
-                    Some(n) => self.pick("model3d", &json!({"model": n}), &all)?,
-                    None => all.iter().filter(|m| registry::kind_of(m) == "model3d" && m["enabled"] != false && default_3d(m, want, &body))
-                        .find(|m| m["does"].as_array().is_none_or(|a| a.iter().any(|x| x == want || (want == "rig" && x == "animate"))))
-                        .map(|m| m["id"].as_str().unwrap_or("").to_string()).ok_or_else(|| (409u16, format!("no enabled 3D model does {want}")))?,
-                };
-                let t = self.ensure(&id)?;
-                pass(s, &t)
-            }
             ("GET", p) if p.starts_with("/v1/video/files/") => {
                 // a clip in the studio's output (its /out/ route; a Range header passed on for seeking)
                 need("video")?;
@@ -1698,8 +1814,8 @@ impl Home {
                 }
                 let head = String::from_utf8_lossy(&req.head).into_owned();
                 let range = head.split("\r\n").find(|l| l.split(':').next().is_some_and(|k| k.trim().eq_ignore_ascii_case("range")));
-                let up = format!("GET /out/{name} HTTP/1.1\r\nHost: studio\r\n{}Connection: close\r\n\r\n", range.map(|r| format!("{r}\r\n")).unwrap_or_default());
-                let req = Request { method: "GET".into(), path: format!("/out/{name}"), target: format!("/out/{name}"), head: up.into_bytes(),
+                let up = format!("GET /internal_api/out/{name} HTTP/1.1\r\nHost: studio\r\n{}Connection: close\r\n\r\n", range.map(|r| format!("{r}\r\n")).unwrap_or_default());
+                let req = Request { method: "GET".into(), path: format!("/internal_api/out/{name}"), target: format!("/internal_api/out/{name}"), head: up.into_bytes(),
                                     origin: None, host: None, scheme: "http", body: Vec::new() };
                 http::forward(s, &self.target("video"), &req).map_err(|e| (502, e))
             }
@@ -1709,8 +1825,8 @@ impl Home {
                 if name.is_empty() || name.contains('/') || !name.ends_with(".webp") {
                     return Err((404, format!("no still {name}")));
                 }
-                let req = Request { method: "GET".into(), path: format!("/thumb/{name}"), target: format!("/thumb/{name}"),
-                                    head: format!("GET /thumb/{name} HTTP/1.1\r\nHost: studio\r\nConnection: close\r\n\r\n").into_bytes(),
+                let req = Request { method: "GET".into(), path: format!("/internal_api/thumb/{name}"), target: format!("/internal_api/thumb/{name}"),
+                                    head: format!("GET /internal_api/thumb/{name} HTTP/1.1\r\nHost: studio\r\nConnection: close\r\n\r\n").into_bytes(),
                                     origin: None, host: None, scheme: "http", body: Vec::new() };
                 http::forward(s, &self.target("video"), &req).map_err(|e| (502, e))
             }
@@ -1746,7 +1862,7 @@ impl Home {
                 "method": {"type": "string", "nullable": true, "description": "the method called"},
                 "field": {"type": "string", "nullable": true, "description": "the request key at fault, when the message names one (steps, voice, images, size ...)"}}}}});
         let engines: Vec<String> = if on.contains(&"video") {
-            call_for(&self.target("video"), "POST", "/rpc/engines.list", Some(&json!({})), 3).ok()
+            call_for(&self.target("video"), "POST", "/internal_api/studio/engines.list", Some(&json!({})), 3).ok()
                 .and_then(|v| v["result"]["engines"].as_array().map(|a| a.iter().filter_map(|e| e["quant"].as_str().map(str::to_string)).collect()))
                 .unwrap_or_default()
         } else {
@@ -1845,7 +1961,9 @@ impl Home {
                                    "description": "bytes=a-b, bytes=a- or bytes=-n (one span): answered 206 with Content-Range; Accept-Ranges: bytes"}));
                 responses["206"] = json!({"description": "the span asked for", "content": {mime: {"schema": {"type": "string", "format": "binary"}}}});
             }
-            json!({"get": {"tags": ["files"], "summary": format!("{summary}{}", if ranges { "; byte ranges (Range) supported" } else { "; no byte ranges (always the whole file)" }),
+            // deprecated aliases (docs/api-standard.md, removal step R1): system.files.get is the conforming call
+            json!({"get": {"tags": ["files"], "deprecated": true,
+                           "summary": format!("DEPRECATED - use POST /rpc/system.files.get. {summary}{}", if ranges { "; byte ranges (Range) supported" } else { "; no byte ranges (always the whole file)" }),
                            "security": [{"bearer": []}], "parameters": params, "responses": responses}})
         };
         paths.insert("/v1/models".into(), json!({"get": {"tags": ["openai"], "summary": "The enabled chat, image and audio models", "responses": {"200": {"description": "OpenAI's list"}}}}));
@@ -1881,10 +1999,6 @@ impl Home {
             }
         }
         if on.contains(&"model3d") {
-            paths.insert("/v1/model3d/generate".into(), json!({"post": oa("A mesh from a picture (image) or several views (images: [{image, side}]); texture, seed, steps, faces; response_format glb or url",
-                json!({"model": ids("model3d").first(), "image": "data:image/png;base64,iVBORw0...", "texture": true, "response_format": "url"}), "model3d.generate")}));
-            paths.insert("/v1/model3d/rig".into(), json!({"post": oa("A mesh rigged (skeleton and skin weights) or animated (prompt: the motion); mesh as base64 GLB / OBJ, or file: a GLB made here",
-                json!({"model": ids("model3d").first(), "file": "1792132541-trellis2-42.glb", "response_format": "url"}), "model3d.rig")}));
             paths.insert("/v1/model3d/files/{name}".into(), file("A mesh an answer links (data[].url of model3d.generate / model3d.rig; a splatting model's: 3D Gaussian splats, <file>.ply), or its picture (.png)", "<file>.glb", "model/gltf-binary", true));
         }
         if on.contains(&"video") {
@@ -2184,6 +2298,48 @@ mod default_3d_tests {
 
 /// The content type of a result file of `kind`'s servers, only the types they served themselves (audio: wav; image:
 /// png and mp4) - nothing else in their directories is handed out
+/// Where system.files.get reads a file: a path here, or a GET route of the video studio
+enum FileSource {
+    Path(std::path::PathBuf),
+    Studio(String),
+}
+
+/// A file (or the part asked for) as system.files.get answers it
+struct FileBytes {
+    name: String,
+    kind: String,
+    content_type: &'static str,
+    bytes: Vec<u8>,
+    /// the whole file's
+    size: u64,
+    sha256: Option<String>,
+    offset: u64,
+}
+
+impl FileBytes {
+    /// system.files.get's result: done once this chunk reaches the end
+    fn as_value(&self) -> Value {
+        let len = self.bytes.len() as u64;
+        json!({"kind": self.kind, "name": self.name, "size": self.size, "sha256": self.sha256, "content_type": self.content_type,
+               "offset": self.offset, "length": len, "data_base64": http::base64(&self.bytes), "done": self.offset + len >= self.size})
+    }
+}
+
+/// A GET of the studio's (a clip's file), with a Range when asked: (status, the head, the body)
+fn studio_get(t: &crate::http::Target, path: &str, range: Option<&str>) -> Result<(u16, Vec<u8>, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    let mut c = Conn::connect(t).map_err(|e| e.to_string())?;
+    write!(c, "GET {path} HTTP/1.1\r\nHost: studio\r\n{}Connection: close\r\n\r\n", range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    c.set_read_timeout(Some(std::time::Duration::from_secs(600))).map_err(|e| e.to_string())?;
+    let mut all = Vec::new();
+    c.read_to_end(&mut all).map_err(|e| e.to_string())?;
+    let at = all.windows(4).position(|w| w == b"\r\n\r\n").ok_or("a malformed answer")?;
+    let head = all[..at + 4].to_vec();
+    let status = String::from_utf8_lossy(&head).split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("a malformed status line")?;
+    Ok((status, head, all[at + 4..].to_vec()))
+}
+
 fn file_type(kind: &str, name: &str) -> Option<&'static str> {
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
     match (kind, ext.as_str()) {

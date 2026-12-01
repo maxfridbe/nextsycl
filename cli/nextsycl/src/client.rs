@@ -143,7 +143,7 @@ pub fn status(raw: &[String]) -> Result<(), String> {
     let once = raw.iter().any(|a| a == "--no-stream");
     let tty = std::io::stdout().is_terminal();
     loop {
-        let table = match get("/server/status") {
+        let table = match get("/internal_api/server/status") {
             Ok(st) => status_table(&st),
             Err(e) => format!("server: {e}\n"),
         };
@@ -167,7 +167,7 @@ pub fn status(raw: &[String]) -> Result<(), String> {
 /// `nextsycl ps [-a]`
 pub fn ps(raw: &[String]) -> Result<(), String> {
     let all = raw.iter().any(|a| a == "-a" || a == "--all");
-    let v = get("/server/requests")?;
+    let v = get("/internal_api/server/requests")?;
     println!("{:<6} {:<7} {:<11} {:>7} {:>16} {:>7} {:>10} {:>7} {:>9} {:>6} {:<7} {:>8}", "ID", "VIA", "STATE", "PROMPT", "REUSED", "READ", "GENERATED",
              "TOK/S", "ENERGY", "AVG W", "FINISH", "AGO");
     let mut rows: Vec<Value> = v["active"].as_array().cloned().unwrap_or_else(|| v["running"].as_object().map(|_| vec![v["running"].clone()]).unwrap_or_default());
@@ -190,7 +190,7 @@ pub fn inspect(raw: &[String]) -> Result<(), String> {
     if id.parse::<u64>().is_err() {
         return Err(format!("nextsycl inspect: {id:?} is not a request ID (nextsycl ps lists them)"));
     }
-    let v = get(&format!("/server/requests/{id}"))?;
+    let v = get(&format!("/internal_api/server/requests/{id}"))?;
     println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
     Ok(())
 }
@@ -199,7 +199,7 @@ pub fn inspect(raw: &[String]) -> Result<(), String> {
 pub fn cache(raw: &[String]) -> Result<(), String> {
     match raw.first().map(String::as_str) {
         None | Some("ls") => {
-            let v = get("/server/cache")?;
+            let v = get("/internal_api/server/cache")?;
             println!("{:>4} {:>8} {:>10} {:>6}", "#", "TOKENS", "SIZE", "WHERE");
             for (i, e) in v["entries"].as_array().cloned().unwrap_or_default().iter().enumerate() {
                 println!("{:>4} {:>8} {:>10} {:>6}", i + 1, t(&e["tokens"]), gib(e["bytes"].as_f64().unwrap_or(0.0)),
@@ -210,7 +210,7 @@ pub fn cache(raw: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("clear") => {
-            let v = post("/server/cache/clear", None)?;
+            let v = post("/internal_api/server/cache/clear", None)?;
             println!("dropped {} checkpoint(s)", v["dropped"]);
             Ok(())
         }

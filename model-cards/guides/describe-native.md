@@ -10,5 +10,5 @@ same as every describer's, written for the target's family (docs/api/image-descr
 - It is a smaller language model than the default describer (`best`, a 27B chat model): expect shorter, plainer and
   sometimes wrong prompts - but in the words the image model's own encoder knows.
 - Its files are its image model's: registering it (`system.models.pull`) downloads nothing.
-- As a reading model it also answers `/v1/ocr` on its image server: the picture, an instruction as `prompt`, a system
+- As a reading model it also answers `/internal_api/ocr` on its image server: the picture, an instruction as `prompt`, a system
   turn as `system`.

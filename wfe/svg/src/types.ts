@@ -10,7 +10,7 @@ export interface Info {
 export interface Progress {
   busy: boolean;
   phase?: string;
-  /** the SVG so far (the image server's /api/progress while a vectorizer writes) */
+  /** the SVG so far (the image server's /internal_api/progress while a vectorizer writes) */
   text?: string;
   tokens?: number;
   of?: number;

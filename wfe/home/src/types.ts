@@ -1,4 +1,4 @@
-/** /api/state and /api/spec (glue/serve/src/home). */
+/** /internal_api/state and /internal_api/spec (glue/serve/src/home). */
 
 export interface Proc {
   pid: number;

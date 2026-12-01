@@ -112,7 +112,8 @@ pub fn infos() -> Vec<rpcgen::MethodInfo> {
 
 // ---- the options: a field of a fixed set of values is an enum (its word on the wire, as before) ----
 
-/// A file's kind (where it lives): image | audio | video | model3d
+/// A file's kind (where it lives): image | audio | video | model3d | voice (a saved voice's sample: system.files.get
+/// and system.files.stat)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
 pub enum FileKind {
     #[serde(rename = "image")]
@@ -123,6 +124,8 @@ pub enum FileKind {
     Video,
     #[serde(rename = "model3d")]
     Model3d,
+    #[serde(rename = "voice")]
+    Voice,
 }
 
 /// How long a prompt image.describe writes: short | medium | long
@@ -309,6 +312,27 @@ pub struct SystemFilesStatReq {
     pub kind: FileKind,
     /// the file's name (the last part of its URL)
     pub name: String,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What system.files.get takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct SystemFilesGetReq {
+    pub kind: FileKind,
+    /// the file's name (the last part of the URL an answer gave; what system.files.stat takes)
+    pub name: String,
+    /// the first byte sent (default 0)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0)]
+    pub offset: Option<i64>,
+    /// at most this many bytes: one chunk (default and largest 16 MiB, files::CHUNK); a larger file is read by
+    /// asking again from offset + length until done
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 1, max = 16777216)]
+    pub length: Option<i64>,
     /// what else the caller sent: passed on as it came
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
@@ -3372,6 +3396,12 @@ fn system_files_stat(h: &Arc<Home>, req: SystemFilesStatReq) -> Answer {
     h.legacy("system.files.stat", req)
 }
 
+/// A file an answer linked, its bytes in base64: one chunk of at most 16 MiB from offset (done: true when it reaches the end; ask again from offset + length for the rest), with the whole file's size, type and SHA-256. Replaces the deprecated GET /v1/<kind>/files/<name> links
+#[rpc(name = "system.files.get", tags = "system", example = r#"{"kind": "image", "name": "img_1792400000_0.png"}"#)]
+fn system_files_get(h: &Arc<Home>, req: SystemFilesGetReq) -> Answer {
+    h.legacy("system.files.get", req)
+}
+
 /// Delete a file: a picture, a song or speech, a clip (with its record, last frame, latents and sound tail; not while it is made) or an upload (ref_...)
 #[rpc(name = "system.files.delete", tags = "system", example = r#"{"kind": "video", "name": "h3_20261011_220723"}"#)]
 fn system_files_delete(h: &Arc<Home>, req: SystemFilesDeleteReq) -> Answer {
@@ -4049,7 +4079,7 @@ fn video_describe_prompt_guide_md(h: &Arc<Home>, req: VideoDescribePromptGuideMd
 }
 
 rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
-    system_state, system_busy, system_ping, system_version, system_files_stat, system_files_delete,
+    system_state, system_busy, system_ping, system_version, system_files_stat, system_files_get, system_files_delete,
     system_models, system_models_pull, system_models_pulls, system_models_pull_cancel, system_cards, system_enable,
     system_gpus, system_disable, system_load, system_unload, system_pin, system_unpin, system_eta, system_config, system_config_set,
     system_restart, system_maintenance, system_drives, system_drive_measure, system_move, system_move_cancel,

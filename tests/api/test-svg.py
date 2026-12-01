@@ -372,8 +372,10 @@ def chat_checks(args, token, failed):
     url = "data:image/png;base64," + base64.b64encode(logo()).decode()
     msg = [{"role": "user", "content": [{"type": "text", "text": "Redraw this as SVG."}, {"type": "image_url", "image_url": {"url": url}}]}]
     out = {}
+    # the front door's OpenAI route; an image server answers it only inside (its /internal_api/v1/chat/completions)
+    chat = f"{args.url}/v1/chat/completions" if args.api == "door" else f"{args.url}/internal_api/v1/chat/completions"
     t0 = time.time()
-    r = post(f"{args.url}/v1/chat/completions", {"model": args.model, "messages": msg, "max_tokens": 4000}, token, args.timeout)
+    r = post(chat, {"model": args.model, "messages": msg, "max_tokens": 4000}, token, args.timeout)
     content = r["choices"][0]["message"]["content"]
     (args.out / "chat.svg").write_text(content)
     try:
@@ -385,7 +387,7 @@ def chat_checks(args, token, failed):
     if not (parses and content.lstrip().startswith("<svg") and r["choices"][0]["finish_reason"] == "stop"):
         failed.append("chat: the whole answer is not a finished SVG")
     # streamed, sampled
-    req = urllib.request.Request(f"{args.url}/v1/chat/completions", method="POST",
+    req = urllib.request.Request(chat, method="POST",
                                  data=json.dumps({"model": args.model, "messages": msg, "stream": True, "temperature": 0.3, "seed": 2, "max_tokens": 4000}).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
     pieces, finish, events, done = [], None, 0, False

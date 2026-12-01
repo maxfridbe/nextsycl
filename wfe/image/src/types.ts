@@ -32,7 +32,7 @@ export interface Info {
   sizes?: { ratios: string[]; pixels: number[] } | null;
   /** whether the schedule's shift can be set */
   shift?: boolean;
-  /** the model writes pictures as SVG (POST /v1/images/vectorize) instead of drawing */
+  /** the model writes pictures as SVG (image.vectorize) instead of drawing */
   vectorize?: boolean;
   /** the model enlarges pictures (POST /v1/images/upscale): its variants */
   upscale?: { variant: string; about: string; scales: number[] }[];

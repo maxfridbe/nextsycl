@@ -1,10 +1,11 @@
 //! `nextsycl serve`: an OpenAI-compatible server for one loaded model (what the box's model switch and Open WebUI
-//! talk to).
+//! talk to). /v1/models and /v1/chat/completions are OpenAI's (any OpenAI client may call them: the standard's
+//! exception); every other route but /health is internal, under /internal_api/ (docs/api-standard.md).
 //!
 //! ```text
 //! GET  /health                 {"status": "ok"} once the model is loaded
 //! GET  /v1/models              the one model
-//! GET  /status                 {"busy": bool, "prompt_cache": ...}
+//! GET  /internal_api/status    {"busy": bool, "prompt_cache": ...}
 //! POST /v1/chat/completions    messages, max_tokens (none: --max-tokens, else the rest of the context),
 //!                              temperature, top_p, stream, reasoning_effort (or
 //!                              chat_template_kwargs.reasoning_effort): low | medium | high | max; logprobs, top_logprobs;
@@ -14,7 +15,7 @@
 //!                              logprob_chain: true - each entry also "chain": its logprob chained through the
 //!                              attention to this turn's own earlier tokens (see chain_entry), and each
 //!                              alternative a "chained_logprob" (decoded one token a pass, no draft block)
-//! POST /api/chat               the same for a web page, simpler: {"messages": [{"role", "content", "thinking"?}],
+//! POST /internal_api/chat      the same for a web page, simpler: {"messages": [{"role", "content", "thinking"?}],
 //!                              "effort"?, "max_tokens"?, "temperature"?, "top_p"?, "stream"? (default true)};
 //!                              streamed as JSON lines - {"thinking": text} and {"content": text} as they come,
 //!                              then {"done": true, "finish", "prompt_tokens", "reused", "generated",
@@ -30,14 +31,14 @@
 //! $XDG_RUNTIME_DIR/nextsycl), which the host command line talks to (client.rs), as sycl-h3 talks to h3d:
 //!
 //! ```text
-//! GET  /server/status          the model, its GPUs (memory, layers, expert slots), the request running, the cache
-//! GET  /server/requests        the requests: the running one and the last ones that ended (--keep-requests,
+//! GET  /internal_api/server/status          the model, its GPUs (memory, layers, expert slots), the request running, the cache
+//! GET  /internal_api/server/requests        the requests: the running one and the last ones that ended (--keep-requests,
 //!                              100 by default); when the model loaded (`loaded_at`) and the last request
 //!                              (`last_request_at`: now while one runs, else when the last ended; null: none yet)
-//! GET  /server/requests/<id>   one of them in full: its settings, messages, timings, previews of its prompt and
+//! GET  /internal_api/server/requests/<id>   one of them in full: its settings, messages, timings, previews of its prompt and
 //!                              answer
-//! GET  /server/cache           the prompt cache's checkpoints;  POST /server/cache/clear  drops them
-//! POST /server/shutdown        stop once no request runs (as SIGTERM)
+//! GET  /internal_api/server/cache           the prompt cache's checkpoints;  POST /internal_api/server/cache/clear  drops them
+//! POST /internal_api/server/shutdown        stop once no request runs (as SIGTERM)
 //! ```
 //!
 //! Up to `--parallel` requests (NS_PARALLEL, default 2) decode together: an engine thread owns that many sessions,
@@ -685,7 +686,7 @@ impl Server {
         }) else { return };
         let (method, path) = (req.method.as_str(), req.path.as_str());
         // the control routes answer on the socket only: the API port may be open to the network
-        if path.starts_with("/server/") && s.kind() != "socket" {
+        if path.starts_with("/internal_api/server/") && s.kind() != "socket" {
             return respond(&mut s, 404, &json!({"error": {"message": format!("no route {method} {path} (the control routes are on the server's socket)")}}));
         }
         let cors = cors_headers(req.origin.as_deref(), &self.cors);
@@ -696,29 +697,29 @@ impl Server {
                                    Content-Length: 0\r\nConnection: close\r\n\r\n");
             }
             ("GET", "/health") => respond(&mut s, 200, &json!({"status": "ok"})),
-            ("GET", "/status") => {
+            ("GET", "/internal_api/status") => {
                 let st = self.status_json();
                 respond(&mut s, 200, &json!({"busy": st["busy"], "prompt_cache": st["prompt_cache"]}))
             }
-            ("GET", "/server/status") => respond(&mut s, 200, &self.status_json()),
-            ("GET", "/server/requests") => {
+            ("GET", "/internal_api/server/status") => respond(&mut s, 200, &self.status_json()),
+            ("GET", "/internal_api/server/requests") => {
                 let done: Vec<Value> = self.done.lock().unwrap().iter().rev().cloned().collect();
                 let running: Vec<Value> = self.running.lock().unwrap().values().cloned().collect();
                 let last = if running.is_empty() { *self.last_end.lock().unwrap() } else { Some(crate::idle::wall()) };
                 respond(&mut s, 200, &json!({"running": running.first().cloned(), "active": running, "done": done, "keep": self.keep, "parallel": self.parallel,
                                              "loaded_at": self.loaded_at, "last_request_at": last}))
             }
-            ("GET", p) if p.starts_with("/server/requests/") => {
-                let id: Option<u64> = p["/server/requests/".len()..].trim_start_matches('#').parse().ok();
+            ("GET", p) if p.starts_with("/internal_api/server/requests/") => {
+                let id: Option<u64> = p["/internal_api/server/requests/".len()..].trim_start_matches('#').parse().ok();
                 let running = id.and_then(|i| self.running.lock().unwrap().get(&i).cloned());
                 let found = running.or_else(|| self.done.lock().unwrap().iter().find(|r| r["id"].as_u64() == id).cloned());
                 match found {
                     Some(r) => respond(&mut s, 200, &r),
                     None => respond(&mut s, 404, &json!({"error": {"message": format!("no request {} (the server keeps the last {})",
-                                                                                    &p["/server/requests/".len()..], self.keep)}})),
+                                                                                    &p["/internal_api/server/requests/".len()..], self.keep)}})),
                 }
             }
-            ("GET", "/server/cache") => match self.cache.try_lock() {
+            ("GET", "/internal_api/server/cache") => match self.cache.try_lock() {
                 Ok(c) => {
                     let list: Vec<Value> = c.list().iter().map(|(t, b, _, disk)| json!({"tokens": t, "bytes": b, "disk": disk})).collect();
                     respond(&mut s, 200, &json!({"entries": list, "bytes": c.bytes(), "budget": c.budget(), "evictions": c.evictions,
@@ -726,22 +727,22 @@ impl Server {
                 }
                 Err(_) => respond(&mut s, 409, &json!({"error": {"message": "a prompt is being read; ask again when it is done"}})),
             },
-            ("POST", "/server/cache/clear") => match self.cache.try_lock() {
+            ("POST", "/internal_api/server/cache/clear") => match self.cache.try_lock() {
                 Ok(mut c) => {
                     let n = c.clear();
                     respond(&mut s, 200, &json!({"dropped": n}))
                 }
                 Err(_) => respond(&mut s, 409, &json!({"error": {"message": "a prompt is being read; ask again when it is done"}})),
             },
-            ("POST", "/server/shutdown") => {
+            ("POST", "/internal_api/server/shutdown") => {
                 STOP.store(true, Ordering::SeqCst);
                 respond(&mut s, 200, &json!({"stopping": true, "running": self.inflight.load(Ordering::SeqCst) > 0}))
             }
-            ("GET", "/v1/models") | ("GET", "/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
+            ("GET", "/v1/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
                 {"id": self.name, "object": "model", "owned_by": "nextsycl", "created": now(), "status": {"value": "loaded"},
                  "context": self.max_ctx}]}), &cors),
-            ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") | ("POST", "/api/chat") => {
-                let api = if path == "/api/chat" { Api::Lines } else { Api::OpenAi };
+            ("POST", "/v1/chat/completions") | ("POST", "/internal_api/chat") => {
+                let api = if path == "/internal_api/chat" { Api::Lines } else { Api::OpenAi };
                 let ask = match serde_json::from_slice::<Value>(&req.body).map_err(|e| format!("the body is not JSON: {e}"))
                     .and_then(|b| self.ask(&b, api)) {
                     Ok(a) => a,
@@ -1330,7 +1331,7 @@ impl Server {
         let last_user = ask.messages.iter().rev().find(|m| m.role == "user").map_or("", |m| m.content.as_str());
         self.running.lock().unwrap().insert(rid, json!({"id": rid, "via": via, "state": "waiting", "started": now(), "prompt_tokens": ids.len(),
                                                     "max_tokens": max, "generated": 0, "model": self.name,
-                                                    "api": if api == Api::Lines { "/api/chat" } else { "/v1/chat/completions" },
+                                                    "api": if api == Api::Lines { "/internal_api/chat" } else { "/v1/chat/completions" },
                                                     "settings": {"effort": effort, "temperature": round4(temp), "top_p": round4(top_p), "stream": stream,
                                                                  "max_tokens": max},
                                                     "messages": ask.messages.len(),

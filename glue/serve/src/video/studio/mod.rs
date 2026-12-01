@@ -149,7 +149,7 @@ pub struct Studio {
     pub joins: Arc<Mutex<Vec<Value>>>,
     /// where host memory is read when the door has not said (slots.rs)
     pub meminfo: PathBuf,
-    /// the front door's last word (`GET /video/blocked`): which cards a pin or hold has, host memory. Refreshed by its own
+    /// the front door's last word (`GET /internal_api/video/blocked`): which cards a pin or hold has, host memory. Refreshed by its own
     /// thread, never under `st`: the door asks this studio while it answers.
     pub door_word: Mutex<Value>,
     /// the clips being made, by name: a request may name their files before they exist (the check runs outside `st`)
@@ -232,7 +232,7 @@ impl Studio {
     /// loaded or a job running. With no GPU marked shared, any GPU counts (one card for both). An engine on a GPU of
     /// its own does not keep the model off its card (2026-10-05: a job on the second GPU held the restore back).
     pub fn engine_holds_card(&self) -> bool {
-        match http::call(&Target::Unix(self.socket.clone()), "GET", "/engine/status", None) {
+        match http::call(&Target::Unix(self.socket.clone()), "GET", "/internal_api/engine/status", None) {
             Ok(v) => v["gpus"].as_array().is_some_and(|g| {
                 let any_shared = g.iter().any(|x| x["shared"] == true);
                 g.iter().filter(|x| !any_shared || x["shared"] == true).any(|x| !x["worker"].is_null() || !x["running"].is_null())
@@ -428,7 +428,7 @@ impl Studio {
                 return Some(waiting(i, it));
             }
             if let Some((stem, side)) = self.sidecars().into_iter().find(|(_, side)| side["job"]["reentrant_id"] == r) {
-                return Some(json!({"queued": false, "state": "done", "name": stem, "file": format!("/out/{stem}.mp4"), "job": side["job"], "label": side["job"]["label"],
+                return Some(json!({"queued": false, "state": "done", "name": stem, "file": format!("/internal_api/out/{stem}.mp4"), "job": side["job"], "label": side["job"]["label"],
                                    "frames": side["frames"], "seconds": side["job"]["seconds"]}));
             }
         }
@@ -441,7 +441,7 @@ impl Studio {
             .or_else(|| st.q.items.iter().enumerate().find(|(_, it)| !asked_queue && same(it)).map(|(i, it)| waiting(i, it)))
     }
 
-    /// What the door asks before a clip's limit (`POST /rpc/admission`, read-only): is this a clip already here, and if
+    /// What the door asks before a clip's limit (`POST /internal_api/studio/admission`, read-only): is this a clip already here, and if
     /// not, what must end before it can start. Any error in the request: nothing to say, the generate says it.
     fn admission(&self, p: &Value) -> Value {
         let Ok((mut p, _)) = queue::unchain(p) else { return json!({"reentered": false, "gate": "free"}) };
@@ -485,7 +485,7 @@ impl Studio {
         }).or_else(|| {
             let (stem, side) = self.sidecars().into_iter().filter(|(stem, side)| name.as_deref().map_or_else(|| hit(&side["job"]), |n| stem == n)).max_by(|a, b| a.0.cmp(&b.0))?;
             Some(json!({"idle": true, "job": side["job"], "stage": "done", "pct": 100, "done": true, "error": null, "failure": null, "gpu": null, "waiting_for": null,
-                        "exited": true, "rc": 0, "eta": 0, "elapsed": side["wall"], "preview": null, "file": format!("/out/{stem}.mp4"), "times": side["times"], "frames": side["frames"]}))
+                        "exited": true, "rc": 0, "eta": 0, "elapsed": side["wall"], "preview": null, "file": format!("/internal_api/out/{stem}.mp4"), "times": side["times"], "frames": side["frames"]}))
         });
         let Some(found) = found else {
             let what = name.map(|n| format!("name {n:?}")).or(label.map(|l| format!("label {l:?}"))).unwrap_or(format!("reentrant_id {:?}", rid.unwrap_or_default()));
@@ -804,14 +804,15 @@ impl Studio {
         let qv = |k: &str| -> String {
             query.split('&').filter_map(|kv| kv.split_once('=')).find(|(a, _)| *a == k).map(|(_, v)| unescape(v)).unwrap_or_default()
         };
-        if path.starts_with("/engine/") {
+        if path.starts_with("/internal_api/engine/") {
             if let Err(e) = http::forward(stream, &Target::Unix(self.socket.clone()), &req) {
                 let _ = http::respond(stream, 503, &json!({"error": format!("the engine is not running (nextsycl video start): {}", e.0)}));
             }
             return Ok(());
         }
         if req.method == "POST" {
-            if let Some(m) = path.strip_prefix("/rpc/") {
+            // the studio's methods (the front door's video.<method>, the pages'): internal, the envelope with HTTP statuses
+            if let Some(m) = path.strip_prefix("/internal_api/studio/") {
                 if req.target.contains('?') {
                     return http::respond(stream, 400, &json!({"ok": false, "error": {"code": "invalid_request", "message": "query strings are not accepted"}}));
                 }
@@ -826,7 +827,7 @@ impl Studio {
                     Err(e) => http::respond(stream, e.http, &json!({"ok": false, "error": {"code": e.code, "message": e.message}})),
                 };
             }
-            if path == "/api/upload" {
+            if path == "/internal_api/upload" {
                 // a reference picture, clip or sound, saved beside the clips (references are named by file there)
                 return match self.upload(&qv("name"), &req.body) {
                     Ok(name) => http::respond(stream, 200, &json!({"ok": true, "name": name})),
@@ -835,30 +836,30 @@ impl Studio {
             }
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
             return match path.as_str() {
-                "/api/queue/pause" => {
+                "/internal_api/queue/pause" => {
                     let on = body["on"] == true;
                     self.hold(on, body["project"].as_str().unwrap_or("").trim(), body["batch"].as_str().unwrap_or("").trim(), "");
                     http::respond(stream, 200, &json!({"ok": true}))
                 }
-                "/api/join" => match self.join(body["project"].as_str().unwrap_or("").trim()) {
+                "/internal_api/join" => match self.join(body["project"].as_str().unwrap_or("").trim()) {
                     Ok(v) => http::respond(stream, 200, &v),
                     Err(e) => http::respond(stream, 400, &json!({"ok": false, "error": e})),
                 },
-                "/api/queue/clear" => {
+                "/internal_api/queue/clear" => {
                     let mut st = self.st.lock().unwrap();
                     let n = st.q.items.len();
                     st.q.items.clear();
                     st.q.save(&self.dir);
                     http::respond(stream, 200, &json!({"cleared": n}))
                 }
-                "/api/scene/import" => {
+                "/internal_api/scene/import" => {
                     let doc = if body["scene"].is_object() { &body["scene"] } else { &body };
                     match self.scene_import(&mut self.st.lock().unwrap(), doc, body["project"].as_str(), body["paused"] == true) {
                         Ok(v) => http::respond(stream, 200, &v),
                         Err(e) => http::respond(stream, e.http, &json!({"error": e.message})),
                     }
                 }
-                "/api/gen" => {
+                "/internal_api/gen" => {
                     // the oldest route: clamps where the RPC rejects
                     let mut b = body.clone();
                     let f = |v: &Value, d: f64| v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok())).unwrap_or(d);
@@ -890,24 +891,24 @@ impl Studio {
                 let css = crate::wfe::text(&self.ui, "video/style.css").unwrap_or_default();
                 http::respond_bytes(stream, 200, "text/html; charset=utf-8", html.replace("__CSS__", &css).as_bytes())
             }
-            "/api/gpu" => respond_json(&self.gpu()),
-            "/api/summary" => respond_json(&self.summary(&mut self.st.lock().unwrap())),
-            "/api/engines" => respond_json(&json!({"engines": self.engines()})),
-            "/api/canvases" => respond_json(&json!({"canvases": self.canvases()})),
-            "/api/plan" => respond_json(&self.plan()),
-            "/api/status" => respond_json(&self.versioned_status()),
-            "/api/list" => respond_json(&json!(self.listing())),
-            "/api/templates" => respond_json(&json!(self.templates())),
-            "/api/films" => respond_json(&json!(self.films())),
-            "/api/join" => respond_json(&json!({"joins": *self.joins.lock().unwrap()})),
-            "/api/timeline" => respond_json(&json!({"clips": self.timeline(&self.st.lock().unwrap(), &qv("project"))})),
-            "/api/types.ts" => http::respond_bytes(stream, 200, "application/typescript; charset=utf-8", TYPES_TS.as_bytes()),
-            "/api/scene" => {
+            "/internal_api/gpu" => respond_json(&self.gpu()),
+            "/internal_api/summary" => respond_json(&self.summary(&mut self.st.lock().unwrap())),
+            "/internal_api/engines" => respond_json(&json!({"engines": self.engines()})),
+            "/internal_api/canvases" => respond_json(&json!({"canvases": self.canvases()})),
+            "/internal_api/plan" => respond_json(&self.plan()),
+            "/internal_api/status" => respond_json(&self.versioned_status()),
+            "/internal_api/list" => respond_json(&json!(self.listing())),
+            "/internal_api/templates" => respond_json(&json!(self.templates())),
+            "/internal_api/films" => respond_json(&json!(self.films())),
+            "/internal_api/join" => respond_json(&json!({"joins": *self.joins.lock().unwrap()})),
+            "/internal_api/timeline" => respond_json(&json!({"clips": self.timeline(&self.st.lock().unwrap(), &qv("project"))})),
+            "/internal_api/types.ts" => http::respond_bytes(stream, 200, "application/typescript; charset=utf-8", TYPES_TS.as_bytes()),
+            "/internal_api/scene" => {
                 let p = qv("project");
                 let doc = self.scene_export(&self.st.lock().unwrap(), &p);
                 http::respond_bytes(stream, 200, "application/json; charset=utf-8", serde_json::to_string_pretty(&doc).unwrap_or_default().as_bytes())
             }
-            "/api/clip" => {
+            "/internal_api/clip" => {
                 let label = qv("label");
                 let st = self.st.lock().unwrap();
                 let running = st.running.iter().map(|j| (j.rec.clone(), "running"));
@@ -922,14 +923,14 @@ impl Studio {
                 }
             }
             _ => {
-                if let Some(name) = path.strip_prefix("/api/job/") {
+                if let Some(name) = path.strip_prefix("/internal_api/job/") {
                     let n = queue::basename(name);
                     return match self.record(&n) {
                         Some(v) => respond_json(&v),
                         None => http::respond(stream, 404, &json!({"error": format!("no record for {n}")})),
                     };
                 }
-                if let Some(t) = path.strip_prefix("/thumb/") {
+                if let Some(t) = path.strip_prefix("/internal_api/thumb/") {
                     let n = queue::basename(t);
                     let n = n.strip_suffix(".webp").unwrap_or(&n);
                     return match library::is_clip_name(n).then(|| self.thumb(n)).flatten() {
@@ -937,7 +938,7 @@ impl Studio {
                         None => http::respond(stream, 404, &json!({"error": "no thumbnail"})),
                     };
                 }
-                if let Some(f) = path.strip_prefix("/out/") {
+                if let Some(f) = path.strip_prefix("/internal_api/out/") {
                     return self.file(stream, &req, &queue::basename(f));
                 }
                 if let Some(rel) = path.strip_prefix("/ui/") {
@@ -1085,7 +1086,7 @@ pub fn run(o: Options) -> http::Result<()> {
     if let Some(door) = o.door {
         let me = studio.clone();
         std::thread::spawn(move || loop {
-            let word = crate::http::call_for(&Target::Tcp(door.clone()), "GET", "/video/blocked", None, 5).unwrap_or(Value::Null);
+            let word = crate::http::call_for(&Target::Tcp(door.clone()), "GET", "/internal_api/video/blocked", None, 5).unwrap_or(Value::Null);
             *me.door_word.lock().unwrap() = word;
             std::thread::sleep(std::time::Duration::from_secs(3));
         });

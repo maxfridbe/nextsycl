@@ -1,7 +1,7 @@
-//! The image page's "Describe image" panel (`api/describe` under /open/<id>/, wfe/image): the page's server has no
+//! The image page's "Describe image" panel (`internal_api/describe` under /open/<id>/, wfe/image): the page's server has no
 //! token and no chat model, so this door answers for it with the methods it already has - `image.describers` (GET),
 //! `image.describe` as a job (POST: the page's fields, `wait: false`, a label of the page's own), `image.status` (GET
-//! `api/describe/status?label=`) and `image.cancel` (POST `api/describe/cancel`, only a label the page made: a
+//! `internal_api/describe/status?label=`) and `image.cancel` (POST `internal_api/describe/cancel`, only a label the page made: a
 //! cancel by anything else would stop work that is not the page's). The contract is docs/api/image-describe.md.
 
 use std::sync::Arc;
@@ -40,7 +40,7 @@ pub(super) fn describe_body(b: &Value, stamp: u64) -> Result<Value, String> {
 }
 
 impl Home {
-    /// `api/describe[/status|/cancel]` for an image model's page
+    /// `internal_api/describe[/status|/cancel]` for an image model's page
     pub(super) fn open_describe(self: &Arc<Self>, s: &mut Conn, req: &http::Request, sub: &str) {
         let reply = |s: &mut Conn, method: &str, r: Result<Value, (u16, String)>| match r {
             Ok(v) => http::respond(s, 200, &json!({"ok": true, "result": v})),
@@ -49,13 +49,13 @@ impl Home {
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
         let label = req.target.split_once("label=").map_or_else(|| body["label"].as_str().unwrap_or("").to_string(), |(_, l)| l.split('&').next().unwrap_or("").to_string());
         match (req.method.as_str(), sub) {
-            ("GET", "api/describe") => reply(s, "image.describers", self.rpc("image.describers", &json!({}))),
-            ("GET", "api/describe/status") if label.starts_with(LABEL) => reply(s, "image.status", self.rpc("image.status", &json!({"label": label}))),
-            ("POST", "api/describe/cancel") if label.starts_with(LABEL) => reply(s, "image.cancel", self.rpc("image.cancel", &json!({"label": label}))),
-            ("GET" | "POST", "api/describe/status" | "api/describe/cancel") => {
+            ("GET", "internal_api/describe") => reply(s, "image.describers", self.rpc("image.describers", &json!({}))),
+            ("GET", "internal_api/describe/status") if label.starts_with(LABEL) => reply(s, "image.status", self.rpc("image.status", &json!({"label": label}))),
+            ("POST", "internal_api/describe/cancel") if label.starts_with(LABEL) => reply(s, "image.cancel", self.rpc("image.cancel", &json!({"label": label}))),
+            ("GET" | "POST", "internal_api/describe/status" | "internal_api/describe/cancel") => {
                 reply(s, "image.status", Err((400, format!("label: one the page made (it starts with {LABEL})"))))
             }
-            ("POST", "api/describe") => {
+            ("POST", "internal_api/describe") => {
                 if let Some(n) = self.maintenance() {
                     return http::respond(s, 503, &json!({"ok": false, "error": super::api::rpc_error("image.describe", 503, Some("maintenance"), &crate::maintenance::message(&n))}));
                 }

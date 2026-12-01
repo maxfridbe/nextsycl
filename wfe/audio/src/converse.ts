@@ -1,5 +1,5 @@
 /** A live conversation with a full-duplex speech model (Sophon-Realtime; Haru-4B in lockstep): the microphone streamed
- *  to the server's /v1/realtime WebSocket (OpenAI Realtime's events, docs/api/realtime.md), its spoken answers played as
+ *  to the server's /internal_api/v1/realtime WebSocket (OpenAI Realtime's events, docs/api/realtime.md), its spoken answers played as
  *  they come, the running transcript. Opened through the front door (/open/<id>/) the socket goes to
  *  /open/<id>/v1/realtime, which the door passes on; on the model's own server to /v1/realtime.
  *
@@ -285,7 +285,7 @@ function onEvent(v: Record<string, unknown>): void {
 
 /** The socket's address: beside the page (the door's /open/<id>/ or the server's own /) */
 function url(): string {
-  const u = new URL("v1/realtime", location.href);
+  const u = new URL("internal_api/v1/realtime", location.href);
   u.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   return u.toString();
 }

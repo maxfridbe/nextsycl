@@ -680,7 +680,7 @@ impl Home {
 
     /// What the studio says of the chat card: (selected mode, the mode starting)
     pub(super) fn chat_mode(&self) -> (Option<String>, Option<String>) {
-        let v = call_for(&self.target("video"), "POST", "/rpc/llm.mode", Some(&json!({})), 4).ok().map(|v| v.get("result").cloned().unwrap_or(v));
+        let v = call_for(&self.target("video"), "POST", "/internal_api/studio/llm.mode", Some(&json!({})), 4).ok().map(|v| v.get("result").cloned().unwrap_or(v));
         let g = |k: &str| v.as_ref().and_then(|v| v[k].as_str()).map(str::to_string);
         (g("mode"), g("starting"))
     }
@@ -744,7 +744,7 @@ impl Home {
             }
         }
         if all.iter().any(|m| registry::kind_of(m) == "video" && m["enabled"] != false) {
-            if let Ok(st) = call_for(&self.target("video"), "GET", "/engine/status", None, 4) {
+            if let Ok(st) = call_for(&self.target("video"), "GET", "/internal_api/engine/status", None, 4) {
                 for g in st["gpus"].as_array().into_iter().flatten() {
                     v.push(json!({"kind": "video", "slot": g["gpu"], "gpu": g["gpu"], "model": video_model(g),
                                   "loading": false, "busy": !g["running"].is_null(), "up": g["engine"].as_str().is_some_and(|e| e != "unloaded")}));
@@ -778,8 +778,8 @@ impl Home {
     /// The image or audio server on `port`: its model, whether it is loading, whether it is busy - when one answers
     fn server_at(&self, port: u16) -> Option<(String, bool, bool)> {
         let t = Target::Tcp(format!("127.0.0.1:{port}"));
-        let info = call_for(&t, "GET", "/api/info", None, 3).ok()?;
-        let p = call_for(&t, "GET", "/api/progress", None, 3).unwrap_or(json!({}));
+        let info = call_for(&t, "GET", "/internal_api/info", None, 3).ok()?;
+        let p = call_for(&t, "GET", "/internal_api/progress", None, 3).unwrap_or(json!({}));
         let st = (s(&info, "model"), info["loading"] == true, p["busy"] == true || p["waiting"].as_u64().unwrap_or(0) > 0);
         self.answers.lock().unwrap().insert(port, st.clone());
         // its times (a server that says none: the load from when this door first saw it loaded)
@@ -793,7 +793,7 @@ impl Home {
 
     /// The video daemon's engines (their model ids) and the ones loaded on a GPU, when it runs
     pub(super) fn video_daemon(&self) -> Option<VideoDaemon> {
-        video_daemon_of(&call_for(&self.target("video"), "GET", "/engine/status", None, 4).ok()?)
+        video_daemon_of(&call_for(&self.target("video"), "GET", "/internal_api/engine/status", None, 4).ok()?)
     }
 }
 
@@ -853,7 +853,7 @@ impl Home {
         let dir = self.o.cfg.get("NS_SOCKET_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
             std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())).join("nextsycl")
         });
-        call_for(&Target::Unix(dir.join("nextsycl.sock")), "GET", "/server/requests", None, 3).ok()
+        call_for(&Target::Unix(dir.join("nextsycl.sock")), "GET", "/internal_api/server/requests", None, 3).ok()
     }
 
     /// An image, audio or 3D server's copy of `id` on `slot` (one that holds it, loaded): its load (what the server
@@ -885,13 +885,13 @@ impl Home {
         let audio = if need("audio") { self.servers("audio") } else { Vec::new() };
         let m3d = if need("model3d") { self.servers("model3d") } else { Vec::new() };
         let slots_of = |k: &str| -> &Vec<Slot> { match k { "image" => &image, "audio" => &audio, _ => &m3d } };
-        let vstatus = if need("video") { call_for(&self.target("video"), "GET", "/engine/status", None, 4).ok() } else { None };
+        let vstatus = if need("video") { call_for(&self.target("video"), "GET", "/internal_api/engine/status", None, 4).ok() } else { None };
         let video = vstatus.as_ref().and_then(video_daemon_of);
         // the chat model's times: its server's, and the switcher's idle clock (asked only while one is loaded)
         let chat_times = chat.0.as_ref().map(|_| ChatTimes {
             requests: self.chat_requests(),
             // (a switcher that does not say: no unload_in_s)
-            switcher: listening(self.o.ports.switch).then(|| call_for(&self.target("llm"), "GET", "/idle", None, 3).unwrap_or(json!({}))),
+            switcher: listening(self.o.ports.switch).then(|| call_for(&self.target("llm"), "GET", "/internal_api/idle", None, 3).unwrap_or(json!({}))),
         });
         let at = now();
         // the model cards, read once: for the headroom of entries registered before cards carried it
@@ -1147,7 +1147,7 @@ impl Home {
     }
 
     fn rendering(&self) -> bool {
-        call_for(&self.target("video"), "POST", "/rpc/status", Some(&json!({})), 4).ok()
+        call_for(&self.target("video"), "POST", "/internal_api/studio/status", Some(&json!({})), 4).ok()
             .map(|v| v.get("result").cloned().unwrap_or(v)).is_some_and(|r| r["idle"] == false)
     }
 
@@ -1204,7 +1204,7 @@ impl Home {
                 if !listening(self.o.ports.video) {
                     return self.chat_start(id);
                 }
-                call_for(&self.target("video"), "POST", "/rpc/llm.mode", Some(&json!({"mode": id})), 600).map_err(|e| (502, format!("the studio's llm.mode: {e}")))?;
+                call_for(&self.target("video"), "POST", "/internal_api/studio/llm.mode", Some(&json!({"mode": id})), 600).map_err(|e| (502, format!("the studio's llm.mode: {e}")))?;
                 let t0 = Instant::now();
                 while t0.elapsed() < Duration::from_secs(900) {
                     if self.chat_loaded(&all).as_deref() == Some(id) {
@@ -1252,7 +1252,7 @@ impl Home {
                     return self.exec(format!("llm stop ({id})"), &["llm".into(), "stop".into()]).map(|_| ()).map_err(|e| (500, e));
                 }
                 if self.chat_loaded(&self.models()).as_deref() == Some(id) {
-                    call_for(&self.target("video"), "POST", "/rpc/llm.mode", Some(&json!({"mode": "none"})), 120)
+                    call_for(&self.target("video"), "POST", "/internal_api/studio/llm.mode", Some(&json!({"mode": "none"})), 120)
                         .map_err(|e| (502, format!("the studio's llm.mode: {e}")))?;
                     // started some other way than the studio's mode: still up, stopped as such
                     if self.chat_loaded(&self.models()).as_deref() == Some(id) {
@@ -1495,7 +1495,7 @@ impl Home {
             if self.box_taken().is_some() || !listening(self.o.ports.video) {
                 continue;
             }
-            let Ok(st) = call_for(&self.target("video"), "GET", "/engine/status", None, 4) else { continue };
+            let Ok(st) = call_for(&self.target("video"), "GET", "/internal_api/engine/status", None, 4) else { continue };
             // (nothing stopped for a worker on a card a GPU run holds)
             for (g, need) in waiting_workers(&st).into_iter().filter(|(g, _)| self.card_taken(*g).is_none()) {
                 let snap = self.snapshot();
@@ -1523,7 +1523,7 @@ impl Home {
 
     /// Whether the studio has nothing to make: no clip running, none runnable in the queue
     pub(super) fn video_idle(&self) -> bool {
-        call_for(&self.target("video"), "POST", "/rpc/status", Some(&json!({})), 4).ok().map(|v| v.get("result").cloned().unwrap_or(v))
+        call_for(&self.target("video"), "POST", "/internal_api/studio/status", Some(&json!({})), 4).ok().map(|v| v.get("result").cloned().unwrap_or(v))
             .is_some_and(|st| st["idle"] == true && st["queue_items"].as_array().is_none_or(|a| a.iter().all(|i| i["held"] == true)))
     }
 
@@ -1543,12 +1543,12 @@ impl Home {
             // one on its way up is somebody's request
             return if self.chat_mode().1.is_some() { ChatHold::Held(None) } else { ChatHold::NoModel };
         };
-        let answering = call_for(&Target::Unix(self.chat_socket()), "GET", "/server/requests", None, 3).ok()
+        let answering = call_for(&Target::Unix(self.chat_socket()), "GET", "/internal_api/server/requests", None, 3).ok()
             .map(|v| v["active"].as_array().is_some_and(|a| !a.is_empty()));
         // a pin, rsvp_s or this door's keeps
         let kept_here = self.pinned(&id) || self.holds().get(&id).is_some_and(|h| h.left(now()) > 0.0);
         let kept_by_switcher = if listening(self.o.ports.switch) {
-            call_for(&Target::Tcp(format!("127.0.0.1:{}", self.o.ports.switch)), "GET", "/keep", None, 3).ok()
+            call_for(&Target::Tcp(format!("127.0.0.1:{}", self.o.ports.switch)), "GET", "/internal_api/keep", None, 3).ok()
                 .map(|k| k["kept"][id.as_str()].as_f64().is_some_and(|s| s > 0.0))
         } else {
             Some(false)
@@ -1818,7 +1818,7 @@ impl Host for Sched<'_> {
         self.0.exec(label.to_string(), &[kind.into(), "stop".into(), "--slot".into(), slot.to_string()]).map(|_| ()).map_err(|e| (500, e))
     }
     fn free_video(&self, gpu: usize, for_id: &str) -> Result<(), (u16, String)> {
-        call_for(&self.0.target("video"), "POST", "/engine/unload", Some(&json!({"gpu": gpu})), 30).map_err(|e| (502, format!("the video daemon: {e}")))?;
+        call_for(&self.0.target("video"), "POST", "/internal_api/engine/unload", Some(&json!({"gpu": gpu})), 30).map_err(|e| (502, format!("the video daemon: {e}")))?;
         let (rid, log) = self.0.new_run(format!("video: GPU {gpu}'s idle worker let go, for {for_id}"));
         let _ = std::fs::write(log, "");
         self.0.finish(rid, 0);

@@ -236,12 +236,12 @@ type RefKind = "refImages" | "refVideos" | "refAudios";
 const REF_MAX: Record<RefKind, number> = { refImages: 9, refVideos: 3, refAudios: 3 };
 const REF_ACCEPT: Record<RefKind, string> = { refImages: "image/*", refVideos: "video/*", refAudios: "audio/*" };
 
-/** Files to the studio (POST /api/upload), each kept by the name it answers with */
+/** Files to the studio (POST /internal_api/upload), each kept by the name it answers with */
 async function addRefs(kind: RefKind, files: FileList | null): Promise<void> {
   for (const f of Array.from(files ?? [])) {
     if (form[kind].length >= REF_MAX[kind]) break;
     try {
-      const r = await fetch(`api/upload?name=${encodeURIComponent(f.name)}`, { method: "POST", body: f });
+      const r = await fetch(`internal_api/upload?name=${encodeURIComponent(f.name)}`, { method: "POST", body: f });
       const j = (await r.json()) as { ok: boolean; name?: string; error?: string };
       if (!j.ok || !j.name) throw new Error(j.error ?? `HTTP ${r.status}`);
       form[kind] = [...form[kind], j.name];
@@ -323,7 +323,7 @@ async function setControl(key: ControlKey, files: FileList | null): Promise<void
   const f = files?.[0];
   if (!f) return;
   try {
-    const r = await fetch(`api/upload?name=${encodeURIComponent(f.name)}`, { method: "POST", body: f });
+    const r = await fetch(`internal_api/upload?name=${encodeURIComponent(f.name)}`, { method: "POST", body: f });
     const j = (await r.json()) as { ok: boolean; name?: string; error?: string };
     if (!j.ok || !j.name) throw new Error(j.error ?? `HTTP ${r.status}`);
     form[key] = j.name;

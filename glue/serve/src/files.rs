@@ -6,6 +6,10 @@ use std::path::Path;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+/// The most system.files.get sends in one answer (and its default): 16 MiB, 22 MiB as base64 in the envelope. A clip
+/// is read in a loop on offset
+pub const CHUNK: u64 = 16 << 20;
+
 /// A file's name, bytes, sha256 (hex) and mtime (unix seconds)
 pub fn stat(p: &Path) -> Result<Value, String> {
     let meta = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;

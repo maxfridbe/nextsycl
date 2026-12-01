@@ -2,11 +2,15 @@
 //! page that drives it with every option the engine has.
 //!
 //! ```text
-//!   POST /v1/images/generations   OpenAI's body - prompt, n, size, response_format (b64_json | url), background
+//! Every route but the page's and /health is internal (docs/api-standard.md): the front door (and the switcher) call it,
+//! the page reaches it through the door's /open/<id>/. The answers link the pictures by the door's public (deprecated)
+//! /v1/images/files/<f>; this server serves them at /internal_api/files/<f>.
+//!
+//!   POST /internal_api/v1/images/generations   OpenAI's body - prompt, n, size, response_format (b64_json | url), background
 //!                                 (transparent: RGBA) - and ours: steps, seed, sampler, schedule, shift, cfg,
 //!                                 negative_prompt, loras ["name:scale" | {name, scale}], options {NAME: value} (the
 //!                                 engine's own: /api/info lists them)
-//!   POST /v1/images/edits         OpenAI's form (multipart: image / image[] files - the picture to change, then
+//!   POST /internal_api/v1/images/edits         OpenAI's form (multipart: image / image[] files - the picture to change, then
 //!                                 references -, prompt, the fields above) or JSON with `images`: [base64 or data
 //!                                 URLs]; the instructions name the pictures ("the hat from picture 2"); the size
 //!                                 follows the last picture's aspect unless one is given; strength (0.05 to 1,
@@ -19,23 +23,24 @@
 //!                                 tiles (a single page's tiles too; default true), figures (read the text inside
 //!                                 the pictures it marks; default true), max_tokens, temperature, ngram (0: no
 //!                                 repetition rule) -> text (the model's markup kept), tokens, seconds; the text
-//!                                 so far is in /api/progress while it is written
-//!   POST /v1/images/vectorize, POST /internal_api/svg   a vectorizer's drawing (StarVector, Unlimited-SVG): {image, max_tokens,
+//!                                 so far is in /internal_api/progress while it is written
+//!   POST /internal_api/images/vectorize, POST /internal_api/svg   a vectorizer's drawing (StarVector, Unlimited-SVG): {image, max_tokens,
 //!                                 max_length, temperature, seed, render, render_size} -> the SVG (closed, checked as XML: valid,
 //!                                 parse_error; render: true adds png, the SVG drawn here), tokens, seconds; the SVG so far is in
-//!                                 /api/progress while it is written
-//!   POST /v1/chat/completions     OpenAI's chat, for a vectorizer: the picture an image_url part of the last user
-//!                                 message (a data: URL), the SVG the assistant's content; stream (SSE), temperature,
-//!                                 max_tokens (max_completion_tokens), seed
-//!   POST /v1/images/remove-background  {image, model, mask, post_process_mask, response_format}: the picture's
+//!                                 /internal_api/progress while it is written
+//!   POST /internal_api/v1/chat/completions  OpenAI's chat, for a vectorizer (the front door's /v1/chat/completions for
+//!                                 such a model, forwarded): the picture an image_url part of the last user message (a
+//!                                 data: URL), the SVG the assistant's content; stream (SSE), temperature, max_tokens
+//!                                 (max_completion_tokens), seed
+//!   POST /internal_api/images/remove-background  {image, model, mask, post_process_mask, response_format}: the picture's
 //!                                 background removed by a remover (BiRefNet, IS-Net) - the RGBA PNG (its own colours,
 //!                                 the mask as straight alpha) and with mask the 8-bit grey mask, linked or as base64
-//!   GET  /v1/images/files/<f>     a picture made here (saved in the output directory)
-//!   GET  /v1/models, /health
-//!   GET  /api/info                the model, its defaults, samplers, schedules, the LoRAs it can take
-//!   GET  /api/progress            the request running: its picture, step, seconds; requests waiting
-//!   GET  /api/history             the pictures made since the server started, newest first
-//!   GET  /api/gpu                 the card: VRAM, power, temperatures
+//!   GET  /internal_api/files/<f>  a picture made here (saved in the output directory)
+//!   GET  /internal_api/v1/models, /health
+//!   GET  /internal_api/info                the model, its defaults, samplers, schedules, the LoRAs it can take
+//!   GET  /internal_api/progress            the request running: its picture, step, seconds; requests waiting
+//!   GET  /internal_api/history             the pictures made since the server started, newest first
+//!   GET  /internal_api/gpu                 the card: VRAM, power, temperatures
 //!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, wfe/ocr for a model that reads, wfe/svg for one that writes SVG, built into
 //!                                 dist/wfe - TSX on snabbdom, H3's scheme; the page's CSS inlined at __CSS__ as H3's
 //!                                 server does)
@@ -290,25 +295,25 @@ impl ImageServer {
             }
             ("GET", "/") | ("GET", "/index.html") if self.wfe.is_some() => self.page(&mut s, &cors),
             ("GET", p) if self.wfe.is_some() && (p.starts_with("/ui/") || p.starts_with("/static/")) => self.asset(&mut s, p, &cors),
-            ("GET", "/api/gpu") => http::respond_with(&mut s, 200, &self.gpu_json(), &cors),
+            ("GET", "/internal_api/gpu") => http::respond_with(&mut s, 200, &self.gpu_json(), &cors),
             ("GET", "/health") => {
                 let loaded = self.engine.try_lock().map(|e| e.is_some()).unwrap_or(true);
                 http::respond_with(&mut s, if loaded { 200 } else { 503 }, &json!({"status": if loaded { "ok" } else { "loading" }}), &cors)
             }
-            ("GET", "/v1/models") | ("GET", "/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
+            ("GET", "/internal_api/v1/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
                 {"id": self.model, "object": "model", "owned_by": "nextsycl", "created": 0}]}), &cors),
-            ("GET", "/api/info") => {
+            ("GET", "/internal_api/info") => {
                 let mut info = self.info();
                 crate::idle::stamp(&mut info, self.loaded_at, self.idle);
                 http::respond_with(&mut s, 200, &info, &cors)
             }
-            ("GET", "/api/progress") => {
+            ("GET", "/internal_api/progress") => {
                 let mut p = self.progress.lock().unwrap().clone();
                 p["waiting"] = json!(self.waiting.load(Ordering::Relaxed));
                 p["request_id"] = json!(self.cancel.current());
                 http::respond_with(&mut s, 200, &p, &cors)
             }
-            ("GET", "/api/history") => {
+            ("GET", "/internal_api/history") => {
                 // files deleted since (system.files.delete) drop out
                 let mut h = self.history.lock().unwrap();
                 if let Some(d) = &self.out_dir {
@@ -316,15 +321,15 @@ impl ImageServer {
                 }
                 http::respond_with(&mut s, 200, &json!({"data": h.iter().collect::<Vec<_>>()}), &cors)
             }
-            ("POST", "/api/cancel") => {
+            ("POST", "/internal_api/cancel") => {
                 // {"id"}: that request only (the front door's job), running or waiting; none: the one running
                 let busy = self.progress.lock().unwrap()["busy"] == true;
                 let id = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v["id"].as_str().map(str::to_string));
                 let running = self.cancel.request(id.as_deref(), busy);
                 http::respond_with(&mut s, 200, &json!({"cancelled": running, "id": id}), &cors)
             }
-            ("GET", p) if p.starts_with("/v1/images/files/") => self.file(&mut s, &p["/v1/images/files/".len()..], &cors),
-            ("POST", "/v1/images/generations") | ("POST", "/images/generations") => {
+            ("GET", p) if p.starts_with("/internal_api/files/") => self.file(&mut s, &p["/internal_api/files/".len()..], &cors),
+            ("POST", "/internal_api/v1/images/generations") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
@@ -345,7 +350,7 @@ impl ImageServer {
                     Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
                 }
             }
-            ("POST", "/v1/images/vectorize") | ("POST", "/internal_api/svg") => {
+            ("POST", "/internal_api/images/vectorize") | ("POST", "/internal_api/svg") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
@@ -355,7 +360,7 @@ impl ImageServer {
                     Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
                 }
             }
-            ("POST", "/v1/images/remove-background") => {
+            ("POST", "/internal_api/images/remove-background") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
@@ -366,19 +371,19 @@ impl ImageServer {
                     Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
                 }
             }
-            ("POST", "/v1/images/upscale") | ("POST", "/v1/videos/upscale") => {
+            ("POST", "/internal_api/images/upscale") | ("POST", "/internal_api/videos/upscale") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
                 };
                 let base = req.host.as_deref().map(|h| format!("http://{h}")).unwrap_or_default();
-                let r = if req.path == "/v1/images/upscale" { self.upscale(&body, &base) } else { self.upscale_video(&body, &base) };
+                let r = if req.path == "/internal_api/images/upscale" { self.upscale(&body, &base) } else { self.upscale_video(&body, &base) };
                 match r {
                     Ok(v) => http::respond_with(&mut s, 200, &v, &cors),
                     Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
                 }
             }
-            ("POST", "/v1/videos/depth") => {
+            ("POST", "/internal_api/videos/depth") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
@@ -398,14 +403,14 @@ impl ImageServer {
                     Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
                 }
             }
-            ("POST", "/v1/chat/completions") => {
+            ("POST", "/internal_api/v1/chat/completions") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
                 };
                 self.chat_svg(&mut s, &body, &cors)
             }
-            ("POST", "/v1/images/edits") | ("POST", "/images/edits") => {
+            ("POST", "/internal_api/v1/images/edits") => {
                 let base = req.host.as_deref().map(|h| format!("http://{h}")).unwrap_or_default();
                 let r = edit_body(&req).map_err(|m| (400u16, m)).and_then(|(body, pics)| self.generate(&body, &base, pics));
                 match r {
@@ -619,7 +624,7 @@ impl ImageServer {
                   "prompt_seconds": out.prompt_seconds, "read_tok_s": read_tok_s, "write_seconds": out.seconds, "tok_s": tok_s, "seconds": seconds, "wh": wh}))
     }
 
-    /// POST /v1/images/vectorize (and POST /internal_api/svg, the same): {image (base64 / data URL), max_length, max_tokens, beams,
+    /// POST /internal_api/images/vectorize (and POST /internal_api/svg, the same): {image (base64 / data URL), max_length, max_tokens, beams,
     /// sample, top_p, temperature, repetition_penalty, seed} - the picture written as SVG by a vectorizer (StarVector,
     /// Unlimited-SVG); the SVG so far and its tokens are in /api/progress while it is written; the answer says whether the
     /// SVG parses as XML (valid, parse_error)
@@ -909,7 +914,7 @@ impl ImageServer {
         }
     }
 
-    /// POST /v1/images/upscale: {image (base64 / data URL), variant, scale, noise, tile, response_format} (POST /v1/images/vectorize: see `vectorize`)
+    /// POST /internal_api/images/upscale: {image (base64 / data URL), variant, scale, noise, tile, response_format} (POST /internal_api/images/vectorize: see `vectorize`)
     fn upscale(&self, b: &Value, base: &str) -> Result<Value, (u16, String)> {
         let bad = |m: String| (400u16, m);
         let raw = b["image"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("image: the picture (base64 or a data: URL) is required".into()))?;

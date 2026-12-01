@@ -8,10 +8,10 @@ async function getJSON<T>(path: string): Promise<T> {
 }
 
 export const api = {
-  info: () => getJSON<Info>("api/info"),
-  progress: () => getJSON<Progress>("api/progress"),
-  gpu: () => getJSON<Gpu>("api/gpu"),
-  history: async () => (await getJSON<{ data: Reading[] }>("api/history")).data.filter((x) => x.kind === "ocr"),
+  info: () => getJSON<Info>("internal_api/info"),
+  progress: () => getJSON<Progress>("internal_api/progress"),
+  gpu: () => getJSON<Gpu>("internal_api/gpu"),
+  history: async () => (await getJSON<{ data: Reading[] }>("internal_api/history")).data.filter((x) => x.kind === "ocr"),
 
   /** A reading: the pages as data URLs; an error carries the server's message. */
   async ocr(body: Record<string, unknown>): Promise<Reading> {

@@ -181,7 +181,7 @@ export async function generate(): Promise<void> {
   render();
 }
 
-/* -- Describe: a picture to the prompt that would draw it (the front door's image.describe, through api/describe) ----- */
+/* -- Describe: a picture to the prompt that would draw it (the front door's image.describe, through internal_api/describe) ----- */
 
 /** The describers the front door offers; a server run alone has no such route, and the panel says so. */
 export async function loadDescribers(): Promise<void> {

@@ -8,16 +8,16 @@ async function getJSON<T>(path: string): Promise<T> {
 }
 
 export const api = {
-  info: () => getJSON<Info>("api/info"),
-  progress: () => getJSON<Progress>("api/progress"),
-  gpu: () => getJSON<Gpu>("api/gpu"),
-  history: async () => (await getJSON<{ data: Song[] }>("api/history")).data.map((s) => ({ ...s, url: here(s.url) })),
-  cancel: async () => { await fetch("api/cancel", { method: "POST" }); },
-  voices: async () => (await getJSON<{ data: SavedVoice[] }>("api/voices")).data,
+  info: () => getJSON<Info>("internal_api/info"),
+  progress: () => getJSON<Progress>("internal_api/progress"),
+  gpu: () => getJSON<Gpu>("internal_api/gpu"),
+  history: async () => (await getJSON<{ data: Song[] }>("internal_api/history")).data.map((s) => ({ ...s, url: here(s.url) })),
+  cancel: async () => { await fetch("internal_api/cancel", { method: "POST" }); },
+  voices: async () => (await getJSON<{ data: SavedVoice[] }>("internal_api/voices")).data,
 
   /** Save a voice: a recording (sample, a data: URL) or a file made here; an error carries the server's message. */
   async addVoice(body: Record<string, unknown>): Promise<SavedVoice> {
-    const r = await fetch("api/voices/add", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await fetch("internal_api/voices/add", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const j = (await r.json()) as SavedVoice & { error?: { message: string } };
     if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
     return j;
@@ -25,7 +25,7 @@ export const api = {
   /** The front door's enrolments (through /open/<id>/ only: none when the page is the server's own) */
   async enrollState(): Promise<EnrollState | null> {
     try {
-      const r = await fetch("api/voices/enroll");
+      const r = await fetch("internal_api/voices/enroll");
       return r.ok ? ((await r.json()) as EnrollState) : null;
     } catch {
       return null;
@@ -33,20 +33,20 @@ export const api = {
   },
   /** Enroll a saved voice (a front-door job that waits for a card); an error carries the door's message. */
   async enroll(name: string, model?: string): Promise<EnrollJob> {
-    const r = await fetch("api/voices/enroll", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, model }) });
+    const r = await fetch("internal_api/voices/enroll", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, model }) });
     const j = (await r.json()) as EnrollJob & { error?: { message: string } | string };
     if (!r.ok) throw new Error(typeof j.error === "string" ? j.error : j.error?.message ?? `HTTP ${r.status}`);
     return j;
   },
   async removeVoice(name: string): Promise<void> {
-    const r = await fetch("api/voices/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }) });
+    const r = await fetch("internal_api/voices/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }) });
     if (!r.ok) throw new Error(((await r.json()) as { error?: { message: string } }).error?.message ?? `HTTP ${r.status}`);
   },
 
   /** The speech endpoint (the reference server's), its answer as JSON with the song's link; an error carries the
    *  server's message. */
   async generate(body: Record<string, unknown>): Promise<GenAnswer> {
-    const r = await fetch("v1/audio/speech", {
+    const r = await fetch("internal_api/v1/audio/speech", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -90,7 +90,7 @@ export class Player {
 /** The speech endpoint as server-sent events: each piece of sound to `piece` as it comes, then the answer (the
  *  file's link and the numbers); an error carries the server's message. */
 export async function generateStreamed(body: Record<string, unknown>, piece: (b64: string) => void): Promise<GenAnswer> {
-  const r = await fetch("v1/audio/speech", {
+  const r = await fetch("internal_api/v1/audio/speech", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ...body, response_format: "wav", stream_format: "sse" }),
@@ -122,12 +122,17 @@ export async function generateStreamed(body: Record<string, unknown>, piece: (b6
   }
 }
 
-/** A link the server gave, made relative to the page (which may be served under the front door's /open/<id>/, where
- *  the server's own absolute links would name the door's token-protected /v1/): a data: or blob: URL as it is, an
- *  http(s) one by its path, and no leading "/" */
+/** A link the server gave, made relative to the page (which may be served under the front door's /open/<id>/): a
+ *  data: or blob: URL as it is; a file link (the door's public /v1/<kind>/files/<f>, or /v1/audio/voices/<v>) as
+ *  this server serves it to its page, internal_api/files/<f> (internal_api/voices/<v>); anything else by its path,
+ *  without the leading "/" */
 export function here(u: string): string {
   if (/^(data|blob):/.test(u)) return u;
   const p = /^https?:\/\//.test(u) ? new URL(u).pathname : u;
+  const f = /^\/?v1\/[^/]+\/files\/(.+)$/.exec(p);
+  if (f) return `internal_api/files/${f[1]}`;
+  const v = /^\/?v1\/audio\/voices\/(.+)$/.exec(p);
+  if (v) return `internal_api/voices/${v[1]}`;
   return p.replace(/^\//, "");
 }
 

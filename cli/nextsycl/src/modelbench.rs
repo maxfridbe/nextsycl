@@ -43,16 +43,16 @@ fn standard(entry: &Value) -> Result<Std, String> {
         "image" if arch.contains("ocr") || arch.contains("esrgan") || arch == "waifu2x" || arch == "seedvr2" || arch == "flashvsr" || arch == "starvector" || arch == "olmocr2" => {
             Err(format!("{arch} takes a picture in: no standard request for it yet"))
         }
-        "image" => Ok(Std { path: "/v1/images/generations", body: json!({"prompt": "a red fox sitting in fresh snow at dawn, photograph", "size": "512x512", "n": 1}), unit: "images", units: 1.0 }),
+        "image" => Ok(Std { path: "/internal_api/v1/images/generations", body: json!({"prompt": "a red fox sitting in fresh snow at dawn, photograph", "size": "512x512", "n": 1}), unit: "images", units: 1.0 }),
         "audio" if arch == "whisper" => Err("a recogniser takes a recording in: no standard request for it yet".into()),
         "audio" if entry["speech"].is_array() => Ok(Std {
-            path: "/v1/audio/speech",
+            path: "/internal_api/v1/audio/speech",
             body: json!({"input": "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs.", "response_format": "wav"}),
             unit: "clips",
             units: 1.0,
         }),
         // (a song is the speech route: input the lyrics, instructions the music)
-        "audio" => Ok(Std { path: "/v1/audio/speech", body: json!({"input": "[instrumental]", "instructions": "a calm piano melody", "seconds": 15}), unit: "songs", units: 1.0 }),
+        "audio" => Ok(Std { path: "/internal_api/v1/audio/speech", body: json!({"input": "[instrumental]", "instructions": "a calm piano melody", "seconds": 15}), unit: "songs", units: 1.0 }),
         "llm" => Ok(Std {
             path: "/v1/chat/completions",
             body: json!({"messages": [{"role": "user", "content": "Write two sentences about the sea."}], "max_tokens": 96, "stream": false}),
@@ -105,7 +105,7 @@ fn start(exe: &str, entry: &Value, gpu: usize, slot: usize) -> Result<Copy, Stri
         let up = if kind == "llm" {
             call_for(&Target::Tcp(format!("127.0.0.1:{port}")), "GET", "/v1/models", None, 3).is_ok()
         } else {
-            call_for(&Target::Tcp(format!("127.0.0.1:{port}")), "GET", "/api/info", None, 3).ok().is_some_and(|i| i["model"] == id && i["loading"] != true)
+            call_for(&Target::Tcp(format!("127.0.0.1:{port}")), "GET", "/internal_api/info", None, 3).ok().is_some_and(|i| i["model"] == id && i["loading"] != true)
         };
         if up {
             return Ok(Copy { kind, slot, port });
@@ -361,9 +361,9 @@ mod tests {
     #[test]
     fn every_supported_kind_has_a_standard_request_in_one_place() {
         let img = standard(&json!({"kind": "image", "arch": "qwenimage21"})).unwrap();
-        assert_eq!((img.path, img.unit), ("/v1/images/generations", "images"));
+        assert_eq!((img.path, img.unit), ("/internal_api/v1/images/generations", "images"));
         assert!(standard(&json!({"kind": "image", "arch": "paddleocrvl"})).is_err());
-        assert_eq!(standard(&json!({"kind": "audio", "arch": "voxcpm2", "speech": ["clone"]})).unwrap().path, "/v1/audio/speech");
+        assert_eq!(standard(&json!({"kind": "audio", "arch": "voxcpm2", "speech": ["clone"]})).unwrap().path, "/internal_api/v1/audio/speech");
         assert_eq!(standard(&json!({"kind": "audio", "arch": "acestep"})).unwrap().unit, "songs");
         assert!(standard(&json!({"kind": "audio", "arch": "whisper"})).is_err());
         assert_eq!(standard(&json!({"kind": "llm", "arch": "qwen35"})).unwrap().path, "/v1/chat/completions");

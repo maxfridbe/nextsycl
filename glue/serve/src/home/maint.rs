@@ -24,8 +24,7 @@ pub(super) fn starts_work(method: &str) -> bool {
 
 /// The OpenAI routes that start work
 fn openai_starts_work(method: &str, path: &str) -> bool {
-    (method == "GET" && path == "/v1/realtime") || method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/images/generations" | "/v1/images/edits" | "/v1/audio/speech" | "/v1/audio/transcriptions" | "/v1/model3d/generate" | "/v1/model3d/rig"
-                                       | "/v1/images/upscale" | "/v1/videos/upscale" | "/v1/images/vectorize" | "/v1/images/remove-background")
+    (method == "GET" && path == "/v1/realtime") || method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/images/generations" | "/v1/images/edits" | "/v1/audio/speech" | "/v1/audio/transcriptions")
 }
 
 impl Home {
@@ -121,7 +120,7 @@ impl Home {
             return Value::Null;
         }
         let t = self.target("video");
-        match call_for(&t, "POST", "/rpc/queue.pause", Some(&json!({"by": by})), 30) {
+        match call_for(&t, "POST", "/internal_api/studio/queue.pause", Some(&json!({"by": by})), 30) {
             Ok(v) if v["ok"] != false => json!({"by": by}),
             Ok(v) => {
                 eprintln!("maintenance: the video queue not paused: {}", v["error"]["message"]);
@@ -142,15 +141,15 @@ impl Home {
         }
         let t = self.target("video");
         if let Some(by) = r["by"].as_str() {
-            let _ = call_for(&t, "POST", "/rpc/queue.resume", Some(&json!({"by": by})), 30);
+            let _ = call_for(&t, "POST", "/internal_api/studio/queue.resume", Some(&json!({"by": by})), 30);
             return;
         }
-        let _ = call_for(&t, "POST", "/rpc/queue.resume", Some(&json!({})), 30);
+        let _ = call_for(&t, "POST", "/internal_api/studio/queue.resume", Some(&json!({})), 30);
         for p in r["projects"].as_array().into_iter().flatten() {
-            let _ = call_for(&t, "POST", "/rpc/queue.pause", Some(&json!({"project": p})), 30);
+            let _ = call_for(&t, "POST", "/internal_api/studio/queue.pause", Some(&json!({"project": p})), 30);
         }
         for b in r["batches"].as_array().into_iter().flatten() {
-            let _ = call_for(&t, "POST", "/rpc/queue.pause", Some(&json!({"batch": b})), 30);
+            let _ = call_for(&t, "POST", "/internal_api/studio/queue.pause", Some(&json!({"batch": b})), 30);
         }
     }
 

@@ -198,7 +198,7 @@ pub fn start(cfg: &Config, raw: &[String]) -> Result<(), String> {
 pub fn stop(cfg: &Config) -> Result<(), String> {
     let ce = Ce::new(cfg)?;
     if ce.running(&engine()) {
-        let _ = client::post("/engine/shutdown", None);
+        let _ = client::post("/internal_api/engine/shutdown", None);
         let t0 = Instant::now();
         while ce.running(&engine()) && t0.elapsed() < Duration::from_secs(150) {
             std::thread::sleep(Duration::from_millis(500));
@@ -219,7 +219,7 @@ pub fn gpus(cfg: &Config, raw: &[String]) -> Result<(), String> {
     if raw.iter().any(|a| a == "--json") {
         return super::gpus(raw); // in the container (the daemon asks it so)
     }
-    let list = match client::get("/engine/gpus") {
+    let list = match client::get("/internal_api/engine/gpus") {
         Ok(v) => v,
         Err(_) => {
             let ce = Ce::new(cfg)?;

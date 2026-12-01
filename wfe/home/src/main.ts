@@ -1,4 +1,4 @@
-/** Boot, the state, the actions: poll /api/state, keep the tree in sync (H3's scheme). */
+/** Boot, the state, the actions: poll /internal_api/state, keep the tree in sync (H3's scheme). */
 import { init } from "../../vendor/snabbdom/init.js";
 import { attributesModule } from "../../vendor/snabbdom/modules/attributes.js";
 import { classModule } from "../../vendor/snabbdom/modules/class.js";
@@ -86,7 +86,7 @@ function settle(): void {
 
 async function poll(): Promise<void> {
   try {
-    const r = await fetch("/api/state");
+    const r = await fetch("/internal_api/state");
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     ui.state = (await r.json()) as State;
     ui.error = null;
@@ -103,7 +103,7 @@ async function poll(): Promise<void> {
 
 export async function loadSpec(): Promise<void> {
   try {
-    const r = await fetch("/api/spec");
+    const r = await fetch("/internal_api/spec");
     ui.spec = (await r.json()) as Spec;
   } catch (e) {
     ui.error = String(e);
@@ -132,7 +132,7 @@ export async function act(what: string, model: string, extra: Record<string, unk
   ui.pending[model] = { what, since: Date.now() };
   render();
   try {
-    const r = await fetch("/api/action", {
+    const r = await fetch("/internal_api/action", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ do: what, model, ...extra }),
     });
     const j = (await r.json()) as { error?: string };
@@ -155,7 +155,7 @@ export async function act(what: string, model: string, extra: Record<string, unk
 /** A drive action (measure, move, move_cancel): answered at once, its progress in the state's drives */
 export async function driveAct(body: Record<string, unknown>): Promise<void> {
   try {
-    const r = await fetch("/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const j = (await r.json()) as { error?: string };
     if (!r.ok) ui.error = j.error ?? `HTTP ${r.status}`;
   } catch (e) {
@@ -168,7 +168,7 @@ export async function driveAct(body: Record<string, unknown>): Promise<void> {
 /** NS_AUTO_PULL from the page's checkbox: a request for a model not downloaded fetches it (no restart needed) */
 export async function autoPull(on: boolean): Promise<void> {
   try {
-    const r = await fetch("/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ do: "auto_pull", on }) });
+    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ do: "auto_pull", on }) });
     const j = (await r.json()) as { error?: string };
     if (!r.ok) ui.error = j.error ?? `HTTP ${r.status}`;
   } catch (e) {
@@ -192,7 +192,7 @@ export async function maintenance(on: boolean): Promise<void> {
     return;
   }
   try {
-    const r = await fetch("/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const j = (await r.json()) as { error?: string };
     if (!r.ok) ui.error = j.error ?? `HTTP ${r.status}`;
   } catch (e) {
@@ -206,7 +206,7 @@ export type Tab = "status" | "api" | "config" | "describe";
 
 export async function loadConfig(): Promise<void> {
   try {
-    ui.config = (await (await fetch("/api/config")).json()) as Config;
+    ui.config = (await (await fetch("/internal_api/config")).json()) as Config;
   } catch (e) {
     ui.error = String(e);
   }
@@ -218,7 +218,7 @@ export async function saveConfig(raw: boolean): Promise<void> {
   const body = raw ? { do: "config", text: ui.raw ?? "" }
     : { do: "config", set: Object.fromEntries(Object.entries(ui.edits).map(([k, v]) => [k, v.trim() === "" ? null : v])) };
   try {
-    const r = await fetch("/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const j = (await r.json()) as ConfigSaved & { error?: string };
     if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
     ui.saved = j;
@@ -235,7 +235,7 @@ export async function restartService(service: string): Promise<void> {
   ui.restarting[service] = true;
   render();
   try {
-    const r = await fetch("/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ do: "restart", service }) });
+    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ do: "restart", service }) });
     const j = (await r.json()) as { error?: string };
     if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
     if (ui.saved) ui.saved.restart = ui.saved.restart.filter((x) => x !== service);

@@ -61,7 +61,7 @@ fn run(prompt: &str, new: u64) -> Result<(Option<f64>, Value), String> {
         }
     }
     // the request just ended is the newest the server remembers
-    let rec = get("/server/requests")?["done"][0].clone();
+    let rec = get("/internal_api/server/requests")?["done"][0].clone();
     Ok((first, rec))
 }
 
@@ -102,7 +102,7 @@ pub fn bench(raw: &[String]) -> Result<(), String> {
     let sizes = list("--sizes", "20,2185,8000,40000");
     let parallel = list("--parallel", "1,2,4");
     let new: u64 = opt("--new").and_then(|v| v.parse().ok()).unwrap_or(256);
-    let st = get("/server/status")?;
+    let st = get("/internal_api/server/status")?;
     let ctx = st["context"].as_u64().unwrap_or(0) as usize;
     let date = std::process::Command::new("date").arg("+%Y-%m-%d").output().ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
@@ -116,7 +116,7 @@ pub fn bench(raw: &[String]) -> Result<(), String> {
     };
 
     // the document's characters a token, from one read of it (the cache cleared before)
-    let _ = post("/server/cache/clear", None)?;
+    let _ = post("/internal_api/server/cache/clear", None)?;
     eprintln!("[bench: the document once, for its token count]");
     let (_, rec) = run(&fresh(LONG), 1)?;
     let cpt = LONG.len() as f64 / rec["prompt_tokens"].as_f64().unwrap_or(2185.0).max(1.0);
@@ -127,7 +127,7 @@ pub fn bench(raw: &[String]) -> Result<(), String> {
             rows.push(format!("| {n} | - | - | - | - | - | - | - | skipped: the context is {ctx} |"));
             continue;
         }
-        let _ = post("/server/cache/clear", None)?;
+        let _ = post("/internal_api/server/cache/clear", None)?;
         let p = fresh(&prompt(n, cpt));
         eprintln!("[bench: about {n} tokens]");
         let (ttft, r) = run(&p, new)?;
@@ -141,7 +141,7 @@ pub fn bench(raw: &[String]) -> Result<(), String> {
 
     let mut prow = Vec::new();
     for &k in &parallel {
-        let _ = post("/server/cache/clear", None)?;
+        let _ = post("/internal_api/server/cache/clear", None)?;
         let ps: Vec<String> = (0..k).map(|_| fresh(SHORT)).collect();
         eprintln!("[bench: {k} at once]");
         let t0 = Instant::now();
@@ -156,7 +156,7 @@ pub fn bench(raw: &[String]) -> Result<(), String> {
         let ok: Vec<&Done> = res.iter().filter_map(|r| r.as_ref().ok()).collect();
         // each client's own record is not the newest when others ended after it: count its tokens from the ones
         // the server holds for this round
-        let done = get("/server/requests")?["done"].as_array().cloned().unwrap_or_default();
+        let done = get("/internal_api/server/requests")?["done"].as_array().cloned().unwrap_or_default();
         let round: Vec<&Value> = done.iter().take(k).collect();
         let tokens: f64 = round.iter().filter_map(|r| r["generated"].as_f64()).sum();
         let energy: f64 = round.iter().filter_map(|r| r["energy_j"].as_f64()).sum();
@@ -231,7 +231,7 @@ fn needle(raw: &[String]) -> Result<(), String> {
     let list = |k: &str, d: &str| -> Vec<usize> { opt(k).unwrap_or_else(|| d.into()).split(',').filter_map(|x| x.trim().parse().ok()).collect() };
     let sizes = list("--sizes", "32768,131072,250000");
     let depths = list("--depths", "10,50,90");
-    let st = get("/server/status")?;
+    let st = get("/internal_api/server/status")?;
     let ctx = st["context"].as_u64().unwrap_or(0) as usize;
     let date = std::process::Command::new("date").arg("+%Y-%m-%d").output().ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
@@ -280,7 +280,7 @@ fn needle(raw: &[String]) -> Result<(), String> {
                                   Answer with the passphrase only.");
             eprintln!("[needle: about {n} tokens, at {dp}%]");
             let answer = ask(&prompt, 96)?;
-            let rec = get("/server/requests")?["done"][0].clone();
+            let rec = get("/internal_api/server/requests")?["done"][0].clone();
             let found = answer.contains(&pass);
             writeln!(jl, "{}", json!({"target": n, "depth": dp, "passphrase": pass, "found": found, "answer": answer, "record": rec}))
                 .map_err(|e| e.to_string())?;

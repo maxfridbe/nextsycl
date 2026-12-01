@@ -159,7 +159,7 @@ fn start(tag: &str) -> Stack {
     let (d2, t2) = (door.clone(), told.clone());
     let door_addr = serve(move |path, _| {
         let d = d2.lock().unwrap();
-        if path == "/chat/held" { json!({"held": d["held"]}).to_string() } else { json!({"blocked": d["blocked"], "host_free_mb": d["host_free_mb"]}).to_string() }
+        if path == "/internal_api/chat/held" { json!({"held": d["held"]}).to_string() } else { json!({"blocked": d["blocked"], "host_free_mb": d["host_free_mb"]}).to_string() }
     });
     let switcher = serve(move |_, body| {
         if let Some(m) = serde_json::from_str::<Value>(body).ok().and_then(|v| v["mode"].as_str().map(str::to_string)) {
@@ -171,7 +171,7 @@ fn start(tag: &str) -> Stack {
     cmd.arg0(&worker).args(["video", "daemon", "--model", "fake", "--engine", "fake-ref2va", "--gpu", "0", "--gpu", "1", "--idle", "0"]).arg("--socket").arg(dir.join("d.sock"))
         .envs(env.iter().cloned()).stdout(Stdio::null()).stderr(Stdio::null());
     // as on the box: GPU 1 shared with chat, so a clip goes to GPU 0 first
-    cmd.args(["--shared-gpu", "1", "--llm-switcher", &format!("http://{switcher}/rpc/llm.mode"), "--door", &door_addr]);
+    cmd.args(["--shared-gpu", "1", "--llm-switcher", &format!("http://{switcher}/internal_api/studio/llm.mode"), "--door", &door_addr]);
     let daemon = cmd.spawn().unwrap();
     let t0 = Instant::now();
     while !dir.join("d.sock").exists() {
@@ -190,7 +190,7 @@ fn start(tag: &str) -> Stack {
 
 impl Stack {
     fn rpc(&self, method: &str, body: Value) -> Value {
-        post(&self.addr, &format!("/rpc/{method}"), &body)
+        post(&self.addr, &format!("/internal_api/studio/{method}"), &body)
     }
     fn gen(&self, label: &str, more: Value) -> Value {
         let mut b = json!({"prompt": format!("{label} prompt"), "label": label, "steps": 2, "seconds": 1});
@@ -257,7 +257,7 @@ fn the_studio_answers_over_https_too() {
     let page = get("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(page.starts_with("HTTP/1.1 200") && page.ends_with("<html></html>"), "{page}");
     assert!(get("GET /cert.pem HTTP/1.1\r\nHost: x\r\n\r\n").ends_with(&cert));
-    let st = get("POST /rpc/status HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+    let st = get("POST /internal_api/studio/status HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
     let v: Value = serde_json::from_str(st.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!((v["ok"].clone(), v["result"]["slots_free"].clone()), (json!(true), json!(2)), "{v}");
 }
@@ -322,7 +322,7 @@ fn two_clips_run_at_once_each_with_its_own_status_and_the_third_waits() {
     let rec = s.rpc("jobs.get", json!({"name": aname}))["result"].clone();
     assert_eq!((rec["job"]["label"].clone(), rec["energy_wh"].as_f64()), (json!("A"), Some(0.0)), "{rec}");
     let done = s.rpc("status", json!({"label": "A"}))["result"].clone();
-    assert_eq!((done["done"].clone(), done["file"].clone()), (json!(true), json!(format!("/out/{aname}.mp4"))), "{done}");
+    assert_eq!((done["done"].clone(), done["file"].clone()), (json!(true), json!(format!("/internal_api/out/{aname}.mp4"))), "{done}");
     assert_eq!(s.status()["job"]["label"], "C", "the first running is C now");
 }
 

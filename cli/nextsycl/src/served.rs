@@ -137,8 +137,8 @@ impl Served {
     /// `ps`: the model, what is running and how many wait
     pub fn ps(&self, cfg: &Config, args: &[String]) -> Result<(), String> {
         let t = self.addr(cfg, args)?;
-        let info = call_for(&t, "GET", "/api/info", None, 10)?;
-        let p = call_for(&t, "GET", "/api/progress", None, 10)?;
+        let info = call_for(&t, "GET", "/internal_api/info", None, 10)?;
+        let p = call_for(&t, "GET", "/internal_api/progress", None, 10)?;
         let loras: Vec<String> = info["loras"].as_array().into_iter().flatten().filter(|l| !l["loaded"].is_null())
             .map(|l| format!("{}:{}", l["id"].as_str().unwrap_or("?"), l["loaded"])).collect();
         println!("{} ({}) on {t}{}{}", info["model"].as_str().unwrap_or("?"), info["arch"].as_str().unwrap_or("loading"),
@@ -161,7 +161,7 @@ impl Served {
             let t0 = Instant::now();
             let mut said = false;
             let (mut last, mut moved) = (serde_json::Value::Null, Instant::now());
-            while let Ok(p) = call_for(&t, "GET", "/api/progress", None, 10) {
+            while let Ok(p) = call_for(&t, "GET", "/internal_api/progress", None, 10) {
                 if p["busy"] != true && p["waiting"].as_u64().unwrap_or(0) == 0 {
                     break;
                 }

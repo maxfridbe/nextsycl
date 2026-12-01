@@ -1,8 +1,12 @@
 //! The audio server: the reference server's speech endpoint (SGLang-Omni's, which MiniMax Music 3 ships with) over one
 //! audio engine (`nextsycl_audio::AudioEngine`), and with `wfe` a web page that drives it with every option it has.
 //!
+//! Every route but the page's and /health is internal (docs/api-standard.md): the front door calls it, the page reaches
+//! it through the door's /open/<id>/. The answers link files by the door's public (deprecated) /v1/audio/files/<f>;
+//! this server serves them at /internal_api/files/<f>.
+//!
 //! ```text
-//!   POST /v1/audio/speech         a song: {input: the lyrics, instructions: the description, seed, max_new_tokens
+//!   POST /internal_api/v1/audio/speech a song: {input: the lyrics, instructions: the description, seed, max_new_tokens
 //!                                 (frames, 25 a second) | seconds, response_format: wav (the file) | url (JSON with its
 //!                                 link)} and ours: steps, cfg, options {NAME: value} (the engine's own: /api/info);
 //!                                 speech: {input: the text, voice, language, instructions (its style; a designed
@@ -19,24 +23,24 @@
 //!                                 seconds between, 0.3), stream_format: sse - speech.audio.delta events (base64
 //!                                 16-bit PCM), then speech.audio.done with the file's link (an engine that does not
 //!                                 stream sends its sound whole at the end)
-//!   POST /v1/audio/transcriptions a recording written down (a recogniser: whisper): {audio (base64 of WAV, MP3, FLAC, Ogg,
+//!   POST /internal_api/v1/audio/transcriptions a recording written down (a recogniser: whisper): {audio (base64 of WAV, MP3, FLAC, Ogg,
 //!                                 M4A, or a data URL), language (a code or a name; none: detected), words (bool, true:
 //!                                 each word timed), translate (into English), prompt (text leading the first window),
 //!                                 options} -> {text, language, duration, segments [{start, end, text}], words [{start,
 //!                                 end, text, probability}], nextsycl: {took, wh}} (JSON only, no multipart form)
-//!   POST /v1/audio/edit           speech editing (an engine that edits: zonos3-mini): {audio (the recording, <= 30 s),
+//!   POST /internal_api/audio/edit speech editing (an engine that edits: zonos3-mini): {audio (the recording, <= 30 s),
 //!                                 original_text, target_text, model?, seed?, language?, options?, response_format
 //!                                 (url, the default: JSON {created, data [{url ...}], regions [{original, edited,
 //!                                 old_words}], nextsycl {took, seconds, seed}} | wav)}
-//!   GET  /v1/audio/files/<f>      a song made here (saved in the output directory; byte ranges for seeking)
-//!   GET  /v1/realtime             a live conversation with a full-duplex speech model (Sophon-Realtime): the request
+//!   GET  /internal_api/files/<f>  a song made here (saved in the output directory; byte ranges for seeking)
+//!   GET  /internal_api/v1/realtime a live conversation with a full-duplex speech model (Sophon-Realtime): the request
 //!                                 upgraded to a WebSocket of OpenAI Realtime's events (crate::realtime)
-//!   POST /api/cancel              stops the request running (between frames or steps)
-//!   GET  /v1/models, /health
-//!   GET  /api/info                the model, its defaults and limits, its options
-//!   GET  /api/progress            the request running: its phase (prompt, tokens, flow, decode), how far, seconds
-//!   GET  /api/history             the songs in the output directory, newest first (their settings from the WAVs)
-//!   GET  /api/gpu                 the card: VRAM, power, temperatures
+//!   POST /internal_api/cancel              stops the request running (between frames or steps)
+//!   GET  /internal_api/v1/models, /health
+//!   GET  /internal_api/info                the model, its defaults and limits, its options
+//!   GET  /internal_api/progress            the request running: its phase (prompt, tokens, flow, decode), how far, seconds
+//!   GET  /internal_api/history             the songs in the output directory, newest first (their settings from the WAVs)
+//!   GET  /internal_api/gpu                 the card: VRAM, power, temperatures
 //!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/audio, built into dist/wfe; H3's scheme)
 //! ```
 //!
@@ -206,17 +210,17 @@ impl AudioServer {
             }
             ("GET", "/") | ("GET", "/index.html") if self.wfe.is_some() => self.page(&mut s, &cors),
             ("GET", p) if self.wfe.is_some() && (p.starts_with("/ui/") || p.starts_with("/static/")) => self.asset(&mut s, p, &cors),
-            ("GET", "/api/gpu") => http::respond_with(&mut s, 200, &self.gpu_json(), &cors),
+            ("GET", "/internal_api/gpu") => http::respond_with(&mut s, 200, &self.gpu_json(), &cors),
             ("GET", "/health") => http::respond_with(&mut s, 200, &json!({"status": "ok"}), &cors),
-            ("GET", "/v1/models") | ("GET", "/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
+            ("GET", "/internal_api/v1/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
                 {"id": self.model, "object": "model", "owned_by": "nextsycl", "created": 0}]}), &cors),
-            ("GET", "/api/info") => {
+            ("GET", "/internal_api/info") => {
                 let mut info = self.info();
                 crate::idle::stamp(&mut info, self.loaded_at, self.idle);
                 http::respond_with(&mut s, 200, &info, &cors)
             }
-            ("GET", "/v1/realtime") | ("GET", "/realtime") if http::is_upgrade(&req.head) => self.realtime(s, &req),
-            ("GET", "/api/progress") => {
+            ("GET", "/internal_api/v1/realtime") if http::is_upgrade(&req.head) => self.realtime(s, &req),
+            ("GET", "/internal_api/progress") => {
                 let mut p = self.progress.lock().unwrap().clone();
                 p["waiting"] = json!(self.waiting.load(Ordering::Relaxed));
                 // a live conversation is running work (the front door neither stops nor counts it idle)
@@ -229,7 +233,7 @@ impl AudioServer {
                 p["request_id"] = json!(self.cancel.current());
                 http::respond_with(&mut s, 200, &p, &cors)
             }
-            ("GET", "/api/history") => {
+            ("GET", "/internal_api/history") => {
                 // files deleted since (system.files.delete) drop out
                 let mut h = self.history.lock().unwrap();
                 if let Some(d) = &self.out_dir {
@@ -237,33 +241,33 @@ impl AudioServer {
                 }
                 http::respond_with(&mut s, 200, &json!({"data": h.iter().collect::<Vec<_>>()}), &cors)
             }
-            ("POST", "/api/cancel") => {
+            ("POST", "/internal_api/cancel") => {
                 // {"id"}: that request only (the front door's job), running or waiting; none: the one running
                 let busy = self.progress.lock().unwrap()["busy"] == true;
                 let id = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v["id"].as_str().map(str::to_string));
                 let running = self.cancel.request(id.as_deref(), busy);
                 http::respond_with(&mut s, 200, &json!({"cancelled": running, "id": id}), &cors)
             }
-            ("GET", p) if p.starts_with("/v1/audio/files/") => self.file(&mut s, &p["/v1/audio/files/".len()..], &req.head, &cors),
-            ("GET", "/api/voices") => http::respond_with(&mut s, 200, &json!({"data": self.voices().map(|l| l.list()).unwrap_or_default()}), &cors),
-            ("GET", p) if p.starts_with("/v1/audio/voices/") => {
-                let name = p["/v1/audio/voices/".len()..].trim_end_matches(".wav");
+            ("GET", p) if p.starts_with("/internal_api/files/") => self.file(&mut s, &p["/internal_api/files/".len()..], &req.head, &cors),
+            ("GET", "/internal_api/voices") => http::respond_with(&mut s, 200, &json!({"data": self.voices().map(|l| l.list()).unwrap_or_default()}), &cors),
+            ("GET", p) if p.starts_with("/internal_api/voices/") => {
+                let name = p["/internal_api/voices/".len()..].trim_end_matches(".wav");
                 match self.voices().and_then(|l| l.sample_path(name)).and_then(|p| std::fs::read(p).ok()) {
                     Some(b) => http::respond_bytes(&mut s, 200, "audio/wav", &b, &format!("{cors}Cache-Control: no-cache\r\n")),
                     None => http::respond_with(&mut s, 404, &err(format!("no saved voice {name}")), &cors),
                 }
             }
             // an enrolment is a front-door job (it asks for a card like a load): the page reaches it through /open/<id>/
-            (_, "/api/voices/enroll") => http::respond_with(&mut s, 404,
+            (_, "/internal_api/voices/enroll") => http::respond_with(&mut s, 404,
                 &err("enrolling a voice is the front door's: open this page through it (http://<box>:8000/open/<model>/) or run nextsycl audio voice enroll"), &cors),
-            ("POST", "/api/voices/add") | ("POST", "/api/voices/remove") => {
+            ("POST", "/internal_api/voices/add") | ("POST", "/internal_api/voices/remove") => {
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 match self.voice_op(&req.path, &body) {
                     Ok(v) => http::respond_with(&mut s, 200, &v, &cors),
                     Err(m) => http::respond_with(&mut s, 400, &err(m), &cors),
                 }
             }
-            ("POST", "/v1/audio/edit") | ("POST", "/audio/edit") => {
+            ("POST", "/internal_api/audio/edit") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
@@ -276,7 +280,7 @@ impl AudioServer {
                 }
                 self.maybe_retire();
             }
-            ("POST", "/v1/audio/transcriptions") | ("POST", "/audio/transcriptions") => {
+            ("POST", "/internal_api/v1/audio/transcriptions") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON (a multipart form is not read here): {e}")), &cors),
@@ -287,7 +291,7 @@ impl AudioServer {
                 }
                 self.maybe_retire();
             }
-            ("POST", "/v1/audio/speech") | ("POST", "/audio/speech") => {
+            ("POST", "/internal_api/v1/audio/speech") => {
                 let body: Value = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),

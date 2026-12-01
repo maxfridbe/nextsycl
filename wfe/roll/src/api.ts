@@ -6,7 +6,7 @@ import { client } from "../../home/src/gen/nextsycl.js";
 
 async function post(method: string, body: unknown): Promise<any> {
   const m = method.startsWith("video.") ? method.slice("video.".length) : method;
-  const r = await fetch(`rpc/${m}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const r = await fetch(`internal_api/studio/${m}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const j = (await r.json().catch(() => ({}))) as { ok?: boolean; result?: unknown; error?: { code?: string; message?: string } | string };
   if (j.ok === false || !r.ok) {
     const e = typeof j.error === "string" ? { message: j.error } : j.error ?? {};
@@ -17,8 +17,8 @@ async function post(method: string, body: unknown): Promise<any> {
 
 export const api = client(post);
 
-/** A file the studio serves (/out/...) as this page reaches it: relative, so the door's /open/ prefix stays */
+/** A file the studio serves (/internal_api/out/...) as this page reaches it: relative, so the door's /open/ prefix stays */
 export function fileUrl(path: string | null | undefined): string | null {
   if (!path) return null;
-  return path.startsWith("/out/") ? path.slice(1) : path;
+  return path.startsWith("/internal_api/out/") ? path.slice(1) : path.startsWith("/out/") ? `internal_api${path}` : path;
 }

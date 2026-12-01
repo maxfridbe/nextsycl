@@ -12,8 +12,8 @@
 //!
 //! A request may carry `X-Keep-Up-S: <seconds>` (Open WebUI's connection sends it; empty or not a number: 300): the
 //! model is kept that long after the request ends - the front door does not stop it to make room for pictures,
-//! sound or clips meanwhile (`GET /keep` says which models are kept and for how long). A request without the header
-//! keeps nothing: once it is answered, the model may be preempted. `GET /idle` says the idle unload's clock (the
+//! sound or clips meanwhile (`GET /internal_api/keep` says which models are kept and for how long). A request without the header
+//! keeps nothing: once it is answered, the model may be preempted. `GET /internal_api/idle` says the idle unload's clock (the
 //! front door's `unload_in_s`).
 //!
 //! With `idle`, the loaded model is unloaded (the studio's llm.mode "none") once nothing has asked for it that long
@@ -24,7 +24,7 @@
 //! In maintenance (crate::maintenance: the front door's notice beside the registry), chat requests are answered with
 //! the notice (503, Retry-After) and no model is loaded; the list stays as it is.
 //!
-//! With an image server (`images`), the images API (`/v1/images/...`: generations, edits, files) goes to it and its
+//! With an image server (`images`), OpenAI's picture routes (`/v1/images/generations`, `/v1/images/edits`) go to its /internal_api/v1/images/... and its
 //! model is listed beside the chat ones while it answers - one base URL for a front end's chat and pictures.
 
 use std::collections::HashMap;
@@ -181,7 +181,7 @@ impl Switch {
 
     /// Whether the model server is answering right now (any client)
     fn busy(&self) -> bool {
-        http::call_for(&self.upstream, "GET", "/status", None, 4).ok().and_then(|v| v["busy"].as_bool()).unwrap_or(false)
+        http::call_for(&self.upstream, "GET", "/internal_api/status", None, 4).ok().and_then(|v| v["busy"].as_bool()).unwrap_or(false)
     }
 
     /// `want` loaded, swapping if another model holds the server: an error to answer with, or none
@@ -238,9 +238,12 @@ impl Switch {
             Ok(r) => r,
             Err(e) => return http::respond(&mut s, 400, &json!({"error": {"message": e}})),
         };
-        if let Some(img) = self.images.as_ref().filter(|_| req.path.starts_with("/v1/images/") || req.path.starts_with("/images/")) {
-            eprintln!("images: {} {} ({} bytes)", req.method, req.path.split('?').next().unwrap_or(""), req.body.len());
-            if let Err(e) = http::forward(&mut s, img, &req) {
+        // OpenAI's two picture routes, to the image server's own (under /internal_api/: only this switcher and the front
+        // door call it); nothing else of the images API is passed on
+        let pictures = req.method == "POST" && matches!(req.path.as_str(), "/v1/images/generations" | "/v1/images/edits");
+        if let Some(img) = self.images.as_ref().filter(|_| pictures) {
+            eprintln!("images: {} {} ({} bytes)", req.method, req.path, req.body.len());
+            if let Err(e) = http::forward_to(&mut s, img, &req, &format!("/internal_api{}", req.target)) {
                 eprintln!("  passing it on: {e}");
                 if e.contains("does not answer") {
                     http::respond(&mut s, 502, &json!({"error": {"message": "the image server is not running (nextsycl image start)"}}));
@@ -248,14 +251,14 @@ impl Switch {
             }
             return;
         }
-        if req.method == "GET" && req.path.trim_end_matches('/').ends_with("/models") {
+        if req.method == "GET" && req.path == "/v1/models" {
             let models = (self.models)();
             let cur = self.loaded();
             let on = cur.as_deref().and_then(|c| self.served(c, &models));
             let mut data: Vec<Value> = models.iter().map(|m| json!({"id": m.id, "object": "model", "owned_by": "nextsycl", "name": m.title,
                                                                      "loaded": on.as_deref() == Some(m.id.as_str())})).collect();
             // the image server's model, while it answers
-            if let Some(v) = self.images.as_ref().and_then(|t| http::call_for(t, "GET", "/v1/models", None, 2).ok()) {
+            if let Some(v) = self.images.as_ref().and_then(|t| http::call_for(t, "GET", "/internal_api/v1/models", None, 2).ok()) {
                 data.extend(v["data"].as_array().into_iter().flatten().map(|m| json!({"id": m["id"], "object": "model", "owned_by": "nextsycl",
                                                                                       "name": m["id"], "loaded": true, "kind": "image"})));
             }
@@ -263,7 +266,7 @@ impl Switch {
         }
         // the idle unload's clock, for the front door's unload_in_s: the idle time (null: off) and each model's seconds
         // since its last request here (the loaded one counted from when it was first seen, as unload_idle counts)
-        if req.method == "GET" && req.path == "/idle" {
+        if req.method == "GET" && req.path == "/internal_api/idle" {
             let models = (self.models)();
             let on = self.loaded().and_then(|c| self.served(&c, &models));
             if let (Some(on), Some(_)) = (&on, self.idle) {
@@ -273,17 +276,15 @@ impl Switch {
             let stays = on.as_deref().is_some_and(|m| self.stays(m, &models));
             return http::respond(&mut s, 200, &json!({"idle_unload_s": self.idle.map(|d| d.as_secs()), "loaded": on, "stays": stays, "idle_s": since}));
         }
-        if req.method == "GET" && req.path == "/keep" {
+        if req.method == "GET" && req.path == "/internal_api/keep" {
             let kept: serde_json::Map<String, Value> = self.keep.lock().unwrap().iter()
                 .filter_map(|(m, until)| until.checked_duration_since(Instant::now()).map(|d| (m.clone(), json!(d.as_secs_f64().round()))))
                 .collect();
             return http::respond(&mut s, 200, &json!({"kept": kept}));
         }
-        if req.method != "POST" {
-            if let Err(e) = http::forward(&mut s, &self.upstream, &req) {
-                http::respond(&mut s, 502, &json!({"error": {"message": format!("the model server is not answering: {e}")}}));
-            }
-            return;
+        // OpenAI's chat route and nothing else (the model server's other routes are its own)
+        if !(req.method == "POST" && req.path == "/v1/chat/completions") {
+            return http::respond(&mut s, 404, &json!({"error": {"message": format!("no route {} {} (GET /v1/models, POST /v1/chat/completions, POST /v1/images/generations | edits)", req.method, req.path)}}));
         }
         if let Some(n) = self.maintenance.as_deref().and_then(crate::maintenance::read) {
             let m = crate::maintenance::message(&n);
@@ -357,7 +358,7 @@ mod tests {
     use super::*;
 
     fn sw(holds: Option<std::path::PathBuf>) -> Switch {
-        let mut s = Switch::new(Box::new(Vec::new), HashMap::new(), Target::Tcp("127.0.0.1:1".into()), "http://127.0.0.1:1/rpc/llm.mode",
+        let mut s = Switch::new(Box::new(Vec::new), HashMap::new(), Target::Tcp("127.0.0.1:1".into()), "http://127.0.0.1:1/internal_api/studio/llm.mode",
                                 Duration::from_secs(1), Duration::from_secs(1)).unwrap();
         s.holds = holds;
         s

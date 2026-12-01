@@ -48,7 +48,7 @@ pub fn switch(args: &[String]) -> Result<(), String> {
         }
     }
     let upstream = Target::Tcp(opt(args, "--upstream").unwrap_or("127.0.0.1:8085").to_string());
-    let studio = opt(args, "--studio").unwrap_or("http://127.0.0.1:8090/rpc/llm.mode");
+    let studio = opt(args, "--studio").unwrap_or("http://127.0.0.1:8090/internal_api/studio/llm.mode");
     let mut sw = Switch::new(list, aliases, upstream, studio, secs(args, "--wait", 420.0)?, secs(args, "--in-use", 90.0)?)?;
     sw.images = opt(args, "--images").map(|a| Target::Tcp(a.to_string()));
     // the front door's maintenance notice, beside the registry
@@ -175,7 +175,7 @@ pub fn maintenance(cfg: &Config, args: &[String]) -> Result<(), String> {
         Some(x) => return Err(format!("maintenance {x}: on, off or status")),
     }
     let t = Target::Tcp(format!("127.0.0.1:{port}"));
-    let v = nextsycl_serve::http::call_for(&t, "POST", "/api/action", Some(&body), 60).map_err(|e| format!("the front door (:{port}): {e}"))?;
+    let v = nextsycl_serve::http::call_for(&t, "POST", "/internal_api/action", Some(&body), 60).map_err(|e| format!("the front door (:{port}): {e}"))?;
     if let Some(e) = v["error"].as_str() {
         return Err(e.to_string());
     }

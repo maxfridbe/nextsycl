@@ -33,7 +33,7 @@ fn front_door(cfg: &Config) -> Option<Target> {
 
 /// One of the front door's page actions (no token: its own)
 fn action(t: &Target, body: &Value) -> Result<Value, String> {
-    match http::call_status(t, "POST", "/api/action", Some(body), 60) {
+    match http::call_status(t, "POST", "/internal_api/action", Some(body), 60) {
         Ok((200, v)) => Ok(v),
         Ok((_, v)) => Err(v["error"].as_str().unwrap_or("refused").to_string()),
         Err(e) => Err(format!("the front door: {e}")),
@@ -41,7 +41,7 @@ fn action(t: &Target, body: &Value) -> Result<Value, String> {
 }
 
 fn state(t: &Target) -> Result<Value, String> {
-    http::call_for(t, "GET", "/api/state", None, 30).map(|v| v["drives"].clone())
+    http::call_for(t, "GET", "/internal_api/state", None, 30).map(|v| v["drives"].clone())
 }
 
 /// serve.json beside the registry: the front door's state (the measured speeds under "drives")

@@ -81,7 +81,7 @@ pub struct Options {
     /// A front end's model switcher (`POST {"mode": ...}`, answers `{"result": {"mode": ...}}`): its model is asked
     /// to stop before loading and restored after unloading.
     pub llm_switcher: Option<String>,
-    /// The front door (host:port), when it runs this daemon: its `GET /chat/held` says whether the chat model may be
+    /// The front door (host:port), when it runs this daemon: its `GET /internal_api/chat/held` says whether the chat model may be
     /// stopped. `None` (a daemon on its own): nobody to ask, the switcher is told as it always was.
     pub door: Option<String>,
     pub threads: usize,
@@ -158,7 +158,7 @@ fn recycle_after(ev: &Value) -> bool {
 /// as it did), and each card's free memory (gpu, MiB) as it last measured it (none: it does not
 /// say - a door from before, or no door)
 fn door_word(door: &str) -> (Vec<usize>, Vec<(usize, u64)>) {
-    let Ok(v) = http::call_for(&http::Target::Tcp(door.to_string()), "GET", "/video/blocked", None, 5) else { return (Vec::new(), Vec::new()) };
+    let Ok(v) = http::call_for(&http::Target::Tcp(door.to_string()), "GET", "/internal_api/video/blocked", None, 5) else { return (Vec::new(), Vec::new()) };
     let blocked = v["blocked"].as_array().map(|a| a.iter().filter_map(|g| g.as_u64()).map(|g| g as usize).collect()).unwrap_or_default();
     let free = v["cards"].as_array().into_iter().flatten()
         .filter_map(|c| Some((c["gpu"].as_u64()? as usize, c["free_mb"].as_u64()?))).collect();
@@ -203,7 +203,7 @@ fn requeue_no_room(err: &str, names_gpu: bool, refused_on: &[usize], served: &[u
 /// counts as held, as the door itself treats a switcher that does not answer. No door: not held.
 fn chat_held(door: Option<&str>) -> bool {
     let Some(door) = door else { return false };
-    match http::call_for(&http::Target::Tcp(door.to_string()), "GET", "/chat/held", None, 15) {
+    match http::call_for(&http::Target::Tcp(door.to_string()), "GET", "/internal_api/chat/held", None, 15) {
         Ok(v) => v["held"] != false,
         Err(e) => {
             eprintln!("[daemon] the front door does not answer ({e}): the chat model counts as held");
@@ -320,7 +320,7 @@ struct Slot {
     /// front door's timing fields
     loaded_at: Option<f64>,
     last_request_at: Option<f64>,
-    /// its idle unload held off until then (POST /engine/keep)
+    /// its idle unload held off until then (POST /internal_api/engine/keep)
     keep_until: Option<Instant>,
     unload_requested: bool,
     info: Value,
@@ -822,7 +822,7 @@ impl Daemon {
 
     /// One request on the socket.
     fn route(&self, stream: &std::os::unix::net::UnixStream, req: http::Request) -> Result<()> {
-        let (status, body) = match (req.path.strip_prefix("/engine/"), req.json()) {
+        let (status, body) = match (req.path.strip_prefix("/internal_api/engine/"), req.json()) {
             (Some(rest), Ok(v)) => self.handle(&req.method, rest, v),
             (None, _) => (404, json!({"error": format!("no route {} {}", req.method, req.path)})),
             (_, Err(e)) => (400, json!({"error": e})),
@@ -981,7 +981,7 @@ impl Daemon {
                 self.cv.notify_all();
                 (200, json!({"shutdown": "running jobs stop at their next block boundary, then the engines unload"}))
             }
-            _ => (404, json!({"error": format!("no route {method} /engine/{path}")})),
+            _ => (404, json!({"error": format!("no route {method} /internal_api/engine/{path}")})),
         }
     }
 }
@@ -1361,7 +1361,7 @@ mod chat_hook_tests {
     fn held_chat_is_not_told_and_nothing_is_saved() {
         let (door, _) = fake(r#"{"held":true}"#);
         let (sw, seen) = fake(UP);
-        assert_eq!(stop_chat(Some(&door), &format!("http://{sw}/rpc/llm.mode")), Ok(None));
+        assert_eq!(stop_chat(Some(&door), &format!("http://{sw}/internal_api/studio/llm.mode")), Ok(None));
         assert!(seen.lock().unwrap().is_empty());
     }
 
@@ -1369,14 +1369,14 @@ mod chat_hook_tests {
     fn chat_not_held_is_stopped_and_its_mode_saved() {
         let (door, _) = fake(r#"{"held":false}"#);
         let (sw, seen) = fake(UP);
-        assert_eq!(stop_chat(Some(&door), &format!("http://{sw}/rpc/llm.mode")), Ok(Some("chat-a".to_string())));
+        assert_eq!(stop_chat(Some(&door), &format!("http://{sw}/internal_api/studio/llm.mode")), Ok(Some("chat-a".to_string())));
         assert!(seen.lock().unwrap().iter().any(|b| b.contains(r#""mode":"none""#)));
     }
 
     #[test]
     fn a_silent_door_counts_as_held() {
         let (sw, seen) = fake(UP);
-        assert_eq!(stop_chat(Some(&closed_port()), &format!("http://{sw}/rpc/llm.mode")), Ok(None));
+        assert_eq!(stop_chat(Some(&closed_port()), &format!("http://{sw}/internal_api/studio/llm.mode")), Ok(None));
         assert!(seen.lock().unwrap().is_empty());
         // and an answer that does not say
         let (door, _) = fake(r#"{}"#);
@@ -1386,7 +1386,7 @@ mod chat_hook_tests {
     #[test]
     fn without_a_door_the_switcher_is_told_as_ever() {
         let (sw, seen) = fake(UP);
-        assert_eq!(stop_chat(None, &format!("http://{sw}/rpc/llm.mode")), Ok(Some("chat-a".to_string())));
+        assert_eq!(stop_chat(None, &format!("http://{sw}/internal_api/studio/llm.mode")), Ok(Some("chat-a".to_string())));
         assert!(seen.lock().unwrap().iter().any(|b| b.contains(r#""mode":"none""#)));
     }
 }

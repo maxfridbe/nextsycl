@@ -1,5 +1,5 @@
 /** Describe: a picture dropped, picked or pasted (or one made here) to the prompt that would draw it. The request is the
- *  front door's image.describe as a job (api/describe), for a prompt style (the model this page serves, or a family)
+ *  front door's image.describe as a job (internal_api/describe), for a prompt style (the model this page serves, or a family)
  *  and a describer; the answer is an editable text with copy and "use as prompt". */
 import { jsx } from "../jsx.js";
 import { cancelDescribe, describePicture, runDescribe, useDescription } from "../actions.js";
