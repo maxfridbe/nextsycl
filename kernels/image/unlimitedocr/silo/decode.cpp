@@ -236,4 +236,104 @@ int ns_image_unlimitedocr_silo_kv_store(ns_gpu* g, const float* src, int64_t ss,
     NS_CATCH
 }
 
+// ---- Q8_0 copies for the writing step (the `weights q8` option): a matrix's values int8 [rows][K] and a half scale a
+// block of 32 [rows][K / 32] (Q8_0's numbers, its blocks taken apart so a row reads as aligned vectors)
+
+int ns_image_unlimitedocr_silo_q8_supported(ns_gpu*, int64_t K) {
+    return K > 0 && K % 128 == 0 ? 1 : 0;
+}
+
+int ns_image_unlimitedocr_silo_quant_q8(ns_gpu* g, const void* src, int64_t rows, int64_t K, int8_t* qs, void* d) {
+    NS_TRY
+    if (K % 128 || rows < 0) return ns_fail("ns_image_unlimitedocr_silo_quant_q8: rows of a multiple of 128");
+    const half* s = static_cast<const half*>(src);
+    half* dh = static_cast<half*>(d);
+    const int64_t blocks = rows * (K / 32);
+    if (blocks > 0)
+        g->q.parallel_for(sycl::range<1>((size_t) blocks), [=](sycl::id<1> id) {
+            const int64_t b = id[0];
+            const half* x = s + b * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = sycl::fmax(amax, sycl::fabs((float) x[i]));
+            const float sc = amax / 127.0f, inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+            for (int i = 0; i < 32; ++i) qs[b * 32 + i] = (int8_t) sycl::rint((float) x[i] * inv);
+            dh[b] = (half) sc;
+        });
+    return 0;
+    NS_CATCH
+}
+
+int ns_image_unlimitedocr_silo_gemv_q8(ns_gpu* g, const void* x, const int8_t* qs, const void* d, int64_t R, int64_t K, const int32_t* ids, int64_t n, float* out) {
+    NS_TRY
+    if (K % 128 || R < 1 || n < 1 || n > MAXK) return ns_fail("ns_image_unlimitedocr_silo_gemv_q8: rows of a multiple of 128");
+    const half* xh = static_cast<const half*>(x);
+    const half* dh = static_cast<const half*>(d);
+    const int64_t rows = n * R, per = WG / SG, groups = (rows + per - 1) / per;
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (groups * WG)), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int64_t row = it.get_group(0) * per + sg.get_group_linear_id();
+        if (row >= rows) return;
+        const int lane = (int) sg.get_local_linear_id();
+        const int64_t s = row / R, r = row % R;
+        const int64_t e = ids ? ids[s] : s;
+        const int64_t wr = e * R + r;
+        const int8_t* q = qs + wr * K;
+        const half* dr = dh + wr * (K / 32);
+        float acc = 0.0f;
+        for (int64_t c = lane * 8; c < K; c += SG * 8) {
+            const sycl::vec<int8_t, 8> a = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(q + c);
+            const sycl::vec<half, 8> b = *reinterpret_cast<const sycl::vec<half, 8>*>(xh + c);
+            float p = 0.0f;
+            for (int i = 0; i < 8; ++i) p += (float) a[i] * (float) b[i];
+            acc += p * (float) dr[c / 32];
+        }
+        acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) out[s * R + r] = acc;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_image_unlimitedocr_silo_moe_down_q8(ns_gpu* g, const float* gu, const int8_t* qs, const void* d, int64_t C, int64_t F, const int32_t* ids, const float* ws, int64_t n,
+                                           float* x) {
+    NS_TRY
+    if (C % 128 || C > MAXC || F % 128 || F > MAXF || n < 1 || n > MAXK) return ns_fail("ns_image_unlimitedocr_silo_moe_down_q8: C and F multiples of 128");
+    std::lock_guard<std::mutex> lock(mu);
+    float* act = state(g).act;
+    g->q.parallel_for(sycl::range<1>((size_t) (n * F)), [=](sycl::id<1> id) {
+        const int64_t s = id[0] / F, f = id[0] % F;
+        const float a = gu[s * 2 * F + f], b = gu[s * 2 * F + F + f];
+        act[id[0]] = a / (1.0f + sycl::exp(-a)) * b;
+    });
+    const half* dh = static_cast<const half*>(d);
+    const int64_t per = WG / SG, groups = (C + per - 1) / per;
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (groups * WG)), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int64_t r = it.get_group(0) * per + sg.get_group_linear_id();
+        if (r >= C) return;
+        const int lane = (int) sg.get_local_linear_id();
+        float total = 0.0f;
+        for (int64_t s = 0; s < n; ++s) {
+            const int64_t e = ids ? ids[s] : s;
+            const int8_t* q = qs + (e * C + r) * F;
+            const half* dr = dh + (e * C + r) * (F / 32);
+            const float* ar = act + s * F;
+            float acc = 0.0f;
+            for (int64_t f = lane * 8; f < F; f += SG * 8) {
+                const sycl::vec<int8_t, 8> a = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(q + f);
+                const sycl::vec<float, 4> b0 = *reinterpret_cast<const sycl::vec<float, 4>*>(ar + f);
+                const sycl::vec<float, 4> b1 = *reinterpret_cast<const sycl::vec<float, 4>*>(ar + f + 4);
+                float p = 0.0f;
+                for (int i = 0; i < 4; ++i) p += (float) a[i] * b0[i] + (float) a[4 + i] * b1[i];
+                acc += p * (float) dr[f / 32];
+            }
+            acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            total += (ws ? ws[s] : 1.0f) * acc;
+        }
+        if (lane == 0) x[r] += total;
+    });
+    return 0;
+    NS_CATCH
+}
+
 }  // extern "C"

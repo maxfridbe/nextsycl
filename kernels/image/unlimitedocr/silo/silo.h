@@ -40,6 +40,17 @@ int ns_image_unlimitedocr_silo_decode_attn_half(ns_gpu* g, const float* q, const
 /* Rows into a half cache: dst half [rows][ds] (its first cols) = src f32 [rows][ss] */
 int ns_image_unlimitedocr_silo_kv_store(ns_gpu* g, const float* src, int64_t ss, void* dst, int64_t ds, int64_t rows, int64_t cols);
 
+/* Q8_0 copies of the writing step's biggest reads (the routed experts and the vocabulary's head: the `weights q8`
+ * option): values int8 [rows][K], a half scale a block of 32 [rows][K / 32]. Whether rows of K run: K a multiple of 128 */
+int ns_image_unlimitedocr_silo_q8_supported(ns_gpu* g, int64_t K);
+/* src half [rows][K] -> qs, d (Q8_0's rounding: scale amax / 127, values rounded to the nearest) */
+int ns_image_unlimitedocr_silo_quant_q8(ns_gpu* g, const void* src, int64_t rows, int64_t K, int8_t* qs, void* d);
+/* out f32 [n][R] = W[ids[s]] (R rows of K, Q8_0 copies [E][R][K]) . x half [K] (ids null: matrix s) */
+int ns_image_unlimitedocr_silo_gemv_q8(ns_gpu* g, const void* x, const int8_t* qs, const void* d, int64_t R, int64_t K, const int32_t* ids, int64_t n, float* out);
+/* moe_down's product over Q8_0 copies of the down matrices [E][C][F] */
+int ns_image_unlimitedocr_silo_moe_down_q8(ns_gpu* g, const float* gu, const int8_t* qs, const void* d, int64_t C, int64_t F, const int32_t* ids, const float* ws, int64_t n,
+                                           float* x);
+
 /* Whether the SAM attention below runs these sizes: heads of 64 (D), grid sides up to 256 */
 int ns_image_unlimitedocr_silo_sam_attn_supported(ns_gpu* g, int64_t B, int64_t Gh, int64_t Gw, int64_t heads, int64_t D);
 

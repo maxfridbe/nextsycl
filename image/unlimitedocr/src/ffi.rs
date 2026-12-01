@@ -85,6 +85,14 @@ pub struct Silo {
     pub decode_attn_half: unsafe extern "C" fn(G, F, *const c_void, *const c_void, i64, i64, i64, FM) -> c_int,
     /// rows of float32 into a half cache: (gpu, src, src stride, dst half, dst stride, rows, cols)
     pub kv_store: unsafe extern "C" fn(G, F, i64, *mut c_void, i64, i64, i64) -> c_int,
+    /// (gpu, K): 1 when Q8_0 copies of rows of K run
+    pub q8_supported: unsafe extern "C" fn(G, i64) -> c_int,
+    /// (gpu, src half, rows, K, qs, d)
+    pub quant_q8: unsafe extern "C" fn(G, *const c_void, i64, i64, *mut i8, *mut c_void) -> c_int,
+    /// (gpu, x half, qs, d, R, K, ids, n, out)
+    pub gemv_q8: unsafe extern "C" fn(G, *const c_void, *const i8, *const c_void, i64, i64, *const i32, i64, FM) -> c_int,
+    /// (gpu, gate_up, qs, d, C, F, ids, ws, n, x)
+    pub moe_down_q8: unsafe extern "C" fn(G, F, *const i8, *const c_void, i64, i64, *const i32, F, i64, FM) -> c_int,
     /// (gpu, B, Gh, Gw, heads, D): 1 when the silo's SAM attention runs these sizes
     pub sam_attn_supported: unsafe extern "C" fn(G, i64, i64, i64, i64, i64) -> c_int,
     /// uocr.h's sam_attn, tiled (the same arguments)
@@ -127,6 +135,10 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             decode_attn: sym!("ns_image_unlimitedocr_silo_decode_attn"),
             decode_attn_half: sym!("ns_image_unlimitedocr_silo_decode_attn_half"),
             kv_store: sym!("ns_image_unlimitedocr_silo_kv_store"),
+            q8_supported: sym!("ns_image_unlimitedocr_silo_q8_supported"),
+            quant_q8: sym!("ns_image_unlimitedocr_silo_quant_q8"),
+            gemv_q8: sym!("ns_image_unlimitedocr_silo_gemv_q8"),
+            moe_down_q8: sym!("ns_image_unlimitedocr_silo_moe_down_q8"),
             sam_attn_supported: sym!("ns_image_unlimitedocr_silo_sam_attn_supported"),
             sam_attn: sym!("ns_image_unlimitedocr_silo_sam_attn"),
             sam_rel: sym!("ns_image_unlimitedocr_silo_sam_rel"),

@@ -73,6 +73,20 @@ pub struct Decoder {
     silo: Option<&'static ffi::Silo>,
     /// a written token's buffers, kept from one token to the next
     step: std::sync::Mutex<Option<Bufs>>,
+    /// the `weights q8` option's copies
+    q8: Option<Q8>,
+}
+
+/// A matrix's Q8_0 copy: values int8 [rows][K], a half scale a block of 32
+struct Q8Mat {
+    qs: DevBuf,
+    d: DevBuf,
+}
+
+/// The writing step's Q8_0 copies: each MoE layer's (gate | up, down) stacks, the head
+struct Q8 {
+    experts: Vec<Option<(Q8Mat, Q8Mat)>>,
+    head: Q8Mat,
 }
 
 /// A pass's working buffers for `t` rows
@@ -184,7 +198,8 @@ fn qcode(t: GType) -> Result<u32> {
 
 impl Decoder {
     /// From the decoder GGUF (`g` its metadata's geometry) or the release's safetensors (config.json's)
-    pub fn load(f: &Weights, g: Geometry, gpu: &Arc<Gpu>, nsd: &Nsd, log: &mut dyn FnMut(String)) -> Result<Decoder> {
+    /// `q8`: Q8_0 copies of the routed experts and the head for the writing step (with the silo)
+    pub fn load(f: &Weights, g: Geometry, q8: bool, gpu: &Arc<Gpu>, nsd: &Nsd, log: &mut dyn FnMut(String)) -> Result<Decoder> {
         let t0 = std::time::Instant::now();
         let n_embd = g.n_embd;
         let mut loaded = 0u64;
@@ -241,7 +256,7 @@ impl Decoder {
             };
             layers.push(Layer { attn_norm: f32buf(&n("attn_norm"))?, ffn_norm: f32buf(&n("ffn_norm"))?, qkv, o, ffn });
         }
-        let head = half(g.vocab, e)?;
+        let mut head = half(g.vocab, e)?;
         let hn = if f.has("output.weight") { "output.weight" } else { "token_embd.weight" };
         expand(hn, 0, g.vocab, e, &head, 0)?;
         let (raw, et) = f.whole("token_embd.weight")?;
@@ -254,11 +269,37 @@ impl Decoder {
                 unsafe { (sl.decode_supported)(gpu.raw(), n_embd as i64, g.experts as i64, g.used as i64, ff as i64, g.head as i64) == 1 }
             })
         });
+        // weights q8: Q8_0 copies of the routed experts and the head for the writing step (half the bytes a token); the
+        // prompt's products keep the half experts, the head is only Q8_0
+        let q8 = match silo {
+            // SAFETY: plain queries of the silo's sizes.
+            Some(sl) if q8 && unsafe { (sl.q8_supported)(gpu.raw(), e as i64) == 1 && (sl.q8_supported)(gpu.raw(), g.n_ff_exp as i64) == 1 } => {
+                let quant = |src: &DevBuf, rows: usize, k: usize| -> Result<Q8Mat> {
+                    let m = Q8Mat { qs: DevBuf::new(gpu, rows * k)?, d: DevBuf::new(gpu, rows * (k / 32) * 2)? };
+                    // SAFETY: src half [rows][k] -> qs int8 [rows][k], d half [rows][k / 32].
+                    ffi::check(unsafe { (sl.quant_q8)(gpu.raw(), src.ptr(), rows as i64, k as i64, m.qs.ptr().cast(), m.d.ptr()) }, "q8")?;
+                    Ok(m)
+                };
+                let mut experts = Vec::with_capacity(layers.len());
+                for ly in &layers {
+                    experts.push(match &ly.ffn {
+                        Ffn::Moe { gu, down, .. } => Some((quant(gu, g.experts * 2 * g.n_ff_exp, e)?, quant(down, g.experts * e, g.n_ff_exp)?)),
+                        Ffn::Dense { .. } => None,
+                    });
+                }
+                let hq = quant(&head, g.vocab, e)?;
+                nsd.wait()?;
+                head = DevBuf::new(gpu, 16)?;
+                Some(Q8 { experts, head: hq })
+            }
+            _ => None,
+        };
         let d = Decoder { gpu: gpu.clone(), embd_ty: et.ty, embd, layers, out_norm: f32buf("output_norm.weight")?, head, g, loaded_bytes: loaded, silo,
-                          step: std::sync::Mutex::new(None) };
-        log(format!("unlimitedocr decoder: {} layers of {} ({} experts, {} used, {} shared), expanded to half on {} in {:.1} s; writing step: {}", d.g.layers,
+                          step: std::sync::Mutex::new(None), q8 };
+        log(format!("unlimitedocr decoder: {} layers of {} ({} experts, {} used, {} shared), expanded to half on {} in {:.1} s; writing step: {}{}", d.g.layers,
                     d.g.n_embd, d.g.experts, d.g.used, d.g.shared, gpu.name, t0.elapsed().as_secs_f64(),
-                    if d.silo.is_some() { "the silo's (routing and experts on the GPU, flash-decoding)" } else { "the shared kernels (routing on the host)" }));
+                    if d.silo.is_some() { "the silo's (routing and experts on the GPU, flash-decoding)" } else { "the shared kernels (routing on the host)" },
+                    if d.q8.is_some() { "; the routed experts and the head as Q8_0 copies" } else { "" }));
         Ok(d)
     }
 
@@ -437,7 +478,17 @@ impl Decoder {
                         nsd.linear(h.ptr(), Dt::F32, 1, e, router.ptr(), g.experts, none(), scores.ptr(), Dt::F32)?;
                         // SAFETY: scores [E] -> ids [used], wts [used].
                         ffi::check(unsafe { (sl.route)(gpu.raw(), scores.fp(), g.experts as i64, g.used as i64, ids.ptr().cast(), wts.fp()) }, "route")?;
-                        ffn(gu, down, g.n_ff_exp, ids.ptr().cast(), wts.fp(), g.used)?;
+                        match self.q8.as_ref().and_then(|q| q.experts[l].as_ref()) {
+                            // SAFETY: hh [n_embd] half; the Q8_0 copies [E][2 ffe][n_embd] / [E][n_embd][ffe]; wide [used][2 ffe]; x [n_embd].
+                            Some((qg, qd)) => unsafe {
+                                let ffe = g.n_ff_exp;
+                                ffi::check((sl.gemv_q8)(gpu.raw(), hh.ptr(), qg.qs.ptr().cast(), qg.d.ptr(), 2 * ffe as i64, e as i64, ids.ptr().cast(), g.used as i64,
+                                                        wide.fp()), "experts' gate | up (q8)")?;
+                                ffi::check((sl.moe_down_q8)(gpu.raw(), wide.fp(), qd.qs.ptr().cast(), qd.d.ptr(), e as i64, ffe as i64, ids.ptr().cast(), wts.fp(),
+                                                            g.used as i64, x.fp()), "experts' down (q8)")?;
+                            },
+                            None => ffn(gu, down, g.n_ff_exp, ids.ptr().cast(), wts.fp(), g.used)?,
+                        }
                     }
                 }
                 tap(&format!("l_out-{l}"), x)?;
@@ -511,7 +562,12 @@ impl Decoder {
         tap("result_norm", &h.view(0, e * 4)?)?;
         self.to_half(h, e, hh)?;
         let logits = DevBuf::f32(gpu, g.vocab)?;
-        nsd.linear(hh.ptr(), Dt::F16, 1, e, self.head.ptr(), g.vocab, none(), logits.ptr(), Dt::F32)?;
+        match (&self.q8, self.silo) {
+            // SAFETY: hh [n_embd] half, the head's Q8_0 copy [vocab][n_embd], logits [vocab].
+            (Some(q), Some(sl)) => ffi::check(unsafe { (sl.gemv_q8)(gpu.raw(), hh.ptr(), q.head.qs.ptr().cast(), q.head.d.ptr(), g.vocab as i64, e as i64, std::ptr::null(), 1,
+                                                                     logits.fp()) }, "head (q8)")?,
+            _ => nsd.linear(hh.ptr(), Dt::F16, 1, e, self.head.ptr(), g.vocab, none(), logits.ptr(), Dt::F32)?,
+        }
         nsd.wait()?;
         if prompt {
             c.written = 0;

@@ -407,7 +407,8 @@ def main():
         t0 = time.time()
         r = svg_of(args, token, png, temp, name)
         secs = time.time() - t0
-        d, ns = r["data"][0], r.get("nextsycl", {})
+        # the run details: the image server calls them "nextsycl", the front door "run"
+        d, ns = r["data"][0], r.get("nextsycl") or r.get("run") or {}
         svg = d["svg"]
         (args.out / f"{name}.svg").write_text(svg)
         checks = {}

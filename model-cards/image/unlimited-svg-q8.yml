@@ -1,0 +1,34 @@
+# Unlimited-SVG (Baidu, MIT) with a Q8_0 writing step: the same files, the routed experts and the head copied to Q8_0 at load
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: unlimited-svg-q8
+kind: image
+arch: unlimited-svg
+license: mit
+commercial: true
+title: 'Unlimited-SVG, Q8_0 writing step (a picture redrawn as structured, editable SVG)'
+about: 'Baidu''s Unlimited-SVG (the DeepSeek-OCR architecture, MIT): SAM-B + CLIP-L see the picture on white, padded to 2048 x 2048, as 1057 tokens, and a 3B DeepSeek-V2 MoE decoder (64 experts, 6 a token: 0.5B active) writes the SVG - often past 10,000 tokens, every one kept in the cache. The release''s own bf16 safetensors, the decoder in half on the GPU; Rust and SYCL (the Unlimited-OCR engine, image/unlimitedocr, with its silo). image.svg (and image.vectorize). Checked against the release''s code in float32: the view exact, the image tokens 2.4e-3, the logits cos 0.999998, 200 greedy tokens the same'
+gpus: '0'
+vram_gib: 12                    # 5.8 GB decoder (half) + 1.6 GB tower (float32) + the cache for 31700 tokens (3.9 GB, float32)
+defaults: {}
+env:
+  NS_USVG_WEIGHTS: q8           # Q8_0 copies of the routed experts and the head, made at load (the silo's writing step)
+files:
+  model:
+    key: unlimited-svg-st
+    url: https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/model-00001-of-000001.safetensors
+    size: 6672547088
+    sha256: 50b172bc0f6537cb5c941f3fd0e449e0a96758f2dafde79d42799c648f818cdc
+    path: unlimited-svg/model-00001-of-000001.safetensors
+  tokenizer:
+    key: unlimited-svg-tokenizer
+    url: https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/tokenizer.json
+    size: 10350376
+    sha256: 1c48b414abc79b697aeda45882188988393557ac349850e684fa1cd5c47304ad
+    path: unlimited-svg/tokenizer.json
+  config:
+    key: unlimited-svg-config
+    url: https://huggingface.co/baidu/Unlimited-SVG/resolve/b639846504cd82058351bd2db65da17c4a848b6c/config.json
+    size: 2898
+    sha256: 3e2add1fd92fdb163f02be3af1ae9b765f3e1bf3cd018ea0b6fbce9207ca3f7f
+    path: unlimited-svg/config.json
+guide: guides/unlimited-svg.md

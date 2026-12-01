@@ -33,7 +33,7 @@ use std::time::Instant;
 use nextsycl_core::{DevBuf, Gpu};
 use nextsycl_diffusion::kernels::Nsd;
 use nextsycl_gguf::Gguf;
-use nextsycl_image::{svg, Defaults, Error, ImageEngine, ImageKind, ImageRequest, LoadOptions, ModelFiles, OcrOutput, OcrPrompt, OcrRequest, Picture, Result,
+use nextsycl_image::{svg, At, Defaults, EngineOption, Error, ImageEngine, ImageKind, ImageRequest, LoadOptions, ModelFiles, OcrOutput, OcrPrompt, OcrRequest, Picture, Result,
                      Sampler, Schedule, Step, VectorizeOutput, VectorizeRequest};
 use nextsycl_tok::Tokenizer;
 use nextsycl_image::layout;
@@ -71,10 +71,19 @@ pub fn kind() -> ImageKind {
     ImageKind { archs: ARCHS, name: "Unlimited-OCR (pages to Markdown: SAM-B + CLIP-L vision, a DeepSeek-V2 MoE decoder)", roles: ROLES, load, options: &[] }
 }
 
+/// Unlimited-SVG's options (`--opt-NAME`: at load the variable named)
+pub const SVG_OPTIONS: &[EngineOption] = &[EngineOption {
+    name: "weights",
+    env: "NS_USVG_WEIGHTS",
+    value: "half|q8",
+    help: "the writing step's weights: half (the release's bf16 as half, default: the checked path) or q8 (Q8_0 copies of the routed experts and the head made at load, with the silo: fewer bytes a token)",
+    at: At::Load,
+}];
+
 /// Unlimited-SVG: the same engine (`UnlimitedOcr`) from the release's safetensors, writing SVG
 pub fn svg_kind() -> ImageKind {
     ImageKind { archs: &[ARCH_SVG], name: "Unlimited-SVG (a picture redrawn as SVG: the Unlimited-OCR engine, one 2048 view, a whole-sequence cache)", roles: ROLES_SVG,
-                load: load_svg, options: &[] }
+                load: load_svg, options: SVG_OPTIONS }
 }
 
 fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], _o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
@@ -95,9 +104,9 @@ pub fn files_in_svg(dir: &std::path::Path) -> Result<ModelFiles> {
     Ok(f)
 }
 
-fn load_svg(files: &ModelFiles, gpus: &[Arc<Gpu>], _o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
+fn load_svg(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
     let gpu = gpus.first().ok_or_else(|| Error("no GPU".into()))?;
-    Ok(Box::new(UnlimitedOcr::load_svg(files, gpu, log)?))
+    Ok(Box::new(UnlimitedOcr::load_svg(files, gpu, o.setting("NS_USVG_WEIGHTS").is_some_and(|v| v.trim() == "q8"), log)?))
 }
 
 /// The SVG tokens a request may write after a prompt of `prompt` tokens: max_tokens, else max_length (the whole
@@ -267,15 +276,15 @@ impl UnlimitedOcr {
         let eos = fm.meta("tokenizer.ggml.eos_token_id").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
         let vision = vision::Vision::load(&fp, gpu, log)?;
         let geo = decoder::Geometry::from_gguf(&fm)?;
-        let decoder = decoder::Decoder::load(&src::Weights::Gguf(fm), geo, gpu, &nsd, log)?;
+        let decoder = decoder::Decoder::load(&src::Weights::Gguf(fm), geo, false, gpu, &nsd, log)?;
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("unlimitedocr: loaded on {} in {load_s:.1} s", gpu.name));
         Ok(UnlimitedOcr { nsd, vision, decoder, tok, eos, load_s, svg: false, work: Mutex::new(()) })
     }
 
     /// Unlimited-SVG from the release: its bf16 safetensors (vision, projector and decoder in one shard),
-    /// tokenizer.json and config.json
-    pub fn load_svg(files: &ModelFiles, gpu: &Arc<Gpu>, log: &mut dyn FnMut(String)) -> Result<UnlimitedOcr> {
+    /// tokenizer.json and config.json; `q8`: the writing step's Q8_0 copies (the weights q8 option, with the silo)
+    pub fn load_svg(files: &ModelFiles, gpu: &Arc<Gpu>, q8: bool, log: &mut dyn FnMut(String)) -> Result<UnlimitedOcr> {
         let t0 = Instant::now();
         let path = |r: &str| files.get(r).ok_or_else(|| Error(format!("{ARCH_SVG}: no {r} file")));
         let w = src::Weights::open(path("model")?)?;
@@ -291,7 +300,7 @@ impl UnlimitedOcr {
         let tok = Tokenizer::from_hf_json_sequence(path("tokenizer")?).map_err(Error)?;
         let eos = cfg["language_config"]["eos_token_id"].as_u64().unwrap_or(1) as u32;
         let vision = vision::Vision::load(&w, gpu, log)?;
-        let decoder = decoder::Decoder::load(&w, geo, gpu, &nsd, log)?;
+        let decoder = decoder::Decoder::load(&w, geo, q8, gpu, &nsd, log)?;
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("unlimitedsvg: loaded on {} in {load_s:.1} s", gpu.name));
         Ok(UnlimitedOcr { nsd, vision, decoder, tok, eos, load_s, svg: true, work: Mutex::new(()) })

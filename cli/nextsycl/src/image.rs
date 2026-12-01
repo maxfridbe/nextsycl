@@ -492,7 +492,7 @@ fn upscale_cmd(cfg: &Config, args: &[String], check: bool) -> Result<(), String>
 fn svg_cmd(input: &str, files: &ModelFiles, args: &[String]) -> Result<(), String> {
     let gs = gpus(args)?;
     let mut log = |s: String| eprintln!("{s}");
-    let e = nextsycl_image_unlimitedocr::UnlimitedOcr::load_svg(files, &gs[0], &mut log).map_err(|e| e.0)?;
+    let e = nextsycl_image_unlimitedocr::UnlimitedOcr::load_svg(files, &gs[0], std::env::var("NS_USVG_WEIGHTS").is_ok_and(|v| v.trim() == "q8") || opt(args, "--opt-weights") == Some("q8"), &mut log).map_err(|e| e.0)?;
     let pic = nextsycl_image::Picture::decode(&std::fs::read(input).map_err(|e| format!("{input}: {e}"))?)?;
     if let Some(d) = opt(args, "--check") {
         let worst = nextsycl_image_unlimitedocr::check::run_svg(&e, Path::new(d), &pic, &mut log).map_err(|e| e.0)?;
@@ -961,6 +961,11 @@ fn run(cfg: &Config, args: &[String], detach: bool) -> Result<(), String> {
     let clips = crate::video::service::out_dir(cfg);
     if clips.is_dir() && clips != out {
         a.extend(mount(&clips, &clips.to_string_lossy(), true));
+    }
+    // a vectorizer's SVG drawn on the server (render: true: resvg) needs the machine's fonts for its text - the image has none
+    let fonts = Path::new("/usr/share/fonts");
+    if matches!(m["arch"].as_str(), Some("starvector" | "unlimited-svg")) && fonts.is_dir() {
+        a.extend(mount(fonts, "/usr/share/fonts", true));
     }
     a.extend(["-e".into(), format!("NS_REGISTRY={}", reg.display()), "-e".into(), "ONEAPI_DEVICE_SELECTOR=level_zero:*".into()]);
     // the engines' own settings from the configuration (NS_QI_INT8=1 ...)
