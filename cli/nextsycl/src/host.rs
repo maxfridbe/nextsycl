@@ -48,8 +48,9 @@ pub fn switch(args: &[String]) -> Result<(), String> {
         }
     }
     let upstream = Target::Tcp(opt(args, "--upstream").unwrap_or("127.0.0.1:8085").to_string());
-    let studio = opt(args, "--studio").unwrap_or("http://127.0.0.1:8090/internal_api/studio/llm.mode");
-    let mut sw = Switch::new(list, aliases, upstream, studio, secs(args, "--wait", 420.0)?, secs(args, "--in-use", 90.0)?)?;
+    // a unit written before the studio's methods moved (2026-12-01) names /rpc/llm.mode: the same method now
+    let studio = opt(args, "--studio").unwrap_or("http://127.0.0.1:8090/internal_api/studio/llm.mode").replace("/rpc/llm.mode", "/internal_api/studio/llm.mode");
+    let mut sw = Switch::new(list, aliases, upstream, &studio, secs(args, "--wait", 420.0)?, secs(args, "--in-use", 90.0)?)?;
     sw.images = opt(args, "--images").map(|a| Target::Tcp(a.to_string()));
     // the front door's maintenance notice, beside the registry
     sw.maintenance = Some(nextsycl_serve::maintenance::file_beside(&models::registry(&Config::load())));

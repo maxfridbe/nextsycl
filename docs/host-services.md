@@ -6,7 +6,7 @@ Three small services sit beside the model servers, all in the program (no Python
 
 ```sh
 nextsycl serve [--port 8000] [--https-port 8443] [--host 0.0.0.0] [--serve-host 0.0.0.0] [--idle-minutes 10]
-nextsycl switch [--port 8001] [--upstream 127.0.0.1:8085] [--studio http://127.0.0.1:8090/rpc/llm.mode] [--alias OLD=NEW]...
+nextsycl switch [--port 8001] [--upstream 127.0.0.1:8085] [--studio http://127.0.0.1:8090/internal_api/studio/llm.mode] [--alias OLD=NEW]...
                 [--images 127.0.0.1:8086]
 nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once]     # as root
 ```

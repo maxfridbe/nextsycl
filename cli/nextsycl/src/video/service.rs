@@ -169,7 +169,8 @@ pub fn start(cfg: &Config, raw: &[String]) -> Result<(), String> {
         daemon_args.extend(["--gpu-lock".into(), lock]);
     }
     if let Some(sw) = cfg.get("NS_VIDEO_LLM_SWITCHER") {
-        daemon_args.extend(["--llm-switcher".into(), sw]);
+        // a nextsycl.conf written before the studio's methods moved (2026-12-01) names /rpc/llm.mode: the same method now
+        daemon_args.extend(["--llm-switcher".into(), sw.replace("/rpc/llm.mode", "/internal_api/studio/llm.mode")]);
     }
     // serve says where it is (--door); a daemon started by hand has no door to ask
     if let Some(door) = super::opt(raw, "--door") {
