@@ -1,16 +1,13 @@
-/** The only module that talks to the server. */
+/** The only module that talks to the server: its routes' typed client (src/gen/routes.ts). */
+import { routes } from "./gen/routes.js";
+import type { Model3dGenerateReq, Model3dRigReq } from "./gen/routes.js";
 import type { Answer, Gpu, Info, Made, Progress } from "./types.js";
 
-async function getJSON<T>(path: string): Promise<T> {
-  const r = await fetch(path);
-  if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-  return (await r.json()) as T;
-}
+const r = routes();
 
-async function post(path: string, body: Record<string, unknown>): Promise<Answer> {
-  const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const j = (await r.json()) as Answer & { error?: { message: string } };
-  if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
+/** a request's answer, its links relative to the page (the page asks for url: JSON; an error carries the server's message) */
+async function made(p: Promise<unknown>): Promise<Answer> {
+  const j = (await p) as Answer;
   return Array.isArray(j.data) ? { ...j, data: j.data.map(local) } : j;
 }
 
@@ -18,15 +15,15 @@ async function post(path: string, body: Record<string, unknown>): Promise<Answer
 const local = (m: Made): Made => ({ ...m, url: here(m.url), ...(m.picture ? { picture: here(m.picture) } : {}) });
 
 export const api = {
-  info: () => getJSON<Info>("internal_api/info"),
-  progress: () => getJSON<Progress>("internal_api/progress"),
-  gpu: () => getJSON<Gpu>("internal_api/gpu"),
-  history: async () => (await getJSON<{ data: Made[] }>("internal_api/history")).data.map(local),
-  cancel: async () => { await fetch("internal_api/cancel", { method: "POST" }); },
+  info: (): Promise<Info> => r.info(),
+  progress: (): Promise<Progress> => r.progress(),
+  gpu: (): Promise<Gpu> => r.gpu() as unknown as Promise<Gpu>,
+  history: async (): Promise<Made[]> => ((await r.history()) as { data: Made[] }).data.map(local),
+  cancel: async () => { await r.cancel({}); },
   /** a mesh from pictures; its answer links the GLB (an error carries the server's message) */
-  generate: (body: Record<string, unknown>) => post("internal_api/model3d/generate", body),
+  generate: (body: Record<string, unknown>) => made(r.generate(body as unknown as Model3dGenerateReq)),
   /** a mesh rigged or animated */
-  rig: (body: Record<string, unknown>) => post("internal_api/model3d/rig", body),
+  rig: (body: Record<string, unknown>) => made(r.rig(body as unknown as Model3dRigReq)),
 };
 
 /** A link the server gave, made relative to the page (which may be served under the front door's /open/<id>/): a

@@ -1,0 +1,581 @@
+openapi: 3.1.0
+info:
+  description: 'A server''s own routes (127.0.0.1; everything but the pages and /health under /internal_api/: docs/api-standard.md; the front door serves a model''s page under /open/<id>/). Generated from its #[route] handlers by `nextsycl gen-api`: do not edit.'
+  title: nextsycl 3D server (nextsycl model3d serve)
+  version: generated
+servers:
+- url: /
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Whether the server answers
+      tags:
+      - page
+  /internal_api/cancel:
+    post:
+      operationId: cancel
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cancelled'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Stops a request (between steps): the one named (the front door''s job, running or waiting), else the one running'
+      tags:
+      - page
+  /internal_api/files/{name}:
+    get:
+      operationId: file
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                format: binary
+                type: string
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+            image/png:
+              schema:
+                format: binary
+                type: string
+            model/gltf-binary:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: A GLB or a PLY (splats) made here, its picture (<f>.png) or its settings (<f>.json), by the name its answer's link ends in
+      tags:
+      - files
+  /internal_api/gpu:
+    get:
+      operationId: gpu
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Gpu'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The card: its name, memory, power and temperatures'
+      tags:
+      - page
+  /internal_api/history:
+    get:
+      description: 'The meshes in the output directory, newest first ({data: [...]}; read from it each time: the front door''s model3d.tool writes meshes here too, and deleted ones drop out)'
+      operationId: history
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The meshes in the output directory, newest first ({data: [...]}; read from it each time: the front door''s'
+      tags:
+      - page
+  /internal_api/info:
+    get:
+      operationId: info
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The model, what it does (generate, texture, refine, rig, animate, splats), its defaults and its options
+      tags:
+      - page
+  /internal_api/model3d/generate:
+    post:
+      operationId: generate
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Model3dGenerateReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+            model/gltf-binary:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A mesh from pictures (image, or images [{image, side}]: several views), or splats (a splatting model); with mesh or file it paints (texture) or refines that mesh; response_format glb (the file), ply (splats) or url (JSON with its link)'
+      tags:
+      - internal
+  /internal_api/model3d/rig:
+    post:
+      operationId: rig
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Model3dRigReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+            model/gltf-binary:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A mesh rigged (a skeleton and skin weights) or animated (prompt: the motion): mesh (GLB or OBJ, base64 / a data: URL) or file (a GLB made here); response_format glb or url'
+      tags:
+      - internal
+  /internal_api/progress:
+    get:
+      operationId: progress
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'What the server is doing now (the page polls it): busy, its phase, how far, seconds'
+      tags:
+      - page
+  /internal_api/v1/models:
+    get:
+      operationId: models
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelList'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The model served, as OpenAI lists models
+      tags:
+      - openai
+components:
+  schemas:
+    CancelReq:
+      description: What a cancel takes
+      properties:
+        id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'that request only (the front door''s job), running or waiting; none: the one running'
+      type: object
+    Cancelled:
+      description: What a cancel did
+      properties:
+        cancelled:
+          description: a request running was told to stop
+          type: boolean
+        id:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - cancelled
+      type: object
+    FileName:
+      description: A file a link names (`.../files/{name}`)
+      properties:
+        name:
+          description: the file's name as the answer's url has it
+          type: string
+      required:
+      - name
+      type: object
+    Gpu:
+      description: The card a model server runs on, as its page shows it
+      properties:
+        name:
+          type: string
+        power_w:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'watts now (none: the driver does not say)'
+        temp_pkg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: °C
+        temp_vram:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the memory's °C
+        vram_total_mb:
+          type: integer
+        vram_used_mb:
+          type: integer
+      required:
+      - name
+      - vram_used_mb
+      - vram_total_mb
+      type: object
+    Health:
+      description: Whether the server answers (and has its model loaded)
+      properties:
+        status:
+          description: ok, or loading (HTTP 503 then)
+          type: string
+      required:
+      - status
+      type: object
+    Model3dGenerateReq:
+      additionalProperties: true
+      description: What model3d.generate takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        cfg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: guidance
+        faces:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: at most this many triangles (decimated to it)
+        file:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: or a GLB made here to paint or refine (its file name or url), as mesh
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        image:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (model3d.upload); a transparent background is the object''s outline, an opaque one is cut out (remove_background)'
+        images:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: 'several views of the object (a multi-view model: model3d.info''s abilities.views); each a picture or {image, side}'
+          items:
+            oneOf:
+            - type: string
+            - properties:
+                image:
+                  type: string
+                side:
+                  description: front, back, left, right, top, bottom, or an azimuth in degrees
+                  type: string
+              type: object
+          maxItems: 8
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        mesh:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a mesh to paint instead of making one (a model whose card says paint: Hunyuan3D 2.1, hunyuan3d-2.1-paint), or to refine (a model whose card says refine, named: Hi3D - model3d.refine): a GLB or OBJ as base64 or a data: URL; image says how it is painted or what it looks like'
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id; none: the loaded one, else the first enabled'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: the engine's own (model3d.info lists them)
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
+          maxLength: 200
+        remove_background:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: cut the background out of an opaque picture
+        resolution:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'the shape''s grid / octree resolution: detail against time and memory'
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: denoising steps of each stage
+        texture:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'PBR textures too (base colour, metallic-roughness); default: what the model does (model3d.info)'
+        texture_size:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: the texture's side in texels
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
+      type: object
+    Model3dRigReq:
+      additionalProperties: true
+      description: What model3d.rig takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        cfg:
+          anyOf:
+          - type: number
+          - type: 'null'
+        file:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: or a GLB made here (model3d.generate's file name or url)
+        fps:
+          anyOf:
+          - type: number
+          - type: 'null'
+        frames:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'an animating model: frames to make'
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        mesh:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the mesh: GLB or OBJ as base64, a data: URL or upload:<name> (model3d.upload)'
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id; none: the loaded one, else the first enabled'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: the engine's own
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'an animating model: the motion, in words ("a dragon flapping its wings")'
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: idempotent submit (as model3d.generate)
+          maxLength: 200
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends; false: answer at once with the job'
+      type: object
+    ModelEntry:
+      description: A model in OpenAI's list
+      properties:
+        created:
+          type: integer
+        id:
+          type: string
+        object:
+          description: model
+          type: string
+        owned_by:
+          type: string
+      required:
+      - id
+      - object
+      - owned_by
+      - created
+      type: object
+    ModelList:
+      description: 'OpenAI''s list of models: the one this server serves'
+      properties:
+        data:
+          items:
+            $ref: '#/components/schemas/ModelEntry'
+          type: array
+        object:
+          description: list
+          type: string
+      required:
+      - object
+      - data
+      type: object

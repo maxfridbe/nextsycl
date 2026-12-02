@@ -70,6 +70,7 @@ pub fn route_tables() -> Vec<(&'static str, &'static str, Vec<rpcgen::RouteInfo>
         ("image", "nextsycl image server (nextsycl image serve)", crate::image::route_infos(),
          vec!["wfe/image/src/gen/routes.ts", "wfe/ocr/src/gen/routes.ts", "wfe/svg/src/gen/routes.ts"]),
         ("audio", "nextsycl audio server (nextsycl audio serve)", crate::audio::route_infos(), vec!["wfe/audio/src/gen/routes.ts"]),
+        ("model3d", "nextsycl 3D server (nextsycl model3d serve)", crate::model3d::route_infos(), vec!["wfe/model3d/src/gen/routes.ts"]),
         ("llm", "nextsycl chat server (nextsycl serve FILE)", crate::serve::route_infos(), vec![]),
     ]
 }

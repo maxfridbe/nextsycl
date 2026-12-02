@@ -40,8 +40,16 @@ use nextsycl_model3d::{MeshRequest, Model3dEngine, RigRequest, View};
 use serde_json::{json, Value};
 
 use crate::http::{self, Conn};
+use crate::page::Cx;
 use crate::serve::cors_headers;
 use crate::telemetry::Telemetry;
+
+pub mod routes;
+
+/// The 3D server's routes, described (`nextsycl gen-api`: wfe/model3d's client, docs/api/model3d.openapi.yml)
+pub fn route_infos() -> Vec<rpcgen::RouteInfo> {
+    routes::infos()
+}
 
 /// Sets the progress back to not busy when dropped
 struct Idle<'a>(&'a Mutex<Value>);
@@ -205,56 +213,24 @@ impl Model3dServer {
             Err(e) => return http::respond(&mut s, 400, &err(e)),
         };
         let cors = cors_headers(req.origin.as_deref(), &self.cors);
-        match (req.method.as_str(), req.path.as_str()) {
-            ("OPTIONS", _) => {
-                let h = format!("{cors}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n");
-                http::respond_bytes(&mut s, 204, "text/plain", b"", &h)
+        let mut cx = Cx { s, req, cors };
+        if cx.req.method == "OPTIONS" {
+            let h = "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n";
+            return cx.bytes(204, "text/plain", b"", h);
+        }
+        if self.wfe.is_some() && cx.req.method == "GET" {
+            let p = cx.req.path.clone();
+            if p == "/" || p == "/index.html" {
+                return self.page(&mut cx.s, &cx.cors);
             }
-            ("GET", "/") | ("GET", "/index.html") if self.wfe.is_some() => self.page(&mut s, &cors),
-            ("GET", p) if self.wfe.is_some() && (p.starts_with("/ui/") || p.starts_with("/static/")) => self.asset(&mut s, p, &cors),
-            ("GET", "/internal_api/gpu") => http::respond_with(&mut s, 200, &self.gpu_json(), &cors),
-            ("GET", "/health") => http::respond_with(&mut s, 200, &json!({"status": "ok"}), &cors),
-            ("GET", "/internal_api/v1/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
-                {"id": self.model, "object": "model", "owned_by": "nextsycl", "created": 0}]}), &cors),
-            ("GET", "/internal_api/info") => {
-                let mut info = self.info();
-                crate::idle::stamp(&mut info, self.loaded_at, self.idle);
-                http::respond_with(&mut s, 200, &info, &cors)
+            if p.starts_with("/ui/") || p.starts_with("/static/") {
+                return self.asset(&mut cx.s, &p, &cx.cors);
             }
-            ("GET", "/internal_api/progress") => {
-                let mut p = self.progress.lock().unwrap().clone();
-                p["waiting"] = json!(self.waiting.load(Ordering::Relaxed));
-                p["request_id"] = json!(self.cancel.current());
-                http::respond_with(&mut s, 200, &p, &cors)
-            }
-            ("GET", "/internal_api/history") => {
-                // read again: the front door's model3d.tool writes meshes here too, and deleted ones drop out
-                let mut h = self.history.lock().unwrap();
-                if let Some(d) = &self.out_dir {
-                    *h = earlier(d);
-                }
-                http::respond_with(&mut s, 200, &json!({"data": h.iter().collect::<Vec<_>>()}), &cors)
-            }
-            ("POST", "/internal_api/cancel") => {
-                let busy = self.progress.lock().unwrap()["busy"] == true;
-                let id = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v["id"].as_str().map(str::to_string));
-                let running = self.cancel.request(id.as_deref(), busy);
-                http::respond_with(&mut s, 200, &json!({"cancelled": running, "id": id}), &cors)
-            }
-            ("GET", p) if p.starts_with("/internal_api/files/") => self.file(&mut s, &p["/internal_api/files/".len()..], &cors),
-            ("POST", p @ ("/internal_api/model3d/generate" | "/internal_api/model3d/rig")) => {
-                let body: Value = match serde_json::from_slice(&req.body) {
-                    Ok(v) => v,
-                    Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
-                };
-                let base = req.host.as_deref().map(|h| format!("http://{h}")).unwrap_or_default();
-                match self.run_request(p.ends_with("/rig"), &body, &base) {
-                    Ok((Some(v), _, _)) => http::respond_with(&mut s, 200, &v, &cors),
-                    Ok((None, bytes, kind)) => http::respond_bytes(&mut s, 200, kind, &bytes, &cors),
-                    Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
-                }
-            }
-            _ => http::respond_with(&mut s, 404, &err(format!("no route {} {}", req.method, req.path)), &cors),
+        }
+        // the API: what routes.rs declares
+        if !crate::page::serve(routes::table(), self, &mut cx, routes::fail) {
+            let m = format!("no route {} {}", cx.req.method, cx.req.path);
+            cx.json(404, &err(m));
         }
     }
 
