@@ -3,6 +3,18 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## Port: Nemotron-Labs-Image-30B-A3B (user asked 2026-12-02)
+
+nvidia/Nemotron-Labs-Image-30B-A3B @ 64f7f6d8 (2026-12-01): the raster image generator of NVIDIA's Nemotron-Labs-VisualCreation
+("Pixel as Code"). An autoregressive text-to-image model: a Nemotron 30B-A3B MoE that writes discrete visual tokens, decoded by
+its bundled tokenizer (Nemotron-Labs-Image-Tokenizer, an L24 SQ ViT). 133 GB of safetensors (bf16), transformers code. Licence:
+NVIDIA One-Way Noncommercial - non-commercial only. Not started; card and paper not read yet.
+
+- [ ] Read the card, paper.pdf and the transformers code: the token grammar, sizes, sampling, the tokenizer's decoder
+- [ ] Reuse: the nemotronh engine and silo (Nemotron 3.5 Super: Mamba + MoE kernels) for the 30B-A3B, if the backbone matches
+- [ ] Quantize for the cards (int8 / k-quants), parity against the transformers code on the CPU; `image.generate` card
+- [ ] Speed on the B70 / B65 (tokens per picture, seconds per picture) and the licence on the card (commercial: false)
+
 ## Inkling-2-Mini (2026-11-22)
 
 Engine `llm/inkling2` (`inkling2_loop`), cards `inkling-2-mini-q4kxl` / `-q8kxl`; notes, parity and speed in
