@@ -8,6 +8,7 @@ pub mod engine;
 mod ffi;
 pub mod model;
 pub mod plan;
+pub mod vision;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -35,6 +36,7 @@ pub type ModelResult<T> = std::result::Result<T, Error>;
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_MM31_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 4096: every pass streams the experts that are off the cards once)", at: At::Load },
+    EngineOption { name: "vision", env: "NS_MM31_VISION", value: "FILE|0", help: "the vision tower's mmproj GGUF (default: an mmproj*.gguf beside the model; 0: no pictures)", at: At::Load },
     EngineOption { name: "vram-gib", env: "NS_MM31_VRAM_GIB", value: "GIB", help: "VRAM a card may fill with kept experts (default: what is free after the arena, the sessions' caches and a spare)", at: At::Load },
     EngineOption { name: "pin-gib", env: "NS_MM31_PIN_GIB", value: "GIB", help: "pinned host memory, in all, for more kept experts (default: what is available less 16, at most 40)", at: At::Load },
     EngineOption { name: "split", env: "NS_MM31_SPLIT", value: "LAYERS", help: "with two GPUs, the layers on the first - the one that computes less (units x clock) unless NS_MM31_ORDER=asis (default: 40%)", at: At::Load },
@@ -191,6 +193,13 @@ impl Engine for engine::MiniMax<'_> {
     }
     fn read_checkpoint(&self, mut r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint::new(engine::Checkpoint::read_from(&mut r)?))
+    }
+
+    fn image_marker(&self) -> Option<&str> {
+        self.vision.as_ref().map(|_| vision::MARKER)
+    }
+    fn image_tokens(&self, bytes: &[u8]) -> Result<Vec<u32>> {
+        self.vision.as_ref().ok_or_else(|| nextsycl_core::Error("no vision tower (an mmproj*.gguf beside the model, or NS_MM31_VISION)".into()))?.tokens(bytes)
     }
 
     fn gpu_info(&self) -> Vec<GpuInfo> {

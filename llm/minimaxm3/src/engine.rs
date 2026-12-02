@@ -841,6 +841,8 @@ pub struct MiniMax<'g> {
     ds_caps: Mutex<HashMap<usize, Captures>>,
     out_norm: DevBuf,
     embd: ConstTensor,
+    /// the vision tower (the mmproj file beside the model: NS_MM31_VISION), when there is one; it runs on the last card
+    pub vision: Option<crate::vision::Vision>,
     head: Mat,
     pub load_seconds: f64,
     pub load_bytes: u64,
@@ -1660,6 +1662,26 @@ impl<'g> MiniMax<'g> {
                             b
                         }).sum()), gib(c.kept.0), gib(arena_bytes), gib(c.stage.len), gib(c.xfer.len), kv_tokens, gib(kv_tokens * (c.layers.len() * 2 * (g.n_kv_head * g.head_dim) as usize * 2 + layers[c.layers.clone()].iter().filter(|l| l.idx.is_some()).count() * g.indexer.key_len as usize * 2))));
         }
+        // the vision tower: its file and settings here, its weights read a block at a time into the last card's prompt
+        // arena when a picture comes
+        let vision = match crate::vision::sidecar(&f.paths[0]) {
+            Some(path) => match crate::vision::Vision::open(&path, f, g.n_embd as usize) {
+                Ok(v) if crate::vision::work_bytes(&v.cfg, v.cfg.max_pixels as usize / (v.cfg.patch * v.cfg.patch)) <= arena_bytes => {
+                    log(format!("vision tower: {} ({} blocks of {}; pictures of up to {} positions, on {})", path.display(), v.cfg.layers, v.cfg.dim,
+                                v.cfg.max_pixels as usize / (v.cfg.patch * v.cfg.merge).pow(2), cards.last().map_or("?", |c| c.gpu.name.as_str())));
+                    Some(v)
+                }
+                Ok(_) => {
+                    log(format!("vision tower: {} is not read (the prompt arena of {:.2} GiB is too small for its largest picture): no pictures", path.display(), gib(arena_bytes)));
+                    None
+                }
+                Err(x) => {
+                    log(format!("vision tower: {} is not read ({}): no pictures", path.display(), x.0));
+                    None
+                }
+            },
+            None => None,
+        };
         Ok(MiniMax {
             file: f,
             guesser,
@@ -1674,6 +1696,7 @@ impl<'g> MiniMax<'g> {
             ds_caps: Mutex::new(HashMap::new()),
             out_norm,
             embd,
+            vision,
             head,
             load_seconds: t0.elapsed().as_secs_f64(),
             load_bytes: bytes + kept as u64,
@@ -1918,6 +1941,8 @@ impl<'g> MiniMax<'g> {
         let t = self.file.tensor(&c.name).ok_or_else(|| e("token_embd missing"))?;
         let mut host = vec![0u8; tokens.len() * row];
         for (i, &tok) in tokens.iter().enumerate() {
+            // a picture's position: token 0's row read, the picture's own row written over it below
+            let tok = if crate::vision::is_image(tok) { 0 } else { tok };
             if tok as u64 >= self.g.n_vocab {
                 return Err(e(format!("token {tok} outside the vocabulary of {}", self.g.n_vocab)));
             }
@@ -1929,8 +1954,31 @@ impl<'g> MiniMax<'g> {
         // SAFETY: raw holds tokens * row bytes = tokens * cols values of the type; x tokens * cols floats.
         let rc = unsafe { (self.k.dequant)(cd.gpu.raw(), c.ty.code() as i32, raw.ptr().cast_const(), tokens.len() * c.cols, x.fp()) };
         ffi::check(rc, "dequant (embedding)")?;
+        if tokens.iter().any(|t| crate::vision::is_image(*t)) {
+            self.vision.as_ref().ok_or_else(|| e("a picture's span, and no vision tower (NS_MM31_VISION)"))?.put(tokens, &x)?;
+        }
         cd.gpu.sync()?;
         Ok(x)
+    }
+
+    /// The rows of the pictures among `tokens` not made yet, before the passes that read them: the tower on the last card,
+    /// in its prompt arena (under the work lock, the prompt passes' arena taken)
+    fn image_rows_for(&self, tokens: &[u32]) -> Result<()> {
+        if !tokens.iter().any(|t| crate::vision::is_image(*t)) {
+            return Ok(());
+        }
+        let vis = self.vision.as_ref().ok_or_else(|| e("a picture's span, and no vision tower (NS_MM31_VISION)"))?;
+        let todo = vis.pending(tokens)?;
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let _w = self.work.lock().unwrap();
+        self.use_arena(8)?;
+        let cd = self.cards.last().unwrap();
+        for img in todo {
+            vis.rows(&cd.gpu, cd.ar(), &img)?;
+        }
+        Ok(())
     }
 
     // ---- the layer
@@ -3818,6 +3866,7 @@ impl<'g> MiniMax<'g> {
     }
 
     pub fn feed_until(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> Result<(usize, Vec<f32>)> {
+        self.image_rows_for(tokens)?;
         // NS_MM31_PIPE=0: the chunks one after the other (with the stages' taps, for `check` with a small chunk)
         if self.cards.len() == 2 && tokens.len() > prefill_chunk() && std::env::var("NS_MM31_PIPE").map_or(true, |v| v != "0") {
             return self.feed_pipe(s, tokens, stop);
@@ -3835,6 +3884,7 @@ impl<'g> MiniMax<'g> {
     }
 
     pub fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        self.image_rows_for(tokens)?;
         self.pass(s, tokens, n_out, tap)
     }
 

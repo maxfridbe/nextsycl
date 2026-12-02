@@ -543,6 +543,18 @@ pub(crate) fn close_thinking(mut text: String) -> String {
     text
 }
 
+/// MiniMax-M3's prompt with its thinking closed when it is open or left to the model (`]~b]ai\n<mm:think>`, or the
+/// adaptive `]~b]ai\n`): the template's own disabled form, `]~b]ai\n</mm:think>`; any other prompt as it is
+pub(crate) fn close_mm_thinking(mut text: String) -> String {
+    if text.ends_with("]~b]ai\n<mm:think>") {
+        text.truncate(text.len() - "<mm:think>".len());
+        text.push_str("</mm:think>");
+    } else if text.ends_with("]~b]ai\n") {
+        text.push_str("</mm:think>");
+    }
+    text
+}
+
 fn text_of(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -1225,6 +1237,8 @@ impl Server {
         // think_budget 0: a prompt that opens the thinking has it closed (`<think>\n\n</think>\n\n`, Qwen's non-thinking form)
         if ask.think == Some(0) && text.trim_end().ends_with("<think>") {
             text = close_thinking(text);
+        } else if ask.think == Some(0) {
+            text = close_mm_thinking(text);
         }
         // the answer starts in its thinking when the prompt opens it (a template's non-thinking mode closes it there)
         let opens_thinking = text.trim_end().ends_with("<think>");
@@ -1540,13 +1554,18 @@ mod tests {
         assert_eq!(pick_slot(&free3, &ids, usize::MAX), Some(1));
     }
     use super::cors_headers;
-    use super::{calls_of, close_thinking, content_of, py_json, safe_end, typed_args};
+    use super::{calls_of, close_mm_thinking, close_thinking, content_of, py_json, safe_end, typed_args};
     use serde_json::json;
 
     #[test]
     fn a_closed_thinking_is_qwens_non_thinking_form() {
         assert_eq!(close_thinking("<|im_start|>assistant\n<think>\n".into()), "<|im_start|>assistant\n<think>\n\n</think>\n\n");
         assert_eq!(close_thinking("<｜Assistant｜><think>".into()), "<｜Assistant｜><think>\n\n</think>\n\n");
+        // MiniMax-M3: the enabled and the adaptive prompt end as the disabled one does; the disabled one and others stay
+        assert_eq!(close_mm_thinking("[e~[\n]~b]ai\n<mm:think>".into()), "[e~[\n]~b]ai\n</mm:think>");
+        assert_eq!(close_mm_thinking("[e~[\n]~b]ai\n".into()), "[e~[\n]~b]ai\n</mm:think>");
+        assert_eq!(close_mm_thinking("[e~[\n]~b]ai\n</mm:think>".into()), "[e~[\n]~b]ai\n</mm:think>");
+        assert_eq!(close_mm_thinking("<|im_start|>assistant\n".into()), "<|im_start|>assistant\n");
     }
 
     #[test]
