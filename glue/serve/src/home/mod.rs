@@ -72,6 +72,8 @@ pub fn route_tables() -> Vec<(&'static str, &'static str, Vec<rpcgen::RouteInfo>
         ("audio", "nextsycl audio server (nextsycl audio serve)", crate::audio::route_infos(), vec!["wfe/audio/src/gen/routes.ts"]),
         ("model3d", "nextsycl 3D server (nextsycl model3d serve)", crate::model3d::route_infos(), vec!["wfe/model3d/src/gen/routes.ts"]),
         ("llm", "nextsycl chat server (nextsycl serve FILE)", crate::serve::route_infos(), vec![]),
+        // the daemon's (its Unix socket; the studio and the front door call it): a document, no page
+        ("video-engine", "nextsycl video daemon (nextsycl video start: /internal_api/engine/... on its socket)", crate::video::daemon::route_infos(), vec![]),
     ]
 }
 

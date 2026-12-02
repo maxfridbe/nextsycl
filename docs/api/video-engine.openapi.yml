@@ -1,0 +1,313 @@
+openapi: 3.1.0
+info:
+  description: 'A server''s own routes (127.0.0.1; everything but the pages and /health under /internal_api/: docs/api-standard.md; the front door serves a model''s page under /open/<id>/). Generated from its #[route] handlers by `nextsycl gen-api`: do not edit.'
+  title: 'nextsycl video daemon (nextsycl video start: /internal_api/engine/... on its socket)'
+  version: generated
+servers:
+- url: /
+paths:
+  /internal_api/engine/gpus:
+    get:
+      operationId: gpus
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The GPUs there are (found at start), each with whether the daemon serves it
+      tags:
+      - engine
+  /internal_api/engine/jobs:
+    get:
+      operationId: jobs
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Every job, newest first, without logs
+      tags:
+      - engine
+    post:
+      operationId: submit
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JobSpec'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Queued'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A job queued: it runs on whichever GPU slot is free (or the one it names), in the order jobs came'
+      tags:
+      - engine
+  /internal_api/engine/jobs/{id}:
+    get:
+      operationId: job
+      parameters:
+      - description: the id POST /internal_api/engine/jobs answered
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: One job with its log and result
+      tags:
+      - engine
+  /internal_api/engine/jobs/{id}/cancel:
+    post:
+      operationId: cancel
+      parameters:
+      - description: the id POST /internal_api/engine/jobs answered
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobStateNow'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Stops a job: a queued one at once, a running one at its next block boundary (a worker that has not answered 180 s later is hung in a kernel: the daemon kills it)'
+      tags:
+      - engine
+  /internal_api/engine/jobs/{id}/remove:
+    post:
+      operationId: remove
+      parameters:
+      - description: the id POST /internal_api/engine/jobs answered
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Removed'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Forgets a job that is not running
+      tags:
+      - engine
+  /internal_api/engine/keep:
+    post:
+      operationId: keep
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/KeepReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Kept'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A GPU''s idle unload held off (the front door''s pins and holds): {gpu (none: every one), seconds (0 ends it)}'
+      tags:
+      - engine
+  /internal_api/engine/shutdown:
+    post:
+      operationId: shutdown
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShuttingDown'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The daemon stopped: the queue cancelled, running jobs stop at their next block boundary, then the engines unload'
+      tags:
+      - engine
+  /internal_api/engine/status:
+    get:
+      operationId: status
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The daemon: its engines, every GPU slot (engine state, process, memory, busy, its job, idle and unload seconds, when its engine loaded and the last clip), the queue'
+      tags:
+      - engine
+  /internal_api/engine/unload:
+    post:
+      operationId: unload
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GpuReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Unloads'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A GPU''s engine given back (none: every GPU''s): now, or after its running job'
+      tags:
+      - engine
+components:
+  schemas:
+    GpuReq:
+      description: 'Which GPU (none: every one)'
+      properties:
+        gpu:
+          anyOf:
+          - type: integer
+          - type: 'null'
+      type: object
+    JobRef:
+      description: A job by its id
+      properties:
+        id:
+          description: the id POST /internal_api/engine/jobs answered
+          type: string
+      required:
+      - id
+      type: object
+    JobSpec:
+      additionalProperties: true
+      description: 'A job to run: its kind and the kind''s own keys'
+      properties:
+        engine:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a model this daemon has (its --engine ids); none: its --model'
+        gpu:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'the GPU it must run on (one this daemon serves); none: the first free'
+        kind:
+          description: bench-blocks, check-block, denoise, decode, encode, generate
+          type: string
+      required:
+      - kind
+      type: object
+    JobStateNow:
+      description: 'What a cancel did to a job: its state now (or "cancelling: ..." while a running one reaches its next block)'
+      properties:
+        id:
+          type: integer
+        state:
+          type: string
+      required:
+      - id
+      - state
+      type: object
+    KeepReq:
+      description: 'Which GPU''s idle unload to hold off (none: every one) and for how long (0 ends it; at most a day)'
+      properties:
+        gpu:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+      type: object
+    Kept:
+      description: The GPUs kept
+      properties:
+        kept:
+          items:
+            type: integer
+          type: array
+      required:
+      - kept
+      type: object
+    Queued:
+      description: A job queued
+      properties:
+        id:
+          type: integer
+      required:
+      - id
+      type: object
+    Removed:
+      description: A job forgotten
+      properties:
+        id:
+          type: integer
+        removed:
+          type: boolean
+      required:
+      - id
+      - removed
+      type: object
+    ShuttingDown:
+      description: The daemon stopping
+      properties:
+        shutdown:
+          type: string
+      required:
+      - shutdown
+      type: object
+    Unloading:
+      description: An unload asked of one GPU
+      properties:
+        gpu:
+          type: integer
+        unload:
+          description: now, or after the running job
+          type: string
+      required:
+      - gpu
+      - unload
+      type: object
+    Unloads:
+      description: The unloads asked
+      properties:
+        unload:
+          items:
+            $ref: '#/components/schemas/Unloading'
+          type: array
+      required:
+      - unload
+      type: object
