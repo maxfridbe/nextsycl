@@ -73,6 +73,11 @@ use nextsycl_llm::sampling::{sample, Rng};
 
 pub mod routes;
 
+/// The chat server's routes, described (`nextsycl gen-api`: docs/api/llm.openapi.yml)
+pub fn route_infos() -> Vec<rpcgen::RouteInfo> {
+    routes::infos()
+}
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 pub struct Server {
@@ -686,84 +691,22 @@ impl Server {
             Ok(c) => c,
             Err(_) => return,
         }) else { return };
-        let (method, path) = (req.method.as_str(), req.path.as_str());
         // the control routes answer on the socket only: the API port may be open to the network
-        if path.starts_with("/internal_api/server/") && s.kind() != "socket" {
-            return respond(&mut s, 404, &json!({"error": {"message": format!("no route {method} {path} (the control routes are on the server's socket)")}}));
+        if req.path.starts_with("/internal_api/server/") && s.kind() != "socket" {
+            return respond(&mut s, 404, &routes::not_on_port(&req.method, &req.path));
         }
         let cors = cors_headers(req.origin.as_deref(), &self.cors);
-        match (method, path) {
-            ("OPTIONS", _) => {
-                let _ = write!(s, "HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                                   Access-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Max-Age: 600\r\n\
-                                   Content-Length: 0\r\nConnection: close\r\n\r\n");
-            }
-            ("GET", "/health") => respond(&mut s, 200, &json!({"status": "ok"})),
-            ("GET", "/internal_api/status") => {
-                let st = self.status_json();
-                respond(&mut s, 200, &json!({"busy": st["busy"], "prompt_cache": st["prompt_cache"]}))
-            }
-            ("GET", "/internal_api/server/status") => respond(&mut s, 200, &self.status_json()),
-            ("GET", "/internal_api/server/requests") => {
-                let done: Vec<Value> = self.done.lock().unwrap().iter().rev().cloned().collect();
-                let running: Vec<Value> = self.running.lock().unwrap().values().cloned().collect();
-                let last = if running.is_empty() { *self.last_end.lock().unwrap() } else { Some(crate::idle::wall()) };
-                respond(&mut s, 200, &json!({"running": running.first().cloned(), "active": running, "done": done, "keep": self.keep, "parallel": self.parallel,
-                                             "loaded_at": self.loaded_at, "last_request_at": last}))
-            }
-            ("GET", p) if p.starts_with("/internal_api/server/requests/") => {
-                let id: Option<u64> = p["/internal_api/server/requests/".len()..].trim_start_matches('#').parse().ok();
-                let running = id.and_then(|i| self.running.lock().unwrap().get(&i).cloned());
-                let found = running.or_else(|| self.done.lock().unwrap().iter().find(|r| r["id"].as_u64() == id).cloned());
-                match found {
-                    Some(r) => respond(&mut s, 200, &r),
-                    None => respond(&mut s, 404, &json!({"error": {"message": format!("no request {} (the server keeps the last {})",
-                                                                                    &p["/internal_api/server/requests/".len()..], self.keep)}})),
-                }
-            }
-            ("GET", "/internal_api/server/cache") => match self.cache.try_lock() {
-                Ok(c) => {
-                    let list: Vec<Value> = c.list().iter().map(|(t, b, _, disk)| json!({"tokens": t, "bytes": b, "disk": disk})).collect();
-                    respond(&mut s, 200, &json!({"entries": list, "bytes": c.bytes(), "budget": c.budget(), "evictions": c.evictions,
-                                                 "disk": c.disk().map(|(n, b, g)| json!({"entries": n, "bytes": b, "budget": g}))}))
-                }
-                Err(_) => respond(&mut s, 409, &json!({"error": {"message": "a prompt is being read; ask again when it is done"}})),
-            },
-            ("POST", "/internal_api/server/cache/clear") => match self.cache.try_lock() {
-                Ok(mut c) => {
-                    let n = c.clear();
-                    respond(&mut s, 200, &json!({"dropped": n}))
-                }
-                Err(_) => respond(&mut s, 409, &json!({"error": {"message": "a prompt is being read; ask again when it is done"}})),
-            },
-            ("POST", "/internal_api/server/shutdown") => {
-                STOP.store(true, Ordering::SeqCst);
-                respond(&mut s, 200, &json!({"stopping": true, "running": self.inflight.load(Ordering::SeqCst) > 0}))
-            }
-            ("GET", "/v1/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
-                {"id": self.name, "object": "model", "owned_by": "nextsycl", "created": now(), "status": {"value": "loaded"},
-                 "context": self.max_ctx}]}), &cors),
-            ("POST", "/v1/chat/completions") | ("POST", "/internal_api/chat") => {
-                let api = if path == "/internal_api/chat" { Api::Lines } else { Api::OpenAi };
-                let ask = match serde_json::from_slice::<Value>(&req.body).map_err(|e| format!("the body is not JSON: {e}"))
-                    .and_then(|b| self.ask(&b, api)) {
-                    Ok(a) => a,
-                    Err(e) => return http::respond_with(&mut s, 400, &json!({"error": {"message": e}}), &cors),
-                };
-                let via = if api == Api::Lines { "web" } else { s.kind() };
-                let mut rid = 0;
-                let r = self.chat(&mut s, &ask, api, &cors, via, &mut rid);
-                // a request that ended on an error is still recorded
-                if let Some(mut row) = self.running.lock().unwrap().remove(&rid) {
-                    row["state"] = json!("failed");
-                    row["error"] = json!(r.as_ref().err());
-                    self.remember(row);
-                }
-                if let Err(e) = r {
-                    http::respond_with(&mut s, 500, &json!({"error": {"message": e}}), &cors);
-                }
-            }
-            _ => respond(&mut s, 404, &json!({"error": {"message": format!("no route {method} {path}")}})),
+        if req.method == "OPTIONS" {
+            let _ = write!(s, "HTTP/1.1 204 No Content\r\n{cors}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                               Access-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Max-Age: 600\r\n\
+                               Content-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        // the API: what routes.rs declares
+        let mut cx = crate::page::Cx { s, req, cors };
+        if !routes::serve(self, &mut cx) {
+            let m = routes::no_route(&cx.req.method, &cx.req.path);
+            respond(&mut cx.s, 404, &m);
         }
     }
 

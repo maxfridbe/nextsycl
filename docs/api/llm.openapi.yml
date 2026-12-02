@@ -1,0 +1,680 @@
+openapi: 3.1.0
+info:
+  description: 'A server''s own routes (127.0.0.1; everything but the pages and /health under /internal_api/: docs/api-standard.md; the front door serves a model''s page under /open/<id>/). Generated from its #[route] handlers by `nextsycl gen-api`: do not edit.'
+  title: nextsycl chat server (nextsycl serve FILE)
+  version: generated
+servers:
+- url: /
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Whether the server answers
+      tags:
+      - server
+  /internal_api/chat:
+    post:
+      operationId: chatLines
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/x-ndjson:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A chat for a web page, simpler: the answer streamed as lines of JSON (effort, thinking as /internal_api/chat names them)'
+      tags:
+      - page
+  /internal_api/server/cache:
+    get:
+      operationId: cache
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CacheList'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The prompt cache's entries (its socket only); 409 while a prompt is being read with it
+      tags:
+      - control
+  /internal_api/server/cache/clear:
+    post:
+      operationId: cacheClear
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cleared'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Empties the prompt cache (its socket only); 409 while a prompt is being read with it
+      tags:
+      - control
+  /internal_api/server/requests:
+    get:
+      operationId: requests
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The requests running and the last ones done, newest first (its socket only): {running, active, done, keep, parallel, loaded_at, last_request_at}'
+      tags:
+      - control
+  /internal_api/server/requests/{id}:
+    get:
+      operationId: request
+      parameters:
+      - description: 'its id (a leading # is allowed)'
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A request, running or among the last done, in full: its settings, messages, timings (its socket only)'
+      tags:
+      - control
+  /internal_api/server/shutdown:
+    post:
+      operationId: shutdown
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Stopping'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Ends the server once the requests running end, as SIGTERM (its socket only)
+      tags:
+      - control
+  /internal_api/server/status:
+    get:
+      operationId: serverStatus
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerStatus'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The server in full: the model, its cards, the requests running, the cache (its socket only)'
+      tags:
+      - control
+  /internal_api/status:
+    get:
+      operationId: status
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Whether it is busy, and its prompt cache's figures
+      tags:
+      - server
+  /v1/chat/completions:
+    post:
+      operationId: chat
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatCompletion'
+            text/event-stream:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A chat (OpenAI''s chat completions: stream for server-sent events; tools, logprobs); the answer is OpenAI''s chat.completion, or its chunks'
+      tags:
+      - openai
+  /v1/models:
+    get:
+      operationId: models
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LlmModels'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The model served, as OpenAI lists models (llama.cpp's status and the context too)
+      tags:
+      - openai
+components:
+  schemas:
+    CacheEntry:
+      description: A prompt kept in the cache
+      properties:
+        bytes:
+          type: integer
+        disk:
+          description: kept on disk (not on the card)
+          type: boolean
+        tokens:
+          type: integer
+      required:
+      - tokens
+      - bytes
+      - disk
+      type: object
+    CacheFigures:
+      description: 'The prompt cache: prompts read before, kept to be reused'
+      properties:
+        budget:
+          type: integer
+        bytes:
+          type: integer
+        disk:
+          anyOf:
+          - $ref: '#/components/schemas/DiskCache'
+          - type: 'null'
+        entries:
+          type: integer
+        evictions:
+          type: integer
+        live_tokens:
+          description: the tokens the sessions running hold
+          type: integer
+        sessions:
+          description: each running session's tokens
+          items:
+            type: integer
+          type: array
+      required:
+      - entries
+      - bytes
+      - budget
+      - evictions
+      - live_tokens
+      - sessions
+      type: object
+    CacheList:
+      description: The prompt cache's entries
+      properties:
+        budget:
+          type: integer
+        bytes:
+          type: integer
+        disk:
+          anyOf:
+          - $ref: '#/components/schemas/DiskCache'
+          - type: 'null'
+        entries:
+          items:
+            $ref: '#/components/schemas/CacheEntry'
+          type: array
+        evictions:
+          type: integer
+      required:
+      - entries
+      - bytes
+      - budget
+      - evictions
+      type: object
+    ChatBody:
+      additionalProperties: true
+      description: 'A chat: OpenAI''s chat completions body (and /internal_api/chat''s: effort, thinking)'
+      properties:
+        chat_template_kwargs:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: 'llama.cpp''s: enable_thinking (false answers without thinking), reasoning_effort'
+        max_completion_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        max_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        messages:
+          description: '[{role, content}]: content a string or OpenAI''s parts (text, image_url); an assistant''s reasoning_content (/internal_api/chat: thinking) and tool_calls'
+          items:
+            type: object
+          type: array
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id (any: the one served)'
+        reasoning_effort:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'none, low, medium, high or max (/internal_api/chat: effort)'
+        stream:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'as server-sent events (default false; /internal_api/chat: true, as lines)'
+        temperature:
+          anyOf:
+          - type: number
+          - type: 'null'
+        think_budget:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: '0: no thinking - closed before it starts, as enable_thinking false; another number leaves the thinking as the effort says'
+          minimum: 0
+        tool_choice:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'none: no tools'
+        tools:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: OpenAI tool definitions
+        top_p:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - messages
+      type: object
+    ChatChoice:
+      description: One answer of a chat
+      properties:
+        finish_reason:
+          description: stop, length or tool_calls
+          type: string
+        index:
+          type: integer
+        logprobs:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'logprobs: true - each token''s log-probability (OpenAI''s {content: [...]}); else null'
+        message:
+          $ref: '#/components/schemas/ChatMessage'
+      required:
+      - index
+      - message
+      - finish_reason
+      type: object
+    ChatCompletion:
+      description: 'A chat''s answer (OpenAI''s chat.completion; with stream: true its chat.completion.chunk events instead)'
+      properties:
+        choices:
+          items:
+            $ref: '#/components/schemas/ChatChoice'
+          type: array
+        created:
+          type: integer
+        id:
+          description: chatcmpl-<unix seconds>
+          type: string
+        model:
+          type: string
+        object:
+          description: chat.completion
+          type: string
+        timings:
+          $ref: '#/components/schemas/ChatTimings'
+          description: 'nextsycl''s: the prompt and the answer''s counts, times and energy (llama.cpp''s names)'
+        usage:
+          $ref: '#/components/schemas/ChatUsage'
+      required:
+      - id
+      - object
+      - created
+      - model
+      - choices
+      - usage
+      - timings
+      type: object
+    ChatMessage:
+      description: The assistant's message
+      properties:
+        content:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the text; null when the answer is only tool calls
+        reasoning_content:
+          description: the model's thinking (empty when it did not think)
+          type: string
+        role:
+          description: assistant
+          type: string
+        tool_calls:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: 'the tools it called: {id, type: function, function: {name, arguments}}'
+      required:
+      - role
+      - reasoning_content
+      type: object
+    ChatTimings:
+      description: A chat's timings (llama.cpp's names)
+      properties:
+        energy_wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+        predicted_n:
+          description: the answer's tokens
+          type: integer
+        predicted_per_second:
+          type: number
+        prompt_ms:
+          type: number
+        prompt_n:
+          description: the prompt's tokens read (those the cache had not)
+          type: integer
+      required:
+      - prompt_n
+      - prompt_ms
+      - predicted_n
+      - predicted_per_second
+      type: object
+    ChatUsage:
+      description: A chat's token counts
+      properties:
+        completion_tokens:
+          type: integer
+        energy_wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'the cards'' energy over the request, watt-hours (none: the driver does not say)'
+        prompt_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+      required:
+      - prompt_tokens
+      - completion_tokens
+      - total_tokens
+      type: object
+    Cleared:
+      description: The cache emptied
+      properties:
+        dropped:
+          description: entries dropped
+          type: integer
+      required:
+      - dropped
+      type: object
+    DiskCache:
+      description: The disk tier of the prompt cache
+      properties:
+        budget:
+          type: integer
+        bytes:
+          type: integer
+        entries:
+          type: integer
+      required:
+      - entries
+      - bytes
+      - budget
+      type: object
+    Health:
+      description: Whether the server answers (and has its model loaded)
+      properties:
+        status:
+          description: ok, or loading (HTTP 503 then)
+          type: string
+      required:
+      - status
+      type: object
+    LlmGpu:
+      description: A card the model runs on
+      properties:
+        expert_slots:
+          type: integer
+        free:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        host_slots:
+          type: integer
+        index:
+          type: integer
+        layers:
+          description: the layers it runs [first, end)
+          items:
+            type: integer
+          type: array
+        name:
+          type: string
+        pci:
+          anyOf:
+          - type: string
+          - type: 'null'
+        temp_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+        total:
+          description: bytes
+          type: integer
+        vram_temp_c:
+          anyOf:
+          - type: number
+          - type: 'null'
+        watts:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - index
+      - name
+      - total
+      - layers
+      - expert_slots
+      - host_slots
+      type: object
+    LlmModel:
+      description: The model served, in OpenAI's list
+      properties:
+        context:
+          description: its context
+          type: integer
+        created:
+          type: integer
+        id:
+          type: string
+        object:
+          type: string
+        owned_by:
+          type: string
+        status:
+          $ref: '#/components/schemas/ModelState'
+      required:
+      - id
+      - object
+      - owned_by
+      - created
+      - status
+      - context
+      type: object
+    LlmModels:
+      description: OpenAI's list of models
+      properties:
+        data:
+          items:
+            $ref: '#/components/schemas/LlmModel'
+          type: array
+        object:
+          type: string
+      required:
+      - object
+      - data
+      type: object
+    ModelState:
+      description: The model's state in OpenAI's model list (llama.cpp's)
+      properties:
+        value:
+          description: loaded
+          type: string
+      required:
+      - value
+      type: object
+    RequestId:
+      description: A request by its id
+      properties:
+        id:
+          description: 'its id (a leading # is allowed)'
+          type: string
+      required:
+      - id
+      type: object
+    ServerStatus:
+      description: 'The server in full: the model, its cards, the requests running, the cache'
+      properties:
+        active:
+          items: {}
+          type: array
+        busy:
+          type: boolean
+        context:
+          description: the longest context a request may have
+          type: integer
+        contexts:
+          description: each slot's context
+          items:
+            type: integer
+          type: array
+        gpus:
+          items:
+            $ref: '#/components/schemas/LlmGpu'
+          type: array
+        model:
+          type: string
+        mtp:
+          description: a draft (multi-token prediction) is loaded
+          type: boolean
+        parallel:
+          description: requests made at once
+          type: integer
+        prompt_cache:
+          anyOf:
+          - $ref: '#/components/schemas/CacheFigures'
+          - type: 'null'
+        running:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'the first running (as `active[0]`): a request''s row (GET /internal_api/server/requests/{id})'
+        served:
+          description: requests served since it started
+          type: integer
+        stopping:
+          description: shutting down once the requests running end
+          type: boolean
+        uptime_seconds:
+          type: number
+        version:
+          type: string
+        waiting:
+          type: integer
+      required:
+      - model
+      - version
+      - uptime_seconds
+      - context
+      - contexts
+      - mtp
+      - parallel
+      - gpus
+      - busy
+      - active
+      - waiting
+      - served
+      - stopping
+      type: object
+    Status:
+      description: 'Whether it is busy, and its prompt cache (none while a prompt is being read with it: a status never waits)'
+      properties:
+        busy:
+          type: boolean
+        prompt_cache:
+          anyOf:
+          - $ref: '#/components/schemas/CacheFigures'
+          - type: 'null'
+      required:
+      - busy
+      type: object
+    Stopping:
+      description: A shutdown asked for
+      properties:
+        running:
+          description: 'a request is running: the server ends after it'
+          type: boolean
+        stopping:
+          type: boolean
+      required:
+      - stopping
+      - running
+      type: object
