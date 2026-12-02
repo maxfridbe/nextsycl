@@ -173,6 +173,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--token", default="")
+    ap.add_argument("--speak-voice", default="ryan", help="the speech model's voice for the clean recording (default ryan)")
     ap.add_argument("--token-file", default="/var/lib/nextsycl/serve.json")
     ap.add_argument("--api", default="door", choices=("door", "server"), help="the front door's /rpc, or an audio server's own route")
     ap.add_argument("--voice", help="a WAV of clean speech (else --speak)")
@@ -194,7 +195,7 @@ def main():
     else:
         if args.api == "server":
             sys.exit("--api server needs --voice FILE (a clean speech WAV)")
-        body = {"input": args.speak, "response_format": "url"}
+        body = {"input": args.speak, "voice": args.speak_voice, "response_format": "url"}
         if args.speech_model:
             body["model"] = args.speech_model
         r = door.rpc("audio.speak", body)
