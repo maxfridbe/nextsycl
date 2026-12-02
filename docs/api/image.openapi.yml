@@ -1226,6 +1226,13 @@ components:
           description: 'the sequence at most as the model counts it (the picture''s 257 rows and the prompt first: 5000 leaves 4741 tokens of SVG; the cap is 8192, StarCoder''s positions). None: derived from the picture - 4096 for a flat logo, up to 8192 for a busy one. When the limit stops the model the answer''s SVG is closed and `truncated` is true'
           maximum: 8192
           minimum: 260
+        max_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'the SVG''s tokens at most (the picture and the prompt not counted): the cap a caller states without counting the picture''s rows (nextcuda''s name; max_length counts them). None: from max_length, else the model''s default. When the limit stops the model the answer''s SVG is closed and `truncated` is true'
+          maximum: 32768
+          minimum: 1
         max_willing_to_wait_s:
           anyOf:
           - type: number
@@ -1263,6 +1270,20 @@ components:
           - type: 'null'
           description: idempotent submit (as image.generate)
           maxLength: 200
+        render:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'true: the answer also has the SVG drawn on the server (png: a base64 PNG on white, its longer side render_size; resvg, the machine''s fonts) - a preview without a browser'
+        render_size:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 1024
+          description: render's longer side in pixels
+          maximum: 4096
+          minimum: 16
         repetition_penalty:
           anyOf:
           - type: number

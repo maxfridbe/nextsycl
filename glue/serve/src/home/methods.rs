@@ -1088,9 +1088,21 @@ pub struct ImageVectorizeReq {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
     #[schema(min = 260, max = 8192)]
     pub max_length: Option<i64>,
+    /// the SVG's tokens at most (the picture and the prompt not counted): the cap a caller states without counting the picture's rows (nextcuda's name; max_length counts them). None: from max_length, else the model's default. When the limit stops the model the answer's SVG is closed and `truncated` is true
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 1, max = 32768)]
+    pub max_tokens: Option<i64>,
     /// the model's id; none: the loaded one, else the first enabled
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// true: the answer also has the SVG drawn on the server (png: a base64 PNG on white, its longer side render_size; resvg, the machine's fonts) - a preview without a browser
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = false)]
+    pub render: Option<bool>,
+    /// render's longer side in pixels
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 16, max = 4096, default = 1024)]
+    pub render_size: Option<i64>,
     /// a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
     #[schema(min = -9, max = 9, default = 0)]

@@ -562,8 +562,26 @@ export interface ImageVectorizeReq {
    * @maximum 8192
    */
   max_length?: number | null;
+  /**
+   * the SVG's tokens at most (the picture and the prompt not counted): the cap a caller states without counting the picture's rows (nextcuda's name; max_length counts them). None: from max_length, else the model's default. When the limit stops the model the answer's SVG is closed and `truncated` is true
+   * @minimum 1
+   * @maximum 32768
+   */
+  max_tokens?: number | null;
   /** the model's id; none: the loaded one, else the first enabled */
   model?: string | null;
+  /**
+   * true: the answer also has the SVG drawn on the server (png: a base64 PNG on white, its longer side render_size; resvg, the machine's fonts) - a preview without a browser
+   * @default false
+   */
+  render?: boolean | null;
+  /**
+   * render's longer side in pixels
+   * @minimum 16
+   * @maximum 4096
+   * @default 1024
+   */
+  render_size?: number | null;
   /**
    * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
    * @minimum -9

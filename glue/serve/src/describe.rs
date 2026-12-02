@@ -870,10 +870,27 @@ pub fn listing(all: &[Value], cards: &[Value], size_of: &dyn Fn(&str) -> Option<
         let base = card.map(|c| sv(c, "base_model")).filter(|b| !b.is_empty()).unwrap_or_else(|| sv(m, "title"));
         let vram = m["vram_gib"].as_f64().or_else(|| card.and_then(|c| c["vram_gib"].as_f64()));
         let size = size_of(&id).map(|b| (b as f64 / 1e9 * 100.0).round() / 100.0);
-        json!({"id": id, "name": m["title"], "base_model": base, "kind": if native { "native" } else { "chat" },
-               "size_gb": size, "vram_gib": vram,
-               "image_models": if native { card.map(|c| shared_with(c, all, cards)).unwrap_or_default() } else { Vec::new() },
-               "downloaded": registered, "enabled": registered && m["enabled"] != false, "best": best == Some(id.as_str())})
+        let image_models = if native { card.map(|c| shared_with(c, all, cards)).unwrap_or_default() } else { Vec::new() };
+        // whose it is: a chat model, or the text encoder of the image model it comes with (nextcuda's `own`)
+        let own = if !native {
+            "a chat model".to_string()
+        } else {
+            let title = image_models.first().and_then(|i| all.iter().chain(cards).find(|x| x["id"] == i.as_str())).and_then(|x| x["title"].as_str());
+            title.map_or_else(|| "an image model's own".to_string(), |t| format!("{t}'s own"))
+        };
+        let enabled = registered && m["enabled"] != false;
+        // what image.describe can run now, and why not (nextcuda's available / why)
+        let why = if !registered {
+            Some(format!("not downloaded (system.models.pull {id})"))
+        } else if !enabled {
+            Some(format!("disabled (system.enable {id})"))
+        } else {
+            None
+        };
+        let is_best = best == Some(id.as_str());
+        json!({"id": id, "name": m["title"], "base_model": base, "base": base, "kind": if native { "native" } else { "chat" }, "own": own,
+               "size_gb": size, "vram_gib": vram, "image_models": image_models,
+               "downloaded": registered, "enabled": enabled, "available": why.is_none(), "why": why, "best": is_best, "default": is_best})
     };
     for m in all.iter().filter(|m| chat_reads_pictures(m) || is_native(m)) {
         seen.push(sv(m, "id"));
@@ -1159,6 +1176,17 @@ mod tests {
         assert_eq!(qi["image_models"], json!(["qwen-image-2.1-q4km", "qwen-image-2.1-q8", "qwen-image-2.1-turbo-q8"]));
         assert_eq!((list[0]["kind"].as_str(), list[0]["best"].as_bool(), list[0]["image_models"].as_array().map(Vec::len)), (Some("chat"), Some(true), Some(0)));
         assert_eq!((list[3]["downloaded"].as_bool(), list[3]["enabled"].as_bool(), list[3]["image_models"].clone()), (Some(false), Some(false), json!(["p-h3-image"])));
+        // nextcuda's names beside ours: available and why, default (= best), base (= base_model), own
+        assert_eq!((list[0]["available"].as_bool(), &list[0]["why"], list[0]["default"].as_bool(), list[0]["own"].as_str()), (Some(true), &Value::Null, Some(true), Some("a chat model")));
+        assert_eq!((list[1]["base"].as_str(), list[1]["default"].as_bool()), (Some("Qwen3-VL-8B-Instruct"), Some(false)));
+        assert!(list[1]["own"].as_str().is_some_and(|o| o.ends_with("'s own")), "{}", list[1]["own"]);
+        assert_eq!((list[3]["available"].as_bool(), list[3]["why"].as_str()), (Some(false), Some("not downloaded (system.models.pull qwen3-vl-4b-instruct)")));
+        let mut off = all.clone();
+        let i = off.iter().position(|m| m["id"] == "qwen3-vl-8b-instruct").unwrap();
+        off[i]["enabled"] = json!(false);
+        let v = listing(&off, &cards, &|_| None, None);
+        let d = v["describers"].as_array().unwrap().iter().find(|d| d["id"] == "qwen3-vl-8b-instruct").unwrap().clone();
+        assert_eq!((d["available"].as_bool(), d["why"].as_str()), (Some(false), Some("disabled (system.enable qwen3-vl-8b-instruct)")));
     }
 
     #[test]
