@@ -1,0 +1,47 @@
+# MiniMax-M3.1-Flash UD-IQ2_XXS (text; both GPUs, B65 first): tested through a real server, docs/ports/minimax-m31.md round 9; not registered
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: minimax-m3.1-flash-iq2xxs
+kind: llm
+arch: minimax-m3
+license: minimax-community
+commercial: true
+license_note: 'MiniMax Community License (M3.1-Flash; unsloth''s GGUF inherits it): commercial use shows "Built with MiniMax M3.1-Flash" and sends MiniMax a one-time notice (api@minimax.io), or needs its written authorization above US$20 million yearly revenue; its prohibited uses include any military purpose.'
+title: MiniMax-M3.1-Flash UD-IQ2_XXS (both GPUs)
+summary: 'MiniMax-M3.1-Flash in Unsloth''s dynamic 2-bit quant (135 GB), the same model as minimax-m3.1-flash-iq1m with the experts'' gate and up at IQ2_XXS where that card has IQ1_M in 28 layers, over both cards with the experts that do not fit read from the SSD. Against IQ1_M its perplexity on held-out text is 8 to 11% lower and generation about a fifth slower: tg 11.5 / 10.9 / 10.2 tok/s at 2K / 8K / 31K against 14.5 / 13.9 / 11.0, pp 215 to 370 tok/s; text only, under the MiniMax Community License.'
+about: 'unsloth''s dynamic 2-bit quant of MiniMax-M3.1-Flash (135 GB, 116.5 GiB of routed experts: IQ2_XXS gate and up, IQ2_S in the last layer, IQ3_XXS / IQ4_XS down; MiniMax Sparse Attention; the rest as UD-IQ1_M). The experts do not fit the cards: B65 + B70 hold 48 GiB of them in VRAM and 39 GiB in pinned host memory, the rest is read from the SSD (O_DIRECT) - about 5.5 GiB more than IQ1_M to read, so more misses on the B70. Text only; license minimax-community, read it before serving'
+gpus: all
+vram_gib: 30.5
+ram_gib: 46
+ram_cache_gib: 12.7
+streams: true
+ctx: '32768'
+tools: true
+tasks: true
+env:
+  NS_MM31_PIN_GIB: '40'     # as the IQ1_M card: through a server the default is 43 GiB
+files:
+  model:
+    key: minimax-m3.1-flash-ud-iq2xxs-1
+    url: https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/resolve/b17b7f5459c0b8f127ea12ee774409b282521d6a/UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf
+    size: 8243332
+    sha256: 1a8b46c0e135e72dfc38771f2391fee00e6b5450c968ad7c4798950be9f7e65a
+    path: minimax-m3.1-flash-iq2xxs/MiniMax-M3.1-Flash-UD-IQ2_XXS-00001-of-00004.gguf
+  shard-2:
+    key: minimax-m3.1-flash-ud-iq2xxs-2
+    url: https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/resolve/b17b7f5459c0b8f127ea12ee774409b282521d6a/UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00002-of-00004.gguf
+    size: 49926404000
+    sha256: c6d04777476984e6b616f3a62c21f63e350ff7883dbbb9630fc04e847e4f04d7
+    path: minimax-m3.1-flash-iq2xxs/MiniMax-M3.1-Flash-UD-IQ2_XXS-00002-of-00004.gguf
+  shard-3:
+    key: minimax-m3.1-flash-ud-iq2xxs-3
+    url: https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/resolve/b17b7f5459c0b8f127ea12ee774409b282521d6a/UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00003-of-00004.gguf
+    size: 49118488576
+    sha256: 422869dd95af1dca6a91dc2a8d0f11da4e9b12a879cd3922dea241bf8c10b097
+    path: minimax-m3.1-flash-iq2xxs/MiniMax-M3.1-Flash-UD-IQ2_XXS-00003-of-00004.gguf
+  shard-4:
+    key: minimax-m3.1-flash-ud-iq2xxs-4
+    url: https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/resolve/b17b7f5459c0b8f127ea12ee774409b282521d6a/UD-IQ2_XXS/MiniMax-M3.1-Flash-UD-IQ2_XXS-00004-of-00004.gguf
+    size: 35894753536
+    sha256: bdb64203901f69cb706867e1b8f299169bb95cda0db7970876e9fe7d76f8275a
+    path: minimax-m3.1-flash-iq2xxs/MiniMax-M3.1-Flash-UD-IQ2_XXS-00004-of-00004.gguf
+guide: guides/chat.md

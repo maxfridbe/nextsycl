@@ -1,0 +1,28 @@
+# MiniMax-M3.1-Flash UD-IQ2_XXS with the code placement (both GPUs): docs/ports/minimax-m31.md round 9; not registered
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: minimax-m3.1-flash-iq2xxs-code
+kind: llm
+arch: minimax-m3
+license: minimax-community
+commercial: true
+license_note: 'MiniMax Community License (M3.1-Flash; unsloth''s GGUF inherits it): commercial use shows "Built with MiniMax M3.1-Flash" and sends MiniMax a one-time notice (api@minimax.io), or needs its written authorization above US$20 million yearly revenue; its prohibited uses include any military purpose.'
+title: MiniMax-M3.1-Flash UD-IQ2_XXS, code placement (both GPUs)
+summary: 'The minimax-m3.1-flash-iq2xxs card with VRAM and pinned memory filled by a code profile (the experts twelve coding prompts in ten languages used most) instead of the learned one. Measured against the plain card it gave no clear gain on code, tg 11.7 and 11.6 against 11.4 and 11.7 tok/s on two held-out coding prompts, and lost 5 to 6% on prose (tg 14.0 and 13.6 against 14.8 and 14.5), pp the same; MiniMax Community License.'
+about: 'minimax-m3.1-flash-iq2xxs with NS_MM31_PLACEMENT=code: the experts that fill VRAM and pinned memory at load, and seed the recency order, come from the engine''s code profile (decode over 12 coding prompts in 10 languages) rather than the learned one. Decode keeps its recency cache, so the profile decides the cold start. Text only; license minimax-community, read it before serving'
+gpus: all
+vram_gib: 30.5
+ram_gib: 46
+ram_cache_gib: 12.7
+streams: true
+ctx: '32768'
+tools: true
+tasks: true
+env:
+  NS_MM31_PLACEMENT: 'code'   # VRAM and pinned memory filled at load by the engine's code profile, not the learned one
+  NS_MM31_PIN_GIB: '40'     # as the IQ1_M card: through a server the default is 43 GiB
+files:
+  model: minimax-m3.1-flash-ud-iq2xxs-1
+  shard-2: minimax-m3.1-flash-ud-iq2xxs-2
+  shard-3: minimax-m3.1-flash-ud-iq2xxs-3
+  shard-4: minimax-m3.1-flash-ud-iq2xxs-4
+guide: guides/chat.md

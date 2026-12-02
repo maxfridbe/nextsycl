@@ -93,6 +93,12 @@ fn half_proj() -> bool {
     *N.get_or_init(|| std::env::var("NS_MM31_HALF_PROJ").map_or(true, |v| v != "0"))
 }
 
+/// NS_MM31_IDX_HALF=0: the indexer's q and k projections in float32 as stored; by default half (half the bytes a token reads and half their VRAM: a token -1.8%, pp +1.5-4%)
+fn idx_half() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_MM31_IDX_HALF").map_or(true, |v| v != "0"))
+}
+
 /// NS_MM31_BELL=0: the router's result comes back by a blocking read, not the doorbell with the shared expert running behind it
 fn bell() -> bool {
     static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -149,6 +155,13 @@ fn ahead_layers() -> usize {
 fn precopy() -> bool {
     static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("NS_MM31_PRECOPY").map_or(true, |v| v != "0"))
+}
+
+/// NS_MM31_CPU_EXPERTS=N: a one-token pass's experts in pinned memory multiplied on N host threads (AVX-512, cpu.rs) while the card runs the
+/// rest, instead of copied to the card first; 0 (the default): none
+fn cpu_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_MM31_CPU_EXPERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 /// NS_MM31_AHEAD_READS=0: a guessed expert in the file waits for its layer; only those in pinned memory are copied ahead
@@ -698,6 +711,9 @@ struct Card {
     xdeps: Mutex<Vec<i64>>,
     /// the doorbell's word and the router's result (pinned), and the last value rung
     bell: HostBuf,
+    /// NS_MM31_CPU_EXPERTS: pinned, the layer's activations, then a ring of 32 output rows
+    cpu_io: Option<HostBuf>,
+    cpu_at: AtomicUsize,
     ring_at: AtomicUsize,
     bell_seq: std::sync::atomic::AtomicU32,
     /// two hidden states: one token's layers take turns writing one and reading the other (no allocation a layer)
@@ -805,6 +821,9 @@ struct Counts {
     ahead_wanted: AtomicU64,
     /// experts moved into VRAM by recency (each demoting the least recent one to pinned memory)
     promoted: AtomicU64,
+    /// experts multiplied on the host (NS_MM31_CPU_EXPERTS), and the host's time in them
+    cpu_n: AtomicU64,
+    cpu_ns: AtomicU64,
     /// the host's time from the doorbell to the layer's VRAM experts queued (what the shared expert behind the router hides), and how many
     route_ns: AtomicU64,
     route_n: AtomicU64,
@@ -872,6 +891,8 @@ pub struct MiniMax<'g> {
     stage_ok: std::sync::atomic::AtomicBool,
     /// profile: one-token expert stages (gate, up, swiglu + quantize, down, scatter), seconds and bytes of weights read
     stage_t: Mutex<[f64; 6]>,
+    /// NS_MM31_CPU_EXPERTS: the host's threads for expert products
+    cpu_pool: Option<crate::cpu::Pool>,
     /// profile: a wide pass's expert products, seconds in the dequantization to half and in the GEMM
     wide_t: Mutex<(f64, f64)>,
     /// profile: a wide pass's experts by the rows each takes (at most 4, 8, 16, 32, more)
@@ -978,6 +999,76 @@ fn mat(f: &Gguf, gpu: &Arc<Gpu>, name: &str, bytes: &mut u64) -> Result<Mat> {
     Ok(Mat { buf, ty: t.ty, rows, cols })
 }
 
+/// A float32 matrix of the file kept as half (round to nearest even)
+fn mat_half(f: &Gguf, gpu: &Arc<Gpu>, name: &str, bytes: &mut u64) -> Result<Mat> {
+    let t = f.tensor(name).ok_or_else(|| e(format!("{name}: missing")))?;
+    if t.ty != GType::F32 {
+        return mat(f, gpu, name, bytes);
+    }
+    let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
+    let raw = f.read(t).map_err(|x| e(x.0))?;
+    let half: Vec<u8> = raw.chunks_exact(4).flat_map(|c| f32_to_half(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_le_bytes()).collect();
+    let buf = DevBuf::new(gpu, half.len() + 64)?;
+    buf.write(0, &half)?;
+    *bytes += half.len() as u64;
+    Ok(Mat { buf, ty: GType::F16, rows, cols })
+}
+
+/// IQ2_S blocks to floats on the host (ggml's dequantize_row_iq2_s, in the silo kernel's float order): the kernel bench's check
+fn dequant_iq2s(raw: &[u8], n: usize) -> Vec<f32> {
+    let grid = &nextsycl_gguf::format_tables::IQ2S_GRID;
+    let mut out = Vec::with_capacity(n);
+    for b in raw.chunks_exact(82).take(n / 256) {
+        let d = half_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        for g in 0..32 {
+            let (ib32, l) = (g >> 2, g & 3);
+            let qh = b[66 + ib32] as usize;
+            let dl = d * (0.5 + ((b[74 + ib32] >> (4 * (l >> 1))) & 0xf) as f32) * 0.25;
+            let e = grid[b[2 + ib32 * 4 + l] as usize | ((qh << (8 - 2 * l)) & 0x300)];
+            let signs = b[2 + 32 + ib32 * 4 + l];
+            for j in 0..8 {
+                let w = dl * ((e >> (8 * j)) & 255) as f32;
+                out.push(if (signs >> j) & 1 == 1 { -w } else { w });
+            }
+        }
+    }
+    out
+}
+
+/// float32 to IEEE half, round to nearest even (overflow to infinity, subnormals kept)
+fn f32_to_half(v: f32) -> u16 {
+    let b = v.to_bits();
+    let s = ((b >> 16) & 0x8000) as u16;
+    let e = ((b >> 23) & 255) as i32;
+    let m = b & 0x7f_ffff;
+    if e == 255 {
+        return s | 0x7c00 | if m != 0 { 0x200 } else { 0 };
+    }
+    let e2 = e - 127 + 15;
+    if e2 >= 31 {
+        return s | 0x7c00;
+    }
+    if e2 <= 0 {
+        if e2 < -10 {
+            return s;
+        }
+        let m = m | 0x80_0000;
+        let shift = (14 - e2) as u32;
+        let r = m >> shift;
+        let rem = m & ((1 << shift) - 1);
+        let half = 1 << (shift - 1);
+        let r = if rem > half || (rem == half && r & 1 == 1) { r + 1 } else { r };
+        return s | r as u16;
+    }
+    let r = m >> 13;
+    let rem = m & 0x1fff;
+    let mut h = ((e2 as u32) << 10) | r;
+    if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    s | h as u16
+}
+
 fn vecf(f: &Gguf, gpu: &Arc<Gpu>, name: &str, n: usize) -> Result<DevBuf> {
     let t = f.tensor(name).ok_or_else(|| e(format!("{name}: missing")))?;
     if t.ty != GType::F32 || t.elements() as usize != n {
@@ -1008,7 +1099,25 @@ fn profile_prompts() -> bool {
 
 /// The expert profile (NS_EXPERT_PROFILE: "layer expert weight" lines)
 fn read_profile(path: &std::path::Path) -> Option<HashMap<(usize, usize), f64>> {
-    let text = std::fs::read_to_string(path).ok()?;
+    Some(parse_profile(&std::fs::read_to_string(path).ok()?))
+}
+
+/// The code profile (`profiles/code.txt`): decode's expert requests over a varied set of coding prompts (several
+/// languages; completion, edits, explanations, debugging), each prompt's counts normalized, summed. MiniMax-M3.1's
+/// routing, so the same for every quant of it
+const CODE_PROFILE: &str = include_str!("../profiles/code.txt");
+
+/// NS_MM31_PLACEMENT: which ranking fills VRAM and pinned memory at load and seeds the recency stamps - `learned` (the
+/// default: NS_EXPERT_PROFILE, the experts this model's earlier runs asked for) or `code` (the code profile, for a coding
+/// card; NS_EXPERT_PROFILE is still written at the end, not read)
+fn placement_profile() -> Option<HashMap<(usize, usize), f64>> {
+    match std::env::var("NS_MM31_PLACEMENT").as_deref() {
+        Ok("code") => Some(parse_profile(CODE_PROFILE)).filter(|m| !m.is_empty()),
+        _ => std::env::var("NS_EXPERT_PROFILE").ok().and_then(|p| read_profile(std::path::Path::new(&p))),
+    }
+}
+
+fn parse_profile(text: &str) -> HashMap<(usize, usize), f64> {
     let mut m = HashMap::new();
     for line in text.lines().filter(|l| !l.starts_with('#')) {
         let mut it = line.split_whitespace();
@@ -1018,7 +1127,7 @@ fn read_profile(path: &std::path::Path) -> Option<HashMap<(usize, usize), f64>> 
             }
         }
     }
-    Some(m)
+    m
 }
 
 /// One card's weights: its layers
@@ -1037,8 +1146,8 @@ fn load_part(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, range: std::ops::Range<usiz
         let idx = if sparse {
             let kl = g.indexer.key_len as usize;
             Some(Indexer {
-                q: mat(f, gpu, &n("indexer.q_proj"), &mut bytes)?,
-                k: mat(f, gpu, &n("indexer.k_proj"), &mut bytes)?,
+                q: if idx_half() { mat_half(f, gpu, &n("indexer.q_proj"), &mut bytes)? } else { mat(f, gpu, &n("indexer.q_proj"), &mut bytes)? },
+                k: if idx_half() { mat_half(f, gpu, &n("indexer.k_proj"), &mut bytes)? } else { mat(f, gpu, &n("indexer.k_proj"), &mut bytes)? },
                 qn: vecf(f, gpu, &n("indexer.q_norm"), kl)?,
                 kn: vecf(f, gpu, &n("indexer.k_norm"), kl)?,
             })
@@ -1306,7 +1415,7 @@ impl<'g> MiniMax<'g> {
         let short: Vec<usize> = exp_bytes.iter().zip(&vram_left).map(|(a, b)| a.saturating_sub(*b)).collect();
         let short_sum: usize = short.iter().sum::<usize>().max(1);
         let host_left: Vec<usize> = short.iter().map(|s| (host_total as f64 * *s as f64 / short_sum as f64) as usize).map(|h| h / SLAB * SLAB).collect();
-        let profile = std::env::var("NS_EXPERT_PROFILE").ok().and_then(|p| read_profile(std::path::Path::new(&p)));
+        let profile = placement_profile();
         log(format!("experts: {:.1} GiB in all; kept up to {} in VRAM, {:.1} GiB pinned in host memory{}; the rest read from the file ({})",
                     gib(exp_bytes.iter().sum()), vram_left.iter().map(|v| format!("{:.1} GiB", gib(*v))).collect::<Vec<_>>().join(" + "), gib(host_left.iter().sum()),
                     if profile.is_some() { ", hottest first by the expert profile" } else { "" },
@@ -1394,7 +1503,7 @@ impl<'g> MiniMax<'g> {
                     Mutex::new(LayerCache { slots, of, clock: if profile.is_some() { row.len() as u64 + 1 } else { 0 } })
                 })
                 .collect();
-            cards.push(Card { gpu: gpu.clone(), arena_small, arena_big: Mutex::new(None), cur_arena, arena_bytes, extra: Mutex::new(None), layers: range, res, cache, stage, slot: slot_max, xfer, pfs: Mutex::new(PfState { free: (0..PF_SLOTS).collect(), map: HashMap::new() }), xdeps: Mutex::new(Vec::new()), bell: HostBuf::new(gpu, 4096 + 32 * 2048)?, ring_at: AtomicUsize::new(0), bell_seq: 0.into(), flip: [DevBuf::f32(gpu, 8 * g.n_embd as usize)?, DevBuf::f32(gpu, 8 * g.n_embd as usize)?], _vram: dev, _host: host, kept: (vk, hk) });
+            cards.push(Card { gpu: gpu.clone(), arena_small, arena_big: Mutex::new(None), cur_arena, arena_bytes, extra: Mutex::new(None), layers: range, res, cache, stage, slot: slot_max, xfer, pfs: Mutex::new(PfState { free: (0..PF_SLOTS).collect(), map: HashMap::new() }), xdeps: Mutex::new(Vec::new()), bell: HostBuf::new(gpu, 4096 + 32 * 2048)?, cpu_io: if cpu_threads() > 0 { Some(HostBuf::new(gpu, 33 * g.n_embd as usize * 4)?) } else { None }, cpu_at: AtomicUsize::new(0), ring_at: AtomicUsize::new(0), bell_seq: 0.into(), flip: [DevBuf::f32(gpu, 8 * g.n_embd as usize)?, DevBuf::f32(gpu, 8 * g.n_embd as usize)?], _vram: dev, _host: host, kept: (vk, hk) });
         }
 
         // the second drive: a copy of the experts the cards do not keep (a share of them), read beside the model's own file,
@@ -1733,6 +1842,7 @@ impl<'g> MiniMax<'g> {
             cur_wide: false.into(),
             stage_ok: (std::env::var("NS_PROFILE").is_ok_and(|v| v == "1")).into(),
             stage_t: Mutex::new([0.0; 6]),
+            cpu_pool: (cpu_threads() > 0).then(|| crate::cpu::Pool::new(cpu_threads())),
             wide_t: Mutex::new((0.0, 0.0)),
             wide_rows: Mutex::new([0; 5]),
             pf_tokens: Mutex::new((0, 0.0)),
@@ -1797,6 +1907,9 @@ impl<'g> MiniMax<'g> {
         let (a, b, d) = (c.vram.load(Relaxed), c.pinned.load(Relaxed), c.file.load(Relaxed));
         v.push(format!("[experts used: {a} from VRAM, {b} from pinned host memory, {d} read from the file ({:.1}% on the cards); {:.1} GiB read from the file in all; {} moved into VRAM by recency; the host waited {:.2} s for the routers' read-backs in one-token passes, {:.2} s for expert reads and {:.2} s for the layers' final syncs]",
                        100.0 * (a + b) as f64 / (a + b + d).max(1) as f64, self.reader.bytes.load(Relaxed) as f64 / GIB as f64, c.promoted.load(Relaxed), c.rb_ns.load(Relaxed) as f64 * 1e-9, c.join_ns.load(Relaxed) as f64 * 1e-9, c.end_ns.load(Relaxed) as f64 * 1e-9));
+        if c.cpu_n.load(Relaxed) > 0 {
+            v.push(format!("[experts multiplied on the host's {} threads: {}, {:.3} ms each]", cpu_threads(), c.cpu_n.load(Relaxed), c.cpu_ns.load(Relaxed) as f64 * 1e-6 / c.cpu_n.load(Relaxed) as f64));
+        }
         v.push(format!("[read ahead: {} experts guessed and read for the next layer, {} of the {} off-card experts it needed were among them]", c.ahead.load(Relaxed),
                        c.ahead_used.load(Relaxed), c.ahead_wanted.load(Relaxed)));
         if self.pf {
@@ -1893,6 +2006,18 @@ impl<'g> MiniMax<'g> {
             return Err(e(format!("matmul {}x{}: buffers of {} and {} floats for {t} rows", w.rows, w.cols, x.floats(), y.floats())));
         }
         let raw = cd.gpu.raw();
+        if w.ty == GType::F16 {
+            // a half matrix (NS_MM31_IDX_HALF): the activations as half, the half GEMM
+            let m = cd.ar().mark();
+            let x16 = cd.ar().bytes(t * w.cols * 2)?;
+            // SAFETY: sizes checked above; x16 holds t * cols halves, w rows * cols halves.
+            unsafe {
+                ffi::check((self.k.to_f16)(raw, x.fp(), x16.ptr().cast::<u16>(), (t * w.cols) as i64), "to_f16")?;
+                ffi::check((self.k.gemm_f16)(raw, t as i64, w.rows as i64, w.cols as i64, x16.ptr().cast::<u16>().cast_const(), w.cols as i64, w.buf.ptr().cast::<u16>().cast_const(), y.fp(), w.rows as i64, 0), "gemm_f16")?;
+            }
+            cd.ar().rewind(m);
+            return Ok(());
+        }
         if w.ty == GType::F32 {
             // SAFETY: sizes checked above; w holds rows * cols floats (loaded from a shaped tensor).
             let rc = unsafe { (self.k.gemm)(raw, t as i64, w.rows as i64, w.cols as i64, x.fp(), w.cols as i64, w.buf.fp(), y.fp(), w.rows as i64, 0) };
@@ -2013,7 +2138,7 @@ impl<'g> MiniMax<'g> {
         let one = self.one_fns(t).filter(|f| {
             let _ = f;
             self.mmvq_ok(ly.q.ty, ly.q.cols) && self.mmvq_ok(ly.k.ty, ly.k.cols) && self.mmvq_ok(ly.v.ty, ly.v.cols) && self.mmvq_ok(ly.o.ty, ly.o.cols)
-                && ly.idx.as_ref().is_none_or(|ix| ix.q.ty == GType::F32 && ix.k.ty == GType::F32)
+                && ly.idx.as_ref().is_none_or(|ix| ix.q.ty == ix.k.ty && matches!(ix.q.ty, GType::F32 | GType::F16))
         });
         let mut iq_done: Option<DevBuf> = None;
         if let Some(f) = one {
@@ -2036,7 +2161,7 @@ impl<'g> MiniMax<'g> {
                 for r in 0..t {
                     // SAFETY: row r of xn, iq, ik; F32 matrices of their rows.
                     unsafe {
-                        ffi::check((f.mv3)(raw, 0, ix.q.buf.ptr().cast_const(), ix.k.buf.ptr().cast_const(), std::ptr::null(), xn.fp().cast_const().add(r * ix.q.cols), iq.fp().add(r * ih * il), ik.fp().add(r * il), std::ptr::null_mut(),
+                        ffi::check((f.mv3)(raw, ix.q.ty.code() as i32, ix.q.buf.ptr().cast_const(), ix.k.buf.ptr().cast_const(), std::ptr::null(), xn.fp().cast_const().add(r * ix.q.cols), iq.fp().add(r * ih * il), ik.fp().add(r * il), std::ptr::null_mut(),
                                            ix.q.rows as i64, ix.k.rows as i64, 0, ix.q.cols as i64), "indexer q k")?;
                     }
                 }
@@ -2474,6 +2599,13 @@ impl<'g> MiniMax<'g> {
         // one token, with the doorbell: the router writes to pinned host memory and rings; the shared expert is queued behind it, so the GPU works through the host's routing
         let bell_on = t == 1 && bell() && self.one_fns(t).is_some();
         let logits = if bell_on { cd.bell.device_view(64, ne * 4)? } else { a.f32(t * ne)? };
+        // NS_MM31_CPU_EXPERTS: the activation into pinned memory before the router, so it is there when the bell rings
+        let cpu_here = t == 1 && bell_on && self.cpu_pool.is_some() && m.gate.ty == m.up.ty && crate::cpu::supported(m.gate.ty.code() as i32, m.down.ty.code() as i32);
+        if cpu_here {
+            let (one, io) = (self.one_fns(t).unwrap(), cd.cpu_io.as_ref().unwrap().device_view(0, c * 4)?);
+            // SAFETY: x and the pinned buffer hold c floats.
+            ffi::check(unsafe { (one.kcopy)(cd.gpu.raw(), io.ptr().cast::<u32>(), x.fp().cast::<u32>().cast_const(), c as i64) }, "kcopy")?;
+        }
         let f1 = self.one_fns(t).filter(|_| {
             // SAFETY: plain queries.
             unsafe { self.k.silo_moe.as_ref().is_some_and(|f| (f.supported)(m.router.ty.code() as i32, c as i64) != 0) }
@@ -2714,6 +2846,8 @@ impl<'g> MiniMax<'g> {
         }
         // the recency cache: every expert that has to come into VRAM lands directly in an empty VRAM place of the layer; the pinned
         // place it leaves is free after the copy. Without an empty place it runs from the ring and stays where it is.
+        // the experts multiplied on the host: those in pinned memory (a promotion still copies one into VRAM for its next use, on the copy lane)
+        let cpu_job: Vec<bool> = jobs.iter().map(|j| cpu_here && matches!(j, Job::Pinned(..))).collect();
         let mut land: Vec<Option<(usize, DevBuf, i64)>> = (0..njobs).map(|_| None).collect();
         let mut src_ready: Vec<i64> = vec![-1; njobs];
         cache.clock += 1;
@@ -2851,7 +2985,35 @@ impl<'g> MiniMax<'g> {
         let mut copy_t: Vec<i64> = Vec::with_capacity(njobs); // a job's copy ticket
         let mut joined = 0usize; // waves whose reads are joined
         let lane = copy_lane();
+        // a pinned place an earlier demotion wrote is read by the host here: the queue waits for those copies and rings when they are done
+        if cpu_job.iter().zip(&src_ready).any(|(c, r)| *c && *r >= 0) {
+            for (j, r) in src_ready.iter_mut().enumerate() {
+                if cpu_job[j] && *r >= 0 {
+                    ffi::await_ticket(cd.gpu.raw(), *r)?;
+                    *r = -1;
+                }
+            }
+            let f = self.one_fns(t).unwrap();
+            let seq = cd.bell_seq.fetch_add(1, Relaxed) + 1;
+            let flag = cd.bell.device_view(0, 64)?.ptr().cast::<u32>();
+            // SAFETY: as at the router's bell: the card's pinned word, a bound of 10 s.
+            ffi::check(unsafe { (f.doorbell)(cd.gpu.raw(), flag, seq) }, "doorbell")?;
+            let af = unsafe { &*flag.cast::<std::sync::atomic::AtomicU32>() };
+            let t0 = Instant::now();
+            while af.load(std::sync::atomic::Ordering::Acquire) != seq {
+                std::hint::spin_loop();
+                if t0.elapsed().as_secs() >= 10 {
+                    cd.gpu.sync()?;
+                    break;
+                }
+            }
+        }
         let issue_copy = |jobs: &mut Vec<Job>, j: usize, tickets: &[i64], copy_t: &mut Vec<i64>, joined: &mut usize, inflight: &mut Option<Reads>, wait: &mut f64| -> Result<()> {
+            // no copy for a product on the host, unless the expert moves into VRAM for its next use
+            if cpu_job[j] && land[j].is_none() {
+                copy_t.push(-1);
+                return Ok(());
+            }
             // where the copy lands, and what it waits for on the device
             let mut after: Vec<i64> = Vec::new();
             if src_ready[j] >= 0 {
@@ -2971,6 +3133,35 @@ impl<'g> MiniMax<'g> {
                 issue_copy(&mut jobs, issued, &tickets, &mut copy_t, &mut joined, &mut inflight, &mut wait)?;
                 issued += 1;
             }
+            if cpu_job[i] {
+                let Job::Pinned(ex, b) = &jobs[i] else { unreachable!() };
+                let t0 = Instant::now();
+                let one = self.one_fns(t).unwrap();
+                let io = cd.cpu_io.as_ref().unwrap();
+                let xh = io.device_view(0, c * 4)?;
+                let at = cd.cpu_at.fetch_add(1, Relaxed) % 32;
+                let yb = io.device_view((1 + at) * c * 4, c * 4)?;
+                let it = per[*ex][0];
+                // SAFETY: the activation is in the pinned buffer (the router has rung after its copy); the expert's pinned place is not written by any copy
+                // queued or running (waited for above); the output slot is this job's until its copy below has run (32 host products later at the soonest, a bell between).
+                unsafe {
+                    let xs = std::slice::from_raw_parts(xh.ptr().cast::<f32>().cast_const(), c);
+                    let ys_h = std::slice::from_raw_parts_mut(yb.ptr().cast::<f32>(), c);
+                    crate::cpu::expert(self.cpu_pool.as_ref().unwrap(), m.gate.ty.code() as i32, m.down.ty.code() as i32, b.ptr().cast::<u8>().cast_const(), off_up, off_down, fe, c, xs, it.1, ys_h);
+                    ffi::check((one.kcopy)(cd.gpu.raw(), ys.fp().add(it.2 as usize * plane).cast::<u32>(), yb.ptr().cast::<u32>().cast_const(), c as i64), "kcopy")?;
+                }
+                self.counts.cpu_n.fetch_add(1, Relaxed);
+                self.counts.cpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                tickets.push(ffi::mark(cd.gpu.raw())?);
+                while issued < njobs && issued <= i + LA {
+                    if issued > i + 1 && !matches!(jobs[issued], Job::Pinned(..)) {
+                        break;
+                    }
+                    issue_copy(&mut jobs, issued, &tickets, &mut copy_t, &mut joined, &mut inflight, &mut wait)?;
+                    issued += 1;
+                }
+                continue;
+            }
             // the compute queue waits, on the device, for the copy
             ffi::await_ticket(cd.gpu.raw(), copy_t[i])?;
             let (ex, pre_slot) = match &jobs[i] {
@@ -3021,6 +3212,12 @@ impl<'g> MiniMax<'g> {
             let mut cache = cd.cache[li].lock().unwrap();
             for &(j, p) in &left {
                 cache.slots[p].ready = copy_t[j];
+            }
+            // an expert multiplied on the host and promoted: nothing in this pass waited for its copy into VRAM, so its next use does
+            for (j, l) in land.iter().enumerate() {
+                if let (true, Some((v, _, _))) = (cpu_job[j], l) {
+                    cache.slots[*v].ready = copy_t[j];
+                }
             }
             let empty = cache.slots.iter().filter(|sl| sl.vram && sl.occ.is_none()).count();
             for _ in empty..free_places() {
@@ -3220,6 +3417,38 @@ impl<'g> MiniMax<'g> {
                 let kinds = format!("{:?}{:?}", m.gate.ty, m.down.ty);
                 if !seen.contains(&kinds) {
                     seen.push(kinds);
+                    // NS_MM31_CPU_EXPERTS: an expert multiplied on the host from its pinned place, against the same bytes copied to the heap (is pinned memory slow for the CPU?)
+                    if let (Some(pool), true) = (&self.cpu_pool, crate::cpu::supported(m.gate.ty.code() as i32, m.down.ty.code() as i32) && m.gate.ty == m.up.ty) {
+                        let cache = cd.cache[l - cd.layers.start].lock().unwrap();
+                        let pins: Vec<usize> = cache.slots.iter().filter(|s| !s.vram && s.occ.is_some()).take(8).map(|s| s.buf.ptr() as usize).collect();
+                        drop(cache);
+                        let (off_up, off_down, total) = m.layout();
+                        let (fe, xv) = (m.gate.rows, (0..c).map(|i| ((i * 2654435761) % 1000) as f32 * 0.002 - 1.0).collect::<Vec<f32>>());
+                        let mut y = vec![0f32; c];
+                        let heap: Vec<Vec<u8>> = pins.iter().map(|&p| {
+                            // SAFETY: a pinned place holds a whole expert of `total` bytes.
+                            unsafe { std::slice::from_raw_parts(p as *const u8, total) }.to_vec()
+                        }).collect();
+                        let mut tp = Vec::new();
+                        let mut th = Vec::new();
+                        for _ in 0..3 {
+                            for (p, h) in pins.iter().zip(&heap) {
+                                let t0 = Instant::now();
+                                // SAFETY: whole experts of these types, x and y of their sizes.
+                                unsafe { crate::cpu::expert(pool, m.gate.ty.code() as i32, m.down.ty.code() as i32, *p as *const u8, off_up, off_down, fe, c, &xv, 1.0, &mut y) };
+                                tp.push(t0.elapsed().as_secs_f64() * 1e3);
+                                let t0 = Instant::now();
+                                // SAFETY: as above, on the heap copy.
+                                unsafe { crate::cpu::expert(pool, m.gate.ty.code() as i32, m.down.ty.code() as i32, h.as_ptr(), off_up, off_down, fe, c, &xv, 1.0, &mut y) };
+                                th.push(t0.elapsed().as_secs_f64() * 1e3);
+                            }
+                        }
+                        tp.sort_by(|a, b| a.total_cmp(b));
+                        th.sort_by(|a, b| a.total_cmp(b));
+                        if !tp.is_empty() {
+                            eprintln!("[kbench cpu l{l} {:?}/{:?}: an expert on {} threads from pinned memory {:.3} ms median, from the heap {:.3} ms median (8 experts x 3)]", m.gate.ty, m.down.ty, cpu_threads(), tp[tp.len() / 2], th[th.len() / 2]);
+                        }
+                    }
                     let cache = cd.cache[l - cd.layers.start].lock().unwrap();
                     let bases: Vec<u64> = cache.slots.iter().filter(|s| s.vram && s.occ.is_some()).take(used).map(|s| s.buf.ptr() as u64).collect();
                     drop(cache);
@@ -3246,6 +3475,38 @@ impl<'g> MiniMax<'g> {
                             let x16 = cd.ar().bytes(64 * c * 2)?;
                             let y = cd.ar().f32(64 * fe)?;
                             bench(format!("half GEMM 64 rows {fe}x{c}"), fe * c * 2, cd, &mut || ffi::check((self.k.gemm_f16)(cd.gpu.raw(), 64, fe as i64, c as i64, x16.ptr().cast::<u16>().cast_const(), c as i64, w16.ptr().cast::<u16>().cast_const(), y.fp(), fe as i64, 0), "gemm"))?;
+                            // a row type with a host dequantization here (IQ2_S, UD-IQ2_XXS's last layer): the silo's to_half and fused gate+up against it
+                            if m.gate.ty == GType::IQ2S {
+                                ffi::check((one.to_half)(cd.gpu.raw(), code, base, (fe * c) as i64, w16.ptr().cast::<u16>()), "to_half")?;
+                                ffi::check((mf.gu)(cd.gpu.raw(), code, p.cast::<u64>(), off_up as i64, x.fp().cast_const(), p.add(used * 16).cast::<i32>(), h.fp(), used as i64, fe as i64, c as i64, 1.702, 7.0), "gu")?;
+                                cd.gpu.sync()?;
+                                let ev = cd.cache[l - cd.layers.start].lock().unwrap().slots.iter().find(|s| s.buf.ptr() as u64 == bases[0]).map(|s| s.buf.view(0, s.buf.len)).transpose()?;
+                                if let Some(ev) = ev {
+                                    let mut raw = vec![0u8; off_up + m.up.stride];
+                                    ev.read(0, &mut raw)?;
+                                    let gate = dequant_iq2s(&raw[..m.gate.stride], fe * c);
+                                    let up = dequant_iq2s(&raw[off_up..off_up + m.up.stride], fe * c);
+                                    let mut d16 = vec![0u8; fe * c * 2];
+                                    w16.read(0, &mut d16)?;
+                                    let half_bad = d16.chunks_exact(2).zip(&gate).filter(|(b, g)| u16::from_le_bytes([b[0], b[1]]) != f32_to_half(**g)).count();
+                                    let xs: Vec<f32> = vals.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                                    let hv = h.to_f32()?;
+                                    let (mut dot, mut na, mut nb, mut worst) = (0f64, 0f64, 0f64, 0f64);
+                                    for r in 0..fe {
+                                        let g: f64 = (0..c).map(|i| gate[r * c + i] as f64 * xs[i] as f64).sum();
+                                        let u: f64 = (0..c).map(|i| up[r * c + i] as f64 * xs[i] as f64).sum();
+                                        let gx = g.min(7.0);
+                                        let want = gx / (1.0 + (-1.702 * gx).exp()) * (u.clamp(-7.0, 7.0) + 1.0);
+                                        let have = hv[r] as f64;
+                                        dot += want * have;
+                                        na += want * want;
+                                        nb += have * have;
+                                        worst = worst.max((want - have).abs() / want.abs().max(1e-3));
+                                    }
+                                    eprintln!("[kbench IQ2_S l{l}: to_half {} of {} values differ from the host's dequantization; fused gate+up against the host's in f64: cosine {:.8}, worst rel err {:.2e}]",
+                                              half_bad, fe * c, dot / (na.sqrt() * nb.sqrt()), worst);
+                                }
+                            }
                         }
                     }
                     for (nm, w) in [("attn q", &ly.q), ("attn o", &ly.o), ("shared gate", &m.shared.gate), ("shared down", &m.shared.down), ("router", &m.router)] {
@@ -4015,5 +4276,28 @@ impl<'g> MiniMax<'g> {
         s.pos = ck.pos;
         s.last_rows = 0;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{f32_to_half, half_to_f32};
+
+    /// float32 -> half rounds to nearest even and comes back exact for every half value
+    #[test]
+    fn half_round_trip() {
+        for h in 0u16..=0xffff {
+            let v = half_to_f32(h);
+            if v.is_nan() {
+                assert!(half_to_f32(f32_to_half(v)).is_nan());
+                continue;
+            }
+            assert_eq!(f32_to_half(v), h, "{h:#06x} ({v})");
+        }
+        // ties to even, overflow, underflow
+        assert_eq!(f32_to_half(1.0 + 1.0 / 2048.0), 0x3c00);
+        assert_eq!(f32_to_half(1.0 + 3.0 / 2048.0), 0x3c02);
+        assert_eq!(f32_to_half(1e6), 0x7c00);
+        assert_eq!(f32_to_half(-1e-9), 0x8000);
     }
 }

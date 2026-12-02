@@ -20,17 +20,19 @@
 
 namespace {
 
-enum : int { T_F32 = 0, T_Q5_K = 13, T_Q6_K = 14, T_IQ2_XXS = 16, T_IQ3_XXS = 18, T_IQ4_XS = 23, T_IQ1_M = 29 };
+enum : int { T_F32 = 0, T_F16 = 1, T_Q5_K = 13, T_Q6_K = 14, T_IQ2_XXS = 16, T_IQ3_XXS = 18, T_IQ2_S = 22, T_IQ4_XS = 23, T_IQ1_M = 29 };
 
 constexpr int sb_bytes(int type) {
     switch (type) {
         case T_IQ2_XXS: return 66;
+        case T_IQ2_S: return 82;
         case T_IQ3_XXS: return 98;
         case T_IQ4_XS: return 136;
         case T_IQ1_M: return 56;
         case T_Q5_K: return 176;
         case T_Q6_K: return 210;
         case T_F32: return 1024;
+        case T_F16: return 512;
         default: return 0;
     }
 }
@@ -78,6 +80,7 @@ template <int T> struct Tabs {
     static uint32_t t32(int) { return 0; }
 };
 template <> struct Tabs<T_IQ2_XXS> { static constexpr int N64 = 256, N32 = 0; static uint64_t t64(int i) { return iq2xxs_grid[i]; } static uint32_t t32(int) { return 0; } };
+template <> struct Tabs<T_IQ2_S> { static constexpr int N64 = 1024, N32 = 0; static uint64_t t64(int i) { return iq2s_grid[i]; } static uint32_t t32(int) { return 0; } };
 template <> struct Tabs<T_IQ3_XXS> { static constexpr int N64 = 0, N32 = 256; static uint64_t t64(int) { return 0; } static uint32_t t32(int i) { return iq3xxs_grid[i]; } };
 template <> struct Tabs<T_IQ1_M> { static constexpr int N64 = 0, N32 = 2048; static uint64_t t64(int) { return 0; } static uint32_t t32(int i) { return iq1s_grid_gpu[i]; } };
 
@@ -105,6 +108,21 @@ template <> struct Deq<T_IQ2_XXS> {
         for (int j = 0; j < 4; ++j) w[j] = db * (float) ((ge.x() >> (8 * j)) & 255) * sgn(signs, j);
 #pragma unroll
         for (int j = 0; j < 4; ++j) w[j + 4] = db * (float) ((ge.y() >> (8 * j)) & 255) * sgn(signs, j + 4);
+    }
+};
+
+// IQ2_S (UD-IQ2_XXS's last layer, gate and up): d; qs[64] (32 grid bytes, then 32 sign bytes); qh[8]; scales[8]. The deepseek41 silo's
+// (std.cpp, bit-exact against ggml) with byte loads: one layer in sixty, not worth the word-load form
+template <> struct Deq<T_IQ2_S> {
+    static void group(const uint8_t* b, int g, float* w, const Lut& L) {
+        const int ib32 = g >> 2, l = g & 3;
+        const uint8_t* qs = b + 2;
+        const uint32_t qh = b[66 + ib32];
+        const float dl = h2f(b) * (0.5f + ((b[74 + ib32] >> (4 * (l >> 1))) & 0xf)) * 0.25f;
+        const uint8_t* grid = (const uint8_t*) (L.a + (qs[ib32 * 4 + l] | ((qh << (8 - 2 * l)) & 0x300)));
+        const uint32_t signs = qs[32 + ib32 * 4 + l];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = dl * (float) grid[j] * sgn(signs, j);
     }
 };
 
@@ -175,6 +193,19 @@ template <> struct Deq<T_F32> {
         const sycl::float4* p = reinterpret_cast<const sycl::float4*>(b + 32 * g);
         const sycl::float4 a = p[0], c = p[1];
         w[0] = a.x(); w[1] = a.y(); w[2] = a.z(); w[3] = a.w(); w[4] = c.x(); w[5] = c.y(); w[6] = c.z(); w[7] = c.w();
+    }
+};
+
+// half (the indexer's projections with NS_MM31_IDX_HALF): group g is 8 halves, 16 bytes
+template <> struct Deq<T_F16> {
+    static void group(const uint8_t* b, int g, float* w, const Lut&) {
+        const sycl::uint4 p = *reinterpret_cast<const sycl::uint4*>(b + 16 * g);
+        const uint32_t v[4] = {p.x(), p.y(), p.z(), p.w()};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            w[2 * k] = h2f16(v[k]);
+            w[2 * k + 1] = h2f16(v[k] >> 16);
+        }
     }
 };
 
@@ -423,6 +454,7 @@ int ns_mm3s_to_half(ns_gpu* g, int type, const void* src, int64_t nv, uint16_t* 
     const auto* b = (const uint8_t*) src;
     switch (type) {
         case T_IQ2_XXS: to_half<T_IQ2_XXS>(g->q, b, out, nv / 256); return 0;
+        case T_IQ2_S: to_half<T_IQ2_S>(g->q, b, out, nv / 256); return 0;
         case T_IQ1_M: to_half<T_IQ1_M>(g->q, b, out, nv / 256); return 0;
         case T_IQ3_XXS: to_half<T_IQ3_XXS>(g->q, b, out, nv / 256); return 0;
         case T_IQ4_XS: to_half<T_IQ4_XS>(g->q, b, out, nv / 256); return 0;
@@ -443,6 +475,7 @@ int ns_mm3s_mv3(ns_gpu* g, int type, const void* m0, const void* m1, const void*
 #define MV(T) mv3<T, 2>(g->q, a, b, c, x, y0, y1, y2, r0, r1, r2, cols); return 0;
     switch (type) {
         case T_F32: MV(T_F32)
+        case T_F16: MV(T_F16)
         case T_Q5_K: MV(T_Q5_K)
         case T_Q6_K: MV(T_Q6_K)
         case T_IQ2_XXS: MV(T_IQ2_XXS)
@@ -633,6 +666,7 @@ int ns_mm3s_expert_gu(ns_gpu* g, int type, const uint64_t* bases, int64_t off_up
 #define RUN(T) if (rps == 1) { if (ku == 2) GU(T, 1, 2); else GU(T, 1, 1); } else if (rps == 4) { if (ku == 2) GU(T, 4, 2); else GU(T, 4, 1); } else { if (ku == 2) GU(T, 2, 2); else GU(T, 2, 1); } return 0;
     switch (type) {
         case T_IQ2_XXS: RUN(T_IQ2_XXS)
+        case T_IQ2_S: RUN(T_IQ2_S)
         case T_IQ1_M: RUN(T_IQ1_M)
         case T_IQ3_XXS: RUN(T_IQ3_XXS)
         case T_IQ4_XS: RUN(T_IQ4_XS)

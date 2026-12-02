@@ -140,9 +140,10 @@ impl Geometry {
 
 /// The row types UD-IQ1_M uses, read from the file (the test prints them by role): experts gate/up IQ1_M (28 layers) or
 /// IQ2_XXS (29), down IQ3_XXS (54) or IQ4_XS (3); attention and the shared expert Q5_K with a layer in Q6_K, the dense
-/// layers' FFN Q5_K and Q6_K/Q8_0, embeddings and head Q4_K; norms, the router and the indexer F32. The other quants of
-/// the repo change these per layer.
-pub const SUPPORTED: &[GType] = &[GType::F32, GType::Q4K, GType::Q5K, GType::Q6K, GType::Q8_0, GType::IQ1M, GType::IQ2XXS, GType::IQ3XXS, GType::IQ4XS];
+/// layers' FFN Q5_K and Q6_K/Q8_0, embeddings and head Q4_K; norms, the router and the indexer F32. UD-IQ2_XXS: experts
+/// gate/up IQ2_XXS (56 layers) and IQ2_S (the last), down as UD-IQ1_M's, the rest the same. The other quants of the repo
+/// change these per layer.
+pub const SUPPORTED: &[GType] = &[GType::F32, GType::Q4K, GType::Q5K, GType::Q6K, GType::Q8_0, GType::IQ1M, GType::IQ2XXS, GType::IQ2S, GType::IQ3XXS, GType::IQ4XS];
 
 #[cfg(test)]
 mod tests {

@@ -4,7 +4,9 @@
 //! kernels are in `kernels/llm/minimaxm3/`; the dequantization, GEMMs and norms are the glm5next engine's generic
 //! kernels in the same library. docs/ports/minimax-m31.md has the notes.
 
+mod cpu;
 pub mod engine;
+mod grids;
 mod ffi;
 pub mod model;
 pub mod plan;
@@ -50,6 +52,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "ahead", env: "NS_MM31_AHEAD", value: "N", help: "decode: experts of the layers ahead guessed and read ahead (default 0 = none, at most 12)", at: At::Load },
     EngineOption { name: "stream-dir", env: "NS_MM31_STREAM_DIR", value: "DIR", help: "a directory on another drive: a copy of a share of the experts that are off the cards is written there once and read beside the model's file", at: At::Load },
     EngineOption { name: "stream-share", env: "NS_MM31_STREAM_SHARE", value: "PERCENT", help: "with stream-dir, the share of the off-card experts read from that drive (default 50)", at: At::Load },
+    EngineOption { name: "placement", env: "NS_MM31_PLACEMENT", value: "learned|code", help: "the ranking that fills VRAM and pinned memory at load: learned (NS_EXPERT_PROFILE, default) or code (the engine's code profile, a coding card's)", at: At::Load },
+    EngineOption { name: "idx-half", env: "NS_MM31_IDX_HALF", value: "0|1", help: "0: the indexer's q and k projections in float32 as stored, not half (the default: half their bytes and VRAM)", at: At::Load },
     EngineOption { name: "sparse-all", env: "NS_MM31_SPARSE_ALL", value: "0|1", help: "the first three layers take the indexer too (default 0: llama.cpp's graph)", at: At::Load },
 ];
 
