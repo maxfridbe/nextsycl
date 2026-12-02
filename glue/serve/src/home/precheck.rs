@@ -191,7 +191,12 @@ impl Home {
                 if b["audio"].as_str().is_none_or(|a| a.trim().is_empty()) {
                     return Err(bad("audio: the recording (base64, a data: URL or upload:<name>)".into()));
                 }
-                number(b, "lookahead_ms", 0.0, 40.0)?;
+                if let Some(ms) = number(b, "lookahead_ms", 0.0, 40.0)? {
+                    if ![0.0, 20.0, 40.0].contains(&ms) {
+                        return Err(bad(format!("lookahead_ms {ms}: 0, 20 or 40")));
+                    }
+                }
+                number(b, "rate", 8000.0, 192000.0)?;
                 number(b, "chunk_seconds", 0.05, 60.0)?;
                 number(b, "overlap_seconds", 0.0, 30.0).map(|_| ())
             }
@@ -392,31 +397,30 @@ impl Home {
                 return Err(bad(format!("ref_text: {id} clones from a recording and its exact transcript")));
             }
         }
-        // a multi-speaker script's voices: saved ones (voices) or recordings (ref_audios), a speaker each
-        let names: Vec<&Value> = b["voices"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
-        let recs: Vec<&Value> = b["ref_audios"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
-        if !names.is_empty() || !recs.is_empty() {
+        // a multi-speaker script's voices (speakers; voices / ref_audios folded into it before): a saved voice, a
+        // recording, or {ref_audio | voice, ref_text}, a speaker each
+        let items: Vec<&Value> = b["speakers"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+        if !items.is_empty() {
             if !can("speakers") {
-                return Err(bad(format!("voices / ref_audios: {id} speaks one voice - use a model of several speakers (vibevoice-1.5b) or leave model out")));
-            }
-            if !names.is_empty() && !recs.is_empty() {
-                return Err(bad("voices or ref_audios: one list of the speakers' voices, not both".into()));
+                return Err(bad(format!("speakers: {id} speaks one voice - use a model of several speakers (vibevoice-1.5b) or leave model out")));
             }
             if !voice.is_empty() || b["ref_audio"].as_str().is_some_and(|a| !a.is_empty()) || !carried.is_empty() {
-                return Err(bad("voices / ref_audios name every speaker's voice: not with voice, ref_audio or continue_from".into()));
+                return Err(bad("speakers name every speaker's voice: not with voice, ref_audio or continue_from".into()));
             }
-            if names.len().max(recs.len()) > 4 {
-                return Err(bad(format!("voices: {} speakers, at most 4", names.len().max(recs.len()))));
+            if items.len() > 4 {
+                return Err(bad(format!("speakers: {} speakers, at most 4", items.len())));
             }
-            for v in names {
-                let n = v.as_str().unwrap_or_default();
-                if !saved(n) {
-                    return Err(bad(format!("voices: {n:?} is not a saved voice (audio.voices.list)")));
+            for (i, v) in items.iter().enumerate() {
+                let (x, _, as_voice) = crate::voices::speaker_item(v)
+                    .ok_or_else(|| bad(format!("speakers[{i}]: a saved voice's name, a recording, or {{ref_audio | voice, ref_text}}")))?;
+                if saved(x) {
+                    continue;
                 }
-            }
-            for (i, a) in recs.iter().enumerate() {
-                let wav = crate::http::unbase64(a.as_str().unwrap_or_default()).map_err(|e| bad(format!("ref_audios[{i}]: {e}")))?;
-                nextsycl_audio::decode_wav(&wav).map_err(|e| bad(format!("ref_audios[{i}]: {e} (a WAV)")))?;
+                if as_voice {
+                    return Err(bad(format!("speakers[{i}]: {x:?} is not a saved voice (audio.voices.list)")));
+                }
+                let bytes = crate::http::unbase64(x).map_err(|e| bad(format!("speakers[{i}]: not a saved voice (audio.voices.list), nor a recording ({e})")))?;
+                nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("speakers[{i}]: {e}")))?;
             }
         }
         if let Some(a) = b["ref_audio"].as_str().filter(|a| !a.is_empty()) {

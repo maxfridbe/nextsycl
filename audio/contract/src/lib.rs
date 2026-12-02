@@ -518,6 +518,8 @@ pub struct IsolateRequest {
     /// the recording (mono, any rate: the engine resamples to its own and back)
     pub samples: Vec<f32>,
     pub rate: u32,
+    /// the answer's rate (the voice and the background resampled to it); None: the recording's own
+    pub out_rate: Option<u32>,
     /// a streaming model's look-ahead in milliseconds (one of its trained positions; None: its default)
     pub lookahead_ms: Option<u32>,
     /// an offline model's render windows and their crossfade in seconds (None: the checkpoint's own)

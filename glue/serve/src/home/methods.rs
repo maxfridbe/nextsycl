@@ -148,6 +148,15 @@ pub enum ResponseFormat {
     B64Json,
 }
 
+/// How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
+pub enum IsolateFormat {
+    #[serde(rename = "url")]
+    Url,
+    #[serde(rename = "wav")]
+    Wav,
+}
+
 /// A repaint's balance: balanced | conservative | aggressive
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
 pub enum RepaintMode {
@@ -1906,8 +1915,9 @@ pub struct AudioSpeakReq {
     /// a recording of the voice to clone: WAV as base64 or a data: URL, or upload:<name> (audio.upload, any format it takes) - the Base model
     #[serde(rename = "ref_audio", default, skip_serializing_if = "Option::is_none")]
     pub ref_audio: Option<String>,
-    /// a multi-speaker script's recordings, one a speaker in order (WAV as base64, a data: URL, or upload:<name>); not with voices / voice / ref_audio
+    /// a multi-speaker script's recordings, one a speaker in order (base64, a data: URL, or upload:<name>): speakers' older form, taken as speakers
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_items = 4)]
     pub ref_audios: Option<Vec<String>>,
     /// what the recording says: the closer, in-context clone (Breeze TTS 2: required, the exact transcript)
     #[serde(rename = "ref_text", default, skip_serializing_if = "Option::is_none")]
@@ -1920,9 +1930,14 @@ pub struct AudioSpeakReq {
     /// a built-in voice (qwen3-tts-custom: serena, vivian, uncle_fu, ryan, aiden, ono_anna, sohee, eric, dylan; audio.info lists them) or a saved one (audio.voices.list: spoken by a model that clones). Checked when submitted, the model loaded or not: an unknown name is a 400 at once (the message lists the voices)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
-    /// a multi-speaker script's saved voices (audio.voices.list), one a speaker in order: Speaker 1's first (VibeVoice: up to four; picked for you when model is not given). Not with voice / ref_audio
+    /// a multi-speaker script's saved voices (audio.voices.list), one a speaker in order: speakers' older form, taken as speakers
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_items = 4)]
     pub voices: Option<Vec<String>>,
+    /// several speakers (VibeVoice: input a script of "Speaker N: words" lines): each speaker's voice, Speaker 1's first - a saved voice's name, a recording (WAV, MP3, FLAC, Ogg, M4A as base64 or a data: URL) or upload:<name>, or {ref_audio | voice, ref_text}: one script mixes saved voices and recordings, each recording with its own transcript. A model that takes them is picked when model is not given; not with voice, ref_audio or continue_from. voices and ref_audios are its older forms, folded into it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_items = 4)]
+    pub speakers: Option<Vec<serde_json::Value>>,
     /// true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(default = true)]
@@ -2137,9 +2152,16 @@ pub struct AudioIsolateReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// voice-isolator-realtime: the look-ahead in ms, 0, 20 or 40 (default 20) - the stream it renders reads each frame's output this much later
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0, max = 40, json = r#"{"multipleOf": 20}"#)]
+    pub lookahead_ms: Option<i64>,
+    /// samples a second of the answer (the voice and the background resampled to it); none: the recording's own
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 8000, max = 192000)]
+    pub rate: Option<i64>,
+    /// url (the default: JSON with the voice's and the background's links) or wav (the same, and the voice's float WAV inline as base64: data[0].b64_json)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(min = 0, max = 40)]
-    pub lookahead_ms: Option<f64>,
+    pub response_format: Option<IsolateFormat>,
     /// voice-isolator: the render's chunk in seconds (default the checkpoint's 8)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(min = 0.05, max = 60)]

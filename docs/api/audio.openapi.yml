@@ -1,0 +1,1181 @@
+openapi: 3.1.0
+info:
+  description: 'A server''s own routes (127.0.0.1; everything but the pages and /health under /internal_api/: docs/api-standard.md; the front door serves a model''s page under /open/<id>/). Generated from its #[route] handlers by `nextsycl gen-api`: do not edit.'
+  title: nextsycl audio server (nextsycl audio serve)
+  version: generated
+servers:
+- url: /
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Whether the server answers
+      tags:
+      - page
+  /internal_api/audio/edit:
+    post:
+      operationId: edit
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AudioEditReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Speech editing (an engine that edits: zonos3-mini): the recording with the words the target changes said anew in its voice - JSON with its link and the regions, or (response_format wav) the file'
+      tags:
+      - internal
+  /internal_api/audio/isolate:
+    post:
+      operationId: isolate
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AudioIsolateReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A recording''s voice and background (a voice isolator): JSON with the files'' links (url, the default), or the voice''s float WAV (wav); rate resamples the answer; lookahead_ms 0, 20 or 40 (a streaming model''s)'
+      tags:
+      - internal
+  /internal_api/cancel:
+    post:
+      operationId: cancel
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cancelled'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Stops a request: the one named (the front door''s job, running or waiting), else the one running (between frames or steps)'
+      tags:
+      - page
+  /internal_api/files/{name}:
+    get:
+      operationId: file
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      - description: 'bytes=a-b, bytes=a- or bytes=-n (one span): answered 206 with Content-Range'
+        in: header
+        name: Range
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        '206':
+          content:
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+          description: the span asked for
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: A song or speech made here, by the name its answer's link ends in; byte ranges for seeking
+      tags:
+      - files
+  /internal_api/gpu:
+    get:
+      operationId: gpu
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Gpu'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The card: its name, memory, power and temperatures'
+      tags:
+      - page
+  /internal_api/history:
+    get:
+      operationId: history
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The songs and speech in the output directory, newest first ({data: [...]}; files deleted since drop out)'
+      tags:
+      - page
+  /internal_api/info:
+    get:
+      operationId: info
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The model and what it takes: its defaults and limits, its voices, its options (while a request runs: the model and busy)'
+      tags:
+      - page
+  /internal_api/progress:
+    get:
+      operationId: progress
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'What the server is doing now (the page polls it): the request running, its phase and how far; live conversations count as busy'
+      tags:
+      - page
+  /internal_api/v1/audio/speech:
+    post:
+      operationId: speech
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AudioSpeechBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sound'
+            audio/L16:
+              schema:
+                format: binary
+                type: string
+            audio/aac:
+              schema:
+                format: binary
+                type: string
+            audio/flac:
+              schema:
+                format: binary
+                type: string
+            audio/mpeg:
+              schema:
+                format: binary
+                type: string
+            audio/ogg:
+              schema:
+                format: binary
+                type: string
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+            text/event-stream:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A song or speech (OpenAI''s speech request and ours): wav (a song''s file), url (JSON with its link), or OpenAI''s formats sent as the sound is made (chunked); input as a list: said in turn as one stream; stream_format sse: speech.audio.delta events'
+      tags:
+      - openai
+  /internal_api/v1/audio/transcriptions:
+    post:
+      operationId: transcriptions
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AudioTranscribeReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transcript'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A recording written down (a recogniser: whisper): the text, its language, timed segments and words (JSON only, no multipart form)'
+      tags:
+      - openai
+  /internal_api/v1/models:
+    get:
+      operationId: models
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelList'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The model served, as OpenAI lists models
+      tags:
+      - openai
+  /internal_api/v1/realtime:
+    get:
+      operationId: realtime
+      responses:
+        '200':
+          content:
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A live conversation with a full-duplex speech model: the request upgraded to a WebSocket of OpenAI Realtime''s events (crate::realtime)'
+      tags:
+      - openai
+  /internal_api/voices:
+    get:
+      operationId: voices
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The saved voices ({data: [...]}: the library beside the output directory)'
+      tags:
+      - voices
+  /internal_api/voices/add:
+    post:
+      operationId: voiceAdd
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoiceAdd'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Saves a voice: a recording sent (sample) or a file made here (file), what it says, its description and language'
+      tags:
+      - voices
+  /internal_api/voices/remove:
+    post:
+      operationId: voiceRemove
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoiceRemove'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceRemoved'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Removes a saved voice
+      tags:
+      - voices
+  /internal_api/voices/{name}:
+    get:
+      operationId: voiceSample
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: A saved voice's sample (its name, with or without .wav)
+      tags:
+      - voices
+components:
+  schemas:
+    AudioEditReq:
+      additionalProperties: true
+      description: What audio.edit takes.
+      properties:
+        audio:
+          description: 'the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); at most 30 s of one speaker'
+          type: string
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        language:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a code or a name; none: the text decides'
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id (one whose speech has edit: zonos3-mini); none: the first enabled'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: the engine's own (temperature ...)
+        original_text:
+          description: 'what the recording says (its transcript: audio.transcribe makes one)'
+          type: string
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
+          maxLength: 200
+        response_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: wav (the file) or url (JSON with its link, the default)
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: the draws (the same seed, the same edit)
+        target_text:
+          description: 'what it should say: the words that differ are said anew, the rest kept'
+          type: string
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
+      required:
+      - audio
+      - original_text
+      - target_text
+      type: object
+    AudioIsolateReq:
+      additionalProperties: true
+      description: What audio.isolate takes.
+      properties:
+        audio:
+          description: 'the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, channels mixed to mono'
+          type: string
+        background:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: the voice alone (no background file)'
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        chunk_seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'voice-isolator: the render''s chunk in seconds (default the checkpoint''s 8)'
+          maximum: 60
+          minimum: 0.05
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        lookahead_ms:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'voice-isolator-realtime: the look-ahead in ms, 0, 20 or 40 (default 20) - the stream it renders reads each frame''s output this much later'
+          maximum: 40
+          minimum: 0
+          multipleOf: 20
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id (a voice isolator: voice-isolator, offline; voice-isolator-realtime, causal); none: the loaded one, else voice-isolator, else the first enabled'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: the engine's own (chunks, threads)
+        overlap_seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'voice-isolator: the chunks'' crossfade in seconds (default 2; at most half a chunk)'
+          maximum: 30
+          minimum: 0
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        rate:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'samples a second of the answer (the voice and the background resampled to it); none: the recording''s own'
+          maximum: 192000
+          minimum: 8000
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
+          maxLength: 200
+        response_format:
+          anyOf:
+          - $ref: '#/components/schemas/IsolateFormat'
+          - type: 'null'
+          description: 'url (the default: JSON with the voice''s and the background''s links) or wav (the same, and the voice''s float WAV inline as base64: data[0].b64_json)'
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
+      required:
+      - audio
+      type: object
+    AudioSpeechBody:
+      additionalProperties: true
+      description: 'What /internal_api/v1/audio/speech takes: a song (a song model: input the lyrics, instructions the music) or speech (a speech model: input the text; voice, language, instructions, ref_audio, ref_text, speakers ...), as the model this server runs is'
+      properties:
+        audio:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a song made from a recording (a cover, a repaint, an extension): base64 or a data: URL'
+        cfg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: guidance (also as guidance_scale)
+        continue_from:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'speech: carry on from a speech file made here (its name or url)'
+        gap:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 0.3
+          description: 'a list of texts: the silence between them in seconds, 0-5 (0.3 by default)'
+          maximum: 5.0
+          minimum: 0.0
+        input:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'a song: the lyrics ([verse] / [chorus] tags on lines of their own; empty: instrumental; also as lyrics); speech: the text to say (required; also as text), or a list of texts said in turn as one stream (the same voice and seed, `gap` seconds between)'
+        instructions:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a song: the music - genre, mood, tempo, instruments, voice (required unless a recording is given; also as prompt or description); speech: how to say it, the voice to make up, or a cloned voice''s direction'
+        language:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a song: the lyrics'' language as a code; speech: the language spoken (auto by default)'
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'this server''s model (another: 404)'
+        normalize:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'speech: false says the text as written (default: symbols as words, no markdown)'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: 'the engine''s own options, {NAME: value} (/internal_api/info lists them)'
+        ref_audio:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'speech: a recording of the voice to clone (base64 or a data: URL)'
+        ref_audios:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+        ref_text:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'speech: what the recording says'
+        request_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the front door's job id (POST /internal_api/cancel {id} stops it)
+        response_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'wav (a song''s default: the file), pcm (16-bit mono, 24 kHz), mp3, opus, aac, flac (streamed as made), or url (JSON with its link; needs an output directory)'
+        sample_rate:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'the rate of the sound in Hz, 8000-96000 (pcm: 24000 by default, OpenAI''s; else the engine''s), said in X-Sample-Rate'
+          maximum: 96000
+          minimum: 8000
+        seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'a song: its length; speech: the most to make (also as duration, or max_new_tokens: frames)'
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        speakers:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: 'speech: a script''s speakers, Speaker 1''s first - a saved voice''s name, a recording, or {ref_audio | voice, ref_text}'
+          maxItems: 4
+        speed:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 1.0
+          description: how fast it is said, 0.25-4 (OpenAI's), over the whole answer
+          maximum: 4.0
+          minimum: 0.25
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: also as num_inference_steps
+        stream:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: true (or stream_format) sends a wav as it is made (unknown lengths)
+        stream_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: audio (the audio bytes, streamed) or sse (speech.audio.delta events, then speech.audio.done with the file's link)
+        voice:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'speech: a built-in voice or a saved one'
+        voices:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          description: speakers' older forms (saved voices' names; recordings), folded into speakers
+      type: object
+    AudioTranscribeReq:
+      additionalProperties: true
+      description: What audio.transcribe takes.
+      properties:
+        audio:
+          description: 'the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, mixed to mono'
+          type: string
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        gap_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'also answer `spoken`: the stretches with words in them, a pause between words of this many seconds or more ending one (a sung song''s instrumental parts fall between them); none: not worked out'
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        language:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a code or a name (en, english, de, german ...); none or auto: detected on the first 30 s'
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id; none: the loaded one, else the first enabled'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: 'the engine''s own: condition (each window prompted with the text before it), no-speech (the silence threshold), fallback (decode an unsure window again, warmer)'
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'text that leads the first window: names, spelling, style (Whisper''s initial_prompt)'
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
+          maxLength: 200
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        translate:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: into English instead of the language spoken
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
+        words:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: each word's start and end (and the model's probability for it)
+      required:
+      - audio
+      type: object
+    CancelReq:
+      description: What a cancel takes
+      properties:
+        id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'that request only (the front door''s job), running or waiting; none: the one running'
+      type: object
+    Cancelled:
+      description: What a cancel did
+      properties:
+        cancelled:
+          description: a request running was told to stop
+          type: boolean
+        id:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - cancelled
+      type: object
+    FileName:
+      description: A file a link names (`.../files/{name}`)
+      properties:
+        name:
+          description: the file's name as the answer's url has it
+          type: string
+      required:
+      - name
+      type: object
+    Gpu:
+      description: The card a model server runs on, as its page shows it
+      properties:
+        name:
+          type: string
+        power_w:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'watts now (none: the driver does not say)'
+        temp_pkg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: °C
+        temp_vram:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the memory's °C
+        vram_total_mb:
+          type: integer
+        vram_used_mb:
+          type: integer
+      required:
+      - name
+      - vram_used_mb
+      - vram_total_mb
+      type: object
+    Health:
+      description: Whether the server answers (and has its model loaded)
+      properties:
+        status:
+          description: ok, or loading (HTTP 503 then)
+          type: string
+      required:
+      - status
+      type: object
+    IsolateFormat:
+      description: 'How an isolation comes back: url (JSON with the files'' links) | wav (the voice''s float WAV too)'
+      enum:
+      - url
+      - wav
+      type: string
+    ModelEntry:
+      description: A model in OpenAI's list
+      properties:
+        created:
+          type: integer
+        id:
+          type: string
+        object:
+          description: model
+          type: string
+        owned_by:
+          type: string
+      required:
+      - id
+      - object
+      - owned_by
+      - created
+      type: object
+    ModelList:
+      description: 'OpenAI''s list of models: the one this server serves'
+      properties:
+        data:
+          items:
+            $ref: '#/components/schemas/ModelEntry'
+          type: array
+        object:
+          description: list
+          type: string
+      required:
+      - object
+      - data
+      type: object
+    Sound:
+      description: 'A sound made (response_format url): its link and settings, and how it was made'
+      properties:
+        created:
+          type: integer
+        data:
+          items:
+            $ref: '#/components/schemas/SoundItem'
+          type: array
+        nextsycl:
+          $ref: '#/components/schemas/SoundRun'
+      required:
+      - created
+      - data
+      - nextsycl
+      type: object
+    SoundItem:
+      additionalProperties: true
+      description: 'A song or speech made here (response_format url): its link and what it was made from (the WAV''s own tags)'
+      properties:
+        created:
+          description: unix seconds
+          type: integer
+        lyrics:
+          description: a song's lyrics ("" none)
+          type: string
+        prompt:
+          description: 'a song: its description; speech: the text said'
+          type: string
+        seconds:
+          description: seconds of sound
+          type: number
+        url:
+          description: the WAV (GET it with the token; byte ranges)
+          type: string
+      required:
+      - url
+      - prompt
+      - lyrics
+      - seconds
+      - created
+      type: object
+    SoundRun:
+      additionalProperties: true
+      description: How a sound was made
+      properties:
+        cfg:
+          type: number
+        seconds:
+          description: seconds of sound
+          type: number
+        seed:
+          type: integer
+        steps:
+          type: integer
+        took:
+          type: number
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - took
+      - seconds
+      - seed
+      - steps
+      - cfg
+      type: object
+    Span:
+      description: 'A stretch where words are spoken (gap_s: pauses at least that long split them)'
+      properties:
+        end:
+          type: number
+        start:
+          type: number
+      required:
+      - start
+      - end
+      type: object
+    Timed:
+      description: A stretch or a word of a transcript, timed
+      properties:
+        end:
+          type: number
+        probability:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'a word: the model''s mean probability of its tokens'
+        start:
+          description: seconds from the recording's start
+          type: number
+        text:
+          type: string
+      required:
+      - start
+      - end
+      - text
+      type: object
+    Transcript:
+      description: A recording written down
+      properties:
+        created:
+          type: integer
+        duration:
+          description: seconds of recording
+          type: number
+        language:
+          description: 'the language written down (a code: en), detected or as asked'
+          type: string
+        model:
+          type: string
+        nextsycl:
+          $ref: '#/components/schemas/TranscriptRun'
+        segments:
+          description: stretches timed by the model's timestamp tokens
+          items:
+            $ref: '#/components/schemas/Timed'
+          type: array
+        spoken:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/Span'
+            type: array
+          - type: 'null'
+          description: 'gap_s: the spoken stretches'
+        text:
+          description: the whole transcript
+          type: string
+        words:
+          description: 'each word timed (empty with words: false)'
+          items:
+            $ref: '#/components/schemas/Timed'
+          type: array
+      required:
+      - model
+      - text
+      - language
+      - duration
+      - segments
+      - words
+      - created
+      - nextsycl
+      type: object
+    TranscriptRun:
+      description: How a transcript was made
+      properties:
+        seconds:
+          description: seconds of recording
+          type: number
+        took:
+          type: number
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - took
+      - seconds
+      type: object
+    VoiceAdd:
+      description: 'A voice to save: a recording sent, or a file made here'
+      properties:
+        description:
+          anyOf:
+          - type: string
+          - type: 'null'
+        file:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'or a WAV made here (its name or url): what it says, its voice''s description and language come with it'
+        language:
+          anyOf:
+          - type: string
+          - type: 'null'
+        name:
+          description: lowercase letters, digits, - and _ (a letter first, at most 40)
+          type: string
+        replace:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: over a voice of that name
+        sample:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the recording: any format, base64 or a data: URL'
+        text:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: what the recording says (else a file's own)
+      required:
+      - name
+      type: object
+    VoiceRemove:
+      description: A voice to remove
+      properties:
+        name:
+          type: string
+      required:
+      - name
+      type: object
+    VoiceRemoved:
+      description: A voice removed
+      properties:
+        removed:
+          type: string
+      required:
+      - removed
+      type: object

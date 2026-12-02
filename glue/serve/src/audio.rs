@@ -64,9 +64,17 @@ use nextsycl_core::Gpu;
 use serde_json::{json, Value};
 
 use crate::http::{self, Conn};
+use crate::page::Cx;
 use crate::speechfmt::{self, Fmt, PCM_RATE};
 use crate::serve::cors_headers;
 use crate::telemetry::Telemetry;
+
+pub mod routes;
+
+/// The audio server's routes, described (`nextsycl gen-api`: wfe/audio's client, docs/api/audio.openapi.yml)
+pub fn route_infos() -> Vec<rpcgen::RouteInfo> {
+    routes::infos()
+}
 
 pub struct AudioServer {
     /// the model id clients name
@@ -208,149 +216,31 @@ impl AudioServer {
             Err(e) => return http::respond(&mut s, 400, &err(e)),
         };
         let cors = cors_headers(req.origin.as_deref(), &self.cors);
-        match (req.method.as_str(), req.path.as_str()) {
-            ("OPTIONS", _) => {
-                let h = format!("{cors}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Range\r\n");
-                http::respond_bytes(&mut s, 204, "text/plain", b"", &h)
-            }
-            ("GET", "/") | ("GET", "/index.html") if self.wfe.is_some() => self.page(&mut s, &cors),
-            ("GET", p) if self.wfe.is_some() && (p.starts_with("/ui/") || p.starts_with("/static/")) => self.asset(&mut s, p, &cors),
-            ("GET", "/internal_api/gpu") => http::respond_with(&mut s, 200, &self.gpu_json(), &cors),
-            ("GET", "/health") => http::respond_with(&mut s, 200, &json!({"status": "ok"}), &cors),
-            ("GET", "/internal_api/v1/models") => http::respond_with(&mut s, 200, &json!({"object": "list", "data": [
-                {"id": self.model, "object": "model", "owned_by": "nextsycl", "created": 0}]}), &cors),
-            ("GET", "/internal_api/info") => {
-                let mut info = self.info();
-                crate::idle::stamp(&mut info, self.loaded_at, self.idle);
-                http::respond_with(&mut s, 200, &info, &cors)
-            }
-            ("GET", "/internal_api/v1/realtime") if http::is_upgrade(&req.head) => self.realtime(s, &req),
-            ("GET", "/internal_api/progress") => {
-                let mut p = self.progress.lock().unwrap().clone();
-                p["waiting"] = json!(self.waiting.load(Ordering::Relaxed));
-                // a live conversation is running work (the front door neither stops nor counts it idle)
-                let live = self.sessions.load(Ordering::Relaxed);
-                p["realtime_sessions"] = json!(live);
-                if live > 0 && p["busy"] != true {
-                    p["busy"] = json!(true);
-                    p["phase"] = json!("conversation");
-                }
-                p["request_id"] = json!(self.cancel.current());
-                http::respond_with(&mut s, 200, &p, &cors)
-            }
-            ("GET", "/internal_api/history") => {
-                // files deleted since (system.files.delete) drop out
-                let mut h = self.history.lock().unwrap();
-                if let Some(d) = &self.out_dir {
-                    h.retain(|e| e["url"].as_str().and_then(|u| u.rsplit('/').next()).is_none_or(|f| d.join(f).exists()));
-                }
-                http::respond_with(&mut s, 200, &json!({"data": h.iter().collect::<Vec<_>>()}), &cors)
-            }
-            ("POST", "/internal_api/cancel") => {
-                // {"id"}: that request only (the front door's job), running or waiting; none: the one running
-                let busy = self.progress.lock().unwrap()["busy"] == true;
-                let id = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v["id"].as_str().map(str::to_string));
-                let running = self.cancel.request(id.as_deref(), busy);
-                http::respond_with(&mut s, 200, &json!({"cancelled": running, "id": id}), &cors)
-            }
-            ("GET", p) if p.starts_with("/internal_api/files/") => self.file(&mut s, &p["/internal_api/files/".len()..], &req.head, &cors),
-            ("GET", "/internal_api/voices") => http::respond_with(&mut s, 200, &json!({"data": self.voices().map(|l| l.list()).unwrap_or_default()}), &cors),
-            ("GET", p) if p.starts_with("/internal_api/voices/") => {
-                let name = p["/internal_api/voices/".len()..].trim_end_matches(".wav");
-                match self.voices().and_then(|l| l.sample_path(name)).and_then(|p| std::fs::read(p).ok()) {
-                    Some(b) => http::respond_bytes(&mut s, 200, "audio/wav", &b, &format!("{cors}Cache-Control: no-cache\r\n")),
-                    None => http::respond_with(&mut s, 404, &err(format!("no saved voice {name}")), &cors),
-                }
-            }
-            // an enrolment is a front-door job (it asks for a card like a load): the page reaches it through /open/<id>/
-            (_, "/internal_api/voices/enroll") => http::respond_with(&mut s, 404,
-                &err("enrolling a voice is the front door's: open this page through it (http://<box>:8000/open/<model>/) or run nextsycl audio voice enroll"), &cors),
-            ("POST", "/internal_api/voices/add") | ("POST", "/internal_api/voices/remove") => {
-                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                match self.voice_op(&req.path, &body) {
-                    Ok(v) => http::respond_with(&mut s, 200, &v, &cors),
-                    Err(m) => http::respond_with(&mut s, 400, &err(m), &cors),
-                }
-            }
-            ("POST", "/internal_api/audio/edit") => {
-                let body: Value = match serde_json::from_slice(&req.body) {
-                    Ok(v) => v,
-                    Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
-                };
-                let base = req.host.as_deref().map(|h| format!("http://{h}")).unwrap_or_default();
-                match self.edit_speech(&body, &base) {
-                    Ok((Some(v), _)) => http::respond_with(&mut s, 200, &v, &cors),
-                    Ok((None, wav)) => http::respond_bytes(&mut s, 200, "audio/wav", &wav, &cors),
-                    Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
-                }
-                self.maybe_retire();
-            }
-            ("POST", "/internal_api/audio/isolate") => {
-                let body: Value = match serde_json::from_slice(&req.body) {
-                    Ok(v) => v,
-                    Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
-                };
-                let base = req.host.as_deref().map(|h| format!("http://{h}")).unwrap_or_default();
-                match self.isolate_voice(&body, &base) {
-                    Ok((Some(v), _)) => http::respond_with(&mut s, 200, &v, &cors),
-                    Ok((None, wav)) => http::respond_bytes(&mut s, 200, "audio/wav", &wav, &cors),
-                    Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
-                }
-                self.maybe_retire();
-            }
-            ("POST", "/internal_api/v1/audio/transcriptions") => {
-                let body: Value = match serde_json::from_slice(&req.body) {
-                    Ok(v) => v,
-                    Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON (a multipart form is not read here): {e}")), &cors),
-                };
-                match self.transcribe(&body) {
-                    Ok(v) => http::respond_with(&mut s, 200, &v, &cors),
-                    Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
-                }
-                self.maybe_retire();
-            }
-            ("POST", "/internal_api/v1/audio/speech") => {
-                let body: Value = match serde_json::from_slice(&req.body) {
-                    Ok(v) => v,
-                    Err(e) => return http::respond_with(&mut s, 400, &err(format!("the body is not JSON: {e}")), &cors),
-                };
-                let base = req.host.as_deref().map(|h| format!("http://{h}")).unwrap_or_default();
-                let plan = match streamed(&body) {
-                    Ok(p) => p,
-                    Err(m) => return http::respond_with(&mut s, 400, &err(m), &cors),
-                };
-                match plan {
-                    Some(plan) => {
-                        let mut out = Out::new(&mut s, plan.how, &cors, plan.speed, plan.rate);
-                        // one voice over the parts: a seed they share
-                        let mut part = body.clone();
-                        if !part["seed"].is_u64() {
-                            part["seed"] = json!(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() as u64 % 1_000_000).unwrap_or(7));
-                        }
-                        let mut r = Ok((None, Vec::new()));
-                        for (i, text) in plan.parts.iter().enumerate() {
-                            // the parts as one stream: a pause between them
-                            if i > 0 && out.silence(plan.gap).is_err() {
-                                return;
-                            }
-                            part["input"] = json!(text);
-                            r = self.generate(&part, &base, Some(&mut out));
-                            if r.is_err() {
-                                break;
-                            }
-                        }
-                        out.finish(r);
-                    }
-                    None => match self.generate(&body, &base, None) {
-                        Ok((Some(v), _)) => http::respond_with(&mut s, 200, &v, &cors),
-                        Ok((None, wav)) => http::respond_bytes(&mut s, 200, "audio/wav", &wav, &cors),
-                        Err((code, m)) => http::respond_with(&mut s, code, &err(m), &cors),
-                    },
-                }
-                self.maybe_retire();
-            }
-            _ => http::respond_with(&mut s, 404, &err(format!("no route {} {}", req.method, req.path)), &cors),
+        let mut cx = Cx { s, req, cors };
+        if cx.req.method == "OPTIONS" {
+            let h = "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Range\r\n";
+            return cx.bytes(204, "text/plain", b"", h);
         }
+        if self.wfe.is_some() && cx.req.method == "GET" {
+            let p = cx.req.path.clone();
+            if p == "/" || p == "/index.html" {
+                return self.page(&mut cx.s, &cx.cors);
+            }
+            if p.starts_with("/ui/") || p.starts_with("/static/") {
+                return self.asset(&mut cx.s, &p, &cx.cors);
+            }
+        }
+        // the API: what routes.rs declares
+        if crate::page::serve(routes::table(), self, &mut cx, routes::fail) {
+            return;
+        }
+        // an enrolment is a front-door job (it asks for a card like a load): the page reaches it through /open/<id>/
+        let m = if cx.req.path == "/internal_api/voices/enroll" {
+            "enrolling a voice is the front door's: open this page through it (http://<box>:8000/open/<model>/) or run nextsycl audio voice enroll".to_string()
+        } else {
+            format!("no route {} {}", cx.req.method, cx.req.path)
+        };
+        cx.json(404, &err(m));
     }
 
     /// Ends the process after an answer when it should (a GPU error; card memory grown past the loaded model's by
@@ -600,7 +490,19 @@ impl AudioServer {
                 v => v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(Some).ok_or_else(|| bad(format!("{k}: a number of at least 0"))),
             }
         };
-        let lookahead_ms = num("lookahead_ms")?.map(|v| v.round() as u32);
+        // a streaming model's look-ahead: one of its trained positions, 0, 20 or 40 ms
+        let lookahead_ms = match &b["lookahead_ms"] {
+            Value::Null => None,
+            v => Some(v.as_f64().filter(|m| [0.0, 20.0, 40.0].contains(m)).ok_or_else(|| bad(format!("lookahead_ms {v}: 0, 20 or 40")))? as u32),
+        };
+        // the answer's rate (none: the recording's own)
+        let out_rate = match &b["rate"] {
+            Value::Null => None,
+            v => Some(v.as_f64().filter(|r| r.fract() == 0.0 && (8000.0..=192_000.0).contains(r)).ok_or_else(|| bad(format!("rate {v}: whole Hz from 8000 to 192000")))? as u32),
+        };
+        if let Some(f) = b["response_format"].as_str().filter(|f| !["url", "wav"].contains(f)) {
+            return Err(bad(format!("response_format {f}: url (JSON with the files' links) or wav (the voice's file)")));
+        }
         let (chunk_seconds, overlap_seconds) = (num("chunk_seconds")?, num("overlap_seconds")?);
         let keep_background = b["background"] != false;
         let given: nextsycl_core::options::Given = b["options"].as_object().into_iter().flatten()
@@ -615,7 +517,7 @@ impl AudioServer {
         if engine.isolator().is_none() {
             return Err(bad(format!("{} does not isolate voices (audio.isolate needs a voice isolator: voice-isolator, voice-isolator-realtime)", self.model)));
         }
-        let mut req = nextsycl_audio::IsolateRequest { samples, rate, lookahead_ms, chunk_seconds, overlap_seconds, extra: Default::default() };
+        let mut req = nextsycl_audio::IsolateRequest { samples, rate, out_rate, lookahead_ms, chunk_seconds, overlap_seconds, extra: Default::default() };
         if !given.is_empty() {
             nextsycl_core::options::resolve(&given, engine.options(), nextsycl_core::At::Request, &self.model).map_err(bad)?;
             req.extra = nextsycl_core::options::by_name(&given, engine.options());
@@ -668,7 +570,7 @@ impl AudioServer {
             data.push(v);
         }
         Ok((Some(json!({"created": created, "data": data,
-                        "nextsycl": {"took": took, "seconds": seconds, "rate": rate, "lookahead_ms": iso.lookahead_ms,
+                        "nextsycl": {"took": took, "seconds": seconds, "rate": iso.voice.rate, "lookahead_ms": iso.lookahead_ms,
                                      "realtime_factor": if took > 0.0 { seconds / took } else { 0.0 }}})), Vec::new()))
     }
 
@@ -754,6 +656,9 @@ impl AudioServer {
     /// `stream`: the sound sent there as it is made
     fn generate(&self, b: &Value, base: &str, stream: Option<&mut Out>) -> Result<(Option<Value>, Vec<u8>), (u16, String)> {
         let bad = |m: String| (400u16, m);
+        // the older speaker lists (voices, ref_audios) as speakers
+        let folded = crate::voices::fold_speaker_lists(b).map_err(bad)?;
+        let b = folded.as_ref().unwrap_or(b);
         if let Some(m) = b["model"].as_str().filter(|m| !m.is_empty() && *m != self.model && *m != "MiniMaxAI/MiniMax-Music3" && !m.starts_with("Qwen/Qwen3-TTS")) {
             return Err((404, format!("model {m} is not served here (this server: {})", self.model)));
         }
@@ -887,39 +792,43 @@ impl AudioServer {
                 saved = Some(v);
             }
         }
-        // a multi-speaker script's voices, a speaker each in order: "voices" (saved voices' names) or "ref_audios"
-        // (recordings, base64 WAV); the first is the reference, the others `references`
-        let names: Vec<String> = b["voices"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
-        let recs: Vec<String> = b["ref_audios"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
-        if !names.is_empty() || !recs.is_empty() {
-            let sp = engine.speech().ok_or_else(|| bad("voices: speech's (this is a song model)".into()))?;
-            if !names.is_empty() && !recs.is_empty() {
-                return Err(bad("voices or ref_audios: one list of the speakers' voices, not both".into()));
-            }
+        // a multi-speaker script's voices, a speaker each in order (speakers: a saved voice's name, a recording - base64
+        // or a data URL: WAV, MP3, FLAC, Ogg, M4A - or {ref_audio | voice, ref_text}); the first is the reference, the
+        // others `references`
+        let items: Vec<Value> = b["speakers"].as_array().cloned().unwrap_or_default();
+        if !items.is_empty() {
+            let sp = engine.speech().ok_or_else(|| bad("speakers: speech's (this is a song model)".into()))?;
             if req.reference.is_some() || saved.is_some() || carried.is_some() {
-                return Err(bad("voices / ref_audios name every speaker's voice: not with voice, ref_audio or continue_from".into()));
+                return Err(bad("speakers name every speaker's voice: not with voice, ref_audio or continue_from".into()));
             }
-            let n = names.len().max(recs.len());
-            if n > sp.speakers.max(1) {
-                return Err(bad(format!("{n} speakers' voices: {} speaks {} at most", self.model, sp.speakers.max(1))));
+            if items.len() > sp.speakers.max(1) {
+                return Err(bad(format!("{} speakers' voices: {} speaks {} at most", items.len(), self.model, sp.speakers.max(1))));
             }
+            let lib = self.voices();
             let mut refs = Vec::new();
-            for v in &names {
-                let lib = self.voices().ok_or_else(|| bad(format!("voices: {v} - this server keeps no saved voices")))?;
-                if lib.get(v).is_none() {
-                    return Err(bad(format!("voices: {v} - no saved voice of that name")));
+            let mut first_saved = None;
+            for (i, v) in items.iter().enumerate() {
+                let (s, said, as_voice) = crate::voices::speaker_item(v)
+                    .ok_or_else(|| bad(format!("speakers[{i}]: a saved voice's name, a recording, or {{ref_audio | voice, ref_text}}")))?;
+                match lib.as_ref().filter(|l| l.get(s).is_some()) {
+                    Some(l) => {
+                        refs.push(l.reference(s).map_err(bad)?);
+                        if i == 0 {
+                            first_saved = Some(s.to_string());
+                        }
+                    }
+                    None if as_voice => return Err(bad(format!("speakers[{i}]: {s} - no saved voice of that name"))),
+                    None => {
+                        let bytes = http::unbase64(s).map_err(|e| bad(format!("speakers[{i}]: not a saved voice, nor a recording ({e})")))?;
+                        let (samples, rate) = nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("speakers[{i}]: {e}")))?;
+                        refs.push(nextsycl_audio::Reference { samples, rate, text: said.map(str::to_string), words: Vec::new() });
+                    }
                 }
-                refs.push(lib.reference(v).map_err(bad)?);
-            }
-            for (i, a) in recs.iter().enumerate() {
-                let wav = http::unbase64(a).map_err(|e| bad(format!("ref_audios[{i}]: {e}")))?;
-                let (samples, rate) = nextsycl_audio::decode_wav(&wav).map_err(|e| bad(format!("ref_audios[{i}]: {e}")))?;
-                refs.push(nextsycl_audio::Reference { samples, rate, text: None, words: Vec::new() });
             }
             req.reference = Some(refs.remove(0));
             req.references = refs;
             req.voice = None;
-            saved = names.first().cloned();
+            saved = first_saved;
         }
         // carry on from speech made here: the end of that file (its last sentences) after the voice's reference
         if let Some(name) = &carried {

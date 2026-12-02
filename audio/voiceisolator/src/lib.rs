@@ -330,9 +330,13 @@ impl AudioEngine for VoiceIsolator {
             }
             (self.offline(&a, chunk_s, overlap_s, req, progress, t0)?, None)
         };
-        let voice = dsp::fit(dsp::resample(&voice48, c.rate, req.rate, threads), req.samples.len());
-        let background: Vec<f32> = req.samples.iter().zip(&voice).map(|(x, v)| x - v).collect();
-        Ok(Isolated { voice: Audio { rate: req.rate, channels: 1, samples: voice }, background: Audio { rate: req.rate, channels: 1, samples: background },
+        // the answer at the rate asked for (the recording's own by default): the voice from the model's rate, the
+        // background the recording at that rate less the voice
+        let out = req.out_rate.filter(|r| *r > 0).unwrap_or(req.rate);
+        let input = if out == req.rate { std::borrow::Cow::Borrowed(&req.samples[..]) } else { std::borrow::Cow::Owned(dsp::resample(&req.samples, req.rate, out, threads)) };
+        let voice = dsp::fit(dsp::resample(&voice48, c.rate, out, threads), input.len());
+        let background: Vec<f32> = input.iter().zip(&voice).map(|(x, v)| x - v).collect();
+        Ok(Isolated { voice: Audio { rate: out, channels: 1, samples: voice }, background: Audio { rate: out, channels: 1, samples: background },
                       lookahead_ms: la })
     }
     fn report(&self) -> Vec<String> {

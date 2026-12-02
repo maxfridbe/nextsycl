@@ -365,7 +365,7 @@ impl Home {
         // a saved voice alone (no recording, no carry-on): a model it is enrolled for speaks it too
         let saved_only = !voice.is_empty() && s(b, "ref_audio").is_empty() && s(b, "continue_from").is_empty() && self.voices().get(&voice).is_some();
         let lib = self.voices();
-        let speakers = ["voices", "ref_audios"].iter().any(|k| b[*k].as_array().is_some_and(|a| !a.is_empty()));
+        let speakers = ["speakers", "voices", "ref_audios"].iter().any(|k| b[*k].as_array().is_some_and(|a| !a.is_empty()));
         // a clone with an instruction: a model that directs a cloned voice (Breeze TTS 2)
         let need = if speakers {
             "speakers"
@@ -674,6 +674,9 @@ impl Home {
 
     /// A method's work, its request checked (what the handlers in methods.rs call)
     pub(super) fn rpc_inner(self: &Arc<Self>, name: &str, b: &Value) -> Result<Value, Fail> {
+        // a script's speakers in one list: the older voices / ref_audios folded into speakers
+        let folded = if name == "audio.speak" { crate::voices::fold_speaker_lists(b).map_err(|m| (400, format!("audio.speak: {m}")))? } else { None };
+        let b = folded.as_ref().unwrap_or(b);
         // pictures and recordings sent before (upload:<name>) read in
         let resolved = self.uploads_in(name, b)?;
         let b = resolved.as_ref().unwrap_or(b);
@@ -1031,8 +1034,19 @@ impl Home {
                 self.sent(job);
                 let mut body = b.clone();
                 body["model"] = json!(id);
+                // the files are kept and linked (url); wav adds the voice's file inline, as base64
+                let wav = b["response_format"] == "wav";
                 body["response_format"] = json!("url");
-                relay(&t, "POST", "/internal_api/audio/isolate", Some(&body), 7200)
+                let mut r = relay(&t, "POST", "/internal_api/audio/isolate", Some(&body), 7200)?;
+                if wav {
+                    let voice = r["data"].as_array().and_then(|d| d.iter().position(|x| x["role"] == "voice"));
+                    let name = voice.and_then(|i| r["data"][i]["url"].as_str()).and_then(|u| u.rsplit('/').next()).and_then(crate::files::plain).map(str::to_string);
+                    if let (Some(i), Some(n)) = (voice, name) {
+                        let bytes = std::fs::read(self.out_dir("audio").join(&n)).map_err(|e| (500, format!("{n}: {e}")))?;
+                        r["data"][i]["b64_json"] = json!(http::base64(&bytes));
+                    }
+                }
+                Ok(r)
             }
             ("audio", "generate" | "speak") => {
                 let mut b = b.clone();
@@ -1376,7 +1390,7 @@ impl Home {
             "image.generate" => ("image", &[("image", false), ("init_image", false)]),
             "image.edit" => ("image", &[("images", true), ("image", false)]),
             "image.ocr" => ("image", &[("images", true)]),
-            "audio.speak" => ("audio", &[("ref_audio", false), ("ref_audios", true)]),
+            "audio.speak" => ("audio", &[("ref_audio", false), ("ref_audios", true), ("speakers", true)]),
             "audio.transcribe" => ("audio", &[("audio", false)]),
             "audio.edit" => ("audio", &[("audio", false)]),
             "audio.isolate" => ("audio", &[("audio", false)]),
@@ -1393,8 +1407,9 @@ impl Home {
     /// The request with every "upload:<name>" read in as base64 (none named: None); an upload not here is 404
     fn uploads_in(&self, method: &str, b: &Value) -> Result<Option<Value>, Fail> {
         let (kind, fields) = Self::upload_fields(method);
-        // a picture of a list may be {image, side} (model3d.generate's views): its image named
-        let named = |v: &Value| v.as_str().or_else(|| v["image"].as_str()).and_then(|x| x.strip_prefix("upload:")).map(str::to_string);
+        // a picture of a list may be {image, side} (model3d.generate's views): its image named; a speaker {ref_audio, ref_text}
+        // its recording
+        let named = |v: &Value| v.as_str().or_else(|| v["image"].as_str()).or_else(|| v["ref_audio"].as_str()).and_then(|x| x.strip_prefix("upload:")).map(str::to_string);
         if !fields.iter().any(|(f, list)| if *list { b[*f].as_array().is_some_and(|a| a.iter().any(|v| named(v).is_some())) } else { named(&b[*f]).is_some() }) {
             return Ok(None);
         }
@@ -1411,7 +1426,8 @@ impl Home {
                     for (i, v) in a.iter_mut().enumerate() {
                         if let Some(n) = named(v) {
                             if v.is_object() {
-                                v["image"] = read(format!("{f}[{i}].image"), &n)?;
+                                let k = if v["image"].is_string() { "image" } else { "ref_audio" };
+                                v[k] = read(format!("{f}[{i}].{k}"), &n)?;
                             } else {
                                 *v = read(format!("{f}[{i}]"), &n)?;
                             }

@@ -1,27 +1,21 @@
-/** The only module that talks to the server. */
+/** The only module that talks to the server: its routes' typed client (src/gen/routes.ts); the front door's
+ *  enrolments and the streamed speech by fetch. */
+import { routes } from "./gen/routes.js";
+import type { AudioIsolateReq, AudioSpeechBody, VoiceAdd } from "./gen/routes.js";
 import type { EnrollJob, EnrollState, GenAnswer, Gpu, Info, IsolateAnswer, Progress, SavedVoice, Song } from "./types.js";
 
-async function getJSON<T>(path: string): Promise<T> {
-  const r = await fetch(path);
-  if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-  return (await r.json()) as T;
-}
+const r = routes();
 
 export const api = {
-  info: () => getJSON<Info>("internal_api/info"),
-  progress: () => getJSON<Progress>("internal_api/progress"),
-  gpu: () => getJSON<Gpu>("internal_api/gpu"),
-  history: async () => (await getJSON<{ data: Song[] }>("internal_api/history")).data.map((s) => ({ ...s, url: here(s.url) })),
-  cancel: async () => { await fetch("internal_api/cancel", { method: "POST" }); },
-  voices: async () => (await getJSON<{ data: SavedVoice[] }>("internal_api/voices")).data,
+  info: (): Promise<Info> => r.info(),
+  progress: (): Promise<Progress> => r.progress(),
+  gpu: (): Promise<Gpu> => r.gpu() as unknown as Promise<Gpu>,
+  history: async (): Promise<Song[]> => ((await r.history()) as { data: Song[] }).data.map((s) => ({ ...s, url: here(s.url) })),
+  cancel: async (): Promise<void> => { await r.cancel({}); },
+  voices: async (): Promise<SavedVoice[]> => ((await r.voices()) as { data: SavedVoice[] }).data,
 
   /** Save a voice: a recording (sample, a data: URL) or a file made here; an error carries the server's message. */
-  async addVoice(body: Record<string, unknown>): Promise<SavedVoice> {
-    const r = await fetch("internal_api/voices/add", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const j = (await r.json()) as SavedVoice & { error?: { message: string } };
-    if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
-    return j;
-  },
+  addVoice: async (body: Record<string, unknown>): Promise<SavedVoice> => (await r.voiceAdd(body as unknown as VoiceAdd)) as SavedVoice,
   /** The front door's enrolments (through /open/<id>/ only: none when the page is the server's own) */
   async enrollState(): Promise<EnrollState | null> {
     try {
@@ -39,28 +33,19 @@ export const api = {
     return j;
   },
   async removeVoice(name: string): Promise<void> {
-    const r = await fetch("internal_api/voices/remove", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }) });
-    if (!r.ok) throw new Error(((await r.json()) as { error?: { message: string } }).error?.message ?? `HTTP ${r.status}`);
+    await r.voiceRemove({ name });
   },
 
   /** A voice isolator's answer: the voice's and the background's links (made relative to this page) */
   async isolate(body: Record<string, unknown>): Promise<IsolateAnswer> {
-    const r = await fetch("internal_api/audio/isolate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const j = (await r.json()) as IsolateAnswer & { error?: { message: string } };
-    if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
+    const j = (await r.isolate(body as unknown as AudioIsolateReq)) as IsolateAnswer;
     return { ...j, data: (j.data ?? []).map((d) => ({ ...d, url: here(d.url) })) };
   },
 
   /** The speech endpoint (the reference server's), its answer as JSON with the song's link; an error carries the
    *  server's message. */
   async generate(body: Record<string, unknown>): Promise<GenAnswer> {
-    const r = await fetch("internal_api/v1/audio/speech", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const j = (await r.json()) as GenAnswer & { error?: { message: string } };
-    if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
+    const j = (await r.speech(body as unknown as AudioSpeechBody)) as unknown as GenAnswer;
     return { ...j, data: (j.data ?? []).map((d) => (d.url ? { ...d, url: here(d.url) } : d)) };
   },
 };

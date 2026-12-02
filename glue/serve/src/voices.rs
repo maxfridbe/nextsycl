@@ -210,9 +210,77 @@ pub fn design_text(language: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// A multi-speaker script's voices as one list, `speakers` (nextcuda's shape): each a saved voice's name, a recording
+/// (base64 or a data: URL; upload:<name> before the front door reads it in) or {ref_audio | voice, ref_text}, Speaker
+/// 1's first, so one script mixes saved voices and recordings, each recording with its own transcript. The older lists
+/// are its aliases: `voices` (saved voices' names) or `ref_audios` (recordings) become speakers; with speakers given
+/// too they must say the same (a caller writing for both boxes sends both). None: nothing to fold
+pub fn fold_speaker_lists(b: &Value) -> Result<Option<Value>, String> {
+    let list = |k: &str| b[k].as_array().filter(|a| !a.is_empty()).cloned();
+    let (voices, refs) = (list("voices"), list("ref_audios"));
+    if voices.is_none() && refs.is_none() {
+        return Ok(None);
+    }
+    if voices.is_some() && refs.is_some() {
+        return Err("voices or ref_audios, not both (speakers takes saved voices and recordings together, in order)".into());
+    }
+    let named = voices.or(refs).unwrap_or_default();
+    if let Some(sp) = list("speakers") {
+        if sp != named {
+            return Err("speakers and voices / ref_audios say different speakers: send one".into());
+        }
+    }
+    let mut o = b.clone();
+    if let Some(m) = o.as_object_mut() {
+        m.remove("voices");
+        m.remove("ref_audios");
+        m.insert("speakers".into(), Value::Array(named));
+    }
+    Ok(Some(o))
+}
+
+/// A speakers item's parts: (the saved voice's name or the recording, its transcript, named as a voice) - a string is
+/// either, {voice} a saved voice, {ref_audio, ref_text} a recording and what it says
+pub fn speaker_item(v: &Value) -> Option<(&str, Option<&str>, bool)> {
+    let text = v["ref_text"].as_str().filter(|t| !t.trim().is_empty());
+    match v {
+        Value::String(s) => Some((s.as_str(), None, false)),
+        Value::Object(_) => match (v["ref_audio"].as_str(), v["voice"].as_str()) {
+            (Some(a), _) => Some((a, text, false)),
+            (None, Some(n)) => Some((n, text, true)),
+            _ => None,
+        },
+        _ => None,
+    }
+    .filter(|(s, _, _)| !s.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_older_speaker_lists_become_speakers() {
+        let v = fold_speaker_lists(&json!({"input": "Speaker 1: hi", "voices": ["ann", "bo"]})).unwrap().unwrap();
+        assert_eq!(v, json!({"input": "Speaker 1: hi", "speakers": ["ann", "bo"]}));
+        let r = fold_speaker_lists(&json!({"ref_audios": ["upload:a.wav"]})).unwrap().unwrap();
+        assert_eq!(r["speakers"], json!(["upload:a.wav"]));
+        let both = fold_speaker_lists(&json!({"speakers": ["ann"], "voices": ["ann"]})).unwrap().unwrap();
+        assert_eq!(both, json!({"speakers": ["ann"]}));
+        assert!(fold_speaker_lists(&json!({"speakers": ["ann"], "voices": ["bo"]})).is_err());
+        assert!(fold_speaker_lists(&json!({"voices": ["ann"], "ref_audios": ["x"]})).is_err());
+        assert!(fold_speaker_lists(&json!({"speakers": ["ann", {"ref_audio": "x", "ref_text": "hi"}]})).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_speakers_item_is_a_voice_a_recording_or_both_with_its_words() {
+        assert_eq!(speaker_item(&json!("ann")), Some(("ann", None, false)));
+        assert_eq!(speaker_item(&json!({"voice": "ann"})), Some(("ann", None, true)));
+        assert_eq!(speaker_item(&json!({"ref_audio": "UklGR", "ref_text": "hello"})), Some(("UklGR", Some("hello"), false)));
+        assert_eq!(speaker_item(&json!({"ref_text": "hello"})), None);
+        assert_eq!(speaker_item(&json!("  ")), None);
+        assert_eq!(speaker_item(&json!(3)), None);
+    }
 
     #[test]
     fn names_and_a_round_trip() {

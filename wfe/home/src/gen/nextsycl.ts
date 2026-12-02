@@ -288,8 +288,17 @@ export interface AudioIsolateReq {
    * voice-isolator-realtime: the look-ahead in ms, 0, 20 or 40 (default 20) - the stream it renders reads each frame's output this much later
    * @minimum 0
    * @maximum 40
+   * @multipleOf 20
    */
   lookahead_ms?: number | null;
+  /**
+   * samples a second of the answer (the voice and the background resampled to it); none: the recording's own
+   * @minimum 8000
+   * @maximum 192000
+   */
+  rate?: number | null;
+  /** url (the default: JSON with the voice's and the background's links) or wav (the same, and the voice's float WAV inline as base64: data[0].b64_json) */
+  response_format?: IsolateFormat | null;
   /**
    * voice-isolator: the render's chunk in seconds (default the checkpoint's 8)
    * @minimum 0.05
@@ -459,7 +468,10 @@ export interface AudioSpeakReq {
   reentrant_id?: string | null;
   /** a recording of the voice to clone: WAV as base64 or a data: URL, or upload:<name> (audio.upload, any format it takes) - the Base model */
   ref_audio?: string | null;
-  /** a multi-speaker script's recordings, one a speaker in order (WAV as base64, a data: URL, or upload:<name>); not with voices / voice / ref_audio */
+  /**
+   * a multi-speaker script's recordings, one a speaker in order (base64, a data: URL, or upload:<name>): speakers' older form, taken as speakers
+   * @maxItems 4
+   */
   ref_audios?: string[] | null;
   /** what the recording says: the closer, in-context clone (Breeze TTS 2: required, the exact transcript) */
   ref_text?: string | null;
@@ -468,8 +480,16 @@ export interface AudioSpeakReq {
   seed?: number | null;
   /** a built-in voice (qwen3-tts-custom: serena, vivian, uncle_fu, ryan, aiden, ono_anna, sohee, eric, dylan; audio.info lists them) or a saved one (audio.voices.list: spoken by a model that clones). Checked when submitted, the model loaded or not: an unknown name is a 400 at once (the message lists the voices) */
   voice?: string | null;
-  /** a multi-speaker script's saved voices (audio.voices.list), one a speaker in order: Speaker 1's first (VibeVoice: up to four; picked for you when model is not given). Not with voice / ref_audio */
+  /**
+   * a multi-speaker script's saved voices (audio.voices.list), one a speaker in order: speakers' older form, taken as speakers
+   * @maxItems 4
+   */
   voices?: string[] | null;
+  /**
+   * several speakers (VibeVoice: input a script of "Speaker N: words" lines): each speaker's voice, Speaker 1's first - a saved voice's name, a recording (WAV, MP3, FLAC, Ogg, M4A as base64 or a data: URL) or upload:<name>, or {ref_audio | voice, ref_text}: one script mixes saved voices and recordings, each recording with its own transcript. A model that takes them is picked when model is not given; not with voice, ref_audio or continue_from. voices and ref_audios are its older forms, folded into it
+   * @maxItems 4
+   */
+  speakers?: unknown[] | null;
   /**
    * true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
    * @default true
@@ -1570,6 +1590,9 @@ export interface ImageVectorizeReq {
   /** other keys */
   [key: string]: unknown;
 }
+
+/** How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too) */
+export type IsolateFormat = "url" | "wav";
 
 /** What llm.chat takes. */
 export interface LlmChatReq {

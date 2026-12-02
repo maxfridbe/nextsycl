@@ -427,6 +427,7 @@ fn isolate(cfg: &Config, args: &[String]) -> Result<(), String> {
     let req = nextsycl_audio::IsolateRequest {
         samples,
         rate,
+        out_rate: None,
         lookahead_ms: num("--lookahead-ms")?.map(|v| v as u32),
         chunk_seconds: num("--chunk-seconds")?,
         overlap_seconds: num("--overlap-seconds")?,
