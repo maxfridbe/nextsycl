@@ -20,6 +20,7 @@ the experts file. Teacher-forced: the reference runs from the engine's own input
         --experts h3_moe_minimax_h3_fl2va_pruned_int8.safetensors [--blocks 15,25,34] [--free] [--dense-free] [--threads N]
     python -I ref.py --verify-build 15 --base BASE --experts EXPERTS --init init.json --lora step-60.safetensors
     python -I ref.py --velocity A.safetensors B.safetensors      (two traces' velocities and streams against each other)
+    python -I ref.py --latents A.latents.safetensors B.latents.safetensors   (two clips' finished latents)
 
 Reports (rel err = |a - b| / |b|, cosine):
   per traced block (its MLP from the engine's own norm2 output h2): the router's scores, the experts chosen (agreement),
@@ -329,6 +330,13 @@ def velocity(a):
         line(f"the stream before block {i}" if i < nb else "the stream after the last block", x.get(f"x.{i:02}"), y.get(f"x.{i:02}"))
 
 
+def latents(a):
+    x, y = SafeTensors(a.latents[0]), SafeTensors(a.latents[1])
+    print(f"{a.latents[0]} against {a.latents[1]}:")
+    for k in sorted(set(x.keys()) & set(y.keys())):
+        line(k, x.get(k), y.get(k))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--trace")
@@ -342,11 +350,14 @@ def main():
     ap.add_argument("--init")
     ap.add_argument("--lora")
     ap.add_argument("--velocity", nargs=2)
+    ap.add_argument("--latents", nargs=2)
     ap.add_argument("--threads", type=int, default=8)
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     if a.velocity:
         velocity(a)
+    elif a.latents:
+        latents(a)
     elif a.verify_build:
         verify_build(a)
     else:
