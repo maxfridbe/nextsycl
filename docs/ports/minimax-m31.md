@@ -941,3 +941,155 @@ the last piece's copy, not the read and then a 16 MB copy (~0.57 ms). Exact (the
   decode per (expert, row)); worth it only with a cheaper drafter.
 - Attention's projections (11 ms) are at ~400 GB/s of the ~520 the same kernels reach alone: the gap is launch ramp-up on 35-74 MB matrices.
 - tg 20 still needs more residency or fewer misses: the floor without misses is ~45 ms (round 4), today's misses ~24 ms.
+
+## Round 9 (2026-12-02): UD-IQ2_XXS, a coding placement, the user's leads
+
+B65 + B70 as deployed (B65 first with 24 layers, pinned 40 GiB, warm tier ~11.6 GiB, the seed profile), the round's build copy from main 09b0355, the
+ladder prompts (2,137 / 7,990 / 31,085 tokens) and the fixed 300-token text (`NS_SCORE_ROWS=1 --score t300`: "ms a pass", which numerics that move
+greedy text do not move). The box was shared all round (other agents' builds and servers; load 8-16, much of it this engine's own reads), so every
+A/B below is interleaved and repeated, and greedy tg is compared only on the same text (md5): different texts route differently (the same
+IQ2_XXS 2K prompt gave tg 9.8 on one text and 11.6 on another).
+
+### UD-IQ2_XXS
+
+`unsloth/MiniMax-M3.1-Flash-GGUF` at b17b7f5, `UD-IQ2_XXS/` (4 shards, 134.9 GB, sha256 = the repository's LFS ids) at
+`/var/mnt/4TBSSD/nextsycl-models/minimax-m3.1-flash-iq2xxs` (the drive: 390 GB free before, 255 after). Types by role (`gguftypes`, all shards):
+experts gate/up IQ2_XXS (56 layers) and **IQ2_S** (layer 59), down IQ3_XXS (54) / IQ4_XS (3), everything else as UD-IQ1_M. Routed experts 116.5 GiB
+(IQ1_M: 111).
+
+- **IQ2_S** was new to the engine: the silo's fused gate+up, `to_half` and `mv3` take it (the deepseek41 silo's group formula, bit-exact against ggml
+  there, with byte loads: one layer in sixty). Checked on the card (`NS_MM31_KBENCH=1`, layer 59's VRAM experts): `to_half` 0 of 18,874,368 values
+  differ from a host dequantization; the fused gate+up against the host's in f64: cosine 1.00000000, worst relative error 2.4e-4. Gate+up of four
+  IQ2_S experts 169 us on the B70 (286 GB/s).
+- **Memory**: the plan is from the devices, so nothing is set by hand: B65 24.9 GiB of experts in VRAM + 10 GiB pinned, B70 22.9 + 29 GiB (IQ1_M: the
+  same bytes, ~9% fewer experts). Peaks (gpustat): 1.54-1.75 GiB free a card; host MemAvailable lows 15.2-16.1 GiB in generate runs (IQ1_M the same).
+  The 24-layer split was re-swept for IQ2_XXS on the fixed text: 21 / 24 / 27 / 30 / 33 layers on the B65 -> 75.9 / 76.1 / 76.3 / 75.5 / 77.8 ms,
+  flat, so it stays.
+
+Quality, teacher-forced on a held-out text (`held.txt`: 610 tokens of new prose + 1,390 of this file's round 8 tables, 2,000 tokens after a short
+prompt; `--dump` / `--ref`):
+
+| | perplexity | likeliest token = the text's | against IQ1_M: KL mean, top-1 the same |
+|---|---|---|---|
+| IQ1_M, float indexer | 43.65 | 37.10% | - |
+| IQ2_XXS, float indexer | **38.74** (-11.2%) | 38.70% | 0.336, 79.0% |
+| IQ1_M, half indexer (now default) | 42.92 | 37.15% | 0.054, 93.3% |
+| IQ2_XXS, half indexer | **39.56** (-7.8% against 42.92) | 38.05% | 0.328, 79.0% |
+
+Greedy answers (effort low, 400 tokens): the sqrt(2) proof and the start of the quadratic formula are correct on both; the French / German
+translations are right on both, IQ2_XXS's Spanish poem has one non-word ("lostran"); for the Rust CSV task IQ1_M writes a line-by-line state
+machine that reads right, IQ2_XXS one that calls `BufRead::chars`, which stable Rust does not have. Three answers are anecdotes; the perplexity is the
+measure.
+
+Speed, warmed runs, two each, greedy (texts identical across repeats), before the half indexer:
+
+| | pp 2K | pp 8K | pp 31K | tg 2K (200) | tg 8K (200) | tg 31K (100) | ms a pass (fixed text) |
+|---|---|---|---|---|---|---|---|
+| IQ1_M | 229.7, 218.8 | 401.1, 393.9 | 281.3, 311.5 | 14.51, 14.39 | 13.93, 13.81 | 10.90, 11.12 | 68.5, 68.6 |
+| IQ2_XXS | 212.1, 219.7 | 372.6, 372.5 | 307.0, 307.6 | 11.47, 11.47 | 10.87, 10.87 | 10.23, 10.25 | 74.8, 74.7 |
+
+So IQ2_XXS costs ~9% a token on the same text and 20-22% of tg on its own greedy texts at 2K-8K (its texts go miss-heavy: 300 tokens at 2K read
+tg 9.8, 102 ms a pass with 29.5 pinned + 9.3 file experts a pass against 17.7 + 3.8 for IQ1_M's), 5% at 31K; pp 4-7% less at 2K-8K and level at 31K.
+A ladder with the final defaults (half indexer) was started late in the round on a box another agent was loading (MemAvailable lows 10.3-13.9 GiB):
+IQ1_M 2K pp 241.7 / tg 14.40, 8K 348.2 / 13.07; IQ2_XXS 2K 166.4 / 10.31 (a dip), 8K 290.3 / 11.72, 31K 206.2 / 10.24; it was stopped at the 15:01
+memory event below and is not a clean measure - the fixed-text and interleaved rows below are the round's numbers for the defaults.
+
+### Profile (2K, 300 tokens, `NS_PROFILE=gpu`, ms a token)
+
+| | IQ1_M | IQ2_XXS |
+|---|---|---|
+| attention (B65 24 layers / B70 36) | 19.7 | 20.5 |
+| router | 1.1 | 1.2 |
+| host turnaround (profiled) | 6.5 | 6.8 |
+| experts, B65: all VRAM / some pinned / some read | 6.7 / 2.2 / 5.3 (0.40 / 0.65 / 5.06 ms a layer) | 7.1 / 3.0 / 7.7 (0.46 / 0.76 / 4.84) |
+| experts, B70: all VRAM / some pinned / some read | 5.5 / 9.1 / 11.4 (0.24 / 0.87 / 4.43) | 3.9 / 16.0 / 33.1 (0.24 / 1.20 / 4.94) |
+| uses on the cards, B65 / B70 (VRAM %) | 94.1 / 88.5 | 92.3 / 77.5 |
+
+IQ2_XXS's extra time is the B70's misses: 6.7 layers a token with a file read (IQ1_M 2.6), 13.4 with a pinned copy. Attention is unchanged (q k v
+1.9 s, o 1.5 s of 300 tokens over both cards).
+
+### What was tried (each measured; kept only where it gained)
+
+| try | measure | before | after | text | verdict |
+|---|---|---|---|---|---|
+| **indexer projections as half** (`NS_MM31_IDX_HALF`, 0.47 GiB of VRAM back over the cards, half the indexer's bytes a token) | ms a pass, fixed text, 2 x 2 | IQ1_M 68.5 / 68.6; IQ2_XXS 74.8 / 74.7 | 67.3 / 67.3; 73.5 / 73.5 | moves (held-out perplexity above: within +-2%) | **kept, default** |
+| the same | pp, 2 x 2 | IQ1_M 2K 244.3 / 245.5, 8K 387.4; IQ2_XXS 2K 217.4 / 217.0, 8K 350.6 | 246.1 / 250.8, 396.7; 225.8 / 220.9, 362.0 | | +1.5-4% |
+| **expert products on AVX-512 host cores** (`NS_MM31_CPU_EXPERTS`, round 8's code with its generation-tagged pool brought back) | ms a pass, fixed text, 3 x 3 interleaved | IQ1_M 68.4 / 68.3 / 67.7; IQ2_XXS 74.4 / 74.4 / 74.5 | 16 threads: 67.1 / 65.8 / 67.0; 72.1 / 72.3 / 72.0 | moves: fixed-text perplexity 1.6700 -> 1.6983 (IQ1_M), 1.7293 -> 1.7101 (IQ2_XXS) | -2.2% / -2.9%; kept as an option, **off** (16 busy host threads, numerics move; 0.54 ms an expert in the engine) |
+| the same, 24 threads | IQ2_XXS fixed text | 74.7 | 73.4, 76.6 | | no better than 16 |
+| **2 MB pinned pages** (anonymous mmap + `MADV_HUGEPAGE`, imported with `prepare_for_device_copy`; THP obtained: AnonHugePages 2 GiB) | host -> VRAM copy, 2 GiB in 16 MB experts, both cards, 2 runs each | malloc_host 28.6 GB/s, one expert 0.589 ms | THP 28.6 GB/s, 0.589 ms; 4 KB pages imported the same; not imported 24.3 GB/s | - | nothing: the x8 link is the limit; not taken further |
+| layer split for IQ2_XXS (21-33 on the B65) | fixed text | 76.1 (24) | 75.5-77.8 | | flat; 24 stays |
+| 2K pp dips (below) | | | | | cause narrowed, not removed |
+
+### The 2K pp dips and run-to-run spread
+
+13 throwaway 8-token runs at the start of a batch or after a change of file: 7 read pp 109-191 at 2K where 212-252 is usual; of 70-odd measured
+runs after them, none did. Not the cause:
+
+- **the drive** (DRAM-less P310): 16 MB O_DIRECT reads at random offsets, 1,000 a phase, IQ1_M / IQ2_XXS / IQ1_M / IQ2_XXS / IQ1_M: medians 3.6-4.0 ms in
+  every block of 40, the first block after a switch no slower;
+- **the other model's page cache**: IQ1_M right after IQ2_XXS, with and without that file's cache dropped (12 GiB), and the reverse: 242-244 and
+  214, no dip.
+
+What the dips go with: a run whose vmstat deltas were logged (IQ2_XXS, pp 116.3) had direct reclaim (73k pages stolen by allocating threads, 1,242
+movable allocation stalls), 55,869 major faults and the warm tier's read taking 5.4 s instead of 3.4; the undipped runs beside it had no direct
+reclaim and 500-1,100 major faults. So a dip is the load landing in memory pressure (something else on the box holding memory, the kernel paging the
+program's own mapped pages back in during the first prompt pass), not the engine's arithmetic. A production load after another model meets this
+too; the remedy would be less pinned + warm memory, which costs tg (round 5: 0.4 ms a GiB). Left as found.
+
+**Incident**: at 14:32 a long-prompt run (IQ2_XXS, the code card, 8.8K prompt) met another agent's rust build on the box: swap filled (8 GiB), the
+container's memory cgroup ran out ("Out of memory and no killable processes"), the B70's copy engine took an engine reset with `Fault response:
+Unsuccessful -ENOMEM`, and the run hung in its prompt. Production (the video daemon) was untouched; the run was stopped, the cards came back idle.
+The runner now lets the cards go and waits while a compile runs on the box or MemAvailable is under 50 GiB.
+
+### A coding placement (`NS_MM31_PLACEMENT=code`, cards `-iq1m-code`, `-iq2xxs-code`)
+
+`NS_MM31_PLACEMENT` chooses the ranking that fills VRAM and pinned memory at load and seeds the recency stamps: `learned` (the default, the
+model's NS_EXPERT_PROFILE as before) or `code`, the engine's `profiles/code.txt`: decode's expert requests (one-token passes) over 12 coding prompts
+of 400 tokens at effort low - Go, TypeScript/React, C++, Python, JavaScript (a refactor), Rust (an explanation), SQL, Bash, Java (debugging), Python
+(a completion), Rust/tokio, C - each prompt's counts normalized, then summed. It is MiniMax-M3.1's routing, so one file serves both quants. Against
+the seed (learned) profile it differs: per layer the top 54 experts overlap 63%, and the code prompts' own uses fall 74.6% in the code profile's
+top 54 against 57.6% in the seed's.
+
+Measured against the plain cards on held-out prompts (not in the profile's set), same text in each pair (placement changes no arithmetic), tg over
+300 tokens, pp of an 8.8K-token Rust file prompt and the 8K docs prompt:
+
+| | code: Rust CSV | code: Python asyncio | prose: Roman history | prose: Japan trip | pp code 8.8K / docs 8K |
+|---|---|---|---|---|---|
+| IQ1_M plain | 12.60 | 13.11 | 16.58 | 16.54 | 357.7 / 389.5 |
+| IQ1_M code | 13.14 | 12.63 | 15.94 | 15.23 | 355.3 / 394.1 |
+| IQ2_XXS plain | 11.40 | 11.71 | 14.78 | 14.47 | 316.5 / - |
+| IQ2_XXS code | 11.66 | 11.60 | 13.99 | 13.58 | (stopped: the 15:01 memory event above) / - |
+
+Through the engine server (127.0.0.1, 32K, 2 sessions, as production; one server each): IQ1_M code card code tg 10.6, prose 12.9; IQ2_XXS plain card
+code 9.1, prose 11.5; the second turn reused 489 of 511 tokens on both; two at once answered (4.1-4.4 tg each).
+
+So the code placement buys nothing measurable on code (-4% to +4%) and costs 4-8% on prose, mostly in the first 50 tokens (prose first-50 ms a pass
+69 -> 79 on IQ1_M): decode's recency cache holds what the conversation uses after a few dozen tokens whatever the load placed, and the learned seed
+already carries code. The cards exist as asked, with these numbers in their summaries; registering them is not recommended.
+
+### Memory (both quants, both modes, the defaults)
+
+| | B65 | B70 | host |
+|---|---|---|---|
+| generate, 2K-31K | 1.56-1.75 GiB free at the peaks (gpustat) | 1.54-1.76 GiB free | MemAvailable low 15.0-16.1 GiB on a quiet box (10.3-13.9 with other agents' jobs) |
+| engine server, 32K x 2 | 31,022 MiB used, 1.7 GiB free | 31,021 MiB, 1.7 GiB free | MemAvailable 58,769 -> 15,619 MiB (IQ2_XXS), 58,637 -> 15,770 (IQ1_M code): 42 GiB; `ram_gib` 46 kept as the IQ1_M card's |
+
+Pinned host memory is GEM shmem the driver owns (Shmem 35 GB in /proc/meminfo while a run is up, no process's RSS, Mlocked 0): under another
+job's memory pressure the box swapped and both cards took page faults that failed with -ENOMEM (14:32 and 15:01), each time beside another agent's
+capped build hitting its own memory limit. The 40 GiB pinned default is not safe beside large builds; production's admission (`ram_gib`) does not see
+those.
+
+### Defaults now
+
+- `NS_MM31_IDX_HALF` 1 (new default): the indexer's projections as half.
+- `NS_MM31_CPU_EXPERTS` 0: back in the engine as an option (16 threads: -2.2 to -2.9% a token, numerics move).
+- `NS_MM31_PLACEMENT` learned; `code` for the code cards.
+- Everything else as round 8 (B65 first, 24 layers; pinned 40; warm tier margin 4; piece copies on).
+
+### Left / for the user
+
+- Register `minimax-m3.1-flash-iq2xxs`? Better text (perplexity -8 to -11%) for ~20% of tg; the cards fit as IQ1_M does.
+- `NS_MM31_CPU_EXPERTS=16` as a card setting: ~2.5% a token for 16 spinning host threads beside production's CPU work.
+- The pp dips and the memory events have one root: the load's 40 GiB of driver shmem plus the warm tier against whatever else holds memory. Lowering
+  pinned to 36 would cost ~1.6 ms a token (round 5's 0.4 ms a GiB) and leave 4 GiB more headroom.
+- tg 20: the floor without misses is ~45 ms; the layers with a pinned or file-read expert cost IQ1_M ~28 ms a token and IQ2_XXS ~60 (its B70 file layers alone 33 ms) in this round's profile.
