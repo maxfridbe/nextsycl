@@ -55,6 +55,8 @@ const END: &str = "]<]end of image[>[";
 const STAGE: usize = 32 << 20;
 /// the projector's fc1 product taken this many output rows at a time (its matrix is 302 MB as half)
 const FC1_ROWS: usize = 1024;
+/// requests in flight when a weight is read (a thread each)
+const READERS: usize = 8;
 
 pub fn is_image(id: u32) -> bool {
     id & IMG_BIT != 0
@@ -211,7 +213,6 @@ type Held = (HashMap<u32, Arc<Img>>, Vec<u32>);
 /// The tower's file and settings, the span's marker tokens, the pictures handed in
 pub struct Vision {
     pub file: Gguf,
-    path: PathBuf,
     pub cfg: Cfg,
     /// `]<]start of image[>[`, `]<]end of image[>[`: the real tokens around a span
     pub start: u32,
@@ -275,10 +276,6 @@ fn fnv(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
-}
-
-extern "C" {
-    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
 }
 
 fn f32_bytes(v: &[f32]) -> &[u8] {
@@ -445,7 +442,7 @@ impl Vision {
                 return Err(e(format!("the vision file: {name} is {have} values of {} ({n} of F32, F16 or BF16 expected)", t.ty.name())));
             }
         }
-        Ok(Vision { file, path: path.to_path_buf(), cfg, start, end, images: Mutex::new((HashMap::new(), Vec::new())) })
+        Ok(Vision { file, cfg, start, end, images: Mutex::new((HashMap::new(), Vec::new())) })
     }
 
     /// A picture's ids (PNG, JPEG or WebP bytes): `]<]start of image[>[`, its span, `]<]end of image[>[`; the picture
@@ -561,14 +558,10 @@ impl Vision {
             return Err(e(format!("a picture of {n} patches needs {} MiB of the prompt arena; {} MiB are free", work_bytes(c, n) >> 20, (arena.len() - mk.min(arena.len())) >> 20)));
         }
         let a = Take { a: arena };
-        // the whole file asked of the drive at once (the kernel reads it ahead in large requests while the blocks are read
-        // in order behind it): a cold picture 2.5 s -> see docs/ports/minimax-m31.md (Vision: Speed)
-        if let Ok(f) = std::fs::File::open(&self.path) {
-            use std::os::fd::AsRawFd;
-            // SAFETY: a valid descriptor; advice only (POSIX_FADV_WILLNEED).
-            unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, 3) };
-        }
+        let t_stage = Instant::now();
         let mut stage = HostBuf::new(gpu, STAGE)?;
+        let stage_s = t_stage.elapsed().as_secs_f64();
+        let read_s = std::cell::Cell::new(0f64);
         let res = (|| -> Result<Vec<f32>> {
             // a tensor's values [e0, e0 + len) into `dst` (len halves) as half: BF16 turned on the card in place, F16 as it
             // is, F32 through a float scratch and the half conversion
@@ -583,7 +576,20 @@ impl Vision {
                 while at < len {
                     let m = per.min(len - at);
                     let buf = &mut stage.as_mut_slice()[..m * vb];
-                    self.file.read_into(t, ((e0 + at) * vb) as u64, buf).map_err(|x| e(x.0))?;
+                    // read with READERS requests in flight (one a thread): one request at a time read 0.8 GB/s from the
+                    // 4 TB drive, a cold picture 2.1 s of reading
+                    let tr = Instant::now();
+                    let off = ((e0 + at) * vb) as u64;
+                    let each = buf.len().div_ceil(READERS).next_multiple_of(4096);
+                    let file = &self.file;
+                    std::thread::scope(|sc| -> Result<()> {
+                        let hs: Vec<_> = buf.chunks_mut(each).enumerate().map(|(i, ch)| sc.spawn(move || file.read_into(t, off + (i * each) as u64, ch))).collect();
+                        for h in hs {
+                            h.join().map_err(|_| e("a reader thread panicked"))?.map_err(|x| e(x.0))?;
+                        }
+                        Ok(())
+                    })?;
+                    read_s.set(read_s.get() + tr.elapsed().as_secs_f64());
                     let d = dst.view(at * 2, m * 2)?;
                     match t.ty {
                         GType::F32 => {
@@ -802,7 +808,8 @@ impl Vision {
             }
             eprintln!("[the picture's patches [{n}][{kp}] and rows [{}][{out}] in {pre}.*.f32 (patch grid {} x {}, {} x {} pixels)]", pl.span(), pl.gh, pl.gw, pl.w, pl.h);
         }
-        eprintln!("[minimax-m3 vision: a picture of {} x {} patches -> {} x {} positions in {:.2} s on {}]", pl.gh, pl.gw, pl.lh, pl.lw, t0.elapsed().as_secs_f64(), gpu.name);
+        eprintln!("[minimax-m3 vision: a picture of {} x {} patches -> {} x {} positions in {:.2} s on {} (of it {:.2} s reading the file, {:.2} s pinning the stage)]", pl.gh, pl.gw,
+                  pl.lh, pl.lw, t0.elapsed().as_secs_f64(), gpu.name, read_s.get(), stage_s);
         *img.rows.lock().unwrap() = Some(rows.clone());
         *img.patches.lock().unwrap() = None;
         Ok(rows)

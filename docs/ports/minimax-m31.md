@@ -112,6 +112,145 @@ model's `config.json` on Hugging Face.
 | 3,881 tokens (check run) | 24.6 tok/s | - | 36 GiB pinned, chunk 4096 |
 | 2,115 tokens, 24 generated (re-run) | 8.1 tok/s (259.8 s) | 1.13 tok/s | the baseline of the table below |
 
+## Vision: pictures in chat (2026-12-02)
+
+The model reads pictures through Unsloth's `mmproj-BF16.gguf` (1.7 GB, `clip.projector_type minimax_m3`, 866M parameters; the
+same file for every quant of the repo). `llm/minimaxm3/src/vision.rs` is the host side and the tower's pass; the steps the
+shared GEMMs do not cover are in the silo (`kernels/llm/minimaxm3/silo/vision.cpp`, `mm3v.h`: bf16 to half in place, bias +
+GELU, the 3-D rotary positions, the attention's softmax and head gather). Without the silo (`NS_SILO=0`) the engine loads and
+refuses pictures with a reason. The hook into the text path is small on purpose: `embed` writes a picture's rows over its
+positions, and `feed_until` / `forward_rows` make the rows of any picture not made yet before the passes
+(`image_rows_for`).
+
+### The tower, as llama.cpp's mtmd reads the file and the model's processor prepares pictures
+
+Sources read (data only): llama.cpp's `tools/mtmd/models/minimax-m3.cpp`, `clip.cpp` (`PROJECTOR_TYPE_MINIMAX_M3`: hparams,
+tensors, positions), `mtmd.cpp` (the span's tokens), `mtmd-image.cpp` (dyn_size preprocessing), ggml's CPU rope with
+`ggml_rope_set_offset`; the model's `image_processor.py`, `processing_minimax.py`, `preprocessor_config.json` and
+`config.json` (MiniMaxAI/MiniMax-M3.1-Flash at ce7f4df). The modeling code is not published.
+
+- **Preprocessing** (Rust, `vision::plan` / `patches`): RGB; smart_resize to sides multiples of 28 (patch 14 x merge 2) near the
+  picture's own, area 3,136 to 451,584 pixels (the processor's `min_pixels` 4 x 28 x 28 and `max_pixels` 672 x 672: 4 to 576
+  positions; llama.cpp's limit is 8 to 576), Python's round (halves to even); resized bicubic as PIL (`Picture::resize_bicubic`,
+  what llama.cpp's resize also matches - the 1024 x 1024 lighthouse below goes through it); `(x / 255 - mean) / std` with CLIP's
+  mean and std from the file. Patches of 14 x 14 in 2 x 2 merge-unit order (the processor's permute; llama.cpp's spatial merge
+  after the patch product). An aspect ratio past 200 is refused, as the processor does.
+- **Tower**: the patch product with the two temporal kernels summed (`v.patch_embd.weight` + `.weight.1`: the picture is both
+  frames), no bias; `pre_ln` (LayerNorm, eps 1e-5); 32 blocks of 1280, 16 heads of 80: LayerNorm, q / k / v with biases, the 3-D
+  rotary positions, attention over the whole picture (scale 1/sqrt(80)), out with bias, residual; LayerNorm, up 5120 (bias), GELU
+  (erf), down (bias), residual. No post-norm, no learned positions.
+- **Rotary positions** (`rope_mode 3d`, base 10000): a head's 80 values are `[t 26 | h 26 | w 26 | 2]` (llama.cpp's
+  `axd = 2 x ((2 x 40 / 3) / 2)`); t is not turned (one frame: position 0), h by the patch's row, w by its column, each in NEOX
+  halves (value i with i + 13) at angle `pos x 10000^(-2i/26)`; the last 2 values pass through.
+- **Projector**: per patch `mm.2(gelu(mm.1 x))` (1280 -> 6144 -> 6144, biases), a unit's four rows as one row of 24,576 (they are
+  consecutive already), `fc2(gelu(fc1 .))` (24,576 -> 6144 -> 6144): one row per merged unit, the language model's width.
+- **In the prompt**: the chat template writes `]<]image[>[` for an image part (`MARKER`, the engine's `image_marker`); the server
+  replaces it by `]<]start of image[>[`, one id per unit, `]<]end of image[>[` (processing_minimax.py's expansion, mtmd's
+  `img_beg` / `img_end`). The language model's positions run on through the span (plain 1-D RoPE: no M-RoPE in this model). The
+  span's ids carry `IMG_BIT`, the picture's key and the position (as qwen35 and deepseek41 do), so the prompt cache keys on them:
+  directive 1 holds with pictures (the second turn of a picture chat reads only its new tokens - below).
+
+### Memory and placement
+
+The tower keeps **no VRAM of its own**. Its weights are read from the file a block at a time (bf16 through a 32 MB pinned stage,
+8 requests in flight, turned to half on the card) into the **prompt arena of the last card - the B70** in the B65 + B70 layout
+(the faster card, which holds the head), the arena every prompt pass takes anyway (1.5 GiB). The largest picture (576 positions,
+2,304 patches) peaks at 452 MiB of it; the tower refuses rather than spills (an arena hands out an allocation of its own past its
+end). Measured through the engine server (`nextsycl llm serve`, 2 sessions of 16K + 8K, nine requests, five of them with
+pictures; the process's VRAM from its DRM fdinfo every 100 ms): loaded 29,397 MiB on the B70 and 29,390 on the B65; peak over the
+requests **31,037 / 31,049 MiB of 32,656, about 1.6 GiB free on each card** - the text model's own prompt-pass peak (the fifth
+round's 31,069 / 31,076 at a 2,144-token prompt): the 1.5 GiB floor holds, and `vram_gib` (30.5) stays. Host memory: the 32 MB
+pinned stage while a picture is read, and the mmproj's pages in the page cache (reclaimable; through the server they did not
+stay between requests: every picture read the file again).
+
+### Exactness
+
+The reference is llama.cpp's mtmd (`reference/llama-dump/ns-mtmd-dump.cpp`, built CPU-only in its own build dir of the
+`llama.cpp-glm5` checkout, run in a container capped at 28 GiB with no GPU): the same UD-IQ1_M and mmproj-BF16, the prompt
+`minimax_chat` writes at effort low with one picture and "Describe this picture in two sentences.". Three pictures: a fox
+holding a "HELLO" sign (672 x 672: no resize), a bowl of ramen (672 x 504), a lighthouse with a "KEEP CLEAR" sign (1024 x 1024:
+resized to 672 x 672).
+
+| picture | positions | rows: cosine | rows: relative error | worst row: cosine (its rms) | last logits: cosine, top-5 | reference answer teacher-forced: top-1 ours |
+| --- | --- | --- | --- | --- | --- | --- |
+| fox 672 x 672 | 576 | 0.999990 | 0.0045 | 0.99664 (rms 0.51; median 3.9) | 0.99778, the same 5 | 44 of 45, perplexity 1.35 |
+| ramen 672 x 504 | 432 | 0.999987 | 0.0050 | 0.97979 (rms 0.27; median 3.4) | 0.99875, the same 5 | 51 of 52, perplexity 1.34 |
+| lighthouse 1024 (resized) | 576 | 0.999992 | 0.0041 | 0.95042 (rms 0.51; median 3.2) | 0.99756, the same 4 of 5 (the fifth: 32105 against 780) | 48 of 48, perplexity 1.28 |
+
+(The fox's and the ramen's one miss is the last row: their texts were scored with a trailing newline the reference's answer
+does not have - the model's next token there is the end of the turn; the lighthouse's text was scored without it.)
+
+The relative error (0.4-0.5%) is the size of bf16's rounding: llama.cpp's CPU products round the activations to bf16 against
+the BF16 matrices, the engine to half. The worst rows are the quietest ones (a row of rms 0.5 against a median of 3.9: the same
+absolute noise is a larger share of it); 4 rows of 576 are under cosine 0.999 on the fox, none under 0.99.
+
+The answers (greedy, effort low; the engine on B65 + B70, the reference on the CPU):
+
+- fox - ours: "A red fox sits in a snowy forest, holding a rustic wooden sign that reads "HELLO" in large white letters. The fox
+  faces the camera with pointed ears and a bushy tail, surrounded by snow-covered trees in the background." The reference's is
+  the same up to "trees", where it ends with "." instead of " in the background.".
+- ramen - ours word for word the reference's: "A steaming bowl of ramen sits on a rustic wooden table, filled with noodles in a
+  dark broth and topped with slices of meat and fresh green herbs. Wisps of steam rise from the bowl, which is set against a
+  softly blurred, warm-toned background."
+- lighthouse - ours: "A red-and-white lighthouse stands atop a rugged rocky cliff beneath a dramatic, stormy sky, with crashing
+  waves and sea spray churning below. In the foreground, a weathered sign on a wooden post reads "KEEP CLEAR," warning visitors
+  away from the dangerous shoreline." The reference's parts at "crashing waves" ("surging against the shore below") and ends
+  "a weathered sign reads "KEEP CLEAR," warning visitors away from the dangerous coastline."; teacher-forced on the reference's
+  answer the engine picks every one of its 48 tokens, so the free-running texts part on near-ties of decode (the one-token
+  passes' XMX attention: docs above, "Exactness" of the third round), not on the picture.
+
+### Speed (B65 + B70, the tower on the B70)
+
+Time to encode a picture (rows made; the tower's own line in the log), B70:
+
+| | 576 positions (672 x 672) | 432 positions (672 x 504) |
+| --- | --- | --- |
+| the file in the page cache | 0.28 s (0.04 s of it reading) | 0.22 s |
+| the file read from the 4 TB drive, one request at a time (first build) | 2.5 s (2.1 s reading: 0.8 GB/s) | - |
+| the file read, 8 requests in flight (kept) | 1.06 s (0.69 s reading: 2.5 GB/s) | - |
+| through the server, every picture (the file was never still cached) | 0.92-1.10 s (0.67-0.70 s reading) | 0.91 s |
+
+The products are 0.22-0.25 s of it; the rest is the 1.7 GB read. Keeping the tower's weights in pinned host memory (1.7 GB, half
+already) would take a picture to ~0.25 s; not done - it is host memory the text model's pinned experts use (a decision below).
+
+Prompt speed with a picture, through the server (`ppbench.py`: each prompt read whole, nothing reused; 24 tokens generated):
+
+| prompt | tokens | read in | pp | pp without the tower's time |
+| --- | --- | --- | --- | --- |
+| fox picture + a question | 753 (576 the picture's) | 9.09 s | 82.8 tok/s | 92 tok/s (tower 0.92 s) |
+| ramen picture + a question | 609 (432) | 8.15 s | 74.7 tok/s | 84 tok/s (tower 0.91 s) |
+| text alone, 3 prompts | 761 | 5.48-6.75 s | 112.8-139.0 tok/s | - |
+
+tg after a picture: 7.1-12.7 tok/s on these short answers (17-24 tokens: the first tokens of an answer run cold, as in the text
+rounds' first-50-token figures). A picture's positions read slower than text's even without the tower (92 against 113-139 tok/s
+on a single pass of ~750 rows): not traced; likely their experts - routing a picture's rows takes experts the text-based expert
+profile does not keep on the cards, so more of them come from the drive (measured only as the gap).
+
+### API
+
+Nothing new in the API: pictures come as `/v1/chat/completions` content parts (`image_url` with a `data:` URL, or a base64
+`image` part), `/internal_api/chat`'s `images`, and `/rpc/llm.chat` (the same messages), as for the other vision chat models;
+the server's `content_of` turns each into the engine's marker. `image.describe` takes the card as a describer (its card's `vision`
+file makes it one; `best` picks it when it is the loaded chat model). `think_budget: 0` (what a describe sends) now closes
+MiniMax's thinking too (`]~b]ai\n</mm:think>`, the template's disabled form; `serve.rs`, `close_mm_thinking`). The card lists the
+mmproj as its `vision` file (so `models pull` fetches it) and points the engine at it (`NS_MM31_VISION: '{vision}'`). Test:
+`tests/api/test-vision-chat.py` (shapes and a sign drawn by the script; whole, streamed, `/rpc/llm.chat`, and a second turn that
+must reuse the first's prompt). Through the engine server: PASS - "There is a red circle, a blue square, and a green triangle.",
+the sign read "OPEN", the second turn "Green" with 774 of its 794 prompt tokens reused (20 read), and `--picture` the lighthouse
+described as in the table above.
+
+### Left
+
+- The tower's weights in pinned host memory (encode 1.0 -> ~0.25 s a picture) or the file reads overlapped with the products
+  (saves at most the 0.25 s of products); the 0.7 s read is the bound now.
+- Pictures larger than 576 positions: the model's processor stops at 672 x 672 (`max_pixels`); its config's
+  `image_grid_pinpoints` / `max_image_resolution` 1008 (tiling) is not what the processor runs, and not ported.
+- Video (`]<]video[>[`, frames with timestamps; the processor's `_prune_video_tokens`): not ported.
+- The IQ2_XXS card (being added beside this) takes the same tower: its card needs `vision: minimax-m3.1-flash-mmproj-bf16` under
+  `files` and `NS_MM31_VISION: '{vision}'` under `env` (the engine also finds an mmproj*.gguf beside the model).
+- Not run through the front door (:8000, production): the engine server was tested directly; `image.describe` with this card as
+  the describer was not run (its wiring is the card's `vision` file and `think_budget: 0`, both covered by unit tests).
+
 ## Speed work (2026-10-28): profile, second card, read-ahead, silo
 
 ### Profile of the first engine (2,115-token prompt + 24 tokens, B70 alone)
