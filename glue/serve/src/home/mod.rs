@@ -78,20 +78,20 @@ mod api_files_tests {
         }
     }
 
-    /// vendor/rpcgen is the platform's rpcgen as tooling/sync_rpcgen.sh copied it: the tree hash it recorded is the
-    /// copy's (sha256 of the "sha256  path" lines, sorted by path). Edit rpcgen in vibe-creative-platform, then sync.
-    #[test]
-    fn the_vendored_rpcgen_is_unchanged() {
-        let dir = root().join("vendor/rpcgen");
+    /// The tree hash of an rpcgen directory: sha256 of the "sha256  path" lines of its .rs and Cargo.toml files, sorted
+    /// by path, `target/` left out - what tooling/sync_rpcgen.sh records and the platform's check computes
+    fn rpcgen_tree(dir: &std::path::Path) -> String {
         let mut files = Vec::new();
-        let mut stack = vec![dir.clone()];
+        let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
             for e in std::fs::read_dir(&d).unwrap().flatten() {
                 let p = e.path();
                 if p.is_dir() {
-                    stack.push(p);
+                    if p.file_name().is_some_and(|n| n != "target") {
+                        stack.push(p);
+                    }
                 } else if p.extension().is_some_and(|x| x == "rs") || p.file_name().is_some_and(|n| n == "Cargo.toml") {
-                    files.push(p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned());
+                    files.push(p.strip_prefix(dir).unwrap().to_string_lossy().into_owned());
                 }
             }
         }
@@ -101,10 +101,33 @@ mod api_files_tests {
             let h = Sha256::digest(std::fs::read(dir.join(f)).unwrap());
             listing.push_str(&format!("{}  {f}\n", h.iter().map(|b| format!("{b:02x}")).collect::<String>()));
         }
-        let tree: String = Sha256::digest(listing.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        Sha256::digest(listing.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// vendor/rpcgen is the platform's rpcgen as tooling/sync_rpcgen.sh copied it: the tree hash it recorded is the
+    /// copy's. Edit rpcgen in vibe-creative-platform, then sync.
+    #[test]
+    fn the_vendored_rpcgen_is_unchanged() {
+        let dir = root().join("vendor/rpcgen");
         let recorded = std::fs::read_to_string(dir.join("VENDORED")).unwrap_or_default();
         let want = recorded.lines().find_map(|l| l.strip_prefix("tree: ")).unwrap_or_default().trim().to_string();
-        assert_eq!(tree, want, "vendor/rpcgen was changed here: change it in vibe-creative-platform/rpcgen, then tooling/sync_rpcgen.sh");
+        assert_eq!(rpcgen_tree(&dir), want, "vendor/rpcgen was changed here: change it in vibe-creative-platform/rpcgen, then tooling/sync_rpcgen.sh");
+    }
+
+    /// And it is the platform's rpcgen as it is now, when a platform checkout is there to compare (NS_PLATFORM_DIR,
+    /// else ../vibe-creative-platform): a change made there and not synced here fails here as well as there, so
+    /// neither side's tests - which every deploy runs - pass on a stale copy. The copies drifted unnoticed for weeks
+    /// when only the platform's hand-run gate compared them (2026-12-02).
+    #[test]
+    fn the_vendored_rpcgen_is_the_platforms() {
+        let platform = std::env::var_os("NS_PLATFORM_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| root().join("../vibe-creative-platform"));
+        let theirs = platform.join("rpcgen");
+        if !theirs.join("Cargo.toml").is_file() {
+            eprintln!("no platform checkout at {}: nothing to compare", platform.display());
+            return;
+        }
+        assert_eq!(rpcgen_tree(&root().join("vendor/rpcgen")), rpcgen_tree(&theirs),
+                   "vendor/rpcgen is behind {}: run tooling/sync_rpcgen.sh {}", theirs.display(), platform.display());
     }
 }
 mod yaml;

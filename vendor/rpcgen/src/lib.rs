@@ -173,12 +173,15 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-pub use rpcgen_macros::{rpc, rpc_methods, Rpc};
+pub use rpcgen_macros::{route, routes, rpc, rpc_methods, Rpc};
 #[doc(hidden)]
 pub use serde_json;
 
 #[cfg(feature = "axum")]
 pub use web::*;
+
+mod route;
+pub use route::*;
 
 /// The async methods of an axum server (the platform): a handler answers a Response.
 #[cfg(feature = "axum")]
@@ -560,14 +563,13 @@ pub const fn style_of(name: &str) -> u8 {
         return 1;
     }
     // dotted: each part starts lower case (system.ping, system.configSet)
-    let (mut i, mut dots, mut last_dot) = (0, 0, true);
+    let (mut i, mut last_dot) = (0, true);
     while i < b.len() {
         let c = b[i];
         if c == b'.' {
             if last_dot {
                 return 0;
             }
-            dots += 1;
             last_dot = true;
         } else if last_dot && !c.is_ascii_lowercase() {
             return 0;
@@ -578,7 +580,8 @@ pub const fn style_of(name: &str) -> u8 {
         }
         i += 1;
     }
-    if dots > 0 && !last_dot { 2 } else { 0 }
+    // one lower-case word (`status`) is of the dotted style: a dotted name with no dot yet (H3's studio)
+    if !last_dot { 2 } else { 0 }
 }
 
 /// Whether every name is of one style: `rpc_methods!` asserts it at compile time.
@@ -896,6 +899,9 @@ pub fn conforms<T: DeserializeOwned + Serialize>(v: &Value) -> Result<(), Mismat
     let back = serde_json::to_value(&t).map_err(|e| Mismatch { at: String::new(), what: format!("it does not encode again: {e}") })?;
     let mut lost = Vec::new();
     lost_fields(v, &back, String::new(), &mut lost);
+    // in name order, so the place named first is the same whether the crate's serde_json keeps objects sorted or in
+    // the order they came (preserve_order: nextcuda's workspace turns it on, this one does not)
+    lost.sort();
     match lost.first() {
         None => Ok(()),
         Some(first) => Err(Mismatch {
@@ -1366,7 +1372,11 @@ fn ts_jsdoc(out: &mut String, indent: &str, doc: &str, tags: &[(String, String)]
         out.push_str(&format!("{indent} *{}{}\n", if line.is_empty() { "" } else { " " }, clean(line)));
     }
     for (t, v) in tags {
-        out.push_str(&format!("{indent} * @{t} {}\n", clean(v)));
+        if v.is_empty() {
+            out.push_str(&format!("{indent} * @{t}\n"));
+        } else {
+            out.push_str(&format!("{indent} * @{t} {}\n", clean(v)));
+        }
     }
     out.push_str(&format!("{indent} */\n"));
 }
@@ -1495,6 +1505,17 @@ fn facts_of_openapi(doc: &str) -> Result<Facts, String> {
             f.insert(format!("{name}: example {k}: {}", e["value"]));
         }
     }
+    schema_facts(&v, &mut f);
+    Ok(f)
+}
+
+/// An array's `items` as the shape writes them: a bare type or $ref, or an array of such (nothing #[schema] added)
+fn plain_items(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| o.iter().all(|(k, x)| k == "type" || k == "$ref" || (k == "items" && plain_items(x))))
+}
+
+/// What a document's named types say (descriptions, values, optional fields, `#[schema]` facts), as facts.
+fn schema_facts(v: &Value, f: &mut Facts) {
     let known = ["minimum", "maximum", "default", "minLength", "maxLength", "maxItems", "pattern", "format", "example"];
     for (tname, t) in v["components"]["schemas"].as_object().into_iter().flatten() {
         if let Some(d) = t["description"].as_str() {
@@ -1519,7 +1540,7 @@ fn facts_of_openapi(doc: &str) -> Result<Facts, String> {
                 // the shape writes `items` as a bare type or $ref and never inline `properties`; anything more is the
                 // field's own #[schema(json)], which the TypeScript carries as a tag
                 let own = match k.as_str() {
-                    "items" => val.as_object().is_some_and(|o| o.keys().any(|x| x != "type" && x != "$ref")),
+                    "items" => !plain_items(val),
                     "properties" => true,
                     _ => false,
                 };
@@ -1529,7 +1550,6 @@ fn facts_of_openapi(doc: &str) -> Result<Facts, String> {
             }
         }
     }
-    Ok(f)
 }
 
 /// The JSDoc block just before line `i`: its text (paragraphs kept) and its `@tag value` lines.
@@ -1614,19 +1634,30 @@ fn facts_of_typescript(ts: &str) -> Facts {
             }
             let vals: Vec<String> = vals.trim_end_matches(';').split(" | ").map(|v| v.trim_matches('"').to_string()).collect();
             f.insert(format!("{tname}: values: {}", vals.join(" | ")));
-        } else if l.starts_with("export function client(") {
+        } else if l.starts_with("export function client(") || l.starts_with("export function routes(") {
             in_client = true;
         } else if in_client && l.starts_with("    ") && !l.trim_start().starts_with(['/', '*']) && l.contains(": (") {
-            let name = l.trim().split(": (").next().unwrap_or("").trim_matches('"').to_string();
             let (d, tags) = jsdoc_before(&lines, i);
+            // a route is named by its method and path (`@route GET /api/info`), as the document keys it
+            let name = match tags.iter().find_map(|t| t.strip_prefix("route ")) {
+                Some(r) => r.to_string(),
+                None => l.trim().split(": (").next().unwrap_or("").trim_matches('"').to_string(),
+            };
             f.insert(format!("{name}: text: {d}"));
             for t in tags {
-                if let Some(v) = t.strip_prefix("tags ") {
+                if let Some(v) = t.strip_prefix("alias ") {
+                    f.insert(format!("{name}: alias: {v}"));
+                } else if let Some(v) = t.strip_prefix("body ") {
+                    f.insert(format!("{name}: body: {v}"));
+                } else if t == "ranges" {
+                    f.insert(format!("{name}: ranges"));
+                } else if let Some(v) = t.strip_prefix("tags ") {
                     for tag in v.split(", ") {
                         f.insert(format!("{name}: tag: {tag}"));
                     }
                 } else if let Some(v) = t.strip_prefix("produces ") {
-                    for ct in v.split(", ") {
+                    // as the document's facts: the default media types say nothing
+                    for ct in v.split(", ").filter(|ct| *ct != "application/json" && *ct != "application/octet-stream") {
                         f.insert(format!("{name}: produces: {ct}"));
                     }
                 } else if let Some(v) = t.strip_prefix("example ") {
@@ -1725,7 +1756,8 @@ mod tests {
     #[test]
     fn a_name_has_one_style_and_a_table_one() {
         assert_eq!((style_of("GetJob"), style_of("system.ping"), style_of("video.jobs.get")), (1, 2, 2));
-        assert_eq!((style_of("getJob"), style_of("system."), style_of(".x"), style_of("a..b"), style_of("Get-Job")), (0, 0, 0, 0, 0));
+        assert_eq!((style_of("getJob"), style_of("system."), style_of(".x"), style_of("a..b"), style_of("Get-Job")), (2, 0, 0, 0, 0));
+        assert_eq!((style_of("status"), style_of("engines.list"), style_of("Status.x")), (2, 2, 0));
         assert_eq!((style_of("system.configSet"), style_of("llm.describePromptGuideMD"), style_of("system.Ping")), (2, 2, 0));
         assert!(one_style(&["GetJob", "ListJobs"]) && one_style(&["system.ping", "video.status"]));
         assert!(!one_style(&["GetJob", "system.ping"]));

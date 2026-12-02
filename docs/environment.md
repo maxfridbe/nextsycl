@@ -59,6 +59,7 @@ Where the program, its libraries, its models and its sockets are.
 | `NS_IMAGE_PORT` | 8086 | the image server's port, as the front door reaches it | serve |
 | `NS_IMAGE_PORT2` | 8096 | the second image server's port (`image start --slot 1`), as `NS_AUDIO_PORT2` | serve |
 | `NS_PORT` | 8085 | the chat server's port (also the url the registry gives chat entries) | cli (llm start), serve, switch |
+| `NS_PLATFORM_DIR` | ../vibe-creative-platform | the platform checkout the vendored rpcgen is compared with (a test: the copy is behind the platform's rpcgen; no checkout, nothing compared) | glue/serve (test) |
 | `NS_SERVE_PORT` | 8000 | the front door's port; `audio voices design` calls it there | serve, cli (audio) |
 | `NS_SERVE_HTTPS_PORT` | 8443 | the front door's HTTPS port beside the plain one (`--https-port` wins; 0: no HTTPS): the same routes, a self-signed certificate kept in `tls/` beside serve.json, `GET /cert.pem` on both ports (docs/host-services.md "HTTPS") | serve |
 | `OWUI_TOKEN` | a sign-in (works as is with WEBUI_AUTH=False) | Open WebUI's admin token for `glue/openwebui/install.sh` (it installs the pp / tg speed filter) | glue (openwebui install) |
