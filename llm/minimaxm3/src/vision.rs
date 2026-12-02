@@ -214,27 +214,30 @@ type Held = (HashMap<u32, Arc<Img>>, Vec<u32>);
 pub struct Vision {
     pub file: Gguf,
     pub cfg: Cfg,
+    /// the matrices in pinned host memory (NS_MM31_VISION_PIN), else read from the file for each picture
+    pinned: Option<Pinned>,
     /// `]<]start of image[>[`, `]<]end of image[>[`: the real tokens around a span
     pub start: u32,
     pub end: u32,
     images: Mutex<Held>,
 }
 
-/// NS_MM31_VISION: the mmproj file (default: an mmproj*.gguf beside the model - BF16 before F32, as the names sort; 0:
-/// none)
-pub fn sidecar(model: &Path) -> Option<PathBuf> {
-    match std::env::var("NS_MM31_VISION") {
-        Ok(v) if v == "0" => None,
-        Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
-        _ => {
-            let dir = model.parent()?;
-            let mut v: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| {
-                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("mmproj") && n.ends_with(".gguf"))
-            }).collect();
-            v.sort();
-            v.into_iter().next()
-        }
-    }
+/// NS_MM31_VISION: the mmproj file, when set (unset or 0: no pictures). Named only, never found beside the model: the
+/// plain card and the vision card share the model's folder, and only the vision card reads pictures (it sets the file)
+pub fn sidecar() -> Option<PathBuf> {
+    std::env::var("NS_MM31_VISION").ok().filter(|v| !v.is_empty() && v != "0").map(PathBuf::from)
+}
+
+/// NS_MM31_VISION_PIN=1: the tower's matrices kept in pinned host memory from the load (a picture without reading the
+/// file); default 0
+pub fn pin_setting() -> bool {
+    std::env::var("NS_MM31_VISION_PIN").is_ok_and(|v| v == "1")
+}
+
+/// The tower's matrices as the file stores them, in pinned host memory (`Vision::pin`): by name, where each starts
+pub struct Pinned {
+    buf: HostBuf,
+    at: HashMap<String, usize>,
 }
 
 /// A tensor's values as float32 (F32, F16 or BF16)
@@ -442,7 +445,45 @@ impl Vision {
                 return Err(e(format!("the vision file: {name} is {have} values of {} ({n} of F32, F16 or BF16 expected)", t.ty.name())));
             }
         }
-        Ok(Vision { file, cfg, start, end, images: Mutex::new((HashMap::new(), Vec::new())) })
+        Ok(Vision { file, cfg, pinned: None, start, end, images: Mutex::new((HashMap::new(), Vec::new())) })
+    }
+
+    /// The matrices a picture's pass reads as half (the blocks' q, k, v, out, up, down and the projector's four), by name
+    fn matrices(&self) -> Vec<String> {
+        let mut v: Vec<String> = (0..self.cfg.layers)
+            .flat_map(|l| ["attn_q", "attn_k", "attn_v", "attn_out", "ffn_up", "ffn_down"].map(|s| format!("v.blk.{l}.{s}.weight")))
+            .collect();
+        v.extend(["mm.1.weight", "mm.2.weight", "mm.merger.fc1.weight", "mm.merger.fc2.weight"].map(String::from));
+        v
+    }
+
+    /// The matrices read once into pinned host memory of `gpu`'s context (the card the tower runs on): its bytes. Pictures
+    /// then copy them from there (PCIe) instead of reading the file
+    pub fn pin(&mut self, gpu: &Arc<Gpu>) -> Result<usize> {
+        let names = self.matrices();
+        let mut at = HashMap::new();
+        let mut total = 0usize;
+        for n in &names {
+            let t = self.file.tensor(n).ok_or_else(|| e(format!("the vision file has no {n}")))?;
+            at.insert(n.clone(), total);
+            total += (t.bytes as usize).next_multiple_of(4096);
+        }
+        let mut buf = HostBuf::new(gpu, total)?;
+        for n in &names {
+            let t = self.file.tensor(n).ok_or_else(|| e(format!("the vision file has no {n}")))?;
+            let dst = &mut buf.as_mut_slice()[at[n]..at[n] + t.bytes as usize];
+            let file = &self.file;
+            let each = dst.len().div_ceil(READERS).next_multiple_of(4096);
+            std::thread::scope(|sc| -> Result<()> {
+                let hs: Vec<_> = dst.chunks_mut(each).enumerate().map(|(i, ch)| sc.spawn(move || file.read_into(t, (i * each) as u64, ch))).collect();
+                for h in hs {
+                    h.join().map_err(|_| e("a reader thread panicked"))?.map_err(|x| e(x.0))?;
+                }
+                Ok(())
+            })?;
+        }
+        self.pinned = Some(Pinned { buf, at });
+        Ok(total)
     }
 
     /// A picture's ids (PNG, JPEG or WebP bytes): `]<]start of image[>[`, its span, `]<]end of image[>[`; the picture
@@ -571,10 +612,35 @@ impl Vision {
                     GType::F32 => 4,
                     _ => 2,
                 };
-                let per = STAGE / vb;
+                let pin = self.pinned.as_ref().and_then(|p| p.at.get(name).map(|o| (p, *o)));
+                // from pinned memory a piece is the whole range (a copy over PCIe), from the file a stage's worth
+                let per = if pin.is_some() { len } else { STAGE / vb };
                 let mut at = 0;
                 while at < len {
                     let m = per.min(len - at);
+                    if let Some((p, o)) = pin {
+                        let src = &p.buf.as_slice()[o + (e0 + at) * vb..o + (e0 + at + m) * vb];
+                        let d = dst.view(at * 2, m * 2)?;
+                        match t.ty {
+                            GType::BF16 => {
+                                d.write(0, src)?;
+                                // SAFETY: m values in place.
+                                check(unsafe { (k.bf16_to_f16)(raw, d.ptr().cast(), m as i64) }, "vision bf16 to half")?;
+                            }
+                            GType::F16 => d.write(0, src)?,
+                            _ => {
+                                let mm = arena.mark();
+                                let tmp = a.f32(m)?;
+                                tmp.write(0, src)?;
+                                // SAFETY: m floats -> m halves.
+                                check(unsafe { (k.to_f16)(raw, tmp.fp(), d.ptr().cast(), m as i64) }, "vision to half")?;
+                                gpu.sync()?;
+                                arena.rewind(mm);
+                            }
+                        }
+                        at += m;
+                        continue;
+                    }
                     let buf = &mut stage.as_mut_slice()[..m * vb];
                     // read with READERS requests in flight (one a thread): one request at a time read 0.8 GB/s from the
                     // 4 TB drive, a cold picture 2.1 s of reading
@@ -884,7 +950,7 @@ mod tests {
     }
 
     /// The tower alone on a GPU, when NS_MM31_FILE names the model's first shard (its vocabulary), NS_MM31_VISION_PICS
-    /// the pictures (comma-separated) and the mmproj is beside the model (or NS_MM31_VISION): each picture's rows made
+    /// the pictures (comma-separated) and NS_MM31_VISION the mmproj (NS_MM31_VISION_PIN=1: pinned first): each picture's rows made
     /// twice (cold, then warm: the time to encode), on GPU NS_MM31_VISION_GPU (default 0) in a 1.5 GiB arena as the
     /// engine's; NS_MM31_VISION_REF (comma-separated, one a picture: llama.cpp's image-K.f32 from ns-mtmd-dump) compares
     /// them (cosine and relative error, whole and the worst row)
@@ -892,9 +958,14 @@ mod tests {
     fn the_tower_on_a_gpu() {
         let (Ok(model), Ok(pics)) = (std::env::var("NS_MM31_FILE"), std::env::var("NS_MM31_VISION_PICS")) else { return };
         let g = Gguf::open(Path::new(&model)).unwrap();
-        let v = Vision::open(&sidecar(Path::new(&model)).expect("no mmproj beside the model"), &g, 6144).unwrap();
-        let gi: usize = std::env::var("NS_MM31_VISION_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let gpu = Gpu::open(gi).unwrap();
+        let mut v = Vision::open(&sidecar().expect("NS_MM31_VISION: the mmproj file"), &g, 6144).unwrap();
+        let gpu0 = Gpu::open(std::env::var("NS_MM31_VISION_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0)).unwrap();
+        if pin_setting() {
+            let t = Instant::now();
+            let b = v.pin(&gpu0).unwrap();
+            eprintln!("[the tower's matrices pinned: {:.2} GiB in {:.2} s]", b as f64 / (1u64 << 30) as f64, t.elapsed().as_secs_f64());
+        }
+        let gpu = gpu0;
         let arena = Arena::new(&gpu, crate::plan::arena_bytes(4096)).unwrap();
         let refs: Vec<String> = std::env::var("NS_MM31_VISION_REF").map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_default();
         for (k, p) in pics.split(',').enumerate() {

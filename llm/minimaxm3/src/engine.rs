@@ -841,7 +841,7 @@ pub struct MiniMax<'g> {
     ds_caps: Mutex<HashMap<usize, Captures>>,
     out_norm: DevBuf,
     embd: ConstTensor,
-    /// the vision tower (the mmproj file beside the model: NS_MM31_VISION), when there is one; it runs on the last card
+    /// the vision tower (the mmproj file NS_MM31_VISION names), when there is one; it runs on the last card
     pub vision: Option<crate::vision::Vision>,
     head: Mat,
     pub load_seconds: f64,
@@ -998,6 +998,12 @@ fn experts(f: &Gguf, name: String, n_expert: usize) -> Result<Experts> {
     }
     let stride = t.ty.bytes((rows * cols) as u64).ok_or_else(|| e(format!("{name}: row size")))? as usize;
     Ok(Experts { ty: t.ty, rows, cols, stride, shard: t.shard, offset: t.offset })
+}
+
+/// NS_MM31_PROFILE_PROMPTS=1: prompt passes count toward the expert profile too (by default only decode's requests do)
+fn profile_prompts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_MM31_PROFILE_PROMPTS").is_ok_and(|v| v == "1"))
 }
 
 /// The expert profile (NS_EXPERT_PROFILE: "layer expert weight" lines)
@@ -1664,11 +1670,21 @@ impl<'g> MiniMax<'g> {
         }
         // the vision tower: its file and settings here, its weights read a block at a time into the last card's prompt
         // arena when a picture comes
-        let vision = match crate::vision::sidecar(&f.paths[0]) {
+        let vision = match crate::vision::sidecar() {
             Some(path) => match crate::vision::Vision::open(&path, f, g.n_embd as usize) {
-                Ok(v) if crate::vision::work_bytes(&v.cfg, v.cfg.max_pixels as usize / (v.cfg.patch * v.cfg.patch)) <= arena_bytes => {
-                    log(format!("vision tower: {} ({} blocks of {}; pictures of up to {} positions, on {})", path.display(), v.cfg.layers, v.cfg.dim,
-                                v.cfg.max_pixels as usize / (v.cfg.patch * v.cfg.merge).pow(2), cards.last().map_or("?", |c| c.gpu.name.as_str())));
+                Ok(mut v) if crate::vision::work_bytes(&v.cfg, v.cfg.max_pixels as usize / (v.cfg.patch * v.cfg.patch)) <= arena_bytes => {
+                    let cd = cards.last().ok_or_else(|| e("no card"))?;
+                    // NS_MM31_VISION_PIN=1: its matrices in pinned host memory of the tower's card (the vision card takes them
+                    // out of its pinned experts' budget: NS_MM31_PIN_GIB)
+                    let pinned = if crate::vision::pin_setting() {
+                        let t_p = Instant::now();
+                        let b = v.pin(&cd.gpu).map_err(|x| e(x.0))?;
+                        format!("; its matrices pinned in host memory, {:.2} GiB in {:.1} s", gib(b), t_p.elapsed().as_secs_f64())
+                    } else {
+                        String::new()
+                    };
+                    log(format!("vision tower: {} ({} blocks of {}; pictures of up to {} positions, on {}{pinned})", path.display(), v.cfg.layers, v.cfg.dim,
+                                v.cfg.max_pixels as usize / (v.cfg.patch * v.cfg.merge).pow(2), cd.gpu.name));
                     Some(v)
                 }
                 Ok(_) => {
@@ -2573,6 +2589,10 @@ impl<'g> MiniMax<'g> {
             }
             if t <= 8 {
                 self.usage[l * 128 + ex].fetch_add(1, Relaxed);
+            } else if profile_prompts() {
+                // NS_MM31_PROFILE_PROMPTS=1: a prompt pass's tokens counted too, each token routed here (a profile of
+                // prompts - the vision card's, of pictures)
+                self.usage[l * 128 + ex].fetch_add(per[ex].len() as u64, Relaxed);
             }
         }
         self.counts.file.fetch_add(miss.len() as u64, Relaxed);

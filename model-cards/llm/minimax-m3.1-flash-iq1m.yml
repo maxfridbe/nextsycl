@@ -1,4 +1,4 @@
-# MiniMax-M3.1-Flash UD-IQ1_M (text and pictures; both GPUs, or one with experts in host memory and read from the file)
+# MiniMax-M3.1-Flash UD-IQ1_M (text; both GPUs, or one with experts in host memory and read from the file)
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: minimax-m3.1-flash-iq1m
 kind: llm
@@ -7,8 +7,8 @@ license: minimax-community
 commercial: true
 license_note: 'MiniMax Community License (M3.1-Flash; unsloth''s GGUF inherits it): commercial use shows "Built with MiniMax M3.1-Flash" and sends MiniMax a one-time notice (api@minimax.io), or needs its written authorization above US$20 million yearly revenue; its prohibited uses include any military purpose.'
 title: MiniMax-M3.1-Flash UD-IQ1_M (both GPUs)
-summary: 'MiniMax-M3.1-Flash in Unsloth''s dynamic 1-bit quant (129 GB) over both cards, with the experts that do not fit read from the SSD, and pictures read by its vision tower with no VRAM of its own. About tg 13 tok/s at 2K and pp 240 to 400 tok/s, a picture about 1 s on the B70 and up to 576 prompt positions; under the MiniMax Community License (attribution, no military use).'
-about: 'unsloth''s dynamic 1-bit quant of MiniMax-M3.1-Flash (129 GB, 111 GiB of routed experts: IQ1_M / IQ2_XXS gate and up, IQ3_XXS / IQ4_XS down; MiniMax Sparse Attention). The experts do not fit the cards: about 70% of the uses are served from VRAM and pinned host memory, the rest read from the SSD (O_DIRECT, read ahead, an optional second drive). Pictures through its vision tower (the mmproj, BF16, 1.7 GB: a 32-block ViT and a 2 x 2 merge to at most 576 positions a picture), read a block at a time into the B70''s prompt arena when a picture comes - no VRAM of its own; license minimax-community, read it before serving'
+summary: 'MiniMax-M3.1-Flash in Unsloth''s dynamic 1-bit quant (129 GB) over both cards, with the experts that do not fit read from the SSD. About tg 13 tok/s at 2K and pp 240 to 400 tok/s; text only, under the MiniMax Community License (attribution, no military use).'
+about: 'unsloth''s dynamic 1-bit quant of MiniMax-M3.1-Flash (129 GB, 111 GiB of routed experts: IQ1_M / IQ2_XXS gate and up, IQ3_XXS / IQ4_XS down; MiniMax Sparse Attention). The experts do not fit the cards: about 70% of the uses are served from VRAM and pinned host memory, the rest read from the SSD (O_DIRECT, read ahead, an optional second drive). Text only; license minimax-community, read it before serving'
 gpus: all
 vram_gib: 30.5
 ram_gib: 46
@@ -18,7 +18,6 @@ tools: true
 tasks: true
 env:
   NS_MM31_PIN_GIB: '40'     # through a server the default is 43 GiB, which took MemAvailable to 8.1 GiB
-  NS_MM31_VISION: '{vision}'   # the vision tower's file wherever it was pulled (the engine also finds an mmproj*.gguf beside the model)
 files:
   model:
     key: minimax-m3.1-flash-ud-iq1m-1
@@ -44,10 +43,4 @@ files:
     size: 30606383904
     sha256: f32abc3736499cb4ba865cb82482f707208212b30027e096fe56a44f7f35dfa8
     path: minimax-m3.1-flash-iq1m/MiniMax-M3.1-Flash-UD-IQ1_M-00004-of-00004.gguf
-  vision:                   # the vision tower (clip.projector_type minimax_m3, BF16): pictures in chat; the IQ2_XXS card names it by its key
-    key: minimax-m3.1-flash-mmproj-bf16
-    url: https://huggingface.co/unsloth/MiniMax-M3.1-Flash-GGUF/resolve/b17b7f5459c0b8f127ea12ee774409b282521d6a/mmproj-BF16.gguf
-    size: 1735294720
-    sha256: 8aae10398d53fa7a726199877a07f04f3d371274ae4ce7a1a639af3f0d5124ca
-    path: minimax-m3.1-flash-iq1m/mmproj-BF16.gguf
 guide: guides/chat.md
