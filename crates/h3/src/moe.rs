@@ -43,6 +43,52 @@ pub const PAD: usize = 128;
 /// between, so their offsets there are not aligned)
 const ALIGN: usize = 256;
 
+/// Host memory the streamed experts must leave free beside their pinned copies (the studio's floor for a further worker,
+/// glue/serve/src/video/studio/slots.rs RAM_FLOOR_MB): pinned memory is locked, so a copy that does not fit must be refused
+/// before it is taken - never left to the kernel's OOM killer
+pub const HOST_FLOOR: u64 = 8 << 30;
+
+/// Host memory a process may still pin, bytes: the host's MemAvailable and, under a cgroup memory limit (a container's,
+/// a unit's), the limit less what the group holds (its reclaimable file cache counted as free), the least along the
+/// group's ancestors; None when /proc/meminfo cannot be read
+pub fn host_room() -> Option<u64> {
+    let kb = |text: &str, key: &str| -> Option<u64> { text.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<u64>().ok() };
+    let mut room = kb(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable:")? * 1024;
+    // cgroup v2: this process's group (a container sees its own as the root of /sys/fs/cgroup), then each parent
+    let group = std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string)))
+        .unwrap_or_default();
+    let mut dirs = vec![std::path::PathBuf::from("/sys/fs/cgroup")];
+    let mut at = std::path::PathBuf::from("/sys/fs/cgroup");
+    for part in group.trim().split('/').filter(|p| !p.is_empty()) {
+        at.push(part);
+        dirs.push(at.clone());
+    }
+    for d in dirs {
+        let max = std::fs::read_to_string(d.join("memory.max")).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let cur = std::fs::read_to_string(d.join("memory.current")).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if let (Some(max), Some(cur)) = (max, cur) {
+            let file = std::fs::read_to_string(d.join("memory.stat")).ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("file ")?.trim().parse::<u64>().ok()))
+                .unwrap_or(0);
+            room = room.min(max.saturating_sub(cur.saturating_sub(file)));
+        }
+    }
+    Some(room)
+}
+
+/// Whether `need` bytes of pinned copies fit in `room` (host_room) leaving `HOST_FLOOR`; the refusal says what to do
+pub fn check_host(need: u64, room: Option<u64>) -> Result<()> {
+    let g = |b: u64| b as f64 / (1u64 << 30) as f64;
+    match room {
+        Some(r) if need > 0 && r < need + HOST_FLOOR => Err(Error(format!(
+            "moe: the experts of the streamed blocks need {:.1} GiB of pinned host memory and {:.1} GiB must stay free, \
+             but the host has {:.1} GiB available now (MemAvailable, or this process's memory limit): free host memory first (another video \
+             worker's pinned text encoder, a chat model with host tiers), keep more MoE blocks on the card (moe-resident), or run the dense model \
+             (moe=0)",
+            g(need), g(HOST_FLOOR), g(r)))),
+        _ => Ok(()),
+    }
+}
+
 /// The router's scores on the H3 video silo: (h bfloat16 [S, C], S, router float32 [E, C], out float32 [S, E]); true
 /// when it ran
 pub type LogitsFn = Box<dyn Fn(&Tensor, usize, &Tensor, &Tensor) -> Result<bool> + Send + Sync>;
@@ -325,6 +371,10 @@ impl Experts {
             }
         }
         let resident = resident.min(layers.len());
+        // the streamed blocks' pinned copies must fit the host before anything is taken (locked memory past it would bring
+        // the OOM killer, not an error)
+        let host_need: u64 = layers.iter().skip(resident).map(|l| lays[l].bytes as u64).sum();
+        check_host(host_need, host_room())?;
         // the dense MLPs the experts replace go first: their room is the experts'
         for &l in &layers {
             model.blocks[l].replace_mlp();
@@ -692,6 +742,31 @@ mod tests {
         assert_eq!(r.counts.iter().sum::<usize>(), 15_000);
         assert!(r.total() - 15_000 < 8 * PAD);
         assert!(r.rows.iter().all(|x| x % PAD == 0));
+    }
+
+    #[test]
+    fn pinned_copies_that_do_not_fit_the_host_are_refused_before_they_are_taken() {
+        let gib = 1u64 << 30;
+        let need = 15_700 * (gib / 1000); // the 20 streamed blocks: 15.7 GiB
+        assert!(check_host(need, Some(need + HOST_FLOOR)).is_ok());
+        let e = check_host(need, Some(need + HOST_FLOOR - 1)).unwrap_err();
+        assert!(e.0.contains("pinned host memory") && e.0.contains("moe-resident") && e.0.contains("moe=0"), "{}", e.0);
+        assert!(check_host(0, Some(0)).is_ok(), "every block on the card: nothing pinned");
+        assert!(check_host(need, None).is_ok(), "unknown room: the allocation itself answers");
+        // hardac1 idle (2026-12-01: MemAvailable 57-60 GB) takes it; beside one dense H3 worker (~15 GiB) and the default chat model's
+        // host share it may not
+        assert!(check_host(need, Some(56 * gib)).is_ok());
+        assert!(check_host(need, Some(20 * gib)).is_err());
+    }
+
+    #[test]
+    fn the_host_room_reads_this_machine() {
+        // the reading works wherever /proc is (a figure, and never more than MemTotal)
+        if let Some(r) = host_room() {
+            let total = std::fs::read_to_string("/proc/meminfo").ok()
+                .and_then(|m| m.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()).map_or(u64::MAX, |k| k * 1024);
+            assert!(r <= total);
+        }
     }
 
     #[test]

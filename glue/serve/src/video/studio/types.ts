@@ -19,8 +19,8 @@ export type Anchor = "prev" | "prev_cam" | "first" | "first_cam" | (string & {})
 export type ChainMode = "png" | "video" | "latent" | "none";
 /** H3's pace: standard (the options as named) | pika-flex (the model's six-step mode in one word) */
 export type H3Speed = "standard" | "pika-flex";
-/** engines.list's quant: INT8 (default; Q8_0 is read as it), Q6_K, Q4_K_M, REF2VA (chosen by itself for ref_images / ref_videos) */
-export type Engine = "INT8" | "Q6_K" | "Q4_K_M" | "REF2VA" | (string & {});
+/** engines.list's quant: INT8 (default; Q8_0 is read as it), Q6_K, Q4_K_M, REF2VA (chosen by itself for ref_images / ref_videos), MOE and REF2VA-MOE (the H3 MoE cards; MOE's references go to REF2VA-MOE) */
+export type Engine = "INT8" | "Q6_K" | "Q4_K_M" | "REF2VA" | "MOE" | "REF2VA-MOE" | (string & {});
 export type ClipState = "done" | "running" | "queued" | "held";
 
 export interface GenerateRequest {

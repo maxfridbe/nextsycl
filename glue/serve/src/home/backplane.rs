@@ -131,13 +131,19 @@ pub(super) struct Watch {
 /// else the first (a clip says no model, INT8 is that default)
 fn clip_model(row: &Value, all: &[Value]) -> Option<String> {
     let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "video" && m["enabled"] != false).collect();
-    let id_with = |w: &str| on.iter().find(|m| s(m, "id").to_lowercase().contains(w)).map(|m| s(m, "id"));
+    // (the H3 MoE's cards only by their own names: "ref2va" or a default never lands on minimax-h3-ref2va-moe)
+    let plain = |m: &&&Value| !crate::video::studio::queue::moe_engine(crate::video::studio::queue::quant_of(&s(m, "id")));
+    let id_with = |w: &str| on.iter().filter(plain).find(|m| s(m, "id").to_lowercase().contains(w)).map(|m| s(m, "id"));
     let engine = s(row, "engine").trim().to_uppercase();
     let named = if engine == "REGEN2K" || row["regen2k"].as_str().is_some_and(|d| !d.trim().is_empty()) {
         id_with("regen2k")
     } else if engine == "MPEG" {
         // asked for by name: its own model whatever the clip carries (the studio refuses references with it)
         id_with("mpeg")
+    } else if crate::video::studio::queue::moe_engine(&engine) {
+        // the H3 MoE's (MOE, REF2VA-MOE): by the exact name - their ids both hold "moe"; MOE's references go to its Ref2VA card
+        let want = if engine == "MOE" && (row["ref_images"].is_array() || row["ref_videos"].is_array()) { "REF2VA-MOE" } else { engine.as_str() };
+        on.iter().find(|m| crate::video::studio::queue::quant_of(&s(m, "id")) == want).map(|m| s(m, "id"))
     } else if crate::video::studio::queue::pi_steps(&engine).is_some() {
         // pi-H3's (PI2, PI4, PI2-VAE, PI4-VAE): the model whose id the studio names so
         on.iter().find(|m| crate::video::studio::queue::quant_of(&s(m, "id")) == engine).map(|m| s(m, "id"))
@@ -149,7 +155,7 @@ fn clip_model(row: &Value, all: &[Value]) -> Option<String> {
     } else {
         id_with(&engine.to_lowercase().replace('_', ""))
     };
-    named.or_else(|| on.iter().find(|m| m["id"] == "minimax-h3").or(on.first()).map(|m| s(m, "id")))
+    named.or_else(|| on.iter().find(|m| m["id"] == "minimax-h3").or_else(|| on.iter().find(plain)).or(on.first()).map(|m| s(m, "id")))
 }
 
 /// A 2K regeneration's ETA before its model has a history: the measured first estimate (studio/runner.rs
@@ -829,6 +835,20 @@ mod tests {
         assert_eq!(clip_model(&json!({"engine": "PI4-REF2VA", "ref_images": ["r.png"]}), &pis).as_deref(), Some("minimax-h3-pi-4step-ref2va"));
         assert_eq!(clip_model(&json!({"engine": "REF2VA", "ref_images": ["r.png"]}), &pis).as_deref(), Some("minimax-h3-ref2va"));
         assert_eq!(clip_model(&json!({}), &[]), None);
+        // the H3 MoE's cards: by their exact names (both ids hold "moe"), MOE's references on its Ref2VA card, and never
+        // what REF2VA, INT8 or no engine picks
+        let moes: Vec<Value> = ["minimax-h3-ref2va-moe", "minimax-h3-moe", "minimax-h3", "minimax-h3-ref2va"].iter()
+            .map(|id| json!({"id": id, "kind": "video", "arch": "minimax-h3", "enabled": true})).collect();
+        assert_eq!(clip_model(&json!({"engine": "MOE"}), &moes).as_deref(), Some("minimax-h3-moe"));
+        assert_eq!(clip_model(&json!({"engine": "moe"}), &moes).as_deref(), Some("minimax-h3-moe"));
+        assert_eq!(clip_model(&json!({"engine": "REF2VA-MOE"}), &moes).as_deref(), Some("minimax-h3-ref2va-moe"));
+        assert_eq!(clip_model(&json!({"engine": "REF2VA-MOE", "ref_images": ["r.png"]}), &moes).as_deref(), Some("minimax-h3-ref2va-moe"));
+        assert_eq!(clip_model(&json!({"engine": "MOE", "ref_videos": ["c.mp4"]}), &moes).as_deref(), Some("minimax-h3-ref2va-moe"));
+        assert_eq!(clip_model(&json!({"engine": "REF2VA", "ref_images": ["r.png"]}), &moes).as_deref(), Some("minimax-h3-ref2va"));
+        assert_eq!(clip_model(&json!({"engine": "INT8"}), &moes).as_deref(), Some("minimax-h3"));
+        let only_moes: Vec<Value> = moes.iter().filter(|m| m["id"].as_str().is_some_and(|i| i.ends_with("moe")) || m["id"] == "minimax-h3-ref2va").cloned().collect();
+        assert_eq!(clip_model(&json!({"ref_images": ["r.png"]}), &only_moes).as_deref(), Some("minimax-h3-ref2va"));
+        assert_eq!(clip_model(&json!({"prompt": "x"}), &only_moes).as_deref(), Some("minimax-h3-ref2va"), "a default never a MoE card while another is on");
         // no engine: the daemon's default, wherever it stands in the registry
         let all = vec![json!({"id": "minimax-h3-ref2va", "kind": "video"}), json!({"id": "minimax-h3-q6k", "kind": "video"}), json!({"id": "minimax-h3", "kind": "video"})];
         assert_eq!(clip_model(&json!({"prompt": "x"}), &all).as_deref(), Some("minimax-h3"));

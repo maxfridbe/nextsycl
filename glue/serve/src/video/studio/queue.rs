@@ -180,6 +180,17 @@ pub fn pi_steps(engine: &str) -> Option<f64> {
     }
 }
 
+/// The H3 MoE's engines (Agnes-AI's shared + 8 routed experts in blocks 15-34, docs/ports/h3-moe.md): MOE (minimax-h3-moe,
+/// the FL2VA base) and REF2VA-MOE (minimax-h3-ref2va-moe, the Ref2VA base)
+pub fn moe_engine(engine: &str) -> bool {
+    matches!(engine, "MOE" | "REF2VA-MOE")
+}
+
+/// The Ref2VA engines that take reference pictures and clips without pi-H3 (REF2VA, REF2VA-MOE)
+pub fn ref2va_engine(engine: &str) -> bool {
+    matches!(engine, "REF2VA" | "REF2VA-MOE")
+}
+
 /// pi-H3 over the Ref2VA denoiser (PI2-REF2VA, PI4-REF2VA; EXPERIMENTAL): references go through
 pub fn pi_refs(engine: &str) -> bool {
     pi_steps(engine).is_some() && engine.ends_with("-REF2VA")
@@ -465,10 +476,17 @@ pub fn inputs_of(quant: &str) -> Value {
                "not": PI_NOT.iter().chain(["ref_images", "ref_videos", "control_video", "control_mask", "control_source", "control_strength", "control_start",
                                            "control_end"].iter()).collect::<Vec<_>>(),
                "chosen": "by engine: H3 in 2 or 4 steps (pi-H3); its steps are fixed", "ignored": ignored_keys()})
-    } else if quant == "REF2VA" {
+    } else if ref2va_engine(quant) {
         json!({"takes": common.iter().chain(["ref_images", "ref_videos", "ref_image_size", "ref_video_sound", "te_pictures"].iter()).collect::<Vec<_>>(),
                "not": ["control_video", "control_mask", "control_source", "control_strength", "control_start", "control_end"],
-               "chosen": "by itself when ref_images or ref_videos are given", "ignored": ignored_keys()})
+               "chosen": if quant == "REF2VA" { "by itself when ref_images or ref_videos are given" } else {
+                   "by engine (also for MOE's references): the H3 MoE on Ref2VA - its router was trained on FL2VA, untested against dense Ref2VA; a LoRA's MLP part in blocks 15-34 is skipped" },
+               "ignored": ignored_keys()})
+    } else if quant == "MOE" {
+        json!({"takes": common.iter().chain(["control_video", "control_mask", "control_source", "control_strength", "control_start", "control_end"].iter()).collect::<Vec<_>>(),
+               "not": ["ref_images", "ref_videos"],
+               "chosen": "by engine: the H3 MoE (blocks 15-34 on a shared + 8 routed experts) - a different sample from INT8, not a faster copy; a LoRA's MLP part in blocks 15-34 is skipped; references go to REF2VA-MOE",
+               "ignored": ignored_keys()})
     } else {
         json!({"takes": common.iter().chain(["control_video", "control_mask", "control_source", "control_strength", "control_start", "control_end"].iter()).collect::<Vec<_>>(),
                "not": ["ref_images", "ref_videos"], "chosen": if quant == "INT8" { "by default" } else { "by engine" }, "ignored": ignored_keys()})
@@ -555,6 +573,12 @@ pub fn quant_of(id: &str) -> &'static str {
             "base-t2v-q8" => "MR-BASE",
             _ => "MR",
         };
+    }
+    // the H3 MoE's (minimax-h3-moe, minimax-h3-ref2va-moe): by the whole id - their last part (moe) names no denoiser form
+    match id {
+        "minimax-h3-moe" => return "MOE",
+        "minimax-h3-ref2va-moe" => return "REF2VA-MOE",
+        _ => {}
     }
     match id.rsplit('-').next().unwrap_or("") {
         "q6k" => "Q6_K",
@@ -806,8 +830,15 @@ impl Studio {
             if it["engine"] == "MPEG" {
                 return Err(RpcError::param("REF2VA is not supported by MPEG yet: ref_images and ref_videos need engine REF2VA (or INT8 to have it chosen); drop them for MPEG"));
             }
-            // pi-H3 over Ref2VA keeps its engine (it is a Ref2VA model)
-            if !it["engine"].as_str().is_some_and(pi_refs) {
+            // the H3 MoE: its Ref2VA card (REF2VA-MOE keeps its engine; MOE's references go to it)
+            if it["engine"].as_str().is_some_and(moe_engine) {
+                let _ = self.engines();
+                if !engine_known("REF2VA-MOE") {
+                    return Err(RpcError::param("reference pictures and clips with the H3 MoE need its Ref2VA card (nextsycl models pull minimax-h3-ref2va-moe, then add it to NS_VIDEO_ENGINES)"));
+                }
+                it.insert("engine".into(), json!("REF2VA-MOE"));
+            } else if !it["engine"].as_str().is_some_and(pi_refs) {
+                // pi-H3 over Ref2VA keeps its engine (it is a Ref2VA model)
                 let _ = self.engines(); // the daemon's list (a model added since the studio started)
                 if !engine_known("REF2VA") {
                     return Err(RpcError::param("reference pictures and clips need the Ref2VA denoiser (nextsycl models pull minimax-h3-ref2va, then add it to NS_VIDEO_ENGINES)"));
@@ -920,7 +951,7 @@ impl Studio {
             }
         }
         if !it["control_video"].is_null() || !it["control_mask"].is_null() {
-            if it["engine"] == "REF2VA" {
+            if it["engine"].as_str().is_some_and(ref2va_engine) {
                 return Err(RpcError::param("the ControlNet steers the text/image-to-video denoiser, not Ref2VA: references and control do not mix"));
             }
             it.insert("control_strength".into(), num(p, "control_strength", 1.0, 0.0, 10.0, false)?);
@@ -1134,6 +1165,25 @@ mod tests {
         // disagreeing
         assert!(requested_engine(&json!({"model": ids[0], "engine": "INT8"}), &known).is_err());
         assert!(requested_engine(&json!({"model": ids[0], "engine": "HV15"}), &known).is_ok());
+    }
+
+    /// The H3 MoE's cards (minimax-h3-moe, minimax-h3-ref2va-moe) by their whole id - their last part, moe, is no denoiser
+    /// form, and it must never read as INT8 (the default) or Ref2VA; MOE takes INT8's inputs, REF2VA-MOE Ref2VA's
+    #[test]
+    fn the_moe_cards_have_their_own_engines() {
+        use super::*;
+        assert_eq!(quant_of("minimax-h3-moe"), "MOE");
+        assert_eq!(quant_of("minimax-h3-ref2va-moe"), "REF2VA-MOE");
+        assert_eq!((quant_of("minimax-h3"), quant_of("minimax-h3-ref2va")), ("INT8", "REF2VA"), "the dense cards unchanged");
+        assert!(moe_engine("MOE") && moe_engine("REF2VA-MOE") && !moe_engine("INT8") && !moe_engine("REF2VA"));
+        assert!(ref2va_engine("REF2VA") && ref2va_engine("REF2VA-MOE") && !ref2va_engine("MOE") && !ref2va_engine("PI2-REF2VA"));
+        assert_eq!(engine_name(Some("moe")), "MOE");
+        assert!(pi_steps("MOE").is_none() && engine_rules("MOE").is_none() && engine_rules("REF2VA-MOE").is_none(), "H3's rules, not pi-H3's or HV1.5's");
+        let takes = |q: &str, k: &str| inputs_of(q)["takes"].as_array().is_some_and(|a| a.iter().any(|v| v == k));
+        assert!(takes("REF2VA-MOE", "ref_images") && takes("REF2VA-MOE", "ref_videos") && !takes("REF2VA-MOE", "control_video"));
+        assert!(takes("MOE", "control_video") && !takes("MOE", "ref_images") && takes("MOE", "te_key"));
+        assert!(inputs_of("REF2VA-MOE")["chosen"].as_str().is_some_and(|c| c.contains("trained on FL2VA")));
+        assert!(te_choice(&json!({"te_key": "ridge", "te_donor": "9b"}), "MOE").is_ok(), "the stand-in text encoders compose");
     }
 
     /// HunyuanVideo-1.5's models by id, and its rules: 4k + 1 frames, its steps, sides of 16

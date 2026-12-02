@@ -293,6 +293,47 @@ One prompt, one seed, three sizes: enough to say the port runs the model cleanly
 one; not enough to rank them. Agnes-AI and Winnougan say the same ("Generation can contain visual or audio artifacts";
 "Some merges show visible artifacts").
 
+## Serving: the studio, the door, host memory
+
+**Engine names.** The studio and `video.generate` name the two cards `MOE` (`minimax-h3-moe`) and `REF2VA-MOE`
+(`minimax-h3-ref2va-moe`). `quant_of` reads them by their whole id: their last part, `moe`, is no denoiser form (before
+this both read as `INT8`). `MOE` takes what `INT8` takes (the ControlNet too); its reference pictures and clips go to
+`REF2VA-MOE`, as `INT8`'s go to `REF2VA`, and `REF2VA-MOE` takes what `REF2VA` takes. The door's `clip_model` finds each
+by its exact name, and a plain `REF2VA`, `INT8` or a clip without an engine never lands on a MoE card
+(glue/serve/src/home/backplane.rs, glue/serve/src/video/studio/queue.rs; tests `the_moe_cards_have_their_own_engines`,
+`a_clip_row_names_its_engine`). The daemon's worker loads a card by its registry id with all its files, so the experts
+come with it; `nextsycl video mounts` and the daemon's container take every file of an entry (the experts folder
+included): nothing to add there. `models pull minimax-h3-moe` registers from the files in place (the experts under
+`<models>/minimax-h3-moe/`). To serve: pull both cards, add them to `NS_VIDEO_ENGINES` (or enable them); the daemon is
+made again when idle (its mounts).
+
+**Host memory, measured on hardac1** (2026-12-01; `video job generate` 384x288 2 s with the text encoder pinned as
+production pins it, MemAvailable sampled every second, the box otherwise idle):
+
+| | MemAvailable |
+|---|---|
+| the box idle | 57.1-57.4 GiB available (61.4 GiB total) |
+| a dense H3 worker (`moe=0`: its pinned text encoder, 14.4 GiB, and the process) | **-15.8 GiB** |
+| a MoE worker (the same and the pinned experts) | **-31.3 GiB** (the cards say `ram_gib: 31`) |
+
+One MoE worker fits beside one dense H3 worker on the other card (57.1 - 15.8 - ~16.9: its text encoder then streams,
+the other worker holding the one pinned copy; ~24 GiB left), or beside a chat model whose host share is under ~18 GiB;
+not beside a chat model with large pinned host tiers (minimax-m3.1's cards say 46-48 GiB).
+
+**The guard**: before it takes any pinned memory or drops a dense matrix, the engine checks the streamed experts against
+the host's room - MemAvailable, and under a cgroup memory limit that limit less what the group holds - leaving 8 GiB
+(`moe::check_host`, the studio's floor for a further worker). A worker that does not fit fails at load with the reason
+and what to do, no allocation tried. Checked: a 20 GiB container refused it ("the experts of the streamed blocks need
+15.7 GiB of pinned host memory and 8.0 GiB must stay free, but the host has 19.7 GiB available now ..."). What it cannot
+cover: a model that loads *after* the MoE worker and pins host memory without declaring `ram_gib` (the door checks only
+those that do), and the studio's slot rule, which still counts every video worker as 15 GiB (slots.rs).
+
+**`moe-resident` stays 0.** Short clips pay for the copies: at 2,131 tokens (384x288, 2 s) a step takes 1.09 s against the
+dense 0.64 (+70%), at 4,518 tokens +16%, with 8 blocks resident still +9%. All 20 do not fit the card (29.4 GiB), so no
+resident count removes the cost, and each resident block takes 0.79 GiB of the room every clip on that worker needs (a
+1344x768 10 s clip needs ~11.6 GiB beside the model) - a worker does not know its next clip's length at load. A per-clip
+cache (a short clip's spare room filled with blocks for that clip) would recover part of it: not cheap, not done.
+
 ## Checks on the other paths
 
 - **The Ref2VA MoE card** (`minimax-h3-ref2va-moe`): loads its own experts file (the Ref2VA build) and runs - the fox

@@ -170,7 +170,7 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
     // the MoE: blocks 15-34's MLP on the experts file (its dense MLPs given back)
     if let Some(path) = experts {
         if e.pi.is_some() {
-            return Err(nextsycl_video::Error(format!("{ARCH}: the MoE experts and a pi-H3 adapter do not compose: the adapter's fc1 / fc2 LoRAs on blocks 15-34                                                      were distilled on the dense MLP the experts replace (docs/ports/h3-moe.md)")));
+            return Err(nextsycl_video::Error(format!("{ARCH}: the MoE experts and a pi-H3 adapter do not compose: the adapter's fc1 / fc2 LoRAs on blocks 15-34 were distilled on the dense MLP the experts replace (docs/ports/h3-moe.md)")));
         }
         let resident = o.setting("H3_MOE_RESIDENT").and_then(|v| v.parse().ok()).unwrap_or(0);
         let kernels = match (moe_silo, gpus.first()) {
