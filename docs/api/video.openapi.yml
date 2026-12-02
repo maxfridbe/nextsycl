@@ -1,0 +1,547 @@
+openapi: 3.1.0
+info:
+  description: 'A server''s own routes (127.0.0.1; everything but the pages and /health under /internal_api/: docs/api-standard.md; the front door serves a model''s page under /open/<id>/). Generated from its #[route] handlers by `nextsycl gen-api`: do not edit.'
+  title: nextsycl video studio (nextsycl video serve)
+  version: generated
+servers:
+- url: /
+paths:
+  /internal_api/canvases:
+    get:
+      operationId: canvases
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The canvases (sizes) a clip may have
+      tags:
+      - page
+  /internal_api/clip:
+    get:
+      operationId: clip
+      parameters:
+      - in: query
+        name: label
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: A running, queued or held clip by its label, with its dialogue and state
+      tags:
+      - page
+  /internal_api/engines:
+    get:
+      operationId: engines
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The denoisers the engine has
+      tags:
+      - page
+  /internal_api/films:
+    get:
+      operationId: films
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The films joined
+      tags:
+      - page
+  /internal_api/gen:
+    post:
+      operationId: gen
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A clip made (the oldest route: it clamps where video.generate refuses): its job when it starts at once, else {queued: position, label}'
+      tags:
+      - page
+  /internal_api/gpu:
+    get:
+      operationId: gpu
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The cards: memory, power, temperatures'
+      tags:
+      - page
+  /internal_api/job/{name}:
+    get:
+      operationId: job
+      parameters:
+      - description: the clip's (h3_YYYYMMDD_HHMMSS[.mp4]), or the file's name
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A clip''s record: its settings, times, log'
+      tags:
+      - page
+  /internal_api/join:
+    get:
+      operationId: joins
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The films being joined, or joined since the studio started
+      tags:
+      - page
+    post:
+      operationId: join
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JoinReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A project''s clips joined into a film (answers the join, or {ok: false, error})'
+      tags:
+      - page
+  /internal_api/list:
+    get:
+      operationId: list
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The clips made, newest first
+      tags:
+      - page
+  /internal_api/out/{name}:
+    get:
+      operationId: out
+      parameters:
+      - description: the clip's (h3_YYYYMMDD_HHMMSS[.mp4]), or the file's name
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      - description: 'bytes=a-b, bytes=a- or bytes=-n (one span): answered 206 with Content-Range'
+        in: header
+        name: Range
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                format: binary
+                type: string
+            image/png:
+              schema:
+                format: binary
+                type: string
+            video/mp4:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        '206':
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                format: binary
+                type: string
+            image/png:
+              schema:
+                format: binary
+                type: string
+            video/mp4:
+              schema:
+                format: binary
+                type: string
+          description: the span asked for
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: A clip (.mp4, byte ranges), its preview or last frame (.preview.png, .last.png), or a film's live HLS parts while it is made
+      tags:
+      - files
+  /internal_api/plan:
+    get:
+      operationId: plan
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Everything the canvas grid needs to price and disqualify a combination
+      tags:
+      - page
+  /internal_api/queue/clear:
+    post:
+      operationId: queueClear
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The whole queue emptied
+      tags:
+      - page
+  /internal_api/queue/pause:
+    post:
+      operationId: queuePause
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HoldReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The queue held (on: true) or let go: a project''s, a batch''s, or all of it'
+      tags:
+      - page
+  /internal_api/scene:
+    get:
+      operationId: scene
+      parameters:
+      - in: query
+        name: project
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: A project's scene document (its clips' settings), to keep or import elsewhere
+      tags:
+      - page
+  /internal_api/scene/import:
+    post:
+      operationId: sceneImport
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SceneImportReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: A scene document's clips queued
+      tags:
+      - page
+  /internal_api/status:
+    get:
+      operationId: status
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The studio''s state: the running clips, the queue, the engine; its version changes with it'
+      tags:
+      - page
+  /internal_api/summary:
+    get:
+      operationId: summary
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The studio at a glance: the engine, the queue, what runs'
+      tags:
+      - page
+  /internal_api/templates:
+    get:
+      operationId: templates
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The templates a clip may start from
+      tags:
+      - page
+  /internal_api/thumb/{name}:
+    get:
+      operationId: thumb
+      parameters:
+      - description: the clip's (h3_YYYYMMDD_HHMMSS[.mp4]), or the file's name
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            image/webp:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: A clip's 240-pixel still
+      tags:
+      - files
+  /internal_api/timeline:
+    get:
+      operationId: timeline
+      parameters:
+      - in: query
+        name: project
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A project''s clips in order (none: every project''s)'
+      tags:
+      - page
+  /internal_api/types.ts:
+    get:
+      operationId: typesTs
+      responses:
+        '200':
+          content:
+            application/typescript:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The page's types, as TypeScript (the studio's methods and answers)
+      tags:
+      - page
+  /internal_api/upload:
+    post:
+      operationId: upload
+      parameters:
+      - in: query
+        name: name
+        required: false
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/octet-stream:
+            schema:
+              format: binary
+              type: string
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A reference picture, clip or sound, saved beside the clips: the file''s bytes as the body, its name in the query; answers {ok, name} (the name to refer to it by) or {ok: false, error}'
+      tags:
+      - page
+components:
+  schemas:
+    FileName:
+      description: A file by its name
+      properties:
+        name:
+          description: the clip's (h3_YYYYMMDD_HHMMSS[.mp4]), or the file's name
+          type: string
+      required:
+      - name
+      type: object
+    GenReq:
+      additionalProperties: true
+      description: 'A clip to make (the oldest route: seconds clamped to 1-15.1, steps to 1-40, te teacher unless student; the rest as video.generate takes it)'
+      properties:
+        prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+        seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+        steps:
+          anyOf:
+          - type: number
+          - type: 'null'
+        te:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: teacher or student
+      type: object
+    HoldReq:
+      description: 'The queue held or let go: a project''s, a batch''s, or all of it'
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+        on:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'true: held; false: let go'
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+      type: object
+    JoinReq:
+      description: A project's clips to join into a film
+      properties:
+        project:
+          type: string
+      required:
+      - project
+      type: object
+    LabelQuery:
+      description: A queued or running clip by its label
+      properties:
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+      type: object
+    ProjectQuery:
+      description: 'A project''s (none: every project''s)'
+      properties:
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+      type: object
+    SceneImportReq:
+      additionalProperties: true
+      description: A scene document to queue (as GET /internal_api/scene writes one), into a project, held or not
+      properties:
+        paused:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: queue its clips held
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+        scene:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: the scene document (or the body itself is one)
+      type: object
+    UploadQuery:
+      description: 'An upload''s file name (its kind by its extension: a picture, clip or sound)'
+      properties:
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+      type: object

@@ -14,6 +14,7 @@ pub mod http;
 pub mod library;
 pub mod llm;
 pub mod queue;
+pub mod routes;
 pub mod runner;
 pub mod slots;
 pub mod speech;
@@ -805,10 +806,6 @@ impl Studio {
             crate::tls::respond_cert(stream, self.tls.get().map(|t| &**t));
             return Ok(());
         }
-        let query = req.target.split_once('?').map(|q| q.1.to_string()).unwrap_or_default();
-        let qv = |k: &str| -> String {
-            query.split('&').filter_map(|kv| kv.split_once('=')).find(|(a, _)| *a == k).map(|(_, v)| unescape(v)).unwrap_or_default()
-        };
         if path.starts_with("/internal_api/engine/") {
             if let Err(e) = http::forward(stream, &Target::Unix(self.socket.clone()), &req) {
                 let _ = http::respond(stream, 503, &json!({"error": format!("the engine is not running (nextsycl video start): {}", e.0)}));
@@ -832,57 +829,16 @@ impl Studio {
                     Err(e) => http::respond(stream, e.http, &json!({"ok": false, "error": {"code": e.code, "message": e.message}})),
                 };
             }
-            if path == "/internal_api/upload" {
-                // a reference picture, clip or sound, saved beside the clips (references are named by file there)
-                return match self.upload(&qv("name"), &req.body) {
-                    Ok(name) => http::respond(stream, 200, &json!({"ok": true, "name": name})),
-                    Err(e) => http::respond(stream, 400, &json!({"ok": false, "error": e})),
-                };
-            }
-            let body: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
-            return match path.as_str() {
-                "/internal_api/queue/pause" => {
-                    let on = body["on"] == true;
-                    self.hold(on, body["project"].as_str().unwrap_or("").trim(), body["batch"].as_str().unwrap_or("").trim(), "");
-                    http::respond(stream, 200, &json!({"ok": true}))
-                }
-                "/internal_api/join" => match self.join(body["project"].as_str().unwrap_or("").trim()) {
-                    Ok(v) => http::respond(stream, 200, &v),
-                    Err(e) => http::respond(stream, 400, &json!({"ok": false, "error": e})),
-                },
-                "/internal_api/queue/clear" => {
-                    let mut st = self.st.lock().unwrap();
-                    let n = st.q.items.len();
-                    st.q.items.clear();
-                    st.q.save(&self.dir);
-                    http::respond(stream, 200, &json!({"cleared": n}))
-                }
-                "/internal_api/scene/import" => {
-                    let doc = if body["scene"].is_object() { &body["scene"] } else { &body };
-                    match self.scene_import(&mut self.st.lock().unwrap(), doc, body["project"].as_str(), body["paused"] == true) {
-                        Ok(v) => http::respond(stream, 200, &v),
-                        Err(e) => http::respond(stream, e.http, &json!({"error": e.message})),
-                    }
-                }
-                "/internal_api/gen" => {
-                    // the oldest route: clamps where the RPC rejects
-                    let mut b = body.clone();
-                    let f = |v: &Value, d: f64| v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok())).unwrap_or(d);
-                    b["seconds"] = json!(f(&body["seconds"], 10.0).clamp(1.0, 15.1));
-                    b["steps"] = json!((f(&body["steps"], 10.0) as i64).clamp(1, 40));
-                    if !matches!(body["te"].as_str(), Some("teacher" | "student")) {
-                        b["te"] = json!("teacher");
-                    }
-                    match self.generate(&b) {
-                        Ok(v) if v["queued"] == true => http::respond(stream, 200, &json!({"queued": v["position"], "label": v["label"]})),
-                        Ok(v) => http::respond(stream, 200, &v["job"]),
-                        Err(e) => http::respond(stream, e.http, &json!({"error": e.message})),
-                    }
-                }
-                _ => http::respond(stream, 404, &json!({"error": format!("no route POST {path}")})),
-            };
         }
-        let respond_json = |v: &Value| http::respond(stream, 200, v);
+        // the routes: what routes.rs declares
+        let method = req.method.clone();
+        let mut cx = crate::page::Cx { s: stream.try_clone()?, req, cors: String::new() };
+        if routes::serve(self, &mut cx) {
+            return Ok(());
+        }
+        if method == "POST" {
+            return http::respond(stream, 404, &json!({"error": format!("no route POST {path}")}));
+        }
         match path.as_str() {
             // MovieRoll's page (wfe/roll): start a film, watch it as it is made, steer it
             "/roll" => {
@@ -896,56 +852,7 @@ impl Studio {
                 let css = crate::wfe::text(&self.ui, "video/style.css").unwrap_or_default();
                 http::respond_bytes(stream, 200, "text/html; charset=utf-8", html.replace("__CSS__", &css).as_bytes())
             }
-            "/internal_api/gpu" => respond_json(&self.gpu()),
-            "/internal_api/summary" => respond_json(&self.summary(&mut self.st.lock().unwrap())),
-            "/internal_api/engines" => respond_json(&json!({"engines": self.engines()})),
-            "/internal_api/canvases" => respond_json(&json!({"canvases": self.canvases()})),
-            "/internal_api/plan" => respond_json(&self.plan()),
-            "/internal_api/status" => respond_json(&self.versioned_status()),
-            "/internal_api/list" => respond_json(&json!(self.listing())),
-            "/internal_api/templates" => respond_json(&json!(self.templates())),
-            "/internal_api/films" => respond_json(&json!(self.films())),
-            "/internal_api/join" => respond_json(&json!({"joins": *self.joins.lock().unwrap()})),
-            "/internal_api/timeline" => respond_json(&json!({"clips": self.timeline(&self.st.lock().unwrap(), &qv("project"))})),
-            "/internal_api/types.ts" => http::respond_bytes(stream, 200, "application/typescript; charset=utf-8", TYPES_TS.as_bytes()),
-            "/internal_api/scene" => {
-                let p = qv("project");
-                let doc = self.scene_export(&self.st.lock().unwrap(), &p);
-                http::respond_bytes(stream, 200, "application/json; charset=utf-8", serde_json::to_string_pretty(&doc).unwrap_or_default().as_bytes())
-            }
-            "/internal_api/clip" => {
-                let label = qv("label");
-                let st = self.st.lock().unwrap();
-                let running = st.running.iter().map(|j| (j.rec.clone(), "running"));
-                let found = running.chain(st.q.items.iter().map(|i| (i.clone(), if st.q.held(i) { "held" } else { "queued" }))).find(|(i, _)| s(i, "label") == label);
-                match found {
-                    Some((mut i, state)) => {
-                        i["dialogue"] = json!(queue::dialogue_of(&s(&i, "prompt")));
-                        i["state"] = json!(state);
-                        respond_json(&i)
-                    }
-                    None => http::respond(stream, 404, &json!({"error": "no queued clip with that label"})),
-                }
-            }
             _ => {
-                if let Some(name) = path.strip_prefix("/internal_api/job/") {
-                    let n = queue::basename(name);
-                    return match self.record(&n) {
-                        Some(v) => respond_json(&v),
-                        None => http::respond(stream, 404, &json!({"error": format!("no record for {n}")})),
-                    };
-                }
-                if let Some(t) = path.strip_prefix("/internal_api/thumb/") {
-                    let n = queue::basename(t);
-                    let n = n.strip_suffix(".webp").unwrap_or(&n);
-                    return match library::is_clip_name(n).then(|| self.thumb(n)).flatten() {
-                        Some(b) => http::respond_bytes(stream, 200, "image/webp", &b),
-                        None => http::respond(stream, 404, &json!({"error": "no thumbnail"})),
-                    };
-                }
-                if let Some(f) = path.strip_prefix("/internal_api/out/") {
-                    return self.file(stream, &req, &queue::basename(f));
-                }
                 if let Some(rel) = path.strip_prefix("/ui/") {
                     if !rel.split('/').any(|c| c == ".." || c.is_empty()) {
                         return match crate::wfe::read(&self.ui, rel).ok_or(()) {
@@ -959,7 +866,7 @@ impl Studio {
                         return http::respond_bytes(stream, 200, http::content_type(rel), &b);
                     }
                 }
-                http::respond(stream, 404, &json!({"error": format!("no route {} {path}", req.method)}))
+                http::respond(stream, 404, &json!({"error": format!("no route {method} {path}")}))
             }
         }
     }
@@ -1030,24 +937,6 @@ impl Studio {
         }
         Ok(())
     }
-}
-
-fn unescape(s: &str) -> String {
-    let b = s.replace('+', " ").into_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&String::from_utf8_lossy(&b[i + 1..i + 3]), 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn run(o: Options) -> http::Result<()> {

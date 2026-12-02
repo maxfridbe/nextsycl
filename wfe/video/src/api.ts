@@ -2,6 +2,7 @@
 import type {
   Envelope, Film, Gpu, Join, Job, JobDetail, ListRow, Methods, Plan, Scene, Status, Summary, TimelineClip,
 } from "./types.js";
+import { routes } from "./gen/routes.js";
 
 // relative: the page is served at the studio's root or under the front door's /open/<id>/
 const base = ".";
@@ -20,24 +21,20 @@ export async function rpc<M extends keyof Methods>(
   return e.result;
 }
 
-async function getJSON<T>(path: string): Promise<T> {
-  const r = await fetch(base + path);
-  if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-  return (await r.json()) as T;
-}
+/** The studio's own routes: their typed client (src/gen/routes.ts, made from the server's #[route] table) */
+const r = routes();
 
 export const api = {
-  status: () => getJSON<Status>("/internal_api/status"),
-  gpu: () => getJSON<Gpu>("/internal_api/gpu"),
-  summary: () => getJSON<Summary>("/internal_api/summary"),
-  list: () => getJSON<ListRow[]>("/internal_api/list"),
-  films: () => getJSON<Film[]>("/internal_api/films"),
-  joins: () => getJSON<{ joins: Join[] }>("/internal_api/join"),
-  timeline: (project: string) =>
-    getJSON<{ clips: TimelineClip[] }>(`/internal_api/timeline?project=${encodeURIComponent(project)}`),
-  job: (name: string) => getJSON<JobDetail>(`/internal_api/job/${encodeURIComponent(name)}`),
-  clip: (label: string) => getJSON<Job>(`/internal_api/clip?label=${encodeURIComponent(label)}`),
-  plan: () => getJSON<Plan>("/internal_api/plan"),
+  status: (): Promise<Status> => r.status(),
+  gpu: (): Promise<Gpu> => r.gpu(),
+  summary: (): Promise<Summary> => r.summary(),
+  list: (): Promise<ListRow[]> => r.list(),
+  films: (): Promise<Film[]> => r.films(),
+  joins: (): Promise<{ joins: Join[] }> => r.joins(),
+  timeline: (project: string): Promise<{ clips: TimelineClip[] }> => r.timeline({ project }),
+  job: (name: string): Promise<JobDetail> => r.job({ name }),
+  clip: (label: string): Promise<Job> => r.clip({ label }),
+  plan: (): Promise<Plan> => r.plan(),
 
   async post<T>(path: string, body: unknown): Promise<T> {
     const r = await fetch(base + path, {
