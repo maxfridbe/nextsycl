@@ -8,8 +8,8 @@ commercial: true
 license_note: 'MiniMax Community License (M3.1-Flash; unsloth''s GGUF inherits it): commercial use shows "Built with MiniMax M3.1-Flash" and sends MiniMax a one-time notice (api@minimax.io), or needs its written authorization above US$20 million yearly revenue; its prohibited uses include any military purpose.'
 base_model: MiniMax-M3.1-Flash      # image.describe: the language model it is (image.describers)
 title: MiniMax-M3.1-Flash UD-IQ1_M with vision (both GPUs)
-summary: 'The plain minimax-m3.1-flash-iq1m (Unsloth''s dynamic 1-bit MiniMax-M3.1-Flash over both cards) plus its vision tower: it reads pictures and is the image.describe describer for MiniMax, a picture about 0.3 s to encode on the B70. The tower''s 1.6 GiB is pinned in host memory in place of as much of the pinned experts, so the memory is the plain card''s and text runs at about its speed (tg about 13 tok/s at 2K); under the MiniMax Community License (attribution, no military use).'
-about: 'minimax-m3.1-flash-iq1m (unsloth''s dynamic 1-bit quant of MiniMax-M3.1-Flash, 129 GB, the experts that do not fit the cards read from the SSD) with the model''s vision tower: Unsloth''s mmproj (BF16, 1.7 GB; a 32-block ViT and a 2 x 2 merge to at most 576 prompt positions a picture), its matrices pinned in host memory at load (1.6 GiB, taken from the pinned experts'' budget, which is 38.4 GiB here against 40) and run in the B70''s prompt arena, no VRAM of its own; the image.describe describer for MiniMax; license minimax-community, read it before serving'
+summary: 'The plain minimax-m3.1-flash-iq1m (Unsloth''s dynamic 1-bit MiniMax-M3.1-Flash over both cards) plus its vision tower: it reads pictures and is the image.describe describer for MiniMax, a picture about 0.25 s to encode on the B70 and up to 576 prompt positions. The tower''s 1.6 GiB is pinned in host memory in place of 2 GiB of pinned experts, so it needs no more memory than the plain card and text runs at about its speed (tg about 13 to 15 tok/s); under the MiniMax Community License (attribution, no military use).'
+about: 'minimax-m3.1-flash-iq1m (unsloth''s dynamic 1-bit quant of MiniMax-M3.1-Flash, 129 GB, the experts that do not fit the cards read from the SSD) with the model''s vision tower: Unsloth''s mmproj (BF16, 1.7 GB; a 32-block ViT and a 2 x 2 merge to at most 576 prompt positions a picture), its matrices pinned in host memory at load (1.6 GiB, taken from the pinned experts'' budget: 38.4 GiB here against 40, which places 37 of the 1 GiB expert slabs against 39) and run in the B70''s prompt arena, no VRAM of its own; the image.describe describer for MiniMax; license minimax-community, read it before serving'
 gpus: all
 vram_gib: 30.5
 ram_gib: 46
@@ -18,7 +18,8 @@ ctx: '32768'
 tools: true
 tasks: true
 env:
-  NS_MM31_PIN_GIB: '38.4'       # the plain card's 40 GiB less the tower's 1.6 GiB pinned below: the same host memory in all
+  NS_MM31_PIN_GIB: '38.4'       # the plain card's 40 GiB less the tower's 1.6 GiB pinned below: 37 expert slabs of 1 GiB against its 39, so
+                                #   37 + 1.6 GiB pinned against 39 - measured MemAvailable lows 15.5 / 15.9 GiB against the plain card's 11.1
   NS_MM31_VISION: '{vision}'    # pictures: the tower's file
   NS_MM31_VISION_PIN: '1'       # its matrices pinned at load: a picture copies them over PCIe instead of reading 1.7 GB
 files:
@@ -32,4 +33,7 @@ files:
     size: 1735294720
     sha256: 8aae10398d53fa7a726199877a07f04f3d371274ae4ce7a1a639af3f0d5124ca
     path: minimax-m3.1-flash-iq1m/mmproj-BF16.gguf
+# its expert profile (the server's NS_EXPERT_PROFILE, ~/.cache/nextsycl/prompts/expert-profile-<id>.txt): seed it from
+# reference/minimaxm3/expert-profile-minimax-m3.1-flash-iq1m-vision.txt (the plain card's blended with eight picture prompts, prompt
+# passes counted: NS_MM31_PROFILE_PROMPTS=1); without it the service starts from the shared expert-profile.txt
 guide: guides/chat.md

@@ -122,6 +122,22 @@ refuses pictures with a reason. The hook into the text path is small on purpose:
 positions, and `feed_until` / `forward_rows` make the rows of any picture not made yet before the passes
 (`image_rows_for`).
 
+### The cards: the plain one reads no pictures, the vision card does
+
+`minimax-m3.1-flash-iq1m` is unchanged: no mmproj, text only, not a describer. The engine reads pictures only when
+`NS_MM31_VISION` names the file (it never picks up an mmproj found beside the model: both cards share the folder).
+`minimax-m3.1-flash-iq1m-vision` is the same model files (by their keys) plus the mmproj, the image.describe describer for
+MiniMax (`base_model` MiniMax-M3.1-Flash), with:
+
+- **the tower's matrices pinned in host memory** (`NS_MM31_VISION_PIN=1`, `Vision::pin`: read once at load, 1.61 GiB in 0.8 s, into
+  pinned memory of the B70's context; a picture copies them over PCIe and turns them to half on the card, no file read);
+- **the pinned experts' budget less as much** (`NS_MM31_PIN_GIB` 38.4 against the plain card's 40). The experts are pinned in 1 GiB
+  slabs, so that places 37 against 39: 37 + 1.6 GiB pinned in all against 39 - I took the tower's memory from the text tier rather
+  than raise the total, as host memory is what an OOM once took production down on. Measured through the engine server:
+  MemAvailable's low 15.9 / 15.5 GiB (two runs) against the plain card's 11.1 GiB in the same series; VRAM peaks 31,037-31,058 MiB
+  on both cards, as the plain card's (31,036 / 31,038); `ram_gib` 46 and `vram_gib` 30.5 stay;
+- **its own expert profile, of picture prompts** (below).
+
 ### The tower, as llama.cpp's mtmd reads the file and the model's processor prepares pictures
 
 Sources read (data only): llama.cpp's `tools/mtmd/models/minimax-m3.cpp`, `clip.cpp` (`PROJECTOR_TYPE_MINIMAX_M3`: hparams,
@@ -226,14 +242,40 @@ rounds' first-50-token figures). A picture's positions read slower than text's e
 on a single pass of ~750 rows): not traced; likely their experts - routing a picture's rows takes experts the text-based expert
 profile does not keep on the cards, so more of them come from the drive (measured only as the gap).
 
+### The vision card through the server: pinned tower, and its own profile (2026-12-02, second pass)
+
+Four engine servers in a row (both cards, 16K + 8K sessions, `ppbench.py`: three pictures, three 761-token texts, a 200-token
+story; every prompt read whole):
+
+| run | profile | fox 753 | ramen 609 | lighthouse 753 | text 761 x 3 | tg, 200 tokens |
+| --- | --- | --- | --- | --- | --- | --- |
+| plain card (pinned 40) | the plain card's (production's copy) | - | - | - | pp 100.2-101.8 | 15.20 |
+| vision card | the plain card's | pp 105.1 | 95.5 | 107.9 | 120.1-136.0 (mean 125.8) | 15.06 |
+| vision card | its own, of pictures | pp 110.3 | 99.4 | 111.1 | 117.5-123.5 (mean 120.4) | 13.71 |
+
+(pp in tok/s with the tower's time in it; tg in tok/s.)
+
+- **Encode with the matrices pinned: 0.21-0.24 s a picture** (the first after the load 0.38-0.42 s), against 0.92-1.10 s reading
+  the file (first pass) - the 0.25 s target. That alone took a picture prompt from pp 75-83 to 96-108.
+- **The profile**: the plain card's profile blended with eight picture prompts described (`profclient.py`; prompt passes counted,
+  `NS_MM31_PROFILE_PROMPTS=1`, each token routed to an expert once - decode-only counting sees almost nothing of a picture). It
+  moves the hot set a lot (a layer's top 54 experts: 26 in common with the plain card's on average, 17-33). Picture prompts
+  +3-5% (ramen +4.1%, lighthouse +3.0%: held out; the fox's thumbnail was among the eight, by mistake), text prompts -4% on the
+  mean, the story's tg -9% (one sample). The run-to-run spread is as large: the plain card's text read 100-102 tok/s in its run and
+  120-136 in the next with the same profile. So the profile's effect is small and within the noise; the gap to text that was left
+  (picture prompts 96-111 against text's 117-136) is not closed by it. It is the card's seed all the same
+  (`reference/minimaxm3/expert-profile-minimax-m3.1-flash-iq1m-vision.txt`, to be copied to
+  `~/.cache/nextsycl/prompts/expert-profile-minimax-m3.1-flash-iq1m-vision.txt` when the card is deployed); the card does not set
+  `NS_MM31_PROFILE_PROMPTS`, so its saves blend decode's requests only and the picture weights halve each save.
+
 ### API
 
 Nothing new in the API: pictures come as `/v1/chat/completions` content parts (`image_url` with a `data:` URL, or a base64
 `image` part), `/internal_api/chat`'s `images`, and `/rpc/llm.chat` (the same messages), as for the other vision chat models;
-the server's `content_of` turns each into the engine's marker. `image.describe` takes the card as a describer (its card's `vision`
-file makes it one; `best` picks it when it is the loaded chat model). `think_budget: 0` (what a describe sends) now closes
-MiniMax's thinking too (`]~b]ai\n</mm:think>`, the template's disabled form; `serve.rs`, `close_mm_thinking`). The card lists the
-mmproj as its `vision` file (so `models pull` fetches it) and points the engine at it (`NS_MM31_VISION: '{vision}'`). Test:
+the server's `content_of` turns each into the engine's marker. `image.describe` takes the vision card as a describer (its card's
+`vision` file makes it one; `best` picks it when it is the loaded chat model); the plain card is not one. `think_budget: 0` (what a describe sends) now closes
+MiniMax's thinking too (`]~b]ai\n</mm:think>`, the template's disabled form; `serve.rs`, `close_mm_thinking`). The vision card
+lists the mmproj as its `vision` file (so `models pull` fetches it) and points the engine at it (`NS_MM31_VISION: '{vision}'`). Test:
 `tests/api/test-vision-chat.py` (shapes and a sign drawn by the script; whole, streamed, `/rpc/llm.chat`, and a second turn that
 must reuse the first's prompt). Through the engine server: PASS - "There is a red circle, a blue square, and a green triangle.",
 the sign read "OPEN", the second turn "Green" with 774 of its 794 prompt tokens reused (20 read), and `--picture` the lighthouse
@@ -241,13 +283,12 @@ described as in the table above.
 
 ### Left
 
-- The tower's weights in pinned host memory (encode 1.0 -> ~0.25 s a picture) or the file reads overlapped with the products
-  (saves at most the 0.25 s of products); the 0.7 s read is the bound now.
+- Without pinning (`NS_MM31_VISION_PIN` unset), a picture still reads the 1.7 GB file (0.9-1.1 s).
 - Pictures larger than 576 positions: the model's processor stops at 672 x 672 (`max_pixels`); its config's
   `image_grid_pinpoints` / `max_image_resolution` 1008 (tiling) is not what the processor runs, and not ported.
 - Video (`]<]video[>[`, frames with timestamps; the processor's `_prune_video_tokens`): not ported.
-- The IQ2_XXS card (being added beside this) takes the same tower: its card needs `vision: minimax-m3.1-flash-mmproj-bf16` under
-  `files` and `NS_MM31_VISION: '{vision}'` under `env` (the engine also finds an mmproj*.gguf beside the model).
+- An IQ2_XXS vision card (the IQ2_XXS card is being added beside this) is the same recipe: its files plus `vision:
+  minimax-m3.1-flash-mmproj-bf16`, and `NS_MM31_VISION: '{vision}'`, `NS_MM31_VISION_PIN: '1'`, its pinned budget less 1.6 GiB.
 - Not run through the front door (:8000, production): the engine server was tested directly; `image.describe` with this card as
   the describer was not run (its wiring is the card's `vision` file and `think_budget: 0`, both covered by unit tests).
 
