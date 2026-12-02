@@ -864,10 +864,26 @@ fn routes_of(code: &str) -> Vec<String> {
     let compared = ["path ==", "path.starts_with(", "path.strip_prefix(", "p.starts_with(", "p.strip_prefix(", "req.path ==",
                     "req.path.starts_with(", "req.path.strip_prefix(", "req.path.as_str(),", "p @ ("].iter().any(|k| c.contains(k));
     let bare_arm = c.starts_with("\"/") && c.contains("=>");
+    // a typed route: `#[route(get = "/internal_api/info", alias = "/x", ...)]` (rpcgen's route macro, `nextsycl gen-api`)
+    if c.starts_with("#[route(") {
+        return c.split('"').skip(1).step_by(2).filter(|l| l.starts_with('/')).map(str::to_string).collect();
+    }
     if !(arm || compared || bare_arm) {
         return Vec::new();
     }
     code.split('"').skip(1).step_by(2).filter(|l| l.starts_with('/')).map(str::to_string).collect()
+}
+
+/// The files whose routes are read: the servers that bind a listener, and every file that declares a typed route
+/// (`#[route(...)]`: glue/serve's routes.rs files, where most routes live)
+fn route_files(code: &[(String, Vec<(usize, String)>)]) -> Vec<String> {
+    let mut v: Vec<String> = SERVERS.iter().map(|s| s.to_string()).collect();
+    for (path, lines) in code.iter().filter(|(p, _)| p.starts_with("glue/serve/src/")) {
+        if lines.iter().any(|(_, l)| l.trim_start().starts_with("#[route(")) && !v.contains(path) {
+            v.push(path.clone());
+        }
+    }
+    v
 }
 
 /// Every route a server registers is public by the standard, a deprecated alias by name, or under /internal_api/
@@ -883,7 +899,9 @@ fn every_route_follows_the_api_standard() {
     }
     let mut bad = Vec::new();
     let mut seen = 0;
-    for (path, lines) in code.iter().filter(|(p, _)| SERVERS.contains(&p.as_str())) {
+    let files = route_files(&code);
+    assert!(files.iter().any(|f| f.ends_with("/routes.rs")), "no #[route] table found: has the way servers declare routes changed?");
+    for (path, lines) in code.iter().filter(|(p, _)| files.contains(p)) {
         for (n, l) in lines {
             for r in routes_of(l) {
                 seen += 1;
@@ -912,6 +930,8 @@ fn the_route_scan_reads_each_shape() {
     assert_eq!(routes_of(r#"        if req.method == "GET" && req.path == "/keep" {"#), vec!["/keep"]);
     assert_eq!(routes_of(r#"        if let Some(m) = path.strip_prefix("/rpc/") {"#), vec!["/rpc/"]);
     assert!(routes_of(r#"    let v = call_for(&t, "GET", "/api/info", None, 5);"#).is_empty(), "a call is not a route");
+    assert_eq!(routes_of(r#"#[route(post = "/internal_api/images/vectorize", alias = "/internal_api/svg", tags = "internal")]"#),
+               vec!["/internal_api/images/vectorize", "/internal_api/svg"]);
 }
 
 /// Words ending in a full stop that end no sentence ("e.g.", "vs.", a single initial)

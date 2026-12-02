@@ -46,9 +46,9 @@ export async function draw(): Promise<void> {
     const d = j.data[0];
     if (d) {
       state.drawn.unshift({
-        svg: d.svg, closed: d.closed, truncated: d.truncated, repaired: d.repaired, valid: d.valid, parse_error: d.parse_error, tokens: d.tokens,
+        svg: d.svg, closed: d.closed, truncated: d.truncated, repaired: d.repaired, valid: d.valid, parse_error: d.parse_error ?? null, tokens: d.tokens,
         prompt_tokens: j.nextsycl.prompt_tokens, prompt_seconds: j.nextsycl.prompt_seconds, seconds: j.nextsycl.seconds, tok_s: j.nextsycl.tok_s,
-        pp_tok_s: j.nextsycl.pp_tok_s, wh: j.nextsycl.wh, picture: p.url, width: p.width, height: p.height,
+        pp_tok_s: j.nextsycl.pp_tok_s, wh: j.nextsycl.wh ?? null, picture: p.url, width: p.width, height: p.height,
       });
       state.shown = 0;
     }

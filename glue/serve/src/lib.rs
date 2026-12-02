@@ -17,6 +17,7 @@ pub mod home;
 pub mod idle;
 pub mod maintenance;
 pub mod model3d;
+pub mod page;
 pub mod realtime;
 pub mod http;
 pub mod image;

@@ -1,0 +1,2018 @@
+openapi: 3.1.0
+info:
+  description: 'A server''s own routes (127.0.0.1; everything but the pages and /health under /internal_api/: docs/api-standard.md; the front door serves a model''s page under /open/<id>/). Generated from its #[route] handlers by `nextsycl gen-api`: do not edit.'
+  title: nextsycl image server (nextsycl image serve)
+  version: generated
+servers:
+- url: /
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Whether the server answers: ok, or loading (HTTP 503) while its engine loads'
+      tags:
+      - page
+  /internal_api/cancel:
+    post:
+      operationId: cancel
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cancelled'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Stops a request: the one named (the front door''s job, running or waiting), else the one running'
+      tags:
+      - page
+  /internal_api/files/{name}:
+    get:
+      operationId: file
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            image/png:
+              schema:
+                format: binary
+                type: string
+            video/mp4:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: A picture (or an upscaled clip) made here, by the name its answer's link ends in
+      tags:
+      - files
+  /internal_api/gpu:
+    get:
+      operationId: gpu
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Gpu'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The card: its name, memory, power and temperatures'
+      tags:
+      - page
+  /internal_api/history:
+    get:
+      operationId: history
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'What the server made since it started, newest first ({data: [...]}; files deleted since drop out)'
+      tags:
+      - page
+  /internal_api/images/remove-background:
+    post:
+      operationId: removeBackground
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageRemoveBackgroundReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CutOut'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A picture''s background removed (BiRefNet, IS-Net): the RGBA PNG and with mask the mask, linked or as base64'
+      tags:
+      - internal
+  /internal_api/images/upscale:
+    post:
+      operationId: upscale
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageUpscaleReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Upscaled'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A picture upscaled (Real-ESRGAN, waifu2x, SeedVR2): a link, or the PNG as base64'
+      tags:
+      - internal
+  /internal_api/images/vectorize:
+    post:
+      description: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png, its longer side render_size); the SVG so far is in /internal_api/progress while it is written. The public call is image.vectorize (or image.svg) on the front door'
+      operationId: vectorize
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageVectorizeReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Vectorized'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid,'
+      tags:
+      - internal
+      x-aliases:
+      - /internal_api/svg
+  /internal_api/info:
+    get:
+      operationId: info
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Info'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The model and what it takes: its defaults, samplers, LoRAs, options; an OCR model''s instructions, an upscaler''s variants'
+      tags:
+      - page
+  /internal_api/ocr:
+    post:
+      operationId: ocr
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageOcrReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reading'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Pages read (an OCR model): pictures or PDFs, the text as the model writes it; the text so far is in /internal_api/progress'
+      tags:
+      - internal
+  /internal_api/progress:
+    get:
+      operationId: progress
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'What the server is doing now (the page polls it): busy, and what it is making and how far it is'
+      tags:
+      - page
+  /internal_api/v1/chat/completions:
+    post:
+      description: 'OpenAI''s chat for a vectorizer (the front door''s /v1/chat/completions for such a model): the picture an image_url part of the last user message, the SVG the assistant''s content; stream for server-sent events'
+      operationId: chat
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+            text/event-stream:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'OpenAI''s chat for a vectorizer (the front door''s /v1/chat/completions for such a model): the picture an image_url'
+      tags:
+      - openai
+  /internal_api/v1/images/edits:
+    post:
+      operationId: edits
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageEditReq'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ImageEditReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pictures'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'An edit: pictures (up to 8) and the instructions, as OpenAI''s multipart form (image, image[] files) or JSON with images (base64 / data URLs)'
+      tags:
+      - openai
+  /internal_api/v1/images/generations:
+    post:
+      operationId: generations
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageGenerateReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pictures'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Pictures from a prompt (OpenAI''s images API, and ours: steps, seed, sampler, schedule, cfg, negative_prompt, loras, options); an init picture (image) makes it a plain img2img'
+      tags:
+      - openai
+  /internal_api/v1/models:
+    get:
+      operationId: models
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelList'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The model served, as OpenAI lists models
+      tags:
+      - openai
+  /internal_api/videos/depth:
+    post:
+      description: 'A clip made a depth control video (a depth model: Depth Anything V2) - every frame''s depth, the clip scaled by one range, near bright - written in this server''s output directory'
+      operationId: depthVideo
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VideoDepthBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DepthVideo'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A clip made a depth control video (a depth model: Depth Anything V2) - every frame''s depth, the clip scaled by one'
+      tags:
+      - internal
+  /internal_api/videos/upscale:
+    post:
+      operationId: upscaleVideo
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VideoUpscaleReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Upscaled'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A clip upscaled frame by frame (ffmpeg decodes and encodes, the audio copied): the MP4 linked, or as base64'
+      tags:
+      - internal
+components:
+  schemas:
+    CancelReq:
+      description: What a cancel takes
+      properties:
+        id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'that request only (the front door''s job), running or waiting; none: the one running'
+      type: object
+    Cancelled:
+      description: What a cancel did
+      properties:
+        cancelled:
+          description: a request running was told to stop
+          type: boolean
+        id:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - cancelled
+      type: object
+    ChatBody:
+      additionalProperties: true
+      description: 'A chat: OpenAI''s chat completions body (and /internal_api/chat''s: effort, thinking)'
+      properties:
+        chat_template_kwargs:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: 'llama.cpp''s: enable_thinking (false answers without thinking), reasoning_effort'
+        max_completion_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        max_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        messages:
+          description: '[{role, content}]: content a string or OpenAI''s parts (text, image_url); an assistant''s reasoning_content (/internal_api/chat: thinking) and tool_calls'
+          items:
+            type: object
+          type: array
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id (any: the one served)'
+        reasoning_effort:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'none, low, medium, high or max (/internal_api/chat: effort)'
+        stream:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'as server-sent events (default false; /internal_api/chat: true, as lines)'
+        temperature:
+          anyOf:
+          - type: number
+          - type: 'null'
+        think_budget:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: '0: no thinking - closed before it starts, as enable_thinking false; another number leaves the thinking as the effort says'
+          minimum: 0
+        tool_choice:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'none: no tools'
+        tools:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: OpenAI tool definitions
+        top_p:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - messages
+      type: object
+    CutOut:
+      description: A picture's background removed
+      properties:
+        created:
+          type: integer
+        data:
+          items:
+            $ref: '#/components/schemas/CutOutItem'
+          type: array
+        nextsycl:
+          $ref: '#/components/schemas/CutOutRun'
+      required:
+      - created
+      - data
+      - nextsycl
+      type: object
+    CutOutItem:
+      description: 'A picture with its background removed: the RGBA picture (and the mask) as links or bytes'
+      properties:
+        b64_json:
+          anyOf:
+          - type: string
+          - type: 'null'
+        height:
+          type: integer
+        mask_b64_json:
+          anyOf:
+          - type: string
+          - type: 'null'
+        mask_url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'with mask: true, the 8-bit grey PNG of the mask alone'
+        model:
+          description: the model that made it
+          type: string
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the RGBA PNG (its own colours, the mask as straight alpha): a link (response_format url) or base64'
+        width:
+          description: the picture's own size
+          type: integer
+      required:
+      - width
+      - height
+      - model
+      type: object
+    CutOutRun:
+      description: How a background removal went
+      properties:
+        seconds:
+          type: number
+      required:
+      - seconds
+      type: object
+    Defaults:
+      description: The engine's own defaults (a request's absent fields)
+      properties:
+        cfg:
+          type: number
+        height:
+          type: integer
+        sampler:
+          type: string
+        schedule:
+          type: string
+        shift:
+          type: number
+        steps:
+          type: integer
+        width:
+          type: integer
+      required:
+      - width
+      - height
+      - steps
+      - cfg
+      - sampler
+      - schedule
+      - shift
+      type: object
+    DepthVideo:
+      description: A depth control video made
+      properties:
+        frame_seconds:
+          description: the depth's seconds a frame (the network and the host's resizes; decoding and encoding apart)
+          type: number
+        frames:
+          description: frames written
+          type: integer
+        model:
+          type: string
+        name:
+          description: 'its name, and where it was written (this server''s output directory: the front door moves it beside the clips)'
+          type: string
+        path:
+          type: string
+        range:
+          description: the clip's depth range that became black to white
+          items:
+            type: number
+          type: array
+        seconds:
+          type: number
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - name
+      - path
+      - frames
+      - range
+      - seconds
+      - frame_seconds
+      - model
+      type: object
+    EngineOptionInfo:
+      description: An option of the engine's own (a request sends it in `options`)
+      properties:
+        help:
+          type: string
+        name:
+          type: string
+        value:
+          description: what its value looks like ("" a flag)
+          type: string
+      required:
+      - name
+      - value
+      - help
+      type: object
+    FileName:
+      description: A file a link names (`.../files/{name}`)
+      properties:
+        name:
+          description: the file's name as the answer's url has it
+          type: string
+      required:
+      - name
+      type: object
+    Gpu:
+      description: The card a model server runs on, as its page shows it
+      properties:
+        name:
+          type: string
+        power_w:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'watts now (none: the driver does not say)'
+        temp_pkg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: °C
+        temp_vram:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the memory's °C
+        vram_total_mb:
+          type: integer
+        vram_used_mb:
+          type: integer
+      required:
+      - name
+      - vram_used_mb
+      - vram_total_mb
+      type: object
+    Health:
+      description: Whether the server answers (and has its model loaded)
+      properties:
+        status:
+          description: ok, or loading (HTTP 503 then)
+          type: string
+      required:
+      - status
+      type: object
+    ImageEditReq:
+      additionalProperties: true
+      description: What image.edit takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        images:
+          description: 'up to 8, base64, data: URLs or upload:<name> (image.upload) - PNG, JPEG, WebP; each at most 40 MP, the request at most 256 MiB; each is resized as its model takes it: Qwen-Image 2.1 about 1 MP (2048 px on the long side is plenty); P-H3-Image keeps picture 1 within 4 to 8 MP (the canvas without a size) and the others within 1 to 8 MP'
+          items:
+            type: string
+          type: array
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        loras:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: 'LoRAs for this request (a registered LoRA''s id - system.models kind lora - or a file), each with its strength: Qwen-Image 2.1 runs them beside the loaded weights for this request only (no reload; each file read once and kept, a few-step LoRA''s sigmas applied); other models reload with them merged'
+          items:
+            oneOf:
+            - description: name:scale
+              type: string
+            - properties:
+                name:
+                  type: string
+                scale:
+                  default: 1
+                  type: number
+              required:
+              - name
+              type: object
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id; none: the loaded one, else the first enabled'
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        prompt:
+          description: the instructions
+          type: string
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
+          maxLength: 200
+        reference:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true (default): the pictures condition the model as an edit''s references (its vision tower reads them) as well as being where strength starts; false: a plain img2img - the denoise starts from the first picture and the prompt alone guides it, comparable with other tools'' img2img (needs strength below 1)'
+        response_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: url (default) or b64_json
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        size:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'default: the model''s - Qwen-Image 2.1 the last picture''s aspect at its area; P-H3-Image picture 1''s size within 4 to 8 MP (sides multiples of 32)'
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        strength:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 1
+          description: 'how far from the first picture: 1 (default) makes a new picture guided by it; below 1 starts from the first picture, encoded and noised to the level strength reaches: the run is the last steps of a round(steps / strength)-step schedule, exactly ComfyUI''s KSampler denoise (a few-step model such as turbo starts at strength itself, then takes its own levels below it). With reference true the picture also conditions the model, which holds it closer than a plain img2img at the same number: measured on Qwen-Image 2.1, 0.9 keeps the framing, face, hair and clothes and still makes the change asked; 0.75 and below give back nearly the same picture. With reference false it behaves as other tools'' img2img. The first picture is resized to the output''s size'
+          maximum: 1
+          minimum: 0.05
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
+      required:
+      - images
+      - prompt
+      type: object
+    ImageGenerateReq:
+      additionalProperties: true
+      description: What image.generate takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        cfg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: true guidance (needs negative_prompt)
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        image:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'an init picture (base64, a data: URL, or upload:<name> from image.upload; at most 40 MP): a plain img2img - the denoise starts from it at strength and the prompt guides it (it is no reference: for an edit that reads the picture use image.edit). Needs strength below 1'
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        loras:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: 'LoRAs for this request (a registered LoRA''s id - system.models kind lora - or a file), each with its strength: Qwen-Image 2.1 runs them beside the loaded weights for this request only (no reload; each file read once and kept, a few-step LoRA''s sigmas applied); other models reload with them merged'
+          items:
+            oneOf:
+            - description: name:scale
+              type: string
+            - properties:
+                name:
+                  type: string
+                scale:
+                  default: 1
+                  type: number
+              required:
+              - name
+              type: object
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id; none: the loaded one, else the first enabled'
+        n:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: pictures
+        negative_prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        prompt:
+          type: string
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
+          maxLength: 200
+        response_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: url (default) or b64_json
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        sampler:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: ComfyUI's names (euler, euler_ancestral, dpmpp_2m ...)
+        schedule:
+          anyOf:
+          - type: string
+          - type: 'null'
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        size:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'WxH, e.g. 1024x1024, both multiples of 16 (default: the model''s, or the init picture''s aspect)'
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'image.info''s steps: a few-step model (turbo) runs only its own count (6)'
+        strength:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'with image: how far from it (ComfyUI''s denoise: the last steps of a round(steps / strength)-step schedule); 0.3-0.6 is the usual img2img range'
+          maximum: 1
+          minimum: 0.05
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
+      required:
+      - prompt
+      type: object
+    ImageOcrReq:
+      additionalProperties: true
+      description: What image.ocr takes.
+      properties:
+        columns:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: find blocks set side by side (a gutter between) and read each on its own (default true)
+        each_page:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'several pages: each read on its own with its tiles (default true); false: the model''s one-pass multi-page reading'
+        figures:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: read the text inside the pictures the model marks (a second pass each; default true)
+        images:
+          description: 'the pages, base64, data: URLs or upload:<name> (image.upload), in order: pictures, or PDFs (split into their pages, 150 dpi)'
+          items:
+            type: string
+          type: array
+        max_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: default 8192
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'an OCR model''s id (default: the first enabled)'
+        ngram:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'no n-gram of this many tokens repeated (35; 0: off)'
+        prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: '"document parsing." (default), "Free OCR.", "<|grounding|>Convert the document to markdown.", "Parse the figure."; several pages: each page under it, or (each_page false) the model''s "Multi page parsing."; a <PAGE> mark before each page'
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        temperature:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: '0 (default): greedy'
+        tiles:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'one page: read its 640-pixel tiles too (default true)'
+      required:
+      - images
+      type: object
+    ImageRemoveBackgroundReq:
+      additionalProperties: true
+      description: What image.remove_background takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        image:
+          description: 'the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload)'
+          type: string
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        mask:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'true: the mask on its own too (an 8-bit grey PNG: mask_b64_json or mask_url)'
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id (birefnet, isnet-general-use); none: the loaded one, else the first enabled'
+        post_process_mask:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'rembg''s post_process_mask: an opening (3 x 3 ellipse), a 5 x 5 Gaussian (sigma 2) and a threshold at 127 - a hard 0 / 255 mask (what the platform asked rembg for); either model'
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: idempotent submit (as image.generate)
+          maxLength: 200
+        response_format:
+          anyOf:
+          - $ref: '#/components/schemas/ResponseFormat'
+          - type: 'null'
+          description: 'b64_json (default): the PNGs as base64; url: the server keeps them and links them'
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends; false: answer at once with the job'
+      required:
+      - image
+      type: object
+    ImageUpscaleReq:
+      additionalProperties: true
+      description: What image.upscale takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        image:
+          description: 'the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload)'
+          type: string
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id; none: the loaded one, else the first enabled'
+        noise:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'waifu2x''s denoise level (-1: none)'
+          maximum: 3
+          minimum: -1
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: idempotent submit (as image.generate)
+          maxLength: 200
+        response_format:
+          anyOf:
+          - $ref: '#/components/schemas/ResponseFormat'
+          - type: 'null'
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        scale:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'the factor: Real-ESRGAN 2, 3 (animevideov3) or 4; waifu2x 1 (denoise only), 2, 4 ... 32 (its 2x model again each time)'
+        tile:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'the tile''s side in input pixels (Real-ESRGAN 200, waifu2x 400 by default: as the ncnn programs)'
+          minimum: 32
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        variant:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the upscaler''s model (image.info''s upscale list): realesrgan-x4plus (default at 4x), realesr-animevideov3 (default at 2x / 3x), ..., models-cunet (waifu2x''s default)'
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends; false: answer at once with the job'
+      required:
+      - image
+      type: object
+    ImageVectorizeReq:
+      additionalProperties: true
+      description: What image.vectorize takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        beams:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 2
+          maximum: 8
+          minimum: 1
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        image:
+          description: 'the picture: PNG, JPEG or WebP as base64, a data: URL or upload:<name> (image.upload)'
+          type: string
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: names the job for image.status and image.cancel
+          maxLength: 120
+        max_length:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'the sequence at most as the model counts it (the picture''s 257 rows and the prompt first: 5000 leaves 4741 tokens of SVG; the cap is 8192, StarCoder''s positions). None: derived from the picture - 4096 for a flat logo, up to 8192 for a busy one. When the limit stops the model the answer''s SVG is closed and `truncated` is true'
+          maximum: 8192
+          minimum: 260
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id; none: the loaded one, else the first enabled'
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: idempotent submit (as image.generate)
+          maxLength: 200
+        repetition_penalty:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 1.0
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        sample:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: the likeliest tokens (beam search, or greedy with beams 1)'
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        temperature:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 1.0
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        top_p:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 0.9
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends; false: answer at once with the job'
+      required:
+      - image
+      type: object
+    Info:
+      description: The model and what it takes; while it loads, the model and `loading` only (and the load and idle stamps)
+      properties:
+        arch:
+          anyOf:
+          - type: string
+          - type: 'null'
+        defaults:
+          anyOf:
+          - $ref: '#/components/schemas/Defaults'
+          - type: 'null'
+        edits:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: it takes pictures (edits)
+        grid:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: the grid the picture's sides are multiples of
+        guidance:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'it takes guidance: cfg above 1 and a negative prompt'
+        idle_exit_s:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'it ends after this many idle seconds (--idle-exit; null: never), idle since (Unix seconds)'
+        idle_since:
+          anyOf:
+          - type: number
+          - type: 'null'
+        loaded_at:
+          description: when its model finished loading (Unix seconds)
+          type: number
+        loading:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+        loras:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/LoraInfo'
+            type: array
+          - type: 'null'
+        max_pages:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: the most pages a reading takes
+        max_pictures:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: the most pictures an edit takes
+        model:
+          type: string
+        options:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/EngineOptionInfo'
+            type: array
+          - type: 'null'
+          description: the engine's own per-request options (sent as `options`)
+        prompts:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/OcrPromptInfo'
+            type: array
+          - type: 'null'
+          description: an OCR model's instructions
+        reads:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'it reads pictures (an OCR model: the OCR page)'
+        remove_background:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: it removes backgrounds (a remover)
+        samplers:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+        saves:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'it keeps what it makes (an output directory: links, the history)'
+        schedules:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+        shift:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: the schedule's shift can be set
+        sizes:
+          anyOf:
+          - $ref: '#/components/schemas/SizesInfo'
+          - type: 'null'
+          description: 'the aspect ratios and pixel budgets it offers for a size (null: any size on its grid)'
+        transparent:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: '"transparent" gives an alpha channel'
+        upscale:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/UpscaleInfo'
+            type: array
+          - type: 'null'
+          description: 'an upscaler''s variants (empty: it draws)'
+        vectorize:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: it writes pictures as SVG (a vectorizer)
+        wfe:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: it serves its page
+      required:
+      - model
+      - loaded_at
+      type: object
+    LoraInfo:
+      description: A LoRA registered for the model
+      properties:
+        id:
+          type: string
+        loaded:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'the scale it is merged at now; null: not loaded'
+        title:
+          type: string
+      required:
+      - id
+      - title
+      type: object
+    ModelEntry:
+      description: A model in OpenAI's list
+      properties:
+        created:
+          type: integer
+        id:
+          type: string
+        object:
+          description: model
+          type: string
+        owned_by:
+          type: string
+      required:
+      - id
+      - object
+      - owned_by
+      - created
+      type: object
+    ModelList:
+      description: 'OpenAI''s list of models: the one this server serves'
+      properties:
+        data:
+          items:
+            $ref: '#/components/schemas/ModelEntry'
+          type: array
+        object:
+          description: list
+          type: string
+      required:
+      - object
+      - data
+      type: object
+    OcrPromptInfo:
+      description: An instruction an OCR model is trained on
+      properties:
+        id:
+          type: string
+        prompt:
+          type: string
+        title:
+          description: what it reads
+          type: string
+      required:
+      - id
+      - prompt
+      - title
+      type: object
+    PictureMade:
+      description: 'A picture made: its link (response_format url) or its PNG (b64_json)'
+      properties:
+        b64_json:
+          anyOf:
+          - type: string
+          - type: 'null'
+        height:
+          type: integer
+        revised_prompt:
+          type: string
+        seed:
+          type: integer
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+        width:
+          type: integer
+      required:
+      - revised_prompt
+      - seed
+      - width
+      - height
+      type: object
+    Pictures:
+      description: OpenAI's images answer, with how they were made (`nextsycl`)
+      properties:
+        created:
+          type: integer
+        data:
+          items:
+            $ref: '#/components/schemas/PictureMade'
+          type: array
+        nextsycl:
+          $ref: '#/components/schemas/PicturesRun'
+      required:
+      - created
+      - data
+      - nextsycl
+      type: object
+    PicturesRun:
+      description: How pictures were made
+      properties:
+        loras:
+          description: name:scale, as merged
+          items:
+            type: string
+          type: array
+        seconds:
+          type: number
+        seed:
+          description: the first picture's; the n-th is seed + n
+          type: integer
+        steps:
+          type: integer
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the card's energy, watt-hours
+      required:
+      - seconds
+      - steps
+      - seed
+      - loras
+      type: object
+    Reading:
+      description: 'A reading (OCR): the text and how it went'
+      properties:
+        created:
+          type: integer
+        model:
+          type: string
+        pages:
+          type: integer
+        prompt:
+          type: string
+        prompt_seconds:
+          type: number
+        prompt_tokens:
+          type: integer
+        read_tok_s:
+          type: number
+        seconds:
+          type: number
+        text:
+          description: 'as the model wrote it (its layout markup kept; several pages: a <PAGE> mark before each)'
+          type: string
+        tok_s:
+          type: number
+        tokens:
+          type: integer
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+        write_seconds:
+          type: number
+      required:
+      - created
+      - model
+      - text
+      - prompt
+      - pages
+      - tokens
+      - prompt_tokens
+      - prompt_seconds
+      - read_tok_s
+      - write_seconds
+      - tok_s
+      - seconds
+      type: object
+    ResponseFormat:
+      description: 'How a picture comes back: a URL, or the bytes as base64 (OpenAI''s names): url | b64_json'
+      enum:
+      - url
+      - b64_json
+      type: string
+    SizesInfo:
+      description: 'The sizes an engine offers: aspect ratios ("W:H") and pixel budgets'
+      properties:
+        pixels:
+          items:
+            type: integer
+          type: array
+        ratios:
+          items:
+            type: string
+          type: array
+      required:
+      - ratios
+      - pixels
+      type: object
+    Svg:
+      description: An SVG written
+      properties:
+        closed:
+          description: it is complete and parses
+          type: boolean
+        max_length:
+          description: the sequence length it was held to
+          type: integer
+        parse_error:
+          anyOf:
+          - type: string
+          - type: 'null'
+        png:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'render: true - the SVG drawn here: a PNG (base64), its size; or why it could not be drawn'
+        png_height:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        png_width:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        render_error:
+          anyOf:
+          - type: string
+          - type: 'null'
+        repaired:
+          description: the engine changed the model's text (cut, closed, a namespace added)
+          type: boolean
+        svg:
+          description: 'the SVG: complete (a model the limit stopped short has what it wrote cut back and closed)'
+          type: string
+        tokens:
+          type: integer
+        truncated:
+          description: the length limit stopped the model before </svg>
+          type: boolean
+        valid:
+          description: the SVG parses as XML (checked here), else the parser's reason
+          type: boolean
+      required:
+      - svg
+      - closed
+      - truncated
+      - repaired
+      - tokens
+      - max_length
+      - valid
+      type: object
+    UpscaleInfo:
+      description: A variant an upscaler offers
+      properties:
+        about:
+          type: string
+        noise:
+          description: 'the denoise levels it takes (empty: none)'
+          items:
+            type: integer
+          type: array
+        scales:
+          items:
+            type: integer
+          type: array
+        variant:
+          type: string
+      required:
+      - variant
+      - about
+      - scales
+      - noise
+      type: object
+    UpscaleRun:
+      description: How an upscale went
+      properties:
+        fps_done:
+          anyOf:
+          - type: number
+          - type: 'null'
+        frames:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'a clip: its frames and frames a second made'
+        seconds:
+          type: number
+        tile:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        tiles:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'a picture: its tiles and their side'
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - seconds
+      type: object
+    Upscaled:
+      description: A picture or a clip upscaled
+      properties:
+        created:
+          type: integer
+        data:
+          items:
+            $ref: '#/components/schemas/UpscaledItem'
+          type: array
+        nextsycl:
+          $ref: '#/components/schemas/UpscaleRun'
+      required:
+      - created
+      - data
+      - nextsycl
+      type: object
+    UpscaledItem:
+      description: 'A picture or a clip upscaled: its link or its bytes (b64_json)'
+      properties:
+        b64_json:
+          anyOf:
+          - type: string
+          - type: 'null'
+        fps:
+          anyOf:
+          - type: string
+          - type: 'null'
+        frames:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'a clip: its frames, frame rate (as ffprobe gives it, 24/1) and file name'
+        height:
+          type: integer
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+        noise:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        scale:
+          description: the factor made
+          type: integer
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+        variant:
+          type: string
+        width:
+          type: integer
+      required:
+      - width
+      - height
+      - variant
+      - scale
+      type: object
+    VectorizeRun:
+      description: How an SVG was written
+      properties:
+        pp_tok_s:
+          description: prompt tokens (the picture's and the prompt's) read a second
+          type: number
+        prompt_seconds:
+          type: number
+        prompt_tokens:
+          type: integer
+        seconds:
+          type: number
+        tok_s:
+          type: number
+        tokens:
+          type: integer
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - seconds
+      - prompt_seconds
+      - prompt_tokens
+      - tokens
+      - tok_s
+      - pp_tok_s
+      type: object
+    Vectorized:
+      description: A picture written as SVG
+      properties:
+        created:
+          type: integer
+        data:
+          items:
+            $ref: '#/components/schemas/Svg'
+          type: array
+        model:
+          type: string
+        nextsycl:
+          $ref: '#/components/schemas/VectorizeRun'
+      required:
+      - created
+      - model
+      - data
+      - nextsycl
+      type: object
+    VideoDepthBody:
+      description: 'What /internal_api/videos/depth takes: a clip on this machine and the depth control video to make of it (the front door''s video.control with control depth sends it)'
+      properties:
+        frames:
+          description: frames at 24 fps; a shorter source holds its last frame
+          type: integer
+        height:
+          type: integer
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'this server''s model (another: 404)'
+        name:
+          description: 'the control video''s name: ref_<unix>_<stem>-depth.mp4'
+          type: string
+        path:
+          description: 'the source clip: a path on this machine (a file of the clips directory)'
+          type: string
+        request_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the front door's job id (POST /internal_api/cancel {id} stops it)
+        start_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 0
+          description: seconds into the source
+          minimum: 0
+        width:
+          description: 'the canvas: the source scaled to cover it and cut in the middle'
+          type: integer
+      required:
+      - path
+      - name
+      - width
+      - height
+      - frames
+      type: object
+    VideoUpscaleReq:
+      additionalProperties: true
+      description: What video.upscale takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        crf:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 16
+          description: 'the H.264 encode''s quality (lower: better, bigger)'
+          maximum: 40
+          minimum: 0
+        file:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: or a clip made here (a video.generate clip's name, h3_..., with or without .mp4)
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: names the job for image.status and image.cancel
+          maxLength: 120
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id; none: the loaded one, else the first enabled'
+        noise:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: as image.upscale
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: idempotent submit (as image.generate)
+          maxLength: 200
+        response_format:
+          anyOf:
+          - $ref: '#/components/schemas/ResponseFormat'
+          - type: 'null'
+          description: 'url (default): the server keeps the MP4 and links it'
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        scale:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: as image.upscale
+        tile:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: as image.upscale
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        variant:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'as image.upscale (realesr-animevideov3: trained on video frames)'
+        video:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the clip: MP4 / WebM / MOV ... as base64 or a data: URL'
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends; false: answer at once with the job'
+      type: object

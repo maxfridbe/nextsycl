@@ -71,6 +71,8 @@ use serde_json::{json, Value};
 
 use nextsycl_llm::sampling::{sample, Rng};
 
+pub mod routes;
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 pub struct Server {

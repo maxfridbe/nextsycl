@@ -1,33 +1,23 @@
-/** The only module that talks to the server. */
+/** The only module that talks to the server: its routes' typed client (src/gen/routes.ts). */
+import { routes } from "./gen/routes.js";
+import type { ImageVectorizeReq, Vectorized } from "./gen/routes.js";
 import type { Gpu, Info, Progress } from "./types.js";
 
-async function getJSON<T>(path: string): Promise<T> {
-  const r = await fetch(path);
-  if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-  return (await r.json()) as T;
-}
+/** What a drawing answers (the route's type) */
+export type SvgAnswer = Vectorized;
 
-export interface SvgAnswer {
-  data: { svg: string; closed: boolean; truncated: boolean; repaired: boolean; tokens: number; valid: boolean; parse_error: string | null }[];
-  nextsycl: { seconds: number; prompt_seconds: number; prompt_tokens: number; tokens: number; tok_s: number; pp_tok_s: number; wh: number | null };
-  error?: { message: string };
-}
+const r = routes();
 
 export const api = {
-  info: () => getJSON<Info>("internal_api/info"),
-  progress: () => getJSON<Progress>("internal_api/progress"),
-  gpu: () => getJSON<Gpu>("internal_api/gpu"),
+  info: (): Promise<Info> => r.info() as unknown as Promise<Info>,
+  progress: (): Promise<Progress> => r.progress(),
+  gpu: (): Promise<Gpu> => r.gpu() as unknown as Promise<Gpu>,
 
   /** A drawing: the picture as a data URL; an error carries the server's message. */
-  async svg(body: Record<string, unknown>): Promise<SvgAnswer> {
-    const r = await fetch("internal_api/svg", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const j = (await r.json()) as SvgAnswer;
-    if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
-    return j;
-  },
+  svg: (body: Record<string, unknown>): Promise<SvgAnswer> => r.vectorize(body as unknown as ImageVectorizeReq),
 
   /** Stop the drawing running (the image server's cancel: the page's own stop) */
   async cancel(): Promise<void> {
-    await fetch("internal_api/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+    await r.cancel({});
   },
 };

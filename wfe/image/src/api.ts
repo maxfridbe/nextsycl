@@ -1,28 +1,21 @@
-/** The only module that talks to the server. */
+/** The only module that talks to the server: its routes' typed client (src/gen/routes.ts), and the front door's
+ *  Describe calls. */
+import { routes } from "./gen/routes.js";
+import type { ImageEditReq, ImageGenerateReq } from "./gen/routes.js";
 import type { DescribeJob, Describers, GenAnswer, Gpu, Info, Picture, Progress } from "./types.js";
 
-async function getJSON<T>(path: string): Promise<T> {
-  const r = await fetch(path);
-  if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-  return (await r.json()) as T;
-}
+const r = routes();
 
 export const api = {
-  info: () => getJSON<Info>("internal_api/info"),
-  progress: () => getJSON<Progress>("internal_api/progress"),
-  gpu: () => getJSON<Gpu>("internal_api/gpu"),
-  history: async () => (await getJSON<{ data: Picture[] }>("internal_api/history")).data.map((p) => ({ ...p, url: here(p.url) })),
+  info: (): Promise<Info> => r.info() as unknown as Promise<Info>,
+  progress: (): Promise<Progress> => r.progress(),
+  gpu: (): Promise<Gpu> => r.gpu() as unknown as Promise<Gpu>,
+  history: async (): Promise<Picture[]> => ((await r.history()) as { data: Picture[] }).data.map((p) => ({ ...p, url: here(p.url) })),
 
   /** OpenAI's images endpoint (an edit: the edits one, its pictures as data URLs), with our fields; an error carries
    *  the server's message. */
   async generate(body: Record<string, unknown>, edit = false): Promise<GenAnswer> {
-    const r = await fetch(edit ? "internal_api/v1/images/edits" : "internal_api/v1/images/generations", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const j = (await r.json()) as GenAnswer & { error?: { message: string } };
-    if (!r.ok) throw new Error(j.error?.message ?? `HTTP ${r.status}`);
+    const j = (edit ? await r.edits(body as unknown as ImageEditReq) : await r.generations(body as unknown as ImageGenerateReq)) as unknown as GenAnswer;
     return { ...j, data: (j.data ?? []).map((d) => (d.url ? { ...d, url: here(d.url) } : d)) };
   },
 
