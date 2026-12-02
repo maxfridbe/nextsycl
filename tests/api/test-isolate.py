@@ -11,10 +11,17 @@ system.files.get. Checked, for each model and look-ahead asked (--models; a real
 - **aligned**: voice + background = the recording, to float32 rounding (at most 1e-5 anywhere);
 - **separated**: the voice's SI-SDR against the clean voice beats the recording's own by at least --min-gain dB, and
   the background's SI-SDR against the music beats the recording's against the music by as much;
-- **levels**: the voice's RMS within 3 dB of the clean voice's (nothing normalized).
+- **levels**: the voice's RMS within 3 dB of the clean voice's (nothing normalized);
+- **rate** (--rate HZ): the answer resampled to that rate - each file at it, its length the recording's at that rate (one
+  sample either way); aligned and separated are then measured on the recording and the clean voice resampled here
+  (linearly), so their bounds are looser (sum within 1e-2, gains --min-gain less 1 dB);
+- **response_format** (--format wav): the voice's WAV comes inline (the door: data[0].b64_json beside the links; an
+  audio server: the WAV itself) and is the same file the link serves;
+- **refused**: a look-ahead other than 0, 20 or 40 ms (lookahead_ms 10) is refused before any work.
 
     tests/api/test-isolate.py                                    # :8000, the speech model makes the voice
     tests/api/test-isolate.py --voice clean.wav --models voice-isolator-realtime --lookahead 0,20,40
+    tests/api/test-isolate.py --rate 16000 --format wav          # the answer at 16 kHz, the voice inline too
     tests/api/test-isolate.py --api server --url http://127.0.0.1:18087 --voice clean.wav   # an audio server directly
 
 Needs Python 3.9+ (no packages). Writes into --out: the mixture, each answer's voice and background, report.json.
@@ -73,6 +80,19 @@ def float_wav(samples, rate):
     fact = struct.pack("<I", len(samples))
     body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"fact" + struct.pack("<I", 4) + fact + b"data" + struct.pack("<I", len(data)) + data
     return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def resample(x, rate, to):
+    """Linear resampling (what the checks at another rate compare against: a reference, not the isolator's own)"""
+    n = round(len(x) * to / rate)
+    out = []
+    for i in range(n):
+        p = i * rate / to
+        k = int(p)
+        f = p - k
+        a, b = x[min(k, len(x) - 1)], x[min(k + 1, len(x) - 1)]
+        out.append(a * (1 - f) + b * f)
+    return out
 
 
 # ------------------------------------------------------------------ signals
@@ -147,12 +167,24 @@ class Door:
         return v["result"]
 
     def isolate(self, body):
+        """The answer's JSON; an audio server asked for wav answers the voice's WAV itself: (None, its bytes)"""
         if self.api == "server":
-            v = json.loads(self.post("/internal_api/audio/isolate", body, 3600))
+            raw = self.post("/internal_api/audio/isolate", body, 3600)
+            if raw[:4] == b"RIFF":
+                return None, raw
+            v = json.loads(raw)
             if "error" in v:
                 raise RuntimeError(f"isolate: {v['error'].get('message')}")
-            return v
-        return self.rpc("audio.isolate", body)
+            return v, None
+        return self.rpc("audio.isolate", body), None
+
+    def refused(self, body):
+        """Whether the call is refused (the door: ok false; an audio server: an error body), and its words"""
+        if self.api == "server":
+            v = json.loads(self.post("/internal_api/audio/isolate", body, 600))
+            return "error" in v, str(v.get("error"))
+        v = json.loads(self.post("/rpc/audio.isolate", body, 600))
+        return not v.get("ok"), str(v.get("error"))
 
     def file(self, url):
         """A file an answer linked: system.files.get through the door (in chunks), the server's own route directly"""
@@ -184,6 +216,8 @@ def main():
     ap.add_argument("--lookahead", default="", help="a realtime model's look-aheads to run, ms (e.g. 0,20,40; default: its own)")
     ap.add_argument("--snr", type=float, default=0.0, help="the voice's level over the music, dB")
     ap.add_argument("--min-gain", type=float, default=6.0, help="dB the voice (and the background) must gain over the recording")
+    ap.add_argument("--rate", type=int, default=0, help="the answer's rate, Hz (audio.isolate's rate; default: the recording's)")
+    ap.add_argument("--format", default="url", choices=("url", "wav"), help="audio.isolate's response_format")
     ap.add_argument("--out", default="isolate-out")
     args = ap.parse_args()
     out = Path(args.out)
@@ -221,18 +255,49 @@ def main():
         for la in las:
             runs.append((model, la))
     report, failed = [], False
+    # a look-ahead other than 0, 20 or 40 ms: refused before any work
+    bad = {"audio": audio, "lookahead_ms": 10}
+    if args.api == "door":
+        bad["model"] = runs[0][0] if runs else "voice-isolator"
+    no, words = door.refused(bad)
+    print(f"lookahead_ms 10: {'refused' if no else 'TAKEN'} ({words[:120]})")
+    if not no:
+        failed = True
+    out_rate = args.rate or rate
+    want_len = round(len(mix) * out_rate / rate)
+    # what the answer is measured against: the recording and the clean voice at the answer's rate (resampled here)
+    ref_mix, ref_clean, ref_noise = (mix, clean, noise) if out_rate == rate else (resample(mix, rate, out_rate), resample(clean, rate, out_rate), resample(noise, rate, out_rate))
+    sum_tol, gain = (1e-5, args.min_gain) if out_rate == rate else (1e-2, args.min_gain - 1.0)
     for model, la in runs:
         body = {"audio": audio}
         if args.api == "door":
             body["model"] = model
         if la is not None:
             body["lookahead_ms"] = la
+        if args.rate:
+            body["rate"] = args.rate
+        if args.format != "url":
+            body["response_format"] = args.format
         t0 = time.time()
-        r = door.isolate(body)
+        r, inline = door.isolate(body)
         wall = time.time() - t0
-        files = {d["role"]: d for d in r["data"]}
-        tag = f"{model}" + (f"-la{la}" if la is not None else "")
+        tag = f"{model}" + (f"-la{la}" if la is not None else "") + (f"-{args.rate}" if args.rate else "")
         checks = {}
+        if r is None:
+            # an audio server's wav: the voice alone, nothing kept to compare with
+            (out / f"{tag}-voice.wav").write_bytes(inline)
+            r_rate, v = read_wav(inline)
+            checks["the WAV answered is the voice at the rate asked for and the recording's length"] = r_rate == out_rate and abs(len(v) - want_len) <= 1
+            level = 20 * math.log10(rms(v) / max(rms(ref_clean), 1e-12))
+            checks["the voice's level within 3 dB of the clean voice's"] = abs(level) <= 3.0
+            ok = all(checks.values())
+            failed |= not ok
+            print(f"{tag}: the voice's WAV inline, level {level:+.2f} dB ({wall:.2f} s the call)")
+            for k, c in checks.items():
+                print(f"  {'ok  ' if c else 'FAIL'} {k}")
+            report.append({"model": model, "lookahead_ms": la, "rate": out_rate, "level_db": level, "checks": checks, "ok": ok})
+            continue
+        files = {d["role"]: d for d in r["data"]}
         got = {}
         for role in ("voice", "background"):
             b = door.file(files[role]["url"])
@@ -240,15 +305,18 @@ def main():
             fmt = struct.unpack("<HH", b[20:24])
             r_rate, v = read_wav(b)
             got[role] = v
-            checks[f"{role} is a mono float WAV at the recording's rate and length"] = (fmt == (3, 1) and r_rate == rate and len(v) == len(mix))
+            checks[f"{role} is a mono float WAV at {out_rate} Hz and the recording's length"] = (fmt == (3, 1) and r_rate == out_rate and abs(len(v) - want_len) <= 1)
+            if role == "voice" and args.format == "wav":
+                checks["the voice's WAV inline (b64_json) is the file its link serves"] = base64.b64decode(files[role].get("b64_json") or "") == b
+        checks["the answer says the rate of its files"] = r.get("nextsycl", {}).get("rate") == out_rate
         v, bg = got["voice"], got["background"]
-        n = min(len(v), len(bg), len(mix))
-        worst = max(abs(v[k] + bg[k] - mix[k]) for k in range(n))
-        checks["voice + background = the recording (<= 1e-5)"] = worst <= 1e-5
-        sv, sb = si_sdr(v, clean), si_sdr(bg, noise)
-        checks[f"the voice gains >= {args.min_gain} dB SI-SDR"] = sv - si_sdr(mix, clean) >= args.min_gain
-        checks[f"the background gains >= {args.min_gain} dB SI-SDR"] = sb - si_sdr(mix, noise) >= args.min_gain
-        level = 20 * math.log10(rms(v) / max(rms(clean), 1e-12))
+        n = min(len(v), len(bg), len(ref_mix))
+        worst = max(abs(v[k] + bg[k] - ref_mix[k]) for k in range(n))
+        checks[f"voice + background = the recording (<= {sum_tol:g})"] = worst <= sum_tol
+        sv, sb = si_sdr(v[:n], ref_clean[:n]), si_sdr(bg[:n], ref_noise[:n])
+        checks[f"the voice gains >= {gain} dB SI-SDR"] = sv - si_sdr(ref_mix[:n], ref_clean[:n]) >= gain
+        checks[f"the background gains >= {gain} dB SI-SDR"] = sb - si_sdr(ref_mix[:n], ref_noise[:n]) >= gain
+        level = 20 * math.log10(rms(v) / max(rms(ref_clean), 1e-12))
         checks["the voice's level within 3 dB of the clean voice's"] = abs(level) <= 3.0
         ok = all(checks.values())
         failed |= not ok
@@ -257,7 +325,7 @@ def main():
               f"took {n_.get('took', 0):.2f} s ({wall:.2f} s the call) for {len(mix) / rate:.2f} s, look-ahead {n_.get('lookahead_ms')}")
         for k, c in checks.items():
             print(f"  {'ok  ' if c else 'FAIL'} {k}")
-        report.append({"model": model, "lookahead_ms": la, "voice_si_sdr": sv, "background_si_sdr": sb, "level_db": level, "sum_error": worst,
+        report.append({"model": model, "lookahead_ms": la, "rate": out_rate, "voice_si_sdr": sv, "background_si_sdr": sb, "level_db": level, "sum_error": worst,
                        "took": n_.get("took"), "checks": checks, "ok": ok})
     (out / "report.json").write_text(json.dumps({"rate": rate, "seconds": len(mix) / rate, "snr": args.snr, "runs": report}, indent=2))
     sys.exit(1 if failed else 0)

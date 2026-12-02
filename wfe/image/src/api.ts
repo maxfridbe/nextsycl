@@ -1,7 +1,7 @@
 /** The only module that talks to the server: its routes' typed client (src/gen/routes.ts), and the front door's
  *  Describe calls. */
 import { routes } from "./gen/routes.js";
-import type { ImageEditReq, ImageGenerateReq } from "./gen/routes.js";
+import type { ImageEditsBody, ImageGenerationsBody } from "./gen/routes.js";
 import type { DescribeJob, Describers, GenAnswer, Gpu, Info, Picture, Progress } from "./types.js";
 
 const r = routes();
@@ -15,7 +15,7 @@ export const api = {
   /** OpenAI's images endpoint (an edit: the edits one, its pictures as data URLs), with our fields; an error carries
    *  the server's message. */
   async generate(body: Record<string, unknown>, edit = false): Promise<GenAnswer> {
-    const j = (edit ? await r.edits(body as unknown as ImageEditReq) : await r.generations(body as unknown as ImageGenerateReq)) as unknown as GenAnswer;
+    const j = (edit ? await r.edits(body as unknown as ImageEditsBody) : await r.generations(body as unknown as ImageGenerationsBody)) as unknown as GenAnswer;
     return { ...j, data: (j.data ?? []).map((d) => (d.url ? { ...d, url: here(d.url) } : d)) };
   },
 

@@ -42,6 +42,7 @@ mod timing;
 mod transcribe;
 mod unload;
 pub mod registry;
+mod routes;
 
 /// What the #[rpc] methods make (methods.rs, rpcgen), as (path under the repo, content): the typed client of the
 /// front door's methods for the wfe pages. `nextsycl gen-api` writes them; a test fails when the committed ones
@@ -75,6 +76,8 @@ pub fn route_tables() -> Vec<(&'static str, &'static str, Vec<rpcgen::RouteInfo>
         ("video", "nextsycl video studio (nextsycl video serve)", crate::video::studio::routes::infos(), vec!["wfe/video/src/gen/routes.ts"]),
         // the daemon's (its Unix socket; the studio and the front door call it): a document, no page
         ("video-engine", "nextsycl video daemon (nextsycl video start: /internal_api/engine/... on its socket)", crate::video::daemon::route_infos(), vec![]),
+        ("home", "nextsycl's front door: its page's API and documents (nextsycl serve)", routes::infos(), vec!["wfe/home/src/gen/routes.ts"]),
+        ("v1", "nextsycl's front door: the OpenAI-compatible routes and the files (Authorization: Bearer <token>)", api::openai::infos(), vec![]),
     ]
 }
 
@@ -586,40 +589,15 @@ impl Home {
             return self.open(&mut s, &req, rest);
         }
         match (req.method.as_str(), p) {
-            ("GET", "/") | ("GET", "/index.html") => self.page(&mut s),
-            ("GET", p) if p.starts_with("/ui/") || p.starts_with("/static/") => self.asset(&mut s, p),
-            ("GET", "/health") => http::respond(&mut s, 200, &json!({"status": "ok"})),
-            // the HTTPS port's self-signed certificate, to trust once (both ports)
-            ("GET", "/cert.pem") => crate::tls::respond_cert(&mut s, self.tls.get().map(|t| &**t)),
-            // for the video daemon, which has no token: read-only and from this box only
-            ("GET", "/internal_api/chat/held") => {
-                if !s.same_box() {
-                    return http::respond(&mut s, 404, &err("not found".to_string()));
-                }
-                http::respond(&mut s, 200, &self.chat_held_answer())
-            }
-            // likewise: the cards a pin or hold has taken, for a clip that names no card
-            ("GET", "/internal_api/video/blocked") => {
-                if !s.same_box() {
-                    return http::respond(&mut s, 404, &err("not found".to_string()));
-                }
-                http::respond(&mut s, 200, &self.video_blocked())
-            }
-            ("GET", "/openapi.yml") => {
-                let spec = self.openapi(&req, false);
-                http::respond_bytes(&mut s, 200, "application/yaml; charset=utf-8", yaml::to_yaml(&spec).as_bytes(), "Cache-Control: no-cache\r\n")
-            }
-            ("GET", "/internal_api/state") => http::respond(&mut s, 200, &self.state()),
-            ("GET", "/internal_api/config") => http::respond(&mut s, 200, &self.config()),
-            ("GET", "/internal_api/spec") => http::respond(&mut s, 200, &json!({"token": self.token, "spec": self.openapi(&req, true)})),
-            ("POST", "/internal_api/action") => {
-                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                match self.action(&body) {
-                    Ok(v) => http::respond(&mut s, 200, &v),
-                    Err((c, m)) => http::respond(&mut s, c, &err(m)),
-                }
-            }
-            _ => http::respond(&mut s, 404, &err(format!("no route {} {}", req.method, req.path))),
+            ("GET", "/") | ("GET", "/index.html") => return self.page(&mut s),
+            ("GET", p) if p.starts_with("/ui/") || p.starts_with("/static/") => return self.asset(&mut s, p),
+            _ => {}
+        }
+        // the page's API, the health and the documents: what routes.rs declares
+        let mut cx = crate::page::Cx { s, req, cors: String::new() };
+        if !routes::serve(self, &mut cx) {
+            let m = format!("no route {} {}", cx.req.method, cx.req.path);
+            http::respond(&mut cx.s, 404, &err(m));
         }
     }
 

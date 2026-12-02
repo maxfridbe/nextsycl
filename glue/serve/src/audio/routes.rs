@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::{err, streamed, AudioServer, Out};
-use crate::home::methods::{AudioEditReq, AudioIsolateReq, AudioTranscribeReq};
+use crate::home::methods::{AudioEditReq, AudioIsolateReq};
 use crate::page::{CancelReq, Cancelled, Cx, Fail, FileName, Given, Gpu, Health, ModelList};
 
 /// What /internal_api/v1/audio/speech takes: a song (a song model: input the lyrics, instructions the music) or speech
@@ -99,6 +99,41 @@ pub struct AudioSpeechBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     /// what else the caller sent: the other names a field is taken by, a song's own options as fields of their own
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// What OpenAI's transcriptions take here (JSON only, no multipart form): the recording and how to write it down
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct AudioTranscriptionsBody {
+    /// the recording: WAV, MP3, FLAC, Ogg or M4A as base64 or a data: URL (also as file)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
+    /// the recogniser's id (OpenAI's whisper-1, or none: the one here)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// the language spoken: a code or a name (none: detected)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// each word timed (default true; OpenAI's timestamp_granularities ["word"] asks for them too)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub words: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_granularities: Option<Vec<String>>,
+    /// into English (also as task: translate)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate: Option<bool>,
+    /// text leading the first window
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// the spoken stretches too, split at pauses at least this many seconds long (the answer's spoken)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_s: Option<f64>,
+    /// the engine's own options, {NAME: value}
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Map<String, Value>>,
+    /// what else the caller sent (file, task, request_id)
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -363,7 +398,7 @@ fn isolate(s: &AudioServer, cx: &mut Cx, req: Given<AudioIsolateReq>) -> Result<
 
 /// A recording written down (a recogniser: whisper): the text, its language, timed segments and words (JSON only, no multipart form)
 #[route(post = "/internal_api/v1/audio/transcriptions", tags = "openai")]
-fn transcriptions(s: &AudioServer, cx: &mut Cx, req: Given<AudioTranscribeReq>) -> Result<Sent<Transcript>, Fail> {
+fn transcriptions(s: &AudioServer, cx: &mut Cx, req: Given<AudioTranscriptionsBody>) -> Result<Sent<Transcript>, Fail> {
     match s.transcribe(&req.0) {
         Ok(v) => cx.json(200, &v),
         Err((code, m)) => cx.json(code, &err(m)),

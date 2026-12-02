@@ -131,188 +131,109 @@ export interface Health {
   status: string;
 }
 
-/** What image.edit takes. */
-export interface ImageEditReq {
-  /**
-   * hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
-   * @minimum 0
-   */
-  rsvp_s?: number | null;
-  /**
-   * the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
-   * @minimum 0
-   */
-  max_willing_to_wait_s?: number | null;
-  /**
-   * a group inside the project
-   * @maxLength 60
-   */
-  batch?: string | null;
-  /**
-   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
-   * @default false
-   */
-  held?: boolean | null;
-  /** up to 8, base64, data: URLs or upload:<name> (image.upload) - PNG, JPEG, WebP; each at most 40 MP, the request at most 256 MiB; each is resized as its model takes it: Qwen-Image 2.1 about 1 MP (2048 px on the long side is plenty); P-H3-Image keeps picture 1 within 4 to 8 MP (the canvas without a size) and the others within 1 to 8 MP */
-  images: string[];
-  /**
-   * names the job for <kind>.status and <kind>.cancel (default: its id)
-   * @maxLength 120
-   */
-  label?: string | null;
-  /**
-   * a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
-   * @maxLength 120
-   */
-  title?: string | null;
-  /**
-   * LoRAs for this request (a registered LoRA's id - system.models kind lora - or a file), each with its strength: Qwen-Image 2.1 runs them beside the loaded weights for this request only (no reload; each file read once and kept, a few-step LoRA's sigmas applied); other models reload with them merged
-   * @items {"oneOf":[{"description":"name:scale","type":"string"},{"properties":{"name":{"type":"string"},"scale":{"default":1,"type":"number"}},"required":["name"],"type":"object"}]}
-   */
-  loras?: unknown[] | null;
-  /** the model's id; none: the loaded one, else the first enabled */
-  model?: string | null;
-  /**
-   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
-   * @minimum -9
-   * @maximum 9
-   * @default 0
-   */
-  priority?: number | null;
-  /**
-   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
-   * @maxLength 60
-   */
-  project?: string | null;
-  /** the instructions */
+/** What OpenAI's edits take here (/v1/images/edits): JSON with the pictures as base64 or data: URLs, or the same fields as a multipart form (image, image[] files; options and loras as JSON text) */
+export interface ImageEditsBody {
+  /** the instructions; they name the pictures ("the hat from picture 2") */
   prompt: string;
   /**
-   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
-   * @default true
+   * the pictures, the one to change first, then references (up to 8; also as image)
+   * @maxItems 8
    */
-  queue?: boolean | null;
+  images?: string[] | null;
   /**
-   * idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)
-   * @maxLength 200
-   */
-  reentrant_id?: string | null;
-  /**
-   * true (default): the pictures condition the model as an edit's references (its vision tower reads them) as well as being where strength starts; false: a plain img2img - the denoise starts from the first picture and the prompt alone guides it, comparable with other tools' img2img (needs strength below 1)
-   * @default true
-   */
-  reference?: boolean | null;
-  /** url (default) or b64_json */
-  response_format?: string | null;
-  seed?: number | null;
-  /** default: the model's - Qwen-Image 2.1 the last picture's aspect at its area; P-H3-Image picture 1's size within 4 to 8 MP (sides multiples of 32) */
-  size?: string | null;
-  steps?: number | null;
-  /**
-   * how far from the first picture: 1 (default) makes a new picture guided by it; below 1 starts from the first picture, encoded and noised to the level strength reaches: the run is the last steps of a round(steps / strength)-step schedule, exactly ComfyUI's KSampler denoise (a few-step model such as turbo starts at strength itself, then takes its own levels below it). With reference true the picture also conditions the model, which holds it closer than a plain img2img at the same number: measured on Qwen-Image 2.1, 0.9 keeps the framing, face, hair and clothes and still makes the change asked; 0.75 and below give back nearly the same picture. With reference false it behaves as other tools' img2img. The first picture is resized to the output's size
+   * how far from the first picture, 0.05-1 (1, the default: as far as a new one)
    * @minimum 0.05
    * @maximum 1
    * @default 1
    */
   strength?: number | null;
   /**
-   * true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
+   * false: a plain img2img (the pictures do not condition)
    * @default true
    */
-  wait?: boolean | null;
+  reference?: boolean | null;
+  model?: string | null;
+  /**
+   *
+   * @minimum 1
+   * @maximum 8
+   * @default 1
+   */
+  n?: number | null;
+  /** WxH (default: the last picture's aspect at the model's size) */
+  size?: string | null;
+  /** url or b64_json */
+  response_format?: string | null;
+  negative_prompt?: string | null;
+  steps?: number | null;
+  cfg?: number | null;
+  /**
+   *
+   * @minimum 0
+   */
+  seed?: number | null;
+  sampler?: string | null;
+  schedule?: string | null;
+  /**
+   *
+   * @items {"oneOf":[{"description":"name:scale","type":"string"},{"properties":{"name":{"type":"string"},"scale":{"default":1,"type":"number"}},"required":["name"],"type":"object"}]}
+   */
+  loras?: unknown[] | null;
+  options?: Record<string, unknown> | null;
   /** other keys */
   [key: string]: unknown;
 }
 
-/** What image.generate takes. */
-export interface ImageGenerateReq {
+/** What OpenAI's images API takes here (/v1/images/generations, and the image server's own route): OpenAI's fields and ours */
+export interface ImageGenerationsBody {
+  /** what to draw */
+  prompt: string;
+  /** the model's id (OpenAI's own names - dall-e-3, gpt-image-1 - mean the image model here; none: the loaded or first enabled one) */
+  model?: string | null;
   /**
-   * hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
-   * @minimum 0
+   * pictures (each with the next seed)
+   * @minimum 1
+   * @maximum 8
+   * @default 1
    */
-  rsvp_s?: number | null;
-  /**
-   * the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
-   * @minimum 0
-   */
-  max_willing_to_wait_s?: number | null;
-  /**
-   * a group inside the project
-   * @maxLength 60
-   */
-  batch?: string | null;
-  /** true guidance (needs negative_prompt) */
+  n?: number | null;
+  /** WxH, e.g. 1024x1024, both multiples of the model's grid (default: the model's, or an init picture's aspect); auto: the default */
+  size?: string | null;
+  /** url (a link: GET it with the token) or b64_json (the PNG as base64) */
+  response_format?: string | null;
+  /** transparent: an alpha channel (a model that makes one: image.info's transparent) */
+  background?: string | null;
+  /** what not to draw (true guidance: cfg above 1) */
+  negative_prompt?: string | null;
+  /** sampling steps (also as num_inference_steps); a few-step model runs its own count */
+  steps?: number | null;
+  /** the guidance scale (also as guidance_scale, true_cfg_scale) */
   cfg?: number | null;
   /**
-   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
-   * @default false
+   *
+   * @minimum 0
    */
-  held?: boolean | null;
-  /** an init picture (base64, a data: URL, or upload:<name> from image.upload; at most 40 MP): a plain img2img - the denoise starts from it at strength and the prompt guides it (it is no reference: for an edit that reads the picture use image.edit). Needs strength below 1 */
-  image?: string | null;
+  seed?: number | null;
+  /** ComfyUI's names (euler, euler_ancestral, dpmpp_2m ...: image.info's samplers) */
+  sampler?: string | null;
+  schedule?: string | null;
+  /** the schedule's shift (a model whose info says shift) */
+  shift?: number | null;
   /**
-   * names the job for <kind>.status and <kind>.cancel (default: its id)
-   * @maxLength 120
-   */
-  label?: string | null;
-  /**
-   * a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
-   * @maxLength 120
-   */
-  title?: string | null;
-  /**
-   * LoRAs for this request (a registered LoRA's id - system.models kind lora - or a file), each with its strength: Qwen-Image 2.1 runs them beside the loaded weights for this request only (no reload; each file read once and kept, a few-step LoRA's sigmas applied); other models reload with them merged
+   * LoRAs for this request: each "name:scale" (a registered LoRA's id or a file) or {name, scale}; [] unloads them
    * @items {"oneOf":[{"description":"name:scale","type":"string"},{"properties":{"name":{"type":"string"},"scale":{"default":1,"type":"number"}},"required":["name"],"type":"object"}]}
    */
   loras?: unknown[] | null;
-  /** the model's id; none: the loaded one, else the first enabled */
-  model?: string | null;
-  /** pictures */
-  n?: number | null;
-  negative_prompt?: string | null;
+  /** the engine's own options, {NAME: value} (image.info lists them) */
+  options?: Record<string, unknown> | null;
+  /** an init picture (base64 or a data: URL; also as init_image): a plain img2img from it, at strength below 1 */
+  image?: string | null;
   /**
-   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
-   * @minimum -9
-   * @maximum 9
-   * @default 0
-   */
-  priority?: number | null;
-  /**
-   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
-   * @maxLength 60
-   */
-  project?: string | null;
-  prompt: string;
-  /**
-   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
-   * @default true
-   */
-  queue?: boolean | null;
-  /**
-   * idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)
-   * @maxLength 200
-   */
-  reentrant_id?: string | null;
-  /** url (default) or b64_json */
-  response_format?: string | null;
-  /** ComfyUI's names (euler, euler_ancestral, dpmpp_2m ...) */
-  sampler?: string | null;
-  schedule?: string | null;
-  seed?: number | null;
-  /** WxH, e.g. 1024x1024, both multiples of 16 (default: the model's, or the init picture's aspect) */
-  size?: string | null;
-  /** image.info's steps: a few-step model (turbo) runs only its own count (6) */
-  steps?: number | null;
-  /**
-   * with image: how far from it (ComfyUI's denoise: the last steps of a round(steps / strength)-step schedule); 0.3-0.6 is the usual img2img range
+   * with an init picture: how far from it (0.05-1)
    * @minimum 0.05
    * @maximum 1
    */
   strength?: number | null;
-  /**
-   * true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
-   * @default true
-   */
-  wait?: boolean | null;
   /** other keys */
   [key: string]: unknown;
 }
@@ -1080,14 +1001,14 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
      * @route POST /internal_api/v1/images/generations
      * @tags openai
      */
-    generations: (req: ImageGenerateReq): Promise<Pictures> => r.json("POST", r.url("/internal_api/v1/images/generations", req, false), JSON.stringify(req), "application/json", false),
+    generations: (req: ImageGenerationsBody): Promise<Pictures> => r.json("POST", r.url("/internal_api/v1/images/generations", req, false), JSON.stringify(req), "application/json", false),
     /**
      * An edit: pictures (up to 8) and the instructions, as OpenAI's multipart form (image, image[] files) or JSON with images (base64 / data URLs)
      * @route POST /internal_api/v1/images/edits
      * @tags openai
      * @body json, multipart
      */
-    edits: (body: ImageEditReq | FormData): Promise<Pictures> => r.either("POST", r.url("/internal_api/v1/images/edits", {}, true), body, false),
+    edits: (body: ImageEditsBody | FormData): Promise<Pictures> => r.either("POST", r.url("/internal_api/v1/images/edits", {}, true), body, false),
     /**
      * A picture written as SVG by a vectorizer (StarVector, Unlimited-SVG): the SVG closed and checked as XML (valid, parse_error); render: true adds the SVG drawn here (png, its longer side render_size); the SVG so far is in /internal_api/progress while it is written. The public call is image.vectorize (or image.svg) on the front door
      * @route POST /internal_api/images/vectorize

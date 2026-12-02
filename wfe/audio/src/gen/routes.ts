@@ -253,84 +253,28 @@ export interface AudioSpeechBody {
   [key: string]: unknown;
 }
 
-/** What audio.transcribe takes. */
-export interface AudioTranscribeReq {
-  /**
-   * hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
-   * @minimum 0
-   */
-  rsvp_s?: number | null;
-  /**
-   * the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
-   * @minimum 0
-   */
-  max_willing_to_wait_s?: number | null;
-  /** the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, mixed to mono */
-  audio: string;
-  /**
-   * a group inside the project
-   * @maxLength 60
-   */
-  batch?: string | null;
-  /**
-   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
-   * @default false
-   */
-  held?: boolean | null;
-  /**
-   * names the job for <kind>.status and <kind>.cancel (default: its id)
-   * @maxLength 120
-   */
-  label?: string | null;
-  /**
-   * a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
-   * @maxLength 120
-   */
-  title?: string | null;
-  /** a code or a name (en, english, de, german ...); none or auto: detected on the first 30 s */
-  language?: string | null;
-  /** the model's id; none: the loaded one, else the first enabled */
+/** What OpenAI's transcriptions take here (JSON only, no multipart form): the recording and how to write it down */
+export interface AudioTranscriptionsBody {
+  /** the recording: WAV, MP3, FLAC, Ogg or M4A as base64 or a data: URL (also as file) */
+  audio?: string | null;
+  /** the recogniser's id (OpenAI's whisper-1, or none: the one here) */
   model?: string | null;
-  /** the engine's own: condition (each window prompted with the text before it), no-speech (the silence threshold), fallback (decode an unsure window again, warmer) */
-  options?: Record<string, unknown> | null;
+  /** the language spoken: a code or a name (none: detected) */
+  language?: string | null;
   /**
-   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
-   * @minimum -9
-   * @maximum 9
-   * @default 0
-   */
-  priority?: number | null;
-  /**
-   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
-   * @maxLength 60
-   */
-  project?: string | null;
-  /** text that leads the first window: names, spelling, style (Whisper's initial_prompt) */
-  prompt?: string | null;
-  /**
-   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
-   * @default true
-   */
-  queue?: boolean | null;
-  /**
-   * idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)
-   * @maxLength 200
-   */
-  reentrant_id?: string | null;
-  /** into English instead of the language spoken */
-  translate?: boolean | null;
-  /**
-   * true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
-   * @default true
-   */
-  wait?: boolean | null;
-  /**
-   * each word's start and end (and the model's probability for it)
+   * each word timed (default true; OpenAI's timestamp_granularities ["word"] asks for them too)
    * @default true
    */
   words?: boolean | null;
-  /** also answer `spoken`: the stretches with words in them, a pause between words of this many seconds or more ending one (a sung song's instrumental parts fall between them); none: not worked out */
+  timestamp_granularities?: string[] | null;
+  /** into English (also as task: translate) */
+  translate?: boolean | null;
+  /** text leading the first window */
+  prompt?: string | null;
+  /** the spoken stretches too, split at pauses at least this many seconds long (the answer's spoken) */
   gap_s?: number | null;
+  /** the engine's own options, {NAME: value} */
+  options?: Record<string, unknown> | null;
   /** other keys */
   [key: string]: unknown;
 }
@@ -657,7 +601,7 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
      * @route POST /internal_api/v1/audio/transcriptions
      * @tags openai
      */
-    transcriptions: (req: AudioTranscribeReq): Promise<Transcript> => r.json("POST", r.url("/internal_api/v1/audio/transcriptions", req, false), JSON.stringify(req), "application/json", false),
+    transcriptions: (req: AudioTranscriptionsBody = {}): Promise<Transcript> => r.json("POST", r.url("/internal_api/v1/audio/transcriptions", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A song or speech (OpenAI's speech request and ours): wav (a song's file), url (JSON with its link), or OpenAI's formats sent as the sound is made (chunked); input as a list: said in turn as one stream; stream_format sse: speech.audio.delta events
      * @route POST /internal_api/v1/audio/speech

@@ -239,7 +239,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AudioTranscribeReq'
+              $ref: '#/components/schemas/AudioTranscriptionsBody'
         required: true
       responses:
         '200':
@@ -745,119 +745,57 @@ components:
           - type: 'null'
           description: speakers' older forms (saved voices' names; recordings), folded into speakers
       type: object
-    AudioTranscribeReq:
+    AudioTranscriptionsBody:
       additionalProperties: true
-      description: What audio.transcribe takes.
+      description: 'What OpenAI''s transcriptions take here (JSON only, no multipart form): the recording and how to write it down'
       properties:
         audio:
-          description: 'the recording: WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, mixed to mono'
-          type: string
-        batch:
           anyOf:
           - type: string
           - type: 'null'
-          description: a group inside the project
-          maxLength: 60
+          description: 'the recording: WAV, MP3, FLAC, Ogg or M4A as base64 or a data: URL (also as file)'
         gap_s:
           anyOf:
           - type: number
           - type: 'null'
-          description: 'also answer `spoken`: the stretches with words in them, a pause between words of this many seconds or more ending one (a sung song''s instrumental parts fall between them); none: not worked out'
-        held:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          default: false
-          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
-        label:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
-          maxLength: 120
+          description: the spoken stretches too, split at pauses at least this many seconds long (the answer's spoken)
         language:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'a code or a name (en, english, de, german ...); none or auto: detected on the first 30 s'
-        max_willing_to_wait_s:
-          anyOf:
-          - type: number
-          - type: 'null'
-          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
-          minimum: 0
+          description: 'the language spoken: a code or a name (none: detected)'
         model:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'the model''s id; none: the loaded one, else the first enabled'
+          description: 'the recogniser''s id (OpenAI''s whisper-1, or none: the one here)'
         options:
           anyOf:
           - type: object
           - type: 'null'
-          description: 'the engine''s own: condition (each window prompted with the text before it), no-speech (the silence threshold), fallback (decode an unsure window again, warmer)'
-        priority:
-          anyOf:
-          - type: integer
-          - type: 'null'
-          default: 0
-          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
-          maximum: 9
-          minimum: -9
-        project:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
-          maxLength: 60
+          description: 'the engine''s own options, {NAME: value}'
         prompt:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'text that leads the first window: names, spelling, style (Whisper''s initial_prompt)'
-        queue:
+          description: text leading the first window
+        timestamp_granularities:
           anyOf:
-          - type: boolean
+          - items:
+              type: string
+            type: array
           - type: 'null'
-          default: true
-          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
-        reentrant_id:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
-          maxLength: 200
-        rsvp_s:
-          anyOf:
-          - type: number
-          - type: 'null'
-          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
-          minimum: 0
-        title:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
-          maxLength: 120
         translate:
           anyOf:
           - type: boolean
           - type: 'null'
-          description: into English instead of the language spoken
-        wait:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          default: true
-          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
+          description: 'into English (also as task: translate)'
         words:
           anyOf:
           - type: boolean
           - type: 'null'
           default: true
-          description: each word's start and end (and the model's probability for it)
-      required:
-      - audio
+          description: each word timed (default true; OpenAI's timestamp_granularities ["word"] asks for them too)
       type: object
     CancelReq:
       description: What a cancel takes

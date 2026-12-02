@@ -1,0 +1,206 @@
+openapi: 3.1.0
+info:
+  description: 'A server''s own routes (127.0.0.1; everything but the pages and /health under /internal_api/: docs/api-standard.md; the front door serves a model''s page under /open/<id>/). Generated from its #[route] handlers by `nextsycl gen-api`: do not edit.'
+  title: 'nextsycl''s front door: its page''s API and documents (nextsycl serve)'
+  version: generated
+servers:
+- url: /
+paths:
+  /cert.pem:
+    get:
+      operationId: cert
+      responses:
+        '200':
+          content:
+            application/x-pem-file:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The HTTPS port's self-signed certificate, to trust once (both ports)
+      tags:
+      - page
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: Whether the front door answers
+      tags:
+      - page
+  /internal_api/action:
+    post:
+      operationId: action
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActionBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A button of the page: enable, disable, cards, pin, load, unload, settings, restart, maintenance, drives, downloads; a load, a measurement, a move and a download run on (the state shows them)'
+      tags:
+      - page
+  /internal_api/chat/held:
+    get:
+      operationId: chatHeld
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The chat models held for work (for the video daemon, which has no token: read-only, from this box only)'
+      tags:
+      - internal
+  /internal_api/config:
+    get:
+      operationId: config
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The settings file: its keys, their values and what each does'
+      tags:
+      - page
+  /internal_api/spec:
+    get:
+      operationId: spec
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The page''s API tab: the token and the OpenAPI document with it filled in'
+      tags:
+      - page
+  /internal_api/state:
+    get:
+      operationId: state
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The box at a glance (the page polls it): the cards, the models and their state, the runs, the drives, the downloads'
+      tags:
+      - page
+  /internal_api/video/blocked:
+    get:
+      operationId: videoBlocked
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The cards a pin or hold has taken, for a clip that names no card (the video daemon''s: from this box only)'
+      tags:
+      - internal
+  /openapi.yml:
+    get:
+      operationId: openapi
+      responses:
+        '200':
+          content:
+            application/yaml:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'The OpenAPI document of what the enabled kinds offer (open: no token, and none in its examples)'
+      tags:
+      - page
+components:
+  schemas:
+    ActionBody:
+      additionalProperties: true
+      description: What a button of the page asks for (`do`), and what it needs
+      properties:
+        do:
+          description: enable, disable, gpus, pin, unpin, load, unload, config, restart, maintenance, measure, move, move_cancel, pull, pull_cancel or auto_pull
+          type: string
+        drive:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'measure, move: the drive'
+        force:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'disable: even while it is answering'
+        gpus:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: 'enable, gpus: the cards'
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the model it is for (enable ... pull_cancel)
+        on:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'maintenance, auto_pull: on or off'
+        service:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'restart: the service (switch, serve ...)'
+        set:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: 'config: the settings to change ({KEY: value | null}), or the whole file as text'
+        text:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - do
+      type: object
+    Health:
+      description: Whether the server answers (and has its model loaded)
+      properties:
+        status:
+          description: ok, or loading (HTTP 503 then)
+          type: string
+      required:
+      - status
+      type: object

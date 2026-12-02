@@ -9,12 +9,125 @@ use std::sync::atomic::Ordering;
 
 use rpcgen::{route, routes, Checked, Rpc, Sent, Untyped};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::{edit_body, err, init_picture, ImageServer};
-use crate::home::methods::{ImageEditReq, ImageGenerateReq, ImageOcrReq, ImageRemoveBackgroundReq, ImageUpscaleReq, ImageVectorizeReq, VideoUpscaleReq};
+use crate::home::methods::{ImageOcrReq, ImageRemoveBackgroundReq, ImageUpscaleReq, ImageVectorizeReq, VideoUpscaleReq};
 use crate::page::{CancelReq, Cancelled, Cx, Fail, FileName, Given, Gpu, Health, ModelList};
 use crate::serve::routes::ChatBody;
+
+/// What OpenAI's images API takes here (/v1/images/generations, and the image server's own route): OpenAI's fields and
+/// ours
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct ImageGenerationsBody {
+    /// what to draw
+    pub prompt: String,
+    /// the model's id (OpenAI's own names - dall-e-3, gpt-image-1 - mean the image model here; none: the loaded or first enabled one)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// pictures (each with the next seed)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 1, max = 8, default = 1)]
+    pub n: Option<i64>,
+    /// WxH, e.g. 1024x1024, both multiples of the model's grid (default: the model's, or an init picture's aspect); auto: the default
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// url (a link: GET it with the token) or b64_json (the PNG as base64)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+    /// transparent: an alpha channel (a model that makes one: image.info's transparent)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    /// what not to draw (true guidance: cfg above 1)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_prompt: Option<String>,
+    /// sampling steps (also as num_inference_steps); a few-step model runs its own count
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    pub steps: Option<i64>,
+    /// the guidance scale (also as guidance_scale, true_cfg_scale)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0)]
+    pub seed: Option<i64>,
+    /// ComfyUI's names (euler, euler_ancestral, dpmpp_2m ...: image.info's samplers)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// the schedule's shift (a model whose info says shift)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift: Option<f64>,
+    /// LoRAs for this request: each "name:scale" (a registered LoRA's id or a file) or {name, scale}; [] unloads them
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(json = r#"{"items": {"oneOf": [{"type": "string", "description": "name:scale"}, {"properties": {"name": {"type": "string"}, "scale": {"default": 1, "type": "number"}}, "required": ["name"], "type": "object"}]}}"#)]
+    pub loras: Option<Vec<Value>>,
+    /// the engine's own options, {NAME: value} (image.info lists them)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Map<String, Value>>,
+    /// an init picture (base64 or a data: URL; also as init_image): a plain img2img from it, at strength below 1
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// with an init picture: how far from it (0.05-1)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0.05, max = 1)]
+    pub strength: Option<f64>,
+    /// what else the caller sent: the other names a field is taken by, request_id (the front door's job)
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+/// What OpenAI's edits take here (/v1/images/edits): JSON with the pictures as base64 or data: URLs, or the same fields
+/// as a multipart form (image, image[] files; options and loras as JSON text)
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct ImageEditsBody {
+    /// the instructions; they name the pictures ("the hat from picture 2")
+    pub prompt: String,
+    /// the pictures, the one to change first, then references (up to 8; also as image)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_items = 8)]
+    pub images: Option<Vec<String>>,
+    /// how far from the first picture, 0.05-1 (1, the default: as far as a new one)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0.05, max = 1, default = 1)]
+    pub strength: Option<f64>,
+    /// false: a plain img2img (the pictures do not condition)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub reference: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 1, max = 8, default = 1)]
+    pub n: Option<i64>,
+    /// WxH (default: the last picture's aspect at the model's size)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// url or b64_json
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    pub steps: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0)]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(json = r#"{"items": {"oneOf": [{"type": "string", "description": "name:scale"}, {"properties": {"name": {"type": "string"}, "scale": {"default": 1, "type": "number"}}, "required": ["name"], "type": "object"}]}}"#)]
+    pub loras: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Map<String, Value>>,
+    /// what else the caller sent
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
 
 /// The engine's own defaults (a request's absent fields)
 #[derive(Serialize, Deserialize, Rpc)]
@@ -438,7 +551,7 @@ fn file(s: &ImageServer, cx: &mut Cx, req: FileName) -> Result<Sent, Fail> {
 
 /// Pictures from a prompt (OpenAI's images API, and ours: steps, seed, sampler, schedule, cfg, negative_prompt, loras, options); an init picture (image) makes it a plain img2img
 #[route(post = "/internal_api/v1/images/generations", tags = "openai")]
-fn generations(s: &ImageServer, cx: &mut Cx, req: Given<ImageGenerateReq>) -> Result<Checked<Pictures>, Fail> {
+fn generations(s: &ImageServer, cx: &mut Cx, req: Given<ImageGenerationsBody>) -> Result<Checked<Pictures>, Fail> {
     let mut body = req.0;
     // an init picture: a plain img2img (the denoise starts from it; it is no edit's reference)
     let mut pics = Vec::new();
@@ -450,7 +563,7 @@ fn generations(s: &ImageServer, cx: &mut Cx, req: Given<ImageGenerateReq>) -> Re
 }
 
 /// An edit: pictures (up to 8) and the instructions, as OpenAI's multipart form (image, image[] files) or JSON with images (base64 / data URLs)
-#[route(post = "/internal_api/v1/images/edits", tags = "openai", body = "json, multipart", form = "ImageEditReq")]
+#[route(post = "/internal_api/v1/images/edits", tags = "openai", body = "json, multipart", form = "ImageEditsBody")]
 fn edits(s: &ImageServer, cx: &mut Cx) -> Result<Checked<Pictures>, Fail> {
     let (body, pics) = edit_body(&cx.req).map_err(|m| (400, m))?;
     s.generate(&body, &cx.base(), pics).map(Checked::new)

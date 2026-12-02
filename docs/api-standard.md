@@ -14,7 +14,41 @@ The user's rule (docs/host-services.md "The API"; settled 2026-12-01):
   /rpc: GET / POST, path ids and query strings are allowed there.
 
 `cli/nextsycl/tests/architecture.rs` `every_route_follows_the_api_standard` reads every route the servers register
-and fails on anything else; the deprecated file links below are allow-listed by name.
+(the `#[route]` tables and what is still dispatched by hand) and fails on anything else; the deprecated file links
+below are allow-listed by name.
+
+## Every server's routes are typed handlers, and their documents are generated
+
+Each server declares its routes as handlers with rpcgen's `#[route(get | post = "/path", ...)]` (vendor/rpcgen, the
+platform's, as nextcuda vendors it): the handler's doc comment is the route's summary, its request (path and query
+parameters, or a JSON body) and its answer are `Rpc` types, and the server dispatches by the table (`routes![...]`)
+the same handlers make. From that one table `nextsycl gen-api` writes the server's OpenAPI document and its page's
+typed TypeScript client, and a test (glue/serve home::api_files_tests) fails when a committed one no longer matches
+the handlers, or the document and the client disagree:
+
+| server | table | document | the pages' client |
+|---|---|---|---|
+| image (`nextsycl image serve`) | glue/serve/src/image/routes.rs | docs/api/image.openapi.yml | wfe/image, wfe/ocr, wfe/svg: src/gen/routes.ts |
+| audio (`nextsycl audio serve`) | glue/serve/src/audio/routes.rs | docs/api/audio.openapi.yml | wfe/audio/src/gen/routes.ts |
+| 3D (`nextsycl model3d serve`) | glue/serve/src/model3d/routes.rs | docs/api/model3d.openapi.yml | wfe/model3d/src/gen/routes.ts |
+| chat server (`nextsycl llm serve`) | glue/serve/src/serve/routes.rs | docs/api/llm.openapi.yml | - |
+| video studio (`nextsycl video serve`) | glue/serve/src/video/studio/routes.rs | docs/api/video.openapi.yml | wfe/video/src/gen/routes.ts |
+| video daemon (its socket) | glue/serve/src/video/daemon/routes.rs | docs/api/video-engine.openapi.yml | - |
+| front door: its page's API, `/health`, `/cert.pem`, `/openapi.yml` | glue/serve/src/home/routes.rs | docs/api/home.openapi.yml | wfe/home/src/gen/routes.ts |
+| front door: the OpenAI routes and the file links (behind the token) | glue/serve/src/home/api/openai.rs | docs/api/v1.openapi.yml | - |
+
+The front door's /rpc methods are `#[rpc]` handlers the same way (home/methods.rs: wfe/home/src/gen/nextsycl.ts),
+and the live `GET /openapi.yml` lists them and the OpenAI routes of the kinds enabled from those tables (the file
+links marked deprecated). Change a route's handler or type, run `cargo run -p nextsycl -- gen-api`, commit what it
+writes.
+
+A body the front door relays as the caller sent it is taken as `page::Given<T>`: described as T in the document and
+the client, read by the handler as the JSON it came as, so typing a route refused nothing it took before. Answers a
+route types are held to their types as they are sent (`Checked<T>`: a debug build answers a mismatch as an error, a
+release build logs where it differs); the ones not typed yet are `Untyped` (`any` in the client). Left outside the
+tables, dispatched by hand beside them: OPTIONS, the pages and their static files, `/open/<id>/...`, the studio's
+`POST /internal_api/studio/<method>` family (an envelope of methods, not routes) and `/internal_api/engine/...`
+(passed on to the daemon whole), and the audio server's 404 for `/internal_api/voices/enroll` (the front door's job).
 
 ## OpenAI's paths, checked against OpenAI's API reference
 
@@ -180,7 +214,7 @@ OpenAPI document marks the six routes `deprecated: true`.
 
 **R1, the removal step**: once the brainiac-nvidia platform reads files only through `system.files.get` (its owner
 confirms, and the front door's log shows no request on these six paths for 14 days): delete the six routes from
-home/api.rs `openai()` and their `paths.insert` entries, the six names from `DEPRECATED_ROUTES`, and make the answers
+home/api/openai.rs's table (the live document and docs/api/v1.openapi.yml follow), the six names from `DEPRECATED_ROUTES`, and make the answers
 carry `{kind, name}` instead of the URLs (the servers' `{base}/v1/<kind>/files/` links, home/api.rs and control.rs's
 `http://nextsycl/v1/...`, the pages' `here()`).
 

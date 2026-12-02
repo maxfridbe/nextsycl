@@ -246,10 +246,10 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ImageEditReq'
+              $ref: '#/components/schemas/ImageEditsBody'
           multipart/form-data:
             schema:
-              $ref: '#/components/schemas/ImageEditReq'
+              $ref: '#/components/schemas/ImageEditsBody'
         required: true
       responses:
         '200':
@@ -270,7 +270,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/ImageGenerateReq'
+              $ref: '#/components/schemas/ImageGenerationsBody'
         required: true
       responses:
         '200':
@@ -613,39 +613,27 @@ components:
       required:
       - status
       type: object
-    ImageEditReq:
+    ImageEditsBody:
       additionalProperties: true
-      description: What image.edit takes.
+      description: 'What OpenAI''s edits take here (/v1/images/edits): JSON with the pictures as base64 or data: URLs, or the same fields as a multipart form (image, image[] files; options and loras as JSON text)'
       properties:
-        batch:
+        cfg:
           anyOf:
-          - type: string
+          - type: number
           - type: 'null'
-          description: a group inside the project
-          maxLength: 60
-        held:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          default: false
-          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
         images:
-          description: 'up to 8, base64, data: URLs or upload:<name> (image.upload) - PNG, JPEG, WebP; each at most 40 MP, the request at most 256 MiB; each is resized as its model takes it: Qwen-Image 2.1 about 1 MP (2048 px on the long side is plenty); P-H3-Image keeps picture 1 within 4 to 8 MP (the canvas without a size) and the others within 1 to 8 MP'
-          items:
-            type: string
-          type: array
-        label:
           anyOf:
-          - type: string
+          - items:
+              type: string
+            type: array
           - type: 'null'
-          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
-          maxLength: 120
+          description: the pictures, the one to change first, then references (up to 8; also as image)
+          maxItems: 8
         loras:
           anyOf:
           - items: {}
             type: array
           - type: 'null'
-          description: 'LoRAs for this request (a registered LoRA''s id - system.models kind lora - or a file), each with its strength: Qwen-Image 2.1 runs them beside the loaded weights for this request only (no reload; each file read once and kept, a few-step LoRA''s sigmas applied); other models reload with them merged'
           items:
             oneOf:
             - description: name:scale
@@ -659,72 +647,57 @@ components:
               required:
               - name
               type: object
-        max_willing_to_wait_s:
-          anyOf:
-          - type: number
-          - type: 'null'
-          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
-          minimum: 0
         model:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'the model''s id; none: the loaded one, else the first enabled'
-        priority:
+        n:
           anyOf:
           - type: integer
           - type: 'null'
-          default: 0
-          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
-          maximum: 9
-          minimum: -9
-        project:
+          default: 1
+          maximum: 8
+          minimum: 1
+        negative_prompt:
           anyOf:
           - type: string
           - type: 'null'
-          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
-          maxLength: 60
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
         prompt:
-          description: the instructions
+          description: the instructions; they name the pictures ("the hat from picture 2")
           type: string
-        queue:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          default: true
-          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
-        reentrant_id:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
-          maxLength: 200
         reference:
           anyOf:
           - type: boolean
           - type: 'null'
           default: true
-          description: 'true (default): the pictures condition the model as an edit''s references (its vision tower reads them) as well as being where strength starts; false: a plain img2img - the denoise starts from the first picture and the prompt alone guides it, comparable with other tools'' img2img (needs strength below 1)'
+          description: 'false: a plain img2img (the pictures do not condition)'
         response_format:
           anyOf:
           - type: string
           - type: 'null'
-          description: url (default) or b64_json
-        rsvp_s:
+          description: url or b64_json
+        sampler:
           anyOf:
-          - type: number
+          - type: string
           - type: 'null'
-          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
-          minimum: 0
+        schedule:
+          anyOf:
+          - type: string
+          - type: 'null'
         seed:
           anyOf:
           - type: integer
           - type: 'null'
+          minimum: 0
         size:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'default: the model''s - Qwen-Image 2.1 the last picture''s aspect at its area; P-H3-Image picture 1''s size within 4 to 8 MP (sides multiples of 32)'
+          description: 'WxH (default: the last picture''s aspect at the model''s size)'
         steps:
           anyOf:
           - type: integer
@@ -734,63 +707,37 @@ components:
           - type: number
           - type: 'null'
           default: 1
-          description: 'how far from the first picture: 1 (default) makes a new picture guided by it; below 1 starts from the first picture, encoded and noised to the level strength reaches: the run is the last steps of a round(steps / strength)-step schedule, exactly ComfyUI''s KSampler denoise (a few-step model such as turbo starts at strength itself, then takes its own levels below it). With reference true the picture also conditions the model, which holds it closer than a plain img2img at the same number: measured on Qwen-Image 2.1, 0.9 keeps the framing, face, hair and clothes and still makes the change asked; 0.75 and below give back nearly the same picture. With reference false it behaves as other tools'' img2img. The first picture is resized to the output''s size'
+          description: 'how far from the first picture, 0.05-1 (1, the default: as far as a new one)'
           maximum: 1
           minimum: 0.05
-        title:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
-          maxLength: 120
-        wait:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          default: true
-          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
       required:
-      - images
       - prompt
       type: object
-    ImageGenerateReq:
+    ImageGenerationsBody:
       additionalProperties: true
-      description: What image.generate takes.
+      description: 'What OpenAI''s images API takes here (/v1/images/generations, and the image server''s own route): OpenAI''s fields and ours'
       properties:
-        batch:
+        background:
           anyOf:
           - type: string
           - type: 'null'
-          description: a group inside the project
-          maxLength: 60
+          description: 'transparent: an alpha channel (a model that makes one: image.info''s transparent)'
         cfg:
           anyOf:
           - type: number
           - type: 'null'
-          description: true guidance (needs negative_prompt)
-        held:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          default: false
-          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+          description: the guidance scale (also as guidance_scale, true_cfg_scale)
         image:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'an init picture (base64, a data: URL, or upload:<name> from image.upload; at most 40 MP): a plain img2img - the denoise starts from it at strength and the prompt guides it (it is no reference: for an edit that reads the picture use image.edit). Needs strength below 1'
-        label:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
-          maxLength: 120
+          description: 'an init picture (base64 or a data: URL; also as init_image): a plain img2img from it, at strength below 1'
         loras:
           anyOf:
           - items: {}
             type: array
           - type: 'null'
-          description: 'LoRAs for this request (a registered LoRA''s id - system.models kind lora - or a file), each with its strength: Qwen-Image 2.1 runs them beside the loaded weights for this request only (no reload; each file read once and kept, a few-step LoRA''s sigmas applied); other models reload with them merged'
+          description: 'LoRAs for this request: each "name:scale" (a registered LoRA''s id or a file) or {name, scale}; [] unloads them'
           items:
             oneOf:
             - description: name:scale
@@ -804,70 +751,42 @@ components:
               required:
               - name
               type: object
-        max_willing_to_wait_s:
-          anyOf:
-          - type: number
-          - type: 'null'
-          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
-          minimum: 0
         model:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'the model''s id; none: the loaded one, else the first enabled'
+          description: 'the model''s id (OpenAI''s own names - dall-e-3, gpt-image-1 - mean the image model here; none: the loaded or first enabled one)'
         n:
           anyOf:
           - type: integer
           - type: 'null'
-          description: pictures
+          default: 1
+          description: pictures (each with the next seed)
+          maximum: 8
+          minimum: 1
         negative_prompt:
           anyOf:
           - type: string
           - type: 'null'
-        priority:
+          description: 'what not to draw (true guidance: cfg above 1)'
+        options:
           anyOf:
-          - type: integer
+          - type: object
           - type: 'null'
-          default: 0
-          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
-          maximum: 9
-          minimum: -9
-        project:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
-          maxLength: 60
+          description: 'the engine''s own options, {NAME: value} (image.info lists them)'
         prompt:
+          description: what to draw
           type: string
-        queue:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          default: true
-          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
-        reentrant_id:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
-          maxLength: 200
         response_format:
           anyOf:
           - type: string
           - type: 'null'
-          description: url (default) or b64_json
-        rsvp_s:
-          anyOf:
-          - type: number
-          - type: 'null'
-          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
-          minimum: 0
+          description: 'url (a link: GET it with the token) or b64_json (the PNG as base64)'
         sampler:
           anyOf:
           - type: string
           - type: 'null'
-          description: ComfyUI's names (euler, euler_ancestral, dpmpp_2m ...)
+          description: 'ComfyUI''s names (euler, euler_ancestral, dpmpp_2m ...: image.info''s samplers)'
         schedule:
           anyOf:
           - type: string
@@ -876,35 +795,29 @@ components:
           anyOf:
           - type: integer
           - type: 'null'
+          minimum: 0
+        shift:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the schedule's shift (a model whose info says shift)
         size:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'WxH, e.g. 1024x1024, both multiples of 16 (default: the model''s, or the init picture''s aspect)'
+          description: 'WxH, e.g. 1024x1024, both multiples of the model''s grid (default: the model''s, or an init picture''s aspect); auto: the default'
         steps:
           anyOf:
           - type: integer
           - type: 'null'
-          description: 'image.info''s steps: a few-step model (turbo) runs only its own count (6)'
+          description: sampling steps (also as num_inference_steps); a few-step model runs its own count
         strength:
           anyOf:
           - type: number
           - type: 'null'
-          description: 'with image: how far from it (ComfyUI''s denoise: the last steps of a round(steps / strength)-step schedule); 0.3-0.6 is the usual img2img range'
+          description: 'with an init picture: how far from it (0.05-1)'
           maximum: 1
           minimum: 0.05
-        title:
-          anyOf:
-          - type: string
-          - type: 'null'
-          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
-          maxLength: 120
-        wait:
-          anyOf:
-          - type: boolean
-          - type: 'null'
-          default: true
-          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
       required:
       - prompt
       type: object

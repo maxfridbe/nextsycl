@@ -8,6 +8,11 @@ import { styleModule } from "../../vendor/snabbdom/modules/style.js";
 import type { VNode } from "../../vendor/snabbdom/vnode.js";
 import { App } from "./components/App.js";
 import type { Config, ConfigSaved, Spec, State } from "./types.js";
+import { routes, RouteError } from "./gen/routes.js";
+import type { ActionBody } from "./gen/routes.js";
+
+/** The page's own API (the front door's routes): its typed client */
+const page = routes();
 
 /** Fold a model section shut or open again. */
 export function toggleKind(kind: string): void {
@@ -94,9 +99,7 @@ function settle(): void {
 
 async function poll(): Promise<void> {
   try {
-    const r = await fetch("/internal_api/state");
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    ui.state = (await r.json()) as State;
+    ui.state = (await page.state()) as State;
     ui.error = null;
     settle();
   } catch (e) {
@@ -111,8 +114,7 @@ async function poll(): Promise<void> {
 
 export async function loadSpec(): Promise<void> {
   try {
-    const r = await fetch("/internal_api/spec");
-    ui.spec = (await r.json()) as Spec;
+    ui.spec = (await page.spec()) as Spec;
   } catch (e) {
     ui.error = String(e);
   }
@@ -140,17 +142,18 @@ export async function act(what: string, model: string, extra: Record<string, unk
   ui.pending[model] = { what, since: Date.now() };
   render();
   try {
-    const r = await fetch("/internal_api/action", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ do: what, model, ...extra }),
-    });
-    const j = (await r.json()) as { error?: string };
-    if (!r.ok) {
-      ui.error = j.error ?? `HTTP ${r.status}`;
+    let ok = true;
+    try {
+      await page.action({ do: what, model, ...extra } as ActionBody);
+    } catch (e) {
+      if (!(e instanceof RouteError)) throw e;
+      ok = false;
+      ui.error = e.message;
       delete ui.pending[model];
     }
     // a change of cards is done when answered (an unload it needed was made before); a download started or
     // cancelled too (its progress is in the state's pulls)
-    if (r.ok && ["gpus", "pull", "pull_cancel"].includes(what)) delete ui.pending[model];
+    if (ok && ["gpus", "pull", "pull_cancel"].includes(what)) delete ui.pending[model];
     if (what === "enable" || what === "disable" || what === "gpus") void loadSpec();
   } catch (e) {
     ui.error = String(e);
@@ -163,11 +166,9 @@ export async function act(what: string, model: string, extra: Record<string, unk
 /** A drive action (measure, move, move_cancel): answered at once, its progress in the state's drives */
 export async function driveAct(body: Record<string, unknown>): Promise<void> {
   try {
-    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const j = (await r.json()) as { error?: string };
-    if (!r.ok) ui.error = j.error ?? `HTTP ${r.status}`;
+    await page.action(body as unknown as ActionBody);
   } catch (e) {
-    ui.error = String(e);
+    ui.error = e instanceof RouteError ? e.message : String(e);
   }
   render();
   void poll();
@@ -176,11 +177,9 @@ export async function driveAct(body: Record<string, unknown>): Promise<void> {
 /** NS_AUTO_PULL from the page's checkbox: a request for a model not downloaded fetches it (no restart needed) */
 export async function autoPull(on: boolean): Promise<void> {
   try {
-    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ do: "auto_pull", on }) });
-    const j = (await r.json()) as { error?: string };
-    if (!r.ok) ui.error = j.error ?? `HTTP ${r.status}`;
+    await page.action({ do: "auto_pull", on });
   } catch (e) {
-    ui.error = String(e);
+    ui.error = e instanceof RouteError ? e.message : String(e);
   }
   void poll();
 }
@@ -200,11 +199,9 @@ export async function maintenance(on: boolean): Promise<void> {
     return;
   }
   try {
-    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const j = (await r.json()) as { error?: string };
-    if (!r.ok) ui.error = j.error ?? `HTTP ${r.status}`;
+    await page.action(body as unknown as ActionBody);
   } catch (e) {
-    ui.error = String(e);
+    ui.error = e instanceof RouteError ? e.message : String(e);
   }
   render();
   void poll();
@@ -214,7 +211,7 @@ export type Tab = "status" | "api" | "config" | "describe";
 
 export async function loadConfig(): Promise<void> {
   try {
-    ui.config = (await (await fetch("/internal_api/config")).json()) as Config;
+    ui.config = (await page.config()) as Config;
   } catch (e) {
     ui.error = String(e);
   }
@@ -226,10 +223,7 @@ export async function saveConfig(raw: boolean): Promise<void> {
   const body = raw ? { do: "config", text: ui.raw ?? "" }
     : { do: "config", set: Object.fromEntries(Object.entries(ui.edits).map(([k, v]) => [k, v.trim() === "" ? null : v])) };
   try {
-    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    const j = (await r.json()) as ConfigSaved & { error?: string };
-    if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
-    ui.saved = j;
+    ui.saved = (await page.action(body as unknown as ActionBody)) as ConfigSaved;
     ui.edits = {};
     ui.raw = null;
     ui.error = null;
@@ -243,9 +237,7 @@ export async function restartService(service: string): Promise<void> {
   ui.restarting[service] = true;
   render();
   try {
-    const r = await fetch("/internal_api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ do: "restart", service }) });
-    const j = (await r.json()) as { error?: string };
-    if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+    await page.action({ do: "restart", service });
     if (ui.saved) ui.saved.restart = ui.saved.restart.filter((x) => x !== service);
   } catch (e) {
     // this page restarting itself drops the connection: that is the answer

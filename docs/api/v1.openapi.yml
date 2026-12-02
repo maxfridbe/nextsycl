@@ -1,0 +1,1281 @@
+openapi: 3.1.0
+info:
+  description: 'A server''s own routes (127.0.0.1; everything but the pages and /health under /internal_api/: docs/api-standard.md; the front door serves a model''s page under /open/<id>/). Generated from its #[route] handlers by `nextsycl gen-api`: do not edit.'
+  title: 'nextsycl''s front door: the OpenAI-compatible routes and the files (Authorization: Bearer <token>)'
+  version: generated
+servers:
+- url: /
+paths:
+  /v1/audio/files/{name}:
+    get:
+      operationId: audioFile
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      - description: 'bytes=a-b, bytes=a- or bytes=-n (one span): answered 206 with Content-Range'
+        in: header
+        name: Range
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        '206':
+          content:
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+          description: the span asked for
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A song or speech an answer links (data[].url of audio.generate / audio.speak); deprecated: system.files.get'
+      tags:
+      - files
+  /v1/audio/speech:
+    post:
+      operationId: speech
+      requestBody:
+        content:
+          application/json:
+            example:
+              input: |-
+                [verse]
+                River runs slow
+              instructions: warm folk
+              response_format: url
+            schema:
+              $ref: '#/components/schemas/AudioSpeechBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sound'
+            audio/L16:
+              schema:
+                format: binary
+                type: string
+            audio/aac:
+              schema:
+                format: binary
+                type: string
+            audio/flac:
+              schema:
+                format: binary
+                type: string
+            audio/mpeg:
+              schema:
+                format: binary
+                type: string
+            audio/ogg:
+              schema:
+                format: binary
+                type: string
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+            text/event-stream:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A song (input: the lyrics, instructions: the music) or speech (input: the text; voice, language, instructions, ref_audio, ref_text, speakers): response_format wav, pcm (16-bit mono 24 kHz), mp3, opus, aac, flac or url; pcm and the encoded formats are sent as the sound is made (Transfer-Encoding: chunked, as OpenAI''s), wav with stream: true; speed 0.25-4; input may be a list of texts, said in turn as one stream (gap seconds between); stream_format sse sends speech.audio.delta events'
+      tags:
+      - openai
+  /v1/audio/transcriptions:
+    post:
+      operationId: transcriptions
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AudioTranscriptionsBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transcript'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A recording written down, to the recogniser (OpenAI''s whisper-1, or no name: the one here); JSON only, no multipart form'
+      tags:
+      - openai
+  /v1/audio/voices/{name}:
+    get:
+      operationId: voiceSample
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A saved voice''s sample (audio.voices.list''s sample); deprecated: system.files.get'
+      tags:
+      - files
+  /v1/chat/completions:
+    post:
+      operationId: chat
+      requestBody:
+        content:
+          application/json:
+            example:
+              messages:
+              - content: Hello
+                role: user
+              stream: false
+            schema:
+              $ref: '#/components/schemas/ChatBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatCompletion'
+            text/event-stream:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Chat (stream: true for server-sent events; tools), to the chat model named (its X-Keep-Up-S header keeps it loaded that long after); a picture-to-SVG model (unlimited-svg): the picture an image_url part of the last user message (a data: URL or upload:<name>), the SVG the answer'
+      tags:
+      - openai
+  /v1/images/edits:
+    post:
+      operationId: edits
+      requestBody:
+        content:
+          application/json:
+            example:
+              images:
+              - data:image/png;base64,...
+              prompt: make it night
+            schema:
+              $ref: '#/components/schemas/ImageEditsBody'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ImageEditsBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pictures'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Edits: multipart (image, image[] ...) or JSON images, to the image model named'
+      tags:
+      - openai
+  /v1/images/files/{name}:
+    get:
+      operationId: imageFile
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      - description: 'bytes=a-b, bytes=a- or bytes=-n (one span): answered 206 with Content-Range'
+        in: header
+        name: Range
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            image/png:
+              schema:
+                format: binary
+                type: string
+            video/mp4:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        '206':
+          content:
+            image/png:
+              schema:
+                format: binary
+                type: string
+            video/mp4:
+              schema:
+                format: binary
+                type: string
+          description: the span asked for
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A picture an answer links (data[].url of image.generate / image.edit); deprecated: system.files.get'
+      tags:
+      - files
+  /v1/images/generations:
+    post:
+      operationId: generations
+      requestBody:
+        content:
+          application/json:
+            example:
+              prompt: a lighthouse at dusk
+              size: 1024x1024
+            schema:
+              $ref: '#/components/schemas/ImageGenerationsBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pictures'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'Pictures (OpenAI''s images API, and ours: steps, seed, sampler, schedule, cfg, negative_prompt, loras, options), to the image model named'
+      tags:
+      - openai
+  /v1/model3d/files/{name}:
+    get:
+      operationId: model3dFile
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                format: binary
+                type: string
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+            image/png:
+              schema:
+                format: binary
+                type: string
+            model/gltf-binary:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A mesh an answer links (data[].url of model3d.generate / model3d.rig; a splatting model''s: 3D Gaussian splats, <file>.ply), or its picture (.png) or record (.json); deprecated: system.files.get'
+      tags:
+      - files
+  /v1/models:
+    get:
+      operationId: models
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DoorModels'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: The enabled chat, image and audio models
+      tags:
+      - openai
+  /v1/realtime:
+    get:
+      operationId: realtime
+      parameters:
+      - description: 'a full-duplex speech model (a card whose speech list says realtime); none: the loaded or first enabled one'
+        in: query
+        name: model
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A live voice conversation: a WebSocket (Upgrade: websocket) of OpenAI Realtime''s events - session.update, input_audio_buffer.append (pcm16 24 kHz, g711, or pcm_f32le), response.* with the model''s speech and text as made; barge-in, tool calls; the token as Authorization or the sub-protocol openai-insecure-api-key.<token> (docs/api/realtime.md)'
+      tags:
+      - openai
+  /v1/video/files/{name}:
+    get:
+      operationId: videoFile
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      - description: 'bytes=a-b, bytes=a- or bytes=-n (one span): answered 206 with Content-Range'
+        in: header
+        name: Range
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            image/png:
+              schema:
+                format: binary
+                type: string
+            video/mp4:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        '206':
+          content:
+            image/png:
+              schema:
+                format: binary
+                type: string
+            video/mp4:
+              schema:
+                format: binary
+                type: string
+          description: the span asked for
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A finished clip: <clip>.mp4 (video.jobs.list''s file, video.status''s and video.timeline''s file URLs); also <clip>.preview.png (video.status''s preview while it samples), <clip>.last.png (a clip''s last frame) and a film''s live HLS playlist and segments; byte ranges; deprecated: system.files.get'
+      tags:
+      - files
+  /v1/video/thumbs/{name}:
+    get:
+      operationId: videoThumb
+      parameters:
+      - description: the file's name as the answer's url has it
+        in: path
+        name: name
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          content:
+            image/webp:
+              schema:
+                format: binary
+                type: string
+          description: the file
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A finished clip''s 240-pixel still, 5 s in (video.timeline''s thumb); deprecated: system.files.get'
+      tags:
+      - files
+components:
+  schemas:
+    AudioSpeechBody:
+      additionalProperties: true
+      description: 'What /internal_api/v1/audio/speech takes: a song (a song model: input the lyrics, instructions the music) or speech (a speech model: input the text; voice, language, instructions, ref_audio, ref_text, speakers ...), as the model this server runs is'
+      properties:
+        audio:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a song made from a recording (a cover, a repaint, an extension): base64 or a data: URL'
+        cfg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: guidance (also as guidance_scale)
+        continue_from:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'speech: carry on from a speech file made here (its name or url)'
+        gap:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 0.3
+          description: 'a list of texts: the silence between them in seconds, 0-5 (0.3 by default)'
+          maximum: 5.0
+          minimum: 0.0
+        input:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'a song: the lyrics ([verse] / [chorus] tags on lines of their own; empty: instrumental; also as lyrics); speech: the text to say (required; also as text), or a list of texts said in turn as one stream (the same voice and seed, `gap` seconds between)'
+        instructions:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a song: the music - genre, mood, tempo, instruments, voice (required unless a recording is given; also as prompt or description); speech: how to say it, the voice to make up, or a cloned voice''s direction'
+        language:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a song: the lyrics'' language as a code; speech: the language spoken (auto by default)'
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'this server''s model (another: 404)'
+        normalize:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'speech: false says the text as written (default: symbols as words, no markdown)'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: 'the engine''s own options, {NAME: value} (/internal_api/info lists them)'
+        ref_audio:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'speech: a recording of the voice to clone (base64 or a data: URL)'
+        ref_audios:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+        ref_text:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'speech: what the recording says'
+        request_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the front door's job id (POST /internal_api/cancel {id} stops it)
+        response_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'wav (a song''s default: the file), pcm (16-bit mono, 24 kHz), mp3, opus, aac, flac (streamed as made), or url (JSON with its link; needs an output directory)'
+        sample_rate:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'the rate of the sound in Hz, 8000-96000 (pcm: 24000 by default, OpenAI''s; else the engine''s), said in X-Sample-Rate'
+          maximum: 96000
+          minimum: 8000
+        seconds:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'a song: its length; speech: the most to make (also as duration, or max_new_tokens: frames)'
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        speakers:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: 'speech: a script''s speakers, Speaker 1''s first - a saved voice''s name, a recording, or {ref_audio | voice, ref_text}'
+          maxItems: 4
+        speed:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 1.0
+          description: how fast it is said, 0.25-4 (OpenAI's), over the whole answer
+          maximum: 4.0
+          minimum: 0.25
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: also as num_inference_steps
+        stream:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: true (or stream_format) sends a wav as it is made (unknown lengths)
+        stream_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: audio (the audio bytes, streamed) or sse (speech.audio.delta events, then speech.audio.done with the file's link)
+        voice:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'speech: a built-in voice or a saved one'
+        voices:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          description: speakers' older forms (saved voices' names; recordings), folded into speakers
+      type: object
+    AudioTranscriptionsBody:
+      additionalProperties: true
+      description: 'What OpenAI''s transcriptions take here (JSON only, no multipart form): the recording and how to write it down'
+      properties:
+        audio:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the recording: WAV, MP3, FLAC, Ogg or M4A as base64 or a data: URL (also as file)'
+        gap_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the spoken stretches too, split at pauses at least this many seconds long (the answer's spoken)
+        language:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the language spoken: a code or a name (none: detected)'
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the recogniser''s id (OpenAI''s whisper-1, or none: the one here)'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: 'the engine''s own options, {NAME: value}'
+        prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: text leading the first window
+        timestamp_granularities:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+        translate:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'into English (also as task: translate)'
+        words:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: each word timed (default true; OpenAI's timestamp_granularities ["word"] asks for them too)
+      type: object
+    ChatBody:
+      additionalProperties: true
+      description: 'A chat: OpenAI''s chat completions body (and /internal_api/chat''s: effort, thinking)'
+      properties:
+        chat_template_kwargs:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: 'llama.cpp''s: enable_thinking (false answers without thinking), reasoning_effort'
+        max_completion_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        max_tokens:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        messages:
+          description: '[{role, content}]: content a string or OpenAI''s parts (text, image_url); an assistant''s reasoning_content (/internal_api/chat: thinking) and tool_calls'
+          items:
+            type: object
+          type: array
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id (any: the one served)'
+        reasoning_effort:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'none, low, medium, high or max (/internal_api/chat: effort)'
+        stream:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'as server-sent events (default false; /internal_api/chat: true, as lines)'
+        temperature:
+          anyOf:
+          - type: number
+          - type: 'null'
+        think_budget:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: '0: no thinking - closed before it starts, as enable_thinking false; another number leaves the thinking as the effort says'
+          minimum: 0
+        tool_choice:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'none: no tools'
+        tools:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: OpenAI tool definitions
+        top_p:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - messages
+      type: object
+    ChatChoice:
+      description: One answer of a chat
+      properties:
+        finish_reason:
+          description: stop, length or tool_calls
+          type: string
+        index:
+          type: integer
+        logprobs:
+          anyOf:
+          - {}
+          - type: 'null'
+          description: 'logprobs: true - each token''s log-probability (OpenAI''s {content: [...]}); else null'
+        message:
+          $ref: '#/components/schemas/ChatMessage'
+      required:
+      - index
+      - message
+      - finish_reason
+      type: object
+    ChatCompletion:
+      description: 'A chat''s answer (OpenAI''s chat.completion; with stream: true its chat.completion.chunk events instead)'
+      properties:
+        choices:
+          items:
+            $ref: '#/components/schemas/ChatChoice'
+          type: array
+        created:
+          type: integer
+        id:
+          description: chatcmpl-<unix seconds>
+          type: string
+        model:
+          type: string
+        object:
+          description: chat.completion
+          type: string
+        timings:
+          $ref: '#/components/schemas/ChatTimings'
+          description: 'nextsycl''s: the prompt and the answer''s counts, times and energy (llama.cpp''s names)'
+        usage:
+          $ref: '#/components/schemas/ChatUsage'
+      required:
+      - id
+      - object
+      - created
+      - model
+      - choices
+      - usage
+      - timings
+      type: object
+    ChatMessage:
+      description: The assistant's message
+      properties:
+        content:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the text; null when the answer is only tool calls
+        reasoning_content:
+          description: the model's thinking (empty when it did not think)
+          type: string
+        role:
+          description: assistant
+          type: string
+        tool_calls:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: 'the tools it called: {id, type: function, function: {name, arguments}}'
+      required:
+      - role
+      - reasoning_content
+      type: object
+    ChatTimings:
+      description: A chat's timings (llama.cpp's names)
+      properties:
+        energy_wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+        predicted_n:
+          description: the answer's tokens
+          type: integer
+        predicted_per_second:
+          type: number
+        prompt_ms:
+          type: number
+        prompt_n:
+          description: the prompt's tokens read (those the cache had not)
+          type: integer
+      required:
+      - prompt_n
+      - prompt_ms
+      - predicted_n
+      - predicted_per_second
+      type: object
+    ChatUsage:
+      description: A chat's token counts
+      properties:
+        completion_tokens:
+          type: integer
+        energy_wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'the cards'' energy over the request, watt-hours (none: the driver does not say)'
+        prompt_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+      required:
+      - prompt_tokens
+      - completion_tokens
+      - total_tokens
+      type: object
+    DoorModel:
+      description: An enabled model, as OpenAI lists them (with its kind and title)
+      properties:
+        created:
+          type: integer
+        id:
+          type: string
+        kind:
+          description: llm, image or audio
+          type: string
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: its title
+        object:
+          description: model
+          type: string
+        owned_by:
+          type: string
+      required:
+      - id
+      - object
+      - owned_by
+      - created
+      - kind
+      type: object
+    DoorModels:
+      description: 'OpenAI''s list: the enabled chat, image and audio models'
+      properties:
+        data:
+          items:
+            $ref: '#/components/schemas/DoorModel'
+          type: array
+        object:
+          description: list
+          type: string
+      required:
+      - object
+      - data
+      type: object
+    FileName:
+      description: A file a link names (`.../files/{name}`)
+      properties:
+        name:
+          description: the file's name as the answer's url has it
+          type: string
+      required:
+      - name
+      type: object
+    ImageEditsBody:
+      additionalProperties: true
+      description: 'What OpenAI''s edits take here (/v1/images/edits): JSON with the pictures as base64 or data: URLs, or the same fields as a multipart form (image, image[] files; options and loras as JSON text)'
+      properties:
+        cfg:
+          anyOf:
+          - type: number
+          - type: 'null'
+        images:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          description: the pictures, the one to change first, then references (up to 8; also as image)
+          maxItems: 8
+        loras:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          items:
+            oneOf:
+            - description: name:scale
+              type: string
+            - properties:
+                name:
+                  type: string
+                scale:
+                  default: 1
+                  type: number
+              required:
+              - name
+              type: object
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+        n:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 1
+          maximum: 8
+          minimum: 1
+        negative_prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+        prompt:
+          description: the instructions; they name the pictures ("the hat from picture 2")
+          type: string
+        reference:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: a plain img2img (the pictures do not condition)'
+        response_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: url or b64_json
+        sampler:
+          anyOf:
+          - type: string
+          - type: 'null'
+        schedule:
+          anyOf:
+          - type: string
+          - type: 'null'
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 0
+        size:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'WxH (default: the last picture''s aspect at the model''s size)'
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+        strength:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 1
+          description: 'how far from the first picture, 0.05-1 (1, the default: as far as a new one)'
+          maximum: 1
+          minimum: 0.05
+      required:
+      - prompt
+      type: object
+    ImageGenerationsBody:
+      additionalProperties: true
+      description: 'What OpenAI''s images API takes here (/v1/images/generations, and the image server''s own route): OpenAI''s fields and ours'
+      properties:
+        background:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'transparent: an alpha channel (a model that makes one: image.info''s transparent)'
+        cfg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the guidance scale (also as guidance_scale, true_cfg_scale)
+        image:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'an init picture (base64 or a data: URL; also as init_image): a plain img2img from it, at strength below 1'
+        loras:
+          anyOf:
+          - items: {}
+            type: array
+          - type: 'null'
+          description: 'LoRAs for this request: each "name:scale" (a registered LoRA''s id or a file) or {name, scale}; [] unloads them'
+          items:
+            oneOf:
+            - description: name:scale
+              type: string
+            - properties:
+                name:
+                  type: string
+                scale:
+                  default: 1
+                  type: number
+              required:
+              - name
+              type: object
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id (OpenAI''s own names - dall-e-3, gpt-image-1 - mean the image model here; none: the loaded or first enabled one)'
+        n:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 1
+          description: pictures (each with the next seed)
+          maximum: 8
+          minimum: 1
+        negative_prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'what not to draw (true guidance: cfg above 1)'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: 'the engine''s own options, {NAME: value} (image.info lists them)'
+        prompt:
+          description: what to draw
+          type: string
+        response_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'url (a link: GET it with the token) or b64_json (the PNG as base64)'
+        sampler:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'ComfyUI''s names (euler, euler_ancestral, dpmpp_2m ...: image.info''s samplers)'
+        schedule:
+          anyOf:
+          - type: string
+          - type: 'null'
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          minimum: 0
+        shift:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the schedule's shift (a model whose info says shift)
+        size:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'WxH, e.g. 1024x1024, both multiples of the model''s grid (default: the model''s, or an init picture''s aspect); auto: the default'
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: sampling steps (also as num_inference_steps); a few-step model runs its own count
+        strength:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'with an init picture: how far from it (0.05-1)'
+          maximum: 1
+          minimum: 0.05
+      required:
+      - prompt
+      type: object
+    PictureMade:
+      description: 'A picture made: its link (response_format url) or its PNG (b64_json)'
+      properties:
+        b64_json:
+          anyOf:
+          - type: string
+          - type: 'null'
+        height:
+          type: integer
+        revised_prompt:
+          type: string
+        seed:
+          type: integer
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+        width:
+          type: integer
+      required:
+      - revised_prompt
+      - seed
+      - width
+      - height
+      type: object
+    Pictures:
+      description: OpenAI's images answer, with how they were made (`nextsycl`)
+      properties:
+        created:
+          type: integer
+        data:
+          items:
+            $ref: '#/components/schemas/PictureMade'
+          type: array
+        nextsycl:
+          $ref: '#/components/schemas/PicturesRun'
+      required:
+      - created
+      - data
+      - nextsycl
+      type: object
+    PicturesRun:
+      description: How pictures were made
+      properties:
+        loras:
+          description: name:scale, as merged
+          items:
+            type: string
+          type: array
+        seconds:
+          type: number
+        seed:
+          description: the first picture's; the n-th is seed + n
+          type: integer
+        steps:
+          type: integer
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the card's energy, watt-hours
+      required:
+      - seconds
+      - steps
+      - seed
+      - loras
+      type: object
+    RealtimeQuery:
+      description: The model a live conversation is with (OpenAI Realtime's query)
+      properties:
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'a full-duplex speech model (a card whose speech list says realtime); none: the loaded or first enabled one'
+      type: object
+    Sound:
+      description: 'A sound made (response_format url): its link and settings, and how it was made'
+      properties:
+        created:
+          type: integer
+        data:
+          items:
+            $ref: '#/components/schemas/SoundItem'
+          type: array
+        nextsycl:
+          $ref: '#/components/schemas/SoundRun'
+      required:
+      - created
+      - data
+      - nextsycl
+      type: object
+    SoundItem:
+      additionalProperties: true
+      description: 'A song or speech made here (response_format url): its link and what it was made from (the WAV''s own tags)'
+      properties:
+        created:
+          description: unix seconds
+          type: integer
+        lyrics:
+          description: a song's lyrics ("" none)
+          type: string
+        prompt:
+          description: 'a song: its description; speech: the text said'
+          type: string
+        seconds:
+          description: seconds of sound
+          type: number
+        url:
+          description: the WAV (GET it with the token; byte ranges)
+          type: string
+      required:
+      - url
+      - prompt
+      - lyrics
+      - seconds
+      - created
+      type: object
+    SoundRun:
+      additionalProperties: true
+      description: How a sound was made
+      properties:
+        cfg:
+          type: number
+        seconds:
+          description: seconds of sound
+          type: number
+        seed:
+          type: integer
+        steps:
+          type: integer
+        took:
+          type: number
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - took
+      - seconds
+      - seed
+      - steps
+      - cfg
+      type: object
+    Span:
+      description: 'A stretch where words are spoken (gap_s: pauses at least that long split them)'
+      properties:
+        end:
+          type: number
+        start:
+          type: number
+      required:
+      - start
+      - end
+      type: object
+    Timed:
+      description: A stretch or a word of a transcript, timed
+      properties:
+        end:
+          type: number
+        probability:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'a word: the model''s mean probability of its tokens'
+        start:
+          description: seconds from the recording's start
+          type: number
+        text:
+          type: string
+      required:
+      - start
+      - end
+      - text
+      type: object
+    Transcript:
+      description: A recording written down
+      properties:
+        created:
+          type: integer
+        duration:
+          description: seconds of recording
+          type: number
+        language:
+          description: 'the language written down (a code: en), detected or as asked'
+          type: string
+        model:
+          type: string
+        nextsycl:
+          $ref: '#/components/schemas/TranscriptRun'
+        segments:
+          description: stretches timed by the model's timestamp tokens
+          items:
+            $ref: '#/components/schemas/Timed'
+          type: array
+        spoken:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/Span'
+            type: array
+          - type: 'null'
+          description: 'gap_s: the spoken stretches'
+        text:
+          description: the whole transcript
+          type: string
+        words:
+          description: 'each word timed (empty with words: false)'
+          items:
+            $ref: '#/components/schemas/Timed'
+          type: array
+      required:
+      - model
+      - text
+      - language
+      - duration
+      - segments
+      - words
+      - created
+      - nextsycl
+      type: object
+    TranscriptRun:
+      description: How a transcript was made
+      properties:
+        seconds:
+          description: seconds of recording
+          type: number
+        took:
+          type: number
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - took
+      - seconds
+      type: object
