@@ -326,7 +326,15 @@ the host's room - MemAvailable, and under a cgroup memory limit that limit less 
 and what to do, no allocation tried. Checked: a 20 GiB container refused it ("the experts of the streamed blocks need
 15.7 GiB of pinned host memory and 8.0 GiB must stay free, but the host has 19.7 GiB available now ..."). What it cannot
 cover: a model that loads *after* the MoE worker and pins host memory without declaring `ram_gib` (the door checks only
-those that do), and the studio's slot rule, which still counts every video worker as 15 GiB (slots.rs).
+those that do). Chat cards that pin host memory and declare no `ram_gib` yet (a follow-up, left alone here): the
+deepseek-r1, deepseek-v4 and deepseek-v4.1 cards, glm-5.3-flash-reap50's and nemotron-3.5-super-iq1m's.
+
+**The studio's slot rule** counts each worker at its model's drop: the registry entry's `ram_gib`, else its card's (the
+studio reads both at its start: `slots::ram_table`), else the flat 15 GiB. A worker still loading counts at its model's
+figure, and the further clips at theirs, in the queue's order - including the second of two clips that would start
+together on an idle box, which the old rule let through unchecked. So two MoE workers (31 + 31 + 8 GiB floor) never start
+together on hardac1 (~57 GiB available), a MoE and a dense one do (31 + 15 + 8), and a MoE clip waits beside a running
+MoE worker until the host has its 31 GiB (test `a_worker_counts_at_its_models_ram`).
 
 **`moe-resident` stays 0.** Short clips pay for the copies: at 2,131 tokens (384x288, 2 s) a step takes 1.09 s against the
 dense 0.64 (+70%), at 4,518 tokens +16%, with 8 blocks resident still +9%. All 20 do not fit the card (29.4 GiB), so no

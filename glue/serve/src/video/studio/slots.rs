@@ -3,8 +3,9 @@
 //! - **A card is usable** when the daemon serves it, nothing runs or waits for it, and the front door does not say a pin or
 //!   hold has it (`blocked`, a chat model kept there included). With nothing running one clip is always let through, on
 //!   whatever card: it waits there for room as it always did.
-//! - **Host memory**: a worker's MemAvailable drop is about `WORKER_RAM_MB`; a further clip must leave `RAM_FLOOR_MB`. A worker
-//!   still loading has not shown its drop yet, so it counts as well. The first clip has no such check.
+//! - **Host memory**: a worker's MemAvailable drop is its model's `ram_gib` (its registry entry's, else its card's: the H3 MoE
+//!   cards say 31), else about `WORKER_RAM_MB`; a further clip must leave `RAM_FLOOR_MB`. A worker still loading has not
+//!   shown its drop yet, so it counts as well. The first clip has no such check.
 //! - **A clip that needs another's output runs after it.** A clip naming an anchor (prev, first ...) resolves it when it
 //!   starts, against the clips its series has finished: it waits for its own series' running clips, and what of that series
 //!   is queued behind it waits too. A clip naming a running clip's files (h3_...[.mp4, .last.png, .lastlat.safetensors ...]) waits
@@ -17,8 +18,25 @@ use serde_json::Value;
 
 use super::queue::{label_prefix, project_of, s, Queue, MAGIC};
 
-/// A video worker's drop in MemAvailable (one REF2VA worker on hardac1: about 15 GiB)
+/// A video worker's drop in MemAvailable when its model says none (one REF2VA worker on hardac1: about 15 GiB; measured
+/// 2026-12-01: 15.8 GiB with the pinned text encoder)
 pub const WORKER_RAM_MB: u64 = 15 * 1024;
+
+/// Each video model's worker drop in MemAvailable, MiB, by registry id: its entry's `ram_gib`, else its model card's (by the
+/// entry's `catalog`, else its id); models with neither are left out (`WORKER_RAM_MB` then)
+pub fn ram_table(entries: &[Value], cards: &[Value]) -> Vec<(String, u64)> {
+    let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    entries.iter().filter(|m| m["kind"] == "video").filter_map(|m| {
+        let card = cards.iter().find(|c| [s(m, "catalog"), s(m, "id")].iter().any(|i| !i.is_empty() && c["id"] == i.as_str()));
+        let gib = m["ram_gib"].as_f64().or_else(|| card.and_then(|c| c["ram_gib"].as_f64())).filter(|g| *g > 0.0)?;
+        Some((s(m, "id"), (gib * 1024.0) as u64))
+    }).collect()
+}
+
+/// A worker's drop for model `id` (None: the daemon's default model) from `table`, else `WORKER_RAM_MB`
+pub fn worker_mb(table: &[(String, u64)], id: Option<&str>) -> u64 {
+    id.and_then(|id| table.iter().find(|(i, _)| i == id)).map_or(WORKER_RAM_MB, |(_, mb)| *mb)
+}
 /// What a further clip must leave of MemAvailable
 pub const RAM_FLOOR_MB: u64 = 8 * 1024;
 
@@ -39,9 +57,10 @@ pub fn mem_available_mb(meminfo: &str) -> Option<u64> {
 }
 
 /// The room now. `engine`: the daemon's /internal_api/engine/status (None: it does not answer); `running`: the studio's clips running,
-/// `loading`: those whose worker has not loaded yet; `host_mb`: host memory free (the door's figure through the daemon,
-/// else MemAvailable; None: not known, no check)
-pub fn room(engine: Option<&Value>, running: usize, loading: usize, host_mb: Option<u64>) -> Room {
+/// `loading`: the drops (MiB) of those whose worker has not loaded yet; `host_mb`: host memory free (the door's figure through
+/// the daemon, else MemAvailable; None: not known, no check); `next`: the drops (MiB) of the clips that would take the
+/// further slots, in the queue's order (past its end: `WORKER_RAM_MB` each)
+pub fn room(engine: Option<&Value>, running: usize, loading: &[u64], host_mb: Option<u64>, next: &[u64]) -> Room {
     let Some(gpus) = engine.and_then(|e| e["gpus"].as_array()).filter(|g| !g.is_empty()) else {
         return Room { total: 1, free: usize::from(running == 0), why: None };
     };
@@ -51,20 +70,37 @@ pub fn room(engine: Option<&Value>, running: usize, loading: usize, host_mb: Opt
     let waiting = e["queued"].as_array().map_or(0, Vec::len);
     let mut free = open.len().saturating_sub(waiting);
     let mut why = None;
-    if running == 0 {
-        // the first clip: as before, whatever the cards say; it waits on one
-        return Room { total: gpus.len(), free: free.max(1), why };
+    // the first clip, with nothing running, goes whatever the cards and the host say (it waits on one, as it always did);
+    // the clips beside it are further ones: two heavy workers (the H3 MoE's, 31 GiB each) never start together on a host
+    // that cannot hold both
+    let first = running == 0;
+    if first {
+        free = free.max(1);
     }
     // a worker already up on the card a clip would take has shown its drop
     let new_workers = open.iter().take(free).filter(|g| g["worker"].is_null()).count();
-    if let Some(mb) = host_mb.filter(|_| new_workers > 0) {
-        let spare = mb.saturating_sub(loading as u64 * WORKER_RAM_MB).saturating_sub(RAM_FLOOR_MB);
-        let fit = (spare / WORKER_RAM_MB) as usize;
+    if let Some(mb) = host_mb.filter(|_| new_workers > usize::from(first)) {
+        let mut spare = mb.saturating_sub(loading.iter().sum::<u64>()).saturating_sub(RAM_FLOOR_MB);
+        // the further workers in the order their clips would start, each at its model's drop
+        let mut fit = 0;
+        if first {
+            spare = spare.saturating_sub(next.first().copied().unwrap_or(WORKER_RAM_MB));
+            fit = 1;
+        }
+        while fit < new_workers {
+            let need = next.get(fit).copied().unwrap_or(WORKER_RAM_MB);
+            if need > spare {
+                break;
+            }
+            spare -= need;
+            fit += 1;
+        }
         if fit < new_workers {
             free -= new_workers - fit;
+            let need = next.get(fit).copied().unwrap_or(WORKER_RAM_MB);
             why = Some(format!("host memory: {} GiB available, a further worker takes about {} GiB and must leave {} GiB{}",
-                               mb / 1024, WORKER_RAM_MB / 1024, RAM_FLOOR_MB / 1024,
-                               if loading > 0 { format!(" ({loading} still loading counted)") } else { String::new() }));
+                               mb / 1024, need / 1024, RAM_FLOOR_MB / 1024,
+                               if loading.is_empty() { String::new() } else { format!(" ({} still loading counted)", loading.len()) }));
         }
     }
     Room { total: gpus.len(), free, why }
@@ -228,48 +264,79 @@ mod tests {
     #[test]
     fn one_clip_per_usable_card() {
         let both = engine(json!([{"gpu": 0, "running": null}, {"gpu": 1, "running": null}]));
-        assert_eq!(room(Some(&both), 0, 0, Some(40_000)), Room { total: 2, free: 2, why: None });
+        assert_eq!(room(Some(&both), 0, &[], Some(40_000), &[]), Room { total: 2, free: 2, why: None });
         let one = engine(json!([{"gpu": 0, "running": {"id": 1}}, {"gpu": 1, "running": null}]));
-        assert_eq!(room(Some(&one), 1, 0, Some(40_000)).free, 1);
+        assert_eq!(room(Some(&one), 1, &[], Some(40_000), &[]).free, 1);
         let none = engine(json!([{"gpu": 0, "running": {"id": 1}}, {"gpu": 1, "running": {"id": 2}}]));
-        assert_eq!(room(Some(&none), 2, 0, Some(40_000)).free, 0);
+        assert_eq!(room(Some(&none), 2, &[], Some(40_000), &[]).free, 0);
         // a job waiting in the daemon has the card it is about to get
         let mut q = one.clone();
         q["queued"] = json!([9]);
-        assert_eq!(room(Some(&q), 2, 0, Some(40_000)).free, 0);
+        assert_eq!(room(Some(&q), 2, &[], Some(40_000), &[]).free, 0);
     }
 
     #[test]
     fn a_card_a_pin_or_hold_has_is_no_slot_but_the_first_clip_still_goes() {
         let mut e = engine(json!([{"gpu": 0, "running": {"id": 1}}, {"gpu": 1, "running": null}]));
         e["blocked"] = json!([1]);
-        assert_eq!(room(Some(&e), 1, 0, Some(40_000)).free, 0);
+        assert_eq!(room(Some(&e), 1, &[], Some(40_000), &[]).free, 0);
         let mut idle = engine(json!([{"gpu": 0, "running": null}, {"gpu": 1, "running": null}]));
         idle["blocked"] = json!([0, 1]);
-        assert_eq!(room(Some(&idle), 0, 0, Some(40_000)).free, 1, "it waits on one, as it did");
+        assert_eq!(room(Some(&idle), 0, &[], Some(40_000), &[]).free, 1, "it waits on one, as it did");
     }
 
     #[test]
     fn a_daemon_that_does_not_answer_is_one_clip() {
-        assert_eq!(room(None, 0, 0, None), Room { total: 1, free: 1, why: None });
-        assert_eq!(room(None, 1, 0, None).free, 0);
+        assert_eq!(room(None, 0, &[], None, &[]), Room { total: 1, free: 1, why: None });
+        assert_eq!(room(None, 1, &[], None, &[]).free, 0);
     }
 
     #[test]
     fn host_memory_keeps_a_further_worker_out_and_not_the_first() {
         let e = engine(json!([{"gpu": 0, "running": {"id": 1}}, {"gpu": 1, "running": null}]));
         // the live figure: 43 GiB with one REF2VA worker
-        assert_eq!(room(Some(&e), 1, 0, Some(43 * 1024)).free, 1);
-        assert_eq!(room(Some(&e), 1, 0, Some(23 * 1024)).free, 1, "exactly 8 left");
-        let r = room(Some(&e), 1, 0, Some(23 * 1024 - 1));
+        assert_eq!(room(Some(&e), 1, &[], Some(43 * 1024), &[]).free, 1);
+        assert_eq!(room(Some(&e), 1, &[], Some(23 * 1024), &[]).free, 1, "exactly 8 left");
+        let r = room(Some(&e), 1, &[], Some(23 * 1024 - 1), &[]);
         assert_eq!(r.free, 0);
         assert!(r.why.unwrap().contains("host memory"));
-        assert_eq!(room(Some(&e), 1, 1, Some(30 * 1024)).free, 0, "the first still loading: its drop is still to come");
-        assert_eq!(room(Some(&e), 1, 0, None).free, 1, "not known: no check");
+        assert_eq!(room(Some(&e), 1, &[WORKER_RAM_MB; 1], Some(30 * 1024), &[]).free, 0, "the first still loading: its drop is still to come");
+        assert_eq!(room(Some(&e), 1, &[], None, &[]).free, 1, "not known: no check");
         let idle = engine(json!([{"gpu": 0, "running": null}, {"gpu": 1, "running": null}]));
-        assert_eq!(room(Some(&idle), 0, 0, Some(1024)).free, 2, "no clip running: the rule is about a further one");
+        assert_eq!(room(Some(&idle), 0, &[], Some(1024), &[]).free, 1, "no clip running: the first goes whatever the host says, a second beside it is a further one");
+        assert_eq!(room(Some(&idle), 0, &[], Some(48 * 1024), &[]).free, 2, "two dense workers fit 48 GiB with 8 left");
         let up = engine(json!([{"gpu": 0, "running": {"id": 1}}, {"gpu": 1, "running": null, "worker": {"pid": 4}}]));
-        assert_eq!(room(Some(&up), 1, 0, Some(10 * 1024)).free, 1, "its worker is up: its drop is in the figure");
+        assert_eq!(room(Some(&up), 1, &[], Some(10 * 1024), &[]).free, 1, "its worker is up: its drop is in the figure");
+    }
+
+    /// The H3 MoE's workers (31 GiB, their cards' ram_gib) against the dense ones (15): two MoE workers, or a MoE worker beside
+    /// another heavy one, never start together when the host cannot hold them
+    #[test]
+    fn a_worker_counts_at_its_models_ram() {
+        let entries = vec![json!({"id": "minimax-h3", "kind": "video"}), json!({"id": "minimax-h3-moe", "kind": "video", "ram_gib": 31}),
+                           json!({"id": "minimax-h3-ref2va-moe", "kind": "video", "catalog": "minimax-h3-ref2va-moe"}),
+                           json!({"id": "minimax-h3-regen2k-ic", "kind": "video"}), json!({"id": "glm", "kind": "llm", "ram_gib": 40})];
+        let cards = vec![json!({"id": "minimax-h3-ref2va-moe", "ram_gib": 31}), json!({"id": "minimax-h3-regen2k-ic", "ram_gib": 12})];
+        let t = ram_table(&entries, &cards);
+        assert_eq!(t, vec![("minimax-h3-moe".to_string(), 31 * 1024), ("minimax-h3-ref2va-moe".to_string(), 31 * 1024),
+                           ("minimax-h3-regen2k-ic".to_string(), 12 * 1024)], "the entry's, else its card's; video models only");
+        let (moe, dense) = (worker_mb(&t, Some("minimax-h3-moe")), worker_mb(&t, Some("minimax-h3")));
+        assert_eq!((moe, dense, worker_mb(&t, None)), (31 * 1024, WORKER_RAM_MB, WORKER_RAM_MB));
+        let idle = engine(json!([{"gpu": 0, "running": null}, {"gpu": 1, "running": null}]));
+        // hardac1 idle: ~57 GiB available. Two MoE clips queued: one starts, the other waits for host memory
+        let r = room(Some(&idle), 0, &[], Some(57 * 1024), &[moe, moe]);
+        assert_eq!(r.free, 1);
+        assert!(r.why.as_deref().is_some_and(|w| w.contains("31 GiB")), "{r:?}");
+        // a MoE clip and a dense one: 31 + 15 + 8 = 54 GiB fit 57; not 50
+        assert_eq!(room(Some(&idle), 0, &[], Some(57 * 1024), &[moe, dense]).free, 2);
+        assert_eq!(room(Some(&idle), 0, &[], Some(50 * 1024), &[moe, dense]).free, 1);
+        // a MoE worker still loading counts at its 31 GiB: a dense clip beside it needs 31 + 15 + 8
+        let one = engine(json!([{"gpu": 0, "running": {"id": 1}}, {"gpu": 1, "running": null}]));
+        assert_eq!(room(Some(&one), 1, &[moe], Some(50 * 1024), &[dense]).free, 0);
+        assert_eq!(room(Some(&one), 1, &[moe], Some(55 * 1024), &[dense]).free, 1);
+        // with the MoE worker up (its drop in the figure), a further MoE clip needs its own 31 + 8
+        assert_eq!(room(Some(&one), 1, &[], Some(26 * 1024), &[moe]).free, 0, "57 - 31 = 26 GiB left: no second MoE worker");
+        assert_eq!(room(Some(&one), 1, &[], Some(26 * 1024), &[dense]).free, 1, "a dense one fits: 15 + 8 <= 26");
     }
 
     #[test]

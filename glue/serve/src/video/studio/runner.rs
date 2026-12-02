@@ -277,11 +277,27 @@ impl Studio {
         Some(e)
     }
 
-    /// Clips possible now, with the host's memory by the door's figure, else this machine's
+    /// Clips possible now, with the host's memory by the door's figure, else this machine's; each worker loading and each further
+    /// one (the queue's next clips in order, then `extra`: a request about to start) counted at its model's drop
     pub(super) fn room(&self, st: &State, es: Option<&Value>) -> super::slots::Room {
-        let loading = st.running.iter().filter(|j| !worker_loaded(&j.last)).count();
+        self.room_with(st, es, None)
+    }
+
+    pub(super) fn room_with(&self, st: &State, es: Option<&Value>, extra: Option<&Value>) -> super::slots::Room {
+        let drop = |it: &Value| self.drop_of(it);
+        let loading: Vec<u64> = st.running.iter().filter(|j| !worker_loaded(&j.last)).map(|j| drop(&j.rec)).collect();
         let host = es.and_then(|e| e["host_free_mb"].as_u64()).or_else(|| std::fs::read_to_string(&self.meminfo).ok().and_then(|m| super::slots::mem_available_mb(&m)));
-        super::slots::room(es, st.running.len(), loading, host)
+        let cards = es.and_then(|e| e["gpus"].as_array()).map_or(1, Vec::len);
+        let recs: Vec<Value> = st.running.iter().map(|j| j.rec.clone()).collect();
+        let order = super::slots::plan(&st.q, &recs, cards, &|i| self.has_own(i));
+        let next: Vec<u64> = order.starts.iter().map(|i| drop(&st.q.items[*i])).chain(extra.map(drop)).collect();
+        super::slots::room(es, st.running.len(), &loading, host, &next)
+    }
+
+    /// A clip's worker drop in host memory, MiB: its engine's model's (slots::worker_mb)
+    fn drop_of(&self, it: &Value) -> u64 {
+        let name = super::queue::engine_name(it["engine"].as_str());
+        super::slots::worker_mb(&self.worker_ram, Some(&super::queue::engine_id(&name)))
     }
 
     /// Every running clip asked about; those that ended go to `ended`. What `status` answers from.

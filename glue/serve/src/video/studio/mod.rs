@@ -156,6 +156,8 @@ pub struct Studio {
     pub running_names: Mutex<Vec<String>>,
     /// HTTPS beside the plain port (crate::tls): its certificate, for GET /cert.pem
     pub tls: std::sync::OnceLock<Arc<crate::tls::Tls>>,
+    /// each video model's worker drop in host memory, MiB, by registry id (slots::ram_table: its entry's or card's ram_gib)
+    pub worker_ram: Vec<(String, u64)>,
 }
 
 pub struct Options {
@@ -171,6 +173,9 @@ pub struct Options {
     pub logs: PathBuf,
     /// nextsycl: the front end's denoiser names and the daemon's model ids (INT8 -> minimax-h3, ...)
     pub engines: Vec<(String, String)>,
+    /// each video model's worker drop in host memory, MiB, by registry id (slots::ram_table): what the slot rule counts a
+    /// further worker at (the H3 MoE's 31 GiB against a dense worker's 15)
+    pub worker_ram: Vec<(String, u64)>,
     /// the front door, host:port (None: on its own)
     pub door: Option<String>,
     /// HTTPS beside `listen`, host:port (None: none): the same routes, the certificate in `dir`/tls (crate::tls)
@@ -307,7 +312,7 @@ impl Studio {
         // a card left over and nothing keeps it back: it starts; else it is queued, on whichever card frees first
         // (`queue: false`: busy instead. An all-held queue does not block it)
         let es = self.engine_state();
-        let room = self.room(&st, es.as_ref());
+        let room = self.room_with(&st, es.as_ref(), Some(&item));
         let recs: Vec<Value> = st.running.iter().map(|j| j.rec.clone()).collect();
         let retry_ahead = slots::anchored(&item) && st.ended.iter().any(|j| !j.settled && j.item.is_some() && slots::same_series(&item, &j.rec));
         // its own project or batch paused: it waits with them, a free card or not
@@ -1082,6 +1087,7 @@ pub fn run(o: Options) -> http::Result<()> {
         door_word: Mutex::new(Value::Null),
         running_names: Mutex::new(st_names),
         tls: std::sync::OnceLock::new(),
+        worker_ram: o.worker_ram.clone(),
     });
     if let Some(door) = o.door {
         let me = studio.clone();

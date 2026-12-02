@@ -435,10 +435,20 @@ pub fn studio(raw: &[String]) -> Result<(), String> {
         gpustat: super::opt(raw, "--gpustat").unwrap_or("/run/gpustat.json").into(),
         llm_modes: super::opt(raw, "--llm-modes").map(PathBuf::from),
         engines,
+        worker_ram: worker_ram(),
         // its cards and host memory by the front door's word: this machine's, unless told otherwise ("off": none)
         door: Some(super::opt(raw, "--door").map(str::to_string).or_else(|| std::env::var("NS_VIDEO_DOOR").ok()).unwrap_or_else(|| "127.0.0.1:8000".to_string())).filter(|d| d != "off"),
     })
     .map_err(|e| e.0)
+}
+
+/// Each video model's worker drop in host memory, MiB, by registry id: its entry's ram_gib, else its card's (the slot rule's
+/// figure for a further worker: glue/serve/src/video/studio/slots.rs); none readable: empty (every worker at the flat figure)
+fn worker_ram() -> Vec<(String, u64)> {
+    let cfg = nextsycl_models::config::Config::load();
+    let entries = nextsycl_models::registry::all(&cfg).unwrap_or_default();
+    let cards = nextsycl_models::catalog::Catalog::load(&cfg).map(|c| c.models).unwrap_or_default();
+    nextsycl_serve::video::studio::slots::ram_table(&entries, &cards)
 }
 
 /// `video serve`'s HTTPS port for the studio: NS_VIDEO_HTTPS_PORT, else its port + 1 - unless another of this box's
