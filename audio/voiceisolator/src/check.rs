@@ -100,10 +100,10 @@ pub fn run(e: &VoiceIsolator, dir: &Path, stages: &[&str], log: &mut dyn FnMut(S
     let window = dsp::hann(c.n_fft);
     let bins = c.bins();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
-    // the stages in the precision the requests run in (NS_VI_PRECISION; default float32)
+    // the stages in the precision the requests run in (NS_VI_PRECISION; default bf16x2 where the silo runs it, else float32)
     let precision = std::env::var("NS_VI_PRECISION").unwrap_or_default();
     e.model.set_precision(precision.trim())?;
-    log(format!("precision {}", if precision.trim().is_empty() { "fp32" } else { precision.trim() }));
+    log(format!("precision {}", if precision.trim().is_empty() { "default (bf16x2 with the silo, else fp32)" } else { precision.trim() }));
     for clip in clips(dir) {
         let name = clip.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let (_, input) = read_npy(&clip.join("input.npy"))?;

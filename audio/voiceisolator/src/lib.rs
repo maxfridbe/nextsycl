@@ -46,7 +46,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunks", env: "NS_VI_CHUNKS", value: "N",
                    help: "offline chunks (8 s each) run together in one pass (default 1: one keeps the card busy; more take 1.7 GiB each, held to half the free memory)", at: At::Both },
     EngineOption { name: "precision", env: "NS_VI_PRECISION", value: "fp32|bf16x2|bf16",
-                   help: "the products: fp32 (the default: float32 on the vector units, the reference's numbers) or the silo's XMX compute modes - bf16x2 (each float32 as two bfloat16 parts: 1.2x, voice within 1e-5 of float32's) or bf16 (1.4x, within 1e-3; the package's own CUDA default is bfloat16 autocast)",
+                   help: "the products: bf16x2 (the default where the silo is: each float32 as two bfloat16 parts on XMX, 1.2x, voice within 1e-5 of float32's), fp32 (float32 on the vector units, the reference's numbers; the default without the silo) or bf16 (1.4x, within 1e-3; the package's own CUDA default is bfloat16 autocast)",
                    at: At::Both },
     EngineOption { name: "threads", env: "NS_VI_THREADS", value: "N", help: "host threads for the STFT, its inverse and the resampling (default: the CPUs, at most 16)",
                    at: At::Both },
@@ -310,7 +310,7 @@ impl AudioEngine for VoiceIsolator {
             return Err(Error("the audio contains NaN or infinite samples".into()));
         }
         let threads = self.threads(req);
-        self.model.set_precision(self.opt(req, "precision", "NS_VI_PRECISION").as_deref().unwrap_or("fp32").trim())?;
+        self.model.set_precision(self.opt(req, "precision", "NS_VI_PRECISION").as_deref().unwrap_or("").trim())?;
         let a = dsp::resample(&req.samples, req.rate, c.rate, threads);
         let (voice48, la) = if c.causal {
             if req.chunk_seconds.is_some() || req.overlap_seconds.is_some() {

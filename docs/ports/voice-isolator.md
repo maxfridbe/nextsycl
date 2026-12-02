@@ -103,10 +103,10 @@ audio = the run's seconds / 3; real-time factor = 180 / the run's seconds.
 
 | model, precision | chunks a pass | 180 s took | seconds a minute of audio | x real time |
 |---|---|---|---|---|
-| voice-isolator, fp32 (default) | 1 (default) | 12.04 s | 4.01 | 14.9 |
+| voice-isolator, fp32 | 1 (default) | 12.04 s | 4.01 | 14.9 |
 | voice-isolator, fp32 | 2 | 11.69 s | 3.90 | 15.4 |
 | voice-isolator, fp32 | 8 | 11.68 s | 3.89 | 15.4 |
-| voice-isolator, bf16x2 | 8 | 9.58 s | 3.19 | 18.8 |
+| voice-isolator, bf16x2 (default since 2026-12-01) | 8 | 9.58 s | 3.19 | 18.8 |
 | voice-isolator, bf16 | 8 | 8.40 s | 2.80 | 21.4 |
 | voice-isolator-realtime, fp32, look-ahead 20 ms | lanes of 800 frames | 10.44 s | 3.48 | 17.2 |
 
@@ -122,7 +122,7 @@ time scales with the chunks (one chunk keeps the card busy: 8 together are no fa
 | bf16x2 (two bfloat16 parts a value) | 108.9, 114.2, 116.0 / 92.6, 85.3, 79.9 dB | 1.23x |
 | bf16 | 58.7, 63.3, 66.3 / 58.8, 56.1, 58.8 dB (max error 2e-4 - 1e-3) | 1.41x |
 
-(oneMKL's bf16x3 measured no faster than float32 here and its tf32 mode changed no bit on the B70: not offered.) The
+bf16x2 is the default since 2026-12-01 (the user's choice: 1.23x for a voice within 1e-5 of float32's); `precision: fp32` gives the reference's numbers, and without the silo the engine runs fp32. (oneMKL's bf16x3 measured no faster than float32 here and its tf32 mode changed no bit on the B70: not offered.) The
 package itself runs bfloat16 autocast by default on CUDA, so `bf16` is what its GPU users get; the default here stays
 fp32, the reference's numbers.
 

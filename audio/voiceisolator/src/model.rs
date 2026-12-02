@@ -478,12 +478,20 @@ impl Model {
         Ok(g)
     }
 
-    /// The products' precision: "fp32" (the engine's own float32 products: the reference's numbers), or one of the
+    /// The products' precision: "" (the default: bf16x2 when the silo runs it, else fp32), "fp32" (the engine's own float32 products: the reference's numbers), or one of the
     /// silo's XMX compute modes ("bf16x2": each float32 as two bfloat16 parts; "bf16"); an error when the silo is not
     /// there to run it. (oneMKL's bf16x3 measured no faster than float32 on the B70 and its tf32 changed no bit: left out)
     pub fn set_precision(&self, p: &str) -> Result<()> {
+        if p.is_empty() {
+            // the default: bf16x2 where the silo runs it (1.23x, the voice within 1e-5 of float32's), else float32
+            let silo = ffi::silo()?;
+            // SAFETY: a plain query.
+            let two = silo.is_some_and(|s| unsafe { (s.supported)(2) } == 1);
+            self.mode.store(default_mode(two), std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
         let mode = match p {
-            "fp32" | "" => 0,
+            "fp32" => 0,
             "bf16x2" => 2,
             "bf16" => 4,
             o => return Err(Error(format!("precision {o}: fp32, bf16x2 or bf16"))),
@@ -835,5 +843,19 @@ mod tests {
         assert!(c.causal && c.lookahead_choices == [0, 2, 4] && c.attention_window == 1200);
         assert!(Config::parse(r#"{"width": 512, "dual_mode": true}"#).is_err());
         assert!(Config::parse(r#"{"width": 320, "num_heads": 8}"#).is_err());
+    }
+}
+
+/// The default products' mode: bf16x2 (2) when the silo runs it, else the engine's float32 (0)
+pub fn default_mode(silo_runs_bf16x2: bool) -> i32 {
+    if silo_runs_bf16x2 { 2 } else { 0 }
+}
+
+#[cfg(test)]
+mod default_precision_tests {
+    #[test]
+    fn bf16x2_by_default_where_the_silo_runs_it() {
+        assert_eq!(super::default_mode(true), 2);
+        assert_eq!(super::default_mode(false), 0);
     }
 }
