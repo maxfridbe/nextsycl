@@ -112,6 +112,46 @@ mod api_files_tests {
         }
     }
 
+    /// The routes whose answer is not typed yet (`Untyped` or a bare JSON value: `any` in the clients), each "server:
+    /// METHOD /path". A ratchet: a new route answers a type (a new untyped one fails here), and one typed since comes
+    /// off the list, so it only shrinks
+    const UNTYPED_ANSWERS: &[&str] = &[
+        "audio: POST /internal_api/audio/edit", "audio: POST /internal_api/audio/isolate",
+        "audio: GET /internal_api/history", "audio: GET /internal_api/info", "audio: GET /internal_api/progress",
+        "audio: GET /internal_api/voices", "audio: POST /internal_api/voices/add", "home: POST /internal_api/action",
+        "home: GET /internal_api/chat/held", "home: GET /internal_api/config", "home: GET /internal_api/spec",
+        "home: GET /internal_api/state", "home: GET /internal_api/video/blocked", "image: GET /internal_api/history",
+        "image: GET /internal_api/progress", "image: POST /internal_api/v1/chat/completions",
+        "llm: POST /internal_api/chat", "llm: GET /internal_api/server/requests",
+        "llm: GET /internal_api/server/requests/{id}", "model3d: GET /internal_api/history",
+        "model3d: GET /internal_api/info", "model3d: POST /internal_api/model3d/generate",
+        "model3d: POST /internal_api/model3d/rig", "model3d: GET /internal_api/progress",
+        "video-engine: GET /internal_api/engine/gpus", "video-engine: GET /internal_api/engine/jobs",
+        "video-engine: GET /internal_api/engine/jobs/{id}", "video-engine: GET /internal_api/engine/status",
+        "video: GET /internal_api/canvases", "video: GET /internal_api/clip", "video: GET /internal_api/engines",
+        "video: GET /internal_api/films", "video: POST /internal_api/gen", "video: GET /internal_api/gpu",
+        "video: GET /internal_api/job/{name}", "video: GET /internal_api/join", "video: POST /internal_api/join",
+        "video: GET /internal_api/list", "video: GET /internal_api/plan", "video: POST /internal_api/queue/clear",
+        "video: POST /internal_api/queue/pause", "video: GET /internal_api/scene",
+        "video: POST /internal_api/scene/import", "video: GET /internal_api/status", "video: GET /internal_api/summary",
+        "video: GET /internal_api/templates", "video: GET /internal_api/timeline", "video: POST /internal_api/upload",
+    ];
+
+    #[test]
+    fn untyped_route_answers_only_fall() {
+        let mut have = Vec::new();
+        for (name, _, infos, _) in super::route_tables() {
+            for r in infos.iter().filter(|r| matches!(r.response, rpcgen::Shape::Untyped | rpcgen::Shape::Json)) {
+                have.push(format!("{name}: {} {}", r.method, r.path));
+            }
+        }
+        let new: Vec<&String> = have.iter().filter(|h| !UNTYPED_ANSWERS.contains(&h.as_str())).collect();
+        assert!(new.is_empty(), "routes answering Untyped: give their answers a type (page::Given / Checked<T>, nextcuda's routes.rs files show most):\n  {}",
+                new.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  "));
+        let gone: Vec<&&str> = UNTYPED_ANSWERS.iter().filter(|u| !have.iter().any(|h| h == *u)).collect();
+        assert!(gone.is_empty(), "typed now (take them off UNTYPED_ANSWERS): {gone:?}");
+    }
+
     /// The tree hash of an rpcgen directory: sha256 of the "sha256  path" lines of its .rs and Cargo.toml files, sorted
     /// by path, `target/` left out - what tooling/sync_rpcgen.sh records and the platform's check computes
     fn rpcgen_tree(dir: &std::path::Path) -> String {
