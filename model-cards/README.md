@@ -15,6 +15,7 @@ kind: llm                       # the file's folder
 arch: qwen35                    # the engine that runs it (GGUF general.architecture, or the engine's ARCH)
 title: Qwen3.8-27B UD-Q4_K_M (4-bit; the B70, 128K + 32K)
 about: Qwen's dense Qwen3.8 27B ...
+summary: Qwen3.8-27B quantized to 4-bit ... # two sentences for people choosing a model (below: Summary)
 license: apache-2.0             # optional: the weights' licence (SPDX id, else its name); the front door's model rows show it
 commercial: true                # optional: whether the weights may be used commercially (false: research / non-commercial only)
 license_note: '...'             # optional: what the one word leaves out (other parts' licences, gated terms)
@@ -93,6 +94,18 @@ name and the kind its folder; a file key is defined once (defining it again the 
 a card names is defined; links are https and pinned, with a size and a SHA-256; a model's guide exists; every
 `{role}` in `env` is one of its files or local parts. An entry registered without a card (`models add`) gets the
 guide of a card of its architecture, else of its kind.
+## Summary
+
+`summary` is two plain sentences for someone choosing a model; the front door's page shows them folded under the
+model's name (its registered rows and the ones not downloaded), and `system.models` rows carry them (`summary`: the
+entry's, else the card's). The first says what the card is against its base model - `Qwen3.8-27B quantized to 4-bit
+with a looped-layer adapter`, `MiniMax H3 with Lakonik's 2-step distillation`, `the int8 version of MiniMax-H3-Image`;
+a model with no other card says what it is and does. The second says what that buys or costs against the base or its
+siblings, with the card's or its port's own numbers where there are some: speed (pp / tg for a language model),
+memory or size, what quality it gives up, what it gains or loses, a licence limit that matters (non-commercial).
+No internal paths and no parity figures; nothing the card or its port does not say. `cargo test`
+(`every_model_card_has_a_two_sentence_summary`) holds every card to exactly two sentences.
+
 ## Concurrency and coexistence
 
 Optional; a card with neither block is *unmeasured*: one copy, shared with anything that fits. Bad values refuse the whole catalog at load, naming the file

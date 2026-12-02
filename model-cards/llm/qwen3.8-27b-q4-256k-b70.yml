@@ -8,6 +8,7 @@ commercial: true
 license_note: 'Qwen3.8-27B (Qwen, Apache-2.0); unsloth''s GGUF inherits it.'
 base_model: Qwen3.8-27B             # image.describe: the language model it is (image.describers)
 title: Qwen3.8-27B UD-Q4_K_M (4-bit; the B70 alone, 256K + 32K, 8-bit cache)
+summary: 'Qwen3.8-27B at Unsloth''s 4-bit on the B70 alone, with an 8-bit attention cache so a session holds 256K tokens beside a 32K one. Long context on one card, for a tiny quality cost (the top token the same 99.2% of the time).'
 about: 'Qwen''s dense Qwen3.8 27B: 64 layers (48 gated DeltaNet, 16 gated full attention), a dense SwiGLU; Unsloth''s GGUF - Unsloth''s dynamic 4-bit; 15 GiB'
 gpus: "0"                       # the B65 stays free for other models
 ctx: 262144,32768

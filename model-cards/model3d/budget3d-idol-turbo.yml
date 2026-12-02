@@ -7,6 +7,7 @@ license: apache-2.0
 commercial: true
 license_note: 'Budget3D and Idol weights Apache-2.0, BiRefNet MIT, the FLUX.2 VAE from FLUX.2-klein-4B Apache-2.0; the DINOv3 image encoder is under Meta''s DINOv3 License (gated: its terms accepted on Hugging Face; commercial use allowed, with its acceptable-use and trade-control terms)'
 title: 'Budget3D-Idol-Turbo (a picture to 3D Gaussian splats in 5 steps, any token budget; Apache-2.0)'
+summary: 'Budget3D-Idol with Idol-turbo''s phase-LoRA experts merged in: 5 steps without guidance instead of 50. About 6x faster (5 to 6 seconds against 31 to 36), but its geometry was much looser in one check.'
 about: 'BudgetAny''s Budget3D fine-tune of Sperid Labs'' Idol-turbo: Budget3D-Idol''s pipeline with Idol-turbo''s two phase-LoRA experts (a slow one while t >= 0.5, a fast one below; merged into the matrices at load) in 5 Euler steps without guidance - one denoiser pass a step. Same encoders (DINOv3 gated: pulled with the Hugging Face token), decoders and token budget.'
 gpus: '0,1'
 vram_gib: 6.5                    # B70 peak 5.7 GiB from a picture (encoders of the real shapes, random weights); two merged copies of the adapted matrices

@@ -8,6 +8,7 @@ license: apache-2.0
 commercial: true
 license_note: 'Depth Anything V2 Small is Apache-2.0 (depth-anything/Depth-Anything-V2-Small-hf, its model card). The larger sizes (Base, Large, Giant) are CC-BY-NC-4.0 and are NOT served'
 title: 'Depth Anything V2 Small (depth: video.control''s depth control videos)'
+summary: 'Depth Anything V2 Small turns a picture or video frame into a relative depth map, used to make depth control videos for video.control. The small Apache-2.0 size, about 1 GiB; the larger sizes are non-commercial and are not served.'
 about: 'Depth Anything V2 Small (24.8 M parameters): a picture''s relative inverse depth, near bright - DINOv2 ViT-S/14 and the DPT head at the side nearest 518 on the 14 grid, float32 on one card. video.control with control depth makes a clip''s depth control video with it (one range for the clip), an image-queue job'
 gpus: '0,1'                     # whole on one of them, the first with room (a small model: either card)
 vram_gib: 1.1

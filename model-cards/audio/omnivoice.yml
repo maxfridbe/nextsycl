@@ -7,6 +7,7 @@ id: omnivoice
 kind: audio
 arch: omnivoice
 title: 'OmniVoice Q8_0 (speech in 646 languages, 24 kHz: voices cloned from a recording and its transcript or designed from attributes, non-verbal tags; non-commercial)'
+summary: 'k2-fsa and Xiaomi''s OmniVoice speaks 646 languages at 24 kHz, with voices cloned from a recording and transcript or designed from attributes, plus non-verbal tags. Very light and fast (about 2 GiB, 12 to 20x real time) with the widest language range; non-commercial.'
 about: 'OmniVoice (k2-fsa / Xiaomi, 2026): a diffusion-language-model TTS - a bidirectional Qwen3-0.6B unmasks the 8 codebooks of the Higgs Audio v2 codec (25 frames a second) in 32 guided steps, the length set up front from the text; the codec''s decoder makes 24 kHz sound. omnivoice.cpp''s Q8_0 GGUFs (the backbone Q8_0, the codec''s convolutions half), expanded to half on the card. Voice cloning from a recording and its transcript, voice design from attributes (male / female; child to elderly; five pitches; whisper; ten English accents; twelve Chinese dialects), the two together, the model''s own voice otherwise; non-verbal tags ([laughter], [sigh], [question-en] ...); 646 languages. No built-in voices, no free-form instructions. Weights: CC BY-NC 4.0 (non-commercial)'
 license: cc-by-nc-4.0
 commercial: false

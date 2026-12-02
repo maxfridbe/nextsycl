@@ -316,7 +316,7 @@ impl Home {
         // a video model loads stage by stage (its text encoder, then the denoiser...): its largest file is what a card holds
         let held = if card["kind"] == "video" { files.iter().map(|f| f.1).max().unwrap_or(bytes) } else { bytes };
         let (runs_here, why_not) = self.runs_here(&card, held);
-        Some(json!({"id": id, "kind": card["kind"], "title": card["title"], "about": card["about"], "gpus": card["gpus"], "bytes": bytes,
+        Some(json!({"id": id, "kind": card["kind"], "title": card["title"], "summary": card["summary"], "about": card["about"], "gpus": card["gpus"], "bytes": bytes,
                     "downloaded": false, "drive": drive, "folder": folder, "fits": fits, "free": free, "pull": pull,
                     "runs_here": runs_here, "why_not": why_not}))
     }

@@ -10,6 +10,7 @@ license: minimax-h3-community
 commercial: true
 license_note: 'A MiniMax H3 Model Derivative: the MiniMax H3 Community License applies (not licensed in the European Union, the United Kingdom, the Republic of Korea or the United States of America; written authorization from MiniMax above US$20 million yearly revenue; its Acceptable Use Policy; its outputs may not train another model). Not an official MiniMax product.'
 title: Open-H3-Regenerate-2K-IC (IC LoRA, rank 384)
+summary: 'NVlabs'' in-context LoRA that regenerates a 768p MiniMax H3 draft at 2560x1440 on the Ref2VA denoiser. It keeps faces, lip sync, lettering and layout; the regen2k card runs it.'
 about: NVlabs' in-context LoRA that regenerates a 768p MiniMax H3 draft at 2560x1440 on the Ref2VA denoiser, keeping faces, lip sync, lettering and layout
 files:
   lora:

@@ -7,6 +7,7 @@ arch: birefnet
 license: mit
 commercial: true
 title: 'BiRefNet background removal (an object cut out: RGBA and its mask)'
+summary: 'ZhengPeng7''s BiRefNet: cuts the main object out of a picture, giving the picture with a transparent background and its mask. Finer edges than the IS-Net card, but about three times slower (0.65 against 0.21 seconds a picture on the B65) and a little more memory.'
 about: 'ZhengPeng7''s BiRefNet (general, Swin-L, 1024 x 1024): the picture''s object kept, its background made transparent - the RGBA picture (its own colours, the mask as straight alpha) and the 8-bit mask at the picture''s size; post_process_mask is rembg''s opening, blur and threshold. Float32 on one card; checked against BiRefNet''s own code (docs/ports/remove-background.md)'
 gpus: '0'
 vram_gib: 3.0

@@ -20,6 +20,7 @@ id: minimax-h3-mpeg
 kind: video
 arch: minimax-h3
 title: 'MiniMax H3 MPEG-Diffusion (int8; two tracks: half resolution, full resolution on the subject)'
+summary: 'MiniMax H3 int8 with MPEG-Diffusion''s two-track sampler: most steps at half resolution, then full resolution on the region the model picks (people, faces). About 2.2 to 2.7x faster than int8 H3 at 20 steps, but no reference pictures.'
 about: the int8 FL2VA H3 with MPEG-Diffusion's two-track sampler (scrya-com's port, region head v3 and fitted K/V maps) - 20 steps, 16 at half resolution then 6 with full-resolution tokens on the region the model picks (people, faces); text to video with sound, keyframes, guide clips and a driving soundtrack (no reference pictures)
 license: minimax-h3-community
 commercial: true

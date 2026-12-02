@@ -7,6 +7,7 @@ license: openmdw-1.1
 commercial: true
 license_note: 'OpenMDW License 1.1 (NVIDIA Nemotron 3.5 Super VL; unsloth''s GGUF inherits it): use, change and share freely, keeping the agreement and notices with copies; the rights end for whoever sues claiming the model infringes.'
 title: Nemotron 3.5 Super 120B-A12B UD-IQ1_M (the B70 alone)
+summary: 'The same 1-bit Nemotron 3.5 Super quant as nemotron-3.5-super-iq1m, on the B70 alone with 15.5 GiB of experts in pinned host memory. Half the speed of the two-card card (about tg 21, pp 447 to 560 tok/s) but it leaves the other card free for pictures, sound or clips.'
 about: 'The same 1-bit quant as nemotron-3.5-super-iq1m on one card: the engine keeps as many MoE layers'' experts as do not fit VRAM in pinned host memory and brings the chosen ones over PCIe each step, so the other card stays free for pictures, sound or clips. About 21 tok/s with MTP drafts (both cards: ~46), prompts 450-560 tok/s (2K-8K); 13 MoE layers'' experts (15.5 GiB) in pinned host memory; text only for now'
 gpus: '0'
 vram_gib: 29.0

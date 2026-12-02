@@ -7,6 +7,7 @@ license: mit
 commercial: true
 license_note: 'DeepSeek-V4.1-Flash-1017 (DeepSeek, MIT); unsloth''s GGUF inherits it.'
 title: DeepSeek-V4.1-Flash-1017 UD-Q3_K_XL · 128K context (both GPUs, pinned memory and the NVMe)
+summary: 'DeepSeek-V4.1-Flash-1017 in Unsloth''s UD-Q3_K_XL quant, mostly DeepSeek''s own MXFP4 experts (253 GiB of them), exact, 128K context. Near the original''s quality, but most experts stream from the drive, so it is slow at about tg 4.4 tok/s.'
 about: "Unsloth's dynamic GGUF of DeepSeek-V4.1-Flash-1017 (llama.cpp PR 30817's form): DeepSeek's own MXFP4 routed experts in most layers, Q3_K / IQ3_S / IQ3_XXS / IQ2_S in the rest (253 GiB of experts), Q8_0 attention and shared experts, the 189 GB MXFP8 Engram table in the last shard (read a row at a time while it runs); 13B active, 384 experts. Near the original's quality; most of its experts stream from the drive, so it is slow"
 gpus: all
 streams: true                   # the routed experts beyond VRAM and pinned memory (and the Engram table, inside the last shard) are read from the drive while it serves

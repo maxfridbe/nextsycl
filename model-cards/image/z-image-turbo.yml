@@ -11,6 +11,7 @@ license: apache-2.0
 commercial: true
 license_note: 'Apache-2.0 for the weights (Tongyi-MAI/Z-Image-Turbo) and the text encoder (Qwen3-4B); the GGUF and the single-file text encoder are repackings of them (unsloth, Comfy-Org), the VAE is the Flux.1 VAE as the model repository ships it'
 title: 'Z-Image-Turbo (text to image in 8 steps: photographs, English and Chinese text; Rust + SYCL)'
+summary: 'Tongyi-MAI''s Z-Image-Turbo, a 6B DiT distilled to 8 steps, text to image with English and Chinese text, in exact BF16 on one card. Fast and good at photographs (1024 pixels in about 4.5 seconds on the B70), Apache-2.0.'
 about: 'Tongyi-MAI''s Z-Image-Turbo: a 6B single-stream DiT distilled to 8 steps without guidance, conditioned by Qwen3-4B''s hidden states, the Flux.1 VAE; BF16 (the official weights exactly), all on one card'
 gpus: '0'
 vram_gib: 24.0                   # the card at 2048 x 2048 (B70, measured); 19.4 at 1024 x 1024 - the DiT, the text encoder, the VAE and the work all on it

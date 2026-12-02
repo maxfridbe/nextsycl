@@ -7,6 +7,7 @@ license: mit
 commercial: true
 license_note: 'Pixal3D (Tencent ARC) MIT, from Aero-Ex''s GGUF repack (which states no licence of its own; the original repository is closed to users in the European Union on Hugging Face); TRELLIS.2 (Microsoft) MIT, from Aero-Ex''s GGUF repack (which states no licence of its own); the DINOv3 ViT-L/16 image encoder is under Meta''s DINOv3 License (commercial use allowed, with its acceptable-use and trade-control terms); BiRefNet MIT.'
 title: 'Pixal3D Q8_0 (picture to textured mesh, pixel-aligned TRELLIS.2; the 1024 cascade; MIT)'
+summary: 'Tencent ARC''s Pixal3D, TRELLIS.2 with pixel-aligned features, turns a picture into a textured mesh that follows the picture closely. About 30 seconds and 4.5 GiB, versus TRELLIS.2''s 60 seconds for its 1024 cascade.'
 about: Tencent ARC's Pixal3D from Aero-Ex's GGUFs - TRELLIS.2's pipeline whose flows also read DINOv3 features sampled where each voxel projects into the picture (a pinhole camera of the picture's field of view, --opt-fov, default 49 degrees; MoGe-2's estimate is not ported), so the mesh follows the picture closely; NAF's upsampled half of the features is the low-res ones again (not ported); TRELLIS.2's DINOv3, decoders and BiRefNet
 gpus: '0'
 vram_gib: 6.0                    # its memory on the card when it runs: the peak measured 4.6 GiB on a B70 (models load stage by stage)

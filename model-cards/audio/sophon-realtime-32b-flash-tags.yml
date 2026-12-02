@@ -12,6 +12,7 @@ license: apache-2.0
 commercial: true
 license_note: 'Apache-2.0 code and weights (Adventists AI: the thinker and this talker, upstream''s fine-tune of Qwen3-TTS-12Hz-1.7B-Base); derived from Qwen3-VL-32B-Instruct, Qwen3-ASR and Qwen3-TTS-12Hz-1.7B-Base (Qwen, Apache-2.0); the release asks that only your own voice, or one you have permission to use, be cloned'
 title: 'Sophon-Realtime 32B Flash, tags (full-duplex voice conversation; its own talker performs [laughter], [sigh]; Rust + SYCL)'
+summary: 'Sophon-Realtime 32B Flash with the release''s own fine-tuned talker, which performs the brain''s sound tags like laughter and sighs. More expressive than the plain Sophon card, but a cloned voice sounds less like its recording.'
 about: 'A live voice conversation over /v1/realtime (OpenAI Realtime events): the 32B brain hears your speech itself, decides when you have finished (DuplexJev''s turn question) and writes a reply with sound tags ([laughter], [sigh], <strong>); the release''s own talker (Qwen3-TTS Base fine-tuned by Adventists AI) speaks it as it is written and performs the tags; barge-in, tool calls, built-in voices (chelsie, brand) or a saved voice cloned from its recording - less like the recording than sophon-realtime-32b-flash''s Base talker makes it. The brain q4 on the first card, the voice on the second'
 gpus: '0,1'
 spans: true                      # one copy over both cards (audio start --gpus 0,1): the brain on the first, the talker on the second

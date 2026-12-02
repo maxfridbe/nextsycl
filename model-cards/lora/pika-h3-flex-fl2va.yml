@@ -9,6 +9,7 @@ license: minimax-h3-community
 commercial: true
 license_note: 'A Model Derivative of MiniMax H3 (Mellis, Inc. / Pika Labs, 2026): the MiniMax H3 Community License applies (not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax above US$20 million yearly revenue; its Acceptable Use Policy; its outputs may not train another model). Keep the NOTICE with redistributed copies.'
 title: 'Pika H3 Flex FL2VA (six steps)'
+summary: 'Pika''s H3 Flex adapter for MiniMax H3''s first-last-frame model, post-trained for six steps. Cuts H3 to six steps; no speed figure is stated.'
 about: the FL2VA adapter of Pika H3 Flex, post-trained on MiniMax-H3 revision 42ed227e (the ComfyUI conversion)
 files:
   model:

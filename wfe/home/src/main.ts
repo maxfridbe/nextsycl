@@ -16,6 +16,12 @@ export function toggleKind(kind: string): void {
   render();
 }
 
+/** Show a model's summary under its name, or fold it away again (folded by default; not kept across reloads). */
+export function toggleSummary(id: string): void {
+  ui.summaryOpen[id] = !ui.summaryOpen[id];
+  render();
+}
+
 /** Hide the reservations (the enabled models not loaded) from each card's list, or show them again. */
 export function toggleRsvp(): void {
   ui.hideRsvp = !ui.hideRsvp;
@@ -42,6 +48,8 @@ export const ui = {
   hideRsvp: (() => { try { return localStorage.getItem("ns-hide-rsvp") === "1"; } catch { return false; } })(),
   /** the model sections (by kind) folded shut: kept across reloads */
   collapsed: (() => { try { return JSON.parse(localStorage.getItem("ns-collapsed") ?? "{}") as Record<string, boolean>; } catch { return {} as Record<string, boolean>; } })(),
+  /** per model (registered or not downloaded): its summary shown under its name */
+  summaryOpen: {} as Record<string, boolean>,
   /** per model: the GPUs picked before enabling */
   pick: {} as Record<string, number[]>,
   /** per model: an action under way from this page (its button spins until the state says it is done) */

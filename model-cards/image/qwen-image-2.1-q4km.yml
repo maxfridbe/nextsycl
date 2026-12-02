@@ -7,6 +7,7 @@ license: qwen-research
 commercial: false
 license_note: 'Qwen Research License Agreement (Tongyi Lab, 2026-09-20): research and evaluation only - any commercial use needs a separate licence from Qwen (model-business@notice.qwencloud.com); redistributed copies carry the agreement and mark their changes. The Q4_K_M GGUF is abenzerps'' repack. The VAE and tokenizer are Qwen-Image 2.1''s own (the same licence); the Qwen3-VL-8B text encoder is Apache-2.0.'
 title: Qwen-Image 2.1 Q4_K_M
+summary: 'Qwen-Image 2.1 as a Q4_K_M GGUF, its packager''s recommended size. Smaller than Q8_0 (about 13.6 GiB) but listed only, not yet runnable; research and evaluation use only.'
 about: Qwen-Image 2.1 at Q4_K_M (its packager's recommendation)
 gpus: '0'
 defaults:

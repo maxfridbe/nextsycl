@@ -7,6 +7,7 @@ license: apache-2.0
 commercial: true
 license_note: 'Muse Glimmer 30B (Meta, Apache-2.0 at meta-models/Muse-Glimmer-30B); The-freezer''s GGUF of Blackfrost''s abliterated build states Apache-2.0 (the Blackfrost BF16 repository it names is not public); refusals are removed - lawful use is on the user.'
 title: Muse Glimmer 30B Abliterated Q4_K_M (4-bit; either card with its drafter, 128K + 32K)
+summary: 'Meta''s dense Muse Glimmer 30B, abliterated, at 4-bit (Q4_K_M) on either card with its DFlash drafter, 128K + 32K. The smallest and fastest single-card form, about tg 43 drafted (25 plain) in 15.8 GiB; refusals are removed, so lawful use is on the user.'
 about: 'Meta''s dense agentic Muse Glimmer 30B, abliterated (Blackfrost), 4-bit (Q4_K_M) on one card: 52 layers of gated attention (39 over a 2,048 sliding window, 13 full), a dense SwiGLU, logits soft-capped; it reasons on a to=self channel before its answer; its DFlash drafter beside it drafts 15 tokens a step; 15.8 GiB + 1.5'
 gpus: '0|1'                     # one of the cards, the B70 preferred: the whole model on whichever has the room
 vram_gib: 22.3                   # measured 2026-11-14 with its sessions made, alone on each card: B70 22,784 MB, B65 22,784 MB used (the larger); llm start picks the card by it

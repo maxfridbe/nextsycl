@@ -8,6 +8,7 @@ commercial: true
 license_note: 'Qwen3.8-27B (Qwen, Apache-2.0); unsloth''s GGUF inherits it.'
 base_model: Qwen3.8-27B             # image.describe: the language model it is (image.describers)
 title: Qwen3.8-27B Q8_0 (8-bit; both GPUs, 256K + 32K)
+summary: 'Qwen3.8-27B at 8-bit (Q8_0), split over both cards for a 256K session beside a 32K one. The most faithful weights with long context, but the slowest form, about tg 38 tok/s at 2K and 29 at 40K.'
 about: 'Qwen''s dense Qwen3.8 27B: 64 layers (48 gated DeltaNet, 16 gated full attention), a dense SwiGLU; Unsloth''s GGUF - the most faithful; 27 GiB'
 gpus: all
 ctx: 262144,32768

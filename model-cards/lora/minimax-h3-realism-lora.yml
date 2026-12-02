@@ -7,6 +7,7 @@ license: minimax-h3-community
 commercial: true
 license_note: 'fal''s realism LoRA, a MiniMax H3 Model Derivative: the MiniMax H3 Community License (not licensed in the European Union, the United Kingdom, the Republic of Korea or the United States of America; written authorization from MiniMax above US$20 million yearly revenue; products show "Powered by MiniMax H3"; its Acceptable Use Policy; outputs may not improve another model).'
 title: MiniMax H3 realism, people (fal; trigger r34l1sm, strength ~0.5)
+summary: 'fal''s realism LoRA for MiniMax H3, for photographic people in text, image and reference to video. Use the trigger r34l1sm at about strength 0.5 for live-action people.'
 about: photographic people for text, image and reference to video
 base: minimax-h3
 env: {}

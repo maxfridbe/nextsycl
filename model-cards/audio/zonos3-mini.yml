@@ -13,6 +13,7 @@ id: zonos3-mini
 kind: audio
 arch: zonos3
 title: 'ZONOS3-Mini (speech in 43 languages at 44.1 kHz: 27 preset voices, a voice cloned from a recording, steering of pace and emotion)'
+summary: 'Zyphra''s ZONOS3-Mini speaks 43 languages at 44.1 kHz with 27 preset voices, cloning from a recording, and steering of pace and emotion. Light and fast (about 2.5 GiB, 12 to 14x real time on the B70), Apache-2.0.'
 about: 'Zyphra''s ZONOS3-Mini in Rust and SYCL: an 11-layer backbone of 1024 (gated DeltaNet mixers with a global-attention layer in four, Full AttnRes instead of the residual stream, a top-2-of-64 latent MoE) reads SuperBPE text after a voice and writes ten 4096-code books at 15 Hz; the ZAC codec''s MR-iSTFT decoder makes 44.1 kHz. Voices: a preset (voice: savannah, rupert, ...; its shipped codes as a reference prefix, or option speaker-mode embedding), or a recording (ref_audio, a saved voice) cloned by the MECT-B2 speaker encoder''s embedding, or with option speaker-mode reference by its own codes (raw-reference cloning: the reference encoder, 6.3 GiB more for about 6 s on a B70, then freed). options: controls (steering: delivery.tempo, emotions.*, mood.*, delivery.whisper ...), speaking-rate, decoder full, temperature; cfg is speaker guidance (1: off)'
 license: apache-2.0
 commercial: true

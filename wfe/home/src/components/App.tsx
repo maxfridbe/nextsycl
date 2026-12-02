@@ -1,7 +1,7 @@
 /** The page: the host strip and the tabs - Status (the GPUs with what holds them and what is vouched for them, the
  *  models by kind with enable / pin, the front ends, the actions' output) and API. */
 import { jsx } from "../jsx.js";
-import { act, autoPull, copy, maintenance, render, rpc, RpcFailed, setTab, toggleKind, toggleRsvp, ui } from "../main.js";
+import { act, autoPull, copy, maintenance, render, rpc, RpcFailed, setTab, toggleKind, toggleRsvp, toggleSummary, ui } from "../main.js";
 import { client } from "../gen/nextsycl.js";
 import type { Available, Card, Model, Proc, Service } from "../types.js";
 import { Api } from "./Api.js";
@@ -314,6 +314,22 @@ export function timesText(m: Pick<Model, "loaded_s_ago" | "idle_s" | "unload_in_
   return `loaded ${human(m.loaded_s_ago)} ago · ${last}${unload}`;
 }
 
+/** A model's summary under its name: a small "about" toggle, folded by default, that shows its card's two sentences
+ *  (none when its card has no summary) */
+function Summary(id: string, text: string | null | undefined) {
+  if (!text) return null;
+  const open = !!ui.summaryOpen[id];
+  return (
+    <div class="summary">
+      <span class="sumtog" attrs={{ role: "button", tabindex: 0, "aria-expanded": String(open), title: open ? "fold the summary away" : "what this model is and what sets it apart" }}
+        on={{ click: () => toggleSummary(id), keydown: (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleSummary(id); } } }}>
+        <span class="chev" props={{ innerHTML: open ? "&#9662;" : "&#9656;" }} />about
+      </span>
+      {open ? <div class="sumtext">{text}</div> : null}
+    </div>
+  );
+}
+
 function ModelRow(m: Model) {
   const p = ui.pending[m.id];
   const spin = (what: string) => p?.what === what;
@@ -334,6 +350,7 @@ function ModelRow(m: Model) {
       <div class="mname">
         <div class="name">{m.title ?? m.id}</div>
         <div class="sub">{m.id} · <span attrs={{ title: m.measured ? "as seen while it ran" : "an estimate from its files, until it has run" }}>{vouch}{m.measured ? "" : " (est.)"}</span></div>
+        {Summary(m.id, m.summary)}
       </div>
       <div class="mstate"><span class={{ tag: true, [m.state]: true }}>{STATE_TEXT[m.state] ?? m.state}</span>
         {m.pinned ? <span class="hint" attrs={{ title: "never stopped for room" }}> · pinned</span> : null}
@@ -421,6 +438,7 @@ function AvailableRow(a: Available) {
       <div class="mname">
         <div class="name">{a.title ?? a.id}</div>
         <div class="sub">{a.id} · {size(a.bytes)} · to {a.drive}{a.fits ? "" : <span class="bad"> - not enough room ({size(a.free)} free)</span>}</div>
+        {Summary(a.id, a.summary)}
         {a.runs_here === false ? <div class="hint bad">won't run here: {a.why_not}</div> : null}
         {going && d
           ? <div>

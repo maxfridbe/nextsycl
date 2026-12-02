@@ -7,6 +7,7 @@ license: mit
 commercial: true
 license_note: 'GLM-5.3-Flash (Z.AI, MIT); patrickbdevaney''s REAP-pruned GGUF inherits it.'
 title: GLM-5.3-Flash REAP-50 IQ3_M · 64K context (both GPUs)
+summary: 'GLM-5.3-Flash with half its routed experts pruned (REAP, 144 of 288), at IQ3_M (67.2 GiB) with its MTP block, 64K context on both cards. The smallest and the served REAP quant, about tg 19 to 21 and pp 338 to 799 tok/s.'
 about: GLM-5.3-Flash with half its routed experts pruned (REAP, 144 of 288), IQ3_M imatrix with its MTP block (patrickbdevaney's llama.cpp fork layout), MIT
 gpus: all
 ctx: '65536'

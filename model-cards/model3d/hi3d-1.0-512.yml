@@ -7,6 +7,7 @@ license: hi3d-open-license-1.0
 commercial: true
 license_note: 'Hi3D Open License Agreement v1.0 (OCEANO HK HOLDING LIMITED) for the Hi3D files: commercial use allowed; above 200,000 monthly active users or USD 1,000,000 monthly revenue notify the licensor and apply for a separate licence within 60 days; commercial integrations display "Powered by Hi3D 1.0" (linking http://hi3d.ai/); distributing the weights carries the Agreement, its NOTICE text and the Acceptable Use Policy; outputs containing no Hi3D materials carry none of these duties. Third-party parts keep their own terms: DINOv2-large Apache-2.0, CLIP ViT-L/14 MIT, BiRefNet MIT, FlexiCubes Apache-2.0.'
 title: 'Hi3D v1.0, 512 (refines a coarse mesh like its picture: one pass to 512^3; Hi3D Open License)'
+summary: 'Hi3D v1.0 without its 1024 transformer: refines a coarse mesh to match its picture in one pass to 512 cubed. A 3.7 GB smaller download and lighter (512 in about 39 seconds, 5 GiB), but no 1024 detail.'
 about: 'hi3d-1.0 without transformer_1024: the one-pass refinement (64^3 voxels -> 512^3 extraction, a million faces), 3.7 GB less to download and a lighter card'
 does: [refine]
 gpus: '0'

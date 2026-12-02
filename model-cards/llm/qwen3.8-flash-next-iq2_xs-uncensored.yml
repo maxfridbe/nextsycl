@@ -7,6 +7,7 @@ license: qwen-community-1.0
 commercial: true
 license_note: 'Qwen Community License 1.0 (Qwen3.8-Flash-Next; ISTA-DASLab''s GSQ-RCO GGUF says its quantized weights inherit it, though its metadata says Apache-2.0): a Model-as-a-Service or AI coding / office-assistant business needs a separate licence from Qwen before commercial use; products above 100 million monthly active users or US$20 million monthly revenue show the model name. Strata''s expert profile (Niko1221/Strata) is MIT.'
 title: Qwen3.8-Flash-Next IQ2_XS uncensored (refusal projection; either card, 128K + 32K)
+summary: 'The Qwen3.8-Flash-Next IQ2_XS card with Strata''s experimental speed projection, a control vector that removes refusals. Costs nothing measurable in speed (tg 78 to 85 tok/s); lawful use is on the user.'
 about: IQ2_XS with Strata's experimental speed projection (a control vector) removing refusals
 gpus: '0|1'                     # one of the cards, the B70 preferred: the whole model on whichever has the room
 streams: true                   # its PLE rows read from the file every window while it serves: keep it on the fastest drive

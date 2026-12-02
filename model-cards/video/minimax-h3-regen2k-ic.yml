@@ -12,6 +12,7 @@ id: minimax-h3-regen2k-ic
 kind: video
 arch: minimax-h3
 title: 'MiniMax H3 Regenerate-2K IC (a 768p draft to 2560x1440; Open-H3-Regenerate-2K-IC)'
+summary: 'NVlabs'' Open-H3-Regenerate-2K-IC on the Ref2VA denoiser remakes a 768p H3 draft at 2560x1440, keeping faces, lip sync, lettering and its sound. Slow, about 21 minutes for a 5-second clip on the B70, and it only regenerates drafts.'
 about: NVlabs' Open-H3-Regenerate-2K-IC on the int8 Ref2VA denoiser - a 16:9 draft of 4.7 to 15.1 s (any size; longer than 124 frames in overlapping windows) made again at 2560x1440 with its faces, lip sync and lettering, its own sound kept; HyperFlow 8-step + LMS Sharp + the IC LoRA, 3 steps
 license: minimax-h3-community
 commercial: true

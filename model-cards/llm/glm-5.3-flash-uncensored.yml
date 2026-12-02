@@ -7,6 +7,7 @@ license: mit
 commercial: true
 license_note: 'DogContext''s re-quantization of orcarouter''s abliterated GLM-5.3-Flash-Uncensored, MIT as inherited from zai-org/GLM-5.3-Flash; refusals are largely removed - lawful use is on the user.'
 title: GLM-5.3-Flash uncensored IQ2 · 64K context (both GPUs)
+summary: 'An abliterated, uncensored GLM-5.3-Flash at IQ2 (89.9 GiB) with its MTP block, 64K context on both cards. All 288 experts kept, unlike the REAP cards, at about tg 18 and pp 456 to 1,108 tok/s; refusals are largely removed, so lawful use is on the user.'
 about: GLM-5.3-Flash uncensored, IQ2 imatrix with its MTP block (ds4 layout)
 gpus: all
 ctx: '65536'

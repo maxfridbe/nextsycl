@@ -9,6 +9,7 @@ id: minimax-h3-pi-2step-vae
 kind: video
 arch: minimax-h3
 title: 'MiniMax H3 pi-H3, 2 steps, VAE decoder (int8: text, first and last frame to video with sound; no reference pictures)'
+summary: 'MiniMax H3 int8 with Lakonik''s 2-step pi-H3 adapter, decoded by H3''s own video VAE: text, first and last frame to video with sound. About 4 to 7x faster than H3''s 15 steps, with no reference pictures.'
 about: Lakonik's pi-H3 2-step adapter (no DWD) on the int8 FL2VA H3 - 2 denoiser steps, H3's video and audio decoders; a prompt, a first frame and a last frame (no ref2va references)
 license: minimax-h3-community
 commercial: true

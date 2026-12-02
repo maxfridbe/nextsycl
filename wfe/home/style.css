@@ -62,6 +62,9 @@
  .kind h4.fold{cursor:pointer;user-select:none} .kind h4.fold:hover{filter:brightness(1.2)} .kind .chev{width:1em;color:#9ca3af;flex:none}
  .mrow{display:grid;grid-template-columns:18px minmax(160px,1fr) 150px auto;gap:6px 12px;align-items:center;padding:7px 0;border-top:1px solid #222733}
  .mrow.off .name{color:#94a3b8} .mname .name{font-weight:600;font-size:14px} .mname .sub{color:#6b7280;font-size:12px;overflow-wrap:anywhere}
+ .summary{font-size:12px;margin:1px 0 0} .sumtog{color:#6b7280;cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:2px}
+ .sumtog:hover,.sumtog:focus-visible{color:#93c5fd;outline:none} .sumtog .chev{width:1em;color:inherit}
+ .sumtext{color:#cbd5e1;line-height:1.45;margin:3px 0 2px;padding:5px 9px;border-left:2px solid #2f3646;background:#161a22;border-radius:0 6px 6px 0;max-width:62ch}
  .tag{font-size:11px;padding:2px 8px;border-radius:999px;background:#1f2937;color:#cbd5e1;white-space:nowrap}
  .tag.loaded{background:#064e3b;color:#a7f3d0} .tag.busy,.tag.loading{background:#78350f;color:#fde68a} .tag.disabled{background:#111827;color:#6b7280}
  .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;align-items:center}

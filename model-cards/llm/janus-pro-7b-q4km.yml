@@ -7,6 +7,7 @@ license: other
 commercial: true
 license_note: 'DeepSeek Model License (deepseek-ai/Janus-Pro-7B); mradermacher''s GGUF is a quantization of its language model part'
 title: Janus-Pro-7B language model Q4_K_M (DeepSeek-LLM 7B, plain chat)
+summary: 'The language model inside DeepSeek''s Janus-Pro-7B, as a plain 4-bit chat model on one card (about 3.8 GiB). A small, fast chat model (about tg 92 to 100 tok/s on the B70); its picture-making side is the janus-pro-7b-image card.'
 about: 'The language model inside DeepSeek''s Janus-Pro-7B (30 layers of 4096, 32 heads, 102,400-token vocabulary), 4-bit (Q4_K_M) on one card; a small chat model - its picture path is the janus-pro-7b-image card'
 gpus: '0|1'
 vram_gib: 6.5                    # 3.7 GiB of weights, a 4096-token session 2 GiB, the work memory

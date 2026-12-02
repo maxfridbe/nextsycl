@@ -7,6 +7,7 @@ license: mit
 commercial: true
 license_note: 'GLM-5.3-Flash (Z.AI, MIT); patrickbdevaney''s REAP-pruned GGUF inherits it.'
 title: GLM-5.3-Flash REAP-50 IQ3_M · 1M context + a 32K chat (both GPUs; a 1M prompt reads in ~35 min)
+summary: 'GLM-5.3-Flash with half its routed experts pruned (REAP, 144 of 288) at IQ3_M, set up for a 1M-token session beside a 32K chat over both cards. A needle was found at 1,018K tokens, but a full 1M prompt takes about 35 minutes to read.'
 about: GLM-5.3-Flash with half its routed experts pruned (REAP, 144 of 288), IQ3_M imatrix with its MTP block (patrickbdevaney's llama.cpp fork layout), MIT
 gpus: all
 ctx: 1048576,32768

@@ -184,7 +184,8 @@ const VOICE: &str = r#"{"type": "object", "properties": {"name": {"type": "strin
   "problem": {"type": "string", "description": "voices.list, not ready: why"}}}"#;
 
 const MODEL_STATE: &str = r#"{"type": "object", "properties": {"id": {"type": "string"}, "kind": {"type": "string", "enum": ["llm", "image", "audio", "video"]},
-  "title": {"type": "string"}, "arch": {"type": "string"}, "enabled": {"type": "boolean"}, "gpus": {"type": "array", "items": {"type": "integer"}},
+  "title": {"type": "string"}, "summary": {"type": ["string", "null"], "description": "two sentences for people choosing a model: what it is against its base model or siblings, and what that buys or costs (its entry's, else its model card's summary); null: not stated"},
+  "arch": {"type": "string"}, "enabled": {"type": "boolean"}, "gpus": {"type": "array", "items": {"type": "integer"}},
   "gpus_one_of": {"type": "boolean", "description": "a chat model whose gpus are a choice (card gpus '0|1'): it loads whole on one of them, the first with room (the first listed preferred); system.busy's slots show the card it is on"},
   "state": {"type": "string", "enum": ["disabled", "unloaded", "loading", "loaded", "busy", "ready", "not_downloaded"], "description": "busy: an image, audio or 3D model answering, or a video model making a clip; ready: a video model the daemon has, not loaded; not_downloaded: a card's model not here (system.models.pull)"},
   "downloaded": {"type": "boolean", "description": "false: a model a card offers that is not downloaded (enabled false; bytes, drive, folder, fits, pull say what fetching it takes)"},

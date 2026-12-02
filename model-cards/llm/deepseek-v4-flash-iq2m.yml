@@ -7,6 +7,7 @@ license: mit
 commercial: true
 license_note: 'DeepSeek-V4-Flash (DeepSeek, MIT); unsloth''s GGUF inherits it.'
 title: DeepSeek-V4-Flash 284B UD-IQ2_M · 128K context (both GPUs and pinned memory)
+summary: 'DeepSeek-V4-Flash 284B in Unsloth''s dynamic 2-bit quant (84.7 GiB, 13B active), over both cards and pinned host memory with a 128K context and its MTP draft block. About tg 25.6 tok/s with drafts (17 at 140K) and pp about 630 to 870 tok/s, much faster than the R1 card.'
 about: unsloth's dynamic 2-bit quant of DeepSeek-V4-Flash (84.7 GiB; 13B active, 256 experts); the experts beyond VRAM in pinned host memory; the original checkpoint's last shard (3.6 GB) for its MTP draft block, converted beside it after the pull (llm prepare)
 gpus: all
 streams: true                   # experts beyond VRAM and pinned memory read from the file while it serves: keep it on the fastest drive

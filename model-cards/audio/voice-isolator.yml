@@ -4,6 +4,7 @@ id: voice-isolator
 kind: audio
 arch: voice-isolator
 title: 'Voice Isolator (Inworld, offline: a recording''s voice and its background, 48 kHz, float32)'
+summary: 'Inworld''s Voice Isolator splits a recording into the voice (speech, singing, laughter) and the background (music, noise), at 48 kHz. The offline form sees each 8-second chunk whole, for the cleanest split; the realtime card trades that for streaming.'
 about: 'Inworld''s voice-isolator v1 (2026, 64.0M parameters): a band-split dual-path network over the 48 kHz STFT (n_fft 2048, hop 480) - 46 band tokens a frame of width 512 through seven blocks (four of time attention with rotary positions and exclusive self-attention, then attention across the bands; three of bidirectional Mamba along time, then across the bands), per-band heads that give each bin a bounded complex mask and a bounded residual. The two-sided checkpoint: every frame sees its whole 8 s chunk; long recordings go in 8 s chunks overlapping by 2 s, crossfaded. audio.isolate answers the voice and the background (the recording less the voice), sample-aligned, at the recording''s rate and level, as float WAVs. Any rate in (kaiser_best resampling to 48 kHz and back), mono (channels mixed). Speech, singing and laughter are voice; music, noise and other sounds are background'
 license: apache-2.0
 commercial: true

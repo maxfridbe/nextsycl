@@ -7,6 +7,7 @@ license: mit
 commercial: true
 license_note: 'Unlimited-OCR (Baidu, MIT); sahilchachra''s GGUF inherits it.'
 title: Unlimited-OCR Q8_0 (pages to Markdown)
+summary: 'Baidu''s Unlimited-OCR, a DeepSeek-OCR style model that reads whole pages into Markdown with tables as HTML, in fixed memory however long the page. Mid-weight among the OCR cards (reads 600 to 900 and writes 120 to 145 tok/s).'
 about: 'Baidu''s Unlimited-OCR (the DeepSeek-OCR architecture, MIT): a SAM-B + CLIP-L vision encoder (F16) and a 3B DeepSeek-V2 MoE decoder (64 experts, 6 a token) that reads whole pages into Markdown, tables as HTML, boxes on request; long pages in fixed memory (the last 128 tokens written attend); GGUF by sahilchachra; 2.9 GiB + 0.8'
 gpus: '0'
 env: {}

@@ -7,6 +7,7 @@ license: apache-2.0
 commercial: false
 license_note: 'The pDMD 2-NFE LoRA (pdmd2026/pdmd_2NFE_lora, arXiv 2609.35768) is Apache-2.0; ComfyUI-layout conversion by Iwannapose, mirrored by akhaliq/minimax-h3-image-pdmd-2step. It only runs on MiniMax-H3-Image, and everything rendered with it stays under the MiniMax-H3-Image Community License Agreement (not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax before a hosted service to third parties or above US$1 million yearly revenue; its outputs may not improve another model).'
 title: 'MiniMax-H3-Image pDMD 2-step LoRA (rank 128; Apache-2.0)'
+summary: 'pDMD''s 2-step distillation LoRA for MiniMax-H3-Image, fitting every MiniMax-H3-Image card. Cuts 6 steps to 2 with no guidance, about 2.6x faster, at the cost of a faint crosshatch.'
 about: 'pDMD''s 2-NFE distillation for MiniMax-H3-Image in ComfyUI''s layout (fused block-diagonal qkv at rank 384, SwiGLU halves as ComfyUI''s): 208 matrices, the 50 blocks'' and the token refiner''s; at strength 1 with its preset - 2 steps on the shift-12 schedule (1, 0.923, 0), no guidance. Fits the pruned denoiser every minimax-h3-image card has (GGUFs and int8) as it is'
 base: minimax-h3-image
 env:

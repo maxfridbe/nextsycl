@@ -10,6 +10,7 @@ license: mit
 commercial: true
 license_note: 'MIT (Microsoft''s VibeVoice-1.5B; gguf-org''s GGUF and the -hf repository''s tokenizer and config inherit it), but Microsoft releases it for research only and advises against commercial or real-world use without further testing; out of scope: cloning a voice without explicit, recorded consent, disinformation, live voice conversion.'
 title: 'VibeVoice-1.5B Q8_0 (long-form speech of up to four speakers in English and Chinese, 24 kHz: voices cloned from recordings, no transcript needed)'
+summary: 'Microsoft''s VibeVoice-1.5B speaks long scripts of up to four speakers in English and Chinese, cloning each voice from a recording alone. Fast (about 10x real time in 4 GiB) and the one for podcasts and tens of minutes of dialogue; MIT.'
 about: 'VibeVoice-1.5B (Microsoft): a Qwen2.5-1.5B language model reads a script of up to four speakers ("Speaker 1: ...") and their voices'' recordings; a diffusion head draws each 7.5 Hz frame''s acoustic latent and the σ-VAE decoder makes the sound - gguf-org''s Q8_0 GGUF (the language model 8-bit, the tokenizers and head BF16), half on the GPU. Voice cloning from a recording alone (no transcript), multi-speaker dialogue (podcasts), long-form (tens of minutes). MIT; Microsoft asks that it not impersonate anyone without consent'
 gpus: '0'
 vram_gib: 4.5                   # its memory on the card when it runs (measured: 3.6 GiB of weights, 4.0 GiB in a 46 s run)

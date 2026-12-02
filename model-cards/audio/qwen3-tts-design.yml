@@ -7,6 +7,7 @@ license: apache-2.0
 commercial: true
 license_note: 'Qwen3-TTS 12 Hz 1.7B (Qwen, Apache-2.0), the VoiceDesign checkpoint with the CustomVoice files'' codec.'
 title: Qwen3-TTS VoiceDesign (speech in a voice made up from a description; 10 languages, 24 kHz)
+summary: 'Qwen3-TTS 1.7B VoiceDesign speaks 10 languages at 24 kHz in a voice made up from a written description. The voice-design one of the three Qwen3-TTS cards, with no cloning.'
 about: 'Qwen3-TTS 12 Hz 1.7B: the talker (a 28-layer Qwen3 of 2,048) and its 5-layer code predictor, the 12 Hz codec''s decoder (Qwen''s checkpoint)'
 gpus: '0'
 vram_gib: 4.5                   # its memory on the card when it runs (measured on a B70)

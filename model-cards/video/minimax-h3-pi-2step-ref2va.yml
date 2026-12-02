@@ -13,6 +13,7 @@ id: minimax-h3-pi-2step-ref2va
 kind: video
 arch: minimax-h3
 title: 'MiniMax H3 pi-H3, 2 steps over Ref2VA - EXPERIMENTAL (fast drafts of reference shots: the subject holds, the camera, place pictures and carried guides drift)'
+summary: 'MiniMax H3 Ref2VA with Lakonik''s pi-H3 2-step adapter, experimental, for fast drafts of reference shots. About 5.5x faster than Ref2VA (on the B65), but while the subject holds, the camera, place pictures and guides drift.'
 about: 'EXPERIMENTAL: Lakonik''s pi-H3 2-step DWD adapter over the int8 Ref2VA H3 - fast drafts of reference shots; the subject holds, the camera, place pictures and carried guides drift. Reference pictures, clips and voices, first and last frames, guides; sound; no ControlNet or masked runs'
 license: minimax-h3-community
 commercial: true

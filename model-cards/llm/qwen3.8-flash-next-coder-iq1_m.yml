@@ -7,6 +7,7 @@ license: qwen-community-1.0
 commercial: true
 license_note: 'Qwen Community License 1.0 (Qwen3.8-Flash-Next; ISTA-DASLab''s GSQ-RCO GGUF says its quantized weights inherit it, though its metadata says Apache-2.0): a Model-as-a-Service or AI coding / office-assistant business needs a separate licence from Qwen before commercial use; products above 100 million monthly active users or US$20 million monthly revenue show the model name. Strata''s expert profile (Niko1221/Strata) is MIT.'
 title: Qwen3.8-Flash-Next Coder IQ1_M (coding; either card, 128K + 32K)
+summary: 'ISTA-DASLab''s coding version of Qwen3.8-Flash-Next, half the experts kept for code and tools, at IQ1_M (54.4 GiB) on either card with 128K + 32K. Reads prompts faster than the full model (pp 938 to 1,389 against 789 to 1,154 tok/s) at about tg 76 to 78; coding-assistant businesses need a licence from Qwen.'
 about: 'ISTA-DASLab''s coding version: half the experts, kept for code and tools'
 gpus: '0|1'                     # one of the cards, the B70 preferred: the whole model on whichever has the room
 vram_gib: 30.8                   # measured 2026-11-14 with its sessions made, alone on each card: B70 31,505 MB, B65 31,505 MB used (the larger); llm start picks the card by it

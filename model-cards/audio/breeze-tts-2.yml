@@ -9,6 +9,7 @@ license: breezeblue-research-non-commercial-1.1
 commercial: false
 license_note: 'BreezeBlue Research and Non-Commercial License 1.1 (RESONIA, Inc.): research and personal use only - no product, hosted service, organisation''s internal use or monetized content, the audio it makes included, without a separate commercial licence; clone a real voice only with that person''s explicit consent; the GGUF is cstr''s conversion under the same licence; the 12 Hz codec is Qwen3-TTS''s (Apache-2.0).'
 title: 'Breeze TTS 2 Q8_0 (speech in English and Chinese, 24 kHz: voices designed, cloned or directed; vocal events; non-commercial)'
+summary: 'BreezeBlue''s Breeze TTS 2 speaks English and Chinese at 24 kHz with designed, cloned or directed voices and vocal events like laughs. About 2x real time in 6 GiB, with direction no other cloner here has; research and non-commercial use only.'
 about: 'Breeze TTS 2 (BreezeBlue, a CSM fork, ~3B): a T5Gemma2 text encoder (26 layers), a Qwen3 backbone (28 layers) and a 12-layer depth decoder over the Qwen3-TTS 12 Hz codec''s 16 codebooks - CrispASR''s Q8_0 GGUF, half on the GPU. Voice design from a description, voice cloning from a recording and its exact transcript, voice direction (a cloned voice steered by an instruction), vocal events inline ("(laugh)", "[笑]"). Weights and outputs: BreezeBlue Research and Non-Commercial License 1.1 (research and non-commercial use only)'
 gpus: '0'
 vram_gib: 6.5                   # its memory on the card when it runs (measured on a B70: 5.4 GiB of weights, 6.1 GiB in a run)

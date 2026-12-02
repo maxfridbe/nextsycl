@@ -7,6 +7,7 @@ license: apache-2.0
 commercial: true
 license_note: 'VoxCPM2 (OpenBMB) Apache-2.0, weights and code.'
 title: VoxCPM2, its language models in int8 (less VRAM, faster)
+summary: 'VoxCPM2 with its language models in int8. Less memory and faster than the half-precision card, with the same voices.'
 about: 'VoxCPM2: MiniCPM4 base (28 layers) and residual (8) language models, a local encoder and a local flow-matching DiT (12 layers each), AudioVAE V2 (16 kHz in, 48 kHz out) - OpenBMB''s checkpoint'
 gpus: '0'
 speech:

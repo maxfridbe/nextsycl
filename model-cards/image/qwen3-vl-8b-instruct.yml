@@ -11,6 +11,7 @@ license: apache-2.0
 commercial: true
 license_note: 'Qwen3-VL-8B-Instruct (Apache-2.0), as Qwen-Image 2.1 ships it (int8 ConvRot by abenzerps)'
 title: 'Qwen-Image 2.1 text encoder (Qwen3-VL-8B-Instruct) as a describer'
+summary: 'The Qwen3-VL-8B text encoder that Qwen-Image 2.1 conditions on, loaded whole to write prompts from pictures (image.describe). It describes for every Qwen-Image 2.1 card, reusing its file with no new download.'
 about: 'the Qwen3-VL-8B-Instruct text encoder Qwen-Image 2.1 conditions on, loaded whole (lm_head, vision tower) to write prompts from pictures: image.describe describer native for every qwen-image-2.1 model; int8 ConvRot, shared kernels, no prompt cache'
 base_model: Qwen3-VL-8B-Instruct
 gpus: '0,1'

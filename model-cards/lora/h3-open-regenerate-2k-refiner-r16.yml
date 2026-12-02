@@ -10,6 +10,7 @@ license: minimax-h3-community
 commercial: true
 license_note: 'Derived from NVlabs'' Open-H3-Regenerate-2K (a MiniMax H3 Model Derivative): the MiniMax H3 Community License applies (not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax above US$20 million yearly revenue; its Acceptable Use Policy; its outputs may not train another model). A rank-reduced extraction by Kijai; it loses some of the full rank-384 refiner.'
 title: 'H3 Open-Regenerate-2K refiner (rank 16)'
+summary: 'The refiner LoRA of NVlabs'' Open-H3-Regenerate-2K for MiniMax H3, at rank 16. A 155 MB download instead of 5.9 GB for the rank-384 form.'
 about: the refiner LoRA of NVlabs' Open-H3-Regenerate-2K, rank 16 (155 MB; the rank-384 form is 5.9 GB)
 files:
   model:

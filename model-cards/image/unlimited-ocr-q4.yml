@@ -7,6 +7,7 @@ license: mit
 commercial: true
 license_note: 'Unlimited-OCR (Baidu, MIT); sahilchachra''s GGUF inherits it.'
 title: Unlimited-OCR Q4_K_M (pages to Markdown)
+summary: 'Baidu''s Unlimited-OCR with its decoder at 4-bit (Q4_K_M) instead of 8. The same speed and memory as the Q8_0 card, just a smaller download.'
 about: 'Baidu''s Unlimited-OCR as unlimited-ocr-q8, its decoder in 4 bits (Q4_K_M, imatrix; the vision encoder F16 as always): the same speed here - the weights are expanded to half on the card - for a smaller download; 1.8 GiB + 0.8'
 gpus: '0'
 env: {}

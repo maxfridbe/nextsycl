@@ -908,7 +908,7 @@ impl Home {
         // and for an image model whether its text encoder describes (a native describer card reads its file)
         let dc = if need("image") && mc.is_empty() { self.o.cfg.cards() } else { Vec::new() };
         let dc = if mc.is_empty() { &dc } else { &mc };
-        // and for every model its licence (license, commercial, license_note: its entry's, else its card's), what it
+        // and for every model its summary and licence (license, commercial, license_note: its entry's, else its card's), what it
         // reads inline in its text (annotations, annotations_note), and for a picture-making one its request rules
         // (controls)
         let lc_read;
@@ -1007,7 +1007,7 @@ impl Home {
                    "license": licence(m, lc, "license"), "commercial": licence(m, lc, "commercial"), "license_note": licence(m, lc, "license_note"),
                    "controls": controls(m, lc, &caps),
                    "annotations": from_card(m, lc, "annotations"), "annotations_note": from_card(m, lc, "annotations_note"),
-                   "id": id, "kind": kind, "title": m["title"], "arch": m["arch"], "enabled": enabled, "gpus": gpus, "gpus_one_of": registry::one_of(m), "state": state,
+                   "id": id, "kind": kind, "title": m["title"], "summary": from_card(m, lc, "summary"), "arch": m["arch"], "enabled": enabled, "gpus": gpus, "gpus_one_of": registry::one_of(m), "state": state,
                    "spans": spans_all(m, &mc) || registry::spans(m),
                    "pinned": pinned, "held_s": held_s,
                    "capabilities": caps, "methods": methods,

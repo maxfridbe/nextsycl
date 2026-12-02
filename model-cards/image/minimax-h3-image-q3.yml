@@ -7,6 +7,7 @@ license: minimax-h3-image-community
 commercial: false
 license_note: 'MiniMax-H3-Image Community License Agreement (MiniMax, 2026-11-10): not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax (platform.minimax.io/license) before offering it as a hosted service to third parties or above US$1 million yearly revenue; commercial products show "MiniMax-H3-Image"; its Acceptable Use Policy binds every user; its outputs may not improve another model; redistributed copies carry the agreement and a NOTICE. The text encoder is MiniMax H3''s (its own license).'
 title: 'MiniMax-H3-Image Q3_K_M (the smallest on the card; Rust + SYCL)'
+summary: 'MiniMax-H3-Image as a Q3_K_M GGUF, the smallest on the card (about 9 GiB loaded). Same speed as Q4_K_M (1 MP in about 3.9 seconds) with the largest error of the files, though lettering stays right at the default size.'
 about: 'as minimax-h3-image with Hearthscale''s Q3_K_M GGUF: its Q3_K matrices stay as stored on the card (7.7 GiB of blocks, 3.44 bits a value) and the engine''s silo expands them to bf16 a matrix at a time, at Q4_K_M''s speed; Q3_K''s error (the largest of the files, lettering still right at the default size). Without the silo they are read as Q6_K blocks (14.7 GiB)'
 gpus: '0,1'
 vram_gib: 12.5                  # B70, 4096x4096: 12.1 GiB peak (8.8 after load: Q3_K as stored)

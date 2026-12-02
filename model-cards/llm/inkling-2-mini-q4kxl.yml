@@ -7,6 +7,7 @@ license: apache-2.0
 commercial: true
 license_note: 'Thinking Machines'' Inkling 2 Mini (Apache-2.0); Unsloth''s GGUF (Mainline_Support layout, the same tensors as its root files) under the same terms.'
 title: Inkling-2-Mini UD-Q4_K_XL (native NVFP4 experts; one card, 256K + 32K)
+summary: 'Thinking Machines'' Inkling 2 Mini, a looped 26.2B mixture of experts (3.4B active), in Unsloth''s UD-Q4_K_XL with native NVFP4 experts (17.6 GB), on one card with 256K + 32K of context. Faster than the Q8_K_XL card (about tg 70 plain, 93 to 112 drafted on code, pp up to about 2,100 tok/s) and within KLD 0.0107 of it; text only.'
 about: 'Thinking Machines'' Inkling 2 Mini (2026-11-20): a looped MoE of 26.2B (3.4B active) - 24 layers of 2,304, the middle twelve run three times (48 applications a token), 128 experts (8 a token, SiTU), attention with a relative-position bias and per-row sinks (20 layers over a 1,024 window, 4 full), short convolutions, attention over the depth; it thinks in its own message before the answer (reasoning effort low / medium / high / max). Its experts in their native NVFP4 (lossless against the checkpoint), the rest Q8_0: Unsloth''s KLD against UD-Q8_K_XL 0.0107, the same top token 98.0%. Text only here (the vision tower is not ported). 17.6 GB.'
 gpus: '0|1'                     # one of the cards, the B70 preferred: the whole model on whichever has the room
 vram_gib: 29.0                  # measured on the B70 (docs/ports/inkling2.md): 18.7 GiB at 32K, 25.7 at 256K (32 KiB a token), with the drafter 27.4 at 256K (B65), + the 32K session

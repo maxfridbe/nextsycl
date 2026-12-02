@@ -7,6 +7,7 @@ license: minimax-h3-community
 commercial: true
 license_note: 'P-H3-Image (Pruna AI, 2026), a Model Derivative of MiniMax H3: the MiniMax H3 Community License applies (not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax above US$20 million yearly revenue; products show "Powered by MiniMax H3"; its Acceptable Use Policy; its outputs may not train another model). The text encoder''s Qwen3-VL-4B parts are Apache-2.0. Keep the NOTICE with redistributed copies.'
 title: 'P-H3-Image on MiniMax H3 (H3''s FL2VA int8 + Pruna''s LoRA: no second large download)'
+summary: 'P-H3-Image built from MiniMax H3''s own int8 video denoiser plus Pruna''s 2 GB LoRA, for people who already have H3. No second large download, at about 11% slower than the int8 P-H3-Image card.'
 about: 'MiniMax H3''s FL2VA int8 ConvRot denoiser (the video model''s file) with Pruna''s 2 GB LoRA on the side path at strength 1 (their route for people who have MiniMax-H3); the text encoder and VAE as p-h3-image'
 gpus: '0,1'
 vram_gib: 25.5                  # one card at 8 MP: 25.2 GiB measured (the text encoder loaded for each request)

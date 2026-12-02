@@ -45,8 +45,8 @@ refresh <id>` (or `--all`) makes the entry's card fields again from the card, as
 
 - **From the card:** `kind`, `arch`, `title`, `gpus`, `env` and what `pull` copies as is (`ctx`, `tools`, `tasks`,
   `base`, `defaults`, `speech`, `voices`, `languages`, `does`, `silo`, `spans`, `vram_gib`, `vram_gib_per_card`,
-  `headroom_gib`, `ram_gib`, `ram_cache_gib`, `streams`, `sidecars`); `license`, `commercial`, `license_note`,
-  `controls`, `annotations` only where the entry has its own (else the front door reads them from the card anyway).
+  `headroom_gib`, `ram_gib`, `ram_cache_gib`, `streams`, `sidecars`); `summary`, `license`, `commercial`,
+  `license_note`, `controls`, `annotations` only where the entry has its own (else the front door reads them from the card anyway).
   A `{role}` setting gets the entry's file for that role where it is now (after a drive move too); a made-locally
   part keeps the path the entry has. A file role the card names that the entry lacks is a note (`pull --again`).
 - **Kept:** `file`, `files`, `enabled`, `pinned`, the front door's own figures (`vouch_mb`), every other key, every

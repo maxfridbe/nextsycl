@@ -7,6 +7,7 @@ license: openmdw-1.1
 commercial: true
 license_note: 'OpenMDW License 1.1 (NVIDIA Nemotron 3.5 Super VL; unsloth''s GGUF inherits it): use, change and share freely, keeping the agreement and notices with copies; the rights end for whoever sues claiming the model infringes.'
 title: Nemotron 3.5 Super 120B-A12B UD-Q2_K_XL (both GPUs)
+summary: 'NVIDIA''s Nemotron 3.5 Super 120B-A12B in Unsloth''s larger 2-bit quant (53.8 GiB), all in VRAM over both cards. A bigger, more faithful quant than IQ1_M but slower, about tg 39.6 and pp 789 tok/s at 2K; text only.'
 about: 'NVIDIA''s hybrid Mamba-2 / latent-MoE / attention model (88 layers: 40 Mamba-2, 40 MoE of 22 / 512 experts in a 1024 latent, 8 attention without positions); unsloth''s dynamic 2-bit quant (53.8 GiB; 12B active), all in VRAM over both cards. Text only for now: the vision tower (mmproj) and the MTP block are not read yet'
 gpus: all
 vram_gib: 26.5

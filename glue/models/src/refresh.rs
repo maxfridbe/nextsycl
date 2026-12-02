@@ -4,8 +4,8 @@
 //!   nextsycl models refresh <id>... | --all [--dry-run] [--keep FIELD[,FIELD]] [--reset FIELD[,FIELD]] [--adopt]
 //! ```
 //!
-//! The fields an entry takes from its card (`kind`, `arch`, `title`, `gpus`, `env` and `catalog::CARD_KEYS`; the licence
-//! fields and `controls` / `annotations` only where the entry has its own) are made again from the card as `pull` makes
+//! The fields an entry takes from its card (`kind`, `arch`, `title`, `gpus`, `env` and `catalog::CARD_KEYS`; `summary`,
+//! the licence fields and `controls` / `annotations` only where the entry has its own) are made again from the card as `pull` makes
 //! them, with the entry's own files (where they are now: a drive move repoints them) and its made-locally parts. What
 //! is not from the card stays: `file`, `files`, `enabled`, `pinned`, `vouch_mb`, any other key, and every setting the
 //! card does not name - but for the card's `optional_files`: one in place at its card path under a models folder
@@ -41,7 +41,7 @@ const USER_SET: &[&str] = &["gpus"];
 
 /// Card fields the front door reads from the card when an entry lacks them: brought up to the card only where an
 /// entry has its own
-const LIVE: &[&str] = &["license", "commercial", "license_note", "controls", "annotations", "annotations_note", "max_seconds"];
+const LIVE: &[&str] = &["summary", "license", "commercial", "license_note", "controls", "annotations", "annotations_note", "max_seconds"];
 
 /// The cards directory as an entry's record names it
 pub fn cards_tag(cfg: &Config) -> String {

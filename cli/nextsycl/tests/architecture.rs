@@ -27,6 +27,9 @@
 //! And every HTTP route follows the user's API standard (docs/api-standard.md): `every_route_follows_the_api_standard`
 //! (public /rpc, OpenAI's served paths, /openapi.yml, /health, /cert.pem, pages; the rest under /internal_api/; the
 //! deprecated file links by name until their removal step) and `the_route_scan_reads_each_shape`.
+//!
+//! And every model card has a summary of two sentences (model-cards/README.md), shown on the front door's page:
+//! `every_model_card_has_a_two_sentence_summary` (and `the_sentence_count_reads_versions_and_abbreviations`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -909,4 +912,74 @@ fn the_route_scan_reads_each_shape() {
     assert_eq!(routes_of(r#"        if req.method == "GET" && req.path == "/keep" {"#), vec!["/keep"]);
     assert_eq!(routes_of(r#"        if let Some(m) = path.strip_prefix("/rpc/") {"#), vec!["/rpc/"]);
     assert!(routes_of(r#"    let v = call_for(&t, "GET", "/api/info", None, 5);"#).is_empty(), "a call is not a route");
+}
+
+/// Words ending in a full stop that end no sentence ("e.g.", "vs.", a single initial)
+const NOT_SENTENCE_ENDS: &[&str] = &["e.g.", "i.e.", "etc.", "al.", "vs.", "cf.", "approx.", "ca.", "st.", "dr.", "mr.", "ms.", "inc.", "ltd.", "co."];
+
+/// The sentences of a text: a sentence ends in . ! or ? before whitespace or the text's end - not a decimal or a
+/// version (no space after the stop), an abbreviation (NOT_SENTENCE_ENDS), an initial ("J. R.") or an ellipsis
+fn sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for w in text.split_whitespace() {
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(w);
+        let bare = w.trim_end_matches(['"', '\'', ')', ']', '\u{201d}', '\u{2019}']);
+        let ends = bare.ends_with(['.', '!', '?']) && !bare.ends_with("..");
+        let lower = bare.to_lowercase();
+        let abbrev = NOT_SENTENCE_ENDS.iter().any(|a| lower.strip_suffix(a).is_some_and(|before| !before.ends_with(char::is_alphanumeric)));
+        let initial = bare.len() == 2 && bare.starts_with(char::is_uppercase) && bare.ends_with('.');
+        if ends && !abbrev && !initial {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Every model card has a summary of exactly two sentences - what it is (against its base model or siblings) and
+/// what that buys or costs - which the front door's model rows show folded under the name (model-cards/README.md)
+#[test]
+fn every_model_card_has_a_two_sentence_summary() {
+    let dir = root().join("model-cards");
+    let mut bad = Vec::new();
+    let mut seen = 0;
+    for kind in std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_dir()) {
+        for f in std::fs::read_dir(kind.path()).unwrap().flatten().map(|e| e.path()) {
+            if !f.extension().is_some_and(|x| x == "yml" || x == "yaml") {
+                continue;
+            }
+            seen += 1;
+            let card: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let name = f.strip_prefix(&dir).unwrap().display().to_string();
+            match card["summary"].as_str().map(str::trim) {
+                None | Some("") => bad.push(format!("{name}: no summary")),
+                Some(t) => {
+                    let s = sentences(t);
+                    let last_ends = s.last().is_some_and(|l| l.trim_end_matches(['"', '\'', ')']).ends_with(['.', '!', '?']));
+                    if s.len() != 2 || !last_ends {
+                        bad.push(format!("{name}: {} sentence(s), two wanted: {t}", s.len()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen > 100, "only {seen} model cards found under {}", dir.display());
+    assert!(bad.is_empty(), "every model card's summary is two sentences (model-cards/README.md):\n{}", bad.join("\n"));
+}
+
+/// The sentence count reads versions, decimals, abbreviations and initials as no sentence end
+#[test]
+fn the_sentence_count_reads_versions_and_abbreviations() {
+    assert_eq!(sentences("Qwen3.8-27B at 4-bit, v1.5 of it. It is about 2.5x faster, e.g. on code.").len(), 2);
+    assert_eq!(sentences("Made by J. R. Smith et al. for speech. Fast!").len(), 2);
+    assert_eq!(sentences("One sentence... still one.").len(), 1);
+    assert_eq!(sentences("A. B. C").len(), 1);
+    assert_eq!(sentences("One. Two. Three.").len(), 3);
+    assert_eq!(sentences("No end mark").len(), 1);
 }

@@ -7,6 +7,7 @@ license: tencent-hunyuan-community
 commercial: true
 license_note: 'Tencent Hunyuan Community License (MovieRoll, a fine-tune of HunyuanVideo-1.5): not licensed in the European Union, the United Kingdom or South Korea; a licence from Tencent above 100 million monthly active users; its Acceptable Use Policy; outputs may not improve another AI model. Gated on Hugging Face (yunyangge/MovieRoll: the licence accepted on the account that downloads it). The DiT is the official float32 file (quantized to Q8_0 as it loads); the VAE and the text encoders are HunyuanVideo-1.5''s card''s.'
 title: 'MovieRoll distilled I2V (Q8_0 products; films up to 60 s at 480p, events; Tencent Hunyuan Community License)'
+summary: 'Tencent''s MovieRoll distilled to 5 steps, image to video: the picture is the film''s first frame, then up to 60 seconds at 480p following a prompt or a list of events. A 10-second film in about 3.4 minutes and a minute-long one in about 21 on the B70; Tencent Hunyuan Community License.'
 about: 'Tencent''s MovieRoll - HunyuanVideo-1.5''s 8.3B DiT fine-tuned for rolling diffusion (chunks of 16 frames, a window of 5, a bounded KV cache of the clean history) and distilled to 5 steps, image to video (the picture is the film''s first frame) - films up to 60 s at 864 x 480 or 480 x 864, a prompt or an ordered list of events split evenly over the film'
 gpus: '0'
 vram_gib: 30.0                   # the DiT, the text encoders, the VAE (15 GiB) + the history's KV cache and the window's buffers at 864 x 480: measured in docs/ports/movieroll.md

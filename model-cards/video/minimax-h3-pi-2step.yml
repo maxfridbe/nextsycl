@@ -11,6 +11,7 @@ id: minimax-h3-pi-2step
 kind: video
 arch: minimax-h3
 title: 'MiniMax H3 pi-H3, 2 steps (int8 + DWD: text, first and last frame to video with sound; no reference pictures)'
+summary: 'MiniMax H3 int8 with Lakonik''s 2-step pi-H3 adapter, frames taken straight from the denoiser (no VAE decode): text, first and last frame to video with sound. The fastest H3, 3.6 to 6.6x faster than 15 steps (a 5-second clip in 32 seconds against 114), at some cost in sharpness and no reference pictures.'
 about: Lakonik's pi-H3 2-step DWD adapter on the int8 FL2VA H3 - 2 denoiser steps, the frames from the denoiser's last hidden states (no VAE decode), stereo sound from H3's audio decoder; a prompt, a first frame and a last frame (no ref2va references)
 license: minimax-h3-community
 commercial: true

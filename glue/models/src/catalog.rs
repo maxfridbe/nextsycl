@@ -77,6 +77,7 @@ impl Catalog {
                 }
                 span_check(&v).map_err(|e| format!("{}: {e}", p.display()))?;
                 seconds_check(&v).map_err(|e| format!("{}: {e}", p.display()))?;
+                summary_check(&v).map_err(|e| format!("{}: {e}", p.display()))?;
                 cards.push((p, v));
             }
         }
@@ -194,7 +195,7 @@ pub fn search(cfg: &Config, installed: &[Value], text: Option<&str>, kind: Optio
             continue;
         }
         if let Some(w) = &want {
-            let hay = format!("{id} {} {}", s(m, "title"), s(m, "about")).to_lowercase();
+            let hay = format!("{id} {} {} {}", s(m, "title"), s(m, "summary"), s(m, "about")).to_lowercase();
             if !hay.contains(w.as_str()) {
                 continue;
             }
@@ -601,6 +602,16 @@ fn span_check(v: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A card's `summary` (the two sentences people choosing a model read: the front door's model rows carry it): text when
+/// given (cli/nextsycl/tests/architecture.rs holds every card of the repository to two sentences)
+fn summary_check(v: &Value) -> Result<(), String> {
+    match v.get("summary") {
+        None => Ok(()),
+        Some(Value::String(t)) if !t.trim().is_empty() => Ok(()),
+        Some(_) => Err("summary: two sentences of text".into()),
+    }
 }
 
 /// A card's `max_seconds` (an audio model's longest request, seconds: system.models rows carry it): audio only, a

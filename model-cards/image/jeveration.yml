@@ -12,6 +12,7 @@ arch: jeveration
 license: apache-2.0
 commercial: true
 title: 'Jeveration (text to image in one forward pass, 512 x 512; Rust + SYCL)'
+summary: 'Jeveration draws a 512x512 picture from text in one forward pass of a frozen vision-language model, with no steps and no guidance. By far the fastest picture maker here (about 0.17 seconds warm on the B70), for small pictures such as cover art.'
 about: 'Jeveration (Apache-2.0): a frozen vision-language model (Qwen3.5-4B + rank-256 LoRAs) that returns a whole 512 x 512 picture as one joint decision - 128 TA-TiTok codes drawn at once after a single forward pass, then TA-TiTok''s text-aware decoder. No steps, no guidance; fast small pictures (cover art). Everything on one card: the backbone Q8_0 (4.2 GiB), its LoRAs, the image head, the decoder and CLIP''s text tower'
 gpus: '0|1'
 vram_gib: 10.5                    # measured 2026-11-30 (/run/gpustat.json, 0.2 s samples) through load, warm-up and pictures: peak 9.26 GiB on the B65 (9.87 with NS_JV_DECODER=f32)

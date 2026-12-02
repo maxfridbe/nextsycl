@@ -7,6 +7,7 @@ license: mit
 commercial: true
 license_note: 'DeepSeek-R1 (DeepSeek, MIT); unsloth''s GGUF inherits it.'
 title: DeepSeek-R1 671B UD-IQ1_S · 32K context (both GPUs, pinned memory and the NVMe; ~7 tok/s)
+summary: 'DeepSeek-R1 671B in Unsloth''s 1.58-bit dynamic quant (131 GiB), spread over both cards, pinned host memory and the NVMe, with a 32K context. It is the only R1 on the box and is slow, about tg 8 and pp 135 tok/s, and it needs about 61 GB of host RAM.'
 about: unsloth's 1.58-bit dynamic quant of DeepSeek-R1 (131 GiB); the experts beyond VRAM in pinned memory (multiplied on the CPU) and read from the file
 gpus: all
 streams: true                   # experts beyond VRAM and pinned memory read from the file while it serves: keep it on the fastest drive

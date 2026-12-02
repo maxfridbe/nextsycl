@@ -12,6 +12,7 @@ commercial: true
 license_note: 'Qwen3.8-27B (Qwen, Apache-2.0); unsloth''s GGUF inherits it.'
 base_model: Qwen3.8-27B             # image.describe: the language model it is (image.describers)
 title: Qwen3.8-27B UD-Q4_K_M, pictures to prompts (16K)
+summary: 'Qwen3.8-27B at 4-bit with its vision tower, set up to read a picture and write the prompt that would draw it (image.describe). It reuses the 4-bit card''s files, so no new download, with a short 16K context and no tools.'
 about: 'Qwen''s dense Qwen3.8 27B with its vision tower (Qwen3-VL''s ViT): reads a picture and writes the prompt that would draw it, for image.describe; Unsloth''s dynamic 4-bit, MTP drafts, a short context; no tools, no background tasks'
 gpus: '0|1'                     # one of the cards, the B70 preferred: the whole model on whichever has the room
 vram_gib: 19.6                   # measured 2026-11-14 with its sessions made, alone on each card: B70 20,034 MB, B65 20,034 MB used (the larger); llm start picks the card by it

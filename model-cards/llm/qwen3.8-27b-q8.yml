@@ -8,6 +8,7 @@ commercial: true
 license_note: 'Qwen3.8-27B (Qwen, Apache-2.0); unsloth''s GGUF inherits it.'
 base_model: Qwen3.8-27B             # image.describe: the language model it is (image.describers)
 title: Qwen3.8-27B Q8_0 (8-bit; either card, 32K + 8K)
+summary: 'Qwen''s dense Qwen3.8-27B at 8-bit (Q8_0, 27 GiB), the most faithful quant, on either card with 32K + 8K. Closest to the original weights but slower than 4-bit (about pp 1,014, tg 44.9 tok/s at 2K) with a quarter of its context.'
 about: 'Qwen''s dense Qwen3.8 27B: 64 layers (48 gated DeltaNet, 16 gated full attention), a dense SwiGLU; Unsloth''s GGUF - the most faithful; 27 GiB'
 gpus: '0|1'                     # one of the cards, the B70 preferred: the whole model on whichever has the room
 vram_gib: 30.5                   # its memory on the card when it runs (measured on a B70)

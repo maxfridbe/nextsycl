@@ -46,6 +46,9 @@ export interface Model {
   id: string;
   kind: "llm" | "image" | "audio" | "video" | "model3d";
   title: string | null;
+  /** two sentences for people choosing a model: what it is against its base or siblings, what that buys or costs
+   *  (its model card's summary; null: none) */
+  summary?: string | null;
   arch: string | null;
   enabled: boolean;
   gpus: number[];
@@ -100,7 +103,7 @@ export interface State {
 }
 
 export interface Available {
-  id: string; kind: string; title?: string; about?: string; bytes: number;
+  id: string; kind: string; title?: string; summary?: string | null; about?: string; bytes: number;
   /** the drive and folder it would go to, whether it has the room, its free bytes */
   drive: string; folder: string; fits: boolean; free: number;
   pull: Pull | null;

@@ -10,6 +10,7 @@ license: minimax-h3-community
 commercial: true
 license_note: 'A MiniMax H3 Model Derivative (Video Rebirth): the MiniMax H3 Community License applies (not licensed in the European Union, the United Kingdom, the Republic of Korea or the United States of America; written authorization from MiniMax above US$20 million yearly revenue; its Acceptable Use Policy). Copied unchanged into Open-H3-Regenerate-2K-IC.'
 title: HyperFlow 8-step v1.0 (Video Rebirth; two-time adapter)
+summary: 'Video Rebirth''s HyperFlow 8-step adapter for MiniMax H3, working with text, first-last frame and reference video. Cuts H3 to 8 steps; it is what the Regenerate-2K pipeline runs on.'
 about: Video Rebirth's 8-step adapter for MiniMax H3 (t2va, fl2va, ref2va), as Open-H3-Regenerate-2K-IC ships it
 files:
   lora:

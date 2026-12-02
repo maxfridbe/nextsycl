@@ -7,6 +7,7 @@ license: minimax-h3-community
 commercial: true
 license_note: 'P-H3-Image (Pruna AI, 2026), a Model Derivative of MiniMax H3: the MiniMax H3 Community License applies (not licensed in the European Union, the United Kingdom, South Korea or the United States; written authorization from MiniMax above US$20 million yearly revenue; products show "Powered by MiniMax H3"; its Acceptable Use Policy; its outputs may not train another model). The text encoder''s Qwen3-VL-4B parts are Apache-2.0. Keep the NOTICE with redistributed copies.'
 title: 'P-H3-Image (int8 ConvRot: text to image and edits at 8 MP, 8 steps; Rust + SYCL)'
+summary: 'Pruna AI''s image model on MiniMax H3''s denoiser in int8: text to image and edits up to 8 MP in 8 steps. 1 MP in 2.5 seconds and 8 MP in about 19 on the B70; under the MiniMax H3 Community License (not licensed in the US, EU, UK or South Korea).'
 about: 'Pruna AI''s image model on MiniMax H3''s 50-block denoiser (Pruna''s int8 ConvRot file: int8 products), Qwen3-VL-4B + text connector in int8, the VAE''s transformer decoder in int8; prompts rendered as written (no prompt upsampler)'
 gpus: '0,1'
 vram_gib: 26.5                  # one card at 8 MP, the text encoder kept: 26.2 GiB measured (docs/ports/p-h3-image.md)

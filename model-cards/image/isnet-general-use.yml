@@ -8,6 +8,7 @@ license: apache-2.0
 commercial: true
 license_note: 'The IS-Net weights are DIS''s (Apache-2.0); the ONNX file is rembg''s release (MIT)'
 title: 'IS-Net general-use background removal (rembg''s default: what the platform cut pictures out with)'
+summary: 'IS-Net general-use, the background remover rembg uses by default: the picture with a transparent background and its mask. Faster and lighter than BiRefNet (about 0.21 seconds a picture on the B65), with rougher edges.'
 about: 'IS-Net (DIS) general-use as rembg runs it: Pillow''s Lanczos to 1024, the U-net of RSU blocks in float32 on the GPU, the mask scaled to its range and back to the picture''s size; post_process_mask is rembg''s opening, blur and threshold. The RGBA picture (its own colours, the mask as straight alpha) and the 8-bit mask at the picture''s size. Checked against rembg 2.0.67 on onnxruntime (docs/ports/remove-background.md)'
 gpus: '0'
 vram_gib: 2.0
