@@ -413,12 +413,15 @@ impl<'g> MuseGlimmer<'g> {
             }
             _ => None,
         };
-        // its matrices requantized to Q8 (about 1.07 bytes a weight), its caches, the features of a chunk
-        let d_elems: u64 = dfile.as_ref().map_or(0, |d| d.tensors.iter().filter(|t| t.shape.len() == 2).map(|t| t.shape.iter().product::<u64>()).sum());
+        // its matrices (their own blocks, or requantized to Q8: about 1.07 bytes a weight), its caches, the features of a chunk
+        let d_mats: u64 = dfile.as_ref().map_or(0, |d| d.tensors.iter().filter(|t| t.shape.len() == 2).map(|t| draft_bytes(silo, t)).sum());
         let d_targets = dfile.as_ref().and_then(|d| d.arch_meta("target_layers")).and_then(|v| v.as_array()).map_or(0, |a| a.len());
-        let draft_w = d_elems * 17 / 16 + if dfile.is_some() { 128 << 20 } else { 0 };
+        let draft_w = d_mats + if dfile.is_some() { 128 << 20 } else { 0 };
         let with_draft = dfile.is_some();
-        let w16_bytes = [g.n_ff * g.n_embd, g.heads * g.head * g.n_embd, d_targets * g.n_embd * g.n_embd].into_iter().max().unwrap_or(0) * 2;
+        // the half buffer: the target's largest matrix (the drafter's fc, larger, is widened a slice of rows at a time);
+        // NS_MG_DRAFT_FC_WHOLE=1: room for the whole fc as before 2026-12-03
+        let fc_whole = if std::env::var("NS_MG_DRAFT_FC_WHOLE").is_ok_and(|v| v == "1") { d_targets * g.n_embd * g.n_embd } else { 0 };
+        let w16_bytes = [g.n_ff * g.n_embd, g.heads * g.head * g.n_embd, fc_whole].into_iter().max().unwrap_or(0) * 2;
         // a pass's target features and the injection's work beside the arena
         let feat = |c: usize, dr: bool| if dr && d_targets > 0 { c * (d_targets + 4) * g.n_embd * 4 } else { 0 };
         let mut free = Vec::with_capacity(gpus.len());
@@ -689,6 +692,32 @@ impl<'g> MuseGlimmer<'g> {
         Ok(y)
     }
 
+    /// y [t, rows] = x [t, cols] . W^T through half (prompt rows): `widen(r0, nr, dst)` writes the matrix's rows r0..r0 + nr
+    /// as halfs to dst; a matrix larger than the half buffer goes a slice of rows at a time into its columns of y (the
+    /// drafter's fc, 6656 x 33280, is 443 MB in half against the target's largest 266 MB), the same products
+    fn widened(&self, rows: usize, cols: usize, x: &DevBuf, t: usize, y: &DevBuf, widen: impl Fn(usize, usize, *mut u16) -> Result<()>) -> Result<()> {
+        let k = self.k;
+        let w16 = &self.dev().w16;
+        let per = (w16.len / (cols * 2)) / 16 * 16;
+        if per == 0 {
+            return Err(e(format!("a {rows}x{cols} matrix's 16 rows past the half buffer")));
+        }
+        let xh = self.arena().bytes(t * cols * 2)?;
+        // SAFETY: x [t, cols] -> half.
+        self.op("x to half", || unsafe { (k.to_f16)(self.raw(), x.fp(), xh.ptr().cast(), (t * cols) as i64) })?;
+        let mut r0 = 0;
+        while r0 < rows {
+            let nr = per.min(rows - r0);
+            widen(r0, nr, w16.ptr().cast())?;
+            // SAFETY: y's columns r0.. [t, nr] (rows `rows` apart) = xh . w16^T.
+            self.op("gemm f16", || unsafe {
+                (k.gemm_f16)(self.raw(), t as i64, nr as i64, cols as i64, xh.ptr().cast(), cols as i64, w16.ptr().cast(), y.fp().add(r0), rows as i64, 0)
+            })?;
+            r0 += nr;
+        }
+        Ok(())
+    }
+
     /// y [t, w.rows] = x [t, w.cols] . W^T; `xq`: x already in the silo's split Q8 layout (decode rows)
     fn matmul(&self, w: &Mat, x: &DevBuf, xq: Option<&DevBuf>, t: usize, y: &DevBuf) -> Result<()> {
         let k = self.k;
@@ -715,15 +744,13 @@ impl<'g> MuseGlimmer<'g> {
                 // SAFETY: the repacked rows, x's split form, y [t, rows].
                 return self.op("kq mmvq silo", || unsafe { (s.kr_mmvq)(self.raw(), ty, w.buf.ptr(), xqb.ptr(), y.fp(), kk, n, t as i64) });
             }
-            if rows * cols * 2 > self.dev().w16.len {
-                return Err(e(format!("a {rows}x{cols} matrix past the half buffer")));
-            }
-            // SAFETY: the repacked rows -> rows x cols halfs in w16.
-            self.op("kq f16 silo", || unsafe { (s.kr_f16)(self.raw(), ty, w.buf.ptr(), n, kk, self.dev().w16.ptr().cast()) })?;
-            let xh = self.arena().bytes(t * cols * 2)?;
-            // SAFETY: x [t, cols] -> half; then y [t, rows] = xh . w16^T.
-            self.op("x to half", || unsafe { (k.to_f16)(self.raw(), x.fp(), xh.ptr().cast(), (t * cols) as i64) })?;
-            return self.op("gemm f16", || unsafe { (k.gemm_f16)(self.raw(), t as i64, n, kk, xh.ptr().cast(), kk, self.dev().w16.ptr().cast(), y.fp(), n, 0) });
+            // SAFETY: arithmetic only.
+            let rb = unsafe { (s.kr_row_bytes)(ty, kk) };
+            return self.widened(rows, cols, x, t, y, |r0, nr, dst| {
+                let wv = w.buf.view(r0 * rb, nr * rb)?;
+                // SAFETY: rows r0.. of the repacked rows -> nr x cols halfs in dst.
+                self.op("kq f16 silo", || unsafe { (s.kr_f16)(self.raw(), ty, wv.ptr(), nr as i64, kk, dst) })
+            });
         }
         if let (Some(sc), Some(s)) = (&w.scales, self.silo) {
             if t <= MAXV {
@@ -741,15 +768,12 @@ impl<'g> MuseGlimmer<'g> {
                 // SAFETY: the repacked matrix (quants, scales), x's split form, y [t, rows].
                 return self.op("mmvq silo", || unsafe { (s.mmvq)(self.raw(), w.buf.ptr(), sc.ptr(), xqb.ptr(), y.fp(), kk, n, t as i64) });
             }
-            if rows * cols * 2 > self.dev().w16.len {
-                return Err(e(format!("a {rows}x{cols} matrix past the half buffer")));
-            }
-            // SAFETY: the repacked matrix -> rows x cols halfs in w16.
-            self.op("q8r f16 silo", || unsafe { (s.q8r_f16)(self.raw(), w.buf.ptr(), sc.ptr(), n, kk, self.dev().w16.ptr().cast()) })?;
-            let xh = self.arena().bytes(t * cols * 2)?;
-            // SAFETY: x [t, cols] -> half; then y [t, rows] = xh . w16^T.
-            self.op("x to half", || unsafe { (k.to_f16)(self.raw(), x.fp(), xh.ptr().cast(), (t * cols) as i64) })?;
-            return self.op("gemm f16", || unsafe { (k.gemm_f16)(self.raw(), t as i64, n, kk, xh.ptr().cast(), kk, self.dev().w16.ptr().cast(), y.fp(), n, 0) });
+            // (a matrix's rows r0.. are views of its quants and its scales, as the stacked parts are)
+            return self.widened(rows, cols, x, t, y, |r0, nr, dst| {
+                let (qv, sv) = (w.buf.view(r0 * cols, nr * cols)?, sc.view(r0 * (cols / 32) * 2, nr * (cols / 32) * 2)?);
+                // SAFETY: rows r0.. of the repacked matrix -> nr x cols halfs in dst.
+                self.op("q8r f16 silo", || unsafe { (s.q8r_f16)(self.raw(), qv.ptr(), sv.ptr(), nr as i64, kk, dst) })
+            });
         }
         // SAFETY: arithmetic only.
         let mmvq = unsafe { (k.mmvq_supported)(w.ty.code() as i32) } != 0;
@@ -1650,11 +1674,37 @@ fn pack_stack(f: &Gguf, gpu: &Arc<Gpu>, s: &ffi::Silo, names: &[String], loaded:
     Ok(Some((own, whole, parts)))
 }
 
-/// A drafter matrix onto the GPU as the silo's repacked Q8: its blocks expanded to float32 there, requantized
+/// NS_MG_DRAFT_Q8=1: every drafter matrix requantized to the silo's Q8 at load, as before 2026-12-03 (a K-quant drafter's
+/// matrices are otherwise kept in their own blocks, repacked, when the silo's products take them: Q4_K, Q6_K)
+fn draft_q8() -> bool {
+    std::env::var("NS_MG_DRAFT_Q8").is_ok_and(|v| v == "1")
+}
+
+/// Is a drafter matrix of type `ty` and `cols` inputs kept in its own blocks on the GPU (the silo takes them)?
+fn draft_native(s: &ffi::Silo, ty: GType, rows: usize, cols: usize) -> bool {
+    // SAFETY: arithmetic only.
+    !draft_q8() && (ty == GType::Q8_0 && cols.is_multiple_of(32) || rows.is_multiple_of(16) && unsafe { (s.kr_supported)(ty.code() as c_int, cols as i64) } != 0)
+}
+
+/// A drafter matrix's bytes on the GPU: its own blocks (repacked) or the silo's Q8 (about 1.07 bytes a weight)
+fn draft_bytes(s: Option<&ffi::Silo>, t: &nextsycl_gguf::Tensor) -> u64 {
+    let (rows, cols) = (t.shape[0] as usize, t.shape[1..].iter().product::<u64>() as usize);
+    match s {
+        // SAFETY: arithmetic only.
+        Some(s) if t.ty != GType::Q8_0 && draft_native(s, t.ty, rows, cols) => (rows * unsafe { (s.kr_row_bytes)(t.ty.code() as c_int, cols as i64) }) as u64,
+        _ => (rows * cols) as u64 * 17 / 16,
+    }
+}
+
+/// A drafter matrix onto the GPU: kept in its own blocks when the silo's products take them (`draft_native`), else as the
+/// silo's repacked Q8 - its blocks expanded to float32 there, requantized
 fn dmat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo, name: &str, loaded: &mut u64) -> Result<Mat> {
     let t = f.tensor(name).ok_or_else(|| e(format!("the drafter has no {name}")))?;
     if t.shape.len() != 2 {
         return Err(e(format!("{name}: not a matrix")));
+    }
+    if draft_native(s, t.ty, t.shape[0] as usize, t.shape[1] as usize) {
+        return vec_mat(f, gpu, k, Some(s), name, loaded);
     }
     let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
     let raw = f.read(t).map_err(|x| e(x.0))?;

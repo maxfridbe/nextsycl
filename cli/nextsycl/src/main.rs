@@ -112,6 +112,7 @@ language models (nextsycl llm ...; the names without `llm` still work):
                                 verify passes against one-token decode, logits compared
   nextsycl llm requant-draft <dspark.gguf> <out.gguf>   a DSpark drafter's MXFP4 experts as Q2_K (read with NS_DS41_DRAFTER)
   nextsycl llm requant-draft <dspark.gguf> <out.gguf> --type q4_k|q5_k   MiniMax-M3.1's Q8_0 DSpark drafter smaller (NS_MM31_DRAFT)
+  nextsycl llm requant-draft <dflash.gguf> <out.gguf> --type q4_k|q3_k|q2_k   Muse Glimmer's DFlash drafter smaller (NS_MG_DRAFT)
   nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp]
                                 a reference's greedy run recorded, or a quant's teacher-forced on such a record
   nextsycl llm audit-report --ref RECORD --run RECORD [--gates 0.1,0.45,0.9,inf] [--exact]
@@ -1160,9 +1161,17 @@ fn llm(cfg: &nextsycl_models::Config, args: &[String]) -> Result<(), String> {
         Some("generate") => generate(args),
         Some("spec-check") => spec_check(args),
         Some("batch-check") => batch_check(args),
-        // no GPU: a DSpark drafter file's MXFP4 experts as Q2_K (DeepSeek's), or MiniMax's Q8_0 drafter as q4_K / q5_K (--type)
+        // no GPU: a DSpark drafter file's MXFP4 experts as Q2_K (DeepSeek's), MiniMax's Q8_0 drafter as q4_K / q5_K (--type), or Muse
+        // Glimmer's DFlash drafter (no Markov head) as q4_K / q3_K / q2_K (--type)
         Some("requant-draft") if args.len() == 3 => nextsycl_llm_deepseek41::requant::draft_file(Path::new(&args[1]), Path::new(&args[2])),
-        Some("requant-draft") if args.len() == 5 && args[3] == "--type" => nextsycl_llm_minimaxm3::requant::draft_file(Path::new(&args[1]), Path::new(&args[2]), &args[4]),
+        Some("requant-draft") if args.len() == 5 && args[3] == "--type" => {
+            let glimmer = Gguf::open(Path::new(&args[1])).map(|f| nextsycl_llm_museglimmer::requant::is_glimmer_dflash(&f)).unwrap_or(false);
+            if glimmer {
+                nextsycl_llm_museglimmer::requant::draft_file(Path::new(&args[1]), Path::new(&args[2]), &args[4])
+            } else {
+                nextsycl_llm_minimaxm3::requant::draft_file(Path::new(&args[1]), Path::new(&args[2]), &args[4])
+            }
+        }
         Some("audit") => audit::run(args),
         Some("audit-report") => audit::report(args),
         // the files an engine makes beside a model (as after a pull: deepseek4's draft block from its shard)

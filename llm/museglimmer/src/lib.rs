@@ -6,6 +6,7 @@
 
 pub mod engine;
 mod ffi;
+pub mod requant;
 mod tools;
 
 use std::any::Any;
