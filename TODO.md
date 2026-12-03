@@ -3,6 +3,26 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## Looped DeepSeek-V4.1-Flash (recurrent depth adapter; user asked 2026-12-03)
+
+blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth (2026-12-01): `sliderforthewin/Looped-DeepSeek-V4.1-Flash`,
+a 35M-parameter adapter (~71 MB bf16) on the frozen DeepSeek-V4.1-Flash-1017 - the base the deepseek41 engine serves. Layers
+0-23 once, 24-35 two or three times (Core LoRA, a zero-init gated workspace entry), 36-39 once (Coda LoRA); per-pass 128-token
+sliding-window KV slots; optional LoopCD (omega x (pass2 - pass1) before layer 36; 0.3 on their 1.75-bit runs). T = 1 is stock bit
+for bit. Claimed: LiveCodeBench Med+Hard 33 problems, FP 75.8 -> 84.8% with 27% fewer tokens; 1.75-bit 57.6 -> 75.8% with LoopCD
+(one seed, the stock FP arm on another stack). The same author and design as Looped-Qwen3.8-27B (docs/ports/looped-qwen38.md),
+which was exact here but did not pay. Code: vLLM plugin jasontitus/mlx-stq-trainer/vllm_loop, sushi PR #280; no GGUF, no licence
+stated on the post. Not started.
+
+- [ ] Licence of the adapter repo
+- [ ] Bound the prize first: deepseek41 with layers 24-35 run twice, no adapter (timing and expert misses only); guess tg -25..40%
+- [ ] Read the plugin + sushi code: the LoRA targets, how the entry meets V4's 4-stream hyper-connection, what the per-pass KV covers
+      (sliding window vs compressed attention / indexer)
+- [ ] `NS_DS41_LOOP*` on the deepseek41 engine, as `NS_Q35_LOOP` on qwen35: T = 1 byte for byte, T = 2/3 against the plugin's math
+      on the CPU, verify = one-row decode, the prompt cache carries the passes; LoopCD as an option
+- [ ] Our cards are IQ2_XXS / IQ1_M / Q2_K_XL (it was trained on MXFP4): expect to need LoopCD; Q3_K_XL is closest but tg ~4.4
+- [ ] Eval sampled as they did (temperature 1.0, 32K): 9-problem subset first (~5.5 h both arms), 33 problems ~20 h of both cards
+
 ## Port: Nemotron-Labs-Image-30B-A3B (user asked 2026-12-02)
 
 nvidia/Nemotron-Labs-Image-30B-A3B @ 64f7f6d8 (2026-12-01): the raster image generator of NVIDIA's Nemotron-Labs-VisualCreation
