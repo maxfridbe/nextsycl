@@ -110,6 +110,21 @@ The last column says where the trick is described; the numbers are in the sectio
 | Several requests decoded in one pass | ✓ | | ✓ | | | | | | speed.md (Benchy); architecture.md:220 |
 | The shared expert run while the host routes | | | | | ✓ | | | | architecture.md:261 |
 
+**What a drafter costs when it does not draft** (minimaxm3 round 10, 2026-12-02; docs/ports/minimax-m31.md). A
+drafter that keeps its own caches pays on every token, drafted or not: on MiniMax-M3.1 that was 8 ms a token, so free
+prose (little drafted) ran slower than no drafter. Four things took it to 4.5 ms with the text unchanged, and server
+tg against no drafter went from -10% to -4.5% on free prose and +9-20% on code, prose and documents:
+
+| Trick | mm31 | q35 (DSpine) | Where |
+|---|:-:|:-:|---|
+| The drafter requantized smaller on the machine (decode-only matrices q4_K, the ones read as half q5_K): 2.09 -> 1.19 GB | ✓ | | `nextsycl llm requant-draft --type q4_k`; card `local.draft.make` (pull/refresh make it) |
+| Its caches fed lazily: decode passes' features wait for the next drafter pass (or 64 rows) and go in as one batch | ✓ | | `NS_MM31_DRAFT_LAZY` |
+| Its caches a ring of its attention window, not the whole context | ✓ | ✓ | `NS_MM31_DRAFT_RING`; `dspine::Ring` |
+| Its working buffer in memory the target frees during decode (the prompt arena): reserve 700 -> 128 MiB | ✓ | | `NS_MM31_DRAFT_SCRATCH_MIB` |
+
+The rule: bound it first - time the drafter with every draft refused (the cost when it does not draft), then shrink
+that number; acceptance only decides how much it wins where it drafts.
+
 ### Prompt processing
 
 | Trick | g5 | q4x | q35 | ds2 | ds4 | ds41 | mg | nh | Where |
@@ -417,41 +432,57 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
 13. **qwen35: the nemotronh silo's Q6_K decode kernel for the head.** "Q6_K head in the silo" is open (TODO.md:342);
     nemotronh's silo added Q6_K to the qwen35 kernels it copied, ~520 GB/s on the B70 (llm-engines.md:92-96).
 
+14. **Drafter cost cuts (minimaxm3 round 10) to the other separate drafters.** Ranked by payoff:
+    - *museglimmer's DFlash drafter* (Q4_K_M, 1.6 GB): the one-card Q8_0 cards (`muse-glimmer-30b-q8-b70/-b65`) run
+      without it because model and drafter do not fit one card. A 2-3-bit copy and a windowed cache could make them
+      fit - drafted against plain on one card. Acceptance at 2 bits is the unknown: measure it first.
+    - *inkling2's DSpark drafter* (Q8_0, 0.4 GB; the same DSpark design as MiniMax's): at tg 70-112 a fixed per-token
+      cost is a larger share than on MiniMax, and its prose gains are small (the gate drafts half as much). The q4_K
+      requant and lazy feed carry most directly (`requant-draft` knows only MiniMax's tensor names today).
+    - *qwen35's DSpine drafter* (4.05 GB BF16, made Q8_0 at load: 2.58 GiB on the GPU): it already has the ring. q4_K
+      layers and lazily fed context rows are left. It loses to MTP on prose (48 against 52) and on long documents.
+      Freeing its ~0.9 GiB could also give the Q8_0 card a context longer than 4K with it.
+    - *deepseek41's DSpark* (Q2_K experts already, `requant-draft`): size was not what lost. A verify pass touches
+      twice the experts (deepseek41-unsloth.md:85). Low.
+    - *Mistral-Large-4's DSpark* (not ported): build it with the four from the start.
+    - The MTP blocks (q4x, q35, g5, ds4, nh) are not candidates. They share the target's features and caches, so there
+      is no second cache to feed. qwen35's MTP file is Q4_0 already.
+
 ### Open in one silo
 
-14. **glm5next: missed experts read straight from pinned host memory in the expert kernel** (Strata: tg 2.6 -> 40.9 on
+15. **glm5next: missed experts read straight from pinned host memory in the expert kernel** (Strata: tg 2.6 -> 40.9 on
     its B70; TODO.md:610-614). Here the prize is bounded by the +13% of free misses (TODO.md:541-547); the swaps were ~1/3
     of decode time (TODO.md:97).
-15. **glm5next: swap the cards' slots** (the B70 on x16, `NS_SPLIT=15`): simulated copy time a pass 5.9 ms against 8.8
+16. **glm5next: swap the cards' slots** (the B70 on x16, `NS_SPLIT=15`): simulated copy time a pass 5.9 ms against 8.8
     at today's best (TODO.md:504-507). Same +13% ceiling.
-16. **deepseek41: re-quantize the cold tail of the experts** (an imatrix from Unsloth) to fit the resident tiers - big,
+17. **deepseek41: re-quantize the cold tail of the experts** (an imatrix from Unsloth) to fit the resident tiers - big,
     a quality risk (TODO.md:40). The VQ file showed how far is too far: ~1.6-bit experts degraded long answers
     (deepseek41-unsloth.md:10-15).
-17. **deepseek41: SYCL graphs for the attention half of decode** (deepseek41.md:175-176): ~700 kernels a token a GPU,
+18. **deepseek41: SYCL graphs for the attention half of decode** (deepseek41.md:175-176): ~700 kernels a token a GPU,
     ~6 ms of gaps between them (deepseek41.md:119-120). qwen4exp and qwen3tts use graphs; on qwen35 they gave nothing
     because the host kept ahead (environment.md:201) - check device time against wall time first (lessons.md:33).
-18. **deepseek41: a better guess than GUESS_HIT for read-ahead**, the profile from many more prompts (TODO.md:39); one
+19. **deepseek41: a better guess than GUESS_HIT for read-ahead**, the profile from many more prompts (TODO.md:39); one
     recalibration already took tg 8.7 -> 14 (deepseek41-unsloth.md:63-65).
-19. **deepseek41: one decode for all of an expert's tokens in the prompt's XMX product** (local memory, many token tiles;
+20. **deepseek41: one decode for all of an expert's tokens in the prompt's XMX product** (local memory, many token tiles;
     deepseek41.md:180-181). glm5next's work-group-shared ESIMD decode is the model (TODO.md:140-146), and qwen4exp's
     int8 DPAS (pp +20-49% at 2K) another. Only worth it once item 1 stops the drive from bounding the prompt.
-20. **glm5next: the B65's prompt stage**: the B65's stage is the longer one (its MLA attention 4.2 s at
+21. **glm5next: the B65's prompt stage**: the B65's stage is the longer one (its MLA attention 4.2 s at
     36K; TODO.md:177), the ESIMD gate | up past 128 tokens on the B65 (TODO.md:151), the shares by need both ways
     (TODO.md:182).
-21. **glm5next: SYCL graph replay for the decode step** (TODO.md:618) - but the GPUs are busy ~all of a decode, so
+22. **glm5next: SYCL graph replay for the decode step** (TODO.md:618) - but the GPUs are busy ~all of a decode, so
     routing on the device or graph capture "would save little" (TODO.md:533-535).
-22. **glm5next: the indexer's pooled keys in fp16, a 4-bit latent** (TODO.md:446).
-23. **qwen4exp: the decode window, 2 ms behind Strata's** (here ~35 ms a round against Strata's 36.6 ms with drafting
+23. **glm5next: the indexer's pooled keys in fp16, a 4-bit latent** (TODO.md:446).
+24. **qwen4exp: the decode window, 2 ms behind Strata's** (here ~35 ms a round against Strata's 36.6 ms with drafting
     included, the window 30.5 ms against ~28.7; TODO.md:401-404).
-24. **qwen35: two cards for speed** (each matrix split over both, two crossings a layer; TODO.md:342-343).
-25. **qwen3tts: the predictor's attention inside its o-projection**, ~4% a frame (TODO.md:349-350).
-26. **voxcpm2: the guided and unguided rows batched through the products, the local attention fused** (TODO.md:344-345;
+25. **qwen35: two cards for speed** (each matrix split over both, two crossings a layer; TODO.md:342-343).
+26. **qwen3tts: the predictor's attention inside its o-projection**, ~4% a frame (TODO.md:349-350).
+27. **voxcpm2: the guided and unguided rows batched through the products, the local attention fused** (TODO.md:344-345;
     the graph part of that item is done in its silo, `vcs.h`).
-27. **Qwen-Image 2.1 (no silo): the small passes fused** (norm + modulate, gate add, SwiGLU, RMS + RoPE: ~1.7 ms a
+28. **Qwen-Image 2.1 (no silo): the small passes fused** (norm + modulate, gate add, SwiGLU, RMS + RoPE: ~1.7 ms a
     block, ~13%; TODO.md:252). trellis2's and hunyuanimage21's oneDNN post-ops are the pattern.
-28. **trellis2: measure `--opt-sage`** and fix its help text, which quotes unmeasured numbers (TODO.md:470).
-29. **hunyuanimage21: fix or drop the int8 mode** (TODO.md:479).
-30. **deepseek41: the Level Zero v2 adapter in the cards** (+1-5% measured, the server not yet run with it;
+29. **trellis2: measure `--opt-sage`** and fix its help text, which quotes unmeasured numbers (TODO.md:470).
+30. **hunyuanimage21: fix or drop the int8 mode** (TODO.md:479).
+31. **deepseek41: the Level Zero v2 adapter in the cards** (+1-5% measured, the server not yet run with it;
     deepseek41.md:121-122).
 
 A small mismatch found on the way: environment.md:543 gives `NS_DS41_STD_KU` a default of 2, while `std.cpp:351` reads
