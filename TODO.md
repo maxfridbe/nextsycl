@@ -14,7 +14,17 @@ for bit. Claimed: LiveCodeBench Med+Hard 33 problems, FP 75.8 -> 84.8% with 27% 
 which was exact here but did not pay. Code: vLLM plugin jasontitus/mlx-stq-trainer/vllm_loop, sushi PR #280; no GGUF, no licence
 stated on the post. Not started.
 
-- [ ] Licence of the adapter repo
+- [x] Licence of the adapter repo: MIT (HF card, 2026-12-03); checkpoints r4bp-000200, r5a-000225/250/300 (core 94 MB, coda 31 MB, entry 16 MB)
+- Other models it could go on (HF, 2026-12-03), best first:
+  - `sliderforthewin/Looped-Qwen3.8-Flash-Next` (MIT, 281 MB; T2/T3 checkpoints, paired scorecards 2026-12-01): the qwen4exp engine's
+    base (the served Qwen3.8-Flash-Next family). One B70, mostly resident experts, so an extra pass costs layers, not drive reads -
+    the best place to try looping here. Check the adapter fits the Coder / Swift fine-tunes or only the base.
+  - deepseek41 (this entry): the costliest - decode is expert streaming, and repeated passes route through experts again.
+  - Looped-Qwen3.8-27B: done (docs/ports/looped-qwen38.md), exact, did not pay.
+  - GLM-5.3-Flash: no adapter exists. It would mean training one (their recipe: an MLX trainer, ~300 steps on a rented H200, under
+    $50 - not on the Arc cards), and glm5next decode is expert-swap bound (tg ~18), so extra layers cost the most there. Not worth it.
+  - `outerreaches/inkling-2-mini-looped-fok-sidecars` (MIT): not recurrent depth - small GGUF "skill cartridges" and a coda adapter
+    for Inkling-2-Mini (already a looped model); a different idea, unread.
 - [ ] Bound the prize first: deepseek41 with layers 24-35 run twice, no adapter (timing and expert misses only); guess tg -25..40%
 - [ ] Read the plugin + sushi code: the LoRA targets, how the entry meets V4's 4-stream hyper-connection, what the per-pass KV covers
       (sliding window vs compressed attention / indexer)
