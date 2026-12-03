@@ -45,7 +45,8 @@ for a chat model. Measured speeds: tg (token generation, decode) / pp (prompt pr
 | `qwen3.8-flash-next-coder-iq1_m` | **Qwen3.8-Flash-Next Coder** IQ1_M | ~77 tok/s / ~1,400 tok/s, 128K |
 | `qwen3.8-27b-q4` | **Qwen3.8-27B** dense UD-Q4_K_M (MTP drafts) | 43-49 tok/s, 128K |
 | `muse-glimmer-30b-q8` | **Muse Glimmer 30B** abliterated, dense Q8_0 with its DFlash drafter (reasons on its to=self channel) | 30-77 tok/s by text (18.7 without drafts) / ~1,350 tok/s (1,215 at 35K), 128K; [ladder](docs/ladders/muse-glimmer-30b-q8_ladder_stats.md): pp 962 / 795 / 530 at 3K / 35K / 100K |
-| `muse-glimmer-30b-q8-b70`, `-b65` | the same on one card alone, without the drafter (it does not fit beside the model) | 18.7 (B70) / 16.9 (B65) tok/s, 128K |
+| `muse-glimmer-30b-q8-b70`, `-b65` | the same on one card alone, without the drafter (it does not fit beside a 128K context) | 18.7 (B70) / 16.9 (B65) tok/s, 128K |
+| `muse-glimmer-30b-q8-b70-draft`, `-b65-draft` | the same on one card alone with its drafter | B70: tg 78 prose / 46 code / 42 at 8K, pp 446 / 897 (564 / 8K); B65: tg 63 / 55 / 36, pp 394 / 675; 64K + 16K; [notes](docs/ports/museglimmer.md) |
 | `muse-glimmer-30b-q4`, `-q6` | **Muse Glimmer 30B** Q4_K_M / Q6_K on the B70 alone, with its drafter | 43 / 35 tok/s (25.4 / 20 without drafts) / ~1,400 tok/s, 128K |
 | `inkling-2-mini-q4kxl` (also `-q8kxl`) | **Inkling-2-Mini** (Thinking Machines' looped 26B-A3.4B MoE, NVFP4 experts; reasoning effort, tools), one card, 256K | B70: tg 71 / pp 1,134 / 2,095 / 1,650 at 512 / 4K / 32K (B65: tg 63, pp 831 / 1,458 / 1,084); DSpark drafts at temperature 1.0: code tg 112, prose 72 (B70); `-q8kxl` tg 54 (96 code drafted); [notes](docs/ports/inkling2.md) |
 | `ripple-65b-ad-q4km` | **Ripple-65B-Preview** AD-Q4_K_M (Ricursive's dense 65B, gated attention, value residual), both GPUs, 32K | tg 10.5 / 9.4 tok/s at 2K / 31K; pp 531 / 409 tok/s; [notes](docs/ports/ripple-65b.md) |

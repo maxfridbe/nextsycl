@@ -1,0 +1,24 @@
+# Muse Glimmer 30B Abliterated Q8_0 (8-bit; the B65 alone with its DFlash drafter, 64K + 16K)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: muse-glimmer-30b-q8-b65-draft
+kind: llm
+arch: muse-glimmer
+license: apache-2.0
+commercial: true
+license_note: 'Muse Glimmer 30B (Meta, Apache-2.0 at meta-models/Muse-Glimmer-30B); The-freezer''s GGUF of Blackfrost''s abliterated build states Apache-2.0 (the Blackfrost BF16 repository it names is not public); refusals are removed - lawful use is on the user.'
+title: Muse Glimmer 30B Abliterated Q8_0 (8-bit; the B65 alone with its drafter, 64K + 16K)
+summary: 'Meta''s dense Muse Glimmer 30B, abliterated, at 8-bit (Q8_0) on the B65 alone with its DFlash drafter, 64K + 16K. About 3.8x the plain one-card speed on prose (tg 63 vs 16.6; code 55, sampled prose 26, an 8K document 36) without tying up the B70; pp 394 / 675 (564 / 8K tokens) against 509 / 982 plain at 128K.'
+about: 'Meta''s dense agentic Muse Glimmer 30B, abliterated (Blackfrost), on the second card alone with its DFlash drafter: 52 layers of gated attention (39 over a 2,048 sliding window, 13 full), a dense SwiGLU, logits soft-capped; it reasons on a to=self channel before its answer; the drafter (Q4_K_M, kept in its own blocks) drafts 15 tokens a step, verified exactly (the same text as without, at the same prompt chunks); 27.7 GiB with it, prompt chunks of 512; 30.0 GiB in use'
+gpus: '1'
+vram_gib: 30.0                  # measured 2026-12-03 alone on the B65 with its sessions made at 64K + 16K: 30,698 MiB used (docs/ports/museglimmer.md)
+ctx: 65536,16384        # the most beside the drafter at prompt chunks of 512 (docs/ports/museglimmer.md: VRAM budget); 96K + 16K drops the drafter
+tools: false
+tasks: true
+env: {}
+silo:                   # its tuned kernels: kernels/llm/museglimmer/silo (dist/silo/libnextsycl-museglimmer.so); the drafter needs it
+  name: museglimmer
+  required: false       # the shared kernels run it too, without drafts
+files:
+  model: mg30-q8        # defined in muse-glimmer-30b-q8.yml
+  draft: mg30-dflash-q4 # defined in muse-glimmer-30b-q8.yml: kept in its own Q4_K / Q6_K blocks on the GPU
+guide: guides/chat.md

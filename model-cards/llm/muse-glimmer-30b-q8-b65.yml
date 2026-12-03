@@ -7,14 +7,14 @@ license: apache-2.0
 commercial: true
 license_note: 'Muse Glimmer 30B (Meta, Apache-2.0 at meta-models/Muse-Glimmer-30B); The-freezer''s GGUF of Blackfrost''s abliterated build states Apache-2.0 (the Blackfrost BF16 repository it names is not public); refusals are removed - lawful use is on the user.'
 title: Muse Glimmer 30B Abliterated Q8_0 (8-bit; the B65 alone, 128K + 32K)
-summary: 'Meta''s dense Muse Glimmer 30B, abliterated, at 8-bit (Q8_0) on the B65 alone, 128K + 32K. Full 8-bit quality without tying up the B70, but no drafter fits beside it, so one token a step.'
-about: 'Meta''s dense agentic Muse Glimmer 30B, abliterated (Blackfrost), on the second card alone: 52 layers of gated attention (39 over a 2,048 sliding window, 13 full), a dense SwiGLU, logits soft-capped; it reasons on a to=self channel before its answer; no DFlash drafter (it does not fit beside the model on one card), so one token a step; 27.6 GiB'
+summary: 'Meta''s dense Muse Glimmer 30B, abliterated, at 8-bit (Q8_0) on the B65 alone, 128K + 32K. Full 8-bit quality without tying up the B70, but no drafter fits beside a 128K context, so one token a step (muse-glimmer-30b-q8-b65-draft runs it at 64K + 16K).'
+about: 'Meta''s dense agentic Muse Glimmer 30B, abliterated (Blackfrost), on the second card alone: 52 layers of gated attention (39 over a 2,048 sliding window, 13 full), a dense SwiGLU, logits soft-capped; it reasons on a to=self channel before its answer; no DFlash drafter (it does not fit beside a 128K context on one card; the -draft card runs it at 64K + 16K), so one token a step; 27.6 GiB'
 gpus: '1'
 ctx: 131072,32768
 tools: false
 tasks: true
 env:
-  NS_MG_DRAFTS: '0'     # no drafter: it and the model do not fit one card together
+  NS_MG_DRAFTS: '0'     # no drafter: it does not fit beside 128K + 32K on one card (muse-glimmer-30b-q8-b65-draft: 64K + 16K with it)
 silo:                   # its tuned kernels: kernels/llm/museglimmer/silo (dist/silo/libnextsycl-museglimmer.so)
   name: museglimmer
   required: false

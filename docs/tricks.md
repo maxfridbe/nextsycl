@@ -231,7 +231,7 @@ indexer 3.05 -> 1.90 s (environment.md:508); MTP +8-16% (tg 26 at 3.7K), 128 dra
 (architecture.md:262-271); decode attention chunk of 16 cells 3.3 ms a token against 32 cells 6.0 (ds4 `attn.cpp:35`).
 
 **museglimmer**: DFlash tg 18.7 -> 30-77 tok/s by text (architecture.md:292-295); Q4_K_M tg 25.4 plain, 43 drafted
-(architecture.md:300-303); prompt flash attention on XMX (the engine's own kernel was half a 4K prompt's time, mg
+(architecture.md:300-303); Q8_0 + drafter on one card, prose tg 78 B70 / 63 B65 vs 18.6 / 16.6 (ports/museglimmer.md); prompt flash attention on XMX (the engine's own kernel was half a 4K prompt's time, mg
 `attn.cpp:6-7`).
 
 **nemotronh**: two cards pp 2K 884 / tg 47.0 (IQ1_M) against the B70 alone with host experts pp 447 / tg 21.3
@@ -433,9 +433,12 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
     nemotronh's silo added Q6_K to the qwen35 kernels it copied, ~520 GB/s on the B70 (llm-engines.md:92-96).
 
 14. **Drafter cost cuts (minimaxm3 round 10) to the other separate drafters.** Ranked by payoff:
-    - *museglimmer's DFlash drafter* (Q4_K_M, 1.6 GB): the one-card Q8_0 cards (`muse-glimmer-30b-q8-b70/-b65`) run
-      without it because model and drafter do not fit one card. A 2-3-bit copy and a windowed cache could make them
-      fit - drafted against plain on one card. Acceptance at 2 bits is the unknown: measure it first.
+    - *museglimmer's DFlash drafter* (Q4_K_M, 1.6 GB): DONE 2026-12-03 (ports/museglimmer.md). It fits beside the
+      Q8_0 on one card as it is: kept in its own Q4_K / Q6_K blocks (no Q8 requant), its fc widened a slice of rows at
+      a time, prompt chunks of 512. Cards `muse-glimmer-30b-q8-b70-draft` / `-b65-draft`, 64K + 16K: B70 tg prose
+      77.3-78.0 vs 18.6 plain (code 46, sampled 29, 8K doc 42), B65 63 vs 16.6. pp 446 / 897 vs 595 / 1,390 plain at
+      chunks of 2048. Greedy text is the same as plain with the chunks matched. The 2-3-bit copies lost (two cards,
+      prose tg Q3_K 68.1, Q2_K 57.1 vs Q4_K_M 69.1) and were not needed.
     - *inkling2's DSpark drafter* (Q8_0, 0.4 GB; the same DSpark design as MiniMax's): at tg 70-112 a fixed per-token
       cost is a larger share than on MiniMax, and its prose gains are small (the gate drafts half as much). The q4_K
       requant and lazy feed carry most directly (`requant-draft` knows only MiniMax's tensor names today).
