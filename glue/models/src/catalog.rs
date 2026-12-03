@@ -661,14 +661,29 @@ pub fn trained_check(v: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// A made-locally part's path: `NS_<ROLE>` style settings in nextsycl.conf are the engine's own (the MTP layer:
-/// NS_QW_MTP), else what another registry entry uses for the same setting
-fn find_local(cfg: &Config, installed: &[Value], m: &Value, role: &str) -> Option<String> {
+/// A made-locally part's path. One the card places (`local: {role: {path, about}}`, the path under a models folder: a file
+/// a command of this program makes, as MiniMax's smaller DSpark drafter) is there or not found - another entry's setting
+/// may name another part for the same setting. Else `NS_<ROLE>` style settings in nextsycl.conf are the engine's own (the
+/// MTP layer: NS_QW_MTP), else what another registry entry uses for the same setting
+fn find_local(cfg: &Config, installed: &[Value], m: &Value, role: &str, roots: &[PathBuf]) -> Option<String> {
+    if let Some(rel) = m["local"][role]["path"].as_str() {
+        return local_at(rel, roots);
+    }
     let setting = m["env"].as_object()?.iter().find(|(_, v)| v.as_str() == Some(&format!("{{{role}}}")))?.0.clone();
     if let Some(v) = cfg.get(&setting).filter(|v| Path::new(v).exists()) {
         return Some(v);
     }
     installed.iter().filter_map(|x| x["env"][&setting].as_str()).find(|p| Path::new(p).exists()).map(str::to_string)
+}
+
+/// A made-locally part the card places at `rel`: the first models folder that holds it
+pub(crate) fn local_at(rel: &str, roots: &[PathBuf]) -> Option<String> {
+    roots.iter().map(|r| r.join(rel)).find(|p| !rel.is_empty() && p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// What a made-locally part is (its `about`; a plain string is that)
+pub(crate) fn local_about(v: &Value) -> &str {
+    v.as_str().or_else(|| v["about"].as_str()).unwrap_or("")
 }
 
 /// `nextsycl models pull <id>... [--dir DIR] [--from DIR]... [--verify]`: each model's missing files downloaded (or
@@ -715,13 +730,15 @@ pub fn pull(cfg: &Config, installed: &[Value], ids: &[String], raw: &[String]) -
             println!("  optional files not pulled: {:.1} GiB (--optional pulls them)", gib(skipped));
         }
         let mut local = BTreeMap::new();
+        let mut roots = vec![root.clone()];
+        roots.extend(crate::refresh::model_roots(cfg).into_iter().filter(|r| *r != root));
         for (role, about) in m["local"].as_object().into_iter().flatten() {
-            match find_local(cfg, installed, m, role) {
+            match find_local(cfg, installed, m, role, &roots) {
                 Some(p) => {
                     println!("  {role}: {p}");
                     local.insert(role.clone(), p);
                 }
-                None => println!("  {role}: not found - {}", about.as_str().unwrap_or("")),
+                None => println!("  {role}: not found - {}", local_about(about)),
             }
         }
         out.push(crate::refresh::stamped(entry(m, &paths, &local), &crate::refresh::cards_tag(cfg)));
@@ -942,6 +959,27 @@ mod tests {
         assert_eq!(e["env"], json!({"A": "/m/x.gguf", "C": "plain"}));
         let e = entry(&m, &paths, &BTreeMap::from([("mtp".to_string(), "/d/rt".to_string())]));
         assert_eq!(e["env"]["B"], "/d/rt");
+    }
+
+    /// A made-locally part the card places (local: {role: {path}}) is found at that path under a models folder, and not
+    /// through another entry naming another part for the same setting (MiniMax's Q8_0 drafter against its smaller copy)
+    #[test]
+    fn a_placed_local_part_is_found_where_the_card_says() {
+        let d = std::env::temp_dir().join(format!("nextsycl-local-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("b/dspark")).unwrap();
+        std::fs::write(d.join("b/dspark/q8.gguf"), b"q8").unwrap();
+        let m = json!({"id": "x", "env": {"NS_DRAFT": "{draft}"},
+                       "local": {"draft": {"path": "dspark/q4.gguf", "about": "made by a command"}}});
+        let other = vec![json!({"id": "y", "env": {"NS_DRAFT": d.join("b/dspark/q8.gguf").to_string_lossy()}})];
+        let roots = vec![d.join("a"), d.join("b")];
+        let cfg = Config::load();
+        assert_eq!(find_local(&cfg, &other, &m, "draft", &roots), None, "another entry's part taken for the placed one");
+        std::fs::write(d.join("b/dspark/q4.gguf"), b"q4").unwrap();
+        assert_eq!(find_local(&cfg, &other, &m, "draft", &roots), Some(d.join("b/dspark/q4.gguf").to_string_lossy().into_owned()));
+        assert_eq!(local_about(&m["local"]["draft"]), "made by a command");
+        assert_eq!(local_about(&json!("plain words")), "plain words");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A copy under --from with the file's name and size but other content (a fine-tune's base model) is not linked,

@@ -733,9 +733,61 @@ pub struct Session {
     k: Vec<DevBuf>,
     v: Vec<DevBuf>,
     ik: Vec<Option<DevBuf>>,
-    /// the drafter's caches, a (k, v) a layer, on the last card
+    /// the drafter's caches, a (k, v) a layer, on the last card: `ds_cap` positions from `ds_st.base` on (a window of the
+    /// sequence: its attention reads the last `window` positions only)
     ds: Vec<(DevBuf, DevBuf)>,
+    ds_cap: usize,
+    ds_st: Mutex<DsState>,
     last_rows: usize,
+}
+
+/// A session's drafter state: the position its caches' first slot holds, and the features of the passes not fed to its caches yet
+/// (NS_MM31_DRAFT_LAZY: a decode pass leaves them here, the next drafter pass feeds them all at once)
+#[derive(Default)]
+struct DsState {
+    base: usize,
+    pend: Option<DevBuf>,
+    pend_p0: usize,
+    pend_n: usize,
+}
+
+/// Rows of features a session keeps waiting at most (then they are fed: two sessions decoding, which take no drafts, feed once in this many passes)
+const DS_PEND_ROWS: usize = 64;
+
+/// NS_MM31_DRAFT_LAZY=0: every pass feeds the drafter's caches (default: decode passes leave their features until the next drafter pass)
+fn draft_lazy() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_MM31_DRAFT_LAZY").map_or(true, |v| v != "0"))
+}
+
+/// NS_MM31_DRAFT_RING=0: the drafter's caches hold the whole context (default: a window of 2 x its attention window + a block, moved down as the
+/// sequence grows)
+fn draft_ring() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_MM31_DRAFT_RING").map_or(true, |v| v != "0"))
+}
+
+/// The drafter's share of the last card's prompt arena: a pass's features (5 targets x the width) and one first-card capture's upload, `chunk` rows
+fn draft_arena(chunk: usize, width: usize) -> usize {
+    chunk * width * 4 * 6
+}
+
+/// NS_MM31_DRAFT_SCRATCH_MIB: the drafter's reserve beside its caches and the arena (default 128)
+fn draft_scratch_mib() -> usize {
+    std::env::var("NS_MM31_DRAFT_SCRATCH_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(128)
+}
+
+/// The features waiting in a session run on to p0: a rollback cut them short; a session moved elsewhere (a restore, another prompt) drops them
+fn ds_trim(st: &mut DsState, p0: usize) {
+    if st.pend_n > 0 {
+        st.pend_n = if p0 >= st.pend_p0 && p0 <= st.pend_p0 + st.pend_n { p0 - st.pend_p0 } else { 0 };
+    }
+}
+
+/// The positions a session's drafter caches hold: its context, or with the ring 2 x window + block (a feed writes at most a window of rows; the
+/// window before it stays)
+fn draft_cap(max_ctx: usize, window: usize, block: usize) -> usize {
+    if draft_ring() { (2 * window + block).min(max_ctx + block) } else { max_ctx + block }
 }
 
 pub struct Checkpoint {
@@ -856,7 +908,8 @@ pub struct MiniMax<'g> {
     ds: Option<Dspark>,
     /// features of the pass on the last card, and those taken on the first (position -> (target, values)), for the drafter
     route_t0: Mutex<Option<Instant>>,
-    ds_f: Mutex<Option<DevBuf>>,
+    /// the features of the pass on the last card, from its arena (the mark to rewind to when inject is done with them)
+    ds_f: Mutex<Option<(DevBuf, usize)>>,
     ds_caps: Mutex<HashMap<usize, Captures>>,
     out_norm: DevBuf,
     embd: ConstTensor,
@@ -1251,10 +1304,16 @@ impl<'g> MiniMax<'g> {
         let per_tok = |r: &std::ops::Range<usize>| r.len() * 2 * (g.n_kv_head * g.head_dim) as usize * 2 + n_sparse_of(r) * g.indexer.key_len as usize * 2;
         let draft_on = std::env::var("NS_MM31_DRAFT").is_ok_and(|p| !p.is_empty());
         let reserves: Vec<plan::Reserve> = (0..ncard).map(|c| plan::Reserve {
-            arena: plan::arena_bytes(prefill_chunk()),
+            arena: plan::arena_bytes(prefill_chunk()) + if c + 1 == ncard && draft_on { draft_arena(prefill_chunk(), g.n_embd as usize) } else { 0 },
             kv: kv.1.max(1) * kv_tokens * per_tok(&ranges[c]),
-            // the drafter's layers' caches and its passes' scratch (peaks 250-576 MiB past the sizing without this, at 2K-8K: under the floor)
-            draft: if c + 1 == ncard && draft_on { 5 * kv_tokens * 2 * (g.n_kv_head * g.head_dim) as usize * 2 + (700 << 20) } else { 0 },
+            // the drafter's layers' caches (each session's: its window with the ring, else its context; 4096 the drafter's window) and the
+            // scratch outside the arena (NS_MM31_DRAFT_SCRATCH_MIB, default 128: its pass's features and waiting rows; before the features
+            // moved into the prompt arena, 700 MiB: peaks were 250-576 MiB past the sizing without it)
+            draft: if c + 1 == ncard && draft_on {
+                5 * kv.1.max(1) * draft_cap(kv_tokens, 4096, 8) * 2 * (g.n_kv_head * g.head_dim) as usize * 2 + (draft_scratch_mib() << 20)
+            } else {
+                0
+            },
             // the room left besides the arena and the caches (NS_MM31_SPARE_GIB, default 1.9; never below the floor plus what the driver takes)
             spare: (env_f64("NS_MM31_SPARE_GIB").unwrap_or(1.9).max(1.6) * GIB as f64) as usize,
         }).collect();
@@ -1426,6 +1485,8 @@ impl<'g> MiniMax<'g> {
         let mut cards: Vec<Card> = Vec::new();
         for (c, gpu) in gpus.iter().enumerate() {
             let range = ranges[c].clone();
+            // the last card's prompt arena also holds the drafter's features of a pass
+            let arena_bytes = if c + 1 == ncard && ds.is_some() { arena_bytes + draft_arena(prefill_chunk(), g.n_embd as usize) } else { arena_bytes };
             let mut ranked: Vec<(usize, usize, f64)> = Vec::new();
             for l in range.clone() {
                 if let Ffn::Moe(_) = &layers[l].ffn {
@@ -3845,12 +3906,14 @@ impl<'g> MiniMax<'g> {
         let last = self.cards.last().unwrap();
         if std::ptr::eq(cd, last) {
             let mut f = self.ds_f.lock().unwrap();
-            if f.as_ref().is_none_or(|b| b.floats() < t * d.targets.len() * c) {
-                *f = Some(DevBuf::f32(&cd.gpu, t * d.targets.len() * c)?);
+            if f.as_ref().is_none_or(|b| b.0.floats() < t * d.targets.len() * c) {
+                // from the arena (a pass's first capture on this card, below the layers' own marks; inject gives it back)
+                let m = cd.ar().mark();
+                *f = Some((cd.ar().f32(t * d.targets.len() * c)?, m));
             }
             let one = self.k.silo_one.as_ref().ok_or_else(|| e("the drafter needs the silo"))?;
             // SAFETY: x [t, c], the features [t, targets x c].
-            ffi::check(unsafe { (one.put_cols)(cd.gpu.raw(), x.fp().cast_const(), f.as_ref().unwrap().fp(), t as i64, c as i64, (d.targets.len() * c) as i64, (k * c) as i64) }, "put_cols")?;
+            ffi::check(unsafe { (one.put_cols)(cd.gpu.raw(), x.fp().cast_const(), f.as_ref().unwrap().0.fp(), t as i64, c as i64, (d.targets.len() * c) as i64, (k * c) as i64) }, "put_cols")?;
         } else {
             let v = x.view(0, t * c * 4)?.to_f32()?;
             self.ds_caps.lock().unwrap().entry(p0).or_default().push((k, v));
@@ -3858,30 +3921,90 @@ impl<'g> MiniMax<'g> {
         Ok(())
     }
 
-    /// The drafter's caches at positions p0.. from the pass's features (a pass on the last card, after its layers)
+    /// The drafter's caches at positions p0.. from the pass's features (a pass on the last card, after its layers). With NS_MM31_DRAFT_LAZY (default) a
+    /// decode pass's features wait in the session, fed by the next drafter pass or once DS_PEND_ROWS wait: a backed-off drafter, or two sessions
+    /// decoding (no drafts), feed their caches once in many passes. A prompt pass feeds what waits, then its own rows.
     fn inject(&self, t: usize, p0: usize, s: &Session) -> Result<()> {
         let Some(d) = &self.ds else { return Ok(()) };
-        let g = &self.g;
-        let (c, kv, hd) = (g.n_embd as usize, g.n_kv_head as usize, g.head_dim as usize);
+        let c = self.g.n_embd as usize;
+        let fw = d.targets.len() * c;
         let cd = self.cards.last().unwrap();
         let raw = cd.gpu.raw();
         let one = self.k.silo_one.as_ref().ok_or_else(|| e("the drafter needs the silo"))?;
-        let fb = self.ds_f.lock().unwrap();
-        let f = fb.as_ref().ok_or_else(|| e("no features"))?;
+        let (fbuf, fmark) = self.ds_f.lock().unwrap().take().ok_or_else(|| e("no features"))?;
+        let r = self.inject_from(t, p0, s, &fbuf, raw, one, c, fw);
+        drop(fbuf);
+        cd.ar().rewind(fmark);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inject_from(&self, t: usize, p0: usize, s: &Session, f: &DevBuf, raw: *mut std::ffi::c_void, one: &ffi::OneFns, c: usize, fw: usize) -> Result<()> {
+        let cd = self.cards.last().unwrap();
         if let Some(caps) = self.ds_caps.lock().unwrap().remove(&p0) {
             for (k, v) in caps {
-                let b = DevBuf::f32(&cd.gpu, t * c)?;
+                let m = cd.ar().mark();
+                let b = cd.ar().f32(t * c)?;
                 // SAFETY: plain floats as bytes.
                 b.write(0, unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) })?;
                 // SAFETY: as in capture.
-                ffi::check(unsafe { (one.put_cols)(raw, b.fp().cast_const(), f.fp(), t as i64, c as i64, (d.targets.len() * c) as i64, (k * c) as i64) }, "put_cols")?;
+                ffi::check(unsafe { (one.put_cols)(raw, b.fp().cast_const(), f.fp(), t as i64, c as i64, fw as i64, (k * c) as i64) }, "put_cols")?;
                 cd.gpu.sync()?;
+                cd.ar().rewind(m);
             }
         }
+        let mut st = s.ds_st.lock().unwrap();
+        ds_trim(&mut st, p0);
+        if draft_lazy() && t < 8 {
+            if st.pend_n + t > DS_PEND_ROWS {
+                self.ds_flush(s, &mut st)?;
+            }
+            if st.pend.is_none() {
+                st.pend = Some(DevBuf::f32(&cd.gpu, DS_PEND_ROWS * fw)?);
+            }
+            if st.pend_n == 0 {
+                st.pend_p0 = p0;
+            }
+            let at = st.pend_n * fw * 4;
+            st.pend.as_ref().unwrap().copy_within(at, f, 0, t * fw * 4)?;
+            st.pend_n += t;
+            return Ok(());
+        }
+        self.ds_flush(s, &mut st)?;
+        self.ds_feed(s, &mut st, f, t, p0)
+    }
+
+    /// The features waiting in a session into its drafter caches
+    fn ds_flush(&self, s: &Session, st: &mut DsState) -> Result<()> {
+        if st.pend_n == 0 {
+            return Ok(());
+        }
+        let (n, p0) = (st.pend_n, st.pend_p0);
+        st.pend_n = 0;
+        let pend = st.pend.take().ok_or_else(|| e("no waiting features"))?;
+        let r = self.ds_feed(s, st, &pend, n, p0);
+        st.pend = Some(pend);
+        r
+    }
+
+    /// Rows [p0, p0 + t) of the drafter's caches from features `f` ([t, targets x c]): fc and its norm, then each layer's k and v. Only the last
+    /// `window` rows: the drafter attends to no key further back than that from any later position.
+    fn ds_feed(&self, s: &Session, st: &mut DsState, f: &DevBuf, t: usize, p0: usize) -> Result<()> {
+        let Some(d) = &self.ds else { return Ok(()) };
+        let g = &self.g;
+        let (c, kv, hd) = (g.n_embd as usize, g.n_kv_head as usize, g.head_dim as usize);
+        let fw = d.targets.len() * c;
+        let skip = t.saturating_sub(d.window);
+        let (t, p0) = (t - skip, p0 + skip);
+        let fv = f.view(skip * fw * 4, t * fw * 4)?;
+        self.ds_room(s, st, p0, t)?;
+        let at = p0 - st.base;
+        let cd = self.cards.last().unwrap();
+        let raw = cd.gpu.raw();
         let a = cd.ar();
         let m0 = a.mark();
         let gx = a.f32(t * c)?;
-        self.matmul(cd, &d.fc, f, t, &gx)?;
+        self.matmul(cd, &d.fc, &fv, t, &gx)?;
         self.rms(cd, &gx, &d.enc_norm, &gx, t, c)?;
         let n_rot = g.n_rot as i64;
         let kd = kv * hd;
@@ -3891,15 +4014,47 @@ impl<'g> MiniMax<'g> {
             self.matmul(cd, &dl.k, &gx, t, &kx)?;
             self.matmul(cd, &dl.v, &gx, t, &vx)?;
             self.rms(cd, &kx, &dl.k_norm, &kx, t * kv, hd)?;
-            // SAFETY: rows as named; the stores inside the caches (max_ctx + block positions).
+            // SAFETY: rows as named; the stores inside the caches (slots at..at + t of ds_cap, ds_room checked).
             unsafe {
                 ffi::check((self.k.rope)(raw, kx.fp(), t as i64, kv as i64, kd as i64, hd as i64, n_rot, p0 as i64, g.rope_base as f32), "rope k")?;
-                ffi::check((self.k.to_f16)(raw, kx.fp(), kc.ptr().cast::<u16>().add(p0 * kd), (t * kd) as i64), "cache k")?;
-                ffi::check((self.k.to_f16)(raw, vx.fp(), vc.ptr().cast::<u16>().add(p0 * kd), (t * kd) as i64), "cache v")?;
+                ffi::check((self.k.to_f16)(raw, kx.fp(), kc.ptr().cast::<u16>().add(at * kd), (t * kd) as i64), "cache k")?;
+                ffi::check((self.k.to_f16)(raw, vx.fp(), vc.ptr().cast::<u16>().add(at * kd), (t * kd) as i64), "cache v")?;
             }
             a.rewind(mk);
         }
         a.rewind(m0);
+        Ok(())
+    }
+
+    /// Room for positions [p0, p0 + t) in a session's drafter caches: when they run past its window, the `window` positions before p0 move to the
+    /// front (the slots now start at p0 - window); a position before the window's start (a rollback or a restore elsewhere) starts it there, its
+    /// contents stale until fed (the drafts may be worse; the verify pass keeps the text exact)
+    fn ds_room(&self, s: &Session, st: &mut DsState, p0: usize, t: usize) -> Result<()> {
+        let Some(d) = &self.ds else { return Ok(()) };
+        if p0 >= st.base && p0 + t <= st.base + s.ds_cap {
+            return Ok(());
+        }
+        let nb = p0.saturating_sub(d.window);
+        if p0 + t > nb + s.ds_cap {
+            return Err(e(format!("the drafter's caches: {t} rows at {p0} do not fit their {} positions", s.ds_cap)));
+        }
+        if nb > st.base && p0 <= st.base + s.ds_cap {
+            let kd = (self.g.n_kv_head * self.g.head_dim) as usize;
+            let (from, n) = ((nb - st.base) * kd * 2, (p0 - nb) * kd * 2);
+            let cd = self.cards.last().unwrap();
+            let a = cd.ar();
+            let m = a.mark();
+            // through a scratch: the two ranges may overlap
+            let tmp = a.bytes(n.max(2))?;
+            for (kc, vc) in &s.ds {
+                for b in [kc, vc] {
+                    tmp.copy_within(0, b, from, n)?;
+                    b.copy_within(0, &tmp, 0, n)?;
+                }
+            }
+            a.rewind(m);
+        }
+        st.base = nb;
         Ok(())
     }
 
@@ -3921,11 +4076,16 @@ impl<'g> MiniMax<'g> {
         let a = cd.ar();
         let m0 = a.mark();
         let n = s.pos;
+        let mut st = s.ds_st.lock().unwrap();
+        ds_trim(&mut st, n);
+        self.ds_flush(s, &mut st)?;
+        self.ds_room(s, &mut st, n, rows)?;
+        let base = st.base;
         let mut toks = vec![d.mask; rows];
         toks[0] = tail;
         let x = self.embed(cd, &toks)?;
         let (kd, qd) = (kv * hd, h * hd);
-        let w0 = (n + rows).saturating_sub(d.window);
+        let w0 = (n + rows).saturating_sub(d.window).max(base);
         let keys = n + rows - w0;
         let sp = keys.div_ceil(128);
         for (dl, (kc, vc)) in d.layers.iter().zip(&s.ds) {
@@ -3936,16 +4096,16 @@ impl<'g> MiniMax<'g> {
             self.q_products(cd, &xn, rows, &[(&dl.q, &q), (&dl.k, &kx), (&dl.v, &vx)])?;
             for r in 0..rows {
                 let pos = n + r;
-                // SAFETY: row r of each, position pos inside the caches.
+                // SAFETY: row r of each, position pos in slot pos - base inside the caches (ds_room checked).
                 unsafe {
                     ffi::check((one.post)(raw, q.fp().add(r * qd), kx.fp().add(r * kd), vx.fp().cast_const().add(r * kd), std::ptr::null_mut(), std::ptr::null_mut(), dl.q_norm.fp().cast_const(), dl.k_norm.fp().cast_const(), std::ptr::null(), std::ptr::null(),
-                                       kc.ptr().cast::<u16>().add(pos * kd), vc.ptr().cast::<u16>().add(pos * kd), std::ptr::null_mut(), h as i64, kv as i64, 0, hd as i64, g.n_rot as i64, pos as i64, g.rope_base as f32, g.rms_eps as f32), "draft post")?;
+                                       kc.ptr().cast::<u16>().add((pos - base) * kd), vc.ptr().cast::<u16>().add((pos - base) * kd), std::ptr::null_mut(), h as i64, kv as i64, 0, hd as i64, g.n_rot as i64, pos as i64, g.rope_base as f32, g.rms_eps as f32), "draft post")?;
                 }
             }
             let att = a.f32(rows * qd)?;
             let part = a.f32(rows * kv * sp * 16 * 130)?;
-            // SAFETY: the caches hold the keys named; part its size.
-            ffi::check(unsafe { (one.attend_block)(raw, q.fp().cast_const(), kc.ptr().cast::<u16>().cast_const(), vc.ptr().cast::<u16>().cast_const(), att.fp(), rows as i64, h as i64, kv as i64, n as i64, w0 as i64, sp as i64, part.fp()) }, "draft attention")?;
+            // SAFETY: the caches hold the keys named (slots from base on); part its size.
+            ffi::check(unsafe { (one.attend_block)(raw, q.fp().cast_const(), kc.ptr().cast::<u16>().cast_const(), vc.ptr().cast::<u16>().cast_const(), att.fp(), rows as i64, h as i64, kv as i64, (n - base) as i64, (w0 - base) as i64, sp as i64, part.fp()) }, "draft attention")?;
             let o = a.f32(rows * c)?;
             self.q_products(cd, &att, rows, &[(&dl.o, &o)])?;
             self.add(cd, &x, &o, rows * c)?;
@@ -4109,19 +4269,21 @@ impl<'g> MiniMax<'g> {
             ik.push(if ly.idx.is_some() { Some(DevBuf::new(gpu, max_ctx * il * 2)?) } else { None });
         }
         let mut ds_c = Vec::new();
+        let ds_cap = self.ds.as_ref().map_or(0, |d| draft_cap(max_ctx, d.window, d.block));
         if let Some(d) = &self.ds {
             let gpu = &self.cards.last().unwrap().gpu;
             for _ in &d.layers {
-                let n = (max_ctx + d.block) * kv * hd * 2;
+                let n = ds_cap * kv * hd * 2;
                 ds_c.push((DevBuf::new(gpu, n)?, DevBuf::new(gpu, n)?));
             }
         }
-        Ok(Session { pos: 0, max_ctx, k, v, ik, ds: ds_c, last_rows: 0 })
+        Ok(Session { pos: 0, max_ctx, k, v, ik, ds: ds_c, ds_cap, ds_st: Mutex::new(DsState::default()), last_rows: 0 })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
         s.pos = 0;
         s.last_rows = 0;
+        s.ds_st.lock().unwrap().pend_n = 0;
         Ok(())
     }
 
@@ -4143,6 +4305,7 @@ impl<'g> MiniMax<'g> {
         }
         dst.pos = src.pos;
         dst.last_rows = 0;
+        dst.ds_st.lock().unwrap().pend_n = 0;
         Ok(())
     }
 
@@ -4275,6 +4438,7 @@ impl<'g> MiniMax<'g> {
         }
         s.pos = ck.pos;
         s.last_rows = 0;
+        s.ds_st.lock().unwrap().pend_n = 0;
         Ok(())
     }
 }

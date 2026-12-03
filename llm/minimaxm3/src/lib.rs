@@ -10,6 +10,7 @@ mod grids;
 mod ffi;
 pub mod model;
 pub mod plan;
+pub mod requant;
 pub mod vision;
 
 use std::any::Any;

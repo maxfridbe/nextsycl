@@ -461,11 +461,14 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_MM31_ORDER` | unset | `asis` = two cards in the order `--gpu` gives; by default the B65 takes the first layers and the B70 the rest and the head | llm:minimaxm3 |
 | `NS_MM31_SPARE_GIB` | 1.9 | VRAM per card the minimaxm3 engine leaves free besides its arena and session caches when it sizes the experts (at least 1.6) | llm:minimaxm3 |
 | `NS_MM31_EXTRA` | 1 | 0 = the prompt passes' scratch stays allocated in decode, not freed and given to expert places | llm:minimaxm3 |
-| `NS_MM31_DRAFT` | unset | The DSpark drafter's GGUF for the minimaxm3 engine (`dspark-MiniMax-M3.1-Flash-Q8_0.gguf`): drafts verified in the decode pass; unset: no drafts | llm:minimaxm3 |
+| `NS_MM31_DRAFT` | unset | The DSpark drafter's GGUF for the minimaxm3 engine (`dspark-MiniMax-M3.1-Flash-Q8_0.gguf`, or its q4_K copy made by `nextsycl llm requant-draft ... --type q4_k`): drafts verified in the decode pass; unset: no drafts | llm:minimaxm3 |
 | `NS_MM31_DRAFTS` | 1 | Tokens drafted a step (at most 6 and the drafter's block) | llm:minimaxm3 |
 | `NS_MM31_DRAFT_SILU` | 0 | 1 = the drafter's feed-forward as plain SiLU (llama.cpp's checkout), not its metadata's swigluoai | llm:minimaxm3 |
 | `NS_MM31_DRAFT_PMIN` | 0 | Drafts stop at the first the DSpark confidence head rates below this | llm:minimaxm3 |
 | `NS_MM31_DRAFT_BACKOFF` | 2 | N: after N DSpark drafter passes in a row that draft nothing, the next 1, 3, 7, then 15 steps go without one, until a pass drafts again; `0`: a drafter pass every step | llm:minimaxm3 |
+| `NS_MM31_DRAFT_LAZY` | 1 | `0` = every pass feeds the DSpark drafter's caches; default: decode passes leave their features in the session until the next drafter pass (or 64 wait) | llm:minimaxm3 |
+| `NS_MM31_DRAFT_RING` | 1 | `0` = the drafter's caches hold each session's whole context; default: 2 x its 4,096-position window + a block, moved down as the text grows | llm:minimaxm3 |
+| `NS_MM31_DRAFT_SCRATCH_MIB` | 128 | The drafter's VRAM reserve beside its caches and its share of the last card's prompt arena, MiB | llm:minimaxm3 |
 | `NS_MM31_KCOPY` | 1 | 0 = the experts' tables through the runtime's memcpy, not a kernel from a pinned ring | llm:minimaxm3 |
 | `NS_MM31_CACHE_GIB` | unset | At most this many GiB of next-ranked experts read once into the page cache at load (0: none; default: what the margin allows) | llm:minimaxm3 |
 | `NS_MM31_CACHE_MARGIN_GIB` | 4 | MemAvailable the warm tier leaves | llm:minimaxm3 |
