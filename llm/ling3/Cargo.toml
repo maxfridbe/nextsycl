@@ -1,0 +1,12 @@
+[package]
+name = "nextsycl-llm-ling3"
+description = "Ling-3.1-flash (bailingmoe3): its model description and its engine - Kimi Delta Attention and gated MLA 7:1, 512 experts streamed from the file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-llm.workspace = true
+nextsycl-tok.workspace = true

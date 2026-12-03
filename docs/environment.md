@@ -936,6 +936,35 @@ Ripple-65B (`llm/ricursive`, its kernels `kernels/llm/ricursive`).
 | `NS_RC_MMVQ_GROUPS` | 512 | Experiment: work-groups of the ricursive silo's matrix-vector kernels with a lookup table | kernels:ricursive silo |
 | `NS_RC_MMVQ_ROWS` | 0 (each type's own) | Experiment: rows a sub-group (1, 2 or 4) for every 256-block type of the ricursive silo's matrix-vector kernels | kernels:ricursive silo |
 
+### ling3
+
+Ling-3.1-flash (`llm/ling3`, its kernels `kernels/llm/ling3`; docs/ports/ling3.md).
+
+| Variable | Default | What it does | Read by |
+|---|---|---|---|
+| `NS_L3_CHUNK` | 4096 | The ling3 engine's prompt pass rows: every pass reads the experts that are off the cards about once, so a wider pass reads less per token (--opt-chunk) | llm ling3 |
+| `NS_L3_SPLIT` | 40% of the layers | With two GPUs, the layers on the first (the one that computes less unless NS_L3_ORDER=asis) (--opt-split) | llm ling3 |
+| `NS_L3_ORDER` | by speed | `asis`: the ling3 engine's cards in the order given, not the slower first | llm ling3 |
+| `NS_L3_VRAM_GIB` | what is free after the arena, the sessions' states and the spare | VRAM a card may fill with the ling3 engine's kept experts (--opt-vram-gib) | llm ling3 |
+| `NS_L3_PIN_GIB` | MemAvailable less 16 GiB, at most 40 | Pinned host memory, in all, for more of the ling3 engine's kept experts (--opt-pin-gib) | llm ling3 |
+| `NS_L3_SPARE_GIB` | 1.9 (at least 1.6) | VRAM a card keeps free beside the ling3 engine's layers, arena and states | llm ling3 |
+| `NS_L3_CACHE_GIB` | MemAvailable less the margin | The ling3 engine's warm tier: experts read through the page cache at load, at most this (--opt-cache-gib) | llm ling3 |
+| `NS_L3_CACHE_MARGIN_GIB` | 8 | MemAvailable the ling3 warm tier leaves | llm ling3 |
+| `NS_L3_CACHE_DROP` | 1 | 0: the ling3 engine leaves what earlier runs left of the model's files in the page cache at load (by default it drops it first) | llm ling3 |
+| `NS_L3_DIRECT` | by the expert | 1: every ling3 expert read O_DIRECT; 0: all through the page cache; default the warm tier cached, the rest O_DIRECT (--opt-direct) | llm ling3 |
+| `NS_L3_SPLITREAD` | 4 | Pieces a ling3 expert matrix is read in at once, each its own request to the drive | llm ling3 |
+| `NS_L3_DYNAMIC` | 1 | 0: the ling3 experts stay where the load put them; by default decode keeps each layer's most recently used in VRAM and the next in pinned memory (--opt-dynamic) | llm ling3 |
+| `NS_L3_FREE` | 2 | VRAM places a ling3 layer keeps empty for experts coming in (decode) | llm ling3 |
+| `NS_L3_LANE` | 1 | The copy lane (0, 1, 2 = alternating) the ling3 engine copies pinned and file-read experts into VRAM on | llm ling3 |
+| `NS_L3_EXTRA` | 1 | 0: the ling3 prompt arena stays while decoding (by default its VRAM becomes empty expert places between prompts) | llm ling3 |
+| `NS_L3_GROUPS` | 1 | 0: the ling3 router picks the best 8 of all 512 experts, not from the best 4 of 8 groups as the file says and llama.cpp runs it (--opt-groups) | llm ling3 |
+| `NS_L3_MLA_FUSED_MAX` | 8192 | The context up to which a ling3 decode pass's MLA runs as deepseek2's one-launch kernel (past it the GEMMs) | llm ling3 |
+| `NS_L3_FUSED` | 1 | 0: the ling3 decode experts run as the shared kernels' three products each, not the silo's fused gate+up and down launches (a parity A/B) | llm ling3 |
+| `NS_L3_PIPE` | 1 | 0: a long ling3 prompt on two cards goes chunk after chunk, not the two cards on neighbouring chunks at once | llm ling3 |
+| `NS_L3_PROFILE_PROMPTS` | 0 | 1: the ling3 prompt passes count toward the expert profile (NS_EXPERT_PROFILE) too, not only decode's requests | llm ling3 |
+| `NS_L3_FORCE` | unset | Debug: a reference dump directory; each ling3 layer's output of a wide pass replaced by the dump's `l_out-N` (exactness per layer) | llm ling3 |
+| `NS_L3_FILE` | unset | The ling3 model's first shard: `cargo test -p nextsycl-llm-ling3` checks it against the description and prints the types by role | llm ling3 (test) |
+
 ## Tests and checks
 
 Inputs of the checks and unit tests that need files outside the repository (unset: the test is skipped), and the parity tools.

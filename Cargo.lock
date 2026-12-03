@@ -906,6 +906,7 @@ dependencies = [
  "nextsycl-llm-example",
  "nextsycl-llm-glm5next",
  "nextsycl-llm-inkling2",
+ "nextsycl-llm-ling3",
  "nextsycl-llm-llama",
  "nextsycl-llm-minimaxm3",
  "nextsycl-llm-museglimmer",
@@ -1485,6 +1486,16 @@ dependencies = [
 
 [[package]]
 name = "nextsycl-llm-inkling2"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-core",
+ "nextsycl-gguf",
+ "nextsycl-llm",
+ "nextsycl-tok",
+]
+
+[[package]]
+name = "nextsycl-llm-ling3"
 version = "0.0.0"
 dependencies = [
  "nextsycl-core",
