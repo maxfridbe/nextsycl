@@ -1093,3 +1093,123 @@ those.
 - The pp dips and the memory events have one root: the load's 40 GiB of driver shmem plus the warm tier against whatever else holds memory. Lowering
   pinned to 36 would cost ~1.6 ms a token (round 5's 0.4 ms a GiB) and leave 4 GiB more headroom.
 - tg 20: the floor without misses is ~45 ms; the layers with a pinned or file-read expert cost IQ1_M ~28 ms a token and IQ2_XXS ~60 (its B70 file layers alone 33 ms) in this round's profile.
+
+## Round 10 (2026-12-02): a cheaper drafter, draft cards for IQ2_XXS and vision
+
+B65 + B70 as deployed (pinned 40, the seed profile; the vision runs pinned 38.4 with the vision profile), the round's build copy from main 1ec66b6. Every
+speed below is through the build copy's own engine server (127.0.0.1, 32K context, 2 sessions, as production), round 7's single chats in
+`dr.py`: code (c1, 300 tokens), prose (c3, Roman history, 300), free prose (c2, 300: the one round 8's drafter lost on), the 2K / 8K / 31K
+documents (300 / 200 / 300), each after both sessions held something else and the prompt cache was cleared, so the read is whole. tg and pp are the
+server's own row (`tok_s`, `read_tok_s`); VRAM from gpustat and MemAvailable at 50 ms. "ms a pass" is the fixed 300-token text
+(`NS_SCORE_ROWS=1 --score t300` in `generate`): the drafter loaded but not drafting, which isolates what having it costs.
+
+### What the drafter cost, and where (before this round)
+
+The DSpark pass took ~8.4 ms (`generate`, code prompt: 119 passes), but on the fixed text, where it never drafts, the drafter card still read
+76.0 ms a pass against 68.1 without it: 8 ms a token for having it. That was (a) its caches fed on every pass (fc, a 30720 x 6144 matrix, and
+ten k / v products, plus an upload and a sync for each of the two features taken on the first card), (b) its 2.0 GB of Q8_0 weights and its
+caches on the B70 (2 GiB fewer experts in VRAM: 23.2 -> 20.6 GiB in `generate`), and (c) its prompt-pass features, a buffer kept at its largest
+(503 MB at a 4,096-token chunk) for the life of the process, outside any reserve.
+
+### What was done (each switchable; all kept)
+
+- **A q4_K drafter** (`nextsycl llm requant-draft <dspark.gguf> <out.gguf> --type q4_k|q5_k`, `llm/minimaxm3/src/requant.rs`, the quantizers
+  in `crates/gguf/src/quant.rs` - ggml's reference q4_K / q5_K, now shared with deepseek41's dense q4_K). The matrices only a drafter pass reads
+  (q, o, gate, up, down, markov_w2) to the asked type, which the silo's decode products take (the Q8_0 file ran on the shared kernel); fc, k and v,
+  which prompt passes also read many rows at once, stay at least q5_K because the prompt path widens a matrix with the silo's `to_half`, which takes
+  q5_K and not q4_K; markov_w1 stays Q8_0 (the engine reads its rows on the host). 2.09 GB -> 1.19 GB (q5_K: 1.39 GB). Deterministic:
+  `dspark-MiniMax-M3.1-Flash-Q4_K.gguf`, 1,189,720,640 bytes, sha256 30c8013e...3221, beside the Q8_0 file on hardac1.
+- **Caches fed lazily** (`NS_MM31_DRAFT_LAZY`, default on): a decode pass (under 8 rows) leaves its features in the session; the next drafter
+  pass feeds them in one batch first, or they are fed once 64 wait (a backed-off drafter, or two sessions decoding, which take no drafts). A
+  rollback trims what waits; a restore or another prompt drops it.
+- **Caches as a window** (`NS_MM31_DRAFT_RING`, default on): the drafter attends to its last 4,096 positions only, so each session's caches hold
+  2 x 4,096 + 7 positions (not 32K + 7), the last window moved to the front as the text grows; a feed writes at most a window of rows. Two 32K
+  sessions: 671 -> 168 MB on the B70. The reserve now counts every session's caches (it counted one).
+- **The features in the prompt arena**: a pass's drafter features (and the first card's uploads) come from the last card's arena, given back after
+  the feed; the arena grows by them (604 MB at a 4,096 chunk) and the drafter's own reserve drops from 700 to 128 MiB (`NS_MM31_DRAFT_SCRATCH_MIB`).
+  In decode the prompt arena's VRAM is expert places, so the scratch is experts between prompts instead of a buffer held forever.
+
+Exact: the greedy text of every prompt is the same md5 with and without a drafter, in every mode, on both quants and with pictures (code
+40f2abe471, prose baf2cb0de6, free prose bbde7a4ffd, 2K e52a501a17, 8K 199550d5ee, 31K 23097111cc on IQ1_M; e14140fa56 / 85deb55423 / 5d0299d4f2 /
+43d35a80c4 / ddf66a02ab / 17a8bd737d on IQ2_XXS; the picture e7c4ec05b5). The check suite on the q4_K drafter: a second turn reused 190 tokens;
+two at once and a request joining 6 s late gave the alone texts; `max_tokens` 1, 2, 3, 7, 13, 50 are prefixes of 150; a client gone after 1 or
+41 chunks, then the same prompt: the uncut text. No GPU reset, swap still (under 360 MiB moved in any run).
+
+### Fixed text: what having the drafter costs (ms a pass, 299 passes, IQ1_M, `generate`)
+
+| | none | Q8_0, main's (lazy off, ring off) | Q8_0 lazy + ring | q5_K lazy + ring | q4_K lazy + ring | + features in the arena |
+|---|---|---|---|---|---|---|
+| ms a pass | 68.1, 67.9 | 76.0 | 73.8 | 80.7 (one run, first 50 at 92) | 73.0 | q4_K 72.4, Q8_0 71.8 |
+| B70 experts in VRAM at load | 23.2 GiB | 20.6 | 20.6 | 21.3 | 21.5 | 21.5 |
+
+The lazy feed is worth ~2 ms a pass, the arena another ~1-2; the drafter's presence costs 4-4.5 ms a pass now against 8. The q4_K file frees 0.9
+GiB but the pass itself barely changes: 8.4 ms (Q8_0) -> 8.0 (q4_K) a drafter pass (`generate`, code, 116-119 passes; Q8_0 lazy 8.9, q5_K 8.3). So
+the pass is not its weights' read: the head (the model's 200K x 6,144 output matrix for 6 rows), the Markov chain (a w2 product, an argmax
+and a read-back for each of 6 rows, one after another) and ~60 launches are most of it. Not attempted: the chain on the card.
+
+### Through the server, IQ1_M (tg; drafts accepted of proposed; the two q4_K rows are two servers)
+
+| | code | prose | free prose | 2K | 8K | 31K | pp 2K / 8K / 31K | B70 experts |
+|---|---|---|---|---|---|---|---|---|
+| none | 10.37, 10.39 | 9.66, 9.66 | 13.72, 13.72 | 10.62, 10.62 | 12.24, 12.24 | 8.34, 9.95 | 202-208 / 321-322 / 292 | 18.4 GiB |
+| Q8_0, lazy off, ring off | 10.64 (140/150) | 10.21 (155/164) | 12.56 (8/10) | 11.76 (169/173) | 13.05 (93/94) | 10.10 (167/181) | 188 / 281 / 257 | 15.1 |
+| Q8_0 lazy + ring | 10.84 | 10.42 | 12.80 | 11.95 | 13.36 | 7.99 | 191 / 288 / 262 | 15.7 |
+| q5_K lazy + ring | 10.98 (140/154) | 10.60 (154/163) | 13.05 (5/6) | 12.24 (164/167) | 13.68 (93/96) | 10.06 (169/183) | 193 / 305 / 265 | 16.3 |
+| **q4_K lazy + ring** | **11.27, 11.30** (135/140) | **10.56, 10.59** (157/173) | **13.10, 13.11** (5/6) | **12.38, 12.36** (170/174) | **13.75, 13.79** (93/97) | **11.56, 11.99** (169/182) | 193 / 305-306 / 263-266 | 16.5 |
+
+(All five rows ran on the final binary, features in the arena; the Q8_0 row with the lazy feed and the window off stands for main's drafter.)
+Repeats agree within 0.05 tg except 31K, where single stalls of 2-8 s (`gap_max`) move tg by 2-4 either way with or without a drafter.
+The q4_K drafter against none: code +9%, prose +10%, 2K +16%, 8K +13%, 31K +20% (second pair), free prose -4.5%; pp -4.5% at 2K and 8K, -9% at 31K.
+Against main's drafter: tg +3 to +6% on every prompt, free prose 12.56 -> 13.10 (round 8's loss mostly gone), pp 8K +9%. Acceptance is the same
+as Q8_0's (135/140 against 140/150 on code, 157/173 against 155/164 on prose). q5_K is no better than q4_K anywhere: dropped (the tool keeps the
+type; its file was deleted).
+
+Memory through the server: VRAM peaks 1,577 / 1,545 MiB free (B70 / B65) with the q4_K drafter, 1,657 / 1,553 without; MemAvailable lows 11.5-11.7
+GiB with it, 11.7-11.8 without (from ~59 GiB idle), so `ram_gib` 48 stays.
+
+### IQ2_XXS with the q4_K drafter (card `minimax-m3.1-flash-iq2xxs-draft`)
+
+| | code | prose | free prose | 2K | 8K | 31K | pp 2K / 8K / 31K | MemAvailable low |
+|---|---|---|---|---|---|---|---|---|
+| none | 9.01 | 9.05 | 12.25 | 9.55 | 10.95 | 7.37 | 167 / 284 / 253 | 11.6 GiB |
+| q4_K drafter | 10.04 (140/149) | 10.09 (152/158) | 11.85 (19/19) | 10.90 (167/174) | 11.85 (70/71) | 9.54 (164/178) | 160 / 273 / 244 | 11.4 GiB |
+
+tg +11% on code and prose, +14% at 2K, +8% at 8K (+29% at 31K, one run each), -3% on free prose; pp -4%. Same text as no draft on every prompt.
+
+### Vision with the q4_K drafter (card `minimax-m3.1-flash-iq1m-vision-draft`)
+
+The vision cards pin the tower's 1.6 GiB in place of the same amount of pinned experts (38.4 GiB). The `vis` suite: code, prose, free prose, 2K,
+then a picture (lighthouse, 1024 x 1024, 747 prompt tokens) "described in detail", 200 tokens.
+
+| | code | prose | free prose | 2K | picture | pp 2K / picture | MemAvailable low | VRAM free at peak (B70 / B65) |
+|---|---|---|---|---|---|---|---|---|
+| IQ1_M vision | 9.13 | 9.37 | 13.39 | 10.26 | 13.87 | 198 / 94 | 16.0 GiB | 1,699 / 1,666 MiB |
+| IQ1_M vision + q4_K drafter | 9.79 | 10.23 | 12.88 | 12.10 | 13.99 (3/3) | 193 / 88 | 14.9 GiB | 1,716 / 1,684 MiB |
+| IQ2_XXS vision | 8.16 | 8.89 | 12.04 | 9.35 | 13.19 | 166 / 73 | 14.9 GiB | 1,685 / 1,688 MiB |
+| IQ2_XXS vision + q4_K drafter (two servers) | 8.30, 8.56 (140/149) | 9.74, 9.80 (152/158) | 11.45, 11.53 (19/19) | 10.61, 10.67 (167/174) | 12.87, 12.93 (12/17) | 155-157 / 67-70 | 14.8 GiB | 1,707 / 1,673 MiB |
+
+The drafter on the vision card: +7% code, +9% prose, +18% at 2K, the picture's answer level, -4% free prose, pp -2.5%; memory 1.1 GiB more host
+memory at the low and still 6.9 GiB above the 8 GiB floor; the picture's text the same with and without. A card.
+On IQ2_XXS: +10% prose, +14% at 2K, +2 to +5% code, -4.5% free prose, -2% on the picture's answer, pp -6%; memory the same. Smaller gains, but
+the same pattern and within the limits: a card too (`minimax-m3.1-flash-iq2xxs-vision-draft`).
+
+### Not done
+
+- The verify rows' routed experts decoded once per expert for all rows (round 8's "Left"): the drafter pass, not verify, is what the free-prose
+  steps lose, and a kernel change in the fused gu/down for 2-7 rows was not started.
+- The drafter pass on the card end to end (the Markov chain's 6 read-backs; ~8 ms a pass is now mostly the head and the chain).
+- Skipping the B65's two feature read-backs a pass (the targets of layers 4 and 18): they are still taken every pass for the lazy feed; ~0.1 ms each.
+
+### Cards and registration
+
+- `minimax-m3.1-flash-iq1m-draft` now names the q4_K drafter as a made-on-the-machine part placed at a path (`local: draft: {path, about}`; the
+  Q8_0 file stays as `draft-source`). `pull` and `refresh` take a placed part at that path under a models folder, or leave it out (the model then
+  runs without drafts) - never another entry's file for the same setting, which would have been the registered Q8_0 drafter
+  (`glue/models/src/catalog.rs`, `find_local`; test `a_placed_local_part_is_found_where_the_card_says`).
+- New: `minimax-m3.1-flash-iq2xxs-draft`, `minimax-m3.1-flash-iq1m-vision-draft`, `minimax-m3.1-flash-iq2xxs-vision-draft`, each naming the
+  same placed q4_K drafter and the Q8_0 file as `draft-source`.
+- To register: make the file once (`nextsycl llm requant-draft <models>/minimax-m3.1-flash-dspark/dspark-MiniMax-M3.1-Flash-Q8_0.gguf
+  <models>/minimax-m3.1-flash-dspark/dspark-MiniMax-M3.1-Flash-Q4_K.gguf --type q4_k`, ~20 s, no GPU; check the sha256 above), deploy a build with
+  this round, then `nextsycl models refresh minimax-m3.1-flash-iq1m-draft` (its NS_MM31_DRAFT moves to the q4_K file) and `nextsycl models pull`
+  the new ids (their files are already on the drive and are linked, not downloaded). A build without this round's catalog change would take the
+  registered Q8_0 drafter's path for the new cards (another entry's NS_MM31_DRAFT); with it they get the q4_K file or none.

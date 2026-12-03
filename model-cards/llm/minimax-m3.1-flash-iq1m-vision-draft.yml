@@ -1,0 +1,44 @@
+# MiniMax-M3.1-Flash UD-IQ1_M with its vision tower and its DSpark drafter (text and pictures; both GPUs): the vision card plus the q4_K
+# drafter of minimax-m3.1-flash-iq1m-draft; tested through a real server, docs/ports/minimax-m31.md round 10
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: minimax-m3.1-flash-iq1m-vision-draft
+kind: llm
+arch: minimax-m3
+license: minimax-community
+commercial: true
+license_note: 'MiniMax Community License (M3.1-Flash; unsloth''s GGUF inherits it): commercial use shows "Built with MiniMax M3.1-Flash" and sends MiniMax a one-time notice (api@minimax.io), or needs its written authorization above US$20 million yearly revenue; its prohibited uses include any military purpose.'
+base_model: MiniMax-M3.1-Flash      # image.describe: the language model it is (image.describers)
+title: MiniMax-M3.1-Flash UD-IQ1_M with vision and the DSpark drafter (both GPUs)
+summary: 'The minimax-m3.1-flash-iq1m-vision card (it reads pictures and serves image.describe) with the same 1.2 GB q4_K DSpark drafter as minimax-m3.1-flash-iq1m-draft on the last card. Through a server against the vision card generation is 7 to 9% faster on code and prose and 18% faster on a 2K document (tg 12.1 against 10.3), level on a picture''s answer and 4% slower on free prose, with prompts about 3% slower and host memory within the same limits; same MiniMax Community License.'
+about: 'minimax-m3.1-flash-iq1m-vision (the plain card''s files plus Unsloth''s mmproj, its matrices pinned in host memory in place of the same amount of pinned experts) with its DSpark drafter on the last card (q4_K, 1.2 GB, made by `nextsycl llm requant-draft` from the 2 GB Q8_0 file): up to 6 drafts a step at confidence 0.8, the same text. Drafts only with one request decoding; an image.describe describer for MiniMax; license minimax-community, read it before serving'
+gpus: all
+vram_gib: 30.5
+ram_gib: 46
+ram_cache_gib: 12.7
+ctx: '32768'
+tools: true
+tasks: true
+env:
+  NS_MM31_PIN_GIB: '38.4'       # as minimax-m3.1-flash-iq1m-vision; measured MemAvailable low through a server 14.9 GiB (the vision card 16.0)
+  NS_MM31_VISION: '{vision}'
+  NS_MM31_VISION_PIN: '1'
+  NS_MM31_DRAFT: '{draft}'
+  NS_MM31_DRAFTS: '6'
+  NS_MM31_DRAFT_PMIN: '0.8'
+files:
+  model: minimax-m3.1-flash-ud-iq1m-1     # the plain card's files (minimax-m3.1-flash-iq1m.yml), by their keys
+  shard-2: minimax-m3.1-flash-ud-iq1m-2
+  shard-3: minimax-m3.1-flash-ud-iq1m-3
+  shard-4: minimax-m3.1-flash-ud-iq1m-4
+  vision: minimax-m3.1-flash-mmproj-bf16    # the tower (minimax-m3.1-flash-iq1m-vision.yml defines the file)
+  draft-source: minimax-m3.1-flash-dspark   # Unsloth's Q8_0 drafter (minimax-m3.1-flash-iq1m-draft.yml defines it): what requant-draft reads
+local:
+  draft:
+    # the same file as minimax-m3.1-flash-iq1m-draft's: 1,189,720,640 bytes, sha256 30c8013ec8484bf6e1607dd8cd3be84715d7c2844523e8fc14e3c36cec843221
+    path: minimax-m3.1-flash-dspark/dspark-MiniMax-M3.1-Flash-Q4_K.gguf
+    about: 'the DSpark drafter as q4_K (fc, k and v q5_K), 1.2 GB: `nextsycl llm requant-draft <models>/minimax-m3.1-flash-dspark/dspark-MiniMax-M3.1-Flash-Q8_0.gguf
+      <models>/minimax-m3.1-flash-dspark/dspark-MiniMax-M3.1-Flash-Q4_K.gguf --type q4_k` (no GPU, ~20 s), then `nextsycl models refresh <id>`. Without it the
+      model runs without drafts.'
+# its expert profile (~/.cache/nextsycl/prompts/expert-profile-<id>.txt): seed it from
+# reference/minimaxm3/expert-profile-minimax-m3.1-flash-iq1m-vision.txt, as the vision card (measured so)
+guide: guides/chat.md
