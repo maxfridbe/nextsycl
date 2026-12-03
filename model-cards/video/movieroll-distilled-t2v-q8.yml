@@ -37,3 +37,6 @@ files:
   byt5: hunyuanimage-21-byt5-f16
   vae: hunyuanvideo15-vae
 guide: guides/movieroll.md
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['864x480', '480x864']
+  note: 'Upstream 480p at 24 fps, in 16-frame chunks: the only sizes it takes (docs/ports/movieroll.md).'

@@ -251,3 +251,4 @@ label.tbtn{cursor:pointer;display:inline-flex;align-items:center}
 .spin.small{padding:4px 0;font-size:12px}.spin.small::before{width:12px;height:12px}
 @keyframes nsspin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.spin::before{animation-duration:2.8s}}
+ .hint.warn{color:#f59e0b}

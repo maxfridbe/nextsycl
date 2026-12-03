@@ -19,6 +19,9 @@ serde = { version = "1", features = ["derive"] }
 # the RPC methods are their handlers: vendor/rpcgen, from vibe-creative-platform (tooling/sync_rpcgen.sh)
 rpcgen = { path = "../../vendor/rpcgen", default-features = false }
 sha2 = "0.10"
+# every model's last runs (home/stats.rs): one statistics.db, SQLite with its C source built in (bundled) - no system
+# library, no GPU runtime (CONTRIBUTING rule 3); the most used SQLite binding for Rust
+rusqlite = { version = "0.32", features = ["bundled"] }
 # a vectorizer's SVG drawn to a PNG preview on the CPU (svgrender.rs): resvg is pure Rust (tiny-skia), the reference SVG
 # renderer of the Rust ecosystem - no GPU runtime, no C library
 resvg = "0.45"

@@ -78,3 +78,6 @@ controls:
   edit: null
   transparent: false
   sampler: {values: [euler], default: euler}
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['512x512']
+  note: 'Its decoder is fine-tuned for 512 px: the only size it makes.'

@@ -62,3 +62,6 @@ controls:                        # its request rules (model-cards/README.md, Ima
   sampler: {values: [euler], default: euler}
   shift: {min: 0.1, max: 20, default: 5}
   note: 'OpenMOSS''s SFT model: 50 steps with guidance and a negative prompt; 1:8 to 8:1 up to 4 MP'
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  pixels: [1048576, 1572864, 2097152]
+  note: 'OpenMOSS recommends 1, 1.5 or 2 megapixels at its aspect buckets (1:8 to 8:1); smaller budgets are offered but are not what it is tuned for (the guide).'

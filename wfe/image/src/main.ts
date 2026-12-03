@@ -11,6 +11,7 @@ import { adoptDefaults, describePicture, loadDescribers, refreshHistory } from "
 import { api } from "./api.js";
 import { App } from "./components/App.js";
 import { onRender, render, restorePreferences, state } from "./state.js";
+import { loadTrained } from "./trained.js";
 
 const patch = init([
   attributesModule, propsModule, classModule, styleModule, datasetModule, eventListenersModule,
@@ -74,6 +75,7 @@ restorePreferences();
 paint();
 void loadDescribers();
 void pollInfo();
+void loadTrained();
 void pollProgress();
 void pollGpu();
 void refreshHistory();

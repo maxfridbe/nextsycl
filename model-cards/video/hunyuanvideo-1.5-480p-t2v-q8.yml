@@ -31,3 +31,6 @@ files:
   byt5: hunyuanimage-21-byt5-f16
   vae: hunyuanvideo15-vae
 guide: guides/hunyuanvideo-1.5.md
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['848x480', '480x848', '640x640']
+  note: 'The 480p buckets (generate_crop_size_list(640, 16)), 121 frames (5 s) at 24 fps (docs/ports/hunyuanvideo15.md).'

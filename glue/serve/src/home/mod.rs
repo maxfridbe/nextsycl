@@ -38,6 +38,7 @@ pub(crate) mod methods;
 mod precheck;
 mod pulls;
 mod spec;
+pub(crate) mod stats;
 mod timing;
 mod transcribe;
 mod unload;
@@ -294,6 +295,8 @@ pub struct Home {
     /// history/*.jsonl beside serve.json: what work took (history.rs)
     history: history::History,
     history_dir: PathBuf,
+    /// statistics.db beside serve.json: every model's last 100 runs, with the box's activity at each (stats.rs)
+    stats: Arc<stats::Stats>,
     /// the clips watched for a limit or a reservation, and the ones withdrawn at their limit, by label (backplane.rs)
     video_watch: Mutex<Vec<backplane::Watch>>,
     withdrawn: Mutex<BTreeMap<String, Value>>,
@@ -444,13 +447,14 @@ impl Home {
         let holds_file = crate::hold::file_beside(&registry::registry(&o.cfg));
         let history_dir = state_file.with_file_name("history");
         let history = history::open(history_dir.clone());
+        let stats = stats::Stats::open(state_file.with_file_name("statistics.db"));
         let h = Arc::new(Home {
             o, token, state_file, jobs,
             cards: Mutex::new(json!([])), runs: Mutex::new(Vec::new()), next: Mutex::new(1), loading: Mutex::new(BTreeMap::new()),
             kind_lock: ["llm", "image", "audio", "model3d", "video"].into_iter().map(|k| (k, Mutex::new(()))).collect(),
             hot_lock: ["llm", "image", "audio", "model3d", "video"].into_iter().map(|k| (k, Mutex::new(()))).collect(),
             seen: Mutex::new(seen), inflight: Mutex::new(BTreeMap::new()), answers: Mutex::new(BTreeMap::new()), server_times: Mutex::new(BTreeMap::new()), usage: Mutex::new(BTreeMap::new()), stages: Mutex::new(BTreeMap::new()),
-            holds_file, holds_mx: Mutex::new(()), history, history_dir, video_watch: Mutex::new(Vec::new()), withdrawn: Mutex::new(BTreeMap::new()),
+            holds_file, holds_mx: Mutex::new(()), history, history_dir, stats, video_watch: Mutex::new(Vec::new()), withdrawn: Mutex::new(BTreeMap::new()),
             chat_last: Mutex::new(now()), cards_fixed: std::sync::atomic::AtomicBool::new(false),
             pending: Mutex::new(Vec::new()), admit: Mutex::new(()), asked: Mutex::new(BTreeMap::new()), lock_paused: Mutex::new(Some(json!({"by": "gpu run", "left": true}))), progress: Mutex::new(BTreeMap::new()),
             maint_file, maint_bypass, disks: disks::Disks::new(&st), pulls: pulls::Pulls::default(), tls: std::sync::OnceLock::new(),
@@ -510,7 +514,11 @@ impl Home {
             // a GPU run holding the cards pauses the video queue until it ends (crate::gpulock)
             self.video_hold(self.cards_taken().is_some());
             // the most each model took on each card, kept for the vouching estimates
-            let named = self.named_cards(&self.models());
+            let models = self.models();
+            let named = self.named_cards(&models);
+            // the box's activity now, for the runs that end around it (stats.rs)
+            self.stats.set_kinds(&models);
+            self.stats.sample(self.activity(&named));
             let mut changed = false;
             {
                 let mut seen = self.seen.lock().unwrap();
@@ -533,6 +541,38 @@ impl Home {
             }
             std::thread::sleep(Duration::from_secs(2));
         }
+    }
+
+    /// system.stats: a model's last runs (a registered model, or one that has runs kept)
+    pub(crate) fn stats_answer(&self, model: &str, limit: i64) -> Result<stats::StatsAnswer, (u16, String)> {
+        let all = self.models();
+        let kind = all.iter().find(|m| m["id"] == model).map(|m| registry::kind_of(m).to_string());
+        if kind.is_none() && self.stats.count(model) == 0 {
+            return Err((404, format!("no model {model} (system.models)")));
+        }
+        self.stats.answer(model, kind.as_deref().unwrap_or(""), limit.clamp(1, stats::KEEP as i64) as usize).map_err(|e| (500, format!("statistics: {e}")))
+    }
+
+    /// The box's activity now (a run's system snapshot, stats.rs): the jobs running and queued here, the models loaded
+    /// on the cards, each card's busy % and VRAM used, host MemAvailable, the load average
+    fn activity(&self, named: &Value) -> Value {
+        let jobs = self.jobs_open();
+        let running: Vec<Value> = jobs.iter().filter(|j| j["state"] == "running").map(|j| json!({"kind": j["kind"], "model": j["model"]})).collect();
+        let queued = jobs.iter().filter(|j| j["state"] == "queued").count();
+        let mut loaded: Vec<String> = Vec::new();
+        let gpus: Vec<Value> = named.as_array().into_iter().flatten().map(|c| {
+            let mut models: Vec<String> = c["procs"].as_array().into_iter().flatten().filter_map(|p| p["model_id"].as_str().map(str::to_string)).collect();
+            models.sort();
+            models.dedup();
+            loaded.extend(models.iter().cloned());
+            json!({"gpu": c["index"], "busy_pct": c["busy_pct"], "vram_used_mb": c["vram_used_mb"], "vram_total_mb": c["vram_total_mb"], "models": models})
+        }).collect();
+        loaded.sort();
+        loaded.dedup();
+        let mem = meminfo();
+        let load: Vec<f64> = std::fs::read_to_string("/proc/loadavg").unwrap_or_default().split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
+        json!({"at": now(), "jobs": {"running": running, "queued": queued}, "loaded": loaded, "gpus": gpus,
+               "mem_avail_mb": mem["mem_avail_mb"], "load": load, "cpus": mem["cpus"]})
     }
 
     /// The video queue while a GPU run holds the cards: held ("gpu run") when the run starts, that hold lifted when it ends
@@ -659,6 +699,12 @@ impl Home {
         }
         let query = req.target.find('?').map_or("", |i| &req.target[i..]);
         let kind = registry::kind_of(&m);
+        // what the model was trained at (its card's trained_resolution), for the page's size picker: this door's
+        // answer, not the page's server's (which does not read the cards)
+        if sub == Some("internal_api/trained") {
+            let tr = life::from_card(&m, &self.o.cfg.cards(), "trained_resolution");
+            return http::respond(s, 200, &json!({"model": id, "kind": kind, "trained_resolution": tr}));
+        }
         let port = match kind {
             "image" | "audio" | "model3d" => {
                 let Some(sub) = sub else {

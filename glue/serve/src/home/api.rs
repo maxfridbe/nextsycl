@@ -706,7 +706,7 @@ impl Home {
                 Err((499, _)) => "cancelled",
                 Err(_) => "failed",
             };
-            let granted = self.finish_request(name, &body, outcome);
+            let granted = self.finish_request(name, &body, outcome, r.as_ref().ok());
             return r.map(|mut v| {
                 if let (Some(g), true) = (granted, v.is_object()) {
                     v["rsvp_granted_s"] = json!(g);

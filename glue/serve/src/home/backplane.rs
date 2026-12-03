@@ -498,14 +498,18 @@ impl Home {
     }
 
     /// The request on this thread ended (`outcome`: ok, failed, cancelled): its model held for what it reserved, its
-    /// wait and run in the history. The seconds granted, when it reserved.
-    pub(super) fn finish_request(&self, method: &str, b: &Value, outcome: &str) -> Option<f64> {
+    /// wait and run in the history, a run that answered (`result`) in the statistics (stats.rs: handed to the
+    /// recorder, never waited for). The seconds granted, when it reserved.
+    pub(super) fn finish_request(&self, method: &str, b: &Value, outcome: &str, result: Option<&Value>) -> Option<f64> {
         let r = REQ.with(|x| x.borrow_mut().take())?;
         let id = r.model.or_else(|| b["model"].as_str().filter(|m| !m.is_empty()).map(str::to_string));
         let end = now();
         if let Some(id) = &id {
             let sent = r.sent.unwrap_or(end);
             self.history.record(Record { method: method.into(), model: id.clone(), shape: shape_of(method, id, b), wait_s: (sent - r.t0).max(0.0), run_s: (end - sent).max(0.0), outcome: outcome.into() });
+            if outcome == "ok" {
+                self.stats.door_run(id, method, b, result, (sent, end, (sent - r.t0).max(0.0)));
+            }
         }
         let secs = r.rsvp_s?;
         Some(match &id {
@@ -660,6 +664,10 @@ impl Home {
                 continue;
             }
             changed = true;
+            // its run in the statistics: ended when its file was written
+            let at = row["mtime"].as_f64().unwrap_or_else(now);
+            self.stats.record(super::stats::Run { model: id.clone(), kind: "video".into(), method: "video.generate".into(), started: Some(at - total), at,
+                                                  metrics: super::stats::clip_metrics(&row) });
             let (w, h) = s(&row, "canvas").split_once('x').map_or((0, 0), |(a, b)| (a.parse().unwrap_or(0), b.parse().unwrap_or(0)));
             let shape = shape_of("video.generate", &id, &json!({"width": w, "height": h, "seconds": row["seconds"], "steps": row["steps"]}));
             self.history.record(Record { method: "video.generate".into(), model: id, shape, wait_s: 0.0, run_s: total, outcome: "ok".into() });
@@ -667,6 +675,16 @@ impl Home {
         if changed {
             let _ = std::fs::write(&file, seen.into_iter().collect::<Vec<_>>().join("\n"));
         }
+    }
+
+    /// The chat server's requests that ended since the last look, into the statistics (every chat, whichever way it
+    /// came: llm.chat, /v1/chat/completions, the switcher, a describer's)
+    fn ingest_chat(&self) {
+        let Some(req) = self.chat_requests() else { return };
+        let all = self.models();
+        let loaded = self.chat_loaded(&all);
+        let model_of = |m: &str| if all.iter().any(|x| x["id"] == m) { Some(m.to_string()) } else { loaded.clone() };
+        self.stats.chat_runs(&req, &model_of);
     }
 
     /// Every 10 s: what is kept told to stay (a server's --idle-exit clock is its own, and GET / is a page load, work to
@@ -744,6 +762,7 @@ impl Home {
             if tick.is_multiple_of(5) {
                 self.keep_tick();
                 self.chat_idle_out();
+                self.ingest_chat();
             }
             if tick % 15 == 7 {
                 self.ingest_clips();

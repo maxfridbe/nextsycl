@@ -403,7 +403,7 @@ impl Home {
             Err((st, _)) if *st == 499 || self.job_cancelled(id) => "cancelled",
             Err(_) => "failed",
         };
-        let granted = self.finish_request(&method, &j["body"], outcome);
+        let granted = self.finish_request(&method, &j["body"], outcome, r.as_ref().ok());
         let r = r.map(|mut v| {
             if let (Some(g), true) = (granted, v.is_object()) {
                 v["rsvp_granted_s"] = json!(g);

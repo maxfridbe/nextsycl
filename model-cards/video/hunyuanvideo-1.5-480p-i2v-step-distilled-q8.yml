@@ -37,3 +37,6 @@ files:
     sha256: ea2abad2b7f8a9c1aa5e49a244d5d57ffa71c56f720c94bc5d240ef4d6e1d94a
     path: hunyuanvideo15/siglip/model.safetensors
 guide: guides/hunyuanvideo-1.5.md
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['848x480', '480x848', '640x640']
+  note: 'The 480p buckets (generate_crop_size_list(640, 16)), 121 frames (5 s) at 24 fps (docs/ports/hunyuanvideo15.md).'

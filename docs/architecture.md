@@ -145,6 +145,8 @@ kernels/                   SYCL ONLY - one library a kind (dist/libnextsycl-<kin
 
 ### The rules (checked by `cli/nextsycl/tests/architecture.rs` on every `cargo test`)
 
+- **Every model's runs are recorded** (CONTRIBUTING rule 9): every kind's completion path hands its run to the
+  recorder (below, Run statistics); one statistics.db, the last 100 a model, no identifiable data.
 - **Dependencies point down.** foundation <- a kind's contract <- that kind's engines; glue <- contracts (never
   an engine); the program <- everything. An engine never depends on another kind, the glue or the program; two
   kinds never depend on each other - what both need moves down into the foundation (as `nextsycl-diffusion`).
@@ -808,6 +810,55 @@ settings, so an engine's settings are given once, at `models add --set`, and `ne
 [registry.md](registry.md) has the commands. Where an entry's files live is the registry's business too:
 `nextsycl_serve::drives` (the front door's Drives panel, `system.move`, `nextsycl models move`) copies a model's files
 to another drive (with the sidecars its model card lists - files its engine finds beside the model by convention), checks them, repoints the entry and removes the old files that no other entry names. The front door loads nothing on the cards a GPU run holds (`NS_GPU_LOCK`, `cards_taken`; below) and plans placement with the memory every process holds (the root sampler's gpustat file).
+
+### Run statistics
+
+The front door keeps the last 100 runs of every model in one SQLite file, `statistics.db` beside serve.json (the
+registry's state; `glue/serve/src/home/stats.rs`, CONTRIBUTING rule 9), so the page can chart what a model's work
+takes and an outlier can be explained by what else the box was doing.
+
+| column | what |
+|---|---|
+| `id` | the row |
+| `at` | the run's end, UTC Unix seconds |
+| `started` | when it was sent to its server (a chat: when the chat server took it; a clip: its end less its whole time) |
+| `model_id`, `kind`, `method` | the model, its kind, the method or route (`image.generate`, `/v1/chat/completions`, `llm.chat`, `video.generate` ...); indexed `(model_id, at)` |
+| `schema` | the metrics' version (1); raised when what a kind tracks changes - old rows stay as they were and read |
+| `metrics` | JSON, by kind (below) |
+| `system` | JSON: the box at the run - `jobs` {`running`: [{kind, model}] (the run's own taken out), `queued`}, `loaded` (the other models on the cards), `gpus` [{gpu, busy_pct, vram_used_mb, vram_total_mb, models}], `mem_avail_mb`, `load` [1, 5, 15 min], `cpus`, `at`, `samples`; null when no sample was of its time (a run read in long after it ended) |
+
+Metrics by kind (schema 1):
+
+- **llm** (every chat, whichever way it came - llm.chat, `/v1/chat/completions`, the switcher and Open WebUI, a chat
+  describer - read from the chat server's own request log every 10 s): `prompt_tokens`, `reused` (the prompt cache's),
+  `prompt_read`, `pp_tok_s`, `tg_tok_s`, `generated`, `ttft_s` (start to first token), `context_tokens`, `read_s`,
+  `generate_s`, `drafts_accepted`, `energy_j`.
+- **image** (and OCR, describe on an image server, upscale, vectorize, background removal - the door's
+  `finish_request`): `seconds`, `width`, `height`, `n`, `megapixels`, `megapixels_total`, `steps`, `s_per_mp`
+  (`s_per_frame` for an upscaled clip), the server's `tokens` / `tok_s` where it gives them.
+- **video** (each clip the studio made, read from its records): `seconds` (its whole time, the engine's load in it),
+  `video_s`, `frames`, `width`, `height`, `resolution`, `megapixels` (a frame), `s_per_frame`, `s_per_video_s`,
+  `steps`, `engine` (the denoiser's quantization).
+- **audio**: `took_s`, `audio_s`, `realtime` (audio_s / took_s), `steps`.
+- **model3d**: `took_s`, the request's `resolution` / `octree_resolution` / `steps` / `faces` when it gives them.
+- every door run also `run_s` and `wait_s`.
+
+The system snapshot is sampled every 2 s with the cards (`Home::activity`, a ring of 40 minutes) and a run takes the
+sample nearest its middle. Writes never slow or fail a request: a run goes over a bounded channel to one recorder
+thread that owns the file in WAL mode (a full channel drops the run, said in the log; a failed write is logged).
+Each insert prunes that model to its last 100. **No identifiable data** is stored: the extractors read named numeric
+fields only - never a prompt or text, a file name or URL, an upload or voice name, a seed, a request id, label,
+project or batch, an address, a token or a client's name (`nothing_identifiable_is_stored` plants each in every
+source and finds none in the file).
+
+`system.stats {model, limit}` answers a model's runs newest first, each with `outlier` and `why` (contention in its
+snapshot - other jobs running, MemAvailable under 4 GiB, the load over the CPUs - or its chart's figure more than 2x
+off the model's median), and the chart its kind is read with (`chart`: x, the y series, which way is better). System
+rows carry `stats_runs`; the page shows a graph icon beside a model only when it is above 0. The chart is hand-drawn
+SVG: llm pp and tg (one chart each) against the prompt's length, image seconds against megapixels, video seconds a
+frame by resolution, audio the real-time factor and 3D the time run by run; outliers are rings with the snapshot in
+their tooltip. Comparing: the graph icon of another model of the same kind adds it to the open chart as a series of
+its own (a colour a model, each with its x); a model of another kind starts a new chart.
 
 ### The GPU run lock
 

@@ -45,3 +45,6 @@ files:
     sha256: 2609ed7033c052fdf164afcac71e8a7c82afccdbb001d673444a72f194fbb918
     path: hunyuanvideo15/vae/diffusion_pytorch_model.safetensors
 guide: guides/hunyuanvideo-1.5.md
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['848x480', '480x848', '640x640']
+  note: 'The 480p buckets (generate_crop_size_list(640, 16)), 121 frames (5 s) at 24 fps (docs/ports/hunyuanvideo15.md).'

@@ -20,6 +20,11 @@
 //! 8. One backplane: `every_model_method_takes_the_backplanes_fields`, `the_page_has_no_start_or_stop`,
 //!    `room_passes_over_pins_and_holds`, `the_door_schedules_through_the_crate_and_the_crate_stands_alone` (and the
 //!    behaviour in glue/serve/tests/backplane.rs and crates/scheduler/tests).
+//! 9. Every model's runs are recorded: `every_models_runs_are_recorded` (every kind's completion path hands its run to
+//!    the recorder - the door's finish_request with the answer, the chat server's log, the studio's clips -, one
+//!    statistics.db in WAL mode with the last 100 runs a model, system.stats in the table and the document, the page's
+//!    graph icon only for a model with runs, the privacy test present) and glue/serve home::stats's own tests (pruning,
+//!    old rows, nothing identifiable stored).
 //!
 //! And every environment variable the code reads has a row in docs/environment.md:
 //! `every_environment_variable_is_documented`.
@@ -1002,4 +1007,46 @@ fn the_sentence_count_reads_versions_and_abbreviations() {
     assert_eq!(sentences("A. B. C").len(), 1);
     assert_eq!(sentences("One. Two. Three.").len(), 3);
     assert_eq!(sentences("No end mark").len(), 1);
+}
+
+/// The text of `fn name` in `src`: from its signature to the next item at its indentation
+fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let at = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no fn {name}"));
+    let rest = &src[at..];
+    let end = ["\n    pub", "\n    fn ", "\n    ///", "\n}\n"].iter().filter_map(|m| rest[1..].find(m)).min().unwrap_or(rest.len() - 1);
+    &rest[..end + 1]
+}
+
+/// Rule 9: every kind's runs reach the recorder (home/stats.rs) from where they end, kept in one statistics.db (WAL,
+/// one writer), the last 100 a model; system.stats reads them; the page shows a model's chart only when it has runs
+#[test]
+fn every_models_runs_are_recorded() {
+    let home = root().join("glue/serve/src/home");
+    let read = |f: &str| std::fs::read_to_string(home.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+    let (bp, stats, methods, spec, modrs) = (read("backplane.rs"), read("stats.rs"), read("methods.rs"), read("spec.rs"), read("mod.rs"));
+    // image, audio, 3D and upscale methods (jobs and on the request's thread): the door's one completion path
+    assert!(fn_body(&bp, "finish_request").contains("self.stats.door_run("), "finish_request no longer records the run (stats.door_run)");
+    let mut calls = 0;
+    for f in ["api.rs", "jobs.rs", "backplane.rs", "life.rs", "methods.rs"] {
+        for l in read(f).lines().filter(|l| l.contains("finish_request(") && !l.contains("fn finish_request")) {
+            assert!(l.contains(".ok())"), "{f}: finish_request without the run's answer (its metrics): {l}");
+            calls += 1;
+        }
+    }
+    assert!(calls >= 2, "the jobs' and the request thread's completions both call finish_request");
+    // chats (every way they come) from the chat server's log; clips from the studio's records
+    assert!(fn_body(&bp, "ingest_chat").contains("self.stats.chat_runs("), "ingest_chat no longer records chats");
+    assert!(fn_body(&bp, "backplane_loop").contains("self.ingest_chat()"), "the backplane loop no longer reads the chat log");
+    assert!(fn_body(&bp, "ingest_clips").contains("self.stats.record(") && fn_body(&bp, "ingest_clips").contains("clip_metrics"), "clips are no longer recorded");
+    // one file for the service, WAL, one writer, the last 100 runs a model, the snapshot sampled with the cards
+    assert!(modrs.contains("with_file_name(\"statistics.db\")"), "statistics.db beside serve.json");
+    assert!(stats.contains("pub const KEEP: usize = 100;") && stats.contains("\"journal_mode\", \"WAL\"") && stats.contains("sync_channel"), "statistics.db: WAL, a channel to one writer, 100 a model");
+    assert!(modrs.contains("self.stats.sample(self.activity("), "the system snapshot is no longer sampled");
+    assert!(stats.contains("fn nothing_identifiable_is_stored"), "the privacy test is gone");
+    // read by system.stats: in the table and the document
+    assert!(methods.contains("name = \"system.stats\"") && spec.contains("\"system.stats\" =>"), "system.stats: its handler and its answer's schema");
+    // the page: a graph icon only for a model with runs, its chart
+    let page = std::fs::read_to_string(root().join("wfe/home/src/components/Stats.tsx")).unwrap();
+    assert!(page.contains("if (!m.stats_runs) return null;") && page.contains("\"system.stats\""), "the page's graph icon: only with runs, from system.stats");
+    assert!(std::fs::read_to_string(root().join("wfe/home/src/components/App.tsx")).unwrap().contains("StatsIcon(m)"), "every model row has its graph icon");
 }

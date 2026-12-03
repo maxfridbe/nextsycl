@@ -7,7 +7,7 @@ import { propsModule } from "../../vendor/snabbdom/modules/props.js";
 import { styleModule } from "../../vendor/snabbdom/modules/style.js";
 import type { VNode } from "../../vendor/snabbdom/vnode.js";
 import { App } from "./components/App.js";
-import type { Config, ConfigSaved, Spec, State } from "./types.js";
+import type { Config, ConfigSaved, Spec, StatsAnswer, State } from "./types.js";
 import { routes, RouteError } from "./gen/routes.js";
 import type { ActionBody } from "./gen/routes.js";
 
@@ -64,6 +64,8 @@ export const ui = {
   copied: null as string | null,
   /** per card row ("model@gpu"): a × under way (null) or what its answer said - a refusal while busy (kept a while) */
   unloading: {} as Record<string, { said: string | null; bad: boolean } | null>,
+  /** the run chart (Stats.tsx): the models on it (one kind), and each one's system.stats answer, or "loading", or an error */
+  stats: { models: [] as string[], kind: "" as string, data: {} as Record<string, StatsAnswer | string> },
 };
 
 const patch = init([attributesModule, propsModule, classModule, styleModule, eventListenersModule]);

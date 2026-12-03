@@ -112,3 +112,13 @@
 .procs button.unloadx:hover{color:#f87171;border-color:#7f1d1d} .procs button.unloadx.busy{opacity:.4} .procs button.unloadx:disabled{background:transparent}
 .procs button.unloadx .btnspin{margin:0;width:9px;height:9px}
 .procs .unloadsaid{flex:0 0 100%;padding:0 0 2px 18px;font-size:12px}
+ .trained{color:#9ca3af}
+ button.graph{padding:4px 8px} button.graph .i{margin-right:0} button.graph.on{background:#1f3a5f;border-color:#3b82f6}
+ .statsdlg{position:fixed;right:16px;bottom:16px;width:min(780px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;z-index:20;border:1px solid #2f3646;border-radius:10px;background:#131720;box-shadow:0 10px 40px #000a}
+ .statsdlg .close{margin-left:auto;font-size:16px;line-height:1;padding:2px 9px}
+ .legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;margin:0 0 6px} .legend .lg{display:flex;align-items:center;gap:6px}
+ .legend .sw{width:10px;height:10px;border-radius:50%} .legend button{padding:0 6px;font-size:13px}
+ svg.chart{width:100%;height:auto;display:block;margin:4px 0 10px}
+ svg.chart .grid{stroke:#232833} svg.chart .axis{stroke:#4b5563} svg.chart .ax{fill:#9ca3af;font-size:11px} svg.chart .ax.lbl{fill:#cbd5e1;font-size:12px}
+ svg.chart .pt{stroke:none;opacity:.9} svg.chart .pt.out{fill:none;stroke-width:2} svg.chart .pt:hover{opacity:1;stroke:#fff;stroke-width:1.5}
+ @media (max-width:640px){ .statsdlg{right:8px;bottom:8px;width:calc(100vw - 16px)} }

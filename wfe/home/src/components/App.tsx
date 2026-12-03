@@ -9,6 +9,7 @@ import { Describe } from "./Describe.js";
 import { ConfigView } from "./Config.js";
 import { DrivesPanel, ModelDisk } from "./Drives.js";
 import { Spinner } from "./Spinner.js";
+import { StatsIcon, StatsPanel, trainedText } from "./Stats.js";
 
 const gib = (mb: number) => (mb / 1024).toFixed(1);
 const short = (n: string) => n.replace("Intel(R) Arc(TM) ", "").replace(" Graphics", "");
@@ -350,6 +351,7 @@ function ModelRow(m: Model) {
       <div class="mname">
         <div class="name">{m.title ?? m.id}</div>
         <div class="sub">{m.id} · <span attrs={{ title: m.measured ? "as seen while it ran" : "an estimate from its files, until it has run" }}>{vouch}{m.measured ? "" : " (est.)"}</span></div>
+        {m.trained_resolution ? <div class="hint trained" attrs={{ title: m.trained_resolution.note }}>{trainedText(m.trained_resolution)}</div> : null}
         {Summary(m.id, m.summary)}
       </div>
       <div class="mstate"><span class={{ tag: true, [m.state]: true }}>{STATE_TEXT[m.state] ?? m.state}</span>
@@ -357,6 +359,7 @@ function ModelRow(m: Model) {
         {m.held_s ? <span class="hint" attrs={{ title: "held by a request's rsvp_s: not stopped for room" }}> · held for {m.held_s} more s</span> : null}
         {timesText(m) ? <div class="hint" attrs={{ title: (m.instances ?? []).length > 1 ? "its longest-loaded copy, its latest request, its soonest idle unload" : "since it loaded, since its last request" }}>{timesText(m)}</div> : null}</div>
       <div class="acts">
+        {StatsIcon(m)}
         <span class="onoff" attrs={{ title: m.enabled ? "enabled: it loads on its first request and unloads after the idle time" : "disabled: off the API (and Open WebUI's list)" }}>
           <label class={{ on: !m.enabled }}>
             <input attrs={{ type: "radio", name: `en-${m.id}`, disabled: !!p || m.state === "loading" }} props={{ checked: !m.enabled }}
@@ -438,6 +441,7 @@ function AvailableRow(a: Available) {
       <div class="mname">
         <div class="name">{a.title ?? a.id}</div>
         <div class="sub">{a.id} · {size(a.bytes)} · to {a.drive}{a.fits ? "" : <span class="bad"> - not enough room ({size(a.free)} free)</span>}</div>
+        {a.trained_resolution ? <div class="hint trained" attrs={{ title: a.trained_resolution.note }}>{trainedText(a.trained_resolution)}</div> : null}
         {Summary(a.id, a.summary)}
         {a.runs_here === false ? <div class="hint bad">won't run here: {a.why_not}</div> : null}
         {going && d
@@ -541,6 +545,7 @@ function Status() {
       </section>
       <DrivesPanel />
       <Models />
+      <StatsPanel />
       <NotDownloaded />
       <section class="panel">
         <div class="phead"><span class="i" props={{ innerHTML: "&#xf233;" }} /><span class="ptitle">Front ends</span></div>

@@ -90,7 +90,7 @@ impl Studio {
                     let j = &side["job"];
                     for (k, v) in [("total", side["times"]["TOTAL"].clone()), ("steps", j["steps"].clone()), ("te", j["te"].clone()), ("label", j["label"].clone()), ("title", j["title"].clone()),
                                    ("seconds", j["seconds"].clone()), ("energy_wh", side["energy_wh"].clone()), ("engine", j["engine"].clone()),
-                                   ("speech_pct", j["speech_pct"].clone()), ("camera", j["camera"].clone())] {
+                                   ("speech_pct", j["speech_pct"].clone()), ("camera", j["camera"].clone()), ("frames", j["frames"].clone())] {
                         row[k] = v;
                     }
                     row["size2"] = json!(size);

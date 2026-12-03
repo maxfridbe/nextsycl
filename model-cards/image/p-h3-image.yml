@@ -71,3 +71,7 @@ controls:                        # its request rules (model-cards/README.md, Ima
   transparent: false
   sampler: {values: [euler], default: euler}
   note: 'Pruna''s 8-step H3 image model: up to 8.9 MP, no guidance; edits with up to 7 references'
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['2912x2912', '3360x2496', '3552x2368', '3872x2176']
+  min_pixels: 8388608
+  note: 'Best at 8 MP (the four sizes and their transposes); 4 MP and below work but show more artifacts in faces, hands and small details (the guide).'

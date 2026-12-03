@@ -63,3 +63,7 @@ controls:                        # its request rules (model-cards/README.md, Ima
     - {name: start-sigma, type: number, min: 0.05, max: 1, help: 'with a picture: the denoise starts at this sigma of its latents (the detail pass: 0.4 - 0.55)'}
     - {name: min-area, type: number, min: 1024, max: 16777216, help: 'MiniMax''s min_generation_area (default 4194304): a smaller picture is drawn at this area and resized back with Lanczos (below ~4 MP the model leaves a fine grid); 1024: off, drawn at the size asked (cheaper)'}
   note: 'MiniMax-H3-Image (int8): 6 steps without guidance, 1 to 20 MP (tuned for 2048 x 2048); edits with up to 7 references'
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['2048x2048']
+  min_pixels: 4194304
+  note: 'Distilled and tuned for 2048 x 2048; below 4 MP (MiniMax''s min_generation_area) the model leaves a fine grid, so a smaller picture is drawn at 4 MP and resized back (the min-area option) - asking below 4 MP buys no time (docs/ports/minimax-h3-image.md).'

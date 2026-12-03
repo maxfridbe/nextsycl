@@ -37,6 +37,10 @@ the handlers, or the document and the client disagree:
 | front door: its page's API, `/health`, `/cert.pem`, `/openapi.yml` | glue/serve/src/home/routes.rs | docs/api/home.openapi.yml | wfe/home/src/gen/routes.ts |
 | front door: the OpenAI routes and the file links (behind the token) | glue/serve/src/home/api/openai.rs | docs/api/v1.openapi.yml | - |
 
+A model's page asks the door, not its server, for what only the cards know: `GET /open/<id>/internal_api/trained`
+(its card's `trained_resolution`, for the size pickers), answered by the door beside `internal_api/describe` and
+`internal_api/voices/enroll`. A model's run statistics are `POST /rpc/system.stats` (CONTRIBUTING rule 9), typed.
+
 The front door's /rpc methods are `#[rpc]` handlers the same way (home/methods.rs: wfe/home/src/gen/nextsycl.ts),
 and the live `GET /openapi.yml` lists them and the OpenAI routes of the kinds enabled from those tables (the file
 links marked deprecated). Change a route's handler or type, run `cargo run -p nextsycl -- gen-api`, commit what it

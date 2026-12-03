@@ -75,3 +75,7 @@ controls:                        # its request rules (model-cards/README.md, Ima
   options:
     - {name: guidance, type: text, default: apg, help: 'apg: the pipeline''s CFG then adaptive projected guidance (default); cfg: plain CFG throughout'}
   note: 'The base 2K model: 50 steps with guidance; text in quotes spelled by its glyph encoder'
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['2048x2048']
+  min_pixels: 1048576
+  note: 'Native 2K (2048 x 2048); 1024 x 1024 is about 4x faster and still good, while 768 x 768 came out softer with garbled lettering (docs/ports/hunyuanimage21.md, the guide).'

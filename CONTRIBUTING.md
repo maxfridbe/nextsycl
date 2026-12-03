@@ -73,6 +73,18 @@ guide is how to port one, and the few rules every change follows.
    runs a job, over its pin and hold once idle). The decisions are
    `crates/scheduler` (`backplane-scheduler`, nextcuda's, copied): pure code the front door drives through its `Host` traits (`Sched`, `home/life.rs`),
    never a second copy of the logic beside it; a change to the crate is written in its CHANGELOG.md, so the next copy can carry it.
+9. **Every model's runs are recorded.** Each run of every model, of every kind, is written where it ends to the
+   service's one **`statistics.db`** (SQLite, beside serve.json: `home/stats.rs`): a row with the time, the model id,
+   its kind, the method, its metrics as **JSON** with a schema version (what a kind tracks may change; a reader takes
+   old rows as they are and never fails on them) and a **small snapshot of the box** at the run (other jobs running
+   and queued, the models loaded, each GPU's busy % and VRAM used, MemAvailable, the load average), so an outlier can
+   be explained. The last **100 runs of each model** are kept (pruned on insert). Recording never slows or fails a
+   request: one recorder thread owns the file (WAL mode), fed over a channel that drops rather than waits. The door's
+   page shows a graph icon beside every model that has runs, which opens its kind's chart (`system.stats`). **No
+   identifiable data**: only numbers and coarse categories (counts, lengths, sizes, timings, the model id, kind and
+   method, the snapshot) - never a prompt or any text, a file name, URL, upload or voice name, a seed, a request id,
+   label, project or batch, an address, a token or a client's name; a new metric is read from a named numeric field,
+   and the privacy test plants such values and finds none stored. A new kind or completion path records its runs too.
 
 Every rule a machine can check is a test in `cli/nextsycl/tests/architecture.rs` (its header maps each rule to its
 tests; rule 5 is a review rule), run by `cargo test`; `./build.sh test` checks the kernel libraries link against no

@@ -75,6 +75,34 @@ export interface Model {
   headroom_given: boolean;
   measured: boolean;
   page: number;
+  /** what it was trained at or is best at (its model card's trained_resolution; null: not stated) */
+  trained_resolution?: Trained | null;
+  /** runs kept in statistics.db (system.stats); 0: none, no graph icon */
+  stats_runs?: number;
+}
+
+/** A model card's trained_resolution: sizes (WxH) and / or areas, the area below which it is worse, where it comes from */
+export interface Trained { sizes?: string[]; pixels?: number[]; min_pixels?: number; note: string }
+
+/** system.stats */
+export interface StatsRun {
+  id: number;
+  at: number;
+  started: number | null;
+  method: string;
+  schema: number;
+  metrics: Record<string, unknown>;
+  system: Record<string, unknown> | null;
+  outlier: boolean;
+  why: string[];
+}
+export interface StatsAxis { key: string; label: string; unit: string }
+export interface StatsAnswer {
+  model: string;
+  kind: string;
+  keep: number;
+  runs: StatsRun[];
+  chart: { title: string; mark: string; x: StatsAxis; y: StatsAxis[]; better: string };
 }
 
 export interface Service { id: string; title: string; what: string; port: number; up: boolean; detail?: string | null; link?: string; href?: string | null; api?: string }
@@ -109,6 +137,7 @@ export interface Available {
   pull: Pull | null;
   /** whether this box's cards can run it (its memory against theirs), and why not */
   runs_here?: boolean; why_not?: string | null;
+  trained_resolution?: Trained | null;
 }
 
 export interface Pull {

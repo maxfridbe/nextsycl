@@ -553,6 +553,21 @@ pub struct SystemEtaReq {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What system.stats takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct SystemStatsReq {
+    /// the model's registry id (system.models: a row with stats_runs above 0 has runs)
+    pub model: String,
+    /// at most this many runs, newest first (default 100: all that are kept)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 1, max = 100)]
+    pub limit: Option<i64>,
+    /// what else the caller sent: ignored
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What system.unload takes.
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
@@ -3657,6 +3672,12 @@ fn system_eta(h: &Arc<Home>, req: SystemEtaReq) -> Answer {
     h.legacy("system.eta", req)
 }
 
+/// A model's last runs from statistics.db (the last 100 of each model are kept), newest first: each run's method, its metrics as its kind tracks them (llm: pp_tok_s, tg_tok_s, prompt_tokens, generated, ttft_s, context_tokens; image: seconds, megapixels, steps, s_per_mp; video: seconds, frames, resolution, s_per_frame; audio: took_s, audio_s, realtime; model3d: took_s, resolution), the box's activity at the run (other jobs running and queued, models loaded, each GPU's busy % and VRAM used, MemAvailable, load average), an outlier flag with why (contention in that snapshot, or more than 2x off the median), and the chart its kind is read with
+#[rpc(name = "system.stats", tags = "system", example = r#"{"model": "qwen3.8-27b-q4", "limit": 100}"#)]
+fn system_stats(h: &Arc<Home>, req: SystemStatsReq) -> Result<super::stats::StatsAnswer, RpcFail> {
+    h.stats_answer(&req.model, req.limit.unwrap_or(super::stats::KEEP as i64)).map_err(RpcFail)
+}
+
 /// The settings file (nextsycl.conf): its text, every setting the program reads (value, default, what reads it), the file's others
 #[rpc(name = "system.config", tags = "system", example = r#"{}"#)]
 fn system_config(h: &Arc<Home>, req: SystemConfigReq) -> Answer {
@@ -4255,7 +4276,7 @@ fn video_describe_prompt_guide_md(h: &Arc<Home>, req: VideoDescribePromptGuideMd
 rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     system_state, system_busy, system_ping, system_version, system_files_stat, system_files_get, system_files_delete,
     system_models, system_models_pull, system_models_pulls, system_models_pull_cancel, system_cards, system_enable,
-    system_gpus, system_disable, system_load, system_unload, system_pin, system_unpin, system_eta, system_config, system_config_set,
+    system_gpus, system_disable, system_load, system_unload, system_pin, system_unpin, system_eta, system_stats, system_config, system_config_set,
     system_restart, system_maintenance, system_drives, system_drive_measure, system_move, system_move_cancel,
     llm_chat, llm_requests, llm_models, llm_describe_prompt_guide_md, image_generate, image_edit,
     image_upscale, image_vectorize, image_svg, image_remove_background, video_upscale, image_ocr, image_describe, image_describers, image_info, image_status,

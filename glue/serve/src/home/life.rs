@@ -179,7 +179,7 @@ fn max_seconds(m: &Value, cards: &[Value]) -> Value {
 
 /// A field of a model's registry entry, else of its model card (the card it was pulled from, else the one of its id);
 /// null when neither has it
-fn from_card(m: &Value, cards: &[Value], k: &str) -> Value {
+pub(super) fn from_card(m: &Value, cards: &[Value], k: &str) -> Value {
     let card = cards.iter().find(|c| [s(m, "catalog"), s(m, "id")].iter().any(|i| !i.is_empty() && c["id"] == i.as_str()));
     Some(&m[k]).filter(|v| !v.is_null()).or_else(|| card.map(|c| &c[k])).cloned().unwrap_or(Value::Null)
 }
@@ -1013,6 +1013,8 @@ impl Home {
                    "capabilities": caps, "methods": methods,
                    "lockstep": m["speech"].as_array().is_some_and(|a| a.iter().any(|x| x == "lockstep")),
                    "max_seconds": max_seconds(m, lc),
+                   "trained_resolution": from_card(m, lc, "trained_resolution"),
+                   "stats_runs": self.stats.count(&s(m, "id")),
                    "max_pixels": limits.map(|l| l.0), "min_side": limits.map(|l| l.1), "max_side": limits.map(|l| l.2), "grid": limits.map(|l| l.3),
                    "vouch_mb": vouch.iter().map(|(g, mb)| (g.to_string(), json!(mb))).collect::<serde_json::Map<String, Value>>(),
                    "measured": measured,
@@ -2025,6 +2027,16 @@ mod tests {
         assert_eq!(super::max_seconds(&json!({"id": "yue2-3b-q8", "kind": "audio", "max_seconds": 420.0}), &cards), json!(420.0), "the entry's own");
         assert!(super::max_seconds(&json!({"id": "other", "kind": "audio"}), &cards).is_null(), "no card says");
         assert!(super::max_seconds(&json!({"id": "img", "kind": "image"}), &cards).is_null(), "not audio");
+    }
+
+    /// A row's trained resolution: its entry's, else its card's (MiniMax-H3-Image's 2048 x 2048 and 4 MP floor), parsed
+    /// as the catalog checks it; null when no card says
+    #[test]
+    fn a_rows_trained_resolution_comes_from_its_card() {
+        let tr = json!({"sizes": ["2048x2048"], "min_pixels": 4194304, "note": "below 4 MP it leaves a grid"});
+        let cards = vec![json!({"id": "minimax-h3-image", "kind": "image", "trained_resolution": tr.clone()})];
+        assert_eq!(super::from_card(&json!({"id": "x", "kind": "image", "catalog": "minimax-h3-image"}), &cards, "trained_resolution"), tr);
+        assert!(super::from_card(&json!({"id": "other", "kind": "image"}), &cards, "trained_resolution").is_null());
     }
 
     #[test]

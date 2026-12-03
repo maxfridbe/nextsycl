@@ -2102,6 +2102,61 @@ export type ResponseFormat = "url" | "b64_json";
 /** YuE2's plan before the music: full (a melody and chords score) | melody (a melody alone) | off (none) */
 export type SongCot = "full" | "melody" | "off";
 
+/** What system.stats answers */
+export interface StatsAnswer {
+  /** the model's registry id */
+  model: string;
+  /** its kind (llm, image, video, audio, model3d) */
+  kind: string;
+  /** the runs kept for a model (the last 100) */
+  keep: number;
+  /** its last runs, newest first */
+  runs: StatsRun[];
+  /** how its kind's runs are charted */
+  chart: StatsChart;
+}
+
+/** An axis or a series: its metrics key, its label, its unit */
+export interface StatsAxis {
+  key: string;
+  label: string;
+  unit: string;
+}
+
+/** How a kind's runs are charted: a point a run, x against each y (a series each) */
+export interface StatsChart {
+  title: string;
+  /** scatter */
+  mark: string;
+  /** the horizontal axis: a metrics key, or "at" (the run's time) */
+  x: StatsAxis;
+  /** the vertical axis' series (llm: pp and tg) */
+  y: StatsAxis[];
+  /** higher or lower: which way is better for the first y */
+  better: string;
+}
+
+/** One run */
+export interface StatsRun {
+  id: number;
+  /** when it ended, UTC Unix seconds */
+  at: number;
+  /** when it started (sent to its server), UTC Unix seconds */
+  started?: number | null;
+  /** the method or route that ran it (image.generate, /v1/chat/completions, video.generate ...) */
+  method: string;
+  /** the metrics' version (1) */
+  schema: number;
+  /** its figures, by kind (docs/architecture.md: Run statistics); a reader takes the keys it knows */
+  metrics: Record<string, unknown>;
+  /** the box's activity at the run: jobs running and queued, models loaded, each GPU's busy % and VRAM used, host MemAvailable, load average; null when no sample was of its time */
+  system?: unknown | null;
+  /** its snapshot shows contention, or its chart's figure is off the median by more than 2x */
+  outlier: boolean;
+  /** why it is an outlier, in words */
+  why: string[];
+}
+
 /** What system.busy takes. */
 export interface SystemBusyReq {
   /** other keys */
@@ -2318,6 +2373,20 @@ export interface SystemRestartReq {
 
 /** What system.state takes. */
 export interface SystemStateReq {
+  /** other keys */
+  [key: string]: unknown;
+}
+
+/** What system.stats takes. */
+export interface SystemStatsReq {
+  /** the model's registry id (system.models: a row with stats_runs above 0 has runs) */
+  model: string;
+  /**
+   * at most this many runs, newest first (default 100: all that are kept)
+   * @minimum 1
+   * @maximum 100
+   */
+  limit?: number | null;
   /** other keys */
   [key: string]: unknown;
 }
@@ -3235,6 +3304,12 @@ export interface Methods {
    */
   "system.eta": { req: SystemEtaReq; resp: any };
   /**
+   * A model's last runs from statistics.db (the last 100 of each model are kept), newest first: each run's method, its metrics as its kind tracks them (llm: pp_tok_s, tg_tok_s, prompt_tokens, generated, ttft_s, context_tokens; image: seconds, megapixels, steps, s_per_mp; video: seconds, frames, resolution, s_per_frame; audio: took_s, audio_s, realtime; model3d: took_s, resolution), the box's activity at the run (other jobs running and queued, models loaded, each GPU's busy % and VRAM used, MemAvailable, load average), an outlier flag with why (contention in that snapshot, or more than 2x off the median), and the chart its kind is read with
+   * @tags system
+   * @example {"limit":100,"model":"qwen3.8-27b-q4"}
+   */
+  "system.stats": { req: SystemStatsReq; resp: StatsAnswer };
+  /**
    * The settings file (nextsycl.conf): its text, every setting the program reads (value, default, what reads it), the file's others
    * @tags system
    */
@@ -3938,6 +4013,12 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"max_willing_to_wait_s":120,"method":"image.generate","params":{"height":1024,"steps":28,"width":1024}}
      */
     "system.eta": (req: SystemEtaReq): Promise<any> => post("system.eta", req),
+    /**
+     * A model's last runs from statistics.db (the last 100 of each model are kept), newest first: each run's method, its metrics as its kind tracks them (llm: pp_tok_s, tg_tok_s, prompt_tokens, generated, ttft_s, context_tokens; image: seconds, megapixels, steps, s_per_mp; video: seconds, frames, resolution, s_per_frame; audio: took_s, audio_s, realtime; model3d: took_s, resolution), the box's activity at the run (other jobs running and queued, models loaded, each GPU's busy % and VRAM used, MemAvailable, load average), an outlier flag with why (contention in that snapshot, or more than 2x off the median), and the chart its kind is read with
+     * @tags system
+     * @example {"limit":100,"model":"qwen3.8-27b-q4"}
+     */
+    "system.stats": (req: SystemStatsReq): Promise<StatsAnswer> => post("system.stats", req),
     /**
      * The settings file (nextsycl.conf): its text, every setting the program reads (value, default, what reads it), the file's others
      * @tags system

@@ -62,3 +62,6 @@ controls:                        # its request rules (model-cards/README.md, Ima
   transparent: false             # with these GGUF files the alpha comes back opaque (240 - 255): the subject on a plain background
   sampler: {values: [euler], default: euler}
   note: 'A design model (UI, posters, slides, logos with their words spelled right): made at its nearest trained size (1024 or 2048) and resized'
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['1024x1024', '2048x2048']
+  note: 'Trained in a 1024 and a 2048 bucket, each a table of aspects; other sizes are drawn at the nearest bucket and resized, and 2048 is the recommended quality (the guide).'

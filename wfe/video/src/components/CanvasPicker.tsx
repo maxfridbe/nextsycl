@@ -9,6 +9,7 @@ import { jsx } from "../jsx.js";
 import { render, state } from "../state.js";
 import type { Canvas, EngineInfo, GpuPlan, Plan } from "../types.js";
 import { fmtT } from "../util.js";
+import { trainedLine } from "../trained.js";
 
 /** Latent tokens for a canvas at a clip length. Mirrors tokens_for() in wfe/server.py. */
 export function tokensFor(width: number, height: number, seconds: number): number {
@@ -219,6 +220,10 @@ export function CanvasPicker(props: CanvasPickerProps) {
         {`Greyed = past the ${plan.cap_gib} GiB cap.`}
       </div>
       {summary}
+      {(() => {
+        const t = trainedLine(props.width, props.height);
+        return t ? <div class={{ hint: true, warn: t.warn }} attrs={{ title: t.title }}>{t.warn ? "\u26a0 " : ""}{t.text}</div> : null;
+      })()}
     </div>
   );
 }

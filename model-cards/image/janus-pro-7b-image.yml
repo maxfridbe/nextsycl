@@ -55,3 +55,6 @@ controls:
   transparent: false
   sampler: {values: [euler], default: euler}
   note: 'Text to image at 384 x 384 only (what it was trained on); a 576-token picture takes the language model 576 two-row steps'
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['384x384']
+  note: 'Its 24 x 24 token grid: 384 x 384 is what it was trained on and the only size it makes.'

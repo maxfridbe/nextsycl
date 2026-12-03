@@ -12,6 +12,7 @@ import { App } from "./components/App.js";
 import { autoSelectProject, loadTimeline } from "./project.js";
 import { startRouter, syncHash } from "./router.js";
 import { onRefresh, onRender, render, restorePreferences, state } from "./state.js";
+import { loadTrained } from "./trained.js";
 
 const patch = init([
   attributesModule, propsModule, classModule, styleModule, datasetModule, eventListenersModule,
@@ -104,3 +105,4 @@ void pollStatus();
 void pollSlow();
 void pollTimeline();
 void pollPlan();
+void loadTrained();
