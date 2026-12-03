@@ -124,7 +124,7 @@ fn isolated() -> String {
     r#"{"type": "object", "properties": {"created": {"type": "integer"}, "data": {"type": "array", "description": "the voice, then the background (unless background: false)", "items": {"type": "object", "properties": {
     "url": {"type": "string", "description": "the WAV (32-bit float, mono, the recording's rate and length): system.files.get {kind: audio, name: its last part}"},
     "role": {"type": "string", "enum": ["voice", "background"]}, "seconds": {"type": "number"}, "rate": {"type": "integer"}, "format": {"type": "string"}}}},
-  "nextsycl": {"type": "object", "properties": {"took": {"type": "number"}, "seconds": {"type": "number", "description": "seconds of recording"}, "rate": {"type": "integer"},
+  "run": {"type": "object", "description": "how it ran (the audio server's own route calls this nextsycl; /rpc names it run)", "properties": {"took": {"type": "number"}, "seconds": {"type": "number", "description": "seconds of recording"}, "rate": {"type": "integer"},
     "lookahead_ms": {"type": "integer", "nullable": true, "description": "a streaming model's look-ahead"}, "realtime_factor": {"type": "number", "description": "seconds of recording a second of work"}}}}}"#.to_string()
 }
 

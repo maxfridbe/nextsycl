@@ -82,6 +82,49 @@ def float_wav(samples, rate):
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
+def _i0(x):
+    """The modified Bessel function I0 (its series, as the engine's dsp.rs)"""
+    s, term, k = 1.0, 1.0, 1.0
+    while term > 1e-21 * s:
+        term *= (x / (2 * k)) ** 2
+        s += term
+        k += 1.0
+    return s
+
+
+def resample_kaiser(x, rate, to):
+    """torchaudio's resample with kaiser_best (width 64, rolloff 0.9475937167399596, beta 14.769656459379492), as the
+    isolator resamples (audio/voiceisolator/src/dsp.rs): what voice + background must add up to at another rate"""
+    width_z, rolloff, beta = 64.0, 0.9475937167399596, 14.769656459379492
+    g = math.gcd(rate, to)
+    orig, new = rate // g, to // g
+    base = min(orig, new) * rolloff
+    width = math.ceil(width_z * orig / base)
+    taps = 2 * width + orig
+    i0b = _i0(beta)
+    kern = []
+    for j in range(new):
+        row = []
+        for k in range(taps):
+            t = (-j / new + (k - width) / orig) * base
+            t = max(-width_z, min(width_z, t))
+            r = t / width_z
+            w = _i0(beta * math.sqrt(max(0.0, 1.0 - r * r))) / i0b
+            tp = t * math.pi
+            row.append((1.0 if tp == 0 else math.sin(tp) / tp) * w * base / orig)
+        kern.append(row)
+    pad = [0.0] * width + list(x) + [0.0] * (width + orig)
+    n = math.ceil(len(x) * to / rate)
+    out = []
+    for m in range((len(pad) - taps) // orig + 1):
+        seg = pad[m * orig:m * orig + taps]
+        for row in kern:
+            out.append(sum(a * b for a, b in zip(seg, row)))
+            if len(out) == n:
+                return out
+    return out[:n]
+
+
 def resample(x, rate, to):
     """Linear resampling (what the checks at another rate compare against: a reference, not the isolator's own)"""
     n = round(len(x) * to / rate)
@@ -267,7 +310,9 @@ def main():
     want_len = round(len(mix) * out_rate / rate)
     # what the answer is measured against: the recording and the clean voice at the answer's rate (resampled here)
     ref_mix, ref_clean, ref_noise = (mix, clean, noise) if out_rate == rate else (resample(mix, rate, out_rate), resample(clean, rate, out_rate), resample(noise, rate, out_rate))
-    sum_tol, gain = (1e-5, args.min_gain) if out_rate == rate else (1e-2, args.min_gain - 1.0)
+    # voice + background against the recording through the isolator's own resampler (linear would differ by aliasing)
+    sum_mix = ref_mix if out_rate == rate else resample_kaiser(mix, rate, out_rate)
+    sum_tol, gain = (1e-5, args.min_gain) if out_rate == rate else (1e-4, args.min_gain - 1.0)
     for model, la in runs:
         body = {"audio": audio}
         if args.api == "door":
@@ -308,10 +353,11 @@ def main():
             checks[f"{role} is a mono float WAV at {out_rate} Hz and the recording's length"] = (fmt == (3, 1) and r_rate == out_rate and abs(len(v) - want_len) <= 1)
             if role == "voice" and args.format == "wav":
                 checks["the voice's WAV inline (b64_json) is the file its link serves"] = base64.b64decode(files[role].get("b64_json") or "") == b
-        checks["the answer says the rate of its files"] = r.get("nextsycl", {}).get("rate") == out_rate
+        # the run's details: run through the door's /rpc, nextsycl from an audio server's own route
+        checks["the answer says the rate of its files"] = (r.get("run") or r.get("nextsycl") or {}).get("rate") == out_rate
         v, bg = got["voice"], got["background"]
-        n = min(len(v), len(bg), len(ref_mix))
-        worst = max(abs(v[k] + bg[k] - ref_mix[k]) for k in range(n))
+        n = min(len(v), len(bg), len(sum_mix))
+        worst = max(abs(v[k] + bg[k] - sum_mix[k]) for k in range(n))
         checks[f"voice + background = the recording (<= {sum_tol:g})"] = worst <= sum_tol
         sv, sb = si_sdr(v[:n], ref_clean[:n]), si_sdr(bg[:n], ref_noise[:n])
         checks[f"the voice gains >= {gain} dB SI-SDR"] = sv - si_sdr(ref_mix[:n], ref_clean[:n]) >= gain
@@ -320,7 +366,7 @@ def main():
         checks["the voice's level within 3 dB of the clean voice's"] = abs(level) <= 3.0
         ok = all(checks.values())
         failed |= not ok
-        n_ = r.get("nextsycl", {})
+        n_ = r.get("run") or r.get("nextsycl") or {}
         print(f"{tag}: voice SI-SDR {sv:.2f} dB, background {sb:.2f} dB, level {level:+.2f} dB, sum error {worst:.2e}; "
               f"took {n_.get('took', 0):.2f} s ({wall:.2f} s the call) for {len(mix) / rate:.2f} s, look-ahead {n_.get('lookahead_ms')}")
         for k, c in checks.items():
