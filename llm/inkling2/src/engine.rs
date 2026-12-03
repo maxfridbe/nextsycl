@@ -330,14 +330,18 @@ pub struct Decoder {
     /// drafts asked for; the drafter's tokens after `next`
     draft: bool,
     drafts: Vec<u32>,
+    /// the drafter's backoff (NS_INK2_DRAFT_BACKOFF): steps left without a drafter pass, the passes in a row that
+    /// drafted nothing
+    idle: u32,
+    empty: u32,
 }
 
 impl Decoder {
     pub fn new(logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0, draft, drafts: Vec::new() }
+        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0, draft, drafts: Vec::new(), idle: 0, empty: 0 }
     }
     pub fn after(next: u32, draft: bool) -> Decoder {
-        Decoder { logits: None, next: Some(next), drafted: 0, accepted: 0, draft, drafts: Vec::new() }
+        Decoder { logits: None, next: Some(next), drafted: 0, accepted: 0, draft, drafts: Vec::new(), idle: 0, empty: 0 }
     }
     pub fn pending(&mut self) -> Option<u32> {
         self.next.take()
@@ -391,6 +395,8 @@ pub struct Inkling2<'g> {
     drafts: usize,
     /// a pass's rows' drafter features [chunk, 4, C] (a drafter loaded)
     feats: Option<DevBuf>,
+    /// drafter passes: seconds, passes, steps backed off (the profile's lines)
+    ds_time: Mutex<(f64, u64, u64)>,
 }
 
 /// NS_INK2_CHUNK when set; otherwise chosen at load
@@ -626,7 +632,8 @@ impl<'g> Inkling2<'g> {
                       prof: std::env::var("NS_INK2_PROFILE").is_ok_and(|v| v == "1" || v == "gpu").then(|| Mutex::new(Default::default())), load_s, load_bytes: loaded.get(),
                       gpu_stamps: std::env::var("NS_INK2_PROFILE").is_ok_and(|v| v == "gpu"), stamps: Mutex::new(Vec::new()),
                       fused_on: std::env::var("NS_INK2_FUSED").map_or(true, |v| v != "0"),
-                      union: std::env::var("NS_INK2_UNION").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), ds, drafts, feats })
+                      union: std::env::var("NS_INK2_UNION").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), ds, drafts, feats,
+                      ds_time: Mutex::new((0.0, 0, 0)) })
     }
 
     /// A kernel call, its return code checked (NS_INK2_PROFILE=1: timed, the queue drained before and after)
@@ -683,6 +690,11 @@ impl<'g> Inkling2<'g> {
                 out.push(format!("[experts of a {rows}-row pass: {:.2} distinct a layer application on average, {max} at most ({n} applications; {} a row)]",
                                  *sum as f64 / (*n).max(1) as f64, self.g.used));
             }
+        }
+        let (ds_s, ds_n, ds_idle) = *self.ds_time.lock().unwrap();
+        if ds_n + ds_idle > 0 {
+            out.push(format!("[drafter: {ds_n} passes, {:.2} ms a pass (wall); {ds_idle} steps backed off; lazy feed {}]", ds_s * 1000.0 / ds_n.max(1) as f64,
+                             if dspark::draft_lazy() { "on" } else { "off" }));
         }
         let Some(p) = &self.prof else { return out };
         let m = p.lock().unwrap();
@@ -1641,6 +1653,9 @@ impl<'g> Inkling2<'g> {
         }
         s.pos = 0;
         s.last_rows = 0;
+        if let Some(ds) = s.ds.as_mut() {
+            self.ds_forget(ds);
+        }
         Ok(())
     }
 
@@ -1676,6 +1691,10 @@ impl<'g> Inkling2<'g> {
             d.conv.copy_within(0, &sc.conv, 0, d.conv.len)?;
         }
         if let (Some(dd), Some(sd)) = (dst.ds.as_mut(), src.ds.as_ref()) {
+            {
+                let _w = self.work.lock().unwrap();
+                self.ds_settle(src)?;
+            }
             self.ds_copy(dd, sd, src.pos, src.last_rows)?;
         }
         dst.pos = src.pos;
@@ -1785,7 +1804,21 @@ impl<'g> Inkling2<'g> {
         let tail = *out.last().unwrap_or(&0);
         d.next = Some(tail);
         if drafting {
-            d.drafts = self.ds_draft(s, tail, last_row, self.drafts)?;
+            // a drafter pass costs the same whether its gate lets a draft through or not: after NS_INK2_DRAFT_BACKOFF
+            // passes in a row that drafted nothing, the next 1, 3, 7, 15 steps go without one
+            if d.idle > 0 {
+                d.idle -= 1;
+                self.ds_time.lock().unwrap().2 += 1;
+            } else {
+                let t0 = Instant::now();
+                d.drafts = self.ds_draft(s, tail, last_row, self.drafts)?;
+                let mut tm = self.ds_time.lock().unwrap();
+                tm.0 += t0.elapsed().as_secs_f64();
+                tm.1 += 1;
+                let b = dspark::draft_backoff();
+                d.empty = if d.drafts.is_empty() { (d.empty + 1).min(b + 3) } else { 0 };
+                d.idle = dspark::backoff_steps(d.empty, b);
+            }
         }
         Ok(out)
     }
@@ -1816,6 +1849,10 @@ impl<'g> Inkling2<'g> {
             bufs.push(cb);
         }
         if let Some(ds) = &s.ds {
+            {
+                let _w = self.work.lock().unwrap();
+                self.ds_settle(s)?;
+            }
             bufs.extend(self.ds_save(ds, s.pos, s.last_rows)?);
         }
         let bytes = bufs.iter().map(|b| b.len()).sum();

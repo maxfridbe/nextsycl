@@ -278,6 +278,81 @@ union kernels decode each once for all its rows).
 | B70 Q8 | - | 53.7 / 55.6 | 53.8 / 95.2 | 52.2 / 54.5 | 50.9 / 96.1 | 1,013 / 1,910 / - |
 | B65 Q8 | - | 48.4 / 50.5 | 48.5 / 67.2 | 46.9 / 48.3 | 45.6 / 73.2 | 720 / 1,361 / - |
 
+## Round 5 (2026-12-03): the drafter's standing cost (docs/drafters.md applied)
+
+The method of docs/drafters.md sections 2-3 (MiniMax round 10's four cuts), on UD-Q4_K_XL. Build copy from main 0a31870;
+"main" below is main's binary (6093e10, the same inkling2 code), "new" this round's.
+
+**Bound first.** The fixed 300-token text fed a token a pass (`NS_SCORE_ROWS=1 --score t300`, B70), the drafter loaded and
+never drafting, two runs each:
+
+| | no drafter (`--no-mtp`) | main | new, `NS_INK2_DRAFT_LAZY=0` | **new (lazy feed)** |
+|---|---|---|---|---|
+| ms a pass | 14.39, 14.41 (14.40, 14.75 a run earlier) | 14.50, 14.49 (14.52, 14.51) | 14.51, 14.49 | **14.40, 14.38** |
+
+The standing cost was 0.10 ms a pass (0.7%), against MiniMax's 8 ms of 68: the drafter's cache feed is 16 small launches
+(3 layers x context mix, k and v products of 1,024 x 2,304, norm + rotation, store; f_rnn) that the host keeps ahead
+of, and its 0.47 GB of weights cost the target nothing (it has no expert slots to lose). The lazy feed takes it to 0.
+
+The drafter pass itself (wall, `generate`, the new `[drafter: ...]` profile line): 2.5-2.7 ms on the B70 against a
+14.4 ms one-row pass - mostly the target's head for 5 rows (490 MB), up to 5 fold products (103 MB each, stopped by the
+p_min gate), the drafter's own weights (263 MB Q8_0, ~0.5 ms) and ~75 launches. With the lazy feed the pass also feeds
+what waits (2.65 against 2.53 ms), the same total.
+
+**The four cuts:**
+
+| cut | here | kept? |
+|---|---|---|
+| lazy cache feed (`NS_INK2_DRAFT_LAZY`, default 1) | a decode pass (up to 8 rows) copies its features [t, 4, C] into the session (64 rows at most, 2.4 MB a session); the next drafter pass feeds them first, a decode pass's width (8 rows) at a time so the products are bit for bit a pass's own, then f_rnn from the last committed row; a rollback trims what waits, a prompt pass feeds it and then its own rows, `save` / `copy_session` feed it first, `reset` / `restore` drop it | **kept**: standing cost 0.10 -> 0 ms; two sessions decoding together (no drafts) 0.7-0.8% faster; single-session tg the same (a drafter pass follows every step) |
+| ring caches | layers 0 and 2 were rings already (1,024 window + chunk + block); layer 1 attends to the whole context (the file's `sliding_window_pattern` [1, 0, 1]), so its cache cannot be a window | already done where it applies |
+| scratch in the prompt arena | the features buffer is [chunk, 4, C] = 75 MB; on MiniMax the arena's VRAM is expert slots between prompts, here nothing would use it (every expert is resident, 256K + 32K fit) | not done: nothing to gain |
+| requantize the drafter smaller | the silo multiplies Q8_0 and NVFP4 only (a q4_K drafter needs new silo products, or an NVFP4 quantizer ported to `requant-draft`); bound: 263 -> ~140 MB a drafter pass, <= 0.24 ms of 2.6 (<= 1.5% of a drafted step); VRAM buys nothing (2.86 GiB free at the card's peak) | not done: does not pay; no card `make` step |
+
+Also tried: MiniMax's **backoff** (`NS_INK2_DRAFT_BACKOFF=N`: after N passes in a row that drafted nothing, skip the
+next 1, 3, 7, 15 steps' passes). With N = 2 it lost: Inkling's drafts come in short runs after quiet steps, an empty pass
+costs 2.6 ms and an accepted draft saves ~11, so the skipped passes cost as many drafts as they saved time (B70 server:
+code 102.1 -> 99.5, 8K 66.9 -> 63.8, prose / free prose / 2K the same; prose drafts 101 -> 67 accepted). Default 0 (off),
+kept as a switch.
+
+**Through the server** (the build copy's `llm serve`, 127.0.0.1, `--ctx 262144,32768 --parallel 2`, prompt chunks of 2048
+in every mode, the prompt cache cleared and both sessions holding something else before each request; `dr.py` in
+`~/src/ink2dr` on hardac1). tg, drafts accepted / proposed; pp for the 2K / 8K documents (2,215 / 8,990 tokens). Code c1
+(300), prose c2 (Roman history, 300), free prose (the lighthouse story, greedy, 300), sampled = c2 at temperature 1.0
+seed 7, documents summarized (200). "pair": c1 and c2 at once, seconds for both.
+
+| B70 Q4 | code | prose | free prose | sampled | 2K doc | 8K doc | pp 2K / 8K | pair (s) | VRAM free at peak |
+|---|---|---|---|---|---|---|---|---|---|
+| plain (no drafter) | 73.0 | 72.9 | 73.0 | 70.6 | 64.9 | 59.8 | 1,833 / 1,896 | 8.80 | 4,697 MiB |
+| main drafted | 102.2 (159/180) | 78.9 (101/134) | 75.9 (83/111) | 73.6 (85/122) | 80.0 (90/108) | 66.9 (79/90) | 1,838 / 1,980 | 8.87 | 2,863 MiB |
+| **new drafted** | **102.1** (159/180) | **78.9** (101/134) | **75.9** (83/111) | **73.5** (85/122) | **81.0** (90/108) | **66.9** (79/90) | 1,831 / 1,980 | **8.81** | 2,860 MiB |
+| new, backoff 2 | 99.5 (139/154) | 79.0 (67/83) | 75.3 (43/60) | 72.9 (51/76) | 79.7 (68/78) | 63.8 (40/46) | 1,838 / 1,976 | 8.80 | 2,860 MiB |
+
+| B65 Q4 | code | prose | free prose | sampled | 2K doc | 8K doc | pp 2K / 8K | pair (s) | VRAM free at peak |
+|---|---|---|---|---|---|---|---|---|---|
+| plain | 64.2 | 63.9 | 63.7 | 61.4 | 55.2 | 48.3 | 1,259 / 1,348 | 10.03 | 4,697 MiB |
+| main drafted | 83.5 (160/179) | 68.2 (105/136) | 66.9 (85/105) | 62.4 (88/131) | 60.9 (86/105) | 48.3 (74/87) | 1,256 / 1,343 | 10.13 | 2,864 MiB |
+| **new drafted** | **83.5** | **68.7** | **66.9** | **62.8** | **60.9** | **49.0** | 1,255 / 1,343 | **10.05** | 2,860 MiB |
+
+The drafter wins on every prompt kind here, free prose included (+4% B70, +5% B65): the gate keeps a pass's cost small
+when unsure, and the standing cost was already small. The cuts change nothing a single request sees (a drafter pass
+follows every step, which feeds the same rows the eager feed did); they take back the drafter's cost where no draft
+follows - two requests at once (B70 8.87 -> 8.81 s, B65 10.13 -> 10.05 s, plain 8.80 / 10.03). MemAvailable lows
+56.5-57.0 GiB in every run, swap unchanged.
+
+**Exact.** Every mode gives the same text on each card: md5 of reasoning + answer through the server, B70 code
+c990bcea8d, prose e991ec950a, free prose a09cd50493, sampled 87d1dd3821, 2K 003d831505, 8K f71d33105a; B65 1f1981fd24 /
+2015b169f1 / f988e4823e / ed3e878cc5 / 04fea001ba / a59d3d09fe (plain, main, new, backoff alike; the pair's two texts
+the same as alone). `generate` (300 tokens, `--ignore-eos`, B70, chunks of 2048) in plain / main / new eager / lazy /
+lazy + backoff: generated ids md5 code cf872ca58d, prose 7694587d7a, free c6589a390e, sampled (seed 7) 8e14309fbb in
+all five.
+`spec-check` (5-row verify passes against one-row decode, 220 rows): 0 difference, top-1 the same in all.
+
+UD-Q8_K_XL on the B70 (`generate`, 300 tokens; plain / main / new): code 54.5 / 85.8 / 86.5, prose 54.4 / 60.7 / 61.5, free
+prose 54.6 / 58.0 / 58.5, sampled 52.9 / 55.2 / 55.8; the drafter pass 3.3-3.7 ms (its head is the BF16 one); ids md5 the
+same in all three (c49af74df7, bd90636d72, 46dcc999ed, 431bc00ff1).
+
+No card change: the lazy feed is the engine's default and needs no file; the drafter stays Unsloth's Q8_0.
+
 ## Quantization choice
 
 - **UD-Q4_K_XL** (17.6 GB, the fast card): the experts in their native NVFP4 (the checkpoint's own format: no loss),

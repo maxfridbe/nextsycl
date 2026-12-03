@@ -908,6 +908,8 @@ Muse Glimmer 30B (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`).
 | `NS_INK2_DRAFT` | the smallest `dspark-*.gguf` beside the model | the DSpark drafter's GGUF (Unsloth's `dspark-Inkling-2-Mini-Q8_0.gguf`); loaded when drafts are asked for (`--no-mtp` / LoadOptions.draft off: not) | llm inkling2 |
 | `NS_INK2_DRAFTS` | 5 | tokens drafted a step (at most the drafter's block less one: 7; 0: no drafter) | llm inkling2 |
 | `NS_INK2_DRAFT_PMIN` | 0.8 | a draft (and those after it) dropped when the drafter gives it less than this probability (fewer rows to verify) | llm inkling2 |
+| `NS_INK2_DRAFT_LAZY` | 1 | a decode pass leaves its drafter features in the session; the next drafter pass feeds them first (0: every pass feeds the drafter's caches; docs/ports/inkling2.md round 5) | llm inkling2 |
+| `NS_INK2_DRAFT_BACKOFF` | 0 | after N drafter passes in a row that drafted nothing, the next 1, 3, 7, 15 steps go without one (0: a drafter pass every step; 2 lost on code and long documents) | llm inkling2 |
 | `NS_INK2_EXPERT_UNION` | on | 0: a decode pass of several rows (a verify) reads an expert the rows share once a row instead of once (A/B) | llm inkling2 |
 | `NS_INK2_UNION` | off | Debug: 1 reads a pass's chosen experts back each layer application (a sync each) and reports the distinct experts a pass by its rows | llm inkling2 |
 

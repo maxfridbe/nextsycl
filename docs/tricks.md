@@ -439,9 +439,14 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
       77.3-78.0 vs 18.6 plain (code 46, sampled 29, 8K doc 42), B65 63 vs 16.6. pp 446 / 897 vs 595 / 1,390 plain at
       chunks of 2048. Greedy text is the same as plain with the chunks matched. The 2-3-bit copies lost (two cards,
       prose tg Q3_K 68.1, Q2_K 57.1 vs Q4_K_M 69.1) and were not needed.
-    - *inkling2's DSpark drafter* (Q8_0, 0.4 GB; the same DSpark design as MiniMax's): at tg 70-112 a fixed per-token
-      cost is a larger share than on MiniMax, and its prose gains are small (the gate drafts half as much). The q4_K
-      requant and lazy feed carry most directly (`requant-draft` knows only MiniMax's tensor names today).
+    - *inkling2's DSpark drafter* (Q8_0, 0.4 GB): DONE 2026-12-03 (ports/inkling2.md round 5). Measured first: the
+      standing cost was only 0.10 ms of a 14.4 ms pass (0.7%; MiniMax's was 8 of 68). The lazy feed
+      (`NS_INK2_DRAFT_LAZY`, default on) takes it to 0 and makes two requests at once 0.7-0.8% faster. Single-request
+      tg is unchanged, because a drafter pass (2.5-2.7 ms) follows every step. The ring was already there (layer 1
+      attends to everything). The arena scratch has nothing to give VRAM to. A q4_K requant would save at most 0.24 ms a
+      drafter pass, and needs new silo products: not done, no card change. MiniMax's backoff lost here (code -2.6%, 8K
+      -4.7%) and is off by default (`NS_INK2_DRAFT_BACKOFF`). The drafter wins on every prompt kind through the
+      server, free prose included (B70 tg 73.0 -> 75.9, code 102, 8K doc 59.8 -> 66.9).
     - *qwen35's DSpine drafter* (4.05 GB BF16, made Q8_0 at load: 2.58 GiB on the GPU): it already has the ring. q4_K
       layers and lazily fed context rows are left. It loses to MTP on prose (48 against 52) and on long documents.
       Freeing its ~0.9 GiB could also give the Q8_0 card a context longer than 4K with it.

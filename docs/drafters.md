@@ -60,6 +60,11 @@ doc +16%, 8K +13%, 31K +20%, free prose -4.5% (was -10%); pp -4.5% (-9% at 31K).
 The drafter pass that is left (~8 ms) is mostly the target's head (a 200K x 6,144 product for 6 rows), the drafter's
 Markov chain (6 host round trips) and ~60 launches. It is not the drafter's weights. That part is not done.
 
+The size of the gap decides what the cuts are worth. On Inkling-2-Mini (the same DSpark design) it was 0.10 ms of a
+14.4 ms pass. The drafter fed its caches in 16 small launches the host kept ahead of, and its weights took nothing from
+the target. The lazy feed took the gap to 0, which shows only when no drafter pass follows: +0.7% with two requests at
+once. The other three cuts had nothing to win, and MiniMax's backoff lost there (docs/ports/inkling2.md round 5).
+
 ## 4. Fit the drafter on one card instead of dropping it (Muse Glimmer 30B; docs/ports/museglimmer.md)
 
 Muse Glimmer 30B Q8_0 (26.2 GiB) ran on one 32 GB card without its DFlash drafter, because both did not fit. Two
@@ -192,7 +197,7 @@ Ranked by expected payoff:
 |---|---|---|---|
 | Muse Glimmer 30B | DFlash, Q4_K_M 1.6 GB | done (section 4) | prose tg 4x on one card |
 | MiniMax-M3.1-Flash | DSpark | done (section 3), four draft cards | tg +9-20%, free prose -4.5% |
-| Inkling-2-Mini | DSpark, Q8_0 0.4 GB (the same design as MiniMax's) | q4_K requant and lazy feed carry over directly; `requant-draft` needs its tensor names | At tg 70-112, a fixed per-token cost is a bigger share than on MiniMax, so the cuts matter more. Its prose gains are small today (the gate drafts half as much). |
+| Inkling-2-Mini | DSpark, Q8_0 0.4 GB (the same design as MiniMax's) | done (docs/ports/inkling2.md round 5): standing cost 0.10 ms of 14.4 (0.7%), the lazy feed takes it to 0; ring already there; scratch and q4_K requant do not pay (no expert slots to give VRAM to; <= 0.24 ms of a 2.6 ms drafter pass); backoff lost | single-request tg unchanged (a drafter pass follows every step), two requests at once +0.7%. It already wins everywhere: B70 code 73 -> 102, prose 73 -> 79, free prose 73 -> 76, 8K doc 60 -> 67 |
 | Qwen3.8-27B | DSpine, 4.05 GB BF16 -> Q8_0 at load (2.58 GiB) | already has the ring; q4_K layers and the lazy feed are left | Frees ~0.9 GiB, enough for a Q8_0 card with the drafter past 4K context. It still loses to MTP on prose and long documents (48 vs 52), so it stays a code card. |
 | DeepSeek-V4.1-Flash | DSpark (Q2_K experts already) | size is not what loses: a verify touches twice the experts | low |
 | Mistral-Large-4 (not ported) | DSpark | build it with all four cuts from the start | - |

@@ -63,18 +63,63 @@ pub struct DSpark {
 }
 
 /// A session's drafter state: each layer's cache (keys, values, slots), f_rnn of the last pass's rows (all of them for
-/// decode passes, the last otherwise)
+/// decode passes, the last otherwise), and the features waiting to be fed (`draft_lazy`)
 pub struct DsState {
     caches: Vec<(DevBuf, DevBuf, usize)>,
     frnn: DevBuf,
+    m: Mutex<DsMut>,
+}
+
+/// What a feed changes, behind a lock: `save` and `copy_session` (which hold the session shared) feed what waits first
+#[derive(Default)]
+struct DsMut {
     frnn_all: bool,
+    /// decode passes' features not fed yet [PEND_ROWS, FEATS, C], from position p0, n rows
+    pend: Option<DevBuf>,
+    p0: usize,
+    n: usize,
+}
+
+impl DsMut {
+    /// Rows at or past `pos` dropped (a rollback undid them)
+    fn trim(&mut self, pos: usize) {
+        self.n = self.n.min(pos.saturating_sub(self.p0));
+    }
+}
+
+/// Rows of features a session keeps waiting at most (`draft_lazy`): past them they are fed (two sessions decoding,
+/// which take no drafts, or a backed-off drafter)
+pub const PEND_ROWS: usize = 64;
+
+/// NS_INK2_DRAFT_LAZY=0: every pass feeds the drafter's caches (default: a decode pass leaves its features in the
+/// session, and the next drafter pass feeds them all first - none when no drafter pass follows)
+pub fn draft_lazy() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_INK2_DRAFT_LAZY").map_or(true, |v| v != "0"))
+}
+
+/// NS_INK2_DRAFT_BACKOFF=N: after N drafter passes in a row that drafted nothing, the next 1, 3, 7, 15 steps go
+/// without one (a pass that drafts ends it); default 0: a drafter pass every step (2 lost as much as it saved: docs/ports/inkling2.md round 5)
+pub fn draft_backoff() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_INK2_DRAFT_BACKOFF").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// The steps a backed-off drafter skips after `empty` passes in a row that drafted nothing (`draft_backoff` = b):
+/// none before b, then 1, 3, 7, 15
+pub fn backoff_steps(empty: u32, b: u32) -> u32 {
+    if b == 0 || empty < b {
+        return 0;
+    }
+    (1u32 << (empty + 1 - b).min(4)) - 1
 }
 
 impl DSpark {
     /// The bytes a session's caches take
     pub fn session_bytes(g: &Geometry, max_ctx: usize, chunk: usize, block: usize) -> usize {
         let row = g.heads_kv * g.head * 2 * 2;
-        [g.window, 0, g.window].iter().map(|&w| row * cap(w, max_ctx, chunk, block)).sum::<usize>() + MAXV * g.n_embd * 4
+        let pend = if draft_lazy() { PEND_ROWS * FEATS * g.n_embd * 4 } else { 0 };
+        [g.window, 0, g.window].iter().map(|&w| row * cap(w, max_ctx, chunk, block)).sum::<usize>() + MAXV * g.n_embd * 4 + pend
     }
 }
 
@@ -278,7 +323,11 @@ impl Inkling2<'_> {
             self.copy_ring(dv, *dc, sv, *sc, d.heads_kv, from, pos)?;
         }
         dst.frnn.copy_within(0, &src.frnn, 0, src.frnn.len)?;
-        dst.frnn_all = src.frnn_all;
+        // (src's waiting features were fed first: copy_session)
+        let all = src.m.lock().unwrap().frnn_all;
+        let dm = dst.m.get_mut().unwrap();
+        dm.frnn_all = all;
+        dm.n = 0;
         Ok(())
     }
 
@@ -307,7 +356,8 @@ impl Inkling2<'_> {
             }
         }
         let c = self.g.n_embd;
-        let r = if st.frnn_all { last_rows.saturating_sub(1) } else { 0 };
+        // (the waiting features were fed first: save)
+        let r = if st.m.lock().unwrap().frnn_all { last_rows.saturating_sub(1) } else { 0 };
         let mut fb = vec![0u8; c * 4];
         st.frnn.read(r * c * 4, &mut fb)?;
         bufs.push(fb);
@@ -343,7 +393,9 @@ impl Inkling2<'_> {
             return Err(e("a checkpoint of another shape"));
         }
         st.frnn.write(0, fb)?;
-        st.frnn_all = false;
+        let m = st.m.get_mut().unwrap();
+        m.frnn_all = false;
+        m.n = 0;
         Ok(())
     }
 
@@ -356,16 +408,96 @@ impl Inkling2<'_> {
             let cp = cap(dl.win, max_ctx, self.chunk, d.block);
             Ok((DevBuf::new(&self.gpu, row * cp)?, DevBuf::new(&self.gpu, row * cp)?, cp))
         }).collect::<Result<Vec<_>>>()?;
-        Ok(Some(DsState { caches, frnn: DevBuf::new(&self.gpu, MAXV * g.n_embd * 4)?, frnn_all: false }))
+        let pend = if draft_lazy() { Some(DevBuf::new(&self.gpu, PEND_ROWS * FEATS * g.n_embd * 4)?) } else { None };
+        Ok(Some(DsState { caches, frnn: DevBuf::new(&self.gpu, MAXV * g.n_embd * 4)?, m: Mutex::new(DsMut { pend, ..Default::default() }) }))
+    }
+
+    /// A session's waiting features dropped (a new conversation in it)
+    pub(super) fn ds_forget(&self, st: &mut DsState) {
+        st.m.get_mut().unwrap().n = 0;
+    }
+
+    /// The features waiting in a session fed into its drafter caches (those still committed at s.pos), f_rnn from the
+    /// last of them
+    pub(super) fn ds_settle(&self, s: &Session) -> Result<()> {
+        let (Some(d), Some(st)) = (&self.ds, s.ds.as_ref()) else { return Ok(()) };
+        let mut m = st.m.lock().unwrap();
+        m.trim(s.pos);
+        self.ds_flush(d, st, &mut m)
+    }
+
+    fn ds_flush(&self, d: &DSpark, st: &DsState, m: &mut DsMut) -> Result<()> {
+        if m.n == 0 {
+            return Ok(());
+        }
+        let Some(pend) = &m.pend else { return Ok(()) };
+        let fr = FEATS * self.g.n_embd * 4;
+        // a decode pass's width at a time (MAXV rows: the products the decode path takes, bit for bit a pass's own)
+        let mut i = 0;
+        while i < m.n {
+            let r = (m.n - i).min(MAXV);
+            self.ds_feed(d, st, &pend.view(i * fr, r * fr)?, r, m.p0 + i)?;
+            i += r;
+        }
+        self.ds_frnn(d, st, &pend.view((m.n - 1) * fr, fr)?, 1)?;
+        m.frnn_all = false;
+        m.n = 0;
+        Ok(())
+    }
+
+    /// f_rnn [n, c] from n rows of features: the fuse's last row, normed
+    fn ds_frnn(&self, d: &DSpark, st: &DsState, fv: &DevBuf, n: usize) -> Result<()> {
+        let dk = &self.silo.ok_or_else(|| e("drafts need the silo"))?.draft;
+        let c = self.g.n_embd;
+        // SAFETY: the rows' features -> f_rnn [n, c].
+        self.op("draft f_rnn", || unsafe {
+            (dk.feat_norm)(self.raw(), fv.fp(), FEATS as i64, d.alpha[d.layers.len()].fp(), d.frnn_norm.fp(), d.eps, st.frnn.fp(), std::ptr::null_mut(), n as i64, c as i64)
+        })
     }
 
     /// After a pass of t rows at p0 (its features in self.feats): each drafter layer's context k / v into its cache, and
-    /// f_rnn of the rows (decode passes: each; else the last)
+    /// f_rnn of the rows (decode passes: each; else the last). With `draft_lazy` a decode pass's features wait in the
+    /// session instead, fed by the next drafter pass (`ds_settle`) or once PEND_ROWS wait; a prompt pass feeds what
+    /// waits, then its own rows.
     pub(super) fn ds_inject(&self, s: &mut Session, t: usize, p0: usize) -> Result<()> {
-        let (Some(d), Some(st), Some(feats), Some(sl)) = (&self.ds, s.ds.as_mut(), &self.feats, self.silo) else { return Ok(()) };
+        let (Some(d), Some(st), Some(feats)) = (&self.ds, s.ds.as_mut(), &self.feats) else { return Ok(()) };
+        let fr = FEATS * self.g.n_embd * 4;
+        let mut m = std::mem::take(st.m.get_mut().unwrap());
+        m.trim(p0);
+        let r = (|| -> Result<bool> {
+            if t <= MAXV && m.pend.is_some() {
+                if m.n + t > PEND_ROWS {
+                    self.ds_flush(d, st, &mut m)?;
+                }
+                if m.n == 0 {
+                    m.p0 = p0;
+                }
+                let pend = m.pend.as_ref().ok_or_else(|| e("no waiting features"))?;
+                pend.copy_within(m.n * fr, feats, 0, t * fr)?;
+                m.n += t;
+                return Ok(false);
+            }
+            self.ds_flush(d, st, &mut m)?;
+            Ok(true)
+        })();
+        *st.m.get_mut().unwrap() = m;
+        if !r? {
+            return Ok(());
+        }
+        self.ds_feed(d, st, feats, t, p0)?;
+        // f_rnn: the rows' features by the fuse's last row, normed
+        let (from, n) = if t <= MAXV { (0, t) } else { (t - 1, 1) };
+        self.ds_frnn(d, st, &feats.view(from * fr, n * fr)?, n)?;
+        st.m.get_mut().unwrap().frnn_all = t <= MAXV;
+        Ok(())
+    }
+
+    /// Rows [p0, p0 + t) of each drafter layer's cache from features `feats` [t, FEATS, C]: the layer's context mix and
+    /// norm, its k (normed, rotated) and v
+    fn ds_feed(&self, d: &DSpark, st: &DsState, feats: &DevBuf, t: usize, p0: usize) -> Result<()> {
+        let sl = self.silo.ok_or_else(|| e("drafts need the silo"))?;
         let (g, dk) = (&self.g, &sl.draft);
         let c = g.n_embd;
-        let kd = d.heads_kv * g.head;
         let mark = self.arena.mark();
         for (i, (dl, (kc, vc, cp))) in d.layers.iter().zip(&st.caches).enumerate() {
             let ctx = self.f32(t * c)?;
@@ -387,17 +519,8 @@ impl Inkling2<'_> {
                 self.op("draft kv store", || (self.k.kv_store)(self.raw(), kx.fp(), vx.fp(), t as i64, d.heads_kv as i64, g.head as i64, *cp as i64, p0 as i64,
                                                                kc.ptr(), vc.ptr()))?;
             }
-            let _ = kd;
             self.arena.rewind(mark);
         }
-        // f_rnn: the rows' features by the fuse's last row, normed
-        let (from, n) = if t <= MAXV { (0, t) } else { (t - 1, 1) };
-        let fv = feats.view(from * FEATS * c * 4, n * FEATS * c * 4)?;
-        // SAFETY: the rows' features -> f_rnn [n, c].
-        self.op("draft f_rnn", || unsafe {
-            (dk.feat_norm)(self.raw(), fv.fp(), FEATS as i64, d.alpha[d.layers.len()].fp(), d.frnn_norm.fp(), d.eps, st.frnn.fp(), std::ptr::null_mut(), n as i64, c as i64)
-        })?;
-        st.frnn_all = t <= MAXV;
         Ok(())
     }
 
@@ -413,6 +536,8 @@ impl Inkling2<'_> {
         let (c, rows, p0) = (g.n_embd, nd + 1, s.pos);
         let (qd, kd) = (d.heads * g.head, d.heads_kv * g.head);
         self.arena.reset();
+        // the features still waiting into the caches first (f_rnn then from the last committed row)
+        self.ds_settle(s)?;
         // the block: the tail's normed embedding, then the mask's rows
         let x = self.f32(rows * c)?;
         let emb = self.embed(&[tail])?;
@@ -481,7 +606,8 @@ impl Inkling2<'_> {
         let pmin = draft_pmin();
         let stop = self.ab(4)?;
         stop.fill(0)?;
-        let fr = st.frnn.view(if st.frnn_all { last * c * 4 } else { 0 }, c * 4)?;
+        let all = st.m.lock().unwrap().frnn_all;
+        let fr = st.frnn.view(if all { last * c * 4 } else { 0 }, c * 4)?;
         for j in 0..nd {
             let tj = toks.view(j * 4, 4)?;
             let hj = hid.view(j * c * 4, c * 4)?;
@@ -512,5 +638,35 @@ impl Inkling2<'_> {
         // the drafts up to the first the drafter is not sure enough of (NS_INK2_DRAFT_PMIN: its probability)
         let sure = pb.chunks_exact(4).take_while(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) >= pmin).count();
         Ok(b.chunks_exact(4).skip(1).take(sure).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_backoff_skips_1_3_7_15_steps_after_b_empty_passes() {
+        let b = 2;
+        let skips: Vec<u32> = (0..=5).map(|n| backoff_steps(n, b)).collect();
+        assert_eq!(skips, vec![0, 0, 1, 3, 7, 15]);
+        // capped: the decoder keeps `empty` at b + 3
+        assert_eq!(backoff_steps(9, b), 15);
+        // 0: a drafter pass every step
+        assert!((0..10).all(|n| backoff_steps(n, 0) == 0));
+    }
+
+    #[test]
+    fn a_rollback_trims_the_waiting_features() {
+        let mut m = DsMut { p0: 100, n: 6, ..Default::default() };
+        // a verify pass of 6 rows at 100, 2 kept: the session is at 102
+        m.trim(102);
+        assert_eq!(m.n, 2);
+        // nothing past the session's position survives, nothing before p0 is invented
+        m.trim(90);
+        assert_eq!(m.n, 0);
+        let mut m = DsMut { p0: 10, n: 3, ..Default::default() };
+        m.trim(50);
+        assert_eq!(m.n, 3);
     }
 }
