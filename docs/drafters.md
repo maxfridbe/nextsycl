@@ -115,7 +115,7 @@ mid-answer leaves nothing behind for the next request.
 
 - The drafter is loaded only when its file role is present (the card's `draft`) and the engine's switch is set.
   Without the file, the model runs plain. Never fail the load for a missing drafter.
-- The engine's env options (listed by `nextsycl llm options`) carry the count and confidence: MiniMax uses
+- The engine's env options (its `EngineOption` list in `llm/<arch>/src/lib.rs`) carry the count and confidence: MiniMax uses
   `NS_MM31_DRAFT`, `NS_MM31_DRAFTS=6`, `NS_MM31_DRAFT_PMIN=0.8`. Each cut has its own switch (`NS_MM31_DRAFT_LAZY`,
   `_RING`, `_SCRATCH_MIB`; `NS_MG_DRAFT_Q8`, `NS_MG_DRAFT_FC_WHOLE`, `NS_MG_CHUNK`) so any one can be turned off to
   bisect a regression.
