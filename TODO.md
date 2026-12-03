@@ -23,6 +23,8 @@ stated on the post. Not started.
   - Looped-Qwen3.8-27B: done (docs/ports/looped-qwen38.md), exact, did not pay.
   - GLM-5.3-Flash: no adapter exists. It would mean training one (their recipe: an MLX trainer, ~300 steps on a rented H200, under
     $50 - not on the Arc cards), and glm5next decode is expert-swap bound (tg ~18), so extra layers cost the most there. Not worth it.
+  - MiniMax-M3.1-Flash: no adapter either (HF searched 2026-12-03); decode is expert-copy bound (tg 12-14, both cards), so it would cost
+    as on deepseek41, after training one. Not worth it.
   - `outerreaches/inkling-2-mini-looped-fok-sidecars` (MIT): not recurrent depth - small GGUF "skill cartridges" and a coda adapter
     for Inkling-2-Mini (already a looped model); a different idea, unread.
 - [ ] Bound the prize first: deepseek41 with layers 24-35 run twice, no adapter (timing and expert misses only); guess tg -25..40%
