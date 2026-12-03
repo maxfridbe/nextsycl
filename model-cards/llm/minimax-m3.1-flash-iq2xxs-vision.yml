@@ -1,0 +1,33 @@
+# MiniMax-M3.1-Flash UD-IQ2_XXS with its vision tower (text and pictures; both GPUs) - the IQ2_XXS card's model files plus the mmproj
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: minimax-m3.1-flash-iq2xxs-vision
+kind: llm
+arch: minimax-m3
+license: minimax-community
+commercial: true
+license_note: 'MiniMax Community License (M3.1-Flash; unsloth''s GGUF inherits it): commercial use shows "Built with MiniMax M3.1-Flash" and sends MiniMax a one-time notice (api@minimax.io), or needs its written authorization above US$20 million yearly revenue; its prohibited uses include any military purpose.'
+base_model: MiniMax-M3.1-Flash      # image.describe: the language model it is (image.describers)
+title: MiniMax-M3.1-Flash UD-IQ2_XXS with vision (both GPUs)
+summary: 'The minimax-m3.1-flash-iq2xxs card (Unsloth''s dynamic 2-bit MiniMax-M3.1-Flash, perplexity 8 to 11% below IQ1_M) plus the same vision tower as minimax-m3.1-flash-iq1m-vision, so it reads pictures and serves image.describe. The tower''s 1.6 GiB is pinned in place of the same amount of pinned experts, so memory is as the text card''s and text should run near its tg 11.5 / 10.9 / 10.2 tok/s at 2K / 8K / 31K, about a fifth slower than the IQ1_M vision card (this pairing is not measured on its own); under the MiniMax Community License.'
+about: 'minimax-m3.1-flash-iq2xxs (unsloth''s dynamic 2-bit quant of MiniMax-M3.1-Flash, 135 GB, the experts that do not fit the cards read from the SSD) with the vision tower of minimax-m3.1-flash-iq1m-vision: Unsloth''s mmproj (BF16, 1.7 GB), its matrices pinned in host memory at load (1.6 GiB, taken from the pinned experts'' budget: 38.4 GiB against 40) and run in the B70''s prompt arena, no VRAM of its own; an image.describe describer for MiniMax; license minimax-community, read it before serving'
+gpus: all
+vram_gib: 30.5
+ram_gib: 46
+ram_cache_gib: 12.7
+streams: true
+ctx: '32768'
+tools: true
+tasks: true
+env:
+  NS_MM31_PIN_GIB: '38.4'       # the IQ2_XXS card's 40 GiB less the tower's 1.6 GiB pinned below (as minimax-m3.1-flash-iq1m-vision)
+  NS_MM31_VISION: '{vision}'    # pictures: the tower's file
+  NS_MM31_VISION_PIN: '1'       # its matrices pinned at load: a picture copies them over PCIe instead of reading 1.7 GB
+files:
+  model: minimax-m3.1-flash-ud-iq2xxs-1     # the IQ2_XXS card's files (minimax-m3.1-flash-iq2xxs.yml), by their keys
+  shard-2: minimax-m3.1-flash-ud-iq2xxs-2
+  shard-3: minimax-m3.1-flash-ud-iq2xxs-3
+  shard-4: minimax-m3.1-flash-ud-iq2xxs-4
+  vision: minimax-m3.1-flash-mmproj-bf16    # the tower (minimax-m3.1-flash-iq1m-vision.yml defines the file)
+# its expert profile (~/.cache/nextsycl/prompts/expert-profile-<id>.txt): seeded from
+# reference/minimaxm3/expert-profile-minimax-m3.1-flash-iq1m-vision.txt (the same model's routing, made on IQ1_M)
+guide: guides/chat.md
