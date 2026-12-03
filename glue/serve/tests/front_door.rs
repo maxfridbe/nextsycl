@@ -62,6 +62,11 @@ impl Store for Mem {
     fn card_files(&self, id: &str) -> Vec<(String, u64)> {
         self.cards.iter().find(|c| c["id"] == id).map(|c| vec![(format!("{id}/model.gguf"), c["bytes"].as_u64().unwrap_or(1 << 30))]).unwrap_or_default()
     }
+    /// the cards named old-*: their files recorded as moved to another machine's disk (the program's rule stands in)
+    fn archived(&self, files: &[String]) -> Option<Value> {
+        (!files.is_empty() && files.iter().all(|f| f.starts_with("old-")))
+            .then(|| json!({"path": files[0].split('/').next(), "where": "brainiac HDD /archive", "date": "2026-12-03", "note": null}))
+    }
 }
 
 fn entry(id: &str, kind: &str, does: &[&str], enabled: bool) -> Value {
@@ -310,6 +315,25 @@ fn a_model_a_card_offers_and_is_not_downloaded_says_so() {
     // no download under way to cancel
     let e = err(&a, "system.models.pull.cancel", json!({"model": "ghost-image"}));
     assert_eq!(e["status"], 409, "{e}");
+}
+
+/// A card whose files went to another machine's disk (nextsycl models archive) is listed archived - where and when -,
+/// and a request for it is refused, never downloaded again on its own
+#[test]
+fn an_archived_model_says_where_its_files_went() {
+    let a = door("archived", vec![entry("chat", "llm", &[], true)], vec![card("old-image", "image", &[], 8), card("ghost-image", "image", &[], 8)]);
+    let all = ok(&a, "system.models", json!({}));
+    let row = |id: &str| all["models"].as_array().into_iter().flatten().find(|m| m["id"] == id).cloned().unwrap_or_else(|| panic!("{id} not listed: {all}"));
+    let old = row("old-image");
+    assert_eq!((old["downloaded"].clone(), old["archived"]["where"].clone(), old["archived"]["date"].clone()),
+               (json!(false), json!("brainiac HDD /archive"), json!("2026-12-03")), "{old}");
+    assert!(row("ghost-image")["archived"].is_null(), "a card not archived says null");
+    assert!(row("chat").get("archived").is_none_or(Value::is_null), "a registered model is never archived");
+    let st = ok(&a, "system.state", json!({}));
+    assert!(st["available"].as_array().is_some_and(|v| v.iter().any(|m| m["id"] == "old-image" && m["archived"]["where"] == "brainiac HDD /archive")), "{st}");
+    let e = err(&a, "image.generate", json!({"model": "old-image", "prompt": "x"}));
+    assert_eq!((e["status"].clone(), e["code"].clone()), (json!(409), json!("model_not_downloaded")), "{e}");
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("archived") && m.contains("brainiac HDD /archive")), "{e}");
 }
 
 #[test]

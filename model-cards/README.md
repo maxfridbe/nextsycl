@@ -6,7 +6,9 @@ cards, `nextsycl models pull <id>` downloads a card's files, checks them and reg
 settings, and `nextsycl models refresh <id>` brings an installed model's entry up to its changed card without touching
 its files (docs/registry.md: A changed model card); the front door's `describePromptGuideMD` answers with the card's guide. A release carries this folder
 beside the program; `NS_MODEL_CARDS` names another one. A new model is a new card: no code changes unless its
-architecture is new (an engine: CONTRIBUTING.md).
+architecture is new (an engine: CONTRIBUTING.md). A card whose model is out of service, its files moved to another
+machine's disk, stays in the catalog and shows as **archived** (`nextsycl models archive`: docs/registry.md, Archived
+models).
 
 ```yaml
 # Qwen3.8-27B UD-Q4_K_M (4-bit; the B70, 128K + 32K)

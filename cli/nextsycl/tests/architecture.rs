@@ -1050,3 +1050,23 @@ fn every_models_runs_are_recorded() {
     assert!(page.contains("if (!m.stats_runs) return null;") && page.contains("\"system.stats\""), "the page's graph icon: only with runs, from system.stats");
     assert!(std::fs::read_to_string(root().join("wfe/home/src/components/App.tsx")).unwrap().contains("StatsIcon(m)"), "every model row has its graph icon");
 }
+
+/// Archived models (docs/registry.md): the rule lives once, in nextsycl-models' archive.rs (its unit tests: a registered
+/// card is never archived, partly archived is not archived); the front door asks the program through `Store::archived`
+/// and carries the record on a not-downloaded row; the page shows the tag with where and when, and never downloads an
+/// archived model without asking
+#[test]
+fn an_archived_model_is_shown_where_its_files_went() {
+    let read = |p: &str| std::fs::read_to_string(root().join(p)).unwrap();
+    let rule = read("glue/models/src/archive.rs");
+    for t in ["fn a_card_is_archived_only_unregistered_and_with_every_file_recorded", "fn archive_records_a_cards_folders_refuses_one_in_service_and_unarchive_removes_it"] {
+        assert!(rule.contains(t), "archive.rs lost its test {t}");
+    }
+    assert!(read("cli/nextsycl/src/host.rs").contains("nextsycl_models::archive::state(false, files, &records)"), "the front door's archived state is the program's rule");
+    let pulls = read("glue/serve/src/home/pulls.rs");
+    assert!(pulls.contains("\"archived\": archived") && pulls.contains("if !nd[\"archived\"].is_null()"), "a not-downloaded row carries archived, and an archived model is not pulled on its own");
+    assert!(read("glue/serve/src/home/spec.rs").contains("\"archived\": {\"type\": [\"object\", \"null\"]"), "system.models documents archived");
+    let page = read("wfe/home/src/components/App.tsx");
+    assert!(page.contains("\"archived\"") && page.contains("archivedText(arch)") && page.contains("window.confirm(`${a.id} is archived"), "the page's archived tag, where and when, and its asking download");
+    assert!(read("docs/environment.md").contains("| `NS_ARCHIVE` |") && read("docs/registry.md").contains("## Archived models"), "documented");
+}

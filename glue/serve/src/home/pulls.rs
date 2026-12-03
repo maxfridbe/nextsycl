@@ -316,9 +316,12 @@ impl Home {
         // a video model loads stage by stage (its text encoder, then the denoiser...): its largest file is what a card holds
         let held = if card["kind"] == "video" { files.iter().map(|f| f.1).max().unwrap_or(bytes) } else { bytes };
         let (runs_here, why_not) = self.runs_here(&card, held);
+        // no longer in service, its files moved to another machine's disk (`nextsycl models archive`): where and when
+        let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+        let archived = self.o.cfg.archived(&names).unwrap_or(Value::Null);
         Some(json!({"id": id, "kind": card["kind"], "title": card["title"], "summary": card["summary"], "about": card["about"], "trained_resolution": card["trained_resolution"], "gpus": card["gpus"], "bytes": bytes,
                     "downloaded": false, "drive": drive, "folder": folder, "fits": fits, "free": free, "pull": pull,
-                    "runs_here": runs_here, "why_not": why_not}))
+                    "runs_here": runs_here, "why_not": why_not, "archived": archived}))
     }
 
     /// Whether a card's model can run on this box's cards: what it needs on each card (its `vram_gib`, else its files:
@@ -428,6 +431,13 @@ impl Home {
         let Some(nd) = self.not_downloaded(id) else { return Ok(()) };
         let bytes = nd["bytes"].as_u64().unwrap_or(0);
         let fits = nd["fits"] == true;
+        // archived (its files on another machine's disk): never fetched again on its own, even with NS_AUTO_PULL
+        if !nd["archived"].is_null() {
+            let a = &nd["archived"];
+            let since = a["date"].as_str().map(|d| format!(", since {d}")).unwrap_or_default();
+            return Err((409, tag(id, bytes, fits, &format!("{id} is archived (no longer in service; its files are on {}{since}): copy them back and register it, or system.models.pull {{\"model\": \"{id}\"}} downloads it again ({})",
+                                                         a["where"].as_str().unwrap_or("another machine"), size(bytes)))));
+        }
         if !self.auto_pull() {
             let room = if fits { String::new() } else { format!("; {} lacks the room", nd["drive"].as_str().unwrap_or("its drive")) };
             return Err((409, tag(id, bytes, fits, &format!("{id} is not downloaded ({}{room}): system.models.pull {{\"model\": \"{id}\"}} fetches it, or turn on NS_AUTO_PULL",

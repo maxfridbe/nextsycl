@@ -122,7 +122,7 @@ export interface State {
   maintenance: Maintenance | null;
   /** the drives the models are on, each model's place on them, the move under way (system.drives) */
   drives?: Drives;
-  /** the models a card offers that are not downloaded (system.models' downloaded: false) */
+  /** the models a card offers that are not downloaded (system.models' downloaded: false), the archived ones among them */
   available: Available[];
   /** the downloads under way and the last ones, newest first (system.models.pulls) */
   pulls: Pull[];
@@ -138,7 +138,12 @@ export interface Available {
   /** whether this box's cards can run it (its memory against theirs), and why not */
   runs_here?: boolean; why_not?: string | null;
   trained_resolution?: Trained | null;
+  /** no longer in service: its files were moved off this box (`nextsycl models archive`) - where, when; null: not archived */
+  archived?: Archived | null;
 }
+
+/** An archived model's record: the folder (or file) recorded, where its files went, the day (YYYY-MM-DD), a note */
+export interface Archived { path: string; where: string; date: string; note?: string | null }
 
 export interface Pull {
   model: string; kind: string; title: string; drive: string; folder: string;

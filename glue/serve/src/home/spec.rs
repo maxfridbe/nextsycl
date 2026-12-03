@@ -192,6 +192,8 @@ const MODEL_STATE: &str = r#"{"type": "object", "properties": {"id": {"type": "s
   "bytes": {"type": "integer", "description": "not downloaded: its files' bytes"}, "fits": {"type": "boolean", "description": "not downloaded: the folder it would go to has the room"},
   "drive": {"type": "string"}, "folder": {"type": "string"}, "free": {"type": "integer"},
   "pull": {"description": "not downloaded: its download under way (as system.models.pulls lists it), else null"},
+  "archived": {"type": ["object", "null"], "description": "not downloaded: a model no longer in service whose files were moved off this box (nextsycl models archive): path (the folder or file recorded), where they went, date (YYYY-MM-DD), note; a request for it is refused model_not_downloaded even with NS_AUTO_PULL (system.models.pull still downloads it again). null: not archived",
+    "properties": {"path": {"type": "string"}, "where": {"type": "string"}, "date": {"type": "string"}, "note": {"type": ["string", "null"]}}},
   "vouch_mb": {"type": "object", "additionalProperties": {"type": "integer"}, "description": "VRAM it is counted for, by card"},
   "spans": {"type": "boolean", "description": "one copy over several cards: a chat model spread over every card (its model card: gpus all), or an image, audio or 3D model whose one copy spans its cards (its model card: spans) - its cards are not a choice"},
   "lockstep": {"type": "boolean", "description": "a live conversation in lockstep over /v1/realtime (capability realtime): every frame of audio in answered by a frame out (Haru-4B, 133 ms); its model card: speech lockstep"},

@@ -19,6 +19,9 @@
 //!                                           an installed entry's card fields made again from its card (refresh.rs)
 //!   nextsycl models remove <id> [--files]      (--files: the model's GGUF shards are deleted too)
 //!   nextsycl models enable <id> | disable <id>
+//!   nextsycl models archive [<card-id | folder>... --where TEXT [--note TEXT] [--force]]   a model's files recorded as
+//!                                           moved off this machine (archive.rs; it moves nothing)
+//!   nextsycl models unarchive <card-id | folder>...
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -149,7 +152,7 @@ pub fn cmd(cfg: &Config, raw: &[String], describe: Describe) -> Result<(), Strin
     let flag = |k: &str| raw.iter().any(|a| a == k);
     let pos: Vec<&String> = {
         // the positional arguments: those that are not an option or an option's value
-        let with_value = ["--title", "--gpu", "--ctx", "--set", "--dir", "--from", "--kind", "--keep", "--reset"];
+        let with_value = ["--title", "--gpu", "--ctx", "--set", "--dir", "--from", "--kind", "--keep", "--reset", "--where", "--note"];
         let mut v = Vec::new();
         let mut i = 1;
         while i < raw.len() {
@@ -287,7 +290,12 @@ pub fn cmd(cfg: &Config, raw: &[String], describe: Describe) -> Result<(), Strin
             println!("{id}: {c}d");
             Ok(())
         }
-        Some(other) => Err(format!("nextsycl models {other}: list | add | search | pull | refresh | download | remove | enable | disable")),
+        // a model no longer in service whose files went to another machine's disk: recorded, nothing moved (archive.rs)
+        Some("archive" | "unarchive") => {
+            let pos: Vec<String> = pos.iter().map(|s| s.to_string()).collect();
+            crate::archive::cmd(cfg, &models, raw, &pos)
+        }
+        Some(other) => Err(format!("nextsycl models {other}: list | add | search | pull | refresh | download | remove | enable | disable | archive | unarchive")),
     }
 }
 

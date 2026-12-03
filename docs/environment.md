@@ -71,6 +71,7 @@ Where the program, its libraries, its models and its sockets are.
 |---|---|---|---|
 | `NS_MODEL_CARDS` | dist/model-cards, else dist/../model-cards | the model cards' directory (`<kind>/<id>.yml`): what `models search` and `pull` offer, the prompt guides | cli (models search, pull), serve |
 | `NS_REGISTRY` | ~/.config/nextsycl/models.json | the model registry (`nextsycl models`) | cli, serve, switch, studio, llm, image, audio, video |
+| `NS_ARCHIVE` | archive.json beside `NS_REGISTRY` | the archived models' record: files moved off this box (`nextsycl models archive`; docs/registry.md, Archived models) - an archived card shows as such on the page and in `models search` | cli (models), serve |
 | `NS_STUDIO_MODES` | none (no sync) | the H3 studio's llm-modes file: each registry change rewrites its nextsycl modes (one a model) | cli (models), serve |
 
 ## llm engines

@@ -189,6 +189,8 @@ fn gib(b: u64) -> f64 {
 pub fn search(cfg: &Config, installed: &[Value], text: Option<&str>, kind: Option<&str>) -> Result<(), String> {
     let cat = Catalog::load(cfg)?;
     let want = text.map(str::to_lowercase);
+    // the models whose files went to another machine's disk (archive.rs): "archived", not "-"
+    let records = crate::archive::load(&crate::archive::file(cfg))?;
     println!("{:<44} {:<6} {:>8}  {:<6} {:<10} {:<18} TITLE", "ID", "KIND", "SIZE", "GPUS", "INSTALLED", "SILO");
     for m in &cat.models {
         let id = s(m, "id");
@@ -201,7 +203,13 @@ pub fn search(cfg: &Config, installed: &[Value], text: Option<&str>, kind: Optio
                 continue;
             }
         }
-        let have = if installed.iter().any(|x| x["id"] == id.as_str()) { "yes" } else { "-" };
+        let have = if installed.iter().any(|x| x["id"] == id.as_str()) {
+            "yes"
+        } else if crate::archive::card_state(&cat, installed, &records, &id).is_some() {
+            "archived"
+        } else {
+            "-"
+        };
         println!("{:<44} {:<6} {:>7.1}G  {:<6} {:<10} {:<18} {}", id, s(m, "kind"), gib(cat.bytes(m)), s(m, "gpus"), have, silo_of(cfg, m), s(m, "title"));
     }
     Ok(())
@@ -761,6 +769,11 @@ pub fn pull(cfg: &Config, installed: &[Value], ids: &[String], raw: &[String]) -
             continue;
         }
         println!("{id}: {} ({:.1} GiB) into {}", s(m, "title"), gib(cat.bytes(m)), root.display());
+        // archived (archive.rs): its files are on another machine's disk - copied back, --from DIR links them instead
+        if let Some(a) = crate::archive::load(&crate::archive::file(cfg)).ok().and_then(|r| crate::archive::card_state(&cat, installed, &r, id)) {
+            println!("  note: archived {} on {} - copied back, `--from DIR` uses those files (nextsycl models unarchive {id} clears the record)",
+                     a["date"].as_str().unwrap_or(""), a["where"].as_str().unwrap_or("another machine"));
+        }
         let mut paths = BTreeMap::new();
         for (role, key, f) in cat.files_of(m) {
             paths.insert(role.to_string(), fetch(&cat, &root, key, f, &from, verify)?);

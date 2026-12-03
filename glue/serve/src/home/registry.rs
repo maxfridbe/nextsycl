@@ -31,6 +31,12 @@ pub trait Store: Send + Sync {
     fn card_files(&self, _id: &str) -> Vec<(String, u64)> {
         Vec::new()
     }
+    /// A card that is not registered, whose files (as `card_files` names them) are recorded as moved off this machine
+    /// (nextsycl-models' archive.rs: `nextsycl models archive`): its record {path, where, date, note}; None when some
+    /// file is not recorded (the program keeps the rule; the glue only shows it)
+    fn archived(&self, _files: &[String]) -> Option<Value> {
+        None
+    }
 }
 
 impl<T: Store + ?Sized> Store for Box<T> {
@@ -60,6 +66,9 @@ impl<T: Store + ?Sized> Store for Box<T> {
     }
     fn card_files(&self, id: &str) -> Vec<(String, u64)> {
         (**self).card_files(id)
+    }
+    fn archived(&self, files: &[String]) -> Option<Value> {
+        (**self).archived(files)
     }
 }
 
