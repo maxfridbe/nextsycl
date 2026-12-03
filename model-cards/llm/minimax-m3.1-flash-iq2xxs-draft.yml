@@ -33,8 +33,12 @@ local:
   draft:
     # the same file as minimax-m3.1-flash-iq1m-draft's: 1,189,720,640 bytes, sha256 30c8013ec8484bf6e1607dd8cd3be84715d7c2844523e8fc14e3c36cec843221
     path: minimax-m3.1-flash-dspark/dspark-MiniMax-M3.1-Flash-Q4_K.gguf
-    about: 'the DSpark drafter as q4_K (fc, k and v q5_K), 1.2 GB: `nextsycl llm requant-draft <models>/minimax-m3.1-flash-dspark/dspark-MiniMax-M3.1-Flash-Q8_0.gguf
-      <models>/minimax-m3.1-flash-dspark/dspark-MiniMax-M3.1-Flash-Q4_K.gguf --type q4_k` (no GPU, ~20 s), then `nextsycl models refresh <id>`. Without it the
-      model runs without drafts.'
+    about: 'the DSpark drafter as q4_K (fc, k and v q5_K), 1.2 GB, made by `nextsycl llm requant-draft` from the 2 GB Q8_0 file (no GPU, ~20 s):
+      `models pull` and `models refresh` make it (make below). Without it the model runs without drafts.'
+    make:                   # deterministic: the same bytes on every machine
+      from: draft-source
+      run: [llm, requant-draft, '{from}', '{out}', --type, q4_k]
+      size: 1189720640
+      sha256: 30c8013ec8484bf6e1607dd8cd3be84715d7c2844523e8fc14e3c36cec843221
 # its expert profile: the IQ2_XXS card's (the seed profile; the same model's routing)
 guide: guides/chat.md

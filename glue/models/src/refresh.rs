@@ -323,6 +323,23 @@ pub fn cmd(cfg: &Config, path: &Path, models: &mut [Value], ids: &[String], raw:
             println!("{id}: no model card ({card_id}): left as it is");
             continue;
         };
+        // its made-locally parts the card says how to make and that are not there yet: made now (beside their source)
+        if !dry {
+            let have: BTreeMap<String, PathBuf> = cur["files"].as_object().into_iter().flatten().filter_map(|(r, p)| Some((r.clone(), PathBuf::from(p.as_str()?)))).collect();
+            for (role, part) in card["local"].as_object().into_iter().flatten() {
+                let placed = part["path"].as_str().and_then(|rel| catalog::local_at(rel, &roots));
+                if placed.is_none() && part.get("make").is_some() {
+                    match roots.first() {
+                        Some(root) => match catalog::make_local(card, role, &have, &roots, root) {
+                            Ok(Some(p)) => println!("{id}: {role} made: {p}"),
+                            Ok(None) => println!("{id}: {role}: its source is not here - {}", catalog::local_about(part)),
+                            Err(e) => println!("{id}: {role} not made: {e}"),
+                        },
+                        None => println!("{id}: {role}: set NS_MODELS to make it"),
+                    }
+                }
+            }
+        }
         let (new, changes, notes) = refresh_entry_in(&cat, card, cur, &cards, &keep, &reset, &roots);
         let applied = changes.iter().filter(|c| !c.kept).count();
         if new == *cur {

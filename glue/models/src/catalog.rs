@@ -681,6 +681,56 @@ pub(crate) fn local_at(rel: &str, roots: &[PathBuf]) -> Option<String> {
     roots.iter().map(|r| r.join(rel)).find(|p| !rel.is_empty() && p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
 
+/// How to make a made-locally part the card says how to make (`local: {role: {path, make: {from, run, size, sha256}}}`):
+/// the source file (`from`, a file role of the card, where `have` has it), the command of this program (`run`, its
+/// `{from}` and `{out}` filled in; `{out}` is a `.making` file renamed when it checks out) and where it goes - the card
+/// path under the models folder that holds the source (else `root`). None: the card says no way, or the source is missing
+pub(crate) fn make_plan(m: &Value, role: &str, have: &BTreeMap<String, PathBuf>, roots: &[PathBuf], root: &Path) -> Option<(Vec<String>, PathBuf)> {
+    let part = &m["local"][role];
+    let (rel, make) = (part["path"].as_str()?, part.get("make")?);
+    let from = have.get(make["from"].as_str()?)?;
+    let base = roots.iter().find(|r| from.starts_with(r) || real(from).starts_with(r)).map_or(root, |r| r.as_path());
+    let out = base.join(rel);
+    let tmp = out.with_extension("making");
+    let args = make["run"].as_array()?.iter().map(|a| {
+        a.as_str().unwrap_or("").replace("{from}", &from.to_string_lossy()).replace("{out}", &tmp.to_string_lossy())
+    }).collect();
+    Some((args, out))
+}
+
+/// A made-locally part made (`make_plan`) by this program and checked against the card's size and SHA-256. Ok(None):
+/// the card says no way to make it or its source is not here
+pub(crate) fn make_local(m: &Value, role: &str, have: &BTreeMap<String, PathBuf>, roots: &[PathBuf], root: &Path) -> Result<Option<String>, String> {
+    let Some((args, out)) = make_plan(m, role, have, roots, root) else { return Ok(None) };
+    let make = &m["local"][role]["make"];
+    let tmp = out.with_extension("making");
+    if let Some(d) = out.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+    println!("  {role}: making {} (nextsycl {})", out.display(), args.join(" "));
+    let st = Command::new(&exe).args(&args).status().map_err(|e| format!("{}: {e}", exe.display()))?;
+    let checked = (|| {
+        if !st.success() {
+            return Err(format!("{role}: `nextsycl {}` failed ({st})", args.join(" ")));
+        }
+        let len = std::fs::metadata(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?.len();
+        if make["size"].as_u64().is_some_and(|n| n != len) {
+            return Err(format!("{role}: made {len} bytes, the card says {}", make["size"]));
+        }
+        let h = sha256_of(&tmp)?;
+        if make["sha256"].as_str().is_some_and(|x| x != h) {
+            return Err(format!("{role}: made sha256 {h}, the card says {}", s(make, "sha256")));
+        }
+        std::fs::rename(&tmp, &out).map_err(|e| format!("{}: {e}", out.display()))
+    })();
+    if let Err(e) = checked {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(Some(out.to_string_lossy().into_owned()))
+}
+
 /// What a made-locally part is (its `about`; a plain string is that)
 pub(crate) fn local_about(v: &Value) -> &str {
     v.as_str().or_else(|| v["about"].as_str()).unwrap_or("")
@@ -733,7 +783,11 @@ pub fn pull(cfg: &Config, installed: &[Value], ids: &[String], raw: &[String]) -
         let mut roots = vec![root.clone()];
         roots.extend(crate::refresh::model_roots(cfg).into_iter().filter(|r| *r != root));
         for (role, about) in m["local"].as_object().into_iter().flatten() {
-            match find_local(cfg, installed, m, role, &roots) {
+            let found = match find_local(cfg, installed, m, role, &roots) {
+                Some(p) => Some(p),
+                None => make_local(m, role, &paths, &roots, &root)?,
+            };
+            match found {
                 Some(p) => {
                     println!("  {role}: {p}");
                     local.insert(role.clone(), p);
@@ -788,6 +842,16 @@ mod tests {
             if let Some(v) = m["silo"]["variant"].as_str().filter(|v| *v != "none") {
                 let n = m["silo"]["name"].as_str().map_or_else(|| s(m, "arch"), str::to_string);
                 assert!(cat.dir.join(format!("../kernels/{}/{n}/silo/variants/{v}/variant.yml", s(m, "kind"))).is_file(), "{id}: no silo variant {n}/{v}");
+            }
+            // a local part made by a command: from one of its files, by a command of this program, to a known size and SHA-256
+            for (role, part) in m["local"].as_object().into_iter().flatten() {
+                if let Some(mk) = part.get("make") {
+                    let from = s(mk, "from");
+                    assert!(m["files"].get(&from).is_some() || m["optional_files"].get(&from).is_some(), "{id}: local.{role}.make.from {from}");
+                    let run: Vec<&str> = mk["run"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    assert!(run.len() >= 2 && run.contains(&"{from}") && run.contains(&"{out}"), "{id}: local.{role}.make.run");
+                    assert!(mk["size"].as_u64().unwrap_or(0) > 0 && s(mk, "sha256").len() == 64 && part["path"].as_str().is_some(), "{id}: local.{role}.make");
+                }
             }
             // every {role} in a setting is a file or a local part of the model
             for v in m["env"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()) {
@@ -980,6 +1044,24 @@ mod tests {
         assert_eq!(local_about(&m["local"]["draft"]), "made by a command");
         assert_eq!(local_about(&json!("plain words")), "plain words");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A local part the card says how to make is made beside its source (the models folder holding it), from that
+    /// source, into a `.making` file; no source, no plan
+    #[test]
+    fn a_local_part_is_made_beside_its_source() {
+        let m = json!({"id": "x", "files": {"draft-source": "k"},
+                       "local": {"draft": {"path": "dspark/q4.gguf", "about": "a",
+                                           "make": {"from": "draft-source", "run": ["llm", "requant-draft", "{from}", "{out}", "--type", "q4_k"],
+                                                    "size": 1, "sha256": "0".repeat(64)}}}});
+        let roots = vec![PathBuf::from("/m/a"), PathBuf::from("/m/b")];
+        let have = BTreeMap::from([("draft-source".to_string(), PathBuf::from("/m/b/dspark/q8.gguf"))]);
+        let (args, out) = make_plan(&m, "draft", &have, &roots, Path::new("/m/a")).unwrap();
+        assert_eq!(out, PathBuf::from("/m/b/dspark/q4.gguf"));
+        assert_eq!(args, ["llm", "requant-draft", "/m/b/dspark/q8.gguf", "/m/b/dspark/q4.making", "--type", "q4_k"]);
+        assert!(make_plan(&m, "draft", &BTreeMap::new(), &roots, Path::new("/m/a")).is_none(), "made without its source");
+        let plain = json!({"local": {"draft": {"path": "dspark/q4.gguf", "about": "a"}}});
+        assert!(make_plan(&plain, "draft", &have, &roots, Path::new("/m/a")).is_none(), "a part with no make made");
     }
 
     /// A copy under --from with the file's name and size but other content (a fine-tune's base model) is not linked,
