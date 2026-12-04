@@ -140,7 +140,9 @@ Examples from today:
   left to play. That saves 7–9% on long streamed text, with identical samples.
   - Watch the short cases: with an in-context recording prefix, a short sentence got ~5% slower.
   - Choose the schedule per mode, and measure every mode (custom, design, x-vector clone, in-context clone) before
-    and after.
+    and after. The fix: an in-context clone keeps the codec's own early hand-outs (8 and 25 frames), then switches to
+    the new schedule, and the low-buffer rule waits for at least 4 pending frames. After that no mode was slower;
+    design long text went 6.25 → 5.49 s on the B70.
 - **A faster host resampler** (phase-table windowed sinc) took FireRedTTS3's prompt from 0.5–0.6 to 0.4 s.
 
 ### 3.6 Small networks belong on the card too (speaker encoders)
@@ -194,7 +196,7 @@ B70 unless stated. "Real time" is seconds of speech per second of compute.
 | AuK, 7.9 s sentence (warm) | 4.0 s | 2.1 s (int8 1.9 s) | grouped conv rewrite ×2, in-place attention, fused element-wise ops, recording cache, warmed VAE windows |
 | AuK, 7.9 s sentence (cold) | 6.8 s | 2.5 s | the same, plus warm-up at load |
 | AuK, 45 s text | 16.8 s | 7.4 s | the same |
-| Qwen3-TTS, 36 s text streamed | 6.72 s | 6.20 s | hand-out schedule, padded/warmed prefill |
+| Qwen3-TTS, long text streamed (custom / design / x-vector / in-context) | 6.72 / 6.25 / 4.72 / 4.65 s | 6.20 / 5.49 / 4.39 / 4.33 s | hand-out schedule (per mode), padded/warmed prefill; no mode slower, short sentences equal or faster |
 | Speaker encoders, 15 s clip | CAM++ 0.39 s, ECAPA 137 ms | 0.027 s, 31 ms | shared GPU crate |
 | Libra voice fit, 15 s | 64–78 s (CPU) | 5.5 s | backward pass on the card |
 
