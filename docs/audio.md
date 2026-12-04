@@ -584,7 +584,8 @@ nextsycl audio check <reference dump dir> --model ming3-tts [--stages text,promp
 
 Options: `task` (tts, design, freeform, ip, basic, emotion, dialect), `emotion`, `speed` / `pitch` / `volume`, `dialect`,
 `split`, `trim` (env `NS_MING3_*`, docs/environment.md). Inline sounds `[Laughter] [Sigh] [Breathing] ...`. A clone
-without the transcript is refused. Flow steps (10) and guidance (2.0) are the card's settings (`defaults.steps` / `defaults.cfg`; the speech page's Advanced section shows them for engines with a flow stage; a request's `steps` / `cfg` win): more steps are slower and no better ([study](ports/ming3-tts.md#flow-steps-and-guidance-study-2026-12-04)). Details, parity and clone scores: [ports/ming3-tts.md](ports/ming3-tts.md).
+without the transcript is refused. Flow steps (10) and guidance (2.0) are the card's settings (`defaults.steps` / `defaults.cfg`; the speech page's Advanced section shows them for engines with a flow stage; a request's `steps` / `cfg` win): more steps are slower and no better ([study](ports/ming3-tts.md#flow-steps-and-guidance-study-2026-12-04)). Opt-in speed: `NS_MG3_XMX=1` (matrix engines, half activations) B70 110 / B65 87 frames/s, and the `ming3-tts-int8` card (flow weights in int8) 132 / 103 (32 s text, tg; default 88 / 58), clone likeness within 0.005 of the default.
+Details, parity and clone scores: [ports/ming3-tts.md](ports/ming3-tts.md).
 
 - **Speed** (B70, 2026-12-04, with the model's silo): 88 latent frames/s (tg; 12.5 is real time, 7.0x), B65 57.7 frames/s (4.6x); a 32 s text in 4.9 s on the B70 (was 8.6 s), pp 0.2 s. NS_SILO=0: 51.7 / 41.
 

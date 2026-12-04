@@ -12,6 +12,9 @@ type P = *const c_void;
 pub struct Silo {
     pub supported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
     pub gemv: unsafe extern "C" fn(G, *const f32, i64, i64, P, i64, *const f32, *mut f32, i64, c_int, *const f32, f32) -> c_int,
+    pub xsupported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
+    pub xgemv: unsafe extern "C" fn(G, *const f32, i64, i64, P, *const f32, i64, *const f32, *mut f32, i64, c_int, *const f32, f32, *mut c_void) -> c_int,
+    pub quant8: unsafe extern "C" fn(G, P, i64, i64, *mut c_void, *mut f32) -> c_int,
     pub gemm_f32: unsafe extern "C" fn(G, *const f32, i64, i64, P, i64, *mut f32, c_int) -> c_int,
     pub rms: unsafe extern "C" fn(G, *const f32, i64, i64, *const f32, f32, *mut f32) -> c_int,
     pub rope_store: unsafe extern "C" fn(G, *const f32, *const i32, i64, i64, *const f32, *mut f32, *mut f32, *mut f32, i64) -> c_int,
@@ -58,6 +61,9 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
         Ok(Some(Silo {
             supported: sym!("ns_mgs_supported"),
             gemv: sym!("ns_mgs_gemv"),
+            xsupported: sym!("ns_mgs_xsupported"),
+            xgemv: sym!("ns_mgs_xgemv"),
+            quant8: sym!("ns_mgs_quant8"),
             gemm_f32: sym!("ns_mgs_gemm_f32"),
             rms: sym!("ns_mgs_rms"),
             rope_store: sym!("ns_mgs_rope_store"),

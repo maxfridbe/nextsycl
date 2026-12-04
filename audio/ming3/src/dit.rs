@@ -92,6 +92,16 @@ impl Blocks {
         Ok(Blocks { blocks, hidden, heads, ffn, rope })
     }
 
+    /// Every block's matrices as int8 (the silo's matrix-engine product; the half copies dropped)
+    pub fn quantize(&mut self, ops: &Ops) -> Result<()> {
+        for b in &mut self.blocks {
+            for l in [&mut b.qkv, &mut b.out, &mut b.f1, &mut b.f2] {
+                l.quantize(ops)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.blocks.len()
     }

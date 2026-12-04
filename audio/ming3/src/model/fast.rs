@@ -47,8 +47,12 @@ pub struct Fast {
     dqkv: DevBuf,
     datt: DevBuf,
     dff: DevBuf,
+    /// the matrix-engine product's packed half activations (32 bytes a value of K, K up to 4,096)
+    xs: DevBuf,
     graphs: Mutex<Graphs>,
     use_graph: bool,
+    /// the flow's and the aggregator's products on the matrix engines (NS_MG3_XMX; int8 weights imply it)
+    xmx: bool,
     /// NS_MG3_PROFILE=1: seconds and calls by kernel, the card waited on after each (the step runs ungraphed)
     prof: Option<Mutex<Prof>>,
 }
@@ -86,11 +90,22 @@ impl Fast {
         if std::env::var("NS_MG3_FAST").is_ok_and(|v| v == "0") {
             return Ok(None);
         }
+        let int8 = m.dit.blocks[0].qkv.q.is_some();
         let shapes = [(1, HID, LM_QKV), (1, HID, HID), (1, HID, 2 * LM_FFN), (1, LM_FFN, HID), (1, HID, WIDTH), (1, HID, 2), (6, WIDTH, 3 * WIDTH), (6, WIDTH, WIDTH),
                       (6, WIDTH, FFN), (6, FFN, WIDTH), (2, WIDTH, 3 * WIDTH), (2, WIDTH, WIDTH), (2, WIDTH, FFN), (2, FFN, WIDTH), (1, WIDTH, HID)];
         // SAFETY: arithmetic only.
         if shapes.iter().any(|(mm, kk, nn)| unsafe { (k.supported)(*mm as i64, *kk as i64, *nn as i64) } != 1) || s.lmc.t > 1024 || m.lm.layers() != 24 {
+            if int8 {
+                return Err(Error("ming3: the int8 weights need the silo's fast path, which does not take this session".into()));
+            }
             return Ok(None);
+        }
+        // the matrix-engine products (opt-in): every flow / aggregator shape must be one the silo's kernel takes
+        let xshapes = [(6, WIDTH, 3 * WIDTH), (6, WIDTH, WIDTH), (6, WIDTH, FFN), (6, FFN, WIDTH), (2, WIDTH, 3 * WIDTH), (2, WIDTH, WIDTH), (2, WIDTH, FFN), (2, FFN, WIDTH)];
+        // SAFETY: arithmetic only.
+        let xmx = super::xmx_option() && xshapes.iter().all(|(mm, kk, nn)| unsafe { (k.xsupported)(*mm as i64, *kk as i64, *nn as i64) } == 1);
+        if int8 && !xmx {
+            return Err(Error("ming3: the int8 weights need the silo's matrix-engine product, which does not take the flow's shapes".into()));
         }
         let g = &ops.gpu;
         let inb = DevBuf::f32(g, 128)?;
@@ -110,7 +125,9 @@ impl Fast {
             dqkv: DevBuf::f32(g, 6 * 3 * WIDTH)?,
             datt: DevBuf::f32(g, 6 * WIDTH)?,
             dff: DevBuf::f32(g, 6 * FFN)?,
+            xs: DevBuf::new(g, FFN * 32)?,
             graphs: Mutex::new(Graphs { lm: std::ptr::null_mut(), tail: std::ptr::null_mut(), cfg: f32::NAN }),
+            xmx,
             use_graph: std::env::var("NS_MG3_GRAPH").map_or(true, |v| v != "0") && !std::env::var("NS_MG3_PROFILE").is_ok_and(|v| v == "1"),
             prof: std::env::var("NS_MG3_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new((std::time::Instant::now(), Default::default()))),
         }))
@@ -143,6 +160,12 @@ impl Fast {
     fn gemv(&self, ops: &Ops, x: *const f32, m: usize, l: &Lin, out: *mut f32, ldo: usize, flags: i32, norm: Option<(&DevBuf, f32)>) -> Result<()> {
         let bias = l.b.as_ref().map_or(std::ptr::null(), |b| b.fp().cast_const());
         let (nw, eps) = norm.map_or((std::ptr::null(), 0.0), |(w, e)| (w.fp().cast_const(), e));
+        if m > 1 && (self.xmx || l.q.is_some()) {
+            // the matrix engines: half activations; int8 weights when the matrix has them
+            let (w, sc) = l.q.as_ref().map_or((l.w.ptr(), std::ptr::null()), |(q, s)| (q.ptr(), s.fp().cast_const()));
+            // SAFETY: the caller's buffers hold the sizes of `l`'s shape.
+            return ffi::check(unsafe { (self.k.xgemv)(ops.gpu.raw(), x, m as i64, l.k as i64, w, sc, l.n as i64, bias, out, ldo as i64, flags, nw, eps, self.xs.ptr()) }, "silo xmx gemv");
+        }
         // SAFETY: the caller's buffers hold the sizes of `l`'s shape.
         ffi::check(unsafe { (self.k.gemv)(ops.gpu.raw(), x, m as i64, l.k as i64, l.w.ptr(), l.n as i64, bias, out, ldo as i64, flags, nw, eps) }, "silo gemv")
     }

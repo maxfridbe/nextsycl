@@ -445,6 +445,11 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_MG3_FAST` | 1 | 0: the engine's own per-launch step instead of the silo's fused one (the silo's ops unused; a check of the silo's) | audio ming3 |
 | `NS_MG3_GRAPH` | 1 | 0: the silo's kernels launched one by one instead of replayed as command graphs | audio ming3 |
 | `NS_MG3_PROFILE` | 0 | 1: time each kernel of a frame (and of the prompt's layers), printed at the end; the frame runs ungraphed with a sync after each kernel | audio ming3 |
+| `NS_MG3_XMX` | 0 | 1: the flow transformer's and aggregator's products on the matrix engines (DPAS) with half activations - an opt-in precision change (docs/ports/ming3-tts.md "Round 2"); needs the silo | audio ming3 |
+| `NS_MG3_INT8` | 0 | 1: the flow transformer's weights as per-row int8 (the matrix-engine product reads them; the half copies are dropped); the `ming3-tts-int8` card sets it; implies the matrix-engine product | audio ming3 |
+| `NS_MG3_XKS` | auto | tuning: sub-groups sharing K in the matrix-engine product (1, 2, 4 or 8; auto: 4 for half, enough for ~1,024 sub-groups for int8) | audio ming3 |
+| `NS_MG3_XT` | 1 | tuning: 8-row weight tiles a sub-group in the matrix-engine product (1 or 2) | audio ming3 |
+| `NS_MG3_XUB` | 2 | tuning: blocks of 32 K a sub-group loads ahead of its DPAS in the matrix-engine product (1, 2 or 4) | audio ming3 |
 | `NS_MG3_TIMES` | 0 | 1: print each fragment's set-up, first-steps and per-frame times | audio ming3 |
 | `NS_LIBRA_CHECKPOINT` | - | `nextsycl audio voice enroll NAME --arch libra-tts` / `audio libra-fit`: the Ekam/Libra-TTS download (model.safetensors, config.json, tokenizer.json, frontend/, speech_tokenizer/) when no `--dir` / `--model` names it (else the first registered libra-tts model); `--python`'s enroll.py reads it too | cli (audio voice enroll) |
 | `NS_LIBRA_CLONING` | 0 | 1: Libra-TTS clones again - a recording (ref_audio, with the optional speaker file), a saved voice's enrolled row, a recording in context. Off by default (the user's decision 2026-12-04; docs/ports/libra-tts.md): the engine refuses them and the card offers neither `clone` nor `enrolled` | audio qwen3tts (libra) |

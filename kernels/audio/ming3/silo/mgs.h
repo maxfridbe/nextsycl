@@ -27,6 +27,19 @@ int ns_mgs_supported(int64_t M, int64_t K, int64_t N);
 int ns_mgs_gemv(ns_gpu* g, const float* x, int64_t M, int64_t K, const void* w, int64_t N, const float* bias, float* out, int64_t ldo, int flags,
                 const float* norm_w, float eps);
 
+/* The opt-in matrix-engine (DPAS) product (NS_MG3_XMX, NS_MG3_INT8): 1 when it takes these shapes (M 1..8, K a multiple of 128 up
+ * to 8,192 - a normed input at most 2,048 - N a multiple of 8) */
+int ns_mgs_xsupported(int64_t M, int64_t K, int64_t N);
+
+/* out[m] (+)= x[m] . W^T + bias like ns_mgs_gemv (no SWIGLU) with the activations rounded to half (a precision change). wscale null: W half
+ * [N, K]; else W int8 [N, K] with float scales wscale [N] (per output row). xs: a scratch of K * 32 bytes on the card (the packed half
+ * activations; two launches: the activations, then the product) */
+int ns_mgs_xgemv(ns_gpu* g, const float* x, int64_t M, int64_t K, const void* w, const float* wscale, int64_t N, const float* bias, float* out, int64_t ldo,
+                 int flags, const float* norm_w, float eps, void* xs);
+
+/* W half [N, K] as per-row int8: wq [N, K], scales sc [N] (max |w| / 127) */
+int ns_mgs_quant8(ns_gpu* g, const void* w, int64_t N, int64_t K, int8_t* wq, float* sc);
+
 /* out[m, n] (+)= sum_k x[m, k] w[n, k] over any number of rows M, float32 inputs and sums, w half [N, K] (K a multiple of 32): the
  * language model's down projections over a prompt (their sums pass half precision's range) */
 int ns_mgs_gemm_f32(ns_gpu* g, const float* x, int64_t M, int64_t K, const void* w, int64_t N, float* out, int acc);

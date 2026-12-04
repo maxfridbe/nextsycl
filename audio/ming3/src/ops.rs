@@ -127,6 +127,8 @@ pub struct Lin {
     pub b: Option<DevBuf>,
     pub n: usize,
     pub k: usize,
+    /// the matrix as per-row int8 (NS_MG3_INT8, the silo's product only): then `w` is a stub
+    pub q: Option<(DevBuf, DevBuf)>,
 }
 
 impl Lin {
@@ -139,7 +141,20 @@ impl Lin {
         let h = DevBuf::new(&ops.gpu, n * k * 2)?;
         ops.to_half(f.fp(), h.ptr(), n * k)?;
         ops.gpu.sync()?;
-        Ok(Lin { w: h, b: bias.map(|b| DevBuf::from_f32(&ops.gpu, b)).transpose()?, n, k })
+        Ok(Lin { w: h, b: bias.map(|b| DevBuf::from_f32(&ops.gpu, b)).transpose()?, n, k, q: None })
+    }
+
+    /// The matrix as per-row int8 for the silo's matrix-engine product (scales max |w| / 127), the half copy dropped
+    pub fn quantize(&mut self, ops: &Ops) -> Result<()> {
+        let Some(k) = ops.silo else { return Err(Error("int8 weights need the model's silo".into())) };
+        let q = DevBuf::new(&ops.gpu, self.n * self.k)?;
+        let s = DevBuf::f32(&ops.gpu, self.n)?;
+        // SAFETY: the half matrix [n, k], int8 [n, k] and n scales.
+        ffi::check(unsafe { (k.quant8)(ops.gpu.raw(), self.w.ptr(), self.n as i64, self.k as i64, q.ptr(), s.fp()) }, "int8 quantize")?;
+        ops.gpu.sync()?;
+        self.w = DevBuf::new(&ops.gpu, 16)?;
+        self.q = Some((q, s));
+        Ok(())
     }
 
     /// out [m, n] (+)= x [m, k] . W^T + bias: a few rows by the engine's own product, more by oneDNN's half GEMM (x
@@ -179,7 +194,7 @@ impl Lin {
     }
 
     pub fn bytes(&self) -> usize {
-        self.w.len + self.b.as_ref().map_or(0, |b| b.len)
+        self.w.len + self.b.as_ref().map_or(0, |b| b.len) + self.q.as_ref().map_or(0, |(a, b)| a.len + b.len)
     }
 }
 

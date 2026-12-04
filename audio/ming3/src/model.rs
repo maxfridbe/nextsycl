@@ -31,6 +31,28 @@ pub const MAX_CTX: usize = 512;
 pub const MAX_LAT: usize = 450;
 const EMBED: &str = "model.model.embed_tokens.weight";
 
+/// The precision options from the environment's values (NS_MG3_INT8, NS_MG3_XMX, NS_MG3_FAST): (int8 flow weights, matrix-engine products).
+/// Both are off unless asked for; int8 weights need the matrix-engine product (so imply it) and the silo's fast path (off with NS_MG3_FAST=0).
+fn options(int8: Option<&str>, xmx: Option<&str>, fast: Option<&str>) -> (bool, bool) {
+    let int8 = int8 == Some("1") && fast != Some("0");
+    (int8, int8 || xmx == Some("1"))
+}
+
+fn options_env() -> (bool, bool) {
+    let v = |k: &str| std::env::var(k).ok();
+    options(v("NS_MG3_INT8").as_deref(), v("NS_MG3_XMX").as_deref(), v("NS_MG3_FAST").as_deref())
+}
+
+/// NS_MG3_INT8=1: the flow transformer's weights as per-row int8 (a precision option, off by default; needs the silo and its fast path)
+pub fn int8_option() -> bool {
+    options_env().0
+}
+
+/// NS_MG3_XMX=1: the flow's products on the matrix engines with half activations (a precision option, off by default; int8 implies it)
+pub fn xmx_option() -> bool {
+    options_env().1
+}
+
 /// The sampler's times: the pruned schedule of `steps` evaluations, swayed (t - (cos(pi t / 2) - 1 + t))
 pub fn flow_times(steps: usize) -> Vec<f64> {
     let epss: &[u32] = match steps {
@@ -118,10 +140,14 @@ impl Model {
             return Err(Error(format!("the language model is {} wide with {} / {} heads: not Ming-3.0-tts-0.5b's 896 / 14 / 2", lm.hidden, lm.heads, lm.kv)));
         }
         let f = "flowloss.cfm.model.";
-        let dit = Blocks::load(ops, &w, f, 16)?;
+        let mut dit = Blocks::load(ops, &w, f, 16)?;
         let agg = Blocks::load(ops, &w, "linear_proj_audio.", 16)?;
         if dit.len() != 8 || agg.len() != 8 || dit.hidden != WIDTH {
             return Err(Error(format!("the flow head has {} blocks and the aggregator {}: 8 and 8 expected", dit.len(), agg.len())));
+        }
+        // NS_MG3_INT8=1: the flow's blocks as int8 (opt-in; the silo's matrix-engine product reads them)
+        if int8_option() && ops.silo.is_some() {
+            dit.quantize(ops)?;
         }
         let m = Model {
             t1: w.lin(ops, &format!("{f}t_embedder.time_mlp.0"), true)?,
@@ -355,6 +381,16 @@ mod tests {
         let u = flow_times(4);
         assert_eq!(u.len(), 5);
         assert!((u[2] - (1.0 - (std::f64::consts::FRAC_PI_4).cos())).abs() < 1e-12);
+    }
+
+    #[test]
+    fn precision_options_are_off_unless_asked_for() {
+        assert_eq!(options(None, None, None), (false, false));
+        assert_eq!(options(None, Some("1"), None), (false, true));
+        assert_eq!(options(Some("1"), None, None), (true, true), "int8 weights imply the matrix-engine product");
+        assert_eq!(options(Some("0"), Some("0"), None), (false, false));
+        assert_eq!(options(Some("1"), None, Some("0")), (false, false), "no fast path, no int8");
+        assert_eq!(options(None, Some("1"), Some("0")), (false, true));
     }
 
     #[test]

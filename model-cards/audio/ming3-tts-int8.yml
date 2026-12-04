@@ -1,0 +1,90 @@
+# Ming-3.0-tts 0.5B, its flow transformer in int8 with the matrix engines (faster frames, a precision option)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: ming3-tts-int8
+kind: audio
+arch: ming3
+license: mit
+commercial: true
+license_note: 'Ming-3.0-tts (inclusionAI / Ant Group) MIT, weights and code; the speaker model campplus.onnx is 3D-Speaker''s CAM++ (Apache-2.0) as the checkpoint ships it. Clone only your own voice or one you have permission to use.'
+title: 'Ming-3.0-tts 0.5B, its flow transformer in int8 (faster frames: a precision option)'
+summary: 'Ming-3.0-tts with the flow transformer''s weights as per-row int8, read by the matrix engines with half activations. About 1.5x the half card''s frames a second on the B70 and 1.8x on the B65, with clone likeness within 0.005 of it.'
+about: 'Ming-3.0-tts-0.5b: a Qwen2 language model (24 layers, 896 wide) that reads the prompt rows (text, the speaker''s CAM++ embedding, the recording''s AudioVAE latents) and writes a hidden state a step; a flow-matching DiT patch head (8 blocks, 1024 wide, 10 Euler steps, guidance 2) that turns it into the next 64-d latent (12.5 a second); a stop head; an 8-block aggregator that feeds each latent back as the next input row; an AudioVAE decoder (a window-64 Qwen2 and an inverse STFT) to 44.1 kHz. Text goes to the model as written: the reference''s optional text normalizer (FSTs) is not ported'
+gpus: '0'
+# speed (B70 / B65, 2026-12-04, silo kernels/audio/ming3/silo): 132 / 104 latent frames/s (10.6x / 8.4x real time; the half card 85 / 58); see docs/ports/ming3-tts.md Round 2
+vram_gib: 3.4                  # the half card's 3.5 less the flow transformer's half weights (0.09 GiB of the engine's weights); an estimate, see docs/ports/ming3-tts.md
+speech:
+- voices
+- design
+- clone
+- events
+- instructions
+annotations_note: 'Inline sounds the checkpoint was trained on, written in the text with their brackets and case: [Breathing], [Cough], [Sigh], [Laughter], [Surprise-ah], [Surprise-oh], [Dissatisfaction-hnn], [Uhm], [Confirmation-en], [Question-ei], [Question-ah], [Question-en], [Question-oh], [Question-huh]. Clone with a recording and its exact transcript (without the transcript there is no clone). A designed voice''s description goes in instructions; options task / emotion / speed / pitch / volume / dialect select the checkpoint''s other tasks.'
+annotations:
+- syntax: '[Breathing]'
+  keep: '\[Breathing\]'
+  does: 'an audible breath where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Cough]'
+  keep: '\[Cough\]'
+  does: 'a cough where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Sigh]'
+  keep: '\[Sigh\]'
+  does: 'a sigh where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Laughter]'
+  keep: '\[Laughter\]'
+  does: 'laughter where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Surprise-ah]'
+  keep: '\[Surprise\-ah\]'
+  does: 'a surprised "ah" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Surprise-oh]'
+  keep: '\[Surprise\-oh\]'
+  does: 'a surprised "oh" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Dissatisfaction-hnn]'
+  keep: '\[Dissatisfaction\-hnn\]'
+  does: 'a disgruntled "hnn" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Uhm]'
+  keep: '\[Uhm\]'
+  does: 'a hesitation filler where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Confirmation-en]'
+  keep: '\[Confirmation\-en\]'
+  does: 'an affirming "en" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-ei]'
+  keep: '\[Question\-ei\]'
+  does: 'a questioning "ei" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-ah]'
+  keep: '\[Question\-ah\]'
+  does: 'a questioning "ah" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-en]'
+  keep: '\[Question\-en\]'
+  does: 'a questioning "en" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-oh]'
+  keep: '\[Question\-oh\]'
+  does: 'a questioning "oh" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-huh]'
+  keep: '\[Question\-huh\]'
+  does: 'a questioning "huh" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+defaults:
+  seconds: 30.0
+  steps: 10
+  cfg: 2.0
+env:
+  NS_MG3_INT8: '1'
+files:
+  model: ming3-model
+  campplus: ming3-campplus
+  config: ming3-config
+  tokenizer: ming3-tokenizer
+guide: guides/ming3-tts.md

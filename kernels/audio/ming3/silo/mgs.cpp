@@ -6,6 +6,7 @@
 #include "mgs.h"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -202,6 +203,171 @@ int k_shares(int64_t blocks, int64_t K, int V, int target) {
     while (ks < NSG && blocks * ks < target && K / ((int64_t) (ks * 2) * SG * V) >= 1) ks *= 2;
     return ks;
 }
+
+// ---- the product on the matrix engines (opt-in: NS_MG3_XMX; half activations, a precision change). C^T = W x^T: the weight
+// tiles are the DPAS A operand (8 rows x 16 of K, read from memory as they lie), the activations the B operand (16 of K x 16
+// tokens, the tokens past M zero), packed in local memory a chunk of K at a time - each token row norm-scaled (NORM) and
+// rounded to half on the way. A sub-group owns T tiles of 8 weight rows and every KS-th block of 32 K of a chunk; the KS
+// shares' float sums are added in a fixed order. Q8: the weights are int8 with a float scale a row (a weight's value exact
+// in half): a tile is widened to half in local memory (a sub-group's own 8 x 32 block), multiplied by the same DPAS and
+// scaled by its row's factor on the sum.
+namespace jm = sycl::ext::oneapi::experimental::matrix;
+template <typename P>
+inline auto gpm(P* p) {
+    return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p);
+}
+template <typename P>
+inline auto lpm(P* p) {
+    return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p);
+}
+// the activations for the matrix engines: x [M, K] float32 -> xs, half in the B operand's packed layout (word p * 16 + m = the pair
+// (x[m][2p], x[m][2p + 1]); the columns past M are never written - tokens are independent, their results are not read), each row
+// RMS-normed (NORM) on the way. A work-group a row.
+void xprep(sycl::queue& q, const float* x, int M, int64_t K, const float* norm_w, float eps, uint32_t* xs, bool norm) {
+    constexpr int WG = 256;
+    q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) M * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+        const int m = (int) it.get_group(0), li = (int) it.get_local_id(0);
+        float iv = 1.0f;
+        if (norm) {
+            float ss = 0.0f;
+            for (int64_t k = (int64_t) li * 4; k < K; k += WG * 4) {
+                const sycl::vec<float, 4> v = *reinterpret_cast<const sycl::vec<float, 4>*>(x + m * K + k);
+                ss += v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+            }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            iv = sycl::rsqrt(ss / (float) K + eps);
+        }
+        for (int64_t kg = (int64_t) li * 4; kg < K; kg += WG * 4) {
+            const sycl::vec<float, 4> v = *reinterpret_cast<const sycl::vec<float, 4>*>(x + m * K + kg);
+            float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+            if (norm) {
+                const sycl::vec<float, 4> n4 = *reinterpret_cast<const sycl::vec<float, 4>*>(norm_w + kg);
+                a0 = n4[0] * (a0 * iv);
+                a1 = n4[1] * (a1 * iv);
+                a2 = n4[2] * (a2 * iv);
+                a3 = n4[3] * (a3 * iv);
+            }
+            const sycl::half2 p0((half) a0, (half) a1), p1((half) a2, (half) a3);
+            const int64_t p = kg / 2;
+            xs[p * 16 + m] = sycl::bit_cast<uint32_t>(p0);
+            xs[(p + 1) * 16 + m] = sycl::bit_cast<uint32_t>(p1);
+        }
+    });
+}
+
+// The product: a sub-group owns T tiles of 8 weight rows and every KS-th group of UB blocks of 32 K; the packed activations'
+// B tiles are read from xs (global, hot in cache), the weights' A tiles from memory as they lie (Q8: int8 widened to half in
+// the sub-group's own local block first). The KS shares' float sums are added in a fixed order after a barrier.
+template <int T, int KS, bool Q8, int UB>
+void xgemv(sycl::queue& q, const uint32_t* xs, int M, int64_t K, const void* w, const float* wscale, int64_t N, const float* bias, float* out, int64_t ldo,
+           int flags) {
+    constexpr int RP = NSG / KS;           // row groups a work-group
+    const bool acc = flags & NS_MGS_ACC, gelu = flags & NS_MGS_GELU;
+    const int64_t tiles = N / 8;
+    const int64_t groups = (tiles + RP * T - 1) / (RP * T);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> rd(sycl::range<1>((size_t) NSG * T * 128), h);
+        sycl::local_accessor<half, 1> aq(sycl::range<1>(Q8 ? (size_t) NSG * 8 * 32 : 1), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) groups * SG * NSG), sycl::range<1>(SG * NSG)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const int li = (int) it.get_local_id(0);
+            const int lane = (int) sg.get_local_linear_id(), sgi = (int) sg.get_group_linear_id();
+            const int ks = sgi % KS, rp = sgi / KS;
+            float* rp_ = rd.get_multi_ptr<sycl::access::decorated::no>().get();
+            half* ap = aq.get_multi_ptr<sycl::access::decorated::no>().get() + (Q8 ? sgi * 256 : 0);
+            const int64_t tile0 = (int64_t) it.get_group(0) * (RP * T) + (int64_t) rp * T;
+            jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16> cm[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) jm::joint_matrix_fill(sg, cm[t], 0.0f);
+            const int units = (int) (K / 32);
+            for (int u0 = ks * UB; u0 < units; u0 += KS * UB) {
+                if constexpr (Q8) {
+#pragma unroll
+                    for (int i = 0; i < UB; ++i) {
+                        const int u = u0 + i;
+                        const int64_t kk = (int64_t) u * 32;
+                        jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b0, b1;
+                        jm::joint_matrix_load(sg, b0, gpm(reinterpret_cast<const half*>(xs + (u * 16) * 16)), (size_t) 32);
+                        jm::joint_matrix_load(sg, b1, gpm(reinterpret_cast<const half*>(xs + (u * 16 + 8) * 16)), (size_t) 32);
+#pragma unroll
+                        for (int t = 0; t < T; ++t) {
+                            const int64_t tile = tile0 + t;
+                            if (tile * 8 >= N) break;
+                            jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> a0, a1;
+                            const int row = lane / 2, hs = lane % 2;
+                            const sycl::vec<int8_t, 16> qv = *reinterpret_cast<const sycl::vec<int8_t, 16>*>((const int8_t*) w + (tile * 8 + row) * K + kk + hs * 16);
+                            sycl::vec<half, 16> hv;
+#pragma unroll
+                            for (int j = 0; j < 16; ++j) hv[j] = (half) (float) qv[j];
+                            *reinterpret_cast<sycl::vec<half, 16>*>(ap + row * 32 + hs * 16) = hv;
+                            sycl::group_barrier(sg);
+                            jm::joint_matrix_load(sg, a0, lpm(ap), (size_t) 32);
+                            jm::joint_matrix_load(sg, a1, lpm(ap + 16), (size_t) 32);
+                            sycl::group_barrier(sg);
+                            jm::joint_matrix_mad(sg, cm[t], a0, b0, cm[t]);
+                            jm::joint_matrix_mad(sg, cm[t], a1, b1, cm[t]);
+                        }
+                    }
+                } else {
+                    jm::joint_matrix<sycl::sub_group, half, jm::use::a, 8, 16, jm::layout::row_major> a0[UB][T], a1[UB][T];
+#pragma unroll
+                    for (int i = 0; i < UB; ++i)
+#pragma unroll
+                        for (int t = 0; t < T; ++t) {
+                            const int64_t tile = sycl::min(tile0 + t, tiles - 1);
+                            const int64_t kk = (int64_t) (u0 + i) * 32;
+                            jm::joint_matrix_load(sg, a0[i][t], gpm((const half*) w + tile * 8 * K + kk), (size_t) K);
+                            jm::joint_matrix_load(sg, a1[i][t], gpm((const half*) w + tile * 8 * K + kk + 16), (size_t) K);
+                        }
+#pragma unroll
+                    for (int i = 0; i < UB; ++i) {
+                        const int u = u0 + i;
+                        jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> b0, b1;
+                        jm::joint_matrix_load(sg, b0, gpm(reinterpret_cast<const half*>(xs + (u * 16) * 16)), (size_t) 32);
+                        jm::joint_matrix_load(sg, b1, gpm(reinterpret_cast<const half*>(xs + (u * 16 + 8) * 16)), (size_t) 32);
+#pragma unroll
+                        for (int t = 0; t < T; ++t) {
+                            jm::joint_matrix_mad(sg, cm[t], a0[i][t], b0, cm[t]);
+                            jm::joint_matrix_mad(sg, cm[t], a1[i][t], b1, cm[t]);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) jm::joint_matrix_store(sg, cm[t], lpm(rp_ + (sgi * T + t) * 128), (size_t) 16, jm::layout::row_major);
+            sycl::group_barrier(it.get_group());
+            for (int i = li; i < RP * T * 8 * M; i += SG * NSG) {
+                const int m = i % M, e = (i / M) % 8, rt = i / (M * 8);
+                const int r = rt / T, t = rt % T;
+                const int64_t n = ((int64_t) it.get_group(0) * (RP * T) + rt) * 8 + e;
+                if (n >= N) continue;
+                float s = 0.0f;
+                for (int j = 0; j < KS; ++j) s += rp_[((r * KS + j) * T + t) * 128 + e * 16 + m];
+                if (Q8) s *= wscale[n];
+                float v = s + (bias ? bias[n] : 0.0f);
+                if (gelu) v = 0.5f * v * (1.0f + sycl::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+                float* o = out + m * ldo + n;
+                *o = acc ? *o + v : v;
+            }
+        });
+    });
+}
+
+// per-channel int8: scale a row = max |w| / 127, q = round(w / scale); a work-group a row
+void quant8(sycl::queue& q, const half* w, int64_t N, int64_t K, int8_t* wq, float* sc) {
+    constexpr int WG = 256;
+    q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) N * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+        const int64_t r = it.get_group(0);
+        const int li = (int) it.get_local_id(0);
+        float mx = 0.0f;
+        for (int64_t i = li; i < K; i += WG) mx = sycl::fmax(mx, sycl::fabs((float) w[r * K + i]));
+        mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+        const float s = mx > 0.0f ? mx / 127.0f : 1.0f;
+        if (li == 0) sc[r] = s;
+        for (int64_t i = li; i < K; i += WG) wq[r * K + i] = (int8_t) sycl::rint(sycl::clamp((float) w[r * K + i] / s, -127.0f, 127.0f));
+    });
+}
 }  // namespace
 
 extern "C" {
@@ -224,6 +390,55 @@ int ns_mgs_gemv(ns_gpu* g, const float* x, int64_t M, int64_t K, const void* w, 
     if (M == 1) gemv<1, R, 8>(g->q, x, 1, K, (const half*) w, N, bias, out, ldo, flags, norm_w, eps, ks);
     else if (M == 2) gemv<2, R, 8>(g->q, x, 2, K, (const half*) w, N, bias, out, ldo, flags, norm_w, eps, ks);
     else gemv<6, R, 8>(g->q, x, 6, K, (const half*) w, N, bias, out, ldo, flags, norm_w, eps, ks);
+    return 0;
+    NS_CATCH
+}
+
+int ns_mgs_xsupported(int64_t M, int64_t K, int64_t N) {
+    return M >= 1 && M <= 8 && K > 0 && K % 128 == 0 && K <= KMAX && N > 0 && N % 8 == 0 ? 1 : 0;
+}
+
+int ns_mgs_xgemv(ns_gpu* g, const float* x, int64_t M, int64_t K, const void* w, const float* wscale, int64_t N, const float* bias, float* out, int64_t ldo,
+                 int flags, const float* norm_w, float eps, void* xs) {
+    NS_TRY
+    if (!ns_mgs_xsupported(M, K, N)) return ns_fail("ns_mgs_xgemv: 1 to 8 rows, K a multiple of 128, N a multiple of 8");
+    if ((flags & NS_MGS_NORM) && (K > KMAX_NORM || !norm_w)) return ns_fail("ns_mgs_xgemv: a normed input of at most 2,048 with its weights");
+    if (flags & NS_MGS_SWIGLU) return ns_fail("ns_mgs_xgemv: no SwiGLU");
+    if (!xs) return ns_fail("ns_mgs_xgemv: a scratch of K * 32 bytes");
+    xprep(g->q, x, (int) M, K, norm_w, eps, (uint32_t*) xs, flags & NS_MGS_NORM);
+    // T tiles of 8 rows a sub-group, K shared by KS sub-groups: enough sub-groups in flight (NS_MG3_XT / NS_MG3_XKS override, for tuning)
+    static const int xt = std::getenv("NS_MG3_XT") ? std::atoi(std::getenv("NS_MG3_XT")) : 1;
+    static const int xks = std::getenv("NS_MG3_XKS") ? std::atoi(std::getenv("NS_MG3_XKS")) : 0;
+    const int64_t tiles = N / 8;
+    int ks = xks;
+    if (ks <= 0) {
+        if (wscale == nullptr) {
+            ks = 4;   // measured on the B70: the half matrices' best split of K for the flow's shapes (2: -3 %, 8: -10 %)
+        } else {
+            ks = 1;
+            while (ks < NSG && tiles * ks < 1024 && K / ((int64_t) (ks * 2) * 32) >= 1) ks *= 2;
+        }
+    }
+    const bool q8 = wscale != nullptr;
+    static const int xub = std::getenv("NS_MG3_XUB") ? std::atoi(std::getenv("NS_MG3_XUB")) : 2;
+#define NS_X(T, KS, UB) (q8 ? xgemv<T, KS, true, UB>(g->q, (const uint32_t*) xs, (int) M, K, w, wscale, N, bias, out, ldo, flags) \
+                            : xgemv<T, KS, false, UB>(g->q, (const uint32_t*) xs, (int) M, K, w, wscale, N, bias, out, ldo, flags))
+#define NS_XU(T, KS) do { if (xub == 1) NS_X(T, KS, 1); else if (xub == 4) NS_X(T, KS, 4); else NS_X(T, KS, 2); } while (0)
+    if (xt == 2) {
+        if (ks == 1) NS_XU(2, 1); else if (ks == 2) NS_XU(2, 2); else if (ks == 4) NS_XU(2, 4); else NS_XU(2, 8);
+    } else {
+        if (ks == 1) NS_XU(1, 1); else if (ks == 2) NS_XU(1, 2); else if (ks == 4) NS_XU(1, 4); else NS_XU(1, 8);
+    }
+#undef NS_XU
+#undef NS_X
+    return 0;
+    NS_CATCH
+}
+
+int ns_mgs_quant8(ns_gpu* g, const void* w, int64_t N, int64_t K, int8_t* wq, float* sc) {
+    NS_TRY
+    if (N <= 0 || K <= 0) return 0;
+    quant8(g->q, (const half*) w, N, K, wq, sc);
     return 0;
     NS_CATCH
 }
