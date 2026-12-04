@@ -346,29 +346,34 @@ pub fn bench(t: &Talker, ops: &Ops, log: &mut dyn FnMut(String)) -> Result<()> {
     ];
     const N: usize = 280;
     for (name, ws, flags, m) in cases {
-        let call = |i: usize| {
-            let (w, norm) = ws[i % ws.len()];
-            d.gemv(x.fp(), m, w, nul(), out.fp(), if flags & SWIGLU != 0 { w.n / 2 } else { w.n }, flags, norm)
+        // a graph of N calls, replayed twice (the second timed): with the flags, then (a normed product) without the norm
+        let timed = |flags: i32| -> Result<f64> {
+            let call = |i: usize| {
+                let (w, norm) = ws[i % ws.len()];
+                d.gemv(x.fp(), m, w, nul(), out.fp(), if flags & SWIGLU != 0 { w.n / 2 } else { w.n }, flags, if flags & NORM != 0 { norm } else { None })
+            };
+            let mut graph = std::ptr::null_mut();
+            let mut exec = std::ptr::null_mut();
+            // SAFETY: the GPU's handle, out-pointers to locals.
+            ffi::check(unsafe { (k.graph_begin)(gpu.raw(), &mut graph) }, "graph")?;
+            let rec = (0..N).try_for_each(call);
+            // SAFETY: the graph begun above.
+            ffi::check(unsafe { (k.graph_end)(gpu.raw(), graph, &mut exec) }, "graph")?;
+            rec?;
+            let mut us = 0.0;
+            for _ in 0..2 {
+                let t0 = Instant::now();
+                // SAFETY: the graph just made.
+                ffi::check(unsafe { (k.graph_launch)(gpu.raw(), exec) }, "graph launch")?;
+                gpu.sync()?;
+                us = t0.elapsed().as_secs_f64() * 1e6 / N as f64;
+            }
+            // SAFETY: made above, the queue idle.
+            unsafe { (k.graph_free)(exec) };
+            Ok(us)
         };
-        // a graph of N calls, replayed twice (the second timed)
-        let mut graph = std::ptr::null_mut();
-        let mut exec = std::ptr::null_mut();
-        // SAFETY: the GPU's handle, out-pointers to locals.
-        ffi::check(unsafe { (k.graph_begin)(gpu.raw(), &mut graph) }, "graph")?;
-        let rec = (0..N).try_for_each(call);
-        // SAFETY: the graph begun above.
-        ffi::check(unsafe { (k.graph_end)(gpu.raw(), graph, &mut exec) }, "graph")?;
-        rec?;
-        let mut graph_us = 0.0;
-        for _ in 0..2 {
-            let t0 = Instant::now();
-            // SAFETY: the graph just made.
-            ffi::check(unsafe { (k.graph_launch)(gpu.raw(), exec) }, "graph launch")?;
-            gpu.sync()?;
-            graph_us = t0.elapsed().as_secs_f64() * 1e6 / N as f64;
-        }
-        // SAFETY: made above, the queue idle.
-        unsafe { (k.graph_free)(exec) };
+        let graph_us = timed(flags)?;
+        let plain_us = if flags & NORM != 0 { timed(flags & !NORM)? } else { graph_us };
         let t0 = Instant::now();
         for i in 0..N {
             let (w, _) = ws[i % ws.len()];
@@ -377,7 +382,7 @@ pub fn bench(t: &Talker, ops: &Ops, log: &mut dyn FnMut(String)) -> Result<()> {
         gpu.sync()?;
         let shared_us = t0.elapsed().as_secs_f64() * 1e6 / N as f64;
         let gb = ws[0].0.bytes() as f64 / 1e9;
-        log(format!("{name:<34} {:>6.1} MB  silo {graph_us:>7.1} us ({:>4.0} GB/s)  shared {shared_us:>7.1} us ({:>4.0} GB/s)", gb * 1e3,
+        log(format!("{name:<34} {:>6.1} MB  silo {graph_us:>7.1} us ({:>4.0} GB/s, {plain_us:>5.1} us without the norm)  shared {shared_us:>7.1} us ({:>4.0} GB/s)", gb * 1e3,
                     gb / (graph_us * 1e-6), gb / (shared_us * 1e-6)));
     }
     // the frame's other kernels, each in a graph of N calls: the predictor's attention (one row at position 8), the

@@ -103,10 +103,123 @@ pub fn spec_of(dir: &Path) -> Result<Spec> {
     Ok(Spec { text: s("text").unwrap_or_default(), language: s("language"), instruct: s("instruct"), voice, streaming })
 }
 
+/// `check --stages bench`: the dump's request (its mode, voice and recording) said as a user's request - the dump's own
+/// sentence, then a ~30 s text (NS_Q3T_BENCH_LONG) - three times each, sampled (seed 1): the first sound's time
+/// (streamed), the prompt's, the frames' (tg) and the whole call's
+fn bench(e: &Qwen3Tts, dir: &Path, log: &mut dyn FnMut(String)) -> Result<()> {
+    use nextsycl_audio::{AudioEngine, AudioRequest, Reference};
+    let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("request.json")).map_err(|x| Error(x.to_string()))?)
+        .map_err(|x| Error(x.to_string()))?;
+    let s = |k: &str| r[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+    let mode = s("mode").unwrap_or_default();
+    let reference = if mode == "clone" {
+        let (samples, rate) = nextsycl_audio::decode_wav(&std::fs::read(dir.join("ref.wav")).map_err(|x| Error(x.to_string()))?).map_err(Error)?;
+        Some(Reference { samples, rate, text: s("ref_text").filter(|_| r["xvec"] != true), words: Vec::new() })
+    } else {
+        None
+    };
+    const LONG: &str = "The old lighthouse keeper climbed the spiral stairs every evening, just as his father had done before him, and his grandfather \
+        before that. From the lamp room he could see the whole harbour, the fishing boats turning home, the gulls wheeling over the breakwater, \
+        and far out beyond the rocks the grey line where the sea met the sky. Tonight the wind was rising, and he knew from the colour of the \
+        clouds that the storm would come before midnight.";
+    let long = std::env::var("NS_Q3T_BENCH_LONG").unwrap_or_else(|_| LONG.to_string());
+    let texts = [("short", s("text").unwrap_or_default()), ("long", long)];
+    // one request: streamed (the first sound's time, the codec decoding as the frames come) or plain (the whole clip's codec at the end)
+    let prev: std::cell::RefCell<Vec<f32>> = std::cell::RefCell::new(Vec::new());
+    let one = |log: &mut dyn FnMut(String), name: &str, text: &str, streamed: bool| -> Result<()> {
+        let req = AudioRequest {
+            prompt: text.to_string(), seed: 1, voice: s("speaker"), language: s("language"), instructions: s("instruct"), reference: reference.clone(),
+            extra: if std::env::var("NS_Q3T_BENCH_GREEDY").is_ok_and(|v| v == "1") { [("greedy".to_string(), "1".to_string())].into() } else { Default::default() },
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let mut first = f64::NAN;
+        let fnv = |h: u64, v: &[f32]| v.iter().fold(h, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3));
+        let mut piece_hash = 0xcbf29ce484222325u64;
+        let (mut prompt, mut frames, mut tg_end) = (f64::NAN, 0u32, 0f64);
+        let mut progress = |st: nextsycl_audio::Step| -> Result<()> {
+            match st.phase {
+                "prompt" if st.at == 1 => prompt = st.seconds,
+                "tokens" => {
+                    frames = st.at;
+                    tg_end = st.seconds;
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        let a = if streamed {
+            e.generate_streamed(&req, &mut progress, &mut |p| {
+                if first.is_nan() {
+                    first = t0.elapsed().as_secs_f64();
+                }
+                piece_hash = fnv(piece_hash, p);
+                Ok(())
+            })?
+        } else {
+            e.generate(&req, &mut progress)?
+        };
+        let whole = t0.elapsed().as_secs_f64();
+        // (greedy: the same frames each time) the largest difference to the request before's samples
+        let dprev = {
+            let mut p = prev.borrow_mut();
+            let d = if p.len() == a.samples.len() { p.iter().zip(&a.samples).fold(0f32, |m, (x, y)| m.max((x - y).abs())) } else { f32::NAN };
+            *p = a.samples.clone();
+            d
+        };
+        let tg = if frames > 0 && tg_end > prompt { frames as f64 / (tg_end - prompt) } else { 0.0 };
+        log(format!("bench {mode:<7} {name:<14} {}: {:.1} s of speech; first sound {first:.3} s; pp {prompt:.3} s ({} chars); tg {frames} frames, {tg:.1} frames/s; whole {whole:.3} s; samples {:016x}{}; max diff to the request before {dprev:.1e}",
+                    if streamed { "streamed" } else { "plain   " }, a.seconds(), text.len(), fnv(0xcbf29ce484222325, &a.samples),
+                    if streamed { format!(" (pieces {piece_hash:016x})") } else { String::new() }));
+        Ok(())
+    };
+    for (name, text) in &texts {
+        for rep in 0..3 {
+            one(log, &format!("{name} #{rep}"), text, true)?;
+        }
+        for rep in 0..2 {
+            one(log, &format!("{name} #{rep}"), text, false)?;
+        }
+    }
+    // the codec's decoder per chunk length (the lengths streaming and the end of a clip decode)
+    for n in [50usize, 100, 175, 250, 325] {
+        let codes: Vec<Vec<i32>> = (0..n).map(|i| (0..16).map(|g| ((i * 31 + g * 7) % 2048) as i32).collect()).collect();
+        let t = Instant::now();
+        e.codec.decode_bucketed(&e.nsd, &codes)?;
+        let (first, t2) = (t.elapsed().as_secs_f64(), Instant::now());
+        e.codec.decode_bucketed(&e.nsd, &codes)?;
+        log(format!("bench codec {n:>4} frames: first {:.0} ms, again {:.0} ms", first * 1e3, t2.elapsed().as_secs_f64() * 1e3));
+    }
+    // a recording's speaker embedding and codes, for recordings of new lengths (a Base checkpoint)
+    if let (Some(rf), Some(sp), Some(enc)) = (&reference, &e.speaker, &e.encoder) {
+        for secs in [3.0f32, 5.0, 7.0, 9.0, 9.0] {
+            let cut = ((secs * rf.rate as f32) as usize).min(rf.samples.len());
+            let wav = crate::speaker::resample(&rf.samples[..cut], rf.rate);
+            let t = Instant::now();
+            sp.embed(&wav)?;
+            let te = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            enc.encode(&e.nsd, &wav)?;
+            log(format!("bench recording {secs:.0} s: speaker embedding {:.0} ms, codec encoder {:.0} ms", te * 1e3, t.elapsed().as_secs_f64() * 1e3));
+        }
+    }
+    // new prompt lengths one after another (each a shape the prefill has not seen): is a first-time length slower?
+    let long = &texts[1].1;
+    for n in [40usize, 75, 120, 170, 230, 290, 340] {
+        let cut = long.char_indices().take_while(|(i, _)| *i < n).last().map_or(0, |(i, _)| i);
+        let text = format!("{}.", long[..cut].trim_end());
+        one(log, &format!("len {n}"), &text, true)?;
+    }
+    Ok(())
+}
+
 pub fn run(e: &Qwen3Tts, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)) -> Result<f64> {
     let mut worst = 0f64;
     if stages.contains(&"kernels") {
         crate::device::bench(&e.talker, &e.ops, log)?;
+    }
+    if stages.contains(&"bench") {
+        bench(e, dir, log)?;
     }
     let want = |n: &str| -> Result<Vec<f32>> { Ok(read_npy(&dir.join(n))?.1.into_iter().map(|x| x as f32).collect()) };
     let t0 = Instant::now();

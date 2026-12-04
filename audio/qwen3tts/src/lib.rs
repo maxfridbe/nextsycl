@@ -50,6 +50,39 @@ const MAX_FRAMES: usize = 8192;
 /// a streamed answer's first sound after this many frames (0.64 s of speech; NS_Q3T_STREAM_FIRST)
 const STREAM_FIRST: usize = 8;
 
+/// The codec decodes a chunk (`codec::CHUNK`, 300 frames, with 25 frames of context) from its start at every hand-out: a
+/// streamed answer's work is the sum of its prefixes. `Codec::stream_due` (Libra's and Breeze's) hands out at every
+/// padded length (50, 100, 175, 250, 325: about 3x a chunk's own decode); this engine's hand-outs follow the
+/// listener instead: the first sound after `first` frames, then each time the frames made reach four times those
+/// handed out (up to 16 x `first`), then at each chunk's end - a sound is always played longer than the next
+/// piece takes to make (the engine runs at 6x real time) - and at once if what was handed out would play out in
+/// under `LOW_S` (a slow card, a busy one). The samples are the same ones: `decode_from` cuts at any frame.
+const CHUNK: usize = 300;
+const LOW_S: f64 = 0.2;
+
+/// Whether a streamed answer hands out its frames so far: `lead` frames (an in-context clone's recording) go ahead of
+/// the `made` new ones in the codec's chunks; `sent` are handed out; `buffered`: seconds of sound handed out and not
+/// yet played (None before the first)
+fn handout_due(lead: usize, made: usize, sent: usize, first: usize, buffered: Option<f64>) -> bool {
+    // NS_Q3T_STREAM_SCHEDULE=codec: the codec crate's (the A/B)
+    if std::env::var("NS_Q3T_STREAM_SCHEDULE").is_ok_and(|v| v == "codec") {
+        return Codec::stream_due(made, sent, first);
+    }
+    // with a recording ahead (an in-context clone: each hand-out decodes it again) the codec's own early steps, 8
+    // and 25 frames, which a short answer's whole time follows (measured: a 3 s answer 1.14 s, not 1.22)
+    if lead > 0 && made <= 25 {
+        return Codec::stream_due(made, sent, first);
+    }
+    if made <= sent {
+        return false;
+    }
+    if sent == 0 {
+        return made >= first;
+    }
+    let grown = |k: usize| sent < first * k && made >= first * k;
+    (lead == 0 && grown(4)) || grown(16) || (lead + made) / CHUNK > (lead + sent) / CHUNK || (made - sent >= first / 2 && buffered.is_some_and(|b| b < LOW_S))
+}
+
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "int8", env: "NS_Q3T_INT8", value: "0|1", help: "the talker's and code predictor's matrices in int8 (less VRAM, faster frames)", at: At::Load },
     EngineOption { name: "greedy", env: "NS_Q3T_GREEDY", value: "0|1", help: "always the most likely code, no repetition penalty (a deterministic read; flatter)",
@@ -150,6 +183,12 @@ impl Qwen3Tts {
         codec.decode_bucketed(&nsd, &[vec![0; 16]])?;
         codec.decode_bucketed(&nsd, &vec![vec![0; 16]; 60])?;
         log(format!("{ARCH}: the codec's short chunks made ready in {:.1} s", tw.elapsed().as_secs_f64()));
+        let tp = Instant::now();
+        let warm: usize = o.setting("NS_Q3T_WARM_ROWS").and_then(|v| v.parse().ok()).unwrap_or(128);
+        if warm > 0 {
+            talker.warm_prefill(&ops, &nsd, warm)?;
+            log(format!("{ARCH}: the prompt's products made ready up to {warm} rows in {:.1} s", tp.elapsed().as_secs_f64()));
+        }
         gpu.sync()?;
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("{ARCH} ({}) on {} in {load_s:.0} s", conf.kind, gpu.name));
@@ -218,6 +257,9 @@ impl Qwen3Tts {
         let tb = tq.elapsed().as_secs_f64();
         t.prefill(ops, nsd, &ss, &p.rows)?;
         let tpf = tq.elapsed().as_secs_f64() - tb;
+        if talker::profiling() {
+            eprintln!("[q3t profile] prompt {l} rows: build {:.1} ms, prefill {:.1} ms", tb * 1e3, tpf * 1e3);
+        }
         let tf = Instant::now();
         let mut keep = keep;
         if let Some(k) = keep.as_deref_mut() {
@@ -335,10 +377,13 @@ impl Qwen3Tts {
         let codes = match chunk.as_deref_mut() {
             None => self.frames(&s, &d, max, req.seed, t0, progress, None, None, None)?,
             Some(out) => {
+                let mut out_at: Option<Instant> = None;
                 let mut sink = |codes: &[Vec<i32>]| -> Result<()> {
-                    if !Codec::stream_due(codes.len(), sent, first) {
+                    let buffered = out_at.map(|t| sent as f64 / FPS as f64 - t.elapsed().as_secs_f64());
+                    if !handout_due(rc.len(), codes.len(), sent, first, buffered) {
                         return Ok(());
                     }
+                    out_at.get_or_insert_with(Instant::now);
                     let t = Instant::now();
                     let all: Vec<Vec<i32>> = rc.iter().chain(codes).cloned().collect();
                     let wav = self.codec.decode_from(&self.nsd, &all, rc.len() + sent)?;
@@ -439,4 +484,40 @@ pub fn files_in(dir: &Path) -> Result<ModelFiles> {
 /// Floats to their bytes (for a dump)
 pub fn f32_bytes(v: &[f32]) -> Vec<u8> {
     bytes(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handout_due;
+
+    #[test]
+    fn a_streamed_answer_hands_out_few_and_in_time() {
+        if std::env::var("NS_Q3T_STREAM_SCHEDULE").is_ok_and(|v| v == "codec") {
+            return;
+        }
+        // frames made one at a time, the listener never running dry: the hand-outs' sizes
+        let (mut sent, mut outs) = (0, Vec::new());
+        for made in 1..=1000 {
+            if handout_due(0, made, sent, 8, (sent > 0).then_some(30.0)) {
+                outs.push(made);
+                sent = made;
+            }
+        }
+        assert_eq!(outs, [8, 32, 128, 300, 600, 900]);
+        // an in-context clone's recording goes ahead of the chunks
+        let (mut sent, mut outs) = (0, Vec::new());
+        for made in 1..=400 {
+            if handout_due(100, made, sent, 8, (sent > 0).then_some(30.0)) {
+                outs.push(made);
+                sent = made;
+            }
+        }
+        assert_eq!(outs, [8, 25, 128, 200]);
+        // a listener about to run dry gets what there is
+        assert!(handout_due(0, 20, 10, 8, Some(0.1)));
+        assert!(!handout_due(0, 20, 10, 8, Some(1.0)));
+        // (but not a frame at a time: each hand-out decodes the chunk again)
+        assert!(!handout_due(0, 12, 10, 8, Some(0.1)));
+        assert!(!handout_due(0, 10, 10, 8, Some(0.0)));
+    }
 }

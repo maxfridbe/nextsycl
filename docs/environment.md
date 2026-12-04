@@ -464,7 +464,11 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_Q3T_INT8_ROWS` | 0 | 1: int8 with a scale a row (as without the silo), not a scale every 32 weights | audio qwen3tts |
 | `NS_Q3T_SPK` | card | `host` runs the speaker encoder (ECAPA-TDNN: Base's clone x-vector, and Libra's x-vector method) on the host, float32 (the reference path); else it runs on the card (the shared speaker-encoder kernels, `ns_audio_spk_*`) | audio qwen3tts |
 | `NS_Q3T_PROFILE` | 0 | 1: each request's stages timed on stderr (the request, the prompt's build and prefill, the frames - with the silo the graph's recording and the time a frame; without it each stage synchronised -, the codec) | audio qwen3tts |
-| `NS_Q3T_STREAM_FIRST` | 8 | a streamed answer (stream / stream_format) hands out its first sound after this many frames (8: 0.64 s of speech); then at 25 frames and where the codec's chunk lengths fall | audio qwen3tts |
+| `NS_Q3T_STREAM_FIRST` | 8 | a streamed answer (stream / stream_format) hands out its first sound after this many frames (8: 0.64 s of speech); then at 4x and 16x that, then at every 300-frame codec chunk end (or at once when less than 0.2 s of what was handed out is left to play) | audio qwen3tts |
+| `NS_Q3T_STREAM_SCHEDULE` | - | `codec`: the streamed answer's hand-outs at the codec's bucket lengths (the older schedule, which decodes each chunk's start again at every hand-out; the A/B) | audio qwen3tts |
+| `NS_Q3T_WARM_ROWS` | 128 | a model's load runs the talker's prefill once at every padded prompt length up to this many rows (0: none), so no request pays a primitive's creation (0.23 s a new length on the B65) | audio qwen3tts |
+| `NS_Q3T_PAD_ROWS` | - | 0: the prompt's prefill at its exact row count (not padded to 32, 48, 64, 96, 128 ... rows; the A/B) | audio qwen3tts |
+| `NS_Q3T_INT8_KEEP` | - | with int8: a comma list of what stays half (qkv, o, gu, down, head, heads, pred, first=N, last=N): `down` makes int8 closer to half at a few percent of its speed | audio qwen3tts |
 | `NS_LIB_FROM_DISK` | unset: the kernel libraries are read from inside the binary | `1`: open `libnextsycl-<kind>.so`, `libdnnl.so.3` and `libnextsycl-flash.so` from the files beside the executable instead (rebuild a kernel without relinking the program) | runtime (every kind) |
 | `NS_LIB_DIST` | `dist/` beside the repository | build time: the directory `crates/sys/build.rs` embeds the kernel libraries from | build |
 | `NS_FLASH_LIB` | set by the program to the embedded flash-attention library's `/proc/self/fd/N` path; unset: the file beside the kernel library | the path of `libnextsycl-flash.so` the diffusion kernels open | kernels:diffusion |
@@ -531,6 +535,8 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_MM31_VISION_PICS` | unset: the test is skipped | pictures (comma-separated) for `the_tower_on_a_gpu`: with `NS_MM31_FILE` and `NS_MM31_VISION`, the vision tower alone on a GPU, each picture's rows made cold and warm (the time to encode) | test minimaxm3 |
 | `NS_MM31_VISION_GPU` | 0 | the GPU `the_tower_on_a_gpu` runs on | test minimaxm3 |
 | `NS_MM31_VISION_REF` | unset | llama.cpp's rows of the same pictures (comma-separated, one a picture: `image-K.f32` of reference/llama-dump/ns-mtmd-dump.cpp): `the_tower_on_a_gpu` prints the cosine and relative error, whole and the worst row | test minimaxm3 |
+| `NS_Q3T_BENCH_LONG` | a 446-character text | the long text `nextsycl audio check DIR --stages bench` times | audio qwen3tts |
+| `NS_Q3T_BENCH_GREEDY` | 0 | 1: the bench stage's requests take the greedy option, so the speech repeats and the samples (printed as a hash) compare between schedules and between streamed and whole | audio qwen3tts |
 | `NS_Q3T_EAGER` | 0 | 1: the silo's frame launched kernel by kernel, not replayed as a recorded graph (the A/B for the graph) | audio qwen3tts |
 | `NS_Q3T_STREAMING` | clone 1, built-in and designed voices 0 | the per-request option streaming's name: the text fed a token a frame; a request's options only, the variable itself is not read (--opt-streaming) | audio qwen3tts |
 | `NS_Q3T_TEMPERATURE` | 0.9 | the per-request option temperature's name: the talker's sampling temperature; a request's options only, the variable itself is not read (--opt-temperature) | audio qwen3tts |

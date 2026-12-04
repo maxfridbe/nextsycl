@@ -142,6 +142,22 @@ on the API, chips and "save voice" buttons on the page.
   is 10 ms (5.3 ms) a frame - the frame takes 12.3 ms (8.3 ms), the rest the ~550 small kernels' ramps, the
   attention and the draws. The codec decodes a minute in ~0.9 s after its chunk lengths' first use (two are made at
   load: +1.4 s). A model loads in 2-3 s from the page cache.
+  Streamed answers (2026-12-04; `nextsycl audio check DIR --stages bench` times every mode, a short sentence and a
+  446-character text, streamed and whole): the hand-outs fall at 8 frames, 32, 128 and each 300-frame chunk end (a
+  listener about to run dry is handed what there is), not at every codec bucket length, which decoded each chunk's
+  start again; the same samples (`decode_from` is exact for any cut). The ~36 s CustomVoice text, warm: B70 6.7 s
+  before, 6.2 s now (whole, not streamed: 6.0 s; first sound 0.18 s), generation 70 -> 76 tg frames/s (81 whole);
+  B65 8.1 -> 7.3 s (7.0 s whole), 58 -> 65 tg frames/s (71 whole). The prompt's prefill is padded to a few row counts
+  (32, 48, 64, 96, 128 ... with zero rows after the prompt; causal, so the last row is the same) and each of them run
+  once at load (`NS_Q3T_WARM_ROWS`, +0.3 s of load), so a new prompt length no longer costs oneDNN a primitive: a
+  first request of a length on the B65 took 0.25 s of prefill, now 0.02 s. Left as it was: the frame is 5.3 GB of
+  weights read in ~12.3 ms (B70, half) against ~11 ms at the 480 GB/s of a product, so a fused or software-pipelined
+  gemv gains nothing (tried: the next step's weights loaded before the norm's barrier, no faster on either card); an
+  in-context clone (its recording's frames are decoded again at each hand-out, so it keeps the codec's own early steps, 8 and 25 frames, and then hands out at 128 frames and chunk ends) streams a 3 s answer in 0.94 s on the B70 (0.95 before), 1.14 s on the B65 (1.16), 446 characters in 4.33 s / 5.35 s (4.65 / 5.55) - 70 / 57 tg frames/s against 80 / 72 whole; its Mimi encoder takes 0.15 s a new recording length. int8 stays opt-in: B70 CustomVoice 124 tg
+  frames/s whole (115 streamed), the first logits 1.9e-2 rel against half's 6.6e-4 and 138 of 30,705 forced codes
+  off; `NS_Q3T_INT8_KEEP=down` (the talker's and predictor's down projections stay half) 109 frames/s, 8.7e-3 and 101
+  (`o,down`: 8.4e-3, 89). Half's forced codes: 6 of 30,705 on both cards, as before this round (the 1 above was
+  the older driver's).
 - **Served** by the same audio server (`nextsycl audio serve qwen3-tts-custom --wfe`) and `:8000`'s `audio.speak`:
   `/v1/audio/speech` with `input` (the text), `voice`, `language`, `instructions`, `ref_audio` (a WAV, base64 or a
   data: URL), `ref_text`, `seconds` (the most), `seed`, `options` (`greedy`, `temperature`, `top-k`, `streaming`).

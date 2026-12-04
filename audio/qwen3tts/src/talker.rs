@@ -26,6 +26,29 @@ const HEAD: usize = 128;
 const EPS: f32 = 1e-6;
 const THETA: f32 = 1_000_000.0;
 
+/// Which matrices go int8 with `--opt-int8` (NS_Q3T_INT8_KEEP names those that stay half: `qkv`, `o`, `gu`, `down`
+/// (every layer's), `head` (the talker's codec head), `heads` (the predictor's), `pred` (all of the predictor),
+/// `first=N` / `last=N` (the talker's first / last N layers))
+struct Quant {
+    on: bool,
+    keep: Vec<String>,
+}
+
+impl Quant {
+    fn new(on: bool) -> Quant {
+        let keep = std::env::var("NS_Q3T_INT8_KEEP").unwrap_or_default().split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+        Quant { on, keep }
+    }
+
+    fn at(&self, what: &str, layer: usize, layers: usize, pred: bool) -> bool {
+        if !self.on || self.keep.iter().any(|k| k == what || (pred && k == "pred")) {
+            return false;
+        }
+        let n = |pre: &str| self.keep.iter().find_map(|k| k.strip_prefix(pre)?.parse::<usize>().ok()).unwrap_or(0);
+        pred || (layer >= n("first=") && layer + n("last=") < layers)
+    }
+}
+
 pub(crate) struct Layer {
     pub(crate) in_norm: DevBuf,
     pub(crate) post_norm: DevBuf,
@@ -68,9 +91,11 @@ pub struct Cache {
 }
 
 impl Lm {
-    fn load(ops: &Ops, f: &Shards, p: &str, int8: bool) -> Result<Lm> {
+    fn load(ops: &Ops, f: &Shards, p: &str, quant: &Quant, pred: bool) -> Result<Lm> {
         let mut layers = Vec::new();
+        let total = (0..).take_while(|l| f.find(&format!("{p}layers.{l}.input_layernorm.weight")).is_ok()).count();
         for l in 0.. {
+            let int8 = |what: &str| quant.at(what, l, total, pred);
             let pre = format!("{p}layers.{l}.");
             if f.find(&format!("{pre}input_layernorm.weight")).is_err() {
                 break;
@@ -83,10 +108,10 @@ impl Lm {
                 post_norm: f.dev_f32(ops, &n("post_attention_layernorm"))?,
                 q_norm: f.dev_f32(ops, &n("self_attn.q_norm"))?,
                 k_norm: f.dev_f32(ops, &n("self_attn.k_norm"))?,
-                qkv: f.mat(ops, &[(&n("self_attn.q_proj"), 0, q), (&n("self_attn.k_proj"), 0, k), (&n("self_attn.v_proj"), 0, k)], int8)?,
-                o: f.mat1(ops, &n("self_attn.o_proj"), int8)?,
-                gu: f.mat(ops, &[(&n("mlp.gate_proj"), 0, ffn), (&n("mlp.up_proj"), 0, ffn)], int8)?,
-                down: f.mat1(ops, &n("mlp.down_proj"), int8)?,
+                qkv: f.mat(ops, &[(&n("self_attn.q_proj"), 0, q), (&n("self_attn.k_proj"), 0, k), (&n("self_attn.v_proj"), 0, k)], int8("qkv"))?,
+                o: f.mat1(ops, &n("self_attn.o_proj"), int8("o"))?,
+                gu: f.mat(ops, &[(&n("mlp.gate_proj"), 0, ffn), (&n("mlp.up_proj"), 0, ffn)], int8("gu"))?,
+                down: f.mat1(ops, &n("mlp.down_proj"), int8("down"))?,
             });
         }
         let Some(first) = layers.first() else { return Err(Error(format!("no {p}layers in the checkpoint"))) };
@@ -117,7 +142,7 @@ impl Lm {
             act: DevBuf::f32(g, r * self.ffn)?,
             tmp: DevBuf::f32(g, r * self.hidden)?,
             xh: DevBuf::new(g, r * widest * 2)?,
-            wh: match self.layers.first().is_some_and(|l| l.qkv.scale.is_some()) {
+            wh: match self.layers.iter().any(|l| [&l.qkv, &l.o, &l.gu, &l.down].iter().any(|m| m.scale.is_some())) {
                 true => Some(DevBuf::new(g, self.layers.iter().flat_map(|l| [&l.qkv, &l.o, &l.gu, &l.down]).map(|m| m.n * m.k).max().unwrap_or(0) * 2)?),
                 false => None,
             },
@@ -205,6 +230,18 @@ pub fn profiling() -> bool {
     std::env::var("NS_Q3T_PROFILE").is_ok_and(|v| v == "1")
 }
 
+/// The prompt's rows are put through the talker padded up to one of a few lengths: oneDNN makes a product's primitive
+/// once for each number of rows (230 ms on the B65, every new prompt length), and the rows after the prompt's change
+/// none of its own (every kernel but attention works a row at a time, and attention is causal)
+pub fn pad_rows(l: usize) -> usize {
+    // NS_Q3T_PAD_ROWS=0: the prompt's own length (the A/B)
+    if std::env::var("NS_Q3T_PAD_ROWS").is_ok_and(|v| v == "0") {
+        return l;
+    }
+    const BUCKETS: [usize; 14] = [32, 48, 64, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024];
+    BUCKETS.iter().copied().find(|b| *b >= l).unwrap_or(l.div_ceil(256) * 256)
+}
+
 /// What a frame's draws follow
 pub struct Drawing {
     pub talker: Draw,
@@ -219,10 +256,11 @@ pub struct Drawing {
 
 impl Talker {
     pub fn load(ops: &Ops, f: &Shards, int8: bool, log: &mut dyn FnMut(String)) -> Result<Talker> {
+        let quant = Quant::new(int8);
         let t0 = std::time::Instant::now();
-        let lm = Lm::load(ops, f, "talker.model.", int8)?;
+        let lm = Lm::load(ops, f, "talker.model.", &quant, false)?;
         log(format!("talker: {} layers of {} ({} / {} heads, {} SwiGLU) in {:.1} s", lm.layers.len(), lm.hidden, lm.heads, lm.kv, lm.ffn, t0.elapsed().as_secs_f64()));
-        let pred = Lm::load(ops, f, "talker.code_predictor.model.", int8)?;
+        let pred = Lm::load(ops, f, "talker.code_predictor.model.", &quant, true)?;
         let groups = (0..).take_while(|i| f.find(&format!("talker.code_predictor.lm_head.{i}.weight")).is_ok()).count() + 1;
         let vocab = f.shape("talker.model.codec_embedding.weight")?[0];
         let pvocab = f.shape("talker.code_predictor.model.codec_embedding.0.weight")?[0];
@@ -230,9 +268,9 @@ impl Talker {
         parts.extend((0..groups - 1).map(|i| (format!("talker.code_predictor.model.codec_embedding.{i}.weight"), pvocab)));
         let refs: Vec<(&str, usize, usize)> = parts.iter().map(|(n, r)| (n.as_str(), 0, *r)).collect();
         let table = f.mat(ops, &refs, false)?.w;
-        let heads = (0..groups - 1).map(|i| f.mat1(ops, &format!("talker.code_predictor.lm_head.{i}.weight"), int8)).collect::<Result<Vec<_>>>()?;
+        let heads = (0..groups - 1).map(|i| f.mat1(ops, &format!("talker.code_predictor.lm_head.{i}.weight"), quant.at("heads", 0, 1, true))).collect::<Result<Vec<_>>>()?;
         let t = Talker {
-            head: f.mat1(ops, "talker.codec_head.weight", int8)?,
+            head: f.mat1(ops, "talker.codec_head.weight", quant.at("head", 0, 1, false))?,
             proj: f.mat1(ops, "talker.code_predictor.small_to_mtp_projection.weight", false)?,
             proj_b: f.dev_f32(ops, "talker.code_predictor.small_to_mtp_projection.bias")?,
             fc1: f.mat1(ops, "talker.text_projection.linear_fc1.weight", false)?,
@@ -259,7 +297,7 @@ impl Talker {
         let g = &ops.gpu;
         let h = self.lm.hidden;
         Ok(Session {
-            lm: self.lm.cache(ops, prompt, prompt + frames + 2)?,
+            lm: self.lm.cache(ops, pad_rows(prompt), (prompt + frames + 2).max(pad_rows(prompt)))?,
             pred: self.pred.cache(ops, 2, self.groups + 1)?,
             last: DevBuf::f32(g, h)?,
             logits: DevBuf::f32(g, self.vocab.max(self.pvocab))?,
@@ -317,9 +355,28 @@ impl Talker {
     pub fn prefill(&self, ops: &Ops, nsd: &Nsd, s: &Session, rows: &[f32]) -> Result<()> {
         let h = self.lm.hidden;
         let l = rows.len() / h;
-        s.lm.x.write(0, &bytes(rows))?;
-        self.lm.pass(ops, nsd, &s.lm, l, 0)?;
+        // padded (zero rows) to a length the products have primitives for; a session's rows are made for it
+        let lp = pad_rows(l).min(s.lm.t).max(l);
+        let mut padded = rows.to_vec();
+        padded.resize(lp * h, 0.0);
+        s.lm.x.write(0, &bytes(&padded))?;
+        self.lm.pass(ops, nsd, &s.lm, lp, 0)?;
         s.last.copy_within(0, &s.lm.out, (l - 1) * h * 4, h * 4)?;
+        ops.gpu.sync()
+    }
+
+    /// The prefill's products made for every padded length up to `rows` (a request's first sight of a length costs
+    /// its primitives otherwise): a pass over zeros
+    pub fn warm_prefill(&self, ops: &Ops, nsd: &Nsd, rows: usize) -> Result<()> {
+        let s = self.session(ops, rows, 1)?;
+        s.lm.x.fill(0)?;
+        let mut done = 0;
+        for l in (1..=rows).filter(|l| pad_rows(*l) == *l) {
+            if l > done {
+                self.lm.pass(ops, nsd, &s.lm, l, 0)?;
+                done = l;
+            }
+        }
         ops.gpu.sync()
     }
 
@@ -416,4 +473,46 @@ impl Talker {
 /// Floats as their bytes
 pub fn bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts_pad_to_a_few_lengths() {
+        // (not under NS_Q3T_PAD_ROWS=0, the A/B)
+        if std::env::var("NS_Q3T_PAD_ROWS").is_ok_and(|v| v == "0") {
+            return;
+        }
+        assert_eq!(pad_rows(1), 32);
+        assert_eq!(pad_rows(32), 32);
+        assert_eq!(pad_rows(33), 48);
+        assert_eq!(pad_rows(129), 160);
+        assert_eq!(pad_rows(1024), 1024);
+        assert_eq!(pad_rows(1025), 1280);
+        // never below the prompt, and the lengths up to 1,024 are few
+        let mut seen = std::collections::BTreeSet::new();
+        for l in 1..=1024 {
+            assert!(pad_rows(l) >= l);
+            seen.insert(pad_rows(l));
+        }
+        assert_eq!(seen.len(), 14);
+    }
+
+    #[test]
+    fn int8_keeps_what_it_is_told() {
+        let q = |keep: &[&str]| Quant { on: true, keep: keep.iter().map(|k| k.to_string()).collect() };
+        // everything int8 by default; nothing without --opt-int8
+        assert!(q(&[]).at("down", 3, 28, false));
+        assert!(!Quant { on: false, keep: vec![] }.at("down", 3, 28, false));
+        // a matrix kind kept in half, in both models
+        assert!(!q(&["down"]).at("down", 3, 28, false) && !q(&["down"]).at("down", 1, 5, true));
+        assert!(q(&["down"]).at("gu", 3, 28, false));
+        // the predictor kept whole; the talker's first and last layers
+        assert!(!q(&["pred"]).at("qkv", 0, 5, true) && !q(&["pred"]).at("heads", 0, 1, true) && q(&["pred"]).at("qkv", 0, 28, false));
+        let e = q(&["first=2", "last=3"]);
+        assert!(!e.at("qkv", 1, 28, false) && e.at("qkv", 2, 28, false) && e.at("qkv", 24, 28, false) && !e.at("qkv", 25, 28, false));
+        assert!(e.at("qkv", 0, 5, true), "the predictor's layers are not the talker's");
+    }
 }
