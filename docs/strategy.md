@@ -172,7 +172,12 @@ Examples from today:
 
   Sweep every matrix family. Don't guess.
 - **Tensor-core products with half activations** are a precision change too: an option with its own check, not a
-  silent default (Ming round 2 is measuring this).
+  silent default. Ming round 2 measured both (B70, 32 s text, tg):
+  - XMX/DPAS for the flow's 6-row products (`NS_MG3_XMX`): 88 → 110 frames/s, likeness -0.002, every stage as exact
+    as the default. What made it pay: pack and norm the activations to half in a separate small prep kernel. The
+    first design staged them through local memory inside the product and was slower than the default (56).
+  - int8 flow weights on top (`ming3-tts-int8` card): 132 frames/s, likeness -0.004, a 1.6% mean latent error per step.
+    It is borderline, so it stays off by default.
 
 ### 3.8 A backward pass for voice fitting (Libra-TTS)
 - Fitting a 2,048-d voice row with the model frozen needs activation gradients only, not weight gradients.
@@ -193,6 +198,7 @@ B70 unless stated. "Real time" is seconds of speech per second of compute.
 | FireRedTTS3 | 21 patches/s (3.4x real time); one sentence 2.4 s | 53 patches/s (8.4x); 0.95 s (+0.4 s prompt) | fused gemv backbone, fused flow block, oneDNN products, 2 graphs per patch, prompt cache, resampler |
 | FireRedTTS3 prompt, 14.6 s clip | 0.45 s | 0.077 s | CAM++ on the card |
 | Ming-3.0-tts | 49.6 frames/s (4.0x); sentence 1.7 s | 88 frames/s (7.0x); 1.0 s | fused gemv/attention/rope, 2 graphs per frame, padded prompt down-projection |
+| Ming-3.0-tts, opt-in | 88 frames/s | XMX 110, int8 132 (B65 58 → 87 / 103) | DPAS products with half activations; int8 flow weights |
 | AuK, 7.9 s sentence (warm) | 4.0 s | 2.1 s (int8 1.9 s) | grouped conv rewrite ×2, in-place attention, fused element-wise ops, recording cache, warmed VAE windows |
 | AuK, 7.9 s sentence (cold) | 6.8 s | 2.5 s | the same, plus warm-up at load |
 | AuK, 45 s text | 16.8 s | 7.4 s | the same |
