@@ -914,6 +914,28 @@ mod tests {
         assert!(makers >= 20, "the picture-making cards were not found ({makers})");
     }
 
+    /// An audio card's `defaults.steps` / `defaults.cfg` are the model's settings (the audio server puts them over the
+    /// engine's coded ones): whole steps from 1 to 100, guidance from 0 to 20; the speech cards with a flow stage state them
+    #[test]
+    fn every_audio_cards_steps_and_guidance_are_within_the_rules() {
+        let cat = repo_cards();
+        let mut with_steps = 0;
+        for m in cat.models.iter().filter(|m| s(m, "kind") == "audio") {
+            let id = s(m, "id");
+            let d = &m["defaults"];
+            if !d["steps"].is_null() {
+                with_steps += 1;
+                assert!(d["steps"].as_u64().is_some_and(|x| (1..=100).contains(&x)), "{id}: defaults.steps is a whole number from 1 to 100");
+            }
+            if !d["cfg"].is_null() {
+                assert!(d["cfg"].as_f64().is_some_and(|x| (0.0..=20.0).contains(&x)), "{id}: defaults.cfg is from 0 to 20");
+            }
+        }
+        assert!(with_steps >= 8, "the audio cards with steps were not found ({with_steps})");
+        let ming = cat.models.iter().find(|m| s(m, "id") == "ming3-tts").expect("ming3-tts card");
+        assert!(ming["defaults"]["steps"].is_u64() && ming["defaults"]["cfg"].is_number(), "ming3-tts states its flow steps and guidance");
+    }
+
     #[test]
     fn a_files_tensors_are_a_prefix_or_patterns() {
         assert_eq!(tensor_patterns(&json!("visual.")), Some(vec!["visual.".to_string()]));

@@ -52,6 +52,9 @@ export function Speak() {
   if (!sp) return <div class="hint">connecting…</div>;
   const max = state.info?.defaults?.max_seconds ?? 600;
   const open = panelOpen("advanced");
+  // an engine with a flow stage reports its steps (defaults.steps > 0: the model's own, from its card): the others have none to set
+  const dd = state.info?.defaults;
+  const flow = (dd?.steps ?? 0) > 0;
   return (
     <div class="create">
       <div class="lab">text <span class="hint">what to say; punctuation sets the pauses</span></div>
@@ -196,13 +199,20 @@ export function Speak() {
         </label>
       </div>
       <div class="sub">
-        <div class="subhead" on={{ click: () => togglePanel("advanced") }}><span class="chev">{open ? "▾" : "▸"}</span> Advanced</div>
+        <div class="subhead" on={{ click: () => togglePanel("advanced") }}><span class="chev">{open ? "▾" : "▸"}</span> Advanced{flow ? ` (${f.steps ?? dd?.steps} steps · guidance ${f.cfg ?? dd?.cfg})` : ""}</div>
         {open
           ? <div class="subbody">
               <div class="row">
-                {sp.design || sp.direction
-                  ? <label attrs={{ title: "guidance with an instruction (1: none)" }}>cfg
-                      <input attrs={{ type: "number", min: 1, max: 10, step: 0.5, placeholder: String(state.info?.defaults?.cfg ?? "") }}
+                {flow
+                  ? <label attrs={{ title: "the flow stage's Euler steps for each frame (more: slower, often a little cleaner; empty: the model's own)" }}>steps
+                      <input attrs={{ type: "number", min: 1, max: dd?.max_steps ?? 100, step: 1, placeholder: String(dd?.steps ?? "") }}
+                             props={{ value: f.steps === null ? "" : String(f.steps) }}
+                             on={{ change: (e: Event) => { const t = (e.target as HTMLInputElement).value.trim(); state.form.steps = t === "" ? null : Number(t); saveForm(); render(); } }} />
+                    </label>
+                  : null}
+                {flow || sp.design || sp.direction
+                  ? <label attrs={{ title: flow ? "the flow stage's guidance (1: none; empty: the model's own)" : "guidance with an instruction (1: none)" }}>{flow ? "guidance (cfg)" : "cfg"}
+                      <input attrs={{ type: "number", min: flow ? 0 : 1, max: dd?.max_cfg ?? 10, step: 0.1, placeholder: String(dd?.cfg ?? "") }}
                              props={{ value: f.cfg === null ? "" : String(f.cfg) }}
                              on={{ change: (e: Event) => { const t = (e.target as HTMLInputElement).value.trim(); state.form.cfg = t === "" ? null : Number(t); saveForm(); render(); } }} />
                     </label>

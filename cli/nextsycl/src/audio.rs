@@ -250,7 +250,7 @@ fn gen(cfg: &Config, args: &[String]) -> Result<(), String> {
         given.insert("abc".into(), std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?);
     }
     nextsycl_core::options::resolve(&given, k.options, nextsycl_core::At::Request, k.name)?;
-    let req = AudioRequest {
+    let mut req = AudioRequest {
         prompt: prompt.clone(),
         lyrics: lyrics.clone(),
         seconds: num(args, "--seconds")?,
@@ -271,6 +271,9 @@ fn gen(cfg: &Config, args: &[String]) -> Result<(), String> {
     if req.source.is_some() && !e.sources() {
         return Err(format!("--source: {} makes no song from a recording (acestep does: --opt-task cover | repaint | edit; yue2 with its sheetsage file: a cover)", e.arch()));
     }
+    // the card's steps and guidance are the model's settings (as the server applies them)
+    let card = nextsycl_serve::audio::CardDefaults::from_entry(&m)?;
+    card.fill(e.defaults(), &mut req);
     let t0 = std::time::Instant::now();
     // frames a second of sound: speech 12.5 (S2 Pro 21.5), songs 25
     let fps = match e.arch() {
@@ -345,7 +348,7 @@ fn gen(cfg: &Config, args: &[String]) -> Result<(), String> {
     let comment = match e.speech() {
         Some(_) => format!("model {id}, seed {seed}, voice {}, language {}, instructions {}", req.voice.as_deref().unwrap_or("-"),
                            req.language.as_deref().unwrap_or("auto"), req.instructions.as_deref().unwrap_or("-")),
-        None => format!("model {id}, seed {seed}, steps {}, cfg {}", req.steps.unwrap_or(e.defaults().steps), req.cfg.unwrap_or(e.defaults().cfg)),
+        None => format!("model {id}, seed {seed}, steps {}, cfg {}", req.steps.unwrap_or(card.over(e.defaults()).steps), req.cfg.unwrap_or(card.over(e.defaults()).cfg)),
     };
     let lyr = lyrics.unwrap_or_default();
     audio.write_wav(&path, &[("INAM", &prompt), ("ICMT", &comment), ("ILYR", &lyr)])?;
@@ -692,6 +695,8 @@ fn serve_here(m: &Value, files: ModelFiles, args: &[String], out: PathBuf, cfg: 
         .unwrap_or_default();
     let addr = format!("{}:{}", opt(args, "--host").unwrap_or("127.0.0.1"), opt(args, "--port").unwrap_or("8087"));
     let mut srv = nextsycl_serve::audio::AudioServer::new(m["id"].as_str().unwrap_or("audio").to_string(), g, e, Some(out), wfe, cors)?;
+    // the card's steps and guidance are the model's settings (validated here: a card out of range does not load)
+    srv.card = nextsycl_serve::audio::CardDefaults::from_entry(m)?;
     srv.idle = crate::served::idle_exit(args)?;
     Arc::new(srv).run(&addr)
 }

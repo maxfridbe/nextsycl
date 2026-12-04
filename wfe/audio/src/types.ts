@@ -5,6 +5,9 @@ export interface Defaults {
   max_seconds: number;
   steps: number;
   cfg: number;
+  /** the most steps and guidance the server takes */
+  max_steps?: number;
+  max_cfg?: number;
   /** samples a second of what it returns */
   rate: number;
 }

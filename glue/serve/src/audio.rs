@@ -76,9 +76,60 @@ pub fn route_infos() -> Vec<rpcgen::RouteInfo> {
     routes::infos()
 }
 
+/// The model card's `defaults.steps` / `defaults.cfg`: the model's setting, above the engine's coded value (which stays
+/// the fallback when the card says nothing)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CardDefaults {
+    pub steps: Option<u32>,
+    pub cfg: Option<f32>,
+}
+
+/// The most flow steps a card or a request may ask for
+pub const MAX_STEPS: u32 = 100;
+/// The largest guidance
+pub const MAX_CFG: f32 = 20.0;
+
+impl CardDefaults {
+    /// From a registry entry (the card's `defaults`); an out-of-range value is an error (steps 1..=100, cfg 0..=20)
+    pub fn from_entry(m: &Value) -> Result<CardDefaults, String> {
+        let d = &m["defaults"];
+        let steps = match &d["steps"] {
+            Value::Null => None,
+            v => Some(v.as_u64().filter(|s| (1..=MAX_STEPS as u64).contains(s)).ok_or(format!("defaults.steps {v}: a whole number from 1 to {MAX_STEPS}"))? as u32),
+        };
+        let cfg = match &d["cfg"] {
+            Value::Null => None,
+            v => Some(v.as_f64().filter(|c| (0.0..=MAX_CFG as f64).contains(c)).ok_or(format!("defaults.cfg {v}: from 0 to {MAX_CFG}"))? as f32),
+        };
+        Ok(CardDefaults { steps, cfg })
+    }
+
+    /// The card's setting reaches the engine as the request's own where the request has none (an engine reads `req.steps` first)
+    pub fn fill(&self, coded: nextsycl_audio::Defaults, req: &mut nextsycl_audio::AudioRequest) {
+        if req.steps.is_none() && coded.steps > 0 {
+            req.steps = self.steps;
+        }
+        if req.cfg.is_none() {
+            req.cfg = self.cfg;
+        }
+    }
+
+    /// The engine's defaults with the card's over them: steps only for an engine with a flow stage (coded steps > 0:
+    /// the others have no steps to set), guidance whenever the card gives it
+    pub fn over(&self, mut d: nextsycl_audio::Defaults) -> nextsycl_audio::Defaults {
+        if d.steps > 0 {
+            d.steps = self.steps.unwrap_or(d.steps);
+        }
+        d.cfg = self.cfg.unwrap_or(d.cfg);
+        d
+    }
+}
+
 pub struct AudioServer {
     /// the model id clients name
     pub model: String,
+    /// the card's steps and guidance (the settings of the model: what a request without them gets)
+    pub card: CardDefaults,
     /// where songs are saved (and served from); none: only returned
     pub out_dir: Option<PathBuf>,
     /// the built front ends (dist/wfe); none: no page
@@ -177,7 +228,7 @@ impl AudioServer {
         }
         let tele = Telemetry::start(std::slice::from_ref(&gpu.pci));
         let history = Mutex::new(out_dir.as_deref().map(earlier).unwrap_or_default());
-        Ok(AudioServer { model, out_dir, wfe, cors, gpu, tele, engine: RwLock::new(engine), slots: Default::default(), progress: Mutex::new(json!({"busy": false})),
+        Ok(AudioServer { model, card: CardDefaults::default(), out_dir, wfe, cors, gpu, tele, engine: RwLock::new(engine), slots: Default::default(), progress: Mutex::new(json!({"busy": false})),
                          idle: None, loaded_at: crate::idle::wall(), waiting: AtomicUsize::new(0), cancel: Default::default(), history,
                          vram_loaded: AtomicU64::new(own_vram_mb()), retire: AtomicBool::new(false), sessions: AtomicUsize::new(0) })
     }
@@ -299,7 +350,7 @@ impl AudioServer {
             // busy: what does not change
             return json!({"model": self.model, "busy": true});
         };
-        let d = e.defaults();
+        let d = self.card.over(e.defaults());
         json!({
             "model": self.model, "arch": e.arch(), "lyrics": e.lyrics(), "wfe": self.wfe.is_some(),
             "recogniser": e.recogniser().map(|r| json!({"languages": r.languages, "words": r.words, "translate": r.translate})),
@@ -307,7 +358,8 @@ impl AudioServer {
                                                  "clone": sp.clone, "clone_needs_text": sp.clone_needs_text, "clone_takes_text": sp.clone_takes_text,
                                                  "direction": sp.direction, "events": sp.events, "requires": sp.requires,
                                                  "speakers": sp.speakers.max(1), "enrolled": sp.enrolled})),
-            "defaults": {"seconds": f(d.seconds), "max_seconds": f(d.max_seconds), "steps": d.steps, "cfg": f(d.cfg), "rate": d.rate},
+            "defaults": {"seconds": f(d.seconds), "max_seconds": f(d.max_seconds), "steps": d.steps, "cfg": f(d.cfg), "rate": d.rate,
+                         "max_steps": MAX_STEPS, "max_cfg": f(MAX_CFG)},
             "options": e.options().iter().filter(|o| o.at != nextsycl_core::At::Load)
                 .map(|o| json!({"name": o.name, "value": o.value, "help": o.help})).collect::<Vec<_>>(),
             "report": e.report(),
@@ -869,7 +921,17 @@ impl AudioServer {
         if let Some(f) = enrolled {
             req.extra.insert("enrolled".into(), f);
         }
-        let d = engine.defaults();
+        let coded = engine.defaults();
+        let d = self.card.over(coded);
+        if let Some(x) = req.steps {
+            if coded.steps > 0 && !(1..=MAX_STEPS).contains(&x) {
+                return Err(bad(format!("steps {x}: from 1 to {MAX_STEPS}")));
+            }
+        }
+        if req.cfg.is_some_and(|c| !(0.0..=MAX_CFG).contains(&c)) {
+            return Err(bad(format!("cfg: from 0 to {MAX_CFG}")));
+        }
+        self.card.fill(coded, &mut req);
         let (steps, cfg) = (req.steps.unwrap_or(d.steps), req.cfg.unwrap_or(d.cfg));
         let t0 = Instant::now();
         let j0 = self.tele.joules();
@@ -1463,6 +1525,37 @@ pub fn spoken_spans(words: &[nextsycl_audio::Timed], gap: f64) -> Vec<(f64, f64)
         }
     }
     out
+}
+
+#[cfg(test)]
+mod card_defaults_tests {
+    use super::*;
+    use nextsycl_audio::Defaults;
+
+    fn coded(steps: u32) -> Defaults {
+        Defaults { seconds: 30.0, max_seconds: 60.0, steps, cfg: 2.0, rate: 44100 }
+    }
+
+    #[test]
+    fn a_cards_steps_and_guidance_are_the_models_defaults() {
+        let c = CardDefaults::from_entry(&json!({"defaults": {"steps": 16, "cfg": 2.5}})).unwrap();
+        let d = c.over(coded(10));
+        assert_eq!((d.steps, d.cfg), (16, 2.5));
+        // a card that says nothing leaves the engine's coded values
+        let n = CardDefaults::from_entry(&json!({"defaults": {"seconds": 30}})).unwrap();
+        let d = n.over(coded(10));
+        assert_eq!((d.steps, d.cfg), (10, 2.0));
+        // an engine without a flow stage takes no steps
+        assert_eq!(c.over(coded(0)).steps, 0);
+    }
+
+    #[test]
+    fn a_cards_values_are_checked() {
+        for bad in [json!({"steps": 0}), json!({"steps": 101}), json!({"steps": "ten"}), json!({"cfg": -1}), json!({"cfg": 21})] {
+            assert!(CardDefaults::from_entry(&json!({"defaults": bad})).is_err(), "{bad}");
+        }
+        assert!(CardDefaults::from_entry(&json!({"defaults": {"steps": 100, "cfg": 0}})).is_ok());
+    }
 }
 
 #[cfg(test)]
