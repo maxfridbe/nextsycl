@@ -1,0 +1,47 @@
+# FireRedTTS3 Base (voice cloning in 24 languages and 21 Chinese dialects, 24 kHz: a recording and its transcript)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: fireredtts3
+kind: audio
+arch: fireredtts3
+license: apache-2.0
+commercial: true
+license_note: 'FireRedTTS3-Base (FireRedTeam, Apache-2.0: the weights, the code and the CAM++ speaker encoder it carries); it clones voices: clone only your own or one you have permission to use.'
+title: FireRedTTS3 Base (speech in a voice cloned from a recording and its transcript; 24 languages and 21 Chinese dialects, 24 kHz)
+summary: 'FireRedTeam''s FireRedTTS3 Base speaks 24 languages and 21 Chinese dialects at 24 kHz in a voice cloned from a recording and its transcript. Checked against the reference to float32 round-off; about 2.5x real time on a B70 in about 5 GiB.'
+about: 'FireRedTTS3-Base: a Qwen3-1.7B backbone over [speaker, text, the recording''s patches], a patch (4 latents of RedAE, 0.16 s) at a time from an 11-block flow-matching head (10 Euler steps, guidance 2), a stop head; RedAE (an 18-layer Qwen3 autoencoder with an inverse STFT) turns the recording into latents and the latents into 24 kHz sound; a CAM++ speaker embedding. The weights are float32 files, half on the card. No built-in voices, no instructions: the voice and its manner come from the recording, which needs its transcript.'
+gpus: '0,1'
+vram_gib: 5.5                   # its memory on the card when it runs (4.8 GiB loaded, measured on a B65)
+speech:
+- clone
+- transcript                    # the recording's transcript is the start of the prompt
+annotations_note: 'Plain text: no inline tags, no instructions. The text is cleaned (Markdown marks, emoji) and split into sentences of about 60-80 tokens, each its own generation joined by a 50 ms cross-fade. The reference''s text normalization (numbers, dates) is not ported: write numbers as words.'
+annotations: []
+defaults:
+  seconds: 60.0
+env: {}
+files:
+  model:
+    key: frt3-model
+    url: https://huggingface.co/FireRedTeam/FireRedTTS3/resolve/dcf1bdcd1b8b25b382fa84c3e34eb82e3054a610/fireredtts3_base/model.safetensors
+    size: 8482608484
+    sha256: d6ceed109a04207ef48bc669fb68248d3a44d990fcf2b9641990a6134d2ebb8a
+    path: fireredtts3/fireredtts3_base/model.safetensors
+  redae:
+    key: frt3-redae
+    url: https://huggingface.co/FireRedTeam/FireRedTTS3/resolve/dcf1bdcd1b8b25b382fa84c3e34eb82e3054a610/redae/model.safetensors
+    size: 3775160672
+    sha256: 0723e87fdaf46d377f01aa32ce56b43f43f9b249415bc8b8f81040eaa8b14abe
+    path: fireredtts3/redae/model.safetensors
+  speaker:
+    key: frt3-campp
+    url: https://huggingface.co/FireRedTeam/FireRedTTS3/resolve/dcf1bdcd1b8b25b382fa84c3e34eb82e3054a610/campp/campplus_voxceleb.bin
+    size: 29357703
+    sha256: 5b1a88b6f8d85826fabef804779c3372b42f3af21457fa48bd5c097c0686b2de
+    path: fireredtts3/campp/campplus_voxceleb.bin
+  tokenizer:
+    key: frt3-tokenizer
+    url: https://huggingface.co/FireRedTeam/FireRedTTS3/resolve/dcf1bdcd1b8b25b382fa84c3e34eb82e3054a610/text_tokenizer/tokenizer.json
+    size: 11422654
+    sha256: aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4
+    path: fireredtts3/text_tokenizer/tokenizer.json
+guide: guides/fireredtts3.md

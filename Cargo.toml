@@ -14,6 +14,7 @@ members = [
     "video/contract", "video/example", "video/h3", "video/hunyuanvideo15",
     "audio/contract", "audio/example", "audio/minimaxmusic3", "audio/qwen3tts", "audio/voxcpm2", "audio/breezetts2", "audio/vibevoice",
     "audio/s2pro", "audio/omnivoice", "audio/voxtraltts", "audio/whisper", "audio/acestep", "audio/yue2", "audio/sophon", "audio/haru", "audio/zonos3", "audio/voiceisolator",
+    "audio/fireredtts3",
     "glue/models", "glue/serve",
     "cli/nextsycl",
 ]
@@ -81,6 +82,7 @@ nextsycl-audio-example = { path = "audio/example" }
 nextsycl-audio-minimaxmusic3 = { path = "audio/minimaxmusic3" }
 nextsycl-audio-qwen3tts = { path = "audio/qwen3tts" }
 nextsycl-audio-voxcpm2 = { path = "audio/voxcpm2" }
+nextsycl-audio-fireredtts3 = { path = "audio/fireredtts3" }
 nextsycl-audio-breezetts2 = { path = "audio/breezetts2" }
 nextsycl-audio-vibevoice = { path = "audio/vibevoice" }
 nextsycl-audio-s2pro = { path = "audio/s2pro" }
