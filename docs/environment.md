@@ -427,6 +427,14 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_LIBRA_TEMPERATURE` | 0.5 | the per-request option temperature's name: the first and the residual codes' temperature; a request's options only (--opt-temperature) | audio qwen3tts (libra-tts) |
 | `NS_LIBRA_TOP_K` | 50 | the per-request option top-k's name: the first code's top-k; a request's options only (--opt-top-k) | audio qwen3tts (libra-tts) |
 | `NS_LIBRA_PACE` | - | the per-request option pace's name: slow / fast, with a style (instructions); a request's options only (--opt-pace) | audio qwen3tts (libra-tts) |
+| `NS_MING3_TASK` | - | the per-request option task's name: tts, design, freeform, ip, basic, emotion or dialect (by default from what the request carries); a request's options only (--opt-task) | audio ming3 |
+| `NS_MING3_EMOTION` | - | the per-request option emotion's name: 高兴 / 悲伤 / 愤怒 / 恐惧 / 厌恶 / 惊讶 / 中性; a request's options only (--opt-emotion) | audio ming3 |
+| `NS_MING3_SPEED` | - | the per-request option speed's name: 慢速 / 中速 / 快速 (with pitch and volume); a request's options only (--opt-speed) | audio ming3 |
+| `NS_MING3_PITCH` | - | the per-request option pitch's name: 低 / 中 / 高; a request's options only (--opt-pitch) | audio ming3 |
+| `NS_MING3_VOLUME` | - | the per-request option volume's name: 低 / 中 / 高; a request's options only (--opt-volume) | audio ming3 |
+| `NS_MING3_DIALECT` | - | the per-request option dialect's name: cantonese or chuanyu dialect; a request's options only (--opt-dialect) | audio ming3 |
+| `NS_MING3_SPLIT` | 24 | the per-request option split's name: the text is cut into fragments of about this many words or characters, each made on its own; a request's options only (--opt-split) | audio ming3 |
+| `NS_MING3_TRIM` | 1 | the per-request option trim's name: 0 keeps the silence the model leaves after each fragment (1 cuts it to 0.3 s, as the reference); a request's options only (--opt-trim) | audio ming3 |
 | `NS_LIBRA_CHECKPOINT` | - | `nextsycl audio voice enroll NAME --arch libra-tts` / `audio libra-fit`: the Ekam/Libra-TTS download (model.safetensors, config.json, tokenizer.json, frontend/, speech_tokenizer/) when no `--dir` / `--model` names it (else the first registered libra-tts model); `--python`'s enroll.py reads it too | cli (audio voice enroll) |
 | `NS_LIBRA_CLONING` | 0 | 1: Libra-TTS clones again - a recording (ref_audio, with the optional speaker file), a saved voice's enrolled row, a recording in context. Off by default (the user's decision 2026-12-04; docs/ports/libra-tts.md): the engine refuses them and the card offers neither `clone` nor `enrolled` | audio qwen3tts (libra) |
 | `NS_LIBRA_ENROL_MODE` | 0 | Libra's GPU enrolment: the products' oneMKL compute mode - 0 float32, 1 bf16x3, 2 bf16x2, 3 tf32 (faster, less exact; 0 is the one checked against enroll.py) | audio qwen3tts (libra enrol) |

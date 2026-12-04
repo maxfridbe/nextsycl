@@ -549,3 +549,24 @@ nextsycl audio check <reference dump dir> --model fireredtts3 [--stages tokens,s
 - **Speed** (2026-12-04, half): B70 21 patches a second (6.25 is real time; 3.3x), B65 19; 4.8 GiB on the card.
 - **Clone** (4 LibriSpeech speakers, 8 clips): likeness 0.953 (WavLM x-vector), WER 0.008; Qwen3-TTS Base 0.961 / 0.008.
 - Text normalization (numbers, dates) is not ported; write them as words. Details: [ports/fireredtts3.md](ports/fireredtts3.md).
+
+## Ming-3.0-tts
+
+Ming-3.0-tts (`audio/ming3`, inclusionAI's 0.5B checkpoint, MIT): speech in Chinese, English, Japanese, Korean, German,
+French and Spanish at 44.1 kHz. A Qwen2 language model writes a hidden state a step, a flow-matching DiT (10 Euler
+steps, guidance 2) makes the next 64-d AudioVAE latent from it (12.5 a second), a stop head ends it. A recording and its
+transcript clone a voice (the recording's CAM++ embedding and latents go into the prompt); a description in
+`instructions` designs one; 36 voices are built in.
+
+```sh
+nextsycl models pull ming3-tts
+nextsycl audio gen "Hello there." --model ming3-tts --ref-audio r.wav --ref-text "what r.wav says"
+nextsycl audio gen "你好。" --model ming3-tts --voice 灵小柔      # or --instructions "A calm, warm woman in her thirties"
+nextsycl audio check <reference dump dir> --model ming3-tts [--stages text,prompt,spk,venc,prefill,steps,decode]
+```
+
+Options: `task` (tts, design, freeform, ip, basic, emotion, dialect), `emotion`, `speed` / `pitch` / `volume`, `dialect`,
+`split`, `trim` (env `NS_MING3_*`, docs/environment.md). Inline sounds `[Laughter] [Sigh] [Breathing] ...`. A clone
+without the transcript is refused. Details, parity and clone scores: [ports/ming3-tts.md](ports/ming3-tts.md).
+
+- **Speed** (B70, 2026-12-04): 49.6 latent frames/s (tg; 12.5 is real time, 4.0x), B65 39 frames/s (3.1x).

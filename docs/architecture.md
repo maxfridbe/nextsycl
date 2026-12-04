@@ -70,6 +70,8 @@ audio/                     AUDIO
                                  encoder (host), stage checks; the 12 Hz codec from nextsycl-codec12hz
   voxcpm2    nextsycl-audio-voxcpm2  VoxCPM2: MiniCPM4 language models, the local encoder and flow-matching DiT,
                                  AudioVAE V2, a .pth reader, stage checks
+  ming3      nextsycl-audio-ming3  Ming-3.0-tts: Qwen2 LM, flow-matching DiT head and aggregator, AudioVAE (window-64 Qwen2
+                                 + ISTFT), CAM++ speaker model on the host (own ONNX reader), stage checks
   breezetts2 nextsycl-audio-breezetts2  Breeze TTS 2: the T5Gemma2 text encoder, the Qwen3 backbone and depth decoder
                                  from CrispASR's GGUF, the prompts of its four templates, guidance, stage checks; the 12 Hz
                                  codec from nextsycl-codec12hz

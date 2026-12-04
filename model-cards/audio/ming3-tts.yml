@@ -1,0 +1,108 @@
+# Ming-3.0-tts 0.5B (speech in 7 languages at 44.1 kHz: voices cloned from a recording, designed from a description, built-in voices)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: ming3-tts
+kind: audio
+arch: ming3
+license: mit
+commercial: true
+license_note: 'Ming-3.0-tts (inclusionAI / Ant Group) MIT, weights and code; the speaker model campplus.onnx is 3D-Speaker''s CAM++ (Apache-2.0) as the checkpoint ships it. Clone only your own voice or one you have permission to use.'
+title: 'Ming-3.0-tts 0.5B (speech in 7 languages at 44.1 kHz: voices cloned from a recording, designed from a description, built-in voices)'
+summary: 'inclusionAI''s Ming-3.0-tts speaks Chinese, English, Japanese, Korean, German, French and Spanish (and Cantonese and Sichuanese) at 44.1 kHz. It clones a voice from a recording and its transcript, designs one from a description, speaks 36 built-in voices, and takes emotion, speed, pitch and volume and inline sounds ([Laughter], [Sigh]).'
+about: 'Ming-3.0-tts-0.5b: a Qwen2 language model (24 layers, 896 wide) that reads the prompt rows (text, the speaker''s CAM++ embedding, the recording''s AudioVAE latents) and writes a hidden state a step; a flow-matching DiT patch head (8 blocks, 1024 wide, 10 Euler steps, guidance 2) that turns it into the next 64-d latent (12.5 a second); a stop head; an 8-block aggregator that feeds each latent back as the next input row; an AudioVAE decoder (a window-64 Qwen2 and an inverse STFT) to 44.1 kHz. Text goes to the model as written: the reference''s optional text normalizer (FSTs) is not ported'
+gpus: '0'
+vram_gib: 3.5                  # weights 2.55 GiB (the engine reports it) plus working buffers; an estimate, see docs/ports/ming3-tts.md
+speech:
+- voices
+- design
+- clone
+- events
+- instructions
+annotations_note: 'Inline sounds the checkpoint was trained on, written in the text with their brackets and case: [Breathing], [Cough], [Sigh], [Laughter], [Surprise-ah], [Surprise-oh], [Dissatisfaction-hnn], [Uhm], [Confirmation-en], [Question-ei], [Question-ah], [Question-en], [Question-oh], [Question-huh]. Clone with a recording and its exact transcript (without the transcript there is no clone). A designed voice''s description goes in instructions; options task / emotion / speed / pitch / volume / dialect select the checkpoint''s other tasks.'
+annotations:
+- syntax: '[Breathing]'
+  keep: '\[Breathing\]'
+  does: 'an audible breath where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Cough]'
+  keep: '\[Cough\]'
+  does: 'a cough where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Sigh]'
+  keep: '\[Sigh\]'
+  does: 'a sigh where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Laughter]'
+  keep: '\[Laughter\]'
+  does: 'laughter where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Surprise-ah]'
+  keep: '\[Surprise\-ah\]'
+  does: 'a surprised "ah" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Surprise-oh]'
+  keep: '\[Surprise\-oh\]'
+  does: 'a surprised "oh" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Dissatisfaction-hnn]'
+  keep: '\[Dissatisfaction\-hnn\]'
+  does: 'a disgruntled "hnn" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Uhm]'
+  keep: '\[Uhm\]'
+  does: 'a hesitation filler where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Confirmation-en]'
+  keep: '\[Confirmation\-en\]'
+  does: 'an affirming "en" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-ei]'
+  keep: '\[Question\-ei\]'
+  does: 'a questioning "ei" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-ah]'
+  keep: '\[Question\-ah\]'
+  does: 'a questioning "ah" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-en]'
+  keep: '\[Question\-en\]'
+  does: 'a questioning "en" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-oh]'
+  keep: '\[Question\-oh\]'
+  does: 'a questioning "oh" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+- syntax: '[Question-huh]'
+  keep: '\[Question\-huh\]'
+  does: 'a questioning "huh" where the tag stands'
+  tested: 'unverified: trained per the model''s README; not measured in this port'
+defaults:
+  seconds: 30.0
+  steps: 10
+  cfg: 2.0
+env: {}
+files:
+  model:
+    key: ming3-model
+    url: https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5b/resolve/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9/model.safetensors
+    size: 2959055504
+    sha256: 45c4d78d8ad6b1d942e3da86ba035fece02de569f7b2ca7e9d121dfaf18d674c
+    path: ming3-tts/model.safetensors
+  campplus:
+    key: ming3-campplus
+    url: https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5b/resolve/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9/campplus.onnx
+    size: 28303423
+    sha256: a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73
+    path: ming3-tts/campplus.onnx
+  config:
+    key: ming3-config
+    url: https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5b/resolve/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9/config.json
+    size: 4754
+    sha256: 2fb0767361b3cd3f41dc9392709fc23fe5b40a39f19d70a38d04acabe991822c
+    path: ming3-tts/config.json
+  tokenizer:
+    key: ming3-tokenizer
+    url: https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5b/resolve/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9/tokenizer.json
+    size: 11431389
+    sha256: 87d54ca3b44ea2f822ba39a0a45cb1b61644bd6606d9d3536dea75367bffb06d
+    path: ming3-tts/tokenizer.json
+guide: guides/ming3-tts.md
