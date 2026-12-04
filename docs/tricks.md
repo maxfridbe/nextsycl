@@ -362,6 +362,14 @@ should be re-measured, not assumed.
 - **kv_b kept as Q6_K**: 1.2 GB more for experts and 7% fewer file reads, but tg 7.0 against fp16's 7.9 tok/s
   (environment.md:468).
 
+### ling3
+
+- **The decode products through a copy of the qwen35 silo's** (minimaxm3's mm3q, renamed into the ling3 silo): prose tg
+  12.2 -> 9.3, the shared Q5_K kernel faster on Ling's 8,192 x 4,096 KDA matrices; removed (ports/ling3.md, round 2).
+- **An MTP drafter**: bounded before building (verify passes T2/T1 1.52, 573 -> 910 experts a pass; the block's 4.4 GiB
+  of Q4_0 experts do not fit beside the trunk's): +3 to +13% at 80% acceptance, break-even 60-75%; not built
+  (ports/ling3.md, the drafter's bound).
+
 ### The other kinds
 
 - **hunyuan3d**: int8 on 2mini, no faster (environment.md:316).
@@ -502,6 +510,9 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
 30. **hunyuanimage21: fix or drop the int8 mode** (TODO.md:479).
 31. **deepseek41: the Level Zero v2 adapter in the cards** (+1-5% measured, the server not yet run with it;
     deepseek41.md:121-122).
+32. **ling3: the KDA projections** (63 layers x 6 Q5_K matrices of 8192 x 4096, 8.7 GB a token: 27% of a decode token at
+    ~360 GB/s through the shared products; at 500 GB/s ~7 ms a token less) and **the experts' read-ahead** (42% of a
+    profiled token waits for file reads; minimaxm3's guesser is not ported) (ports/ling3.md, round 1).
 
 A small mismatch found on the way: environment.md:543 gives `NS_DS41_STD_KU` a default of 2, while `std.cpp:351` reads
 1 when the variable is unset.

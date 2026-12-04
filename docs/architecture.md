@@ -35,6 +35,7 @@ llm/                       LANGUAGE MODELS
   glm5next   nextsycl-llm-glm5next   GLM-5.3-Flash
   qwen4exp   nextsycl-llm-qwen4exp   the Qwen3.8-Flash-Next family (IQ2_XS, Coder IQ1_M, Swift 1.5)
   qwen35     nextsycl-llm-qwen35     dense Qwen3.5 / Qwen3.8 (Qwen3.8-27B): gated DeltaNet + gated full attention
+  ling3      nextsycl-llm-ling3      Ling-3.1-flash (bailingmoe3): Kimi Delta Attention + gated MLA, 512 experts streamed
   example    nextsycl-llm-example    a template: the contract filled with documented stubs
 
 image/                     IMAGES
@@ -443,6 +444,16 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
 
 ## The image engines
 
+- **ling3** - Ling-3.1-flash (`bailingmoe3`, llama.cpp's graph): 72 layers, Kimi Delta Attention on 63 (glm5next's
+  convolution, L2 norm, decay gate - the sign of `a` flipped at load -, delta-rule scan and gated output norm) and
+  gated MLA on 9 (deepseek2's cache rows, NORM rotation and one-launch decode attention up to `NS_L3_MLA_FUSED_MAX`
+  positions, its GEMM path past it and for prompts; a sigmoid gate a head on the values); 4 dense layers, 68 MoE of
+  512 experts, top 8 from the best 4 of 8 groups, a shared expert, the last layers' SwiGLUs clamped. The routed experts
+  (~119 GiB in bartowski's IQ1_M) in minimaxm3's store: VRAM and pinned host places filled hottest first by the expert
+  profile, a warm tier in the page cache, the rest read O_DIRECT for the pass, decode keeping each layer's most
+  recently used in VRAM. Its silo (`kernels/llm/ling3/silo`) has the decode experts' fused gate+up and down launches
+  (minimaxm3's, with two gate / up types and IQ2_XS). Verify rows equal one-token passes (`spec-check` 0); no drafter
+  yet. [Port notes](ports/ling3.md).
 - **qwen-image-2.1** (`image/qwenimage21`) - Qwen-Image 2.1's DiT, VAE and pipeline (text to image, edits).
 - **hunyuanimage-2.1** (`image/hunyuanimage21`) - Tencent's HunyuanImage 2.1 from calcuis' GGUFs (ComfyUI's names):
   the DiT's Q8_0 matrices stay Q8_0 (18.3 GiB) and are expanded to half (the shared dequant) into one scratch just
