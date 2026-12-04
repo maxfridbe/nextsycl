@@ -942,7 +942,7 @@ Ling-3.1-flash (`llm/ling3`, its kernels `kernels/llm/ling3`; docs/ports/ling3.m
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `NS_L3_CHUNK` | 4096 | The ling3 engine's prompt pass rows: every pass reads the experts that are off the cards about once, so a wider pass reads less per token (--opt-chunk) | llm ling3 |
+| `NS_L3_CHUNK` | the largest the cards hold, at most 4096 | The ling3 engine's prompt pass rows: every pass reads the experts that are off the cards about once, so a wider pass reads less per token; the plan takes 4096, 2048, 1024 or 512 (its arena and pass held beside the layers and the floor); 8192 reads 8K / 38K prompts 5% / 22% faster on hardac1 but costs tg 4-7% (--opt-chunk) | llm ling3 |
 | `NS_L3_SPLIT` | 40% of the layers | With two GPUs, the layers on the first (the one that computes less unless NS_L3_ORDER=asis) (--opt-split) | llm ling3 |
 | `NS_L3_ORDER` | by speed | `asis`: the ling3 engine's cards in the order given, not the slower first | llm ling3 |
 | `NS_L3_VRAM_GIB` | what is free after the arena, the sessions' states and the spare | VRAM a card may fill with the ling3 engine's kept experts (--opt-vram-gib) | llm ling3 |
@@ -958,8 +958,10 @@ Ling-3.1-flash (`llm/ling3`, its kernels `kernels/llm/ling3`; docs/ports/ling3.m
 | `NS_L3_LANE` | 1 | The copy lane (0, 1, 2 = alternating) the ling3 engine copies pinned and file-read experts into VRAM on | llm ling3 |
 | `NS_L3_EXTRA` | 1 | 0: the ling3 prompt arena stays while decoding (by default its VRAM becomes empty expert places between prompts) | llm ling3 |
 | `NS_L3_GROUPS` | 1 | 0: the ling3 router picks the best 8 of all 512 experts, not from the best 4 of 8 groups as the file says and llama.cpp runs it (--opt-groups) | llm ling3 |
+| `NS_L3_AHEAD` | 8 | Decode: the ling3 engine guesses the next layer's routing on the card (its norm and router on this layer's residual, read back with this layer's router) and starts reading its best K guessed experts that are in the file; 0 = none, at most 12 (--opt-ahead; 8 measured the fastest: tg +3-7% on prose / code / 2K docs, 4 and 12 less) | llm ling3 |
 | `NS_L3_MLA_FUSED_MAX` | 8192 | The context up to which a ling3 decode pass's MLA runs as deepseek2's one-launch kernel (past it the GEMMs) | llm ling3 |
 | `NS_L3_FUSED` | 1 | 0: the ling3 decode experts run as the shared kernels' three products each, not the silo's fused gate+up and down launches (a parity A/B) | llm ling3 |
+| `NS_L3_ARENA_GIB` | the plan's (~0.19 GiB + 576 KiB a prompt row) | Debug: the ling3 engine's prompt arena, GiB, in place of the plan's (to measure what a pass takes: the run's profile lines give the arena's most used and the requests past it) | llm ling3 |
 | `NS_L3_PIPE` | 1 | 0: a long ling3 prompt on two cards goes chunk after chunk, not the two cards on neighbouring chunks at once | llm ling3 |
 | `NS_L3_PROFILE_PROMPTS` | 0 | 1: the ling3 prompt passes count toward the expert profile (NS_EXPERT_PROFILE) too, not only decode's requests | llm ling3 |
 | `NS_L3_FORCE` | unset | Debug: a reference dump directory; each ling3 layer's output of a wide pass replaced by the dump's `l_out-N` (exactness per layer) | llm ling3 |

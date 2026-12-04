@@ -241,6 +241,20 @@ indexer 3.05 -> 1.90 s (environment.md:508); MTP +8-16% (tg 26 at 3.7K), 128 dra
 **deepseek2** (no silo): kv_b in fp16 tg 7.9 against 7.0 kept as Q6_K (environment.md:468); overall tg ~8, pp ~135
 against llama.cpp's mmapped 1.0 / 2.8-3.5 (architecture.md:240-243).
 
+**ling3** (Ling-3.1-flash IQ1_M, B65 + B70, experts partly on the NVMe; ports/ling3.md round 3):
+
+- The next layer's routing guessed **on the card** (its norm and router on this layer's residual, written beside this
+  layer's router logits so one read-back carries both - minimaxm3's CPU guesser cost a second read-back a layer) and
+  its best 8 guesses that are in the file read ahead (`NS_L3_AHEAD`): tg prose 14.37 -> 14.78, doc2k 11.01 -> 11.78,
+  code 12.37 -> 12.99; 70% of the file misses covered, 60% of the guessed reads used; 4 guesses less, 12 lose
+  (wasted reads take the drive).
+- Pinned 36 -> 40 GiB: prose tg 15.0 -> 15.7, doc2k pp 165 -> 174 and tg 10.9 -> 11.6; 40 -> 44 through the server
+  (two sessions) 2-5% more on every rung, MemAvailable's low 16.1 -> 11.8 GiB (the card takes 44).
+- The prompt arena sized for a pass's peak (the attention's temporaries given back before the MoE's): 8K pp 228 -> 275,
+  2K 175 -> 191; it had held 1.5 GiB where a 4,096-row pass needs ~2.4, and the ~19,000-148,000 requests past it a
+  prompt were allocated one at a time, outside the plan (0.8 GiB left free on each card at 38K; 8,192 rows ran out of
+  VRAM).
+
 **The other kinds**:
 
 - qwen3tts: the frame as one graph with the draws on the GPU, B70 70 -> 82 frames/s in half, 93 -> 125 in int8
@@ -366,6 +380,14 @@ should be re-measured, not assumed.
 
 - **The decode products through a copy of the qwen35 silo's** (minimaxm3's mm3q, renamed into the ling3 silo): prose tg
   12.2 -> 9.3, the shared Q5_K kernel faster on Ling's 8,192 x 4,096 KDA matrices; removed (ports/ling3.md, round 2).
+- **A silo kernel for the KDA projections** (round 3: a copy of the shared Q5_K product, bit-exact - same lanes, order
+  and reduction - with a layer's five matrices in one launch, two rows a sub-group, the activations in local memory as
+  a form): alone it wins only on the B65 (five matrices 433 -> 300 us, 267 -> 384 GB/s; the B70's shared kernel already
+  reads them at 467-517 GB/s), but in the decode stream it lost every time - a B65-only variant prose tg 15.92 -> 15.58,
+  1,024 tokens 16.88 -> 16.47 (a per-token cost: the routers' read-back wait +1.6 ms a token); all forms on both cards
+  -8%. Removed with its variant. Why the launches cost more in the stream than alone was not traced.
+- **Read-ahead of 4 or 12 guesses** (8 kept); **8,192-row prompt chunks by default** (8K / 38K pp +5% / +22%, tg -4-7%:
+  the arena takes ~2.8 GiB of each card's experts; `NS_L3_CHUNK=8192` for long documents).
 - **An MTP drafter**: bounded before building (verify passes T2/T1 1.52, 573 -> 910 experts a pass; the block's 4.4 GiB
   of Q4_0 experts do not fit beside the trunk's): +3 to +13% at 80% acceptance, break-even 60-75%; not built
   (ports/ling3.md, the drafter's bound).
@@ -510,9 +532,11 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
 30. **hunyuanimage21: fix or drop the int8 mode** (TODO.md:479).
 31. **deepseek41: the Level Zero v2 adapter in the cards** (+1-5% measured, the server not yet run with it;
     deepseek41.md:121-122).
-32. **ling3: the KDA projections** (63 layers x 6 Q5_K matrices of 8192 x 4096, 8.7 GB a token: 27% of a decode token at
-    ~360 GB/s through the shared products; at 500 GB/s ~7 ms a token less) and **the experts' read-ahead** (42% of a
-    profiled token waits for file reads; minimaxm3's guesser is not ported) (ports/ling3.md, round 1).
+32. **ling3: the B65's projections and the cost of a silo launch in the decode stream.** Round 3 did the read-ahead
+    (kept) and measured the projections alone: the B70's shared Q5_K kernel already reads them at 467-517 GB/s, the
+    B65's at 267 (a bit-exact silo form 384), yet every silo form lost tg in the stream (+1.6 ms a token of read-back
+    wait, not traced). Find why first (launch path, local accessors, the module), then the B65's form is ~3 ms a token
+    (ports/ling3.md, round 3).
 
 A small mismatch found on the way: environment.md:543 gives `NS_DS41_STD_KU` a default of 2, while `std.cpp:351` reads
 1 when the variable is unset.

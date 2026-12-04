@@ -100,9 +100,33 @@ pub fn expert_room(free_after: usize, reserve: &Reserve, cap: Option<usize>) -> 
     cap.map_or(room, |c| c.min(room))
 }
 
-/// The arena: a prompt pass of 4096 rows fits 1.5 GiB; larger chunks take about 250 KiB a row
+/// The prompt arena: what a pass of `prefill_chunk` rows holds at once - the norm's rows and the attention's output, then
+/// either the attention's temporaries (an MLA layer's queries, absorbed queries, latents and values, ~520 KiB a row, and
+/// its score blocks; a KDA layer's projections, convolutions, scan and gated output, ~340 KiB) or the MoE's (its rank
+/// planes and shared expert, ~170 KiB): the attention allocates its output first and gives its temporaries back before
+/// the MoE. ~550 KiB a row and ~240 MiB by count; 640 KiB and 192 MiB with the margin. (Until 2026-12-03: 1.5 GiB at
+/// 4,096 rows with the attention's temporaries held under the MoE's - ~19,000-37,000 requests past it over a 10K
+/// prompt, allocated one at a time outside the plan, into the card's spare: 0.8 GiB left free at a 38K prompt.)
 pub fn arena_bytes(prefill_chunk: usize) -> usize {
-    (1536 * MIB).max(prefill_chunk * (250 << 10))
+    192 * MIB + prefill_chunk * (640 << 10)
+}
+
+/// The prompt chunks the plan tries, largest first: 4,096 is the most it picks (hardac1, 2026-12-03: 8,192 read 8K / 38K
+/// prompts 5% / 22% faster but cost tg 4-7%, its arena taking ~2.8 GiB of each card's experts; NS_L3_CHUNK takes it)
+pub const CHUNKS: [usize; 4] = [4096, 2048, 1024, 512];
+
+/// The largest of `CHUNKS` whose arena and pass (`reserve(chunk)`) every card holds beside its layers and the floor; the
+/// smallest when none does (check_fit then says why)
+pub fn pick_chunk(cards: &[CardInfo], dense: &[usize], reserve: &dyn Fn(usize) -> Vec<Reserve>) -> usize {
+    let names: Vec<String> = cards.iter().map(|_| String::new()).collect();
+    CHUNKS.iter().copied().find(|c| check_fit(cards, dense, &reserve(*c), &names).is_ok()).unwrap_or(CHUNKS[CHUNKS.len() - 1])
+}
+
+/// What a prompt pass holds on a card beside its arena: the hidden state and the one it replaces, and in the two cards'
+/// pipeline the next chunk's embedding and the hidden state the host writes in (four float rows of `n_embd` a row), and
+/// a margin for the runtime's own (measured: 1.15 GiB left free at an 8K prompt without these)
+pub fn pass_extra(prefill_chunk: usize, n_embd: usize) -> usize {
+    4 * prefill_chunk * n_embd * 4 + 256 * MIB
 }
 
 #[cfg(test)]
@@ -176,10 +200,24 @@ mod tests {
     }
 
     #[test]
+    fn the_chunk_is_the_largest_the_cards_hold() {
+        let at = |kv: f64| move |c: usize| vec![Reserve { arena: arena_bytes(c) + pass_extra(c, 4096), kv: (kv * G as f64) as usize, draft: 0, spare: (1.9 * G as f64) as usize }; 2];
+        // hardac1's cards with ling3's layers: 4,096 (the most the plan takes)
+        assert_eq!(pick_chunk(&[b65(), b70()], &[4 * G, 6 * G], &at(1.0)), 4096);
+        // a 16 GB card whose layers leave ~3 GiB: a smaller chunk, not a refusal
+        let small = card(128, 2400, 16, 15.6);
+        let c = pick_chunk(&[small, b70()], &[11 * G, 6 * G], &at(1.0));
+        assert!((512..4096).contains(&c), "{c}");
+        assert!(check_fit(&[small, b70()], &[11 * G, 6 * G], &at(1.0)(c), &["a".into(), "b".into()]).is_ok());
+        // nothing fits: the smallest, and check_fit refuses with the figures
+        assert_eq!(pick_chunk(&[small], &[15 * G], &|c| at(1.0)(c)[..1].to_vec()), 512);
+    }
+
+    #[test]
     fn a_card_too_small_for_its_layers_is_refused_with_the_figures() {
         let small = card(128, 2400, 16, 15.6);
         let e = check_fit(&[small, b70()], &[14 * G, 10 * G], &[reserve(2.0), reserve(2.0)], &["GPU 1 (16 GB)".into(), "GPU 0".into()]).unwrap_err();
-        assert!(e.starts_with("ling3 does not fit GPU 1 (16 GB): its layers there need 14.0 GiB of weights, 3.5 GiB of arena and caches and 1.5 GiB kept free (19.0 GiB) and it has 15.6 GiB free of 16.0"), "{e}");
+        assert!(e.starts_with("ling3 does not fit GPU 1 (16 GB): its layers there need 14.0 GiB of weights, 4.7 GiB of arena and caches and 1.5 GiB kept free (20.2 GiB) and it has 15.6 GiB free of 16.0"), "{e}");
         // the same layers on the cards they fit
         assert!(check_fit(&[b65(), b70()], &[14 * G, 10 * G], &[reserve(2.0), reserve(2.0)], &["a".into(), "b".into()]).is_ok());
         // the spare above the floor is not what refuses: 0.4 GiB short of it still loads (as before), with no experts in VRAM

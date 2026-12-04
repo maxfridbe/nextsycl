@@ -451,7 +451,8 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   512 experts, top 8 from the best 4 of 8 groups, a shared expert, the last layers' SwiGLUs clamped. The routed experts
   (~119 GiB in bartowski's IQ1_M) in minimaxm3's store: VRAM and pinned host places filled hottest first by the expert
   profile, a warm tier in the page cache, the rest read O_DIRECT for the pass, decode keeping each layer's most
-  recently used in VRAM. Its silo (`kernels/llm/ling3/silo`) has the decode experts' fused gate+up and down launches
+  recently used in VRAM and reading the next layer's likely experts ahead (its routing guessed on the card, read back
+  with the layer's own). Its silo (`kernels/llm/ling3/silo`) has the decode experts' fused gate+up and down launches
   (minimaxm3's, with two gate / up types and IQ2_XS). Verify rows equal one-token passes (`spec-check` 0); no drafter
   yet. [Port notes](ports/ling3.md).
 - **qwen-image-2.1** (`image/qwenimage21`) - Qwen-Image 2.1's DiT, VAE and pipeline (text to image, edits).

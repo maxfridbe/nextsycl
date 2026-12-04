@@ -37,9 +37,15 @@ fn e(x: impl std::fmt::Display) -> Error {
     Error(x.to_string())
 }
 
-/// Tokens a prompt pass takes (NS_L3_CHUNK): every pass streams the experts that are off the cards about once
-pub fn prefill_chunk() -> usize {
-    std::env::var("NS_L3_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|v: &usize| *v > 0).unwrap_or(4096)
+/// Tokens a prompt pass takes when NS_L3_CHUNK says (else the plan's: plan::pick_chunk); every pass streams the experts that
+/// are off the cards about once
+fn chunk_env() -> Option<usize> {
+    std::env::var("NS_L3_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|v: &usize| *v > 0)
+}
+
+/// The prompt arena of a chunk: the plan's (plan::arena_bytes), or NS_L3_ARENA_GIB (debug: a measurement of what a pass takes)
+fn arena_for(chunk: usize) -> usize {
+    env_f64("NS_L3_ARENA_GIB").map_or_else(|| plan::arena_bytes(chunk), |g| (g * GIB as f64) as usize)
 }
 
 fn env_f64(name: &str) -> Option<f64> {
@@ -101,6 +107,25 @@ fn groups_on() -> bool {
 fn fused() -> bool {
     static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("NS_L3_FUSED").map_or(true, |v| v != "0"))
+}
+
+/// Slots of a card's staging for experts read ahead of the layer that will use them
+const PF_SLOTS: usize = 24;
+
+/// NS_L3_AHEAD=K: one-token passes guess the next layer's routing on the card (its norm and router on this layer's
+/// residual, read back with this layer's router) and start reading the best K guessed experts that are in the file;
+/// 0: none
+fn ahead() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_usize("NS_L3_AHEAD", AHEAD_DEFAULT).min(PF_SLOTS / 2))
+}
+const AHEAD_DEFAULT: usize = 8;
+
+/// Experts being read ahead on a card: (layer, expert) -> (slot, its reads); the free slots
+#[derive(Default)]
+struct PfState {
+    free: Vec<usize>,
+    map: HashMap<(usize, usize), (usize, Reads)>,
 }
 
 /// NS_L3_PROFILE_PROMPTS=1: prompt passes count toward the expert profile too (by default only decode's requests do)
@@ -248,6 +273,9 @@ struct Card {
     arena_big: Mutex<Option<Box<Arena>>>,
     cur_arena: std::sync::atomic::AtomicPtr<Arena>,
     arena_bytes: usize,
+    /// the prompt arena's most used and the requests it could not hold (their own allocations), over the prompt passes
+    arena_peak: AtomicUsize,
+    arena_spills: AtomicUsize,
     /// while decoding: the slab of the extra expert places, and how many places a layer had without it
     extra: Mutex<Option<(DevBuf, Vec<usize>)>>,
     layers: std::ops::Range<usize>,
@@ -261,6 +289,8 @@ struct Card {
     xfer: DevBuf,
     /// tickets of the last layer's copies that read the xfer slots
     xdeps: Mutex<Vec<i64>>,
+    /// experts read ahead into the stage's slots past the ring (NS_L3_AHEAD)
+    pfs: Mutex<PfState>,
     /// two hidden states: one token's layers take turns writing one and reading the other
     flip: [DevBuf; 2],
     _vram: Vec<DevBuf>,
@@ -379,6 +409,10 @@ struct Counts {
     card_uses: [[AtomicU64; 3]; 2],
     rb_ns: AtomicU64,
     join_ns: AtomicU64,
+    /// experts read ahead, those of them their layer used, and the file experts one-token passes needed (the guess's target)
+    ahead: AtomicU64,
+    ahead_used: AtomicU64,
+    ahead_wanted: AtomicU64,
 }
 
 const NCAT: usize = 7;
@@ -404,6 +438,8 @@ pub struct Ling<'g> {
     head: Mat,
     pub load_seconds: f64,
     pub load_bytes: u64,
+    /// a prompt pass's rows
+    pub chunk: usize,
     work: Mutex<()>,
     reader: Arc<Reader>,
     counts: Counts,
@@ -670,18 +706,21 @@ impl<'g> Ling<'g> {
         let ranges: Vec<std::ops::Range<usize>> = (0..ncard).map(|c| bounds[c]..bounds[c + 1]).collect();
         let kv_tokens = if kv.0 > 0 { kv.0 } else { 32768 };
         let sessions = kv.1.max(1);
-        let reserves: Vec<plan::Reserve> = (0..ncard)
-            .map(|c| {
-                let (fixed, per) = state_bytes(&g, ranges[c].clone());
-                plan::Reserve {
-                    arena: plan::arena_bytes(prefill_chunk()),
-                    kv: sessions * (fixed + kv_tokens * per),
-                    draft: 0,
-                    // the room left besides the arena and the caches (NS_L3_SPARE_GIB, default 1.9; never below the floor plus what the driver takes)
-                    spare: (env_f64("NS_L3_SPARE_GIB").unwrap_or(1.9).max(1.6) * GIB as f64) as usize,
-                }
-            })
-            .collect();
+        let reserves_at = |chunk: usize| -> Vec<plan::Reserve> {
+            (0..ncard)
+                .map(|c| {
+                    let (fixed, per) = state_bytes(&g, ranges[c].clone());
+                    plan::Reserve {
+                        // the arena, and what a prompt pass holds beside it
+                        arena: arena_for(chunk) + plan::pass_extra(chunk, g.n_embd as usize),
+                        kv: sessions * (fixed + kv_tokens * per),
+                        draft: 0,
+                        // the room left besides the arena and the caches (NS_L3_SPARE_GIB, default 1.9; never below the floor plus what the driver takes)
+                        spare: (env_f64("NS_L3_SPARE_GIB").unwrap_or(1.9).max(1.6) * GIB as f64) as usize,
+                    }
+                })
+                .collect()
+        };
         // the weights that stay on each card (all but the routed experts and the token embedding, which stays in the file; the head on the last)
         let dense: Vec<usize> = ranges
             .iter()
@@ -691,6 +730,10 @@ impl<'g> Ling<'g> {
                 f.tensors.iter().filter(|t| !t.name.contains("_exps") && on(&t.name)).map(|t| t.bytes as usize).sum()
             })
             .collect();
+        // the prompt pass's rows: NS_L3_CHUNK, else the largest the cards hold (at most 4,096)
+        let chunk = chunk_env().unwrap_or_else(|| plan::pick_chunk(&cards_now, &dense, &reserves_at));
+        let reserves = reserves_at(chunk);
+        log(format!("prompt passes of {chunk} rows (arena {:.2} GiB a card{})", gib(arena_for(chunk)), if chunk_env().is_some() { ", NS_L3_CHUNK" } else { "" }));
         plan::check_fit(&cards_now, &dense, &reserves, &gpus.iter().map(|g| format!("GPU {} ({})", g.index, g.name)).collect::<Vec<_>>()).map_err(e)?;
         let seq = std::env::var("NS_LOAD_SEQ").is_ok_and(|v| v == "1");
         let parts: Vec<Result<(Part, Vec<String>)>> = if seq {
@@ -738,7 +781,7 @@ impl<'g> Ling<'g> {
         // ---- what each card keeps of the experts
         let reader = Arc::new(Reader::open(&f.paths)?);
         let slot_max = layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m.layout().2) } else { None }).max().unwrap_or(256);
-        let arena_bytes = plan::arena_bytes(prefill_chunk());
+        let arena_bytes = arena_for(chunk);
         let mut vram_left = Vec::new();
         for (c, gpu) in gpus.iter().enumerate() {
             let (total, free) = gpu.memory()?;
@@ -749,7 +792,7 @@ impl<'g> Ling<'g> {
             .iter()
             .map(|r| layers[r.clone()].iter().map(|l| if let Ffn::Moe(m) = &l.ffn { m.layout().2.next_multiple_of(256) * g.n_expert as usize } else { 0 }).sum())
             .collect();
-        let stage_bytes = 2 * WAVE * slot_max;
+        let stage_bytes = (2 * WAVE + if ahead() > 0 { PF_SLOTS } else { 0 }) * slot_max;
         let host_total = match env_f64("NS_L3_PIN_GIB").or(o.mirror_bytes.map(|b| b as f64 / GIB as f64)) {
             Some(v) => (v * GIB as f64) as usize,
             // what is available less 16 GiB for the system, the page cache and the other programs, at most PIN_DEFAULT_GIB
@@ -854,6 +897,8 @@ impl<'g> Ling<'g> {
                 arena_big: Mutex::new(None),
                 cur_arena,
                 arena_bytes,
+                arena_peak: AtomicUsize::new(0),
+                arena_spills: AtomicUsize::new(0),
                 extra: Mutex::new(None),
                 layers: range,
                 res,
@@ -862,6 +907,7 @@ impl<'g> Ling<'g> {
                 slot: slot_max,
                 xfer,
                 xdeps: Mutex::new(Vec::new()),
+                pfs: Mutex::new(PfState { free: if ahead() > 0 { (0..PF_SLOTS).rev().collect() } else { Vec::new() }, map: HashMap::new() }),
                 flip: [DevBuf::f32(gpu, 8 * c)?, DevBuf::f32(gpu, 8 * c)?],
                 _vram: dev,
                 _host: host,
@@ -1035,6 +1081,7 @@ impl<'g> Ling<'g> {
             embd,
             head,
             load_seconds: t0.elapsed().as_secs_f64(),
+            chunk,
             load_bytes: bytes + kept as u64,
             work: Mutex::new(()),
             reader,
@@ -1060,7 +1107,8 @@ impl<'g> Ling<'g> {
     }
 
     pub fn expert_stats(&self) -> ExpertStats {
-        ExpertStats { vram_hits: self.counts.vram.load(Relaxed), read_direct: self.counts.pinned.load(Relaxed), swapped_in: self.counts.file.load(Relaxed), from_host: 0, prefetched: 0, prefetch_used: 0 }
+        ExpertStats { vram_hits: self.counts.vram.load(Relaxed), read_direct: self.counts.pinned.load(Relaxed), swapped_in: self.counts.file.load(Relaxed), from_host: 0,
+                      prefetched: self.counts.ahead.load(Relaxed), prefetch_used: self.counts.ahead_used.load(Relaxed) }
     }
 
     pub fn profile_lines(&self) -> Vec<String> {
@@ -1075,7 +1123,15 @@ impl<'g> Ling<'g> {
                                gib((total - free.unwrap_or(total)) as usize), gib(free.unwrap_or(total) as usize)));
             }
         }
+        for (i, cd) in self.cards.iter().enumerate() {
+            v.push(format!("[prompt arena, card {i}: {:.2} GiB, its most used {:.2} GiB, {} requests past it (allocated apart)]", gib(cd.arena_bytes), gib(cd.arena_peak.load(Relaxed)),
+                           cd.arena_spills.load(Relaxed)));
+        }
         let c = &self.counts;
+        if ahead() > 0 {
+            v.push(format!("[read ahead (NS_L3_AHEAD={}): {} experts guessed and read for the next layer; {} of the {} file experts one-token passes needed were among them]", ahead(),
+                           c.ahead.load(Relaxed), c.ahead_used.load(Relaxed), c.ahead_wanted.load(Relaxed)));
+        }
         v.push(format!("[decode's file reads by the host's wait: {} under 1 ms, {} under 2 ms, {} longer]", c.read_wait[0].load(Relaxed), c.read_wait[1].load(Relaxed), c.read_wait[2].load(Relaxed)));
         let (a, b, d) = (c.vram.load(Relaxed), c.pinned.load(Relaxed), c.file.load(Relaxed));
         v.push(format!("[experts used: {a} from VRAM, {b} from pinned host memory, {d} read from the file ({:.1}% on the cards); {:.1} GiB read from the file in all; {} moved into VRAM by recency; \
@@ -1318,6 +1374,9 @@ impl<'g> Ling<'g> {
         let a = cd.ar();
         let raw = cd.gpu.raw();
         let mut tm = Instant::now();
+        // the output first, the temporaries after it: they go back before the MoE (a prompt pass holds one or the other)
+        let o = a.f32(t * g.n_embd as usize)?;
+        let mk = a.mark();
         let (pq, pk, pv, fa, ga) = (a.f32(t * dd)?, a.f32(t * dd)?, a.f32(t * dd)?, a.f32(t * dd)?, a.f32(t * dd)?);
         let beta = a.f32(t * h)?;
         self.products(cd, xn, t, &[(&w.q, &pq), (&w.k, &pk), (&w.v, &pv), (&w.fa, &fa), (&w.ga, &ga)])?;
@@ -1353,10 +1412,10 @@ impl<'g> Ling<'g> {
         let y = a.f32(t * dd)?;
         // SAFETY: scan, ga, y t * dd floats; onorm d.
         ffi::check(unsafe { (self.k.kda_out)(raw, scan.fp(), ga.fp(), w.onorm.fp(), y.fp(), t as i64, h as i64, d as i64, g.rms_eps as f32) }, "kda_out")?;
-        let o = a.f32(t * g.n_embd as usize)?;
         self.matmul(cd, &w.o, &y, t, &o)?;
         self.lap(cd, l, 0, &mut tm);
         tap(&format!("kda_out-{l}"), &o)?;
+        a.rewind(mk);
         Ok(o)
     }
 
@@ -1374,6 +1433,9 @@ impl<'g> Ling<'g> {
         let base = g.rope_base as f32;
         let scale = 1.0 / (kl as f32).sqrt();
         let mut tm = Instant::now();
+        // the output first, the temporaries after it: they go back before the MoE (a prompt pass holds one or the other)
+        let o = a.f32(t * g.n_embd as usize)?;
+        let mk = a.mark();
         let qa = a.f32(t * g.q_lora as usize)?;
         let kv = a.f32(t * cr)?;
         let gt = a.f32(t * nh)?;
@@ -1453,10 +1515,10 @@ impl<'g> Ling<'g> {
         self.lap(cd, l, 1, &mut tm);
         // SAFETY: oh [t, nh, vl], gt [t, nh].
         ffi::check(unsafe { (self.k.head_gate)(raw, oh.fp(), gt.fp(), t as i64, nh as i64, vl as i64) }, "head_gate")?;
-        let o = a.f32(t * g.n_embd as usize)?;
         self.matmul(cd, &w.o, &oh, t, &o)?;
         self.lap(cd, l, 0, &mut tm);
         tap(&format!("mla_out-{l}"), &o)?;
+        a.rewind(mk);
         Ok(o)
     }
 
@@ -1545,11 +1607,24 @@ impl<'g> Ling<'g> {
         let a = cd.ar();
         let raw = cd.gpu.raw();
         let mut tm = Instant::now();
-        let logits = a.f32(t * ne)?;
-        self.matmul(cd, &m.router, x, t, &logits)?;
-        tap(&format!("ffn_moe_logits-{l}"), &logits)?;
+        // one token: the next layer's routing guessed beside this one's (its norm and router on this layer's residual, when the
+        // next layer is on this card), the two read back at once
+        let guess: Option<&Moe> = match self.layers.get(l + 1) {
+            Some(Layer { ffn: Ffn::Moe(nm), .. }) if t == 1 && ahead() > 0 && self.owner.get(l + 1) == Some(&self.owner[l]) => Some(&**nm),
+            _ => None,
+        };
+        let logits = a.f32(t * ne + if guess.is_some() { ne } else { 0 })?;
+        let own = logits.view(0, t * ne * 4)?;
+        self.matmul(cd, &m.router, x, t, &own)?;
+        if let Some(nm) = guess {
+            let gx = a.f32(c)?;
+            self.rms(cd, res, &self.layers[l + 1].ffn_norm, &gx, 1, c)?;
+            self.matmul(cd, &nm.router, &gx, 1, &logits.view(t * ne * 4, ne * 4)?)?;
+        }
+        tap(&format!("ffn_moe_logits-{l}"), &own)?;
         let tw0 = Instant::now();
-        let lg = logits.to_f32()?;
+        let lg_all = logits.to_f32()?;
+        let lg = &lg_all[..t * ne];
         if t == 1 {
             self.counts.rb_ns.fetch_add(tw0.elapsed().as_nanos() as u64, Relaxed);
         }
@@ -1585,6 +1660,24 @@ impl<'g> Ling<'g> {
             }
         }
         self.counts.file.fetch_add(miss.len() as u64, Relaxed);
+        // experts of this layer read ahead during the one before: their reads are taken over; the rest go in waves
+        let mut pre: Vec<(usize, usize, Reads)> = Vec::new();
+        if ahead() > 0 {
+            let mut pfs = cd.pfs.lock().unwrap();
+            if t == 1 {
+                self.counts.ahead_wanted.fetch_add(miss.len() as u64, Relaxed);
+            }
+            miss.retain(|&ex| match pfs.map.remove(&(l, ex)) {
+                Some((si, hs)) => {
+                    pre.push((ex, si, hs));
+                    false
+                }
+                None => true,
+            });
+            if t == 1 {
+                self.counts.ahead_used.fetch_add(pre.len() as u64, Relaxed);
+            }
+        }
         if t == 1 {
             let cu = &self.counts.card_uses[self.owner[l].min(1)];
             cu[2].fetch_add(miss.len() as u64, Relaxed);
@@ -1615,10 +1708,28 @@ impl<'g> Ling<'g> {
         let tr = Instant::now();
         let mut wait = 0.0;
         let mut inflight: Option<Reads> = (!waves.is_empty()).then(|| issue(0));
+        // the next layer's guessed experts that are in the file: their reads start now, behind this layer's first wave
+        if let Some(nm) = guess {
+            let picks = route(&lg_all[t * ne..], &nm.bias, ahead(), groups, gu, g.expert_norm, g.expert_scale);
+            let ncache = cd.cache[li + 1].lock().unwrap();
+            let mut pfs = cd.pfs.lock().unwrap();
+            for (ex, _) in picks {
+                if ncache.of[ex].is_some() || pfs.map.contains_key(&(l + 1, ex)) {
+                    continue;
+                }
+                let Some(si) = pfs.free.pop() else { break };
+                // SAFETY: slot si of the read-ahead region, past the ring's 2 * WAVE slots (the stage was sized for PF_SLOTS more).
+                let dst = unsafe { ring.ptr().cast::<u8>().add((2 * WAVE + si) * slot) };
+                pfs.map.insert((l + 1, ex), (si, spawn_reads(&self.reader, nm.src(ex), dst)));
+                self.counts.ahead.fetch_add(1, Relaxed);
+            }
+        }
         // the shared expert and the experts already in VRAM run while the file is read and the pinned ones are copied
         let sh = self.dense(cd, &m.shared, x, t)?;
         enum Job {
             Pinned(usize, DevBuf),
+            /// read ahead: the expert, its slot past the ring, its reads (taken when its copy is issued)
+            Ahead(usize, usize, Option<Reads>),
             Wave(usize, usize, usize),
         }
         let mut jobs: Vec<Job> = Vec::new();
@@ -1636,13 +1747,18 @@ impl<'g> Ling<'g> {
                 jobs.push(Job::Pinned(ex, sl.buf.view(0, total)?));
             }
         }
+        let used_slots: Vec<usize> = pre.iter().map(|p| p.1).collect();
+        for (ex, si, hs) in pre {
+            jobs.push(Job::Ahead(ex, si, Some(hs)));
+        }
         for (k, w) in waves.iter().enumerate() {
             for (j, &ex) in w.iter().enumerate() {
                 jobs.push(Job::Wave(ex, k, j));
             }
         }
         let njobs = jobs.len();
-        let npin = jobs.iter().filter(|j| matches!(j, Job::Pinned(..))).count();
+        // the jobs before the waves (pinned, read ahead)
+        let npin = jobs.iter().filter(|j| !matches!(j, Job::Wave(..))).count();
         // the recency cache: an expert that comes into VRAM lands in an empty VRAM place of the layer (decode)
         let mut land: Vec<Option<(usize, DevBuf, i64)>> = (0..njobs).map(|_| None).collect();
         let mut src_ready: Vec<i64> = vec![-1; njobs];
@@ -1656,7 +1772,7 @@ impl<'g> Ling<'g> {
         for (ji, job) in jobs.iter().enumerate() {
             let (ex, own) = match job {
                 Job::Pinned(ex, _) => (*ex, cache.of[*ex]),
-                Job::Wave(ex, ..) => (*ex, None),
+                Job::Ahead(ex, ..) | Job::Wave(ex, ..) => (*ex, None),
             };
             if let Some(p) = own {
                 src_ready[ji] = cache.slots[p].ready;
@@ -1701,7 +1817,7 @@ impl<'g> Ling<'g> {
                 let mut jstart: Vec<(usize, usize)> = Vec::with_capacity(njobs);
                 for (i, jb) in jobs.iter().enumerate() {
                     let ex = match jb {
-                        Job::Pinned(ex, _) | Job::Wave(ex, ..) => *ex,
+                        Job::Pinned(ex, _) | Job::Ahead(ex, ..) | Job::Wave(ex, ..) => *ex,
                     };
                     let base = match &land[i] {
                         Some((_, b, _)) => b.ptr() as u64,
@@ -1774,6 +1890,18 @@ impl<'g> Ling<'g> {
             let ln = if lane == 2 { (j % 2) as i32 } else { lane };
             let src: DevBuf = match &mut jobs[j] {
                 Job::Pinned(_, b) => b.view(0, total)?,
+                Job::Ahead(_, si, hs) => {
+                    if let Some(hs) = hs.take() {
+                        let tw = Instant::now();
+                        let done = hs.iter().all(|h| h.is_finished());
+                        join_all(hs)?;
+                        if t < 8 && !done {
+                            self.counts.read_wait[if tw.elapsed().as_secs_f64() < 0.001 { 0 } else if tw.elapsed().as_secs_f64() < 0.002 { 1 } else { 2 }].fetch_add(1, Relaxed);
+                        }
+                        *wait += tw.elapsed().as_secs_f64();
+                    }
+                    ring.view((2 * WAVE + *si) * slot, total)?
+                }
                 Job::Wave(_, k, jj) => {
                     let (k, jj) = (*k, *jj);
                     while *joined <= k {
@@ -1826,7 +1954,7 @@ impl<'g> Ling<'g> {
             // the compute queue waits, on the device, for the copy
             ffi::await_ticket(raw, copy_t[i])?;
             let ex = match &jobs[i] {
-                Job::Pinned(ex, _) | Job::Wave(ex, ..) => *ex,
+                Job::Pinned(ex, _) | Job::Ahead(ex, ..) | Job::Wave(ex, ..) => *ex,
             };
             match (&fz, &land[i]) {
                 (Some(z), _) => run_group(z.5[i].0, z.5[i].1)?,
@@ -1836,7 +1964,12 @@ impl<'g> Ling<'g> {
             tickets.push(ffi::mark(raw)?);
             // the copies after this one, while it computes: the next may wait for its reads, the ones after only when no read is due
             while issued < njobs && issued <= i + LA {
-                if issued > i + 1 && !matches!(jobs[issued], Job::Pinned(..)) {
+                let ready = match &jobs[issued] {
+                    Job::Pinned(..) => true,
+                    Job::Ahead(_, _, hs) => hs.as_ref().is_none_or(|hs| hs.iter().all(|h| h.is_finished())),
+                    Job::Wave(..) => false,
+                };
+                if issued > i + 1 && !ready {
                     break;
                 }
                 issue_copy(&mut jobs, issued, &tickets, &mut copy_t, &mut joined, &mut inflight, &mut wait)?;
@@ -1845,6 +1978,19 @@ impl<'g> Ling<'g> {
         }
         if let Some(hs) = inflight.take() {
             join_all(hs)?;
+        }
+        if ahead() > 0 {
+            // this layer's read-ahead slots come back (their copies run before the next read-back on this card's queue); guesses no layer
+            // used go back once their reads are done (none is waited for)
+            let mut pfs = cd.pfs.lock().unwrap();
+            pfs.free.extend(used_slots);
+            let stale: Vec<(usize, usize)> = pfs.map.iter().filter(|(k, v)| k.0 <= l && v.1.iter().all(|h| h.is_finished())).map(|(k, _)| *k).collect();
+            for k in stale {
+                if let Some((si, hs)) = pfs.map.remove(&k) {
+                    let _ = join_all(hs);
+                    pfs.free.push(si);
+                }
+            }
         }
         {
             let mut xd = cd.xdeps.lock().unwrap();
@@ -1946,6 +2092,10 @@ impl<'g> Ling<'g> {
             } else if big.is_some() || cd.extra.lock().unwrap().is_none() {
                 cd.gpu.sync()?;
                 cd.cur_arena.store(&*cd.arena_small as *const Arena as *mut Arena, Relaxed);
+                if let Some(b) = big.as_ref() {
+                    cd.arena_peak.fetch_max(b.peak.load(Relaxed), Relaxed);
+                    cd.arena_spills.fetch_add(b.spills.swap(0, Relaxed), Relaxed);
+                }
                 *big = None;
                 let mut ex = cd.extra.lock().unwrap();
                 if ex.is_none() {
@@ -2103,7 +2253,7 @@ impl<'g> Ling<'g> {
         let split = self.cards[0].layers.end;
         let n = self.layers.len();
         let c = self.g.n_embd as usize;
-        let chunk = prefill_chunk();
+        let chunk = self.chunk;
         if s.pos + tokens.len() > s.max_ctx {
             return Err(e(format!("the context is full ({} of {})", s.pos + tokens.len(), s.max_ctx)));
         }
@@ -2260,12 +2410,12 @@ impl<'g> Ling<'g> {
     }
 
     pub fn feed_until(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> Result<(usize, Vec<f32>)> {
-        if self.cards.len() == 2 && tokens.len() > prefill_chunk() && std::env::var("NS_L3_PIPE").map_or(true, |v| v != "0") {
+        if self.cards.len() == 2 && tokens.len() > self.chunk && std::env::var("NS_L3_PIPE").map_or(true, |v| v != "0") {
             return self.feed_pipe(s, tokens, stop);
         }
         let mut logits = Vec::new();
         let mut done = 0;
-        for c in tokens.chunks(prefill_chunk()) {
+        for c in tokens.chunks(self.chunk) {
             if done > 0 && stop(done) {
                 break;
             }

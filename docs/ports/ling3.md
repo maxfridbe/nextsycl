@@ -129,3 +129,118 @@ experts do not fit beside the trunk's (VRAM is full), so from pinned memory or t
 gain = (1 + a) / (T2/T1 + D/T1) - 1. At D = 5 ms: +12.8% at a = 0.8, break-even a = 0.60; at D = 15 ms: +2.9% at
 a = 0.8, break-even 0.75. The bound clears 10% only with the block's experts resident (taking 4.4 GiB of VRAM from the
 trunk's experts, which costs file reads of its own) and acceptance near 0.8: **not built**.
+
+### Round 3: pinned budget, read-ahead, the prompt arena, the projections (2026-12-03)
+
+The same harness (`llm generate --gpu 1,0 --effort low --temp 0 --ignore-eos`, a fresh process a rung, the profile
+copied fresh), unless said. The greedy text of each prompt is the same in every run below (md5 of the output): nothing
+kept changes numerics.
+
+**Pinned budget** (warm tier 8 GiB; MemAvailable's low over each run):
+
+| pinned | prose tg | doc2k pp / tg | MemAvailable low |
+|---|---:|---:|---:|
+| 36 GiB | 14.92, 15.01 | 164.8 / 10.90 | 21.5-22.2 GB |
+| 40 GiB | 15.71 | 173.8 / 11.58 | 17.8 GB |
+| 44 GiB | 15.92, 15.97 | 173.9 / 11.72 | 13.6 GB |
+
+(42 GiB read 14.11 / 155.1 / 11.72 beside a kernel build on the box: noise, not used.) Through `llm serve` with two
+sessions (the ladder below) 44 is 2-5% faster than 40 on every rung and MemAvailable's low is 11.8 GiB (40: 16.1), above
+the 10 GiB this round allowed (the box's 8 GiB floor and a margin). **Kept: 44** (the card's `NS_L3_PIN_GIB`, `ram_gib`
+46).
+
+**Read-ahead** (`NS_L3_AHEAD=K`, kept at 8): the next layer's routing is guessed on the card - its `ffn_norm` and router
+(512 x 4096, float32) on this layer's residual, written beside this layer's router logits so the one read-back a layer
+carries both (minimaxm3's guesser ran on the CPU and cost a second read-back a layer: round 3 there). The best K guesses
+(the file's group-limited routing) that are in the file start their reads into 24 more staging slots behind this
+layer's first wave; the layer that needs one takes its reads over. Not across the card boundary (layer 27 -> 28).
+
+| K | prose tg | doc2k tg | code tg | guessed reads / used / file misses (prose) |
+|---|---:|---:|---:|---|
+| 0 | 14.37 | 11.01 | 12.37 | - |
+| 4 | 14.28 | 11.41 | 12.48 | 1,011 / 905 / 2,786 |
+| 8 | **14.78** | **11.78** | **12.99** | 3,244 / 1,961 / 2,788 |
+| 12 | 14.72 | 11.19 | 12.61 | 7,035 / 2,331 / 2,787 |
+
+8 wins on every prompt (+2.9 / +7.0 / +5.0%); 12 covers more misses but its wasted reads take the drive. The host's wait
+for expert reads over 256 prose tokens 3.29 -> 2.10 s. pp does not move (prompt passes do not guess).
+
+**The prompt arena** (a bug found on the way): it was 1.5 GiB at 4,096 rows, while a pass held a layer's attention
+temporaries under its MoE's - about 2.2-2.4 GiB. Every request past the arena was allocated (and freed) on its own:
+18,889 / 36,697 (B65 / B70) over the 10K prompt, 78,102 / 148,062 over the 38K, outside the memory plan. At 38K the
+process peaked at 31,830 / 31,812 MiB of 32,656: **0.8 GiB free per card, under the 1.5 GiB guard**, and 8,192-row
+chunks ran out of VRAM (`device allocation of 134217728 bytes failed`). Now each attention allocates its output first
+and gives its temporaries back before the MoE (the same kernels in the same order), the arena is 192 MiB + 640 KiB a
+row (`plan::arena_bytes`), and what a pass holds beside it - the hidden states, the next chunk's in the two cards'
+pipeline, a 256 MiB margin - is planned too (`plan::pass_extra`). The resident experts shrink ~1.2 GiB a card in
+prompt passes (decode takes the arena back as expert places). `NS_L3_ARENA_GIB` overrides it for a measurement; the
+profile lines print the arena's most used and the requests past it.
+
+**Prompt chunks**, with the arena and the pass planned (no request past the arena in any run; the server process's VRAM
+from its DRM fdinfo every 50 ms, of 32,656 MiB a card; 128 tokens generated):
+
+| rows a pass | doc2k pp / tg | doc8k pp / tg | doc32k pp / tg | VRAM peak (B65 / B70) | arena, its most used |
+|---|---:|---:|---:|---|---|
+| 4,096, round 2's arena (1.5 GiB, spilling) | 175 / 11.0 | 228 / - | 224 / - | 31,830 / 31,812 MiB at 38K (0.8 GiB free) | full, 78,102 / 148,062 past it |
+| 4,096, planned (kept) | 189.7 / 12.32 | 277.7 / 11.82 | **304.2** / 11.52 | 30,581 / 30,577 MiB (2.0 GiB free) | 2.69 GiB, 2.27 used |
+| 8,192, planned | (one pass either way) | 290.4 / 11.35 | 371.7 / 10.76 | 30,454 / 30,451 MiB (2.1 GiB free) | 5.19 GiB, 4.49 used |
+
+(The round-2-arena row's tg is from 64-token runs, not comparable.) 8,192 rows read long prompts faster (+5% at 8K, +22%
+at 38K) but its arena takes ~2.8 GiB of each card's experts and tg drops 4-7%; the text changes with the chunk
+boundaries. So the plan (`plan::pick_chunk`) takes the largest of 4,096 / 2,048 / 1,024 / 512 whose arena and pass every
+card holds beside its layers and the floor - 4,096 on hardac1, a smaller chunk rather than a refusal on smaller cards -
+and `NS_L3_CHUNK=8192` stays for long documents.
+
+**The KDA projections** (the open item's 27%): timed alone (`NS_L3_KBENCH`, since removed), the shared Q5_K kernel reads
+a KDA layer's five 8,192 x 4,096 matrices at 467-517 GB/s on the B70 (223-247 us) - round 1's ~360 GB/s was the profile's
+laps (syncs, the quantize, the beta GEMM) and the B65's share - and at 267-308 GB/s on the B65 (374-433 us). A silo copy
+of it (the same lanes, arithmetic and reduction: max difference 0 against the shared kernel in every form, both cards,
+1 and 2 columns) with the five matrices in one launch and two rows a sub-group, the activations in local memory as an
+option:
+
+| form (us, five matrices) | B65 1 col | B65 2 col | B70 1 col | B70 2 col |
+|---|---:|---:|---:|---:|
+| shared kernel, a launch a matrix | 374-433 | 383 | 223-247 | 247-249 |
+| one launch, a row a sub-group | 400 | 463 | 248 | 276-279 |
+| one launch, two rows a sub-group | 340 | 342 | 228-232 | 232-233 |
+| two rows, activations in local memory | 300 | 503 | 279 | 351 |
+
+So only the B65 had room, and as a silo variant (`variants/b65`, `units_max: 200`: two rows and local memory at one
+column, two rows at more) it was built and measured in the decode stream: prose tg 15.92 (shared) / 15.94
+(`NS_SILO_VARIANT=none`) -> 15.58, 1,024 tokens 16.88 -> 16.47, doc2k 12.43 -> 12.22 - a per-token loss, the routers'
+read-back wait +1.6 ms a token, though the kernel is 130 us a layer faster alone (25 B65 KDA layers). Every form on
+both cards (the first build) lost 8% the same way. Round 2's copied products lost like this too. **Removed** (the op,
+its variant, the bench); why a silo launch costs more in the stream than alone was not traced.
+
+**Exactness**: the greedy text of every prompt is the same before and after each kept change (prose 56bef34d, doc2k
+1a18450f, code 1914c87c, the 8K document at 128 tokens a415bce8 - md5 of the output; the read-ahead, the pinned budget
+and the arena's order change no arithmetic); `spec-check` (2-row verify passes, 15 positions): 0 difference in 30 of 30
+rows. Not re-checked against llama.cpp: no kernel or numeric changed.
+
+**The ladder after round 3** (warm tier 8, read-ahead 8, prompt passes of 4,096 with the planned arena; `generate` at
+pinned 40, the server at 40 and at the card's 44):
+
+| prompt | round 2 pp / tg (`generate`, pinned 36) | round 3 pp / tg (`generate`, 40) | `llm serve`, 40 | `llm serve`, 44 (the card) |
+|---|---:|---:|---:|---:|
+| code (2,491) | 181 / 12.5 | 183.4 / **13.51** | 169.8 / 12.59 | 173.7 / 12.92 |
+| prose (43) | 22 / 15.2 | 22.2 / **15.81** | 18.4 / 14.69 | 19.7 / 15.12 |
+| free prose (43, temperature 0.8, top-p 0.95) | - | - | 15.6 / 15.65 | 16.2 / 15.89 |
+| doc2k (2,826) | 165 / 11.0 | **189.7** / **12.32** | 169.0 / 11.91 | 174.7 / 12.26 |
+| doc8k (10,434) | 217 / 10.5 | **277.7** / **11.82** | 249.3 / 12.79 | 259.0 / 12.99 |
+| doc32k (37,767) | 214 / 10.1 | **304.2** / **11.52** | 277.5 / 12.48 | 291.9 / 12.59 |
+
+The server column: the build copy's own `llm serve` (`--parallel 2`, `--ctx 40960` so the 38K document fits, the card's
+settings), the prompt cache cleared before each request, one request at a time; pp is the server's record (prompt
+tokens over read seconds, its checkpoints included), tg its `tok_s`; the server's two 40K sessions keep ~0.2 GiB fewer
+experts a card than `generate`. Two requests at once (prose and code, 200 tokens each): tg 4.42 + 6.76 at 40, 4.64 +
+7.10 at 44. Peaks over each server ladder (DRM fdinfo, 50 ms; the same at 40 and 44, pinned memory is host memory):
+**B70 30,918 MiB, B65 30,801 MiB of 32,656 - 1.70 / 1.81 GiB free**; `generate`'s highest 30,581 / 30,577 MiB (38K)
+and 30,528 / 30,527 (code). MemAvailable's low through the server's ladder (two sessions) **11.8 GiB at 44**, 16.1 at 40
+(`generate` at 40: 17.0-17.6 GiB).
+
+**Kept**: pinned 44 GiB (card), read-ahead 8 (default), the planned arena and pass with the attention's temporaries
+given back before the MoE (default), the chunk plan (4,096 here). **Dropped**: read-ahead 4 / 12,
+8,192-row chunks by default (pp +5-22%, tg -4-7%; `NS_L3_CHUNK=8192` for long documents), the silo projections and their
+B65 variant (bit-exact and faster alone on the B65, slower in the stream). Left: why a silo launch costs ~1.6 ms a
+token in the decode stream though it is faster alone (the B65's projections would give ~3 ms a token back); the arena
+is ~0.4 GiB above its most used at 4,096 rows (2.27 of 2.69 GiB) and could give that back to experts.

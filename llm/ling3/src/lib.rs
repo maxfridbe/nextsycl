@@ -35,7 +35,7 @@ impl std::error::Error for Error {}
 pub type ModelResult<T> = std::result::Result<T, Error>;
 
 pub const OPTIONS: &[EngineOption] = &[
-    EngineOption { name: "chunk", env: "NS_L3_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 4096: every pass streams the experts that are off the cards about once)", at: At::Load },
+    EngineOption { name: "chunk", env: "NS_L3_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default: the largest the cards hold, at most 4096 - every pass streams the experts that are off the cards about once; 8192 reads long prompts faster but keeps fewer experts on the cards)", at: At::Load },
     EngineOption { name: "vram-gib", env: "NS_L3_VRAM_GIB", value: "GIB", help: "VRAM a card may fill with kept experts (default: what is free after the arena, the sessions' states and a spare)", at: At::Load },
     EngineOption { name: "pin-gib", env: "NS_L3_PIN_GIB", value: "GIB", help: "pinned host memory, in all, for more kept experts (default: what is available less 16, at most 40)", at: At::Load },
     EngineOption { name: "cache-gib", env: "NS_L3_CACHE_GIB", value: "GIB", help: "the warm tier: experts read through the page cache at load, at most this (default: what is available less the margin)", at: At::Load },
@@ -43,6 +43,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "direct", env: "NS_L3_DIRECT", value: "0|1", help: "1: O_DIRECT for every expert read; 0: never; default: the warm tier through the page cache, the rest O_DIRECT", at: At::Load },
     EngineOption { name: "dynamic", env: "NS_L3_DYNAMIC", value: "0|1", help: "0: the experts stay where the load put them; by default decode keeps each layer's most recently used experts in VRAM and the next in pinned memory", at: At::Load },
     EngineOption { name: "groups", env: "NS_L3_GROUPS", value: "0|1", help: "0: routing without the expert groups (the best 8 of all 512); default: the file's group-limited routing, as llama.cpp runs it", at: At::Load },
+    EngineOption { name: "ahead", env: "NS_L3_AHEAD", value: "K", help: "decode: the next layer's routing guessed on the card and its best K guessed experts that are in the file read ahead (default 8; 0 = none, at most 12)", at: At::Load },
 ];
 
 /// This engine's registry entry
@@ -128,7 +129,7 @@ impl Engine for engine::Ling<'_> {
         false
     }
     fn prefill_chunk(&self) -> usize {
-        engine::prefill_chunk()
+        self.chunk
     }
     fn max_verify(&self) -> usize {
         2

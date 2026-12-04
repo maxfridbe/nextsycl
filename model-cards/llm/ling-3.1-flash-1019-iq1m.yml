@@ -6,18 +6,18 @@ arch: bailingmoe3
 license: mit
 commercial: true
 title: Ling-3.1-flash-1019 IQ1_M (both GPUs)
-summary: 'inclusionAI''s Ling-3.1-flash (560B, 25B active; Kimi Delta Attention and gated MLA, 512 experts) in bartowski''s 1-bit quant (145 GB) over both cards, with the experts that do not fit read from the SSD. About tg 10-15 tok/s and pp 165-215 tok/s from 2K to 38K tokens, thinking on or off and tool calls, MIT licensed.'
-about: 'bartowski''s IQ1_M of inclusionAI''s Ling-3.1-flash-1019 (145 GB: ~135 GiB of routed experts in IQ1_M / IQ2_XS / IQ2_S / IQ2_XXS / IQ3_XXS, the rest Q5_K-Q8_0). 72 layers, seven of every eight Kimi Delta Attention (a fixed-size state: long contexts cost little), the eighth gated MLA; 512 experts top 8 in groups. The experts do not fit the cards: VRAM and pinned host memory hold the hottest, a warm tier sits in the page cache, the rest stream from the drive (O_DIRECT). Text only; the file''s MTP block is not used yet'
+summary: 'inclusionAI''s Ling-3.1-flash (560B, 25B active; Kimi Delta Attention and gated MLA, 512 experts) in bartowski''s 1-bit quant (145 GB) over both cards, with the experts that do not fit read from the SSD. About tg 12-16 tok/s and pp 170-305 tok/s from 2K to 38K tokens, thinking on or off and tool calls, MIT licensed.'
+about: 'bartowski''s IQ1_M of inclusionAI''s Ling-3.1-flash-1019 (145 GB: ~135 GiB of routed experts in IQ1_M / IQ2_XS / IQ2_S / IQ2_XXS / IQ3_XXS, the rest Q5_K-Q8_0). 72 layers, seven of every eight Kimi Delta Attention (a fixed-size state: long contexts cost little), the eighth gated MLA; 512 experts top 8 in groups. The experts do not fit the cards: VRAM and pinned host memory hold the hottest, a warm tier sits in the page cache, the rest stream from the drive (O_DIRECT), the next layer''s likely experts read ahead. Text only; the file''s MTP block is not used yet'
 gpus: all
-vram_gib: 30.1
-ram_gib: 38
+vram_gib: 30.2
+ram_gib: 46
 ram_cache_gib: 8
 streams: true
 ctx: '32768'
 tools: true
 tasks: true
 env:
-  NS_L3_PIN_GIB: '36'     # MemAvailable's low 18.1 GiB over a 2K-38K ladder (warm tier 8 GiB beside it)
+  NS_L3_PIN_GIB: '44'     # MemAvailable's low 11.8 GiB through llm serve's 2K-38K ladder, two sessions (40: 16.1 GiB, 2-5% slower; warm tier 8 GiB beside it)
   NS_L3_CACHE_GIB: '8'    # the warm tier (page cache, reclaimable)
 files:
   model:
