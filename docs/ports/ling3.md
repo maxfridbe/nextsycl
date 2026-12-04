@@ -37,3 +37,19 @@ Engine: `llm/ling3` (arch `bailingmoe3`), its kernels `kernels/llm/ling3/`. File
 llama.cpp mainline (bailingmoe3 since PR 26608, 2026-08-17; the checkout 59b7165 of 2026-12-03 at
 `~/src/llama.cpp-ling`), CPU only, `reference/ling3/l3-dump.sh` (the tool is `reference/inkling2/ink-dump.cpp`: one
 pass's named tensors as float32, then greedy tokens with their top-1 / top-2 gaps), in a container capped at 28 GiB.
+
+## Parity (2026-12-03, B65 + B70, `nextsycl llm check`, `generate --ids`, `generate --score`)
+
+Two prompts in the model's own chat template (thinking off): `short` "What is the capital of France? Answer in one
+sentence." (33 tokens) and `medium` "Write a short paragraph about the history of the bicycle." (32 tokens).
+
+| check | result |
+|---|---|
+| teacher-forced (`NS_L3_FORCE`: each layer fed the reference's own input), medium | every `kda_out` cosine >= 0.99980, every `mla_out` >= 0.99990, every `l_out` >= 0.99995 (layer 71's dump has one row: llama.cpp prunes to the output rows there), result_norm 0.999987, **logits 0.999984** |
+| free-running (each layer on its own output), short | layers 0-9 >= 0.9998, drifting to 0.97-0.99 by layer 50-70 (the IQ1_M weights against the CPU's Q8_K activations: noise, as the teacher-forced run shows); logits 0.9754, the same next token ("The", 26.12 against 18.96) |
+| free-running, medium | logits 0.9941, the same next token |
+| greedy, medium, 48 tokens against llama.cpp's | **the same 18 tokens up to the reference's own near tie** (position 18: "created" / "introduced", the reference's top-1 / top-2 gap 0.034); the text after it the same words again ("...Karl Drais introduced the \"draisine,\" a two-wheeled, pedal-less contraption that riders pushed along the ground with their feet. The design evolved through") |
+| the reference's 48 tokens teacher-forced (`--score`) | the likeliest token the reference's at 44 of 48 (91.7%; the misses at its near ties, gaps 0.034, 0.265, 0.323...), perplexity 1.13 |
+| short, greedy | "The capital of France is Paris." and the end of the turn - the same 8 tokens as llama.cpp |
+| verify rows (`spec-check`, 2-row passes, 11 positions) | top-1 the same in 22 of 22 rows; max |diff| / max |ref| 8.3e-2 (not bit-exact: the float32 products - router, beta, the MLA gate - go through oneMKL, which picks its kernel by the row count; a drafter would need them row by row, as glm5next does) |
+| a prompt's last token alone after the rest, against the whole prompt at once | logits cosine 0.9933 (medium; the half GEMM of prompt passes against the Q8_1 products of decode, through 72 layers) |

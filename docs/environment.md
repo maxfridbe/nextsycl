@@ -971,6 +971,10 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
+| `NS_L3_REF_LLAMA` | ~/src/llama.cpp-ling | reference/ling3/l3-dump.sh: the llama.cpp checkout the ling3 reference is built in and run from | reference/ling3/l3-dump.sh |
+| `NS_L3_REF_MODEL` | the IQ1_M's first shard on hardac1 | reference/ling3/l3-dump.sh: the model file the reference reads | reference/ling3/l3-dump.sh |
+| `NS_L3_REF_MEM` | 28g | reference/ling3/l3-dump.sh: the reference container's memory cap | reference/ling3/l3-dump.sh |
+| `NS_L3_REF_THREADS` | 16 | reference/ling3/l3-dump.sh: the reference's CPU threads | reference/ling3/l3-dump.sh |
 | `NS_CHECK_COND` | the reference's cond_latents.npy | edit-dit check: a raw float32 file of condition latents to use instead | image qwenimage21 (check) |
 | `NS_CHECK_EMBEDS` | the reference's embeddings | edit-dit check: a raw float32 file of embeddings to use instead (the engine's own, to see their effect) | image qwenimage21 (check) |
 | `NS_GATE_HOST` | this machine | the merge gate's GPU box, over ssh; empty or `local`: this machine, no ssh (a contributor's own card) | tooling/gate.sh |

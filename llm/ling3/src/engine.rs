@@ -1018,6 +1018,11 @@ impl<'g> Ling<'g> {
                         cd.gpu.name, gib((total - free.unwrap_or(total)) as usize), gib(free.unwrap_or(total) as usize), cd.layers.start, cd.layers.end - 1, gib(cd.kept.0), gib(arena_bytes),
                         gib(cd.stage.len)));
         }
+        log(match &k.silo {
+            Some(_) if fused() => format!("silo {}: the decode experts' fused gate+up and down launches", crate::ARCH),
+            Some(_) => "silo loaded, its fused experts off (NS_L3_FUSED=0)".into(),
+            None => "no silo: the decode experts on the shared kernels".into(),
+        });
         let nl = layers.len();
         Ok(Ling {
             file: f,
@@ -1199,9 +1204,14 @@ impl<'g> Ling<'g> {
         }
         let raw = cd.gpu.raw();
         if w.ty == GType::F32 {
-            // SAFETY: sizes checked above; w holds rows * cols floats.
-            let rc = unsafe { (self.k.gemm)(raw, t as i64, w.rows as i64, w.cols as i64, x.fp(), w.cols as i64, w.buf.fp(), y.fp(), w.rows as i64, 0) };
-            return ffi::check(rc, "gemm");
+            // decode widths a row at a time: oneMKL picks its kernel by the row count, and a verify pass's rows must be the one-token passes' own
+            let per = if t <= 8 { 1 } else { t };
+            for r0 in (0..t).step_by(per) {
+                // SAFETY: sizes checked above; w holds rows * cols floats; rows r0..r0 + per of x and y.
+                let rc = unsafe { (self.k.gemm)(raw, per as i64, w.rows as i64, w.cols as i64, x.fp().add(r0 * w.cols), w.cols as i64, w.buf.fp(), y.fp().add(r0 * w.rows), w.rows as i64, 0) };
+                ffi::check(rc, "gemm")?;
+            }
+            return Ok(());
         }
         if t <= 8 && self.mmvq_ok(w.ty, w.cols) {
             let m = cd.ar().mark();
