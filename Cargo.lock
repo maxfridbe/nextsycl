@@ -1021,6 +1021,7 @@ dependencies = [
 name = "nextsycl-audio-qwen3tts"
 version = "0.0.0"
 dependencies = [
+ "fancy-regex",
  "nextsycl-audio",
  "nextsycl-codec12hz",
  "nextsycl-core",

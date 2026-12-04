@@ -774,8 +774,9 @@ impl AudioServer {
                     known.extend(lib.list().iter().filter_map(|x| x["name"].as_str().map(str::to_string)));
                     return Err(bad(format!("voice {v}: none such ({})", known.join(", "))));
                 }
-                // a model without an encoder speaks a saved voice it was enrolled for: its fitted codes, not the recording
-                let enrolled_file = if sp.clone { None } else { lib.enrolled_path(&v, engine.arch()) };
+                // a model without an encoder speaks a saved voice it was enrolled for: its fitted codes, not the recording;
+                // a model that does both (Libra-TTS) takes the enrolment when there is one
+                let enrolled_file = if sp.clone && !sp.enrolled { None } else { lib.enrolled_path(&v, engine.arch()) };
                 if !sp.clone && !(sp.enrolled && enrolled_file.is_some()) {
                     return Err(bad(match sp.enrolled {
                         true => format!("voice {v} is a saved voice not enrolled for {}: nextsycl audio voice enroll {v} (experimental), or a model that \
@@ -785,6 +786,10 @@ impl AudioServer {
                 }
                 if let Some(f) = enrolled_file {
                     enrolled = Some(f.to_string_lossy().into_owned());
+                    // and its recording with its transcript, for a model that reads it too (Libra-TTS: in context)
+                    if sp.clone_takes_text && req.reference.is_none() {
+                        req.reference = Some(lib.reference(&v).map_err(bad)?);
+                    }
                 } else if req.reference.is_none() {
                     req.reference = Some(lib.reference(&v).map_err(bad)?);
                 }

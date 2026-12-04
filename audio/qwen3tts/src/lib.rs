@@ -17,6 +17,7 @@
 pub mod check;
 pub mod device;
 mod ffi;
+pub mod libra;
 pub mod ops;
 pub mod prompt;
 pub mod sample;

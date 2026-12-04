@@ -1,0 +1,156 @@
+# Libra-TTS (speech in eight built-in voices, 16 languages, 12 speaking styles; 24 kHz)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: libra-tts
+kind: audio
+arch: libra-tts
+license: apache-2.0
+commercial: true
+license_note: 'Libra-TTS (Ekam, Apache-2.0), distilled from Qwen3-TTS-12Hz-1.7B-CustomVoice (Qwen, Apache-2.0); it speaks through Qwen3-TTS''s 12 Hz codec (the same file as the Qwen3-TTS cards) and clones with Qwen3-TTS Base''s speaker encoder. Clone only your own voice or one you have permission to use.'
+title: Libra-TTS (speech in eight voices, 16 languages, 12 styles; 24 kHz)
+summary: 'Libra-TTS speaks 16 languages at 24 kHz in eight built-in voices, styled by twelve speaking styles read slower or faster. A 0.3B distillation of Qwen3-TTS 1.7B on the same codec, about 5-7x real time on a B70.'
+about: 'Ekam''s Libra-TTS: Qwen3-TTS-12Hz-1.7B-CustomVoice distilled to a 14-layer low-rank talker (rank 384, factors kept) and a 5-layer residual-code predictor (307M parameters), read through Qwen3-TTS''s 12 Hz codec decoder. English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese, Russian, Arabic, Hindi, Punjabi, Bengali, Urdu and Indonesian (each sentence by its script when no language is given); voices nina, sofia, aliya, omar, jon, bob, maya, sam; styles warm, cheerful, excited, sad, frightened, calm, serious, wry, tender, whispering, dramatic, documentary (instructions; options.pace slow / fast); inline vocal tags (<laugh>, <sigh>, <short pause> ...). A recording''s voice by Qwen3-TTS Base''s x-vector in the voice''s place (cloning), or a saved voice enrolled for it'
+gpus: '0'
+vram_gib: 2.1                   # its memory on the card in a run (measured on a B70: 702 MiB of weights, the codec and its encoder)
+speech:
+- voices
+- events
+- enrolled                      # speaks saved voices enrolled for it (experimental: reference/libratts/enroll.py; docs/ports/libra-tts.md)
+# not `clone`: a recording's x-vector in the voice's place (ref_audio, with the optional speaker file) is experimental
+# and below the nearest built-in voice in likeness (docs/ports/libra-tts.md) - saved voices go to the models that clone
+annotations_note: 'Inline vocal tags the model was trained on, each a word of its own: <laugh>, <chuckle>, <giggle>, <snicker>, <sigh>, <gasp>, <breath>, <heavy breath>, <exhales>, <phew>, <short pause>, <long pause>, <cough>, <throat-clearing>, <sneeze>, <yawn>, <sob>, <cry>, <whimper>, <groan>, <tsk>, <shout>. Numbers, dates, times and currencies are read as written.'
+annotations:
+- syntax: '<laugh>'
+  keep: '<laugh>'
+  does: 'a laugh where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<chuckle>'
+  keep: '<chuckle>'
+  does: 'a chuckle where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<giggle>'
+  keep: '<giggle>'
+  does: 'a giggle where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<snicker>'
+  keep: '<snicker>'
+  does: 'a snicker where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<sigh>'
+  keep: '<sigh>'
+  does: 'a sigh where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<gasp>'
+  keep: '<gasp>'
+  does: 'a gasp where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<breath>'
+  keep: '<breath>'
+  does: 'a breath'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<heavy breath>'
+  keep: '<heavy breath>'
+  does: 'a heavy breath'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<exhales>'
+  keep: '<exhales>'
+  does: 'a exhales where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<phew>'
+  keep: '<phew>'
+  does: 'a phew where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<short pause>'
+  keep: '<short pause>'
+  does: 'a short pause'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<long pause>'
+  keep: '<long pause>'
+  does: 'a long pause'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<cough>'
+  keep: '<cough>'
+  does: 'a cough where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<throat-clearing>'
+  keep: '<throat-clearing>'
+  does: 'a throat clearing'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<sneeze>'
+  keep: '<sneeze>'
+  does: 'a sneeze where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<yawn>'
+  keep: '<yawn>'
+  does: 'a yawn where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<sob>'
+  keep: '<sob>'
+  does: 'a sob where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<cry>'
+  keep: '<cry>'
+  does: 'a cry where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<whimper>'
+  keep: '<whimper>'
+  does: 'a whimper where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<groan>'
+  keep: '<groan>'
+  does: 'a groan where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<tsk>'
+  keep: '<tsk>'
+  does: 'a tsk where the tag stands'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+- syntax: '<shout>'
+  keep: '<shout>'
+  does: 'the words after it shouted'
+  tested: 'unverified: trained per the model''s config.json and README; not measured in this port'
+voices: [nina, sofia, aliya, omar, jon, bob, maya, sam]
+languages: [en, zh, ja, ko, de, fr, es, it, pt, ru, ar, hi, pa, bn, ur, id]
+defaults:
+  seconds: 600.0
+env: {}
+files:
+  model:
+    key: libra-model
+    url: https://huggingface.co/Ekam/Libra-TTS/resolve/a29b9e64155bffd08966f180502ca412cb358c92/model.safetensors
+    size: 614335540
+    sha256: f57fbe7cf62a429e470a7b90b4ad5ca4405ae909d17db6f641c5b9cec1ed9ec2
+    path: libra-tts/model.safetensors
+  config:
+    key: libra-config
+    url: https://huggingface.co/Ekam/Libra-TTS/resolve/a29b9e64155bffd08966f180502ca412cb358c92/config.json
+    size: 5117
+    sha256: d303cca62a64645eab90a33701efeb4a8651bcc1f0cb8a9f1938a8d072a27bab
+    path: libra-tts/config.json
+  tokenizer:
+    key: libra-tokenizer
+    url: https://huggingface.co/Ekam/Libra-TTS/resolve/a29b9e64155bffd08966f180502ca412cb358c92/tokenizer.json
+    size: 11424108
+    sha256: 21cbba93fc2b3723c68db44ba5a8ff1a22a3f7bed34a5adbd5a165e17fff551c
+    path: libra-tts/tokenizer.json
+  lexicon:
+    key: libra-lexicon
+    url: https://huggingface.co/Ekam/Libra-TTS/resolve/a29b9e64155bffd08966f180502ca412cb358c92/frontend/en_lexicon.tsv
+    size: 10847
+    sha256: 38bef48d028c75d0a2ac140d5411d90ce4efc58ac9f79a9ccb0506e060f749f3
+    path: libra-tts/frontend/en_lexicon.tsv
+  acronyms:
+    key: libra-acronyms
+    url: https://huggingface.co/Ekam/Libra-TTS/resolve/a29b9e64155bffd08966f180502ca412cb358c92/frontend/en_acronyms.txt
+    size: 1999
+    sha256: b822dfe17a9d52285954a2962a6405805ba8aa24719931e75466c1d5a49bfda5
+    path: libra-tts/frontend/en_acronyms.txt
+  zh-rare:
+    key: libra-zh-rare
+    url: https://huggingface.co/Ekam/Libra-TTS/resolve/a29b9e64155bffd08966f180502ca412cb358c92/frontend/zh_rare_tokens.json
+    size: 118848
+    sha256: 87edf2f08cdb9db1b3632b5004fcb7dd449d364b7c9766967f790985a9cf2cd3
+    path: libra-tts/frontend/zh_rare_tokens.json
+  codec: q3t-codec
+# cloning from a recording: Qwen3-TTS Base's checkpoint (only its speaker encoder is read; the qwen3-tts-base card's file)
+optional_files:
+  speaker: q3t-base-model
+guide: guides/libra-tts.md

@@ -394,7 +394,7 @@ The video daemon and the studio (`nextsycl video`) and the H3 engine (`video/h3`
 
 ## Audio
 
-ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-TTS (`NS_Q3T_`), Sophon-Realtime (`NS_SOPHON_`), Haru-4B (`NS_HARU_`), VoxCPM2 (`NS_VCP_`), Whisper (`NS_WH_`). A per-request option's variable is only its name: it rides in the request (`"options"`), the engine does not read the environment for it.
+ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-TTS (`NS_Q3T_`), Libra-TTS (`NS_LIBRA_`), Sophon-Realtime (`NS_SOPHON_`), Haru-4B (`NS_HARU_`), VoxCPM2 (`NS_VCP_`), Whisper (`NS_WH_`). A per-request option's variable is only its name: it rides in the request (`"options"`), the engine does not read the environment for it.
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
@@ -420,6 +420,21 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_MM3_FPMATH` | strict | the decoder's oneDNN convolutions' math: strict (float32), f16, bf16 or tf32 | kernels:audio (minimaxmusic3) |
 | `NS_MM3_INT8` | 0 | 1: the language model and depth decoder in int8 (half the VRAM, ~1.7x the frames a second) (--opt-int8) | audio minimaxmusic3 |
 | `NS_MM3_NSD_CONV` | 0 | Debug: 1: the vocoder on the shared plain-loop convolutions (exact float32, slow) instead of oneDNN's | audio minimaxmusic3 |
+| `NS_LIBRA_*` | - | every NS_LIBRA_ setting in nextsycl.conf is passed to the audio server | cli (audio serve) |
+| `NS_LIBRA_GREEDY` | 0 | the per-request option greedy's name: always the most likely code (top-k 1, no repetition penalty); a request's options only, the variable itself is not read (--opt-greedy) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_TEMPERATURE` | 0.5 | the per-request option temperature's name: the first and the residual codes' temperature; a request's options only (--opt-temperature) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_TOP_K` | 50 | the per-request option top-k's name: the first code's top-k; a request's options only (--opt-top-k) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_PACE` | - | the per-request option pace's name: slow / fast, with a style (instructions); a request's options only (--opt-pace) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_CHECKPOINT` | - | `nextsycl audio voice enroll NAME --arch libra-tts`: the Ekam/Libra-TTS download (model.safetensors, config.json, tokenizer.json, frontend/) enroll.py reads | cli (audio voice enroll) |
+| `NS_LIBRA_CODE` | - | the same: a github.com/ekambrar100/Libra-TTS checkout (its libra_tts package, the model enroll.py runs) | cli (audio voice enroll) |
+| `NS_LIBRA_PYTHON` | - | the same: PyTorch (CPU), safetensors, tokenizers, librosa and qwen-tts installed with `pip --target` for the build image's Python | cli (audio voice enroll) |
+| `NS_LIBRA_TOKENIZER` | - | the same: Qwen3-TTS's speech_tokenizer directory (the 12 Hz codec's encoder: the recording's codes) | cli (audio voice enroll) |
+| `NS_LIBRA_ENROLL_TOOL` | `dist/../reference/libratts` | the same: where enroll.py is | cli (audio voice enroll) |
+| `NS_LIBRA_ENROLLED` | - | the option enrolled's name: a saved voice's enrolled voice row (`<voice>/enrolled/libra-tts.npy`, [2048] float32) spoken in the voice's place; the audio server sets it for an enrolled saved voice (--opt-enrolled FILE.npy) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_IN_CONTEXT` | 1 for an enrolled saved voice, else 0 | the per-request option in-context's name: with a recording and its transcript, its codec frames ahead of the new ones, the model continuing them (method 3); a request's options only (--opt-in-context) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_CLONE_SCALE` | 1.0 | the per-request option clone-scale's name: a recording's x-vector scaled by this before it takes the voice's place; a request's options only (--opt-clone-scale) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_CODEC` | `<dir>/speech_tokenizer/model.safetensors` | `audio ... --dir DIR` with Libra-TTS's checkpoint: the 12 Hz speech tokenizer's model.safetensors (Qwen3-TTS's; Libra's codec.safetensors is the same decoder relaid) | audio qwen3tts (libra-tts) |
+| `NS_LIBRA_SPEAKER` | - | `audio ... --dir DIR` with Libra-TTS's checkpoint: Qwen3-TTS Base's model.safetensors, whose speaker encoder clones a recording (`--ref-audio`) | audio qwen3tts (libra-tts) |
 | `NS_Q3T_*` | - | every NS_Q3T_ setting in nextsycl.conf is passed to the audio server | cli (audio serve) |
 | `NS_Q3T_GREEDY` | 0 | the per-request option greedy's name: most likely code, no repetition penalty; a request's options only, the variable itself is not read (--opt-greedy) | audio qwen3tts |
 | `NS_Q3T_INT8` | 0 | 1: the talker's and code predictor's matrices in int8 (less VRAM, faster frames) (--opt-int8) | audio qwen3tts |

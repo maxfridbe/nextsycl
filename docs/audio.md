@@ -158,6 +158,51 @@ on the API, chips and "save voice" buttons on the page.
   uncleanly (the chunks are not terminated), so a client sees a cut, not a short file. `response_format: url` takes
   one text at normal speed (a list or speed asks for a stream).
 
+## Libra-TTS
+
+Libra-TTS (`libra-tts`; Ekam's, Apache-2.0; arch `libra-tts` in `audio/qwen3tts`'s crate, `src/libra/`): Qwen3-TTS
+12 Hz 1.7B CustomVoice distilled to 0.3B - a 14-layer talker and the 5-layer residual-code predictor whose every
+projection is low-rank (W = U V; rank 384 in the talker, 192 in the predictor), on the same 12 Hz codec. Sixteen
+languages (`en zh ja ko de fr es it pt ru ar hi pa bn ur id`; with none given each sentence by its script), eight voices
+(`nina` - the default -, `sofia`, `aliya`, `maya`, `omar`, `jon`, `bob`, `sam`), twelve styles as `instructions`
+(`warm`, `cheerful`, `excited`, `sad`, `frightened`, `calm`, `serious`, `wry`, `tender`, `whispering`, `dramatic`,
+`documentary`; `--opt-pace slow|fast`), inline vocal tags (`<laugh>`, `<sigh>`, `<short pause>` ...). Raw text: numbers,
+dates and times read as written; long text in utterances of up to 20 s, joined by 0.3 s. Record: [ports/libra-tts.md](ports/libra-tts.md).
+
+```sh
+nextsycl models pull libra-tts [--optional]          # --optional: Qwen3-TTS Base's checkpoint too (cloning from a recording)
+nextsycl audio gen "Some days, the smallest moments are the ones we remember." --model libra-tts --voice nina \
+                   [--language en] [--instructions warm --opt-pace slow] [--seed N] [--opt-greedy 1]
+nextsycl audio gen "..." --model libra-tts --ref-audio voice.wav           # method 1: the recording's x-vector as the voice
+nextsycl audio voice enroll NAME --arch libra-tts    # method 2: the saved voice's row fitted (CPU); then --voice NAME
+nextsycl audio check <reference dump dir> --model libra-tts [--stages prompt,frames,codec,speed]
+```
+
+- **Ported**: the factors kept on the card in half and run as two products, V then U (q / k / v and gate / up share
+  one V product, their V factors stacked; each U zero-padded to the music engine's decode product's multiple of 256 and
+  reading its slice of it); the residual codebooks' tables made from their A . B factors at load, beside codec_emb in
+  one table; the text embedding's A read from the file a row a token, B, fc1, fc2 on the card; libra_tts' prompt (the
+  voice a row of codec_emb, ids 3062-3071), front end (the English lexicon's IPA hints and letter-by-letter
+  abbreviations, Chinese rare tokens split, sentence and utterance splitting, language runs; Japanese read as written:
+  OpenJTalk is not brought in) and its seeded Gumbel draws - a seed gives the reference's own codes.
+- **Checked** against libra_tts' own code (`reference/libratts/ref.py`, PyTorch float32 on the CPU, the same files):
+  ten utterances in five languages (greedy and seeded, a style, abbreviations and times): the front end's
+  utterances, token ids and the prompt's layout identical; the prompt rows rel 1.7-2.1e-4, the last hidden state
+  5.5e-4 to 1.1e-3, the first logits 3.8-7.8e-4; with the reference's frames forced, the model's own draw from the
+  same noise takes the same first code in every frame and the same residual codes in all but 0-6 of 720-1,590; run
+  free, the codes are the reference's until the first near tie (Chinese greedy: all 48 frames); the codec 1.4-2.6e-4
+  against the reference's ONNX decoder.
+- **Speed** (B70, 2026-12-03, sampled, nina): the frames at 80-95 a second (6.3-7.6x real time; the shared kernels,
+  the draws on the host - a read-back a code); a 3 s sentence in 0.6 s, a 66-word paragraph (25 s) in 6.5 s, 336
+  words (122 s) in 22 s - 5.6x real time. 702 MiB of weights on the card.
+- **Cloning** (experimental; [ports/libra-tts.md](ports/libra-tts.md) has the table): the model has no speaker
+  encoder - a voice is one row of codec_emb in the prompt's voice slot. Qwen3-TTS Base's x-vector of a recording lies
+  nearest its own voice's row (13 of 13 of Libra's samples) but, in the slot, does not clone (WavLM likeness 0.75 on
+  four LibriSpeech speakers against 0.87 for the nearest built-in voice). A row **enrolled** on the speaker's speech
+  (`nextsycl audio voice enroll NAME --arch libra-tts`: the model frozen, the row trained on teacher-forced codes,
+  `reference/libratts/enroll.py` on the CPU) together with the recording's frames **in context** (`--opt-in-context
+  1`, the default for an enrolled saved voice) reaches 0.92 (Qwen3-TTS Base's own clones 0.95-0.96), word for word.
+
 ## Breeze TTS 2
 
 Breeze TTS 2 (`audio/breezetts2`, BreezeBlue's CSM fork, ~3B; CrispASR's GGUF of it): English and Chinese speech at
