@@ -405,6 +405,11 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_YUE2_MIN_CODES` | 200 | Debug: the song may not end before this many codes: the worst case (15000, the 600 s cap; 9000 = 360 s), for measuring memory | audio yue2 |
 | `NS_YUE2_SS2_ANGLES` | bf16 | Debug: SheetSage2's rotary table: bf16 (upstream's transcribe, under bf16 autocast), or fp32 (a reference dumped without autocast) | audio yue2 |
 | `NS_YUE2_COT` | full | what YuE2 writes before the music: full (a melody and chords score), melody, off (--opt-cot; a request's `cot` wins) | audio yue2 |
+| `NS_AUK_TILES` | 1 | the VAE's decoder and encoder over windows of one fixed length, so their kernels are made once (at load) and not for every request's and recording's length (~1 s each); 0: all at once | audio auk |
+| `NS_AUK_CACHE` | 8 | recordings whose audio-tower rows and VAE statistics are kept (a repeat voice skips ~1.4 s of its prompt); 0: none | audio auk |
+| `NS_AUK_PROFILE` | 0 | Debug: 1 prints a table of seconds a part (each op drained, so slower); steps prints the stage and flow step times only | audio auk |
+| `NS_AUK_REPEAT` | 1 | Debug: the one request made N times, each timed on stderr (the first pays the kernels' first use) | audio auk |
+| `NS_AUK_REPEAT_VARY` | off | Debug: 1 makes each repeat a little longer with a shorter recording (the lengths a server meets) | audio auk |
 | `NS_AUK_SPEED` | 1.0 | the per-request option speed's name: a length guessed from the recording's transcript (or the text alone) is divided by it - above 1, faster speech; a request's options only, the variable itself is not read (--opt-speed) | audio auk |
 | `NS_AUK_SWAY` | -1 | the per-request option sway's name: the sway coefficient bending the sampling times toward the start (the release's -1; 0 an even grid); a request's options only, the variable itself is not read (--opt-sway) | audio auk |
 | `NS_ACE_CHECKPOINT` | acestep-v15-turbo | the ACE-Step DiT checkpoint a model directory loads (acestep-v15-base: the base model, for lego) | audio acestep |

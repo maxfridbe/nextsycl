@@ -22,12 +22,45 @@ use crate::ops::{Ops, Shards};
 
 pub const HOP: usize = 480;
 pub const LATENT: usize = 64;
+/// the tiled decoder's window: TILE new frames after CONTEXT frames of the signal before them and AHEAD before its end
+pub const TILE: usize = 112;
+pub const CONTEXT: usize = 48;
+pub const AHEAD: usize = 16;
+pub const WINDOW: usize = CONTEXT + TILE + AHEAD;
+/// the tiled encoder's window: its receptive field reaches both ways, ~70 frames at the last stage (dilations up to 32 at one frame a sample)
+pub const ENC_WINDOW: usize = 224;
+pub const ENC_CONTEXT: usize = 80;
 const DOWN: [usize; 6] = [2, 2, 2, 3, 4, 5];
 const CHANNELS: [usize; 7] = [12, 24, 48, 96, 192, 384, 768];
 const UP: [usize; 6] = [5, 4, 3, 2, 2, 2];
 const KERNELS: [usize; 3] = [3, 7, 11];
 const DILATIONS: [usize; 3] = [1, 3, 5];
 const INITIAL: usize = 1536;
+
+/// The windows of a tiled pass over `t` frames, each `window` frames (t more than that): (the window's first frame, the first
+/// frame it gives, the frame after its last given) - the first from frame 0, the last ending at t; any other edge has
+/// `context` frames behind it and `ahead` frames before its end that it gives none of
+pub fn plan(t: usize, window: usize, context: usize, ahead: usize) -> Vec<(usize, usize, usize)> {
+    let mut plan = Vec::new();
+    let mut done = 0;
+    while done < t {
+        let start = if done == 0 { 0 } else { (done - context).min(t - window) };
+        let end = if start + window >= t { t } else { start + window - ahead };
+        plan.push((start, done, end));
+        done = end;
+    }
+    plan
+}
+
+/// The decoder's windows (`plan` with its own sizes)
+pub fn tile_plan(t: usize) -> Vec<(usize, usize, usize)> {
+    plan(t, WINDOW, CONTEXT, AHEAD)
+}
+
+/// The encoder's windows
+pub fn enc_plan(t: usize) -> Vec<(usize, usize, usize)> {
+    plan(t, ENC_WINDOW, ENC_CONTEXT, ENC_CONTEXT)
+}
 
 /// w = g v / |v| with the norm over everything but the first dimension (`rows` of them): torch's weight_norm
 pub fn fold_weight_norm(g: &[f32], v: &[f32], rows: usize) -> Vec<f32> {
@@ -193,7 +226,7 @@ impl Vae {
         let mut l = wav.len();
         let mut x = DevBuf::from_f32(g, wav)?;
         let mut y = DevBuf::f32(g, self.enc_in.co * l)?;
-        ops.conv(x.fp(), 1, 1, l, &self.enc_in.w, self.enc_in.co, 3, opt(&self.enc_in.b), 1, 1, 1, 1, y.fp())?;
+        crate::prof::timed(g, "enc conv", 0.0, || ops.conv(x.fp(), 1, 1, l, &self.enc_in.w, self.enc_in.co, 3, opt(&self.enc_in.b), 1, 1, 1, 1, y.fp()).map(|_| ()))?;
         ops.leaky(y.fp(), self.enc_in.co * l, 0.2)?;
         x = y;
         for s in 0..6 {
@@ -201,7 +234,7 @@ impl Vae {
             let f = DOWN[s];
             let lo = (l + 2 * (f - 1) - (2 * f - 1)) / f + 1;
             y = DevBuf::f32(g, d.co * lo)?;
-            ops.conv(x.fp(), 1, d.ci, l, &d.w, d.co, 2 * f, opt(&d.b), f, 1, f - 1, f - 1, y.fp())?;
+            crate::prof::timed(g, "enc conv", 0.0, || ops.conv(x.fp(), 1, d.ci, l, &d.w, d.co, 2 * f, opt(&d.b), f, 1, f - 1, f - 1, y.fp()).map(|_| ()))?;
             l = lo;
             x = y;
             let c = d.co;
@@ -211,9 +244,9 @@ impl Vae {
                 t1.copy_within(0, &x, 0, c * l * 4)?;
                 ops.leaky(t1.fp(), c * l, 0.01)?;
                 let dil = 1usize << i;
-                ops.conv(t1.fp(), 1, c, l, &c1.w, c, 3, opt(&c1.b), 1, dil, dil, dil, t2.fp())?;
+                crate::prof::timed(g, "enc conv", 0.0, || ops.conv(t1.fp(), 1, c, l, &c1.w, c, 3, opt(&c1.b), 1, dil, dil, dil, t2.fp()).map(|_| ()))?;
                 ops.leaky(t2.fp(), c * l, 0.01)?;
-                ops.conv(t2.fp(), 1, c, l, &c2.w, c, 3, opt(&c2.b), 1, 1, 1, 1, t1.fp())?;
+                crate::prof::timed(g, "enc conv", 0.0, || ops.conv(t2.fp(), 1, c, l, &c2.w, c, 3, opt(&c2.b), 1, 1, 1, 1, t1.fp()).map(|_| ()))?;
                 ops.add(x.fp(), t1.fp(), c * l)?;
             }
             ops.leaky(x.fp(), c * l, 0.2)?;
@@ -221,17 +254,61 @@ impl Vae {
         }
         let o = &self.enc_out;
         let out = DevBuf::f32(g, o.co * l)?;
-        ops.conv(x.fp(), 1, o.ci, l, &o.w, o.co, 3, opt(&o.b), 1, 1, 1, 1, out.fp())?;
+        crate::prof::timed(g, "enc conv", 0.0, || ops.conv(x.fp(), 1, o.ci, l, &o.w, o.co, 3, opt(&o.b), 1, 1, 1, 1, out.fp()).map(|_| ()))?;
         let all = out.to_f32()?;
         let t = l;
         debug_assert_eq!(CHANNELS[6], o.ci);
         Ok((all[..LATENT * t].to_vec(), all[LATENT * t..].to_vec()))
     }
 
+    /// `encode` over windows of one fixed length (`enc_plan`), as `decode_tiled` does: the encoder's kernels are made for a
+    /// window's shape once, not for each recording's length
+    pub fn encode_tiled(&self, ops: &Ops, wav: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        if wav.is_empty() || !wav.len().is_multiple_of(HOP) {
+            return Err(Error(format!("the encoder takes a whole number of {HOP}-sample hops, {} samples given", wav.len())));
+        }
+        let t = wav.len() / HOP;
+        if t <= ENC_WINDOW {
+            return self.encode(ops, wav);
+        }
+        let (mut mean, mut log_std) = (vec![0f32; LATENT * t], vec![0f32; LATENT * t]);
+        for (start, from, end) in enc_plan(t) {
+            let (m, ls) = self.encode(ops, &wav[start * HOP..(start + ENC_WINDOW) * HOP])?;
+            for c in 0..LATENT {
+                let (src, dst) = (c * ENC_WINDOW + from - start..c * ENC_WINDOW + end - start, c * t + from..c * t + end);
+                mean[dst.clone()].copy_from_slice(&m[src.clone()]);
+                log_std[dst].copy_from_slice(&ls[src]);
+            }
+        }
+        Ok((mean, log_std))
+    }
+
     /// An anti-aliased SnakeBeta of x [c, l] into a new buffer
     fn snake(&self, ops: &Ops, x: &DevBuf, c: usize, l: usize, a: &Act) -> Result<DevBuf> {
         let out = DevBuf::f32(&ops.gpu, c * l)?;
-        ops.aa_snake(x.fp(), 1, c, l, &a.alpha, &a.beta, &a.up, &a.down, out.fp())?;
+        crate::prof::timed(&ops.gpu, "dec snake", 0.0, || ops.aa_snake(x.fp(), 1, c, l, &a.alpha, &a.beta, &a.up, &a.down, out.fp()))?;
+        Ok(out)
+    }
+
+    /// `decode` over windows of one fixed length (`tile_plan`): the decoder's kernels are made for a window's shape once,
+    /// not for each request's length. Its convolutions look back and ahead a bounded way (CONTEXT and AHEAD cover it, and
+    /// the windows' two ends are the signal's own)
+    pub fn decode_tiled(&self, ops: &Ops, latents: &[f32], t: usize) -> Result<Vec<f32>> {
+        if latents.len() != LATENT * t || t == 0 {
+            return Err(Error(format!("{} latent values for {t} frames", latents.len())));
+        }
+        if t <= WINDOW {
+            return self.decode(ops, latents, t);
+        }
+        let mut out = Vec::with_capacity(t * HOP);
+        for (start, from, end) in tile_plan(t) {
+            let mut w = vec![0f32; LATENT * WINDOW];
+            for c in 0..LATENT {
+                w[c * WINDOW..(c + 1) * WINDOW].copy_from_slice(&latents[c * t + start..c * t + start + WINDOW]);
+            }
+            let y = self.decode(ops, &w, WINDOW)?;
+            out.extend_from_slice(&y[(from - start) * HOP..(end - start) * HOP]);
+        }
         Ok(out)
     }
 
@@ -251,7 +328,7 @@ impl Vae {
             let s = UP[i];
             let lo = l * s;
             let y = DevBuf::f32(g, u.co * lo)?;
-            ops.conv_up(x.fp(), 1, u.ci, l, &u.w, u.co, 2 * s, opt(&u.b), s, s, y.fp())?;
+            crate::prof::timed(g, "dec conv up", 0.0, || ops.conv_up(x.fp(), 1, u.ci, l, &u.w, u.co, 2 * s, opt(&u.b), s, s, y.fp()).map(|_| ()))?;
             l = lo;
             let c = u.co;
             let acc = DevBuf::f32(g, c * l)?;
@@ -264,11 +341,11 @@ impl Vae {
                     let a1 = self.snake(ops, &cur, c, l, &a.acts[2 * n])?;
                     let dil = DILATIONS[n];
                     let h = DevBuf::f32(g, c * l)?;
-                    ops.conv(a1.fp(), 1, c, l, &a.convs1[n].w, c, a.k, opt(&a.convs1[n].b), 1, dil, (a.k - 1) * dil, 0, h.fp())?;
+                    crate::prof::timed(g, "dec conv", 2.0 * (c * c * a.k * l) as f64, || ops.conv(a1.fp(), 1, c, l, &a.convs1[n].w, c, a.k, opt(&a.convs1[n].b), 1, dil, (a.k - 1) * dil, 0, h.fp()).map(|_| ()))?;
                     drop(a1);
                     let a2 = self.snake(ops, &h, c, l, &a.acts[2 * n + 1])?;
-                    ops.conv(a2.fp(), 1, c, l, &a.convs2[n].w, c, a.k, opt(&a.convs2[n].b), 1, 1, a.k - 1, 0, h.fp())?;
-                    ops.add(cur.fp(), h.fp(), c * l)?;
+                    crate::prof::timed(g, "dec conv", 2.0 * (c * c * a.k * l) as f64, || ops.conv(a2.fp(), 1, c, l, &a.convs2[n].w, c, a.k, opt(&a.convs2[n].b), 1, 1, a.k - 1, 0, h.fp()).map(|_| ()))?;
+                    crate::prof::timed(g, "dec add", 0.0, || ops.add(cur.fp(), h.fp(), c * l))?;
                 }
                 ops.axpy(acc.fp(), cur.fp(), c * l, 1.0 / 3.0)?;
             }
@@ -298,6 +375,40 @@ mod tests {
         let w = fold_weight_norm(&[10.0, 1.0], &[3.0, 4.0, 0.0, 2.0], 2);
         assert!((w[0] - 6.0).abs() < 1e-5 && (w[1] - 8.0).abs() < 1e-5);
         assert!((w[2]).abs() < 1e-6 && (w[3] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tiles_cover_every_frame_once_in_windows_of_one_length() {
+        for t in [177usize, 250, 304, 305, 395, 1000, 3000] {
+            let plan = tile_plan(t);
+            assert_eq!(plan[0].0, 0, "the first window starts at the signal's start");
+            assert_eq!(plan.last().unwrap().2, t, "the last ends at its end");
+            let mut next = 0;
+            for (start, from, end) in &plan {
+                assert!(start + WINDOW <= t, "inside the signal");
+                assert_eq!(*from, next);
+                assert!(*start == 0 || from - start >= CONTEXT, "context behind every window but the first");
+                assert!(start + WINDOW == t || start + WINDOW - end >= AHEAD, "frames ahead of every window but the last");
+                next = *end;
+            }
+            assert_eq!(next, t);
+        }
+    }
+
+    #[test]
+    fn the_encoders_windows_have_context_both_ways() {
+        for t in [225usize, 300, 425, 1000] {
+            let p = enc_plan(t);
+            let mut next = 0;
+            for (start, from, end) in &p {
+                assert!(start + ENC_WINDOW <= t);
+                assert_eq!(*from, next);
+                assert!(*start == 0 || from - start >= ENC_CONTEXT);
+                assert!(start + ENC_WINDOW == t || start + ENC_WINDOW - end >= ENC_CONTEXT);
+                next = *end;
+            }
+            assert_eq!(next, t);
+        }
     }
 
     #[test]

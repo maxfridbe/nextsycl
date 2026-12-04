@@ -20,6 +20,7 @@ use nextsycl_core::DevBuf;
 use nextsycl_diffusion::kernels::{none, Dt};
 
 use crate::llm::rope_table;
+use crate::prof::timed;
 use crate::ops::{deinterleave_heads, fp, hp, Lin, Ops, Shards};
 
 pub const DIM: usize = 1536;
@@ -34,6 +35,11 @@ const RMS_EPS: f32 = 1.192_092_9e-7;
 const LN_EPS: f32 = 1e-6;
 const MOD: usize = 6 * DIM;
 const P: &str = "transformer.";
+/// the positional convolutions: 16 groups of 96 channels, 31 taps
+const GROUPS: usize = 16;
+const KCONV: usize = 31;
+/// the time embedding's sinusoids: [sin | cos] of this many
+const HALF: usize = 128;
 
 struct F32Lin {
     w: DevBuf,
@@ -71,6 +77,8 @@ pub struct Dit {
     txt_norm: DevBuf,
     embed: F32Lin,
     conv: [(DevBuf, DevBuf); 2],
+    /// the positional convolutions' weights laid out for the silo's kernel (None: the shared kernel's)
+    conv_t: Option<[DevBuf; 2]>,
     mm: Vec<Mm>,
     single: Vec<Single>,
     norm_out: Lin,
@@ -96,6 +104,16 @@ pub struct Ctx {
     mid: DevBuf,
     act: DevBuf,
     tmp: DevBuf,
+    /// the step's own buffers: its time sinusoids, the latents being made, their embedding and its scratch, the last
+    /// norm's rows, the two velocities, the time MLP's
+    cur: DevBuf,
+    x: DevBuf,
+    xe: DevBuf,
+    emb: [DevBuf; 2],
+    xf: DevBuf,
+    v: [DevBuf; 2],
+    tm: [DevBuf; 3],
+    ts: DevBuf,
 }
 
 /// The sampling times: `steps` + 1 points of 0 to 1, bent by the sway coefficient (t + sway (cos(pi t / 2) - 1 + t))
@@ -120,6 +138,22 @@ pub fn time_sinusoids(t: f32) -> Vec<f32> {
 fn f32_lin(ops: &Ops, f: &Shards, w: &str, b: &str) -> Result<F32Lin> {
     let s = f.shape(w)?;
     Ok(F32Lin { w: f.dev_f32(ops, w)?, b: f.dev_f32(ops, b)?, n: s[0], k: s[1] })
+}
+
+/// A grouped convolution's weights [c, c / groups, k] as the silo's kernel reads them: [groups, k, in, out]
+pub fn gconv_layout(w: &[f32], c: usize, groups: usize, k: usize) -> Vec<f32> {
+    let cg = c / groups;
+    let mut out = vec![0f32; w.len()];
+    for grp in 0..groups {
+        for tap in 0..k {
+            for ci in 0..cg {
+                for co in 0..cg {
+                    out[((grp * k + tap) * cg + ci) * cg + co] = w[((grp * cg + co) * cg + ci) * k + tap];
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The row order that makes a fused qkv matrix's q and k rows' interleaved rotary pairs into halves
@@ -197,6 +231,12 @@ impl Dit {
             txt_proj: f32_lin(ops, f, &format!("{P}txt_proj.weight"), &format!("{P}txt_proj.bias"))?,
             txt_norm: f.dev_f32(ops, &format!("{P}txt_norm.weight"))?,
             embed: f32_lin(ops, f, &format!("{P}audio_embed.linear.weight"), &format!("{P}audio_embed.linear.bias"))?,
+            conv_t: if ops.silo.is_some() && crate::ffi::gconv_supported(DIM, GROUPS, KCONV) {
+                Some([DevBuf::from_f32(&ops.gpu, &gconv_layout(&f.f32(&format!("{P}audio_embed.conv_pos_embed.conv1d.0.weight"))?, DIM, GROUPS, KCONV))?,
+                      DevBuf::from_f32(&ops.gpu, &gconv_layout(&f.f32(&format!("{P}audio_embed.conv_pos_embed.conv1d.2.weight"))?, DIM, GROUPS, KCONV))?])
+            } else {
+                None
+            },
             conv: [conv(0)?, conv(2)?],
             mm,
             single,
@@ -219,13 +259,26 @@ impl Dit {
     pub fn embed(&self, ops: &Ops, x: &DevBuf, n: usize) -> Result<DevBuf> {
         let g = &ops.gpu;
         let h = DevBuf::f32(g, n * DIM)?;
-        self.lin32(ops, x, n, &self.embed, &h)?;
         let c1 = DevBuf::f32(g, n * DIM)?;
-        ops.gconv(h.fp(), n, DIM, 16, 31, &self.conv[0].0, self.conv[0].1.fp(), true, c1.fp())?;
         let c2 = DevBuf::f32(g, n * DIM)?;
-        ops.gconv(c1.fp(), n, DIM, 16, 31, &self.conv[1].0, self.conv[1].1.fp(), true, c2.fp())?;
-        ops.add(h.fp(), c2.fp(), n * DIM)?;
+        self.embed_into(ops, x, n, &h, [&c1, &c2])?;
         Ok(h)
+    }
+
+    /// `embed` into `h` [n, 1536], with two scratch buffers of the same size
+    fn embed_into(&self, ops: &Ops, x: &DevBuf, n: usize, h: &DevBuf, c: [&DevBuf; 2]) -> Result<()> {
+        self.lin32(ops, x, n, &self.embed, h)?;
+        match &self.conv_t {
+            Some(wt) => {
+                ops.gconv_silo(h.fp(), n, DIM, GROUPS, KCONV, &wt[0], self.conv[0].1.fp(), true, c[0].fp())?;
+                ops.gconv_silo(c[0].fp(), n, DIM, GROUPS, KCONV, &wt[1], self.conv[1].1.fp(), true, c[1].fp())?;
+            }
+            None => {
+                ops.gconv(h.fp(), n, DIM, GROUPS, KCONV, &self.conv[0].0, self.conv[0].1.fp(), true, c[0].fp())?;
+                ops.gconv(c[0].fp(), n, DIM, GROUPS, KCONV, &self.conv[1].0, self.conv[1].1.fp(), true, c[1].fp())?;
+            }
+        }
+        ops.add(h.fp(), c[1].fp(), n * DIM)
     }
 
     /// The request's state: `text` the Thinker's fused rows [lc, 2048], `reference` the reference's normalised latents
@@ -269,24 +322,28 @@ impl Dit {
             mid: DevBuf::new(g, ltot * 2 * FF * 2)?,
             act: DevBuf::new(g, ltot * FF * 2)?,
             tmp: DevBuf::f32(g, ltot * DIM)?,
+            cur: DevBuf::f32(g, 2 * HALF)?,
+            x: DevBuf::f32(g, lg * LATENT)?,
+            xe: DevBuf::f32(g, lg * DIM)?,
+            emb: [DevBuf::f32(g, lg * DIM)?, DevBuf::f32(g, lg * DIM)?],
+            xf: DevBuf::f32(g, lg * DIM)?,
+            v: [DevBuf::f32(g, lg * LATENT)?, DevBuf::f32(g, lg * LATENT)?],
+            tm: [DevBuf::f32(g, DIM)?, DevBuf::f32(g, DIM)?, DevBuf::f32(g, DIM)?],
+            ts: DevBuf::new(g, DIM * 2)?,
         };
         g.sync()?;
         Ok(ctx)
     }
 
-    /// The modulations of every block for time t: Linear(silu(time embedding))
-    fn modulations(&self, ops: &Ops, ctx: &Ctx, t: f32) -> Result<()> {
-        let g = &ops.gpu;
-        let s = DevBuf::from_f32(g, &time_sinusoids(t))?;
-        let h = DevBuf::f32(g, DIM)?;
-        self.lin32(ops, &s, 1, &self.time1, &h)?;
+    /// The modulations of every block for the step's time (in ctx.cur): Linear(silu(time embedding))
+    fn modulations(&self, ops: &Ops, ctx: &Ctx) -> Result<()> {
+        let [h, act, temb] = &ctx.tm;
+        self.lin32(ops, &ctx.cur, 1, &self.time1, h)?;
         // SiLU, then the second linear
-        let act = DevBuf::f32(g, DIM)?;
         ops.silu_f32(h.fp(), DIM, act.fp())?;
-        let temb = DevBuf::f32(g, DIM)?;
-        self.lin32(ops, &act, 1, &self.time2, &temb)?;
-        let ts = DevBuf::new(g, DIM * 2)?;
-        ops.silu_half(temb.fp(), DIM, ts.ptr())?;
+        self.lin32(ops, act, 1, &self.time2, temb)?;
+        ops.silu_half(temb.fp(), DIM, ctx.ts.ptr())?;
+        let ts = &ctx.ts;
         let mut at = 0;
         let mut one = |l: &Lin, n: usize| -> Result<()> {
             ops.nsd.linear(ts.ptr(), Dt::F16, 1, DIM, l.w.ptr(), n, l.bias(), fp(&ctx.mods, at).cast(), Dt::F32)?;
@@ -300,8 +357,7 @@ impl Dit {
         for b in &self.single {
             one(&b.modl, MOD)?;
         }
-        one(&self.norm_out, 2 * DIM)?;
-        g.sync()
+        one(&self.norm_out, 2 * DIM)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -309,11 +365,13 @@ impl Dit {
         let nsd = &ops.nsd;
         let xn = hp(&ctx.xn, xn_at);
         // shift_mlp, scale_mlp, gate_mlp
-        ops.adaln(x, rows, DIM, m.wrapping_add(3 * DIM), m.wrapping_add(4 * DIM), LN_EPS, xn, true)?;
-        nsd.linear(xn, Dt::F16, rows, DIM, ffn.0.w.ptr(), 2 * FF, std::ptr::null(), ctx.mid.ptr(), Dt::F16)?;
-        nsd.swiglu(ctx.mid.ptr(), Dt::F16, rows, FF, ctx.act.ptr(), Dt::F16)?;
-        nsd.linear(ctx.act.ptr(), Dt::F16, rows, FF, ffn.1.w.ptr(), DIM, std::ptr::null(), ctx.tmp.ptr(), Dt::F32)?;
-        nsd.gate_add(x.cast(), Dt::F32, rows, DIM, ctx.tmp.ptr(), Dt::F32, none(), m.wrapping_add(5 * DIM).cast())
+        let g = &ops.gpu;
+        let r = rows as f64;
+        timed(g, "adaln", 0.0, || ops.adaln(x, rows, DIM, m.wrapping_add(3 * DIM), m.wrapping_add(4 * DIM), LN_EPS, xn, true))?;
+        timed(g, "ff up", 2.0 * r * (DIM * 2 * FF) as f64, || nsd.linear(xn, Dt::F16, rows, DIM, ffn.0.w.ptr(), 2 * FF, std::ptr::null(), ctx.mid.ptr(), Dt::F16))?;
+        timed(g, "swiglu", 0.0, || nsd.swiglu(ctx.mid.ptr(), Dt::F16, rows, FF, ctx.act.ptr(), Dt::F16))?;
+        timed(g, "ff down", 2.0 * r * (DIM * FF) as f64, || nsd.linear(ctx.act.ptr(), Dt::F16, rows, FF, ffn.1.w.ptr(), DIM, std::ptr::null(), ctx.tmp.ptr(), Dt::F32))?;
+        timed(g, "gate add", 0.0, || nsd.gate_add(x.cast(), Dt::F32, rows, DIM, ctx.tmp.ptr(), Dt::F32, none(), m.wrapping_add(5 * DIM).cast()))
     }
 
     fn mm_block(&self, ops: &Ops, ctx: &Ctx, b: &Mm, mx: *const f32, mc: *const f32) -> Result<()> {
@@ -322,20 +380,30 @@ impl Dit {
         let s = lx + lc;
         let xa = ctx.xa.fp();
         let cc = ctx.cc.fp();
-        ops.adaln(xa, lx, DIM, mx, mx.wrapping_add(DIM), LN_EPS, ctx.xn.ptr(), true)?;
-        ops.adaln(cc, lc, DIM, mc, mc.wrapping_add(DIM), LN_EPS, hp(&ctx.xn, lx * DIM), true)?;
-        nsd.linear(ctx.xn.ptr(), Dt::F16, lx, DIM, b.x.qkv.w.ptr(), QKV, b.x.qkv.bias(), ctx.qkv.ptr(), Dt::F16)?;
-        nsd.linear(hp(&ctx.xn, lx * DIM), Dt::F16, lc, DIM, b.c.qkv.w.ptr(), QKV, b.c.qkv.bias(), hp(&ctx.qkv, lx * QKV), Dt::F16)?;
-        // each stream's q and k: the head norm, then RoPE at the stream's own positions (0 ..)
-        nsd.rms_rope(ctx.qkv.ptr(), Dt::F16, lx, HEADS, HD, QKV, b.x.q_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
-        nsd.rms_rope(hp(&ctx.qkv, DIM), Dt::F16, lx, HEADS, HD, QKV, b.x.k_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
-        nsd.rms_rope(hp(&ctx.qkv, lx * QKV), Dt::F16, lc, HEADS, HD, QKV, b.c.q_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
-        nsd.rms_rope(hp(&ctx.qkv, lx * QKV + DIM), Dt::F16, lc, HEADS, HD, QKV, b.c.k_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
-        nsd.attention(ctx.qkv.ptr(), hp(&ctx.qkv, DIM), hp(&ctx.qkv, 2 * DIM), Dt::F16, s, HEADS, HD, QKV, ctx.att.ptr(), Dt::F16)?;
-        nsd.linear(ctx.att.ptr(), Dt::F16, lx, DIM, b.x.out.w.ptr(), DIM, b.x.out.bias(), ctx.tmp.ptr(), Dt::F32)?;
-        nsd.gate_add(xa.cast(), Dt::F32, lx, DIM, ctx.tmp.ptr(), Dt::F32, none(), mx.wrapping_add(2 * DIM).cast())?;
-        nsd.linear(hp(&ctx.att, lx * DIM), Dt::F16, lc, DIM, b.c.out.w.ptr(), DIM, b.c.out.bias(), ctx.tmp.ptr(), Dt::F32)?;
-        nsd.gate_add(cc.cast(), Dt::F32, lc, DIM, ctx.tmp.ptr(), Dt::F32, none(), mc.wrapping_add(2 * DIM).cast())?;
+        let g = &ops.gpu;
+        let (rx, rc, rs) = (lx as f64, lc as f64, s as f64);
+        timed(g, "adaln", 0.0, || {
+            ops.adaln(xa, lx, DIM, mx, mx.wrapping_add(DIM), LN_EPS, ctx.xn.ptr(), true)?;
+            ops.adaln(cc, lc, DIM, mc, mc.wrapping_add(DIM), LN_EPS, hp(&ctx.xn, lx * DIM), true)
+        })?;
+        timed(g, "qkv", 2.0 * rs * (DIM * QKV) as f64, || {
+            nsd.linear(ctx.xn.ptr(), Dt::F16, lx, DIM, b.x.qkv.w.ptr(), QKV, b.x.qkv.bias(), ctx.qkv.ptr(), Dt::F16)?;
+            nsd.linear(hp(&ctx.xn, lx * DIM), Dt::F16, lc, DIM, b.c.qkv.w.ptr(), QKV, b.c.qkv.bias(), hp(&ctx.qkv, lx * QKV), Dt::F16)
+        })?;
+        timed(g, "rms rope", 0.0, || {
+            nsd.rms_rope(ctx.qkv.ptr(), Dt::F16, lx, HEADS, HD, QKV, b.x.q_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
+            nsd.rms_rope(hp(&ctx.qkv, DIM), Dt::F16, lx, HEADS, HD, QKV, b.x.k_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
+            nsd.rms_rope(hp(&ctx.qkv, lx * QKV), Dt::F16, lc, HEADS, HD, QKV, b.c.q_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
+            nsd.rms_rope(hp(&ctx.qkv, lx * QKV + DIM), Dt::F16, lc, HEADS, HD, QKV, b.c.k_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)
+        })?;
+        timed(g, "attention", 4.0 * rs * rs * DIM as f64, || nsd.attention_qk(ctx.qkv.ptr(), s, QKV, hp(&ctx.qkv, DIM), hp(&ctx.qkv, 2 * DIM), s, QKV, Dt::F16, HEADS, HD, ctx.att.ptr(), Dt::F16))?;
+        timed(g, "attn out", 2.0 * rs * (DIM * DIM) as f64, || {
+            nsd.linear(ctx.att.ptr(), Dt::F16, lx, DIM, b.x.out.w.ptr(), DIM, b.x.out.bias(), ctx.tmp.ptr(), Dt::F32)?;
+            nsd.gate_add(xa.cast(), Dt::F32, lx, DIM, ctx.tmp.ptr(), Dt::F32, none(), mx.wrapping_add(2 * DIM).cast())?;
+            nsd.linear(hp(&ctx.att, lx * DIM), Dt::F16, lc, DIM, b.c.out.w.ptr(), DIM, b.c.out.bias(), ctx.tmp.ptr(), Dt::F32)?;
+            nsd.gate_add(cc.cast(), Dt::F32, lc, DIM, ctx.tmp.ptr(), Dt::F32, none(), mc.wrapping_add(2 * DIM).cast())
+        })?;
+        let _ = (rx, rc);
         self.ff_part(ops, ctx, cc, lc, mc, &b.ff_c, 0)?;
         self.ff_part(ops, ctx, xa, lx, mx, &b.ff_x, 0)
     }
@@ -344,57 +412,87 @@ impl Dit {
         let nsd = &ops.nsd;
         let s = ctx.lc + ctx.lr + ctx.lg;
         let x = ctx.xs.fp();
-        ops.adaln(x, s, DIM, m, m.wrapping_add(DIM), LN_EPS, ctx.xn.ptr(), true)?;
-        nsd.linear(ctx.xn.ptr(), Dt::F16, s, DIM, b.attn.qkv.w.ptr(), QKV, b.attn.qkv.bias(), ctx.qkv.ptr(), Dt::F16)?;
-        nsd.rms_rope(ctx.qkv.ptr(), Dt::F16, s, HEADS, HD, QKV, b.attn.q_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
-        nsd.rms_rope(hp(&ctx.qkv, DIM), Dt::F16, s, HEADS, HD, QKV, b.attn.k_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
-        nsd.attention(ctx.qkv.ptr(), hp(&ctx.qkv, DIM), hp(&ctx.qkv, 2 * DIM), Dt::F16, s, HEADS, HD, QKV, ctx.att.ptr(), Dt::F16)?;
-        nsd.linear(ctx.att.ptr(), Dt::F16, s, DIM, b.attn.out.w.ptr(), DIM, b.attn.out.bias(), ctx.tmp.ptr(), Dt::F32)?;
-        nsd.gate_add(x.cast(), Dt::F32, s, DIM, ctx.tmp.ptr(), Dt::F32, none(), m.wrapping_add(2 * DIM).cast())?;
+        let g = &ops.gpu;
+        let r = s as f64;
+        timed(g, "adaln", 0.0, || ops.adaln(x, s, DIM, m, m.wrapping_add(DIM), LN_EPS, ctx.xn.ptr(), true))?;
+        timed(g, "qkv", 2.0 * r * (DIM * QKV) as f64, || nsd.linear(ctx.xn.ptr(), Dt::F16, s, DIM, b.attn.qkv.w.ptr(), QKV, b.attn.qkv.bias(), ctx.qkv.ptr(), Dt::F16))?;
+        timed(g, "rms rope", 0.0, || {
+            nsd.rms_rope(ctx.qkv.ptr(), Dt::F16, s, HEADS, HD, QKV, b.attn.q_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)?;
+            nsd.rms_rope(hp(&ctx.qkv, DIM), Dt::F16, s, HEADS, HD, QKV, b.attn.k_norm.ptr(), RMS_EPS, ctx.cs.ptr(), HD)
+        })?;
+        timed(g, "attention", 4.0 * r * r * DIM as f64, || nsd.attention_qk(ctx.qkv.ptr(), s, QKV, hp(&ctx.qkv, DIM), hp(&ctx.qkv, 2 * DIM), s, QKV, Dt::F16, HEADS, HD, ctx.att.ptr(), Dt::F16))?;
+        timed(g, "attn out", 2.0 * r * (DIM * DIM) as f64, || nsd.linear(ctx.att.ptr(), Dt::F16, s, DIM, b.attn.out.w.ptr(), DIM, b.attn.out.bias(), ctx.tmp.ptr(), Dt::F32))?;
+        timed(g, "gate add", 0.0, || nsd.gate_add(x.cast(), Dt::F32, s, DIM, ctx.tmp.ptr(), Dt::F32, none(), m.wrapping_add(2 * DIM).cast()))?;
         self.ff_part(ops, ctx, x, s, m, &b.ff, 0)
     }
 
-    /// The velocity of pass `p` (0 conditional, 1 unconditional) at the noised latents' audio rows `xe` [lg, 1536]:
-    /// [lg, 64]
-    fn pass(&self, ops: &Ops, ctx: &Ctx, p: usize, xe: &DevBuf) -> Result<DevBuf> {
-        let g = &ops.gpu;
+    /// The velocity of pass `p` (0 conditional, 1 unconditional) at the noised latents' audio rows `ctx.xe` [lg, 1536]:
+    /// into ctx.v[p] [lg, 64]
+    fn pass(&self, ops: &Ops, ctx: &Ctx, p: usize) -> Result<()> {
         let (lr, lg, lc) = (ctx.lr, ctx.lg, ctx.lc);
-        if let Some(r) = &ctx.refe[p] {
-            ctx.xa.copy_within(0, r, 0, lr * DIM * 4)?;
-        }
-        ctx.xa.copy_within(lr * DIM * 4, xe, 0, lg * DIM * 4)?;
-        ctx.cc.copy_within(0, &ctx.c[p], 0, lc * DIM * 4)?;
+        let g = &ops.gpu;
+        timed(g, "copies", 0.0, || {
+            if let Some(r) = &ctx.refe[p] {
+                ctx.xa.copy_within(0, r, 0, lr * DIM * 4)?;
+            }
+            ctx.xa.copy_within(lr * DIM * 4, &ctx.xe, 0, lg * DIM * 4)?;
+            ctx.cc.copy_within(0, &ctx.c[p], 0, lc * DIM * 4)
+        })?;
         let mods = ctx.mods.fp().cast_const();
         let mut at = 0;
         for b in &self.mm {
             self.mm_block(ops, ctx, b, mods.wrapping_add(at), mods.wrapping_add(at + MOD))?;
             at += 2 * MOD;
-            g.sync()?;
         }
-        ctx.xs.copy_within(0, &ctx.cc, 0, lc * DIM * 4)?;
-        ctx.xs.copy_within(lc * DIM * 4, &ctx.xa, 0, (lr + lg) * DIM * 4)?;
+        timed(g, "copies", 0.0, || {
+            ctx.xs.copy_within(0, &ctx.cc, 0, lc * DIM * 4)?;
+            ctx.xs.copy_within(lc * DIM * 4, &ctx.xa, 0, (lr + lg) * DIM * 4)
+        })?;
         for b in &self.single {
             self.single_block(ops, ctx, b, mods.wrapping_add(at))?;
             at += MOD;
-            g.sync()?;
         }
         // the noised latents' rows: the final adaptive norm (scale first), the projection
         let fm = mods.wrapping_add(at);
-        let xn = DevBuf::f32(g, lg * DIM)?;
-        ops.adaln(fp(&ctx.xs, (lc + lr) * DIM), lg, DIM, fm.wrapping_add(DIM), fm, LN_EPS, xn.ptr(), false)?;
-        let v = DevBuf::f32(g, lg * LATENT)?;
-        self.lin32(ops, &xn, lg, &self.proj_out, &v)?;
-        g.sync()?;
-        Ok(v)
+        timed(g, "final", 0.0, || {
+            ops.adaln(fp(&ctx.xs, (lc + lr) * DIM), lg, DIM, fm.wrapping_add(DIM), fm, LN_EPS, ctx.xf.ptr(), false)?;
+            self.lin32(ops, &ctx.xf, lg, &self.proj_out, &ctx.v[p])
+        })
+    }
+
+    /// The step's time into ctx.cur: the sinusoids
+    fn set_time(ctx: &Ctx, t: f32) -> Result<()> {
+        ctx.cur.write(0, &time_sinusoids(t).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
+    }
+
+    /// One Euler step of ctx.x by `dt` at the time in ctx.cur, queued: the modulations, the latents embedded, both passes,
+    /// the update
+    fn step(&self, ops: &Ops, ctx: &Ctx, cfg: f32, dt: f32) -> Result<()> {
+        let g = &ops.gpu;
+        timed(g, "modulations", 0.0, || self.modulations(ops, ctx))?;
+        timed(g, "embed", 0.0, || self.embed_into(ops, &ctx.x, ctx.lg, &ctx.xe, [&ctx.emb[0], &ctx.emb[1]]))?;
+        self.pass(ops, ctx, 0)?;
+        self.pass(ops, ctx, 1)?;
+        timed(g, "euler", 0.0, || ops.euler(ctx.x.fp(), ctx.v[0].fp(), ctx.v[1].fp(), ctx.lg * LATENT, cfg, dt))
     }
 
     /// The conditional and unconditional velocities at latents `x` [lg, 64] and time t
     pub fn velocities(&self, ops: &Ops, ctx: &Ctx, x: &DevBuf, t: f32) -> Result<(DevBuf, DevBuf)> {
-        self.modulations(ops, ctx, t)?;
-        let xe = self.embed(ops, x, ctx.lg)?;
-        let vc = self.pass(ops, ctx, 0, &xe)?;
-        let vu = self.pass(ops, ctx, 1, &xe)?;
-        Ok((vc, vu))
+        let g = &ops.gpu;
+        ctx.x.copy_within(0, x, 0, ctx.lg * LATENT * 4)?;
+        Self::set_time(ctx, t)?;
+        self.modulations(ops, ctx)?;
+        self.embed_into(ops, &ctx.x, ctx.lg, &ctx.xe, [&ctx.emb[0], &ctx.emb[1]])?;
+        let mut out = Vec::new();
+        for p in 0..2 {
+            self.pass(ops, ctx, p)?;
+            let v = DevBuf::f32(g, ctx.lg * LATENT)?;
+            v.copy_within(0, &ctx.v[p], 0, ctx.lg * LATENT * 4)?;
+            out.push(v);
+        }
+        g.sync()?;
+        let vu = out.pop().expect("two velocities");
+        Ok((out.pop().expect("two velocities"), vu))
     }
 
     /// Euler from the noise to the latents: x += dt (vc + cfg (vc - vu)) over the time grid; `at` is called after each
@@ -404,14 +502,26 @@ impl Dit {
         if noise.len() != ctx.lg * LATENT {
             return Err(Error(format!("{} noise values for {} latents", noise.len(), ctx.lg)));
         }
-        let x = DevBuf::from_f32(g, noise)?;
+        ctx.x.write(0, &noise.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let mut times = Vec::new();
         for i in 0..grid.len() - 1 {
-            let (vc, vu) = self.velocities(ops, ctx, &x, grid[i])?;
-            ops.euler(x.fp(), vc.fp(), vu.fp(), ctx.lg * LATENT, cfg, grid[i + 1] - grid[i])?;
+            let t0 = std::time::Instant::now();
+            Self::set_time(ctx, grid[i])?;
+            self.step(ops, ctx, cfg, grid[i + 1] - grid[i])?;
             g.sync()?;
-            at(i + 1, &x)?;
+            times.push(t0.elapsed().as_secs_f64());
+            at(i + 1, &ctx.x)?;
         }
-        Ok(x)
+        if crate::prof::any() {
+            let mut sorted = times.clone();
+            sorted.sort_by(f64::total_cmp);
+            eprintln!("auk flow steps: first {:.3} s, median {:.3} s, total {:.3} s ({} rows a pass)", times[0], sorted[sorted.len() / 2],
+                      times.iter().sum::<f64>(), ctx.lc + ctx.lr + ctx.lg);
+        }
+        let out = DevBuf::f32(g, ctx.lg * LATENT)?;
+        out.copy_within(0, &ctx.x, 0, ctx.lg * LATENT * 4)?;
+        g.sync()?;
+        Ok(out)
     }
 }
 
@@ -430,6 +540,19 @@ mod tests {
         assert!((g[2] - 0.076_120_5).abs() < 1e-6);
         assert!(g.windows(2).all(|w| w[1] > w[0]));
         assert_eq!(time_grid(4, None), vec![0.0, 0.25, 0.5, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn the_silos_convolution_layout_is_a_permutation_of_the_checkpoints() {
+        // 2 groups of 3 channels, 5 taps: w[(group, out), in, tap]
+        let (c, groups, k) = (6, 2, 5);
+        let w: Vec<f32> = (0..c * (c / groups) * k).map(|i| i as f32).collect();
+        let t = gconv_layout(&w, c, groups, k);
+        let mut sorted = t.clone();
+        sorted.sort_by(f32::total_cmp);
+        assert_eq!(sorted, w);
+        // group 1, tap 2, in 1, out 2 <- row (3 + 2), in 1, tap 2
+        assert_eq!(t[(k + 2) * 9 + 3 + 2], w[((3 + 2) * 3 + 1) * k + 2]);
     }
 
     #[test]

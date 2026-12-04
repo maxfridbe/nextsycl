@@ -23,10 +23,11 @@ pub mod ear;
 mod ffi;
 pub mod llm;
 pub mod ops;
+pub mod prof;
 pub mod vae;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nextsycl_audio::{At, Audio, AudioEngine, AudioKind, AudioRequest, Defaults, EngineOption, Error, LoadOptions, ModelFiles, Result, Speech, Step};
@@ -57,6 +58,14 @@ pub const OPTIONS: &[EngineOption] = &[
                    at: At::Request },
     EngineOption { name: "speed", env: "NS_AUK_SPEED", value: "1.0", help: "a length guessed from the recording's transcript (or the text alone) is divided by this: above 1, faster speech",
                    at: At::Request },
+    EngineOption { name: "tiles", env: "NS_AUK_TILES", value: "1|0",
+                   help: "the VAE's decoder and encoder over windows of one fixed length (their kernels are made once, not for every request's and recording's length: ~1 s a new length); 0: all at once",
+                   at: At::Load },
+    EngineOption { name: "cache", env: "NS_AUK_CACHE", value: "8",
+                   help: "recordings whose audio tower rows and VAE statistics are kept (a repeat request with the same recording or saved voice skips them: ~0.1 s instead of ~1.6 s); 0: none",
+                   at: At::Load },
+    EngineOption { name: "profile", env: "NS_AUK_PROFILE", value: "0|1|steps",
+                   help: "1: each part timed alone (the GPU drained around it: slower), tables on stderr; steps: only the stage and flow step times", at: At::Load },
 ];
 
 pub fn kind() -> AudioKind {
@@ -189,6 +198,32 @@ pub struct Auk {
     pub resident: u64,
     loaded: Instant,
     load_s: f64,
+    /// the VAE over windows of a fixed length
+    tiled: bool,
+    /// recordings kept: the tower's rows and the VAE's statistics, newest first
+    keep: usize,
+    cache: Mutex<Cache>,
+}
+
+/// A recording's VAE statistics: mean and log std [64, frames] each
+type Stats = (Vec<f32>, Vec<f32>);
+
+/// A recording's tower rows [tokens, 2048] on the card and its VAE statistics (mean, log std), by a hash of its samples
+#[derive(Default)]
+struct Cache {
+    audio: Vec<(u64, Arc<DevBuf>, usize)>,
+    stats: Vec<(u64, Arc<Stats>)>,
+}
+
+/// FNV-1a over the samples' bits
+fn hash(x: &[f32]) -> u64 {
+    x.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ v.to_bits() as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// `item` first in a newest-first list capped at `cap`
+fn keep<T>(list: &mut Vec<T>, item: T, cap: usize) {
+    list.insert(0, item);
+    list.truncate(cap);
 }
 
 /// What a request resolved to
@@ -204,7 +239,7 @@ impl Auk {
     pub fn load(files: &ModelFiles, gpu: &Arc<Gpu>, o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Auk> {
         let t0 = Instant::now();
         nextsycl_core::use_kind("audio");
-        let _ = o;
+        prof::init(o.setting("NS_AUK_PROFILE").as_deref());
         let (mp, vp, cp, o1, o2, tp) = (role(files, "model")?, role(files, "vae")?, role(files, "config")?, role(files, "omni1")?, role(files, "omni2")?,
                                         role(files, "tokenizer")?);
         let conf = std::fs::read_to_string(&cp).map_err(|e| Error(format!("{}: {e}", cp.display())))?;
@@ -238,10 +273,18 @@ impl Auk {
         let dit = Dit::load(&ops, &flow, log)?;
         let vae = Vae::load(&ops, &Shards::open(&[vp])?)?;
         gpu.sync()?;
+        // the tiled VAE's windows are one shape each: run them once now (the kernels' first use is ~1 s each) rather than in the first request
+        if o.setting("NS_AUK_TILES").is_none_or(|v| v != "0") {
+            let quiet = vec![0f32; vae::ENC_WINDOW * vae::HOP];
+            vae.encode(&ops, &quiet)?;
+            vae.decode(&ops, &vec![0f32; vae::WINDOW * vae::LATENT], vae::WINDOW)?;
+        }
         let resident = ear.bytes + llm.bytes + dit.bytes + size(&role(files, "vae")?);
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("{ARCH} on {} in {load_s:.0} s ({:.1} GiB of weights)", gpu.name, resident as f64 / (1u64 << 30) as f64));
-        Ok(Auk { ops, tok, thinker, ear, llm, dit, vae, fusion, resident, loaded: Instant::now(), load_s })
+        let tiled = o.setting("NS_AUK_TILES").is_none_or(|v| v != "0");
+        let keep = o.setting("NS_AUK_CACHE").and_then(|v| v.parse().ok()).unwrap_or(8);
+        Ok(Auk { ops, tok, thinker, ear, llm, dit, vae, fusion, resident, loaded: Instant::now(), load_s, tiled, keep, cache: Mutex::new(Cache::default()) })
     }
 
     /// The request's recording, instruction and length
@@ -313,13 +356,25 @@ impl Auk {
         let (audio, n) = if wav16.is_empty() {
             (None, 0)
         } else {
-            let mel = ear::log_mel(wav16);
-            let l = mel.len() / 128;
-            (Some(self.ear.encode(&self.ops, &mel, l)?), ear::audio_tokens(l))
+            let key = hash(wav16);
+            let hit = self.cache.lock().unwrap_or_else(|e| e.into_inner()).audio.iter().find(|a| a.0 == key).map(|a| (a.1.clone(), a.2));
+            match hit {
+                Some((rows, n)) => (Some(rows), n),
+                None => {
+                    let mel = ear::log_mel(wav16);
+                    let l = mel.len() / 128;
+                    let rows = Arc::new(prof::timed(&self.ops.gpu, "tower", 0.0, || self.ear.encode(&self.ops, &mel, l))?);
+                    let n = ear::audio_tokens(l);
+                    if self.keep > 0 {
+                        keep(&mut self.cache.lock().unwrap_or_else(|e| e.into_inner()).audio, (key, rows.clone(), n), self.keep);
+                    }
+                    (Some(rows), n)
+                }
+            }
         };
         let (head, n, tail) = self.prompt_ids(instruction, n);
-        let (x, l) = self.prompt_rows(&head, audio.as_ref(), n, &tail)?;
-        let (fused, _) = self.llm.encode(&self.ops, &x, l, &self.fusion, &[])?;
+        let (x, l) = prof::timed(&self.ops.gpu, "prompt rows", 0.0, || self.prompt_rows(&head, audio.as_deref(), n, &tail))?;
+        let (fused, _) = prof::timed(&self.ops.gpu, "thinker", 0.0, || self.llm.encode(&self.ops, &x, l, &self.fusion, &[]))?;
         Ok((fused, l))
     }
 
@@ -328,7 +383,19 @@ impl Auk {
         if wav24.is_empty() {
             return Ok(Vec::new());
         }
-        let (mean, log_std) = self.vae.encode(&self.ops, wav24)?;
+        let key = hash(wav24);
+        let hit = self.cache.lock().unwrap_or_else(|e| e.into_inner()).stats.iter().find(|a| a.0 == key).map(|a| a.1.clone());
+        let stats = match hit {
+            Some(s) => s,
+            None => {
+                let s = Arc::new(if self.tiled { self.vae.encode_tiled(&self.ops, wav24)? } else { self.vae.encode(&self.ops, wav24)? });
+                if self.keep > 0 {
+                    keep(&mut self.cache.lock().unwrap_or_else(|e| e.into_inner()).stats, (key, s.clone()), self.keep);
+                }
+                s
+            }
+        };
+        let (mean, log_std) = (&stats.0, &stats.1);
         let t = wav24.len() / vae::HOP;
         let drawn: Vec<f32>;
         let eps = match eps {
@@ -339,7 +406,7 @@ impl Auk {
                 &drawn
             }
         };
-        Ok(vae::normalised_latents(&mean, &log_std, eps, &self.vae.global_mean, &self.vae.global_log_std, t))
+        Ok(vae::normalised_latents(mean, log_std, eps, &self.vae.global_mean, &self.vae.global_log_std, t))
     }
 }
 
@@ -361,6 +428,35 @@ impl AudioEngine for Auk {
         self.load_s
     }
     fn generate(&self, req: &AudioRequest, progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Audio> {
+        // NS_AUK_REPEAT=N (debug): the request made N times, each timed on stderr (the first pays the kernels' first use)
+        let n: usize = std::env::var("NS_AUK_REPEAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+        // NS_AUK_REPEAT_VARY=1: each earlier one a few latents longer with a recording a little shorter (so the last meets lengths and a recording it has not seen: a server's)
+        let vary = std::env::var("NS_AUK_REPEAT_VARY").is_ok_and(|v| v == "1");
+        let lg = if vary && n > 1 { self.plan(req)?.lg } else { 0 };
+        for i in 1..n {
+            let t = Instant::now();
+            let mut r = req.clone();
+            if vary {
+                r.seconds = Some((lg + 11 * i) as f32 / LPS);
+                // and a recording a little shorter each time (a new one: its own length and hash)
+                if let Some(rf) = r.reference.as_mut() {
+                    let cut = (i * 7000).min(rf.samples.len() / 2);
+                    rf.samples.truncate(rf.samples.len() - cut);
+                }
+            }
+            self.generate_once(&r, &mut |_| Ok(()))?;
+            eprintln!("auk repeat {i}: {:.3} s", t.elapsed().as_secs_f64());
+        }
+        self.generate_once(req, progress)
+    }
+    fn report(&self) -> Vec<String> {
+        vec![format!("{ARCH} on {} (half, {:.1} GiB of weights, loaded {:.0} s ago)", self.ops.gpu.name, self.resident as f64 / (1u64 << 30) as f64,
+                     self.loaded.elapsed().as_secs_f64())]
+    }
+}
+
+impl Auk {
+    fn generate_once(&self, req: &AudioRequest, progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Audio> {
         let t0 = Instant::now();
         let d = self.defaults();
         let sway: f32 = match req.extra.get("sway") {
@@ -372,8 +468,16 @@ impl AudioEngine for Auk {
         let cfg = req.cfg.unwrap_or(d.cfg);
         let step = |phase: &'static str, at: u32, of: u32, t0: &Instant| Step { phase, at, of, seconds: t0.elapsed().as_secs_f64() };
         progress(step("prompt", 0, 1, &t0))?;
+        let tp = Instant::now();
         let (text, lc) = self.text_rows(&plan.instruction, &plan.wav16)?;
+        let t_text = tp.elapsed().as_secs_f64();
         let reference = self.reference_latents(&plan.wav24, None, req.seed)?;
+        if prof::any() {
+            eprintln!("auk stages: text rows {t_text:.3} s ({lc} rows), reference latents {:.3} s", tp.elapsed().as_secs_f64() - t_text);
+            for l in prof::table("prompt") {
+                eprintln!("{l}");
+            }
+        }
         progress(step("prompt", 1, 1, &t0))?;
         let ctx = self.dit.context(&self.ops, &text, lc, &reference, plan.lg)?;
         let mut rng = Rng::new(req.seed);
@@ -381,15 +485,21 @@ impl AudioEngine for Auk {
         let grid = dit::time_grid(steps, if sway == 0.0 { None } else { Some(sway) });
         let x = self.dit.sample(&self.ops, &ctx, &noise, &grid, cfg, &mut |i, _| progress(step("flow", i as u32, steps as u32, &t0)))?;
         progress(step("decode", 0, 1, &t0))?;
+        if prof::on() {
+            for l in prof::table("flow") {
+                eprintln!("{l}");
+            }
+        }
         let rows = x.to_f32()?;
         let lat = vae::denormalised_channels(&rows, &self.vae.global_mean, &self.vae.global_log_std);
-        let samples = self.vae.decode(&self.ops, &lat, plan.lg)?;
+        let samples = if self.tiled { self.vae.decode_tiled(&self.ops, &lat, plan.lg)? } else { self.vae.decode(&self.ops, &lat, plan.lg)? };
         progress(step("decode", 1, 1, &t0))?;
+        if prof::on() {
+            for l in prof::table("decode") {
+                eprintln!("{l}");
+            }
+        }
         Ok(Audio { rate: RATE, channels: 1, samples })
-    }
-    fn report(&self) -> Vec<String> {
-        vec![format!("{ARCH} on {} (half, {:.1} GiB of weights, loaded {:.0} s ago)", self.ops.gpu.name, self.resident as f64 / (1u64 << 30) as f64,
-                     self.loaded.elapsed().as_secs_f64())]
     }
 }
 

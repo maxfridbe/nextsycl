@@ -84,3 +84,51 @@ pub fn check(rc: c_int, what: &str) -> nextsycl_core::Result<()> {
     let why = nextsycl_core::api().map(|a| a.error()).unwrap_or_default();
     Err(nextsycl_core::Error(format!("{what}: {why}")))
 }
+
+/// The silo's kernels (kernels/audio/auk/silo/aks.h, dist/silo/libnextsycl-auk.so), when it is there
+pub struct Silo {
+    pub gconv_supported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
+    pub gconv: unsafe extern "C" fn(G, *const f32, i64, i64, i64, i64, *const f32, *const f32, c_int, *mut f32) -> c_int,
+    pub attn_short_supported: unsafe extern "C" fn(i64, i64) -> c_int,
+    pub attn_short: unsafe extern "C" fn(G, P, P, P, i64, i64, i64, i64, i64, M) -> c_int,
+}
+
+// SAFETY: function pointers into the silo library, which stays loaded for the process.
+unsafe impl Send for Silo {}
+unsafe impl Sync for Silo {}
+
+/// The silo (None: the shared kernels alone)
+pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
+    static SILO: OnceLock<std::result::Result<Option<Silo>, String>> = OnceLock::new();
+    SILO.get_or_init(|| {
+        let Some(lib) = nextsycl_core::silo(crate::ARCH).map_err(|e| e.0)? else { return Ok(None) };
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = lib.symbol($name);
+                if p.is_null() {
+                    return Err(format!("{}: no {} (rebuild it: ./build.sh kernels)", lib.path.display(), $name));
+                }
+                // SAFETY: the symbol is declared in aks.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }
+            }};
+        }
+        Ok(Some(Silo {
+            gconv_supported: sym!("ns_aks_gconv_supported"),
+            gconv: sym!("ns_aks_gconv"),
+            attn_short_supported: sym!("ns_aks_attn_short_supported"),
+            attn_short: sym!("ns_aks_attn_short"),
+        }))
+    })
+    .as_ref()
+    .map(|s| s.as_ref())
+    .map_err(|e| nextsycl_core::Error(e.clone()))
+}
+
+/// Whether the silo takes a grouped convolution of these sizes (false without the silo)
+pub fn gconv_supported(c: usize, groups: usize, k: usize) -> bool {
+    // SAFETY: a pure check of three numbers.
+    silo().ok().flatten().is_some_and(|s| unsafe { (s.gconv_supported)(c as i64, groups as i64, k as i64) } == 1)
+}

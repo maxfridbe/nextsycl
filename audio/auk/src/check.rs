@@ -9,6 +9,7 @@
 //!   vae      ref24k.npy + vae_eps.npy         -> vae_mean / vae_logstd.npy, ref_latents.npy; ref_latents.npy -> dec_ref.npy
 //!   dit      text_embeds, ref_latents, noise  -> v0_cond / v0_uncond.npy (first step), vmid_cond / vmid_uncond.npy (from traj_mid)
 //!   sample   the whole flow from noise.npy    -> gen_latents.npy, and the decoder's wav_gen.npy
+//!   tile     gen_latents.npy (a few times over) decoded in windows against decoded whole: the tiled decoder's own error
 //! ```
 
 use std::path::Path;
@@ -176,6 +177,28 @@ pub fn run(e: &Auk, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)) ->
                 report(log, &mut worst, "generated waveform", &wav, &want("wav_gen.npy")?);
             }
         }
+    }
+    if stages.contains(&"tile") {
+        // the made latents and then themselves again (a signal several windows long, joined where the windows meet)
+        let lat = want("gen_latents.npy")?;
+        let t1 = lat.len() / vae::LATENT;
+        let rows: Vec<f32> = (0..5).flat_map(|_| lat.iter().copied()).collect();
+        let t = 5 * t1;
+        let dec = vae::denormalised_channels(&rows, &e.vae.global_mean, &e.vae.global_log_std);
+        let whole = e.vae.decode(ops, &dec, t)?;
+        let tiled = e.vae.decode_tiled(ops, &dec, t)?;
+        log(format!("tile: {} windows of {} latents over {t}", vae::tile_plan(t).len(), vae::WINDOW));
+        report(log, &mut worst, "tiled decode", &tiled, &whole);
+        let max = whole.iter().zip(&tiled).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        // the encoder: the recording (a few times over) in windows against whole
+        let wav24 = want("ref24k.npy")?;
+        let cat: Vec<f32> = (0..5).flat_map(|_| wav24[..wav24.len() / vae::HOP * vae::HOP].iter().copied()).collect();
+        let (m_whole, s_whole) = e.vae.encode(ops, &cat)?;
+        let (m_tiled, s_tiled) = e.vae.encode_tiled(ops, &cat)?;
+        log(format!("tile: encoder in {} windows of {} frames over {}", vae::enc_plan(cat.len() / vae::HOP).len(), vae::ENC_WINDOW, cat.len() / vae::HOP));
+        report(log, &mut worst, "tiled encoder mean", &m_tiled, &m_whole);
+        report(log, &mut worst, "tiled encoder log std", &s_tiled, &s_whole);
+        log(format!("tiled decode: largest sample difference {max:.2e} (the waveform's largest sample {:.2})", whole.iter().fold(0f32, |m, v| m.max(v.abs()))));
     }
     let _ = dit::DIM;
     log(format!("worst relative error {worst:.2e} ({:.1} s)", t0.elapsed().as_secs_f64()));

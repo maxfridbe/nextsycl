@@ -39,14 +39,57 @@ float32. Clone length: `seconds` else guessed from the text (or the reference tr
 
 The end-to-end difference is the half-precision drift of an 8-step ODE amplified by cfg 2; each stage on its own is at 1e-3 or better.
 
-## Speed (7.9 s of speech, 32 steps, cfg 2, cloned from a 8.5 s recording; weights 9.8 GiB)
+## Speed (32 steps, cfg 2, cloned from a 8.5 s recording; weights 9.8 GiB; load 6 s, page cache warm)
 
-| card | prompt | flow | decode | total (after load) | speed |
-|---|---|---|---|---|---|
-| B70 | 1.8 s | 3.7 s | 1.4 s | 6.9 s | 1.1 x real time |
-| B65 | 1.8 s | 6.6 s | 1.5 s | 9.9 s | 0.8 x real time |
+Two requests: a sentence (7.9 s of speech, 396 latent frames, 1,084 rows a pass) and a ~30 s text (45.6 s of speech, 2,280 frames, 3,075 rows).
+"before" is the shared kernels (`NS_SILO=0 NS_AUK_TILES=0 NS_AUK_CACHE=0`, which is what the engine was before the silo); "after" is the
+default. cold: the process's first request (every kernel's first use); warm: the next. Total = prompt (pp) + flow (tg) + decode, wall,
+`NS_AUK_REPEAT=2`. x real time = seconds of speech / total.
 
-Load 4 s (page cache warm). Video memory in use was not measured (the xe driver exposes no sysfs counter here); weights are 9.8 GiB, the card says 12.5 GiB as an estimate.
+| card, request | | prompt pp | flow tg (steps/s) | total cold | total warm | x real time (cold / warm) |
+|---|---|---|---|---|---|---|
+| B70, sentence | before | 1.8 s cold, 0.3 warm | 3.3 s (9.6) | 6.8 s | 4.0 s | 1.2 / 2.0 |
+| B70, sentence | after | 0.4 s cold, 0.2 warm | 1.7 s (18.8) | 2.7 s | 2.4 s | 2.9 / 3.4 |
+| B70, 30 s text | before | 1.7 s cold, 0.3 warm | 12.6 s (2.5) | 16.8 s | 14.4 s | 2.7 / 3.2 |
+| B70, 30 s text | after | 0.4 s cold, 0.3 warm | 5.3 s (6.0) | 8.7 s | 8.2 s | 5.3 / 5.6 |
+| B65, sentence | before | 1.7 s cold, 0.3 warm | 5.8 s (5.5) | 10.3 s | 6.8 s | 0.8 / 1.2 |
+| B65, sentence | after | 0.3 s cold, 0.3 warm | 2.5 s (12.6) | 3.8 s | 3.5 s | 2.1 / 2.3 |
+| B65, 30 s text | before | 1.7 s cold, 0.4 warm | 22.2 s (1.4) | 27.3 s | 25.1 s | 1.7 / 1.8 |
+| B65, 30 s text | after | 0.5 s cold, 0.4 warm | 7.7 s (4.2) | 12.6 s | 12.2 s | 3.6 / 3.7 |
+
+A flow step is ~750 queued operations (23,968 in 32 steps, counted by `NS_AUK_PROFILE=1`) before and after: the tuning is in what they cost,
+not how many there are. The host side of a step is 4 ms of a 53 ms step on the B70, so the flow is not launch-bound (a command graph would
+buy nothing, and the sage attention launch cannot be recorded in one anyway: "Graph nodes cannot depend on events from outside the graph").
+
+## Tuning (the silo, `kernels/audio/auk/silo`, library `dist/silo/libnextsycl-auk.so`; `NS_SILO=0` runs on the shared kernels)
+
+Where the time went (B70, sentence; `NS_AUK_PROFILE=1`, each op drained): the flow step was 110 ms, of which the positional convolution of
+the embedding was 54 ms (the shared `ns_audio_auk_gconv` runs an item an output over the whole 31-tap kernel from global memory); the
+matmuls run at 80-104 TFLOPS and are not the problem.
+
+| change | where | effect |
+|---|---|---|
+| `ns_aks_gconv`: a work-group a (group, 4 rows), the rows its taps reach in local memory, 4 x 3 sums a lane, weights laid out [group, tap, in, out] at load; same summation order | silo | step 110 -> 60 ms (embed 54 -> 4.6 ms) |
+| the flow's per-step buffers kept in the context, the time sinusoids and modulations computed in place | engine | fewer allocations; host 4 ms a step |
+| flow attention reads q, k, v where the projection left them (`attention_qk`, strided) instead of a copy to dense per head | engine | attention 0.42 -> 0.18 s of the flow, step 60 -> 53 ms |
+| `ns_aks_attn_short`: the audio tower's 100-row attention in one kernel (the diffusion kernels build a oneDNN graph for each shape) | silo | tower 0.89 -> 0.27 s the first time |
+| a recording's tower rows and VAE statistics kept (`NS_AUK_CACHE`, 8 recordings) | engine | a repeated voice's prompt 1.8 s -> 0.06 s of work |
+| VAE decoder and encoder over windows of one fixed length (`NS_AUK_TILES`), run once at load | engine | the 1.2 s decoder and 0.7 s encoder kernels' first use paid at load (+2 s), not by the first request, and not again for each new length |
+
+The decoder windows are 176 latents (48 of context, 112 given, 16 not given at the end): against the whole decode, the same 1,000 latents give
+rel 5e-6 (`nextsycl audio check --stages tile`); the encoder's 224-frame windows (80 of context both ways) give rel 3e-7. Window size
+matters for exactness: 128-frame encoder windows with 32 of context were rel 3.4e-3 and were dropped.
+
+What did not pay: a SYCL command graph of the step (the sage launch cannot be recorded; the host side was never the limit); tiled decoding is
+slower than one whole decode once the shapes are warm (a 45.6 s clip: 2.6 s against 1.4 s on the B70, 4.2 against 2.3 on the B65, the overlap)
+and is kept for the cold shapes of a server. Left: the grouped convolution is at 4.6 ms a step against ~1.5 ms by bandwidth; the small
+element-wise ops (adaln, gate add, rope, swiglu: ~25% of the flow) could be fused; the sage attention (the shared kernel) runs 33 -> 76
+TFLOPS-equivalent after the copy removal but the diffusion kernels are not touched.
+
+Exactness: the teacher-forced stages above are unchanged at their digits (tower 7.4e-4, text 8.5e-4, flow v 3.6e-4 - 8.0e-4); the end-to-end
+waveform differs from the reference at 5.5e-2 - 6.0e-2 with the silo against 5.1e-2 - 6.1e-2 with `NS_SILO=0` over four runs each: the
+sampler is not deterministic (sage attention, half precision), and two runs of the same build differ by ~6e-3. Clone evaluation, same four
+speakers: likeness 0.9665 (reference + transcript) and 0.9672 (reference only), WER 0.000, against 0.9665 / 0.9673 and 0.000 before.
 
 ## Clone quality (Libra evaluation's four LibriSpeech speakers, two sentences each, seed 1; WavLM x-vector likeness to a held-out clip, Whisper-small WER)
 
@@ -61,4 +104,4 @@ Per speaker (121 / 4970 / 1089 / 2300), AuK with transcript: 0.964 / 0.958 / 0.9
 
 ## Open
 
-Instruction-designed voices (`--instructions`) were not scored. Chinese was not tested. No streaming. Video memory not measured.
+Instruction-designed voices (`--instructions`) were not scored. Chinese was not tested. No streaming. Video memory not measured. The tower's first use on a new recording length still costs ~0.3 s (its convolutions are per-shape).

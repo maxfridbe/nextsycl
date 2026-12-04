@@ -34,12 +34,14 @@ pub fn hp(b: &DevBuf, at: usize) -> *mut c_void {
 pub struct Ops {
     pub gpu: Arc<Gpu>,
     pub nsd: Nsd,
+    /// the silo's kernels (None: the shared ones alone)
+    pub silo: Option<&'static ffi::Silo>,
     k: &'static ffi::Api,
 }
 
 impl Ops {
     pub fn new(gpu: &Arc<Gpu>) -> Result<Ops> {
-        Ok(Ops { gpu: gpu.clone(), nsd: Nsd::new(gpu)?, k: ffi::api()? })
+        Ok(Ops { gpu: gpu.clone(), nsd: Nsd::new(gpu)?, silo: ffi::silo()?, k: ffi::api()? })
     }
 
     fn g(&self) -> M {
@@ -139,6 +141,26 @@ impl Ops {
     pub fn add_row(&self, x: *mut f32, y: *const f32, rows: usize, c: usize) -> Result<()> {
         // SAFETY: x [rows, c], y c floats.
         ffi::check(unsafe { (self.k.add_row)(self.g(), x, y, rows as i64, c as i64) }, "add row")
+    }
+
+    /// Attention over `b` short sequences of `s` rows on the silo's kernel (half q, k, v `stride` halves a row, out [b s, h d]);
+    /// false, nothing queued, when there is no silo or it does not take the shape (the caller uses the shared kernel)
+    pub fn attn_short(&self, q: P, k: P, v: P, b: usize, s: usize, h: usize, d: usize, stride: usize, out: M) -> Result<bool> {
+        let Some(sl) = self.silo else { return Ok(false) };
+        // SAFETY: a pure check of two numbers.
+        if unsafe { (sl.attn_short_supported)(s as i64, d as i64) } != 1 {
+            return Ok(false);
+        }
+        // SAFETY: q, k, v [b s, stride] halves, out [b s, h d].
+        ffi::check(unsafe { (sl.attn_short)(self.g(), q, k, v, b as i64, s as i64, h as i64, d as i64, stride as i64, out) }, "silo attention")?;
+        Ok(true)
+    }
+
+    /// The positional convolution on the silo's kernel: the weights in its layout (`dit::gconv_layout`)
+    pub fn gconv_silo(&self, x: *const f32, n: usize, c: usize, groups: usize, k: usize, wt: &DevBuf, bias: *const f32, mish: bool, out: *mut f32) -> Result<()> {
+        let s = self.silo.ok_or_else(|| Error("no silo".into()))?;
+        // SAFETY: x and out [n, c], wt [groups, k, c / groups, c / groups].
+        ffi::check(unsafe { (s.gconv)(self.g(), x, n as i64, c as i64, groups as i64, k as i64, wt.fp(), bias, mish as i32, out) }, "silo grouped convolution")
     }
 
     /// out (half) = silu(x)

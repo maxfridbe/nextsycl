@@ -430,7 +430,8 @@ Checked against Zyphra's ggml runtime and FuseAlign's CLI on the CPU; numbers, s
 AuK (`auk`; Tencent Hunyuan's, MIT; its text encoder Qwen2.5-Omni-3B is under the Qwen Research License, so the pair is non-commercial): a 1.5B
 flow-matching transformer that makes the whole utterance at once over 50 latents a second (24 kHz, English and Chinese). It clones a voice from a
 recording alone (the Omni audio tower hears it); `--ref-text` only sets the length. `--instructions` designs a voice instead. No built-in voices.
-Record: [ports/auk.md](ports/auk.md).
+Speed (B70 / B65, warm): a 7.9 s sentence in 2.4 s / 3.5 s (3.4 / 2.3 x real time), a 45.6 s text in 8.2 s / 12.2 s (5.6 / 3.7 x real time); a repeated
+reference voice skips its ~1.4 s prompt. Record: [ports/auk.md](ports/auk.md).
 
 ```
 nextsycl models pull auk

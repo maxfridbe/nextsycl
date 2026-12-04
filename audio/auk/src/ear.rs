@@ -17,6 +17,7 @@ use nextsycl_audio::{Error, Result};
 use nextsycl_core::DevBuf;
 use nextsycl_diffusion::kernels::Dt;
 
+use crate::prof;
 use crate::ops::{hp, Lin, Ops, Shards};
 
 pub const RATE: u32 = 16000;
@@ -268,11 +269,11 @@ impl Tower {
             }
             let xin = DevBuf::from_f32(g, &chunk)?;
             let h1 = DevBuf::f32(g, D * m)?;
-            ops.conv(xin.fp(), 1, MELS, *m, &self.conv1.0, D, 3, self.conv1.1.fp(), 1, 1, 1, 1, h1.fp())?;
+            prof::timed(g, "tower conv", 0.0, || ops.conv(xin.fp(), 1, MELS, *m, &self.conv1.0, D, 3, self.conv1.1.fp(), 1, 1, 1, 1, h1.fp()).map(|_| ()))?;
             nsd.gelu(h1.ptr(), Dt::F32, D * m, false)?;
             let t = after_cnn(*m);
             let h2 = DevBuf::f32(g, D * t)?;
-            ops.conv(h1.fp(), 1, D, *m, &self.conv2.0, D, 3, self.conv2.1.fp(), 2, 1, 1, 1, h2.fp())?;
+            prof::timed(g, "tower conv", 0.0, || ops.conv(h1.fp(), 1, D, *m, &self.conv2.0, D, 3, self.conv2.1.fp(), 2, 1, 1, 1, h2.fp()).map(|_| ()))?;
             nsd.gelu(h2.ptr(), Dt::F32, D * t, false)?;
             let rowsb = DevBuf::f32(g, t * D)?;
             ops.transpose(h2.fp(), D, t, rowsb.fp())?;
@@ -291,24 +292,34 @@ impl Tower {
         let half_rows = CHUNK / 2;
         for l in &self.layers {
             nsd.layer_norm(x.ptr(), Dt::F32, n, D, l.ln1.0.ptr(), l.ln1.1.ptr(), 1e-5, hb.ptr(), Dt::F16)?;
-            nsd.linear(hb.ptr(), Dt::F16, n, D, l.qkv.w.ptr(), 3 * D, l.qkv.bias(), qkv.ptr(), Dt::F16)?;
+            prof::timed(g, "tower linear", 0.0, || nsd.linear(hb.ptr(), Dt::F16, n, D, l.qkv.w.ptr(), 3 * D, l.qkv.bias(), qkv.ptr(), Dt::F16))?;
             // chunks of whole 100 rows in one batch, the tail alone
             let rows_full = full * half_rows;
             if full > 0 {
-                nsd.attention_batch(qkv.ptr(), hp(&qkv, D), hp(&qkv, 2 * D), Dt::F16, full, half_rows, HEADS, 64, 3 * D, att.ptr(), Dt::F16)?;
+                prof::timed(g, "tower attn batch", 0.0, || {
+                    if ops.attn_short(qkv.ptr(), hp(&qkv, D), hp(&qkv, 2 * D), full, half_rows, HEADS, 64, 3 * D, att.ptr())? {
+                        return Ok(());
+                    }
+                    nsd.attention_batch(qkv.ptr(), hp(&qkv, D), hp(&qkv, 2 * D), Dt::F16, full, half_rows, HEADS, 64, 3 * D, att.ptr(), Dt::F16)
+                })?;
             }
             let mut r = rows_full;
             for m in lens.iter().skip(full) {
                 let t = after_cnn(*m);
-                nsd.attention(hp(&qkv, r * 3 * D), hp(&qkv, r * 3 * D + D), hp(&qkv, r * 3 * D + 2 * D), Dt::F16, t, HEADS, 64, 3 * D, hp(&att, r * D), Dt::F16)?;
+                prof::timed(g, "tower attn tail", 0.0, || {
+                    if ops.attn_short(hp(&qkv, r * 3 * D), hp(&qkv, r * 3 * D + D), hp(&qkv, r * 3 * D + 2 * D), 1, t, HEADS, 64, 3 * D, hp(&att, r * D))? {
+                        return Ok(());
+                    }
+                    nsd.attention(hp(&qkv, r * 3 * D), hp(&qkv, r * 3 * D + D), hp(&qkv, r * 3 * D + 2 * D), Dt::F16, t, HEADS, 64, 3 * D, hp(&att, r * D), Dt::F16)
+                })?;
                 r += t;
             }
-            nsd.linear(att.ptr(), Dt::F16, n, D, l.out.w.ptr(), D, l.out.bias(), tmp.ptr(), Dt::F32)?;
+            prof::timed(g, "tower linear", 0.0, || nsd.linear(att.ptr(), Dt::F16, n, D, l.out.w.ptr(), D, l.out.bias(), tmp.ptr(), Dt::F32))?;
             ops.add(x.fp(), tmp.fp(), n * D)?;
             nsd.layer_norm(x.ptr(), Dt::F32, n, D, l.ln2.0.ptr(), l.ln2.1.ptr(), 1e-5, hb.ptr(), Dt::F16)?;
-            nsd.linear(hb.ptr(), Dt::F16, n, D, l.fc1.w.ptr(), FFN, l.fc1.bias(), mid.ptr(), Dt::F16)?;
+            prof::timed(g, "tower linear", 0.0, || nsd.linear(hb.ptr(), Dt::F16, n, D, l.fc1.w.ptr(), FFN, l.fc1.bias(), mid.ptr(), Dt::F16))?;
             nsd.gelu(mid.ptr(), Dt::F16, n * FFN, false)?;
-            nsd.linear(mid.ptr(), Dt::F16, n, FFN, l.fc2.w.ptr(), D, l.fc2.bias(), tmp.ptr(), Dt::F32)?;
+            prof::timed(g, "tower linear", 0.0, || nsd.linear(mid.ptr(), Dt::F16, n, FFN, l.fc2.w.ptr(), D, l.fc2.bias(), tmp.ptr(), Dt::F32))?;
             ops.add(x.fp(), tmp.fp(), n * D)?;
         }
         // pooled in pairs over the whole recording, normalised, projected
