@@ -1,0 +1,14 @@
+[package]
+name = "nextsycl-audio-auk"
+description = "AuK (Tencent Hunyuan) on Intel Arc (SYCL): a 1.5B flow-matching speech model - zero-shot TTS in the voice of a recording (and voices designed from a description); a Qwen2.5-Omni Thinker reads the instruction and the recording, a Flux2-style DiT makes the latents, BigVGAN decodes them to 24 kHz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-tok.workspace = true
+nextsycl-audio.workspace = true
+serde_json.workspace = true

@@ -63,6 +63,7 @@ nextsycl-audio-s2pro.workspace = true
 nextsycl-audio-omnivoice.workspace = true
 nextsycl-audio-zonos3.workspace = true
 nextsycl-audio-voiceisolator.workspace = true
+nextsycl-audio-auk.workspace = true
 nextsycl-audio-voxtraltts.workspace = true
 nextsycl-audio-whisper.workspace = true
 nextsycl-audio-acestep.workspace = true

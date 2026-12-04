@@ -394,7 +394,7 @@ The video daemon and the studio (`nextsycl video`) and the H3 engine (`video/h3`
 
 ## Audio
 
-ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-TTS (`NS_Q3T_`), Libra-TTS (`NS_LIBRA_`), Sophon-Realtime (`NS_SOPHON_`), Haru-4B (`NS_HARU_`), VoxCPM2 (`NS_VCP_`), Whisper (`NS_WH_`). A per-request option's variable is only its name: it rides in the request (`"options"`), the engine does not read the environment for it.
+ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-TTS (`NS_Q3T_`), Libra-TTS (`NS_LIBRA_`), Sophon-Realtime (`NS_SOPHON_`), Haru-4B (`NS_HARU_`), VoxCPM2 (`NS_VCP_`), AuK (`NS_AUK_`), Whisper (`NS_WH_`). A per-request option's variable is only its name: it rides in the request (`"options"`), the engine does not read the environment for it.
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
@@ -405,6 +405,8 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_YUE2_MIN_CODES` | 200 | Debug: the song may not end before this many codes: the worst case (15000, the 600 s cap; 9000 = 360 s), for measuring memory | audio yue2 |
 | `NS_YUE2_SS2_ANGLES` | bf16 | Debug: SheetSage2's rotary table: bf16 (upstream's transcribe, under bf16 autocast), or fp32 (a reference dumped without autocast) | audio yue2 |
 | `NS_YUE2_COT` | full | what YuE2 writes before the music: full (a melody and chords score), melody, off (--opt-cot; a request's `cot` wins) | audio yue2 |
+| `NS_AUK_SPEED` | 1.0 | the per-request option speed's name: a length guessed from the recording's transcript (or the text alone) is divided by it - above 1, faster speech; a request's options only, the variable itself is not read (--opt-speed) | audio auk |
+| `NS_AUK_SWAY` | -1 | the per-request option sway's name: the sway coefficient bending the sampling times toward the start (the release's -1; 0 an even grid); a request's options only, the variable itself is not read (--opt-sway) | audio auk |
 | `NS_ACE_CHECKPOINT` | acestep-v15-turbo | the ACE-Step DiT checkpoint a model directory loads (acestep-v15-base: the base model, for lego) | audio acestep |
 | `NS_ACE_DCW` | the turbo's: 1, the base's: 0 | the wavelet-domain correction of each step (DCW; as the reference: on for turbo) (--opt-dcw) | audio acestep |
 | `NS_ACE_DECODE_CHUNK` | by the card | the VAE decode's window in latent frames, 128-512 (the reference's for the card's free memory: 256 from 12 GB, 128 below) (--opt-decode-chunk) | audio acestep |

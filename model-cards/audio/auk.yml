@@ -1,0 +1,63 @@
+# AuK 1.5B (zero-shot voice cloning from a recording, or a voice described in words; 24 kHz speech; non-commercial)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+# License: AuK's own weights and code are MIT, but its text encoder is the Qwen2.5-Omni-3B Thinker, under the Qwen
+# Research License (non-commercial). See the guide.
+id: auk
+kind: audio
+arch: auk
+license: qwen-research
+commercial: false
+license_note: 'AuK (Tencent Hunyuan) weights and code are MIT; its text encoder is Qwen2.5-Omni-3B (Qwen Research License: research and non-commercial use only, the copy keeps its notice), so the pair is non-commercial.'
+title: 'AuK 1.5B (zero-shot voice cloning from a recording, or a voice described in words; 24 kHz speech; non-commercial)'
+summary: 'Tencent Hunyuan''s AuK clones a voice from a short recording in a single pass, or makes one from a description, and speaks English and Chinese at 24 kHz. A flow-matching model that needs about 12 GiB and about 30 steps of guidance, and non-commercial through its Qwen2.5-Omni text encoder.'
+about: 'AuK: a 1.5B flow-matching transformer (10 double-stream and 20 single-stream blocks of 1,536) over the 64-dimensional latents of a BigVGAN VAE (50 a second, 24 kHz). Its text encoder is the Qwen2.5-Omni-3B Thinker (the 36-layer language model and the audio tower, which also hears the reference recording), every layer''s output layer-normed and summed. Cloning needs only the recording (a transcript sets the length of what is said); a description in `instructions` designs a voice instead. Weights: AuK MIT, Qwen2.5-Omni Qwen Research License'
+gpus: '0'
+vram_gib: 12.5                  # its memory on the card when it runs (estimate; see docs/ports/auk.md)
+speech:
+- design
+- clone
+annotations_note: 'Plain text: AuK reads no inline tags. Send `seconds` for the exact length of the speech; without it the length is guessed from the text (and the recording''s transcript, when sent).'
+annotations: []
+defaults:
+  seconds: 0.0
+  steps: 32
+  cfg: 2.0
+env: {}
+files:
+  model:
+    key: auk-model
+    url: https://huggingface.co/tencent/AuK/resolve/790742b71a4430120daf2b2099192abae449eb9f/auk_base.safetensors
+    size: 6122209092
+    sha256: 29c65c0c6045e8d8fb454019f99c9680508f553fc98fa143feaca3711d0b8614
+    path: auk/auk_base.safetensors
+  vae:
+    key: auk-vae
+    url: https://huggingface.co/tencent/AuK/resolve/790742b71a4430120daf2b2099192abae449eb9f/vae.safetensors
+    size: 637322604
+    sha256: 0f5857fd0d6b916d161c73fef433e0ccb42484a2dad3aa08e8a51975e29a0645
+    path: auk/vae.safetensors
+  config:
+    key: auk-config
+    url: https://huggingface.co/tencent/AuK/resolve/790742b71a4430120daf2b2099192abae449eb9f/config.yaml
+    size: 1310
+    sha256: 04d5cbae386342c5d031bcf53be594b167ec488ae82434e1d1d43fea7315a77b
+    path: auk/config.yaml
+  omni1:
+    key: auk-omni-1
+    url: https://huggingface.co/Qwen/Qwen2.5-Omni-3B/resolve/f75b40e3da2003cdd6e1829b1f420ca70797c34e/model-00001-of-00003.safetensors
+    size: 4994850880
+    sha256: 349972cebff443030e9e96e1e930d7230979c6961cf046fa29fc580e4bcf49a6
+    path: auk/qwen25-omni-3b/model-00001-of-00003.safetensors
+  omni2:
+    key: auk-omni-2
+    url: https://huggingface.co/Qwen/Qwen2.5-Omni-3B/resolve/f75b40e3da2003cdd6e1829b1f420ca70797c34e/model-00002-of-00003.safetensors
+    size: 4999787448
+    sha256: b29a76dfefb3aa33a5bd0faa19c681d039a44de57223653ea0e933df728c6d8c
+    path: auk/qwen25-omni-3b/model-00002-of-00003.safetensors
+  tokenizer:
+    key: auk-omni-tokenizer
+    url: https://huggingface.co/Qwen/Qwen2.5-Omni-3B/resolve/f75b40e3da2003cdd6e1829b1f420ca70797c34e/tokenizer.json
+    size: 11421870
+    sha256: 8441917e39ae0244e06d704b95b3124795cec478e297f9afac39ba670d7e9d99
+    path: auk/qwen25-omni-3b/tokenizer.json
+guide: guides/auk.md
