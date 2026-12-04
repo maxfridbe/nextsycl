@@ -214,6 +214,25 @@ No Python; enroll.py stays as the reference (`--python`).
 - **Memory**: the weights 1.2 GiB and ~(24K + 16 n) floats a position a layer of activations (n: the longest clip's
   prompt + frames): ~2.5 GiB for a 15 s clip.
 
+## Cloning off (2026-12-04)
+The user's 23 platform voices (one 5-17 s recording each, enrolled on the GPU) were spoken by every method on two new
+lines and scored with WavLM likeness against the recording (gate.py; the recording is also the clone's source, which
+favours the in-context methods and Qwen3-TTS Base) and Whisper words:
+
+| method | likeness, line 1 / line 2 | wrong words (WER > 0.2), of 23 |
+|---|---|---|
+| nearest built-in voice | 0.700 / 0.698 | 0 / 0 |
+| 1 x-vector in the voice's place | 0.646 / 0.719 | 0 / 0 |
+| 2 enrolled row | 0.681 / 0.681 | 0 / 0 |
+| 3 in context (x-vector row) | 0.762 / 0.786 | 3 / 5 |
+| 4 enrolled row + in context | 0.800 / 0.804 | 9 / 7 |
+| Qwen3-TTS Base, in context | 0.958 / 0.933 | 0 / 0 |
+
+In context, Libra often reads the recording's own transcript aloud before (or instead of) the new text. The user turned
+cloning off: the card has neither `clone` nor `enrolled` (the front door routes no saved voice or recording to it, and
+its enrolment job refuses it), and the engine refuses a reference or an enrolled row unless NS_LIBRA_CLONING=1. The
+code (x-vector, enrolment on the GPU, in context) stays for experiments.
+
 ## Left
 
 - **Speed**: the frame on the device as one graph with the draws there (Qwen3-TTS's silo does it for its dense layers:

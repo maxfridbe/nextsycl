@@ -301,6 +301,11 @@ pub fn read_row(p: &Path) -> Result<Vec<f32>> {
     Ok(v.into_iter().map(|x| x as f32).collect())
 }
 
+/// Cloning (a recording's x-vector, a saved voice's enrolled row, a recording in context) is off by default: NS_LIBRA_CLONING=1
+pub fn cloning() -> bool {
+    std::env::var("NS_LIBRA_CLONING").is_ok_and(|v| v == "1")
+}
+
 impl Libra {
     pub fn load(files: &ModelFiles, gpu: &Arc<Gpu>, _o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Libra> {
         let t0 = Instant::now();
@@ -364,6 +369,12 @@ impl Libra {
             return Err(Error("the text is empty".into()));
         }
         let style = c.style_text(req.instructions.as_deref(), given(req, "pace"))?;
+        // cloning is off unless NS_LIBRA_CLONING=1 (the user's decision 2026-12-04: below Qwen3-TTS Base in likeness, and in
+        // context it reads the recording's transcript aloud - docs/ports/libra-tts.md); the built-in voices only
+        if !cloning() && (req.reference.is_some() || given(req, "enrolled").is_some()) {
+            return Err(Error("Libra-TTS speaks its built-in voices only: cloning (a recording, a saved voice) is off (NS_LIBRA_CLONING=1 turns it on); \
+                              clone with qwen3-tts-base".into()));
+        }
         // in context by default for an enrolled voice whose recording and transcript come along (a saved voice)
         let said = req.reference.as_ref().is_some_and(|r| r.text.as_deref().is_some_and(|t| !t.trim().is_empty()));
         let in_context = match given(req, "in-context") {
@@ -618,14 +629,14 @@ impl AudioEngine for Libra {
             languages: self.conf.languages.keys().cloned().collect(),
             instructions: true,
             design: false,
-            clone: self.speaker.is_some(),
+            clone: cloning() && self.speaker.is_some(),
             clone_needs_text: false,
             // a transcript with the recording: its frames in context (by default with an enrolled saved voice)
             clone_takes_text: true,
             direction: self.speaker.is_some(),
             events: self.conf.tags.clone(),
             requires: None,
-            enrolled: true,
+            enrolled: cloning(),
             speakers: 1,
         })
     }

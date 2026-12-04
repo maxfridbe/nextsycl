@@ -8,15 +8,16 @@ commercial: true
 license_note: 'Libra-TTS (Ekam, Apache-2.0), distilled from Qwen3-TTS-12Hz-1.7B-CustomVoice (Qwen, Apache-2.0); it speaks through Qwen3-TTS''s 12 Hz codec (the same file as the Qwen3-TTS cards) and clones with Qwen3-TTS Base''s speaker encoder. Clone only your own voice or one you have permission to use.'
 title: Libra-TTS (speech in eight voices, 16 languages, 12 styles; 24 kHz)
 summary: 'Libra-TTS speaks 16 languages at 24 kHz in eight built-in voices, styled by twelve speaking styles read slower or faster. A 0.3B distillation of Qwen3-TTS 1.7B on the same codec, about 5-7x real time on a B70.'
-about: 'Ekam''s Libra-TTS: Qwen3-TTS-12Hz-1.7B-CustomVoice distilled to a 14-layer low-rank talker (rank 384, factors kept) and a 5-layer residual-code predictor (307M parameters), read through Qwen3-TTS''s 12 Hz codec decoder. English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese, Russian, Arabic, Hindi, Punjabi, Bengali, Urdu and Indonesian (each sentence by its script when no language is given); voices nina, sofia, aliya, omar, jon, bob, maya, sam; styles warm, cheerful, excited, sad, frightened, calm, serious, wry, tender, whispering, dramatic, documentary (instructions; options.pace slow / fast); inline vocal tags (<laugh>, <sigh>, <short pause> ...). A recording''s voice by Qwen3-TTS Base''s x-vector in the voice''s place (cloning), or a saved voice enrolled for it'
+about: 'Ekam''s Libra-TTS: Qwen3-TTS-12Hz-1.7B-CustomVoice distilled to a 14-layer low-rank talker (rank 384, factors kept) and a 5-layer residual-code predictor (307M parameters), read through Qwen3-TTS''s 12 Hz codec decoder. English, Chinese, Japanese, Korean, German, French, Spanish, Italian, Portuguese, Russian, Arabic, Hindi, Punjabi, Bengali, Urdu and Indonesian (each sentence by its script when no language is given); voices nina, sofia, aliya, omar, jon, bob, maya, sam; styles warm, cheerful, excited, sad, frightened, calm, serious, wry, tender, whispering, dramatic, documentary (instructions; options.pace slow / fast); inline vocal tags (<laugh>, <sigh>, <short pause> ...). No cloning: it speaks its eight voices (saved voices and recordings: qwen3-tts-base)'
 gpus: '0'
 vram_gib: 2.1                   # its memory on the card in a run (measured on a B70: 702 MiB of weights, the codec and its encoder)
 speech:
 - voices
 - events
-- enrolled                      # speaks saved voices enrolled for it (nextsycl audio voice enroll NAME --arch libra-tts, on the GPU; docs/ports/libra-tts.md)
-# not `clone`: a recording's x-vector in the voice's place (ref_audio, with the optional speaker file) is experimental
-# and below the nearest built-in voice in likeness (docs/ports/libra-tts.md) - saved voices go to the models that clone
+# cloning is OFF (the user's decision 2026-12-04): no `clone`, no `enrolled`. On 23 saved voices its best clone (enrolled row +
+# the recording in context) scored 0.80 likeness against Qwen3-TTS Base's 0.93-0.96, and in context it often reads the
+# recording's transcript aloud (docs/ports/libra-tts.md). Saved voices and recordings go to the models that clone; the engine
+# refuses them too unless NS_LIBRA_CLONING=1 (experiments: audio gen --ref-audio / --opt-enrolled, voice enroll --arch libra-tts)
 annotations_note: 'Inline vocal tags the model was trained on, each a word of its own: <laugh>, <chuckle>, <giggle>, <snicker>, <sigh>, <gasp>, <breath>, <heavy breath>, <exhales>, <phew>, <short pause>, <long pause>, <cough>, <throat-clearing>, <sneeze>, <yawn>, <sob>, <cry>, <whimper>, <groan>, <tsk>, <shout>. Numbers, dates, times and currencies are read as written.'
 annotations:
 - syntax: '<laugh>'

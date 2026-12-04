@@ -25,12 +25,11 @@ language.
 `hushed, almost whispering`). `options.pace`: `slow` or `fast`, with a style. Free-form instructions are refused with
 the list: the model knows only these.
 
-## Cloned voices
-`ref_audio` (3-15 s of one speaker) takes the place of a built-in voice by its x-vector (Qwen3-TTS Base's speaker
-encoder; the card's optional `speaker` file, `nextsycl models pull libra-tts --optional`). A saved voice enrolled
-for Libra (`<voice>/enrolled/libra-tts.npy`, reference/libratts/enroll.py) is spoken by name. Clone only your own
-voice or one you have permission to use.
+## No cloning
+Libra-TTS speaks only its eight built-in voices: a recording (`ref_audio`) or a saved voice is refused - clone with
+qwen3-tts-base. (Its cloning measured below Qwen3-TTS Base and, with the recording in context, read the recording's own
+words aloud; it is off, NS_LIBRA_CLONING=1 for experiments.)
 
 ## Settings
 `seed` repeats a read exactly (the reference's seeded draws). `options`: `temperature` (0.5), `top-k` (50), `greedy`
-(1: always the likeliest code), `pace`, `clone-scale`.
+(1: always the likeliest code), `pace`.

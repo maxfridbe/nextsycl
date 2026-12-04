@@ -174,7 +174,7 @@ nextsycl models pull libra-tts [--optional]          # --optional: Qwen3-TTS Bas
 nextsycl audio gen "Some days, the smallest moments are the ones we remember." --model libra-tts --voice nina \
                    [--language en] [--instructions warm --opt-pace slow] [--seed N] [--opt-greedy 1]
 nextsycl audio gen "..." --model libra-tts --ref-audio voice.wav           # method 1: the recording's x-vector as the voice
-nextsycl audio voice enroll NAME --arch libra-tts [--gpu N]   # method 2: the saved voice's row fitted on the GPU (~10 s); then --voice NAME
+nextsycl audio voice enroll NAME --arch libra-tts [--gpu N]   # method 2 (cloning off: NS_LIBRA_CLONING=1 to speak it): the row fitted on the GPU (~10 s)
 nextsycl audio libra-fit --clips CLIPS.json --out ROW.npy     # the same over several recordings (enroll.py's command line)
 nextsycl audio check <reference dump dir> --model libra-tts [--stages prompt,frames,codec,speed]
 ```
@@ -196,7 +196,11 @@ nextsycl audio check <reference dump dir> --model libra-tts [--stages prompt,fra
 - **Speed** (B70, 2026-12-03, sampled, nina): the frames at 80-95 a second (6.3-7.6x real time; the shared kernels,
   the draws on the host - a read-back a code); a 3 s sentence in 0.6 s, a 66-word paragraph (25 s) in 6.5 s, 336
   words (122 s) in 22 s - 5.6x real time. 702 MiB of weights on the card.
-- **Cloning** (experimental; [ports/libra-tts.md](ports/libra-tts.md) has the table): the model has no speaker
+- **Cloning is off** (2026-12-04, the user's decision): on the user's 23 saved voices the best clone (enrolled row + in
+  context) scored 0.80 likeness against Qwen3-TTS Base's 0.93-0.96 and often read the recording's transcript aloud; the card
+  offers neither `clone` nor `enrolled` and the engine refuses a recording or enrolled row unless `NS_LIBRA_CLONING=1`
+  (the methods below stay for experiments).
+- **Cloning** (experimental, off; [ports/libra-tts.md](ports/libra-tts.md) has the tables): the model has no speaker
   encoder - a voice is one row of codec_emb in the prompt's voice slot. Qwen3-TTS Base's x-vector of a recording lies
   nearest its own voice's row (13 of 13 of Libra's samples) but, in the slot, does not clone (WavLM likeness 0.75 on
   four LibriSpeech speakers against 0.87 for the nearest built-in voice). A row **enrolled** on the speaker's speech
