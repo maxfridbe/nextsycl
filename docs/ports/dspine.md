@@ -38,7 +38,8 @@ reference keeps exact; not fetched).
   the attention is the engine's D=128 kernel (it covers one key head a query head: the four query heads of a key head are
   four calls, rope over a strided gather, and the o projection's columns split four ways to match - no new attention
   kernel). The bridge is float32. One GPU only (the aux states come from one device); `steps_together` is false, as EAGLE's.
-  GPU memory: 2.58 GiB of weights, tables and bridge (1.71 + 0.76 + 0.1) and a ring cache of 0.31 GiB a session, at any context.
+  GPU memory: 2.58 GiB of weights, tables and bridge (1.71 + 0.76 + 0.1) and a ring cache of 0.31 GiB a session, at any context;
+  since 2026-12-03 1.15 GiB (q4_K layers, the tables in host memory: "Standing cost" below).
 
 ## Long context: the draft's cache is a ring of the window
 
@@ -155,7 +156,105 @@ MTP is a little slower with it on prose (45 against 50) and the same elsewhere. 
 DSpine card (256K + 32K, q8_0) is 30.2 GiB with the draft's 2.6 GiB and rings of 0.3 GiB a session. Peak memory did not grow with a 69K prompt
 (29,348 MB in one 256K generate session before and after).
 
+## Standing cost and the four cuts (docs/drafters.md applied, 2026-12-03)
+
+The method of docs/drafters.md sections 2-4 (MiniMax round 10's cuts, Muse Glimmer's one-card fit), on the B70 with UD-Q4_K_M.
+Build copy from main 54dd273; "before" is that build's binary, unchanged qwen35 code.
+
+**Bound first.** The fixed 300-token text fed a token a pass (`NS_SCORE_ROWS=1 --score t300`, 32K context), the drafter loaded
+and never drafting, two runs each:
+
+| | no drafter (`--no-mtp`) | before (Q8_0, tables on the GPU) | Q8_0, tables on the host | **q4_K, tables on the host (new)** |
+|---|---|---|---|---|
+| ms a pass | 37.14, 36.60 | 37.14, 37.12 | 37.09, 37.09 | **36.95, 36.96** |
+
+The standing cost is at most 0.5 ms of a 37 ms pass (~1%, inside the run-to-run spread). The profile agrees: the context rows a
+pass feeds (five fc column groups, five k / v pairs, norms, rotary, ring stores) are 0.05-0.06 ms of device time a token. Unlike
+MiniMax's DSpark (8 ms of 68), DSpine has no Markov head to run behind every pass and its feed is ~200 MB of products.
+
+**The drafter pass.** New `[drafter: N passes, X ms a pass (wall)]` line in `generate` (and in every engine report). Short
+prompts: 9.0 ms Q8_0, 7.7-7.9 ms q4_K, 8.1 ms q5_K. Of the 9.0 ms only ~3 ms is device time (profile: its five layers 1.7 ms
+Q8_0 / 1.2 ms q4_K, the target's head for 7 rows 1.1 ms, the bridge 0.2 ms); the rest is ~330 launches, 112 one-row head
+expansions (`head_rows_f16`) and two read-backs. **At depth it is the draft's attention**: at an 8K-token prompt the pass is
+24.8-26.1 ms, and 17.4 ms of it is the shared D=128 attention kernel (`k.attn`, 20 calls a draft, 868 us each: one call a query
+head of every key head, each query row reading the keys again - 39 GB/s of unique key bytes). That, not the weights, is why
+DSpine loses on long documents. Not done here (a silo D=128 GQA decode attention, the keys read once for the 8 rows and the 4
+query heads; the silo's `flash_decode` is D=256 only): the next step for DSpine on documents.
+
+**The four cuts** (each behind a switch):
+
+| cut | here | kept? |
+|---|---|---|
+| requantize smaller (`NS_Q35_DSPINE_Q`, default q4_k) | the five layers' q / gate / up / down and fc made q4_K at load from the bfloat16 (ggml's reference quantizer, `nextsycl_gguf::quant`: deterministic, ~1 s on 32 threads, so no file and no card `make` step); k / v / o stay Q8_0 (narrow: the silo's small Q8_0 kernel serves them at 5-8 rows; as q4_K the kernel time was the same and acceptance a little lower: prose 200 against 202 drafts); q5_k offered | **kept**: weights 1.71 -> 0.98 GiB, the drafter pass 9.0 -> 7.8 ms |
+| the vocabulary tables on the host (`NS_Q35_DSPINE_TABLES`, default host) | TG + TSV (0.71 GiB of half) stay in host memory; a draft gathers the rows its pick reads (112 candidates' TG and TSV rows, the anchor's TSV row: 0.34 MB) and uploads them, the pick kernel given the identity as its candidates (`dspine::gather_rows`) | **kept**: -0.71 GiB, the same drafts and the same pass time (9.03 against 9.04 ms) |
+| lazy cache feed | DSpine drafts after every step (no confidence gate, no backoff) and two sessions step one after another, each drafting, so a fed row is always followed by a drafter pass that needs it | not done: nothing to take back (the feed is <= 1%, and always needed) |
+| ring caches | already (8,200 slots, mirrored: 0.31 GiB a session) | already done |
+| scratch in the prompt arena | the drafter's aux rows and feed scratch were already arena memory (`arena_of`) | already done |
+
+Together: the draft on the GPU 2.58 -> 1.15 GiB (-1.44 GiB).
+
+Drafts by the drafter's quant (`generate`, 300 tokens, B70, 7 drafts; verify rounds, drafts accepted of proposed in brackets -
+these counts are deterministic, unlike tg, which moved 2-5% between runs of the same text and drafts here):
+
+| drafter | code | prose | free prose | sampled | 8K doc | drafter pass (short / 8K) |
+|---|---|---|---|---|---|---|
+| Q8_0 (before; host or GPU tables alike) | 74 (226/288) | 97 (203/294) | 113 (188/294) | 105 (195/295) | 76 (226/291) | 9.0 / 26.1 ms |
+| q4_K everywhere | 72 (228/288) | 100 (200/295) | 113 (188/294) | 111 (189/294) | - | 7.7 ms |
+| q5_K everywhere | 71 (229/288) | 99 (201/294) | 113 (188/295) | 107 (193/294) | - | 8.1 ms |
+| **q4_K, k / v / o Q8_0 (new)** | **69** (231/288) | 98 (202/295) | 113 (188/294) | 110 (190/294) | 79 (223/291) | **7.8 / 24.8 ms** |
+
+Fewer rounds on code, a few more on sampled prose and the 8K document, the same on free prose; every round 1.2 ms cheaper.
+
+**Through the server** (the build copy's `llm serve`, 127.0.0.1, 2 sessions, the prompt cache cleared and both sessions holding
+something else before each request; `dr.py` in `~/src/q35d` on hardac1). tg, drafts accepted / proposed; pp of the 2K / 8K /
+20K documents (2,246 / 8,344 / 20,555 tokens, summarized in 200 tokens). Code (LRU cache, 300), prose (Roman history, 300), free
+prose (the lighthouse story, greedy, 300), sampled = prose at temperature 1.0 seed 7. "pair": code and prose at once, seconds for
+both. VRAM free at peak: gpustat after the load (32,768 MiB card). MemAvailable lows 52.7-57.7 GiB in every run, swap still.
+
+| B70 UD-Q4_K_M | code | prose | free prose | sampled | 2K doc | 8K doc | 20K doc | pp 2K / 8K / 20K | pair (s) | VRAM free |
+|---|---|---|---|---|---|---|---|---|---|---|
+| MTP card (`qwen3.8-27b-q4`: 128K + 32K, half cache, 3 drafts) | 57.8 (205/250) | **53.3** (195/251) | **49.5** (190/267) | **45.7** (186/266) | 53.2 (136/163) | **55.5** (138/164) | **51.3** (140/162) | 1,159 / 1,102 / 905 | **7.92** | 3,357 MiB |
+| DSpine card before (256K + 32K, q8_0 cache, 7 drafts; Q8_0 drafter, tables on the GPU) | 64.6 (228/290) | 49.3 (204/292) | 45.6 (195/296) | 41.9 (190/295) | **63.3** (158/190) | 48.1 (155/198) | 50.5 (157/191) | 1,124 / 1,079 / 873 | 13.88 | 1,780 MiB |
+| **DSpine card new** (q4_K drafter, host tables) | **69.9** (232/290) | 49.5 (202/294) | 46.4 (194/296) | 41.4 (186/295) | 59.2 (154/190) | 51.0 (157/198) | 49.3 (157/194) | 1,126 / 1,112 / 876 | 13.82 | **3,257 MiB** |
+
+New against before: code +8%, 8K +6%, prose / free prose / sampled / 20K within +-2.5%, 2K -6% (4 fewer drafts accepted), pp the
+same; 1.44 GiB more VRAM free at the card's peak (30,988 -> 29,511 MiB used). Every text is the same md5 as before's (code
+cd8c9d57b3, prose 4028d70749, free prose 589d5a310a, sampled 967fe0b35d, 2K b085a34e6e, 8K e5af2253b0, 20K f0ae85191a; the
+pair's two as well). Against MTP it is still a code card: code +21%, 2K +11%, but prose -7%, free prose -6%, sampled -9%, 8K -8%,
+20K -4%, and two requests at once take 1.7x as long (DSpine steps the sessions one after another, each with its own drafter pass;
+MTP verifies both in one pass).
+
+### The Q8_0 model on one card with the draft (the VRAM prize)
+
+Before, Q8_0 + DSpine fitted a B70 only with a 4K context (above). With the draft at 1.15 GiB, the load now plans for it: with
+DSpine and one GPU the prompt chunk is the largest of 2048 / 1024 / 512 whose load leaves the sessions the context asks for
+(their full-attention caches, every session's DeltaNet states and draft ring; at least two sessions, as `llm serve` passes a count
+of one) and the 1.5 GiB spare, before the draft is dropped (`dspine_plan`, `dspine_session_bytes`; the Muse Glimmer pattern). The
+spare is never cut. Q8_0, `32768,8192`, q8_0 cache: 7 drafts do not fit even at chunks of 512 (their verify snapshots, 1.0 GiB, are
+0.16 GiB too many: the planner drops the draft and the card runs plain); 5 drafts fit at chunks of 512, 30,947 MiB at peak (1.8 GiB
+free). Through the server, B70, same suite (no 20K document):
+
+| B70 Q8_0, 32K + 8K | code | prose | free prose | sampled | 2K doc | 8K doc | pp 2K / 8K | pair (s) | VRAM free |
+|---|---|---|---|---|---|---|---|---|---|
+| plain (chunks 2048) | 18.5 | 18.5 | 18.2 | 17.9 | 17.6 | 17.2 | 1,138 / 1,143 | 18.27 | 3,531 MiB |
+| MTP (the `qwen3.8-27b-q8` card: 3 drafts, chunks 1024) | 41.1 (199/253) | **40.3** (197/257) | **35.6** (183/267) | 33.1 (177/264) | 42.4 (138/161) | **43.3** (141/166) | 987 / 914 | **10.13** | 2,208 MiB |
+| **DSpine, 5 drafts** (chunks 512; new card `qwen3.8-27b-q8-dspine`) | **53.5** (227/273) | 38.4 (194/284) | 33.9 (180/287) | **37.2** (195/285) | **47.9** (152/181) | 37.4 (145/186) | 807 / 745 | 18.79 | 1,821 MiB |
+
+Against the live Q8_0 MTP card: code +30%, sampled +12%, 2K +13%; prose -5%, free prose -5%, 8K -14%, pp -18% (chunks of 512:
+the price of the fit), and two at once no better than plain. The same verdict as the 4-bit card: a separate code card
+(`model-cards/llm/qwen3.8-27b-q8-dspine.yml`), the q8 card unchanged.
+
+**Exact.** `generate` (300 tokens, `--ignore-eos`, chunks of 2048, B70): with `NS_Q35_XMX=0` (dp4a verify rows) the new
+drafter's text is the plain text byte for byte on code, prose, free prose and prose sampled at temperature 1.0 seed 7 (ids md5
+e160e7942e, 34bba71782, 598bb910b6, 7eeba589fb: plain's, and MTP's). With the XMX verify products (the default) 7 drafts
+differ from plain at near-ties, as before (dspine.md above): f3d32006f4 / 663ee3d845 / 160c693ed1 / 497375e177, and every
+drafter build and mode gives those same four - before, Q8_0 on the GPU or host tables, q4_K, q5_K - so the cuts change no text;
+only the drafts accepted move a little with the drafter's quant (below). `spec-check` (code, 64 tokens, the new drafter
+loaded): 4-row passes 0 difference; 8-row passes with `NS_Q35_XMX=0` 0 difference; 8-row passes with XMX worst 1.9e-1 of the
+largest logit, top-1 the same in all 456 rows.
+
 ## Env
 
-`NS_Q35_DSPINE=DIR|auto` (auto: a `dspine/` folder beside the model), `NS_Q35_DSPINE_DUMP=DIR` (debug dump
-for the reference), `NS_Q35_DRAFTS` (the drafts a step, at most 7), and the silo's `NS_Q35_XMX*` (docs/environment.md). The card `qwen3.8-27b-q4-dspine` (code) is registered by hand, not a default.
+`NS_Q35_DSPINE=DIR|auto` (auto: a `dspine/` folder beside the model), `NS_Q35_DSPINE_Q=q4_k|q5_k|q8_0` (the draft's matrices,
+default q4_k with k / v / o Q8_0), `NS_Q35_DSPINE_TABLES=host|gpu` (default host), `NS_Q35_DSPINE_DUMP=DIR` (debug dump
+for the reference), `NS_Q35_DRAFTS` (the drafts a step, at most 7), and the silo's `NS_Q35_XMX*` (docs/environment.md). The cards `qwen3.8-27b-q4-dspine` and `qwen3.8-27b-q8-dspine` (code) are registered by hand, not defaults.

@@ -434,6 +434,24 @@ pub fn deq4k(b: &[u8], y: &mut [f32]) {
     }
 }
 
+/// A q5_K block (176 bytes) as floats: ggml's dequantize_row_q5_K
+pub fn deq5k(b: &[u8], y: &mut [f32]) {
+    let (d, dmin) = (f16_to_f32(u16::from_le_bytes([b[0], b[1]])), f16_to_f32(u16::from_le_bytes([b[2], b[3]])));
+    let (qh, ql) = (&b[16..48], &b[48..176]);
+    for j in 0..4 {
+        let (s0, m0) = scale_min_k4(2 * j, &b[4..16]);
+        let (s1, m1) = scale_min_k4(2 * j + 1, &b[4..16]);
+        let (u1, u2) = (1u8 << (2 * j), 2u8 << (2 * j));
+        for l in 0..32 {
+            let q = ql[32 * j + l];
+            let h1 = if qh[l] & u1 != 0 { 16 } else { 0 };
+            let h2 = if qh[l] & u2 != 0 { 16 } else { 0 };
+            y[64 * j + l] = d * s0 as f32 * ((q & 0xF) + h1) as f32 - dmin * m0 as f32;
+            y[64 * j + 32 + l] = d * s1 as f32 * ((q >> 4) + h2) as f32 - dmin * m1 as f32;
+        }
+    }
+}
+
 /// What a quantizer reads
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum From {

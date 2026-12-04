@@ -30,8 +30,9 @@
 //!             values exactly
 //! ```
 //!
-//! The weights come as bfloat16: the 2 B parameter layers kept as Q8_0 (made on the host at load, as the EAGLE-4 draft's
-//! are), the bridge's matrices as float32, the vocabulary tables as half. The block is drafted `NS_Q35_DRAFTS` rows at a time
+//! The weights come as bfloat16: the 2 B parameter layers made q4_K on the host at load (k / v / o Q8_0; NS_Q35_DSPINE_Q),
+//! the bridge's matrices as float32, the vocabulary tables as half in host memory (a draft uploads the rows it reads;
+//! NS_Q35_DSPINE_TABLES). The block is drafted `NS_Q35_DRAFTS` rows at a time
 //! (at most 7: a verify pass is at most 8 rows), the one block of 16 the reference drafts cut to what the target
 //! verifies.
 
@@ -267,19 +268,85 @@ fn quant_q8_0(x: &[f32], out: &mut [u8]) {
 
 /// A bfloat16 matrix [rows, cols] with the columns `cols_of` (in that order) as a Q8_0 Mat [rows, cols_of.len()]
 pub(crate) fn q8_columns(st: &SafeTensors, name: &str, cols_of: &[usize], gpu: &Arc<Gpu>) -> Result<Mat> {
-    let t = st.need(name).map_err(|x| e(x.0))?;
-    if t.dtype != "BF16" || t.shape.len() != 2 {
-        return Err(e(format!("{name}: {} {:?}, not a bfloat16 matrix", t.dtype, t.shape)));
+    mat_columns(st, name, cols_of, gpu, GType::Q8_0)
+}
+
+/// NS_Q35_DSPINE_Q: the blocks the draft's layer matrices and fc are made in at load, from the checkpoint's bfloat16 -
+/// q8_0, q5_k or q4_k (ggml's reference quantizers, `nextsycl_gguf::quant`: the same bytes on every machine). The bridge
+/// stays float32, the tables half
+pub fn mat_type() -> Result<GType> {
+    parse_type(std::env::var("NS_Q35_DSPINE_Q").ok().as_deref())
+}
+
+fn parse_type(v: Option<&str>) -> Result<GType> {
+    match v {
+        None | Some("") => Ok(DEFAULT_TYPE),
+        Some("q8_0" | "Q8_0" | "q8") => Ok(GType::Q8_0),
+        Some("q5_k" | "Q5_K" | "q5") => Ok(GType::Q5K),
+        Some("q4_k" | "Q4_K" | "q4") => Ok(GType::Q4K),
+        Some(x) => Err(e(format!("NS_Q35_DSPINE_Q={x}: q8_0, q5_k or q4_k"))),
     }
-    let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
-    if !cols_of.len().is_multiple_of(32) || cols_of.iter().any(|c| *c >= cols) {
-        return Err(e(format!("{name}: columns of a matrix of {cols}")));
+}
+pub const DEFAULT_TYPE: GType = GType::Q4K;
+
+/// NS_Q35_DSPINE_TABLES: where the refinement's vocabulary tables (TG, TSV: 0.76 GB of half) live - `host` (a draft
+/// gathers the rows of its candidates and senders, 0.34 MB, and uploads them) or `gpu`
+pub fn tables_on_host() -> Result<bool> {
+    parse_tables(std::env::var("NS_Q35_DSPINE_TABLES").ok().as_deref())
+}
+
+fn parse_tables(v: Option<&str>) -> Result<bool> {
+    match v {
+        None | Some("") => Ok(DEFAULT_TABLES_ON_HOST),
+        Some("host") => Ok(true),
+        Some("gpu") => Ok(false),
+        Some(x) => Err(e(format!("NS_Q35_DSPINE_TABLES={x}: host or gpu"))),
     }
-    let raw = st.read(t).map_err(|x| e(x.0))?;
-    let rb = cols_of.len() / 32 * 34;
+}
+pub const DEFAULT_TABLES_ON_HOST: bool = true;
+
+/// The blocks a draft matrix is made in for NS_Q35_DSPINE_Q = `ty`: k, v and o stay Q8_0 - they are narrow (1,024 outputs, or
+/// 1,024 inputs for o's four column groups), so at a verify's or a draft's 5..8 rows the silo serves Q8_0 with its small
+/// sub-group-a-row kernel and K-quants with dp4a, which is compute-bound there (all of them q4_k: verify passes ~2 ms slower,
+/// 2026-12-03)
+pub fn tensor_type(name: &str, ty: GType) -> GType {
+    let narrow = ["self_attn.k_proj.", "self_attn.v_proj.", "self_attn.o_proj."].iter().any(|n| name.contains(n));
+    if narrow { GType::Q8_0 } else { ty }
+}
+
+/// The bytes of `n` values (a row) in `ty`'s blocks
+fn row_bytes(ty: GType, n: usize) -> usize {
+    match ty {
+        GType::Q5K => n / 256 * 176,
+        GType::Q4K => n / 256 * 144,
+        _ => n / 32 * 34,
+    }
+}
+
+/// A row of values in `ty`'s blocks into `out`
+fn quant_row(ty: GType, x: &[f32], out: &mut [u8]) {
+    match ty {
+        GType::Q5K => {
+            for (ob, xb) in out.chunks_exact_mut(176).zip(x.chunks_exact(256)) {
+                nextsycl_gguf::quant::q5k_block(xb, ob);
+            }
+        }
+        GType::Q4K => {
+            for (ob, xb) in out.chunks_exact_mut(144).zip(x.chunks_exact(256)) {
+                nextsycl_gguf::quant::q4k_block(xb, ob);
+            }
+        }
+        _ => quant_q8_0(x, out),
+    }
+}
+
+/// The host side of `mat_columns`: a bfloat16 matrix's rows (`raw`, [rows, cols]) with the columns `cols_of` in `ty`'s blocks
+pub(crate) fn quant_columns(raw: &[u8], cols: usize, cols_of: &[usize], ty: GType) -> Vec<u8> {
+    let rows = raw.len() / (cols * 2);
+    let rb = row_bytes(ty, cols_of.len());
     let mut out = vec![0u8; rows * rb];
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
-    let per = rows.div_ceil(threads);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
+    let per = rows.div_ceil(threads).max(1);
     std::thread::scope(|s| {
         for (oc, ic) in out.chunks_mut(per * rb).zip(raw.chunks(per * cols * 2)) {
             s.spawn(move || {
@@ -288,14 +355,55 @@ pub(crate) fn q8_columns(st: &SafeTensors, name: &str, cols_of: &[usize], gpu: &
                     for (v, c) in row.iter_mut().zip(cols_of) {
                         *v = f32::from_bits((u16::from_le_bytes([i[2 * c], i[2 * c + 1]]) as u32) << 16);
                     }
-                    quant_q8_0(&row, o);
+                    quant_row(ty, &row, o);
                 }
             });
         }
     });
+    out
+}
+
+/// A bfloat16 matrix [rows, cols] with the columns `cols_of` (in that order) as a Mat [rows, cols_of.len()] in `ty`'s blocks
+/// (Q8_0, or Q5_K / Q4_K when the columns are whole 256-value blocks)
+pub(crate) fn mat_columns(st: &SafeTensors, name: &str, cols_of: &[usize], gpu: &Arc<Gpu>, ty: GType) -> Result<Mat> {
+    let t = st.need(name).map_err(|x| e(x.0))?;
+    if t.dtype != "BF16" || t.shape.len() != 2 {
+        return Err(e(format!("{name}: {} {:?}, not a bfloat16 matrix", t.dtype, t.shape)));
+    }
+    let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
+    let block = if ty == GType::Q8_0 { 32 } else { 256 };
+    if !matches!(ty, GType::Q8_0 | GType::Q5K | GType::Q4K) || !cols_of.len().is_multiple_of(block) || cols_of.iter().any(|c| *c >= cols) {
+        return Err(e(format!("{name}: {} columns of a matrix of {cols} as {}", cols_of.len(), ty.name())));
+    }
+    let raw = st.read(t).map_err(|x| e(x.0))?;
+    let out = quant_columns(&raw, cols, cols_of, ty);
     let buf = DevBuf::new(gpu, out.len())?;
     buf.write(0, &out)?;
-    Ok(Mat { buf, ty: GType::Q8_0, rows, cols: cols_of.len() })
+    Ok(Mat { buf, ty, rows, cols: cols_of.len() })
+}
+
+/// The refinement's vocabulary tables, half: TG [vocab][rank], TSV [vocab][2 rank] - on the GPU, or in host memory with a
+/// draft gathering the rows it reads (`gather_rows`)
+pub enum Tables {
+    Gpu { tg: DevBuf, tsv: DevBuf },
+    Host { tg: Vec<u8>, tsv: Vec<u8> },
+}
+
+/// The host tables' rows one draft reads: TG's rows of the candidates `cand` (in order), TSV's rows of the same and then the
+/// anchor's. Given the identity as its candidates and `cand.len()` as its anchor, the pick kernel reads from them exactly
+/// what it reads from the whole tables (row r's senders are row r - 1's candidates, row 0's the anchor)
+pub fn gather_rows(tg: &[u8], tsv: &[u8], rank: usize, cand: &[i32], anchor: u32) -> (Vec<u8>, Vec<u8>) {
+    let (gb, sb) = (rank * 2, rank * 4);
+    let mut g = Vec::with_capacity(cand.len() * gb);
+    let mut s = Vec::with_capacity((cand.len() + 1) * sb);
+    for &c in cand {
+        let c = c.max(0) as usize;
+        g.extend_from_slice(&tg[c * gb..(c + 1) * gb]);
+        s.extend_from_slice(&tsv[c * sb..(c + 1) * sb]);
+    }
+    let a = anchor as usize;
+    s.extend_from_slice(&tsv[a * sb..(a + 1) * sb]);
+    (g, s)
 }
 
 /// One decoder layer's weights
@@ -329,8 +437,7 @@ pub struct Dspine {
     pub gate_bias: DevBuf,
     pub write: Vec<Mat>,
     /// the vocabulary tables (half): TG [vocab][rank], TSV [vocab][2 rank]
-    pub tg: DevBuf,
-    pub tsv: DevBuf,
+    pub tables: Tables,
     /// the anchor's code row [code] float32 (written each draft)
     pub anchor_code: DevBuf,
     pub bytes: u64,
@@ -340,11 +447,13 @@ pub struct Dspine {
 pub fn weight_bytes(dir: &Path) -> Result<u64> {
     let cfg = Cfg::parse(&std::fs::read(dir.join("config.json")).map_err(|x| e(format!("{}: {x}", dir.display())))?)?;
     let st = SafeTensors::open(&dir.join("model.safetensors")).map_err(|x| e(x.0))?;
-    let q8: u64 = st.tensors.iter().filter(|t| !t.name.starts_with("selected_prefix_bridge") && t.shape.len() == 2).map(|t| t.elements() / 32 * 34).sum();
+    let ty = mat_type()?;
+    let q8: u64 = st.tensors.iter().filter(|t| !t.name.starts_with("selected_prefix_bridge") && t.shape.len() == 2)
+        .map(|t| row_bytes(tensor_type(&t.name, ty), t.elements() as usize) as u64).sum();
     let vecs: u64 = st.tensors.iter().filter(|t| !t.name.starts_with("selected_prefix_bridge") && t.shape.len() == 1).map(|t| t.elements() * 4).sum();
     let (h, c, r, l) = (cfg.hidden as u64, cfg.code as u64, cfg.rank as u64, cfg.layers as u64);
     let bridge = 4 * (l * c * h + 3 * r * c + r + l * h * r);
-    let tables = 2 * cfg.vocab as u64 * (3 * r);
+    let tables = if tables_on_host()? { 0 } else { 2 * cfg.vocab as u64 * (3 * r) };
     Ok(q8 + vecs + bridge + tables + 4 * c + (16 << 20))
 }
 
@@ -367,8 +476,9 @@ impl Dspine {
             Ok(b)
         };
         let all = |n: usize, off: usize| -> Vec<usize> { (off..off + n).collect() };
+        let ty = mat_type()?;
         let q8 = |name: &str, cols: &[usize], bytes: &mut u64| -> Result<Mat> {
-            let m = q8_columns(&st, name, cols, gpu)?;
+            let m = mat_columns(&st, name, cols, gpu, tensor_type(name, ty))?;
             *bytes += m.buf.len as u64;
             Ok(m)
         };
@@ -404,7 +514,7 @@ impl Dspine {
                 up: q8(&format!("{p}mlp.up_proj.weight"), &all(h, 0), &mut bytes)?,
                 down: q8(&format!("{p}mlp.down_proj.weight"), &all(cfg.n_ff, 0), &mut bytes)?,
             });
-            log(format!("dspine: layer {} of {} ({:.2} GiB)", l + 1, cfg.layers, bytes as f64 / (1u64 << 30) as f64));
+            log(format!("dspine: layer {} of {} ({:.2} GiB, {})", l + 1, cfg.layers, bytes as f64 / (1u64 << 30) as f64, ty.name()));
         }
         debug_assert_eq!((qd, kd), (4096, 1024));
         // the bridge, float32
@@ -455,15 +565,20 @@ impl Dspine {
             write.push(f32mat(&wall[l * h * r..(l + 1) * h * r], h, r, &mut bytes)?);
         }
         // the vocabulary tables
-        let (tg, tsv) = (DevBuf::new(gpu, cfg.vocab * r * 2)?, DevBuf::new(gpu, cfg.vocab * 2 * r * 2)?);
-        bytes += (tg.len + tsv.len) as u64;
+        let mut tables = if tables_on_host()? {
+            Tables::Host { tg: vec![0u8; cfg.vocab * r * 2], tsv: vec![0u8; cfg.vocab * 2 * r * 2] }
+        } else {
+            let (tg, tsv) = (DevBuf::new(gpu, cfg.vocab * r * 2)?, DevBuf::new(gpu, cfg.vocab * 2 * r * 2)?);
+            bytes += (tg.len + tsv.len) as u64;
+            Tables::Gpu { tg, tsv }
+        };
         let norm_w = st.f32("norm.weight").map_err(|x| e(x.0))?;
-        build_tables(&st, &cfg, gpu, head, &norm_w, &wall[(cfg.layers - 1) * h * r..], &packed[r * c..], &tg, &tsv, log)?;
+        build_tables(&st, &cfg, gpu, head, &norm_w, &wall[(cfg.layers - 1) * h * r..], &packed[r * c..], &mut tables, log)?;
         drop(wall);
         let anchor_code = DevBuf::f32(gpu, c)?;
         gpu.sync()?;
         Ok(Dspine { st, fc: [fcs.remove(0), fcs.remove(0), fcs.remove(0), fcs.remove(0), fcs.remove(0)], hidden_norm, norm, layers: ls, read, packed: packed_mat, gate_bias,
-                    write, tg, tsv, anchor_code, bytes, cfg })
+                    write, tables, anchor_code, bytes, cfg })
     }
 
     /// sqrt(C) x the codebook row of `token` (the anchor's code), float32
@@ -483,7 +598,7 @@ impl Dspine {
 /// TG [vocab][rank] and TSV [vocab][2 rank] in half: the target's head rows (as the engine holds them: `head`, its blocks) and
 /// the checkpoint's codebook through the refinement's two matrices, a chunk of the vocabulary at a time on the GPU
 #[allow(clippy::too_many_arguments)]
-fn build_tables(st: &SafeTensors, cfg: &Cfg, gpu: &Arc<Gpu>, head: &Mat, norm_w: &[f32], write_last: &[f32], pv: &[f32], tg: &DevBuf, tsv: &DevBuf,
+fn build_tables(st: &SafeTensors, cfg: &Cfg, gpu: &Arc<Gpu>, head: &Mat, norm_w: &[f32], write_last: &[f32], pv: &[f32], tables: &mut Tables,
                 log: &mut dyn FnMut(String)) -> Result<()> {
     let k = ffi::api()?;
     let silo = ffi::silo()?;
@@ -507,6 +622,8 @@ fn build_tables(st: &SafeTensors, cfg: &Cfg, gpu: &Arc<Gpu>, head: &Mat, norm_w:
     let x_head = DevBuf::new(gpu, CH * h * 2)?;
     let x_code = DevBuf::new(gpu, CH * c * 2)?;
     let y = DevBuf::f32(gpu, CH * 2 * r)?;
+    // a chunk's rows in half, then into the tables (on the GPU, or read back into host memory)
+    let yh = DevBuf::new(gpu, CH * 2 * r * 2)?;
     let cb = st.need("selected_prefix_bridge.codebook").map_err(|x| e(x.0))?;
     if cb.shape != [v as u64, c as u64] {
         return Err(e(format!("dspine: a codebook of {:?}", cb.shape)));
@@ -536,7 +653,11 @@ fn build_tables(st: &SafeTensors, cfg: &Cfg, gpu: &Arc<Gpu>, head: &Mat, norm_w:
                 y.read(0, &mut b)?;
                 stats.0 = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs()).fold(0f32, f32::max);
             }
-            ffi::check((k.to_f16)(raw, y.fp(), (tg.ptr() as *mut u8).add(v0 * r * 2).cast(), (n * r) as i64), "dspine tables: TG to half")?;
+            ffi::check((k.to_f16)(raw, y.fp(), yh.ptr().cast(), (n * r) as i64), "dspine tables: TG to half")?;
+        }
+        match tables {
+            Tables::Gpu { tg, .. } => tg.copy_within(v0 * r * 2, &yh, 0, n * r * 2)?,
+            Tables::Host { tg, .. } => yh.read(0, &mut tg[v0 * r * 2..(v0 + n) * r * 2])?,
         }
         // the codebook's rows, scaled by sqrt(C), as half
         st.read_into(cb, (v0 * c * 2) as u64, &mut raw_cb[..n * c * 2]).map_err(|x| e(x.0))?;
@@ -551,7 +672,11 @@ fn build_tables(st: &SafeTensors, cfg: &Cfg, gpu: &Arc<Gpu>, head: &Mat, norm_w:
                 y.read(0, &mut b)?;
                 stats.1 = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs()).fold(0f32, f32::max);
             }
-            ffi::check((k.to_f16)(raw, y.fp(), (tsv.ptr() as *mut u8).add(v0 * 2 * r * 2).cast(), (n * 2 * r) as i64), "dspine tables: TSV to half")?;
+            ffi::check((k.to_f16)(raw, y.fp(), yh.ptr().cast(), (n * 2 * r) as i64), "dspine tables: TSV to half")?;
+        }
+        match tables {
+            Tables::Gpu { tsv, .. } => tsv.copy_within(v0 * 2 * r * 2, &yh, 0, n * 2 * r * 2)?,
+            Tables::Host { tsv, .. } => yh.read(0, &mut tsv[v0 * 2 * r * 2..(v0 + n) * 2 * r * 2])?,
         }
         gpu.sync()?;
         v0 += n;
@@ -708,6 +833,95 @@ mod tests {
             let d = nextsycl_gguf::safetensors::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
             for (q, v) in b[2..].iter().zip(xb) {
                 assert!((*q as i8 as f32 * d - v).abs() <= d * 0.6, "{v}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_matrices_stay_q8_0() {
+        assert_eq!(tensor_type("layers.0.self_attn.k_proj.weight", GType::Q4K), GType::Q8_0);
+        assert_eq!(tensor_type("layers.3.self_attn.v_proj.weight", GType::Q5K), GType::Q8_0);
+        assert_eq!(tensor_type("layers.4.self_attn.o_proj.weight", GType::Q4K), GType::Q8_0);
+        assert_eq!(tensor_type("layers.4.self_attn.q_proj.weight", GType::Q4K), GType::Q4K);
+        assert_eq!(tensor_type("layers.1.mlp.down_proj.weight", GType::Q4K), GType::Q4K);
+        assert_eq!(tensor_type("fc.weight", GType::Q4K), GType::Q4K);
+    }
+
+    #[test]
+    fn settings_parse() {
+        assert_eq!(parse_type(None).unwrap(), DEFAULT_TYPE);
+        assert_eq!(parse_type(Some("q4_k")).unwrap(), GType::Q4K);
+        assert_eq!(parse_type(Some("q5_k")).unwrap(), GType::Q5K);
+        assert_eq!(parse_type(Some("q8_0")).unwrap(), GType::Q8_0);
+        assert!(parse_type(Some("q3_k")).is_err());
+        assert_eq!(parse_tables(None).unwrap(), DEFAULT_TABLES_ON_HOST);
+        assert!(parse_tables(Some("host")).unwrap());
+        assert!(!parse_tables(Some("gpu")).unwrap());
+        assert!(parse_tables(Some("disk")).is_err());
+    }
+
+    /// bfloat16 bytes of `v`
+    fn to_bf16(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn k_quant_columns_round_trip() {
+        // a 3 x 768 matrix, columns 256..768 (two blocks) gathered as q4_K / q5_K / Q8_0: each row back within its blocks' steps,
+        // the same bytes on a second run (deterministic: a card's make step and every machine agree)
+        let (rows, cols) = (3usize, 768usize);
+        let x: Vec<f32> = (0..rows * cols).map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * (1.0 + (i / cols) as f32)).collect();
+        let raw = to_bf16(&x);
+        let want: Vec<f32> = bf16(&raw);
+        let cols_of: Vec<usize> = (256..768).collect();
+        for (ty, tol) in [(GType::Q4K, 0.08f32), (GType::Q5K, 0.04), (GType::Q8_0, 0.01)] {
+            let q = quant_columns(&raw, cols, &cols_of, ty);
+            assert_eq!(q.len(), rows * row_bytes(ty, cols_of.len()));
+            assert_eq!(q, quant_columns(&raw, cols, &cols_of, ty));
+            let rb = row_bytes(ty, cols_of.len());
+            for r in 0..rows {
+                let amax = (0..cols).map(|c| want[r * cols + c].abs()).fold(0f32, f32::max);
+                let mut back = vec![0f32; cols_of.len()];
+                for (b, chunk) in back.chunks_mut(256).enumerate() {
+                    let mut y = [0f32; 256];
+                    let bb = rb / (cols_of.len() / 256);
+                    let blk = &q[r * rb + b * bb..r * rb + (b + 1) * bb];
+                    match ty {
+                        GType::Q4K => nextsycl_gguf::quant::deq4k(blk, &mut y),
+                        GType::Q5K => nextsycl_gguf::quant::deq5k(blk, &mut y),
+                        _ => nextsycl_gguf::quant::dequant_block(nextsycl_gguf::quant::From::Q8_0, blk, &mut y),
+                    }
+                    chunk.copy_from_slice(&y);
+                }
+                for (j, c) in cols_of.iter().enumerate() {
+                    assert!((back[j] - want[r * cols + c]).abs() <= tol * amax, "{} row {r} col {c}: {} vs {}", ty.name(), back[j], want[r * cols + c]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gathered_rows_are_what_the_pick_reads() {
+        // tables of 50 tokens, rank 4; 3 rows of 4 candidates: the pick with the identity as candidates and n K as the anchor reads
+        // from the gathered rows exactly the rows it reads from the whole tables
+        let (v, rk, n, k) = (50usize, 4usize, 3usize, 4usize);
+        let tg: Vec<u8> = (0..v * rk * 2).map(|i| (i % 251) as u8).collect();
+        let tsv: Vec<u8> = (0..v * rk * 4).map(|i| (i % 241) as u8).collect();
+        let cand: Vec<i32> = vec![3, 17, 49, 0, 8, 8, 21, 33, 1, 2, 44, 5];
+        let anchor = 29u32;
+        let (g, sv) = gather_rows(&tg, &tsv, rk, &cand, anchor);
+        let (gb, sb) = (rk * 2, rk * 4);
+        let ident: Vec<i32> = (0..(n * k) as i32).collect();
+        for r in 0..n {
+            for kk in 0..k {
+                // the sender row (dsp.pick: the anchor for row 0, else cand[(r - 1) K + k])
+                let (full, small) = if r == 0 { (anchor as usize, n * k) } else { (cand[(r - 1) * k + kk] as usize, ident[(r - 1) * k + kk] as usize) };
+                assert_eq!(&tsv[full * sb..(full + 1) * sb], &sv[small * sb..(small + 1) * sb]);
+                // the candidates' TG rows (cand[r K + k2])
+                for k2 in 0..k {
+                    let (full, small) = (cand[r * k + k2] as usize, ident[r * k + k2] as usize);
+                    assert_eq!(&tg[full * gb..(full + 1) * gb], &g[small * gb..(small + 1) * gb]);
+                }
             }
         }
     }

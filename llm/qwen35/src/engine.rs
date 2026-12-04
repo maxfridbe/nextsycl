@@ -481,6 +481,8 @@ pub struct Qwen35<'g> {
     skip: std::sync::atomic::AtomicBool,
     /// graphs failed to record here: off for the process
     graphs_off: std::sync::atomic::AtomicBool,
+    /// the DSpine draft's passes: seconds (wall) and count (`profile_lines`)
+    ds_time: Mutex<(f64, u64)>,
     /// NS_Q35_PROFILE=1: every kernel timed on the device, with its bytes and arithmetic (probe.rs)
     probe: Option<Probe>,
     /// an adapter's LoRAs on the layers' projections (`set_lora`: a text encoder's), a layer each; empty: none
@@ -601,6 +603,24 @@ fn arena_bytes(g: &Geometry, chunk: usize) -> usize {
 /// Room kept for a session when the chunk is chosen (a 32K context's cache on the 27B is 2 GiB)
 const SESSION_ROOM: u64 = 5 << 29;
 
+/// What the sessions of `kv` (tokens in all, sessions) take on one GPU beside a DSpine draft `d`:
+/// the full-attention layers' caches for every token, each session's DeltaNet states and its draft ring (`Ring` of the
+/// whole context for each session: no session is longer than all of them). At least two sessions: `llm serve` passes its
+/// sessions' tokens in all with a count of 1 (2026-12-03: the Q8_0 card's plan counted one, and its 8K second session was
+/// then 0.16 GiB short)
+fn dspine_session_bytes(g: &Geometry, kv: (usize, usize), ty: KvTy, d: &crate::dspine::Cfg) -> u64 {
+    let n = kv.1.max(2);
+    let full = (0..g.layers).filter(|l| g.full(*l)).count();
+    let lin = g.layers - full;
+    let ring = 2 * d.layers * d.kv_heads * crate::dspine::Ring::new(d.window, kv.0).slots * d.head_dim * 2;
+    (full * 2 * g.heads_kv * kv.0 * ty.row(g.head) + n * (lin * (g.v_heads * g.state * g.state + (g.conv - 1) * g.conv_dim()) * 4 + ring)) as u64
+}
+
+/// The largest prompt chunk of `tries` (largest first) whose load needs (`need`) fit `free`, or None: the draft does not fit
+fn dspine_plan(tries: &[usize], need: impl Fn(usize) -> u64, free: u64) -> Option<usize> {
+    tries.iter().copied().find(|c| need(*c) <= free)
+}
+
 /// The EAGLE-4 draft's rows a step behind a prompt pass (its work memory bounded by them), and the largest SwiGLU the
 /// work memory is planned for
 const EAGLE_ROWS: usize = 256;
@@ -678,7 +698,7 @@ impl<'g> Qwen35<'g> {
         // the draft block: its file's tensors but its token embedding (rows read from the file), its snapshots
         let drafts = if draft { draft_count() } else { 0 };
         // the DSpine draft (one GPU): in MTP's place (and EAGLE's)
-        let dsp_dir = match (drafts > 0 && loop_set.is_none() && cal_mtp.is_none()).then(|| f.paths.first().and_then(|p| crate::dspine::path(p))).flatten() {
+        let mut dsp_dir = match (drafts > 0 && loop_set.is_none() && cal_mtp.is_none()).then(|| f.paths.first().and_then(|p| crate::dspine::path(p))).flatten() {
             Some(d) if gpus.len() > 1 => {
                 log(format!("qwen35: the DSpine draft {} runs on one GPU: MTP instead", d.display()));
                 None
@@ -725,7 +745,7 @@ impl<'g> Qwen35<'g> {
         };
         let mtp_w = mfile.as_ref().map_or(0, |m| m.tensors.iter().filter(|t| t.name != "token_embd.weight").map(|t| t.bytes).sum::<u64>())
             + eagle_dir.as_ref().map_or(0, |d| d.1) + dsp_dir.as_ref().map_or(0, |d| d.1) + cal_w;
-        let mtp_bytes = mtp_w + if mfile.is_some() || eagle_dir.is_some() || dsp_dir.is_some() || cal_mtp.is_some() { snap_bytes as u64 } else { 0 };
+        let mut mtp_bytes = mtp_w + if mfile.is_some() || eagle_dir.is_some() || dsp_dir.is_some() || cal_mtp.is_some() { snap_bytes as u64 } else { 0 };
         let margin: u64 = 1536 << 20;
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         // the draft block's pass behind a chunk's: its inputs and outputs beside the main pass's
@@ -747,17 +767,39 @@ impl<'g> Qwen35<'g> {
         // EAGLE: the pass's three aux states, its rows' work (EAGLE_ROWS at a time)
         let has_eagle = eagle_dir.is_some();
         // DSpine: the pass's five aux states, its context rows' work (DSP_ROWS at a time)
-        let has_dspine = dsp_dir.is_some();
-        let arena_of = |c: usize| arena_bytes(&g, c) + if has_mtp { c * 8 * g.n_embd * 4 } else { 0 }
+        let mut has_dspine = dsp_dir.is_some();
+        let arena_of = |c: usize, has_dspine: bool| arena_bytes(&g, c) + if has_mtp { c * 8 * g.n_embd * 4 } else { 0 }
             + if looping { c * 7 * g.n_embd * 4 + (16 << 20) } else { 0 }
             + if has_dspine { (5 * c * g.n_embd + DSP_ROWS.min(c) * 12 * g.n_embd) * 4 + (64 << 20) } else { 0 }
             + if has_eagle { (3 * c * g.n_embd + EAGLE_ROWS.min(c) * (18 * g.n_embd + 2 * EAGLE_FF)) * 4 + (64 << 20) } else { 0 };
         let (chunk, bounds) = if gpus.len() == 1 {
+            // DSpine (dspine_plan): the prompt chunk traded down for the sessions the context reserves beside the draft
+            // (its ring a session among them) before the draft is dropped; the spare is never cut
+            let mut planned = None;
+            if let Some((d, db)) = dsp_dir.as_ref().filter(|_| kv.0 > 0) {
+                let sess = dspine_session_bytes(&g, kv, kv_fill, &crate::dspine::Cfg::parse(&std::fs::read(d.join("config.json")).map_err(|x| e(x.to_string()))?)?);
+                let base = weights + mtp_bytes + loop_w + w16_bytes as u64 + margin + sess;
+                let tries: Vec<usize> = chunk_setting().map_or_else(|| vec![2048, 1024, 512], |c| vec![c]);
+                match dspine_plan(&tries, |c| base + arena_of(c, true) as u64, free[0]) {
+                    Some(c) => {
+                        log(format!("qwen35: DSpine plan: prompt chunks of {c}; {:.2} GiB of draft, {:.2} GiB for the sessions ({} tokens in {}), {:.1} GiB kept spare, {:.2} GiB free",
+                                    gib(*db), gib(sess), kv.0, kv.1.max(2), gib(margin), gib(free[0])));
+                        planned = Some(c);
+                    }
+                    None => {
+                        log(format!("qwen35: the DSpine draft does not fit beside {} tokens of sessions even with prompt chunks of {} ({:.2} GiB of draft, {:.2} GiB of sessions, {:.2} GiB free): no drafts",
+                                    kv.0, tries[tries.len() - 1], gib(*db), gib(sess), gib(free[0])));
+                        mtp_bytes -= *db + snap_bytes as u64;
+                        dsp_dir = None;
+                        has_dspine = false;
+                    }
+                }
+            }
             let fixed = weights + mtp_bytes + loop_w + w16_bytes as u64 + margin;
-            let chunk = chunk_setting().unwrap_or_else(|| {
+            let chunk = planned.or_else(chunk_setting).unwrap_or_else(|| {
                 [2048, 1024].into_iter().find(|c| fixed + arena_bytes(&g, *c) as u64 + SESSION_ROOM <= free[0]).unwrap_or(512)
             });
-            let need = fixed + arena_of(chunk) as u64;
+            let need = fixed + arena_of(chunk, has_dspine) as u64;
             if need > free[0] {
                 return Err(e(format!("{} needs about {:.1} GiB on {} ({:.1} GiB of weights); {:.1} GiB are free", f.architecture(), gib(need),
                                      gpus[0].name, gib(weights), gib(free[0]))));
@@ -787,7 +829,7 @@ impl<'g> Qwen35<'g> {
                 // last's less the head and the draft block (its weights, its cache)
                 let room: Vec<i64> = (0..n).map(|i| {
                     // (and 512 MiB the plan does not see: the allocator's rounding, small buffers)
-                    let mut over = margin + (512 << 20) + w16_bytes as u64 + arena_of(c) as u64;
+                    let mut over = margin + (512 << 20) + w16_bytes as u64 + arena_of(c, has_dspine) as u64;
                     if i + 1 == n {
                         over += head_w + if mtp_on { mtp_w + (2 * g.heads_kv * ctx * kv_fill.row(g.head)) as u64 } else { 0 };
                     }
@@ -1021,7 +1063,7 @@ impl<'g> Qwen35<'g> {
             if let Some(v) = dsilo.and_then(|s| s.variant.as_ref()) {
                 log(format!("qwen35: {}: the silo's variant {v}", gpu.name));
             }
-            devs.push(Dev { gpu: gpu.clone(), w16: DevBuf::new(gpu, w16_bytes)?, arena: Arena::new(gpu, arena_of(chunk))?, lb, le, silo: dsilo });
+            devs.push(Dev { gpu: gpu.clone(), w16: DevBuf::new(gpu, w16_bytes)?, arena: Arena::new(gpu, arena_of(chunk, has_dspine))?, lb, le, silo: dsilo });
         }
         let load_s = t0.elapsed().as_secs_f64();
         let wh = devs.iter().map(|d| if d.lb == 0 && d.le == g.layers { d.gpu.name.clone() } else { format!("{} (layers {}-{})", d.gpu.name, d.lb, d.le - 1) })
@@ -1057,7 +1099,7 @@ impl<'g> Qwen35<'g> {
             None => None,
         };
         Ok(Qwen35 { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(Vec::new()), k, layers, output_norm, output, embd, chunk,
-                    work: Mutex::new(()), mtp, eagle, dspine, lp, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, second: None, of: Vec::new(), loops: snap_loops }), vh, next_id: 0.into(), vision, capture: Mutex::new(None), kv_rot: kv_rot() && kv_tys.iter().any(|t| *t != KvTy::F16), kv_tys, graphs: Mutex::new(Graphs::default()), skip: false.into(), graphs_off: false.into(),
+                    work: Mutex::new(()), mtp, eagle, dspine, lp, drafts, snaps: Mutex::new(Snaps { layers: snap_layers, second: None, of: Vec::new(), loops: snap_loops }), vh, next_id: 0.into(), vision, capture: Mutex::new(None), kv_rot: kv_rot() && kv_tys.iter().any(|t| *t != KvTy::F16), kv_tys, graphs: Mutex::new(Graphs::default()), skip: false.into(), graphs_off: false.into(), ds_time: Mutex::new((0.0, 0)),
                     probe,
                     adapter: std::sync::RwLock::new(Vec::new()), encoder,
                     load_s, load_bytes: loaded })
@@ -1088,9 +1130,16 @@ impl<'g> Qwen35<'g> {
         }
     }
 
-    /// The probe's tables (`report`)
+    /// The probe's tables (`report`); with the DSpine draft its passes' wall time
     pub fn profile_lines(&self) -> Vec<String> {
-        self.probe.as_ref().map_or_else(Vec::new, |p| p.lines())
+        let mut out = Vec::new();
+        if let Some(ds) = &self.dspine {
+            let (s, n) = *self.ds_time.lock().unwrap();
+            out.push(format!("[drafter: {n} passes, {:.2} ms a pass (wall); layers {}, tables {}]", s * 1000.0 / n.max(1) as f64, ds.layers[0].q.ty.name(),
+                             if matches!(ds.tables, crate::dspine::Tables::Host { .. }) { "host" } else { "gpu" }));
+        }
+        out.extend(self.probe.as_ref().map_or_else(Vec::new, |p| p.lines()));
+        out
     }
 
     pub fn load_seconds(&self) -> f64 {
@@ -2714,12 +2763,26 @@ impl<'g> Qwen35<'g> {
         self.head_rows_f16(&cand, &rows16)?;
         let base = self.arena().f32(n * topk)?;
         let idx = self.arena().bytes(n * topk * 4)?;
-        // SAFETY: raw / rms / packed rows 1.. (the anchor's row has no refinement); candidates [n][topk] int32; the tables as built.
+        // the tables the pick reads: the whole ones on the GPU, or (host tables) the rows of these candidates and the anchor,
+        // gathered and uploaded, with the identity as the candidates and the anchor after them (dspine::gather_rows)
+        let (pick_ids, pick_anchor, tsv, tg, _own) = match &ds.tables {
+            crate::dspine::Tables::Gpu { tg, tsv } => (ids.ptr() as *const i32, tail as i32, tsv.ptr(), tg.ptr(), None),
+            crate::dspine::Tables::Host { tg, tsv } => {
+                let (g, sv) = crate::dspine::gather_rows(tg, tsv, rk, &cand, tail);
+                let (gb, sb, ib) = (self.arena().bytes(g.len())?, self.arena().bytes(sv.len())?, self.arena().bytes(n * topk * 4)?);
+                gb.write_async(0, &g)?;
+                sb.write_async(0, &sv)?;
+                ib.write_async(0, &(0..(n * topk) as i32).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                (ib.ptr() as *const i32, (n * topk) as i32, sb.ptr(), gb.ptr(), Some((gb, sb, ib)))
+            }
+        };
+        // SAFETY: raw / rms / packed rows 1.. (the anchor's row has no refinement); candidates [n][topk] int32; the tables as built
+        // (or their gathered rows, indexed as the identity).
         unsafe {
             self.op("dspine base", none, n * topk * ne * 2, 2 * n * topk * ne,
                     || (dsp.base)(self.raw(), r.fp().add(ne), ds.norm.fp(), rows16.ptr(), base.fp(), n as i64, topk as i64, ne as i64))?;
             self.op("dspine pick", none, n * topk * topk * rk * 2, 2 * n * topk * topk * rk,
-                    || (dsp.pick)(self.raw(), base.fp(), rmsb.fp().add(1), packed.fp().add(3 * rk), (3 * rk) as i64, ids.ptr() as *const i32, tail as i32, ds.tsv.ptr(), ds.tg.ptr(),
+                    || (dsp.pick)(self.raw(), base.fp(), rmsb.fp().add(1), packed.fp().add(3 * rk), (3 * rk) as i64, pick_ids, pick_anchor, tsv, tg,
                                   ds.gate_bias.fp(), idx.ptr() as *mut i32, n as i64, topk as i64, rk as i64))?;
         }
         let mut b = vec![0u8; n * topk * 4];
@@ -2802,7 +2865,12 @@ impl<'g> Qwen35<'g> {
             return self.eagle_draft(ea, s, ms, tail);
         }
         if let Some(ds) = &self.dspine {
-            return self.dspine_draft(ds, s, ms, tail);
+            let t0 = Instant::now();
+            let out = self.dspine_draft(ds, s, ms, tail);
+            let mut dt = self.ds_time.lock().unwrap();
+            dt.0 += t0.elapsed().as_secs_f64();
+            dt.1 += 1;
+            return out;
         }
         let k = self.drafts.min(s.max_ctx.saturating_sub(s.pos + 1));
         let mut out = Vec::with_capacity(k);
@@ -3655,4 +3723,50 @@ fn load_mtp_cal(p: &std::path::Path, g: &Geometry, gpu: &Arc<Gpu>, _k: &ffi::Api
     // NS_Q35_MTP_INPUT=normed (a check): the hidden state after the output norm, as the GGUF MTP reads it
     let prenorm = std::env::var("NS_Q35_MTP_INPUT").map_or(true, |v| v != "normed");
     Ok(Mtp { eh_e, eh_h, enorm, hnorm, head_norm, attn_norm, post_norm, attn, gate, up, down, output: None, src: None, prenorm, chain_own })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Qwen3.8-27B's shape (64 layers, every fourth full attention, 4 key heads of 256; DeltaNet 16 / 48 heads of 128)
+    fn q27() -> Geometry {
+        Geometry { layers: 64, n_embd: 5120, n_ff: 17408, heads: 24, heads_kv: 4, head: 256, n_rot: 64, theta: 1e7, eps: 1e-6, conv: 4, state: 128,
+                   k_heads: 16, v_heads: 48, inner: 6144, interval: 4, vocab: 248320, ctx: 262144, sections: (11, 11, 10) }
+    }
+
+    fn dsp() -> crate::dspine::Cfg {
+        crate::dspine::Cfg { hidden: 5120, layers: 5, heads: 32, kv_heads: 8, head_dim: 128, n_ff: 17408, theta: 1e7, eps: 1e-6, window: 8192, mask_id: 248070,
+                             target_layers: vec![1, 16, 31, 46, 61], code: 1024, rank: 512, bridge_eps: 1e-6, topk: 16, block: 16, vocab: 248320 }
+    }
+
+    #[test]
+    fn dspine_plan_trades_the_chunk_before_the_draft() {
+        // a need that grows a quarter GiB with each doubling of the chunk, against what is free
+        let gib = 1u64 << 30;
+        let need = |c: usize| 28 * gib + (c as u64 / 512) * gib / 4;
+        let tries = [2048, 1024, 512];
+        assert_eq!(dspine_plan(&tries, need, 30 * gib), Some(2048));
+        assert_eq!(dspine_plan(&tries, need, 28 * gib + gib / 2), Some(1024));
+        assert_eq!(dspine_plan(&tries, need, 28 * gib + gib / 4), Some(512));
+        assert_eq!(dspine_plan(&tries, need, 28 * gib), None);
+        // NS_Q35_CHUNK: that one chunk or none
+        assert_eq!(dspine_plan(&[1024], need, 28 * gib + gib / 4), None);
+    }
+
+    #[test]
+    fn dspine_sessions_count_every_cache() {
+        let g = q27();
+        let d = dsp();
+        // 32K + 8K in q8_0: 16 full layers x 2 x 4 heads x 40,960 tokens x 272 bytes, then per session 48 DeltaNet states and a ring of
+        // 2 x 8,200 slots (mirrored: the context passes the window) x 5 layers x 8 heads x 128 x 2 bytes, k and v
+        let full = 16 * 2 * 4 * 40960 * KvTy::Q8.row(256);
+        let lin = 48 * (48 * 128 * 128 + 3 * g.conv_dim()) * 4;
+        let ring = 2 * 5 * 8 * 16400 * 128 * 2;
+        assert_eq!(dspine_session_bytes(&g, (40960, 2), KvTy::Q8, &d), (full + 2 * (lin + ring)) as u64);
+        // a short context: the ring is the whole context, flat; the server's count of 1 is taken as two sessions
+        let ring = 2 * 5 * 8 * 4096 * 128 * 2;
+        assert_eq!(dspine_session_bytes(&g, (4096, 1), KvTy::F16, &d), (16 * 2 * 4 * 4096 * 512 + 2 * (lin + ring)) as u64);
+        assert_eq!(dspine_session_bytes(&g, (4096, 3), KvTy::F16, &d), (16 * 2 * 4 * 4096 * 512 + 3 * (lin + ring)) as u64);
+    }
 }

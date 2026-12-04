@@ -117,10 +117,11 @@ tg against no drafter went from -10% to -4.5% on free prose and +9-20% on code, 
 
 | Trick | mm31 | q35 (DSpine) | Where |
 |---|:-:|:-:|---|
-| The drafter requantized smaller on the machine (decode-only matrices q4_K, the ones read as half q5_K): 2.09 -> 1.19 GB | ✓ | | `nextsycl llm requant-draft --type q4_k`; card `local.draft.make` (pull/refresh make it) |
-| Its caches fed lazily: decode passes' features wait for the next drafter pass (or 64 rows) and go in as one batch | ✓ | | `NS_MM31_DRAFT_LAZY` |
+| The drafter requantized smaller on the machine (decode-only matrices q4_K, the ones read as half q5_K): 2.09 -> 1.19 GB | ✓ | ✓ (q4_K at load from its bfloat16, k / v / o Q8_0: 1.71 -> 0.98 GiB) | `nextsycl llm requant-draft --type q4_k`; card `local.draft.make` (pull/refresh make it); q35 `NS_Q35_DSPINE_Q` |
+| Its caches fed lazily: decode passes' features wait for the next drafter pass (or 64 rows) and go in as one batch | ✓ | - (drafts after every step: nothing waits) | `NS_MM31_DRAFT_LAZY` |
 | Its caches a ring of its attention window, not the whole context | ✓ | ✓ | `NS_MM31_DRAFT_RING`; `dspine::Ring` |
-| Its working buffer in memory the target frees during decode (the prompt arena): reserve 700 -> 128 MiB | ✓ | | `NS_MM31_DRAFT_SCRATCH_MIB` |
+| Its working buffer in memory the target frees during decode (the prompt arena): reserve 700 -> 128 MiB | ✓ | ✓ (was already) | `NS_MM31_DRAFT_SCRATCH_MIB` |
+| Tables only a drafter pass reads, in host memory: the rows a pass needs gathered and uploaded (DSpine's vocabulary tables, 0.71 GiB, 0.34 MB a pass) | | ✓ | `NS_Q35_DSPINE_TABLES` |
 
 The rule: bound it first - time the drafter with every draft refused (the cost when it does not draft), then shrink
 that number; acceptance only decides how much it wins where it drafts.
@@ -447,9 +448,16 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
       drafter pass, and needs new silo products: not done, no card change. MiniMax's backoff lost here (code -2.6%, 8K
       -4.7%) and is off by default (`NS_INK2_DRAFT_BACKOFF`). The drafter wins on every prompt kind through the
       server, free prose included (B70 tg 73.0 -> 75.9, code 102, 8K doc 59.8 -> 66.9).
-    - *qwen35's DSpine drafter* (4.05 GB BF16, made Q8_0 at load: 2.58 GiB on the GPU): it already has the ring. q4_K
-      layers and lazily fed context rows are left. It loses to MTP on prose (48 against 52) and on long documents.
-      Freeing its ~0.9 GiB could also give the Q8_0 card a context longer than 4K with it.
+    - *qwen35's DSpine drafter* (4.05 GB BF16): DONE 2026-12-03 (ports/dspine.md "Standing cost"). Measured first: the
+      standing cost is at most 0.5 ms of a 37 ms pass (~1%; its context feed is ~200 MB of products, no Markov head).
+      Kept: layers q4_K at load from the bfloat16 (k / v / o Q8_0; `NS_Q35_DSPINE_Q`) and the vocabulary tables in host
+      memory, a draft uploading the 0.34 MB of rows it reads (`NS_Q35_DSPINE_TABLES`): 2.58 -> 1.15 GiB on the GPU,
+      drafter pass 9.0 -> 7.8 ms, text unchanged. No lazy feed (it drafts after every step: nothing waits); ring and
+      arena scratch were there. Q4 card through the server: code tg 64.6 -> 69.9, 8K 48.1 -> 51.0, the rest within
+      2.5%, 1.44 GiB more free. The planner now trades prompt chunks before dropping it: Q8_0 + DSpine on one card at
+      32K + 8K with 5 drafts (new card `qwen3.8-27b-q8-dspine`: code 53.5 vs MTP 41.1, prose 38.4 vs 40.3). Left: the
+      draft's attention at depth - at 8K, 17 of its 25 ms are the shared D=128 attention kernel (keys read again for
+      each query row and head); a silo GQA decode attention for D=128 is the next step for documents.
     - *deepseek41's DSpark* (Q2_K experts already, `requant-draft`): size was not what lost. A verify pass touches
       twice the experts (deepseek41-unsloth.md:85). Low.
     - *Mistral-Large-4's DSpark* (not ported): build it with the four from the start.
