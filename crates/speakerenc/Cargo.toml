@@ -1,0 +1,9 @@
+[package]
+name = "nextsycl-speakerenc"
+description = "The speaker encoders the speech engines share, on the card (kernels/audio/speakerenc) or on the host: CAM++ (FireRedTTS3, Ming-3.0-tts) and ECAPA-TDNN (Qwen3-TTS, Sophon), with their fbank / mel front ends; each engine builds a plan from its own weight format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true

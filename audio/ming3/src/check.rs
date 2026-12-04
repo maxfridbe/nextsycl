@@ -134,10 +134,26 @@ pub fn run(e: &Ming3, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)) 
         let w16 = want("wav16k.npy")?;
         let fb = crate::dsp::fbank(&w16).ok_or_else(|| Error("recording too short".into()))?;
         report(log, &mut worst, "filter bank", &fb, &want("fbank.npy")?);
-        let t = Instant::now();
         let got = e.spk.embed(&want("fbank.npy")?, fb.len() / 80)?;
-        log(format!("campplus on the host: {:.2} s", t.elapsed().as_secs_f64()));
+        // the encoder on this engine's own filter bank (as a request runs it): the first call, then the second
+        let t = Instant::now();
+        let own = e.spk.embed(&fb, fb.len() / 80)?;
+        let cold = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let _ = e.spk.embed(&fb, fb.len() / 80)?;
+        let warm = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let _ = crate::dsp::fbank(&w16);
+        log(format!("campplus {} ({:.1} s of speech): {cold:.3} s the first time, {warm:.3} s the second; the filter bank {:.3} s", if e.spk.on_gpu() { "on the card" } else { "on the host" },
+                    w16.len() as f64 / 16000.0, t.elapsed().as_secs_f64()));
+        if e.spk.on_gpu() {
+            let t = Instant::now();
+            let host = e.spk.embed_host(&fb, fb.len() / 80)?;
+            log(format!("campplus on the host (the reference path): {:.3} s", t.elapsed().as_secs_f64()));
+            report(log, &mut worst, "speaker embedding (card vs host)", &own, &host);
+        }
         report(log, &mut worst, "speaker embedding (192)", &got, &want("spk_emb.npy")?);
+        report(log, &mut worst, "speaker embedding (own filter bank)", &own, &want("spk_emb.npy")?);
     }
     if stages.contains(&"venc") && has_ref {
         let w = want("wav44k.npy")?;

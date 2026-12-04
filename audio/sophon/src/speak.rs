@@ -303,7 +303,7 @@ impl Talk {
         let conf = Config::read(config)?;
         let weights = Shards::open(&[model.to_path_buf()])?;
         let talker = Talker::load(&ops, &weights, int8, log)?;
-        let speaker = if weights.has("speaker_encoder.fc.weight") { Some(Speaker::load(&weights)?) } else { None };
+        let speaker = if weights.has("speaker_encoder.fc.weight") { Some(Speaker::load(&weights, gpu, log)?) } else { None };
         let codec_file = codec.to_path_buf();
         let codec = Codec::load(gpu, &CodecWeights::open(codec)?)?;
         codec.decode_bucketed(&nsd, &[vec![0; 16]])?;

@@ -173,7 +173,8 @@ impl Ming3 {
         let w = Weights::open(&mp)?;
         let vae = Vae::load(&ops, &w)?;
         let model = Model::load(&ops, w)?;
-        let spk = CamPlus::parse(&std::fs::read(&np).map_err(|e| Error(format!("{}: {e}", np.display())))?)?;
+        let mut spk = CamPlus::parse(&std::fs::read(&np).map_err(|e| Error(format!("{}: {e}", np.display())))?)?;
+        spk.attach(gpu, log)?;
         gpu.sync()?;
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("{ARCH} on {} in {load_s:.0} s ({:.2} GiB of weights)", gpu.name, (model.bytes() + vae.bytes()) as f64 / (1u64 << 30) as f64));

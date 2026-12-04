@@ -333,7 +333,7 @@ impl Libra {
         let model = Model::load(&ops, &nsd, &weights, conf.groups, log)?;
         let speaker = match files.get("speaker") {
             Some(p) => {
-                let s = Speaker::load(&Shards::open(std::slice::from_ref(p))?)?;
+                let s = Speaker::load(&Shards::open(std::slice::from_ref(p))?, gpu, log)?;
                 log(format!("{ARCH}: cloning from a recording by Qwen3-TTS Base's speaker encoder ({})", p.display()));
                 Some(s)
             }

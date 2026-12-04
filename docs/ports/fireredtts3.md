@@ -113,7 +113,7 @@ second the card moves about 380 GB/s of it.
   the modulation table or the guidance changes. The first patch of a process runs eager (oneDNN primitives made).
 - The flow modulation table is cached per engine by step count; the last 4 prompts (recording hash) are cached; the
   resampler is a phase-table windowed sinc (prompt 0.6 s to 0.4 s).
-- `frc.cpp` (round 2): the CAM++ speaker encoder on the card, float32, no shared kernel touched. Direct convolutions
+- CAM++ on the card (round 2; since the speaker-encoder work its kernels and plan live in the shared `crates/speakerenc` and `kernels/audio/speakerenc/spk.cpp`, `frc.cpp` is gone; numbers unchanged): float32, no shared kernel touched. Direct convolutions
   (1-D with stride / dilation / padding, 2-D 3x3 and 1x1 with a stride over the frequency) whose batch norms are folded
   into the weights (stored [ci][tap][co], so a work-item's output channels are one vector read) and a bias; a norm
   *before* a convolution (the dense layers' and the transitions') is read with the input as scale / shift / ReLU; the

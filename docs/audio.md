@@ -123,7 +123,7 @@ on the API, chips and "save voice" buttons on the page.
   recorded SYCL graph, fused kernels and the draws on the device (the engine's silo; without it the MiniMax Music
   engine's kernels with the draws on the host); the codec's decoder (an 8-layer windowed transformer,
   ConvNeXt upsampling, SnakeBeta convolution blocks on oneDNN) turns 16 codes a frame into 1,920 samples. The speaker
-  encoder (ECAPA-TDNN on a 128-band log mel) runs on the host. The in-context clone encodes the recording with the
+  encoder (ECAPA-TDNN on a 128-band log mel) runs on the card (shared `crates/speakerenc`; `NS_Q3T_SPK=host` for the host path; 5.2 s of speech 12 ms vs 49 ms, 15.7 s 31 ms vs 137 ms). The in-context clone encodes the recording with the
   codec's encoder (Mimi's: SEANet convolutions, an 8-layer causal transformer, split-RVQ nearest codes) and puts its
   frames under the reference transcript's tokens; the recording's frames are decoded ahead of the new ones and cut
   off, as qwen-tts does.
@@ -536,7 +536,7 @@ nextsycl audio check <reference dump dir> --model voxcpm2 [--stages prompt,prefi
 
 FireRedTTS3 Base (`audio/fireredtts3`, FireRedTeam, Apache-2.0): voice cloning in 24 languages and 21 Chinese dialects at
 24 kHz from a recording and its transcript - a Qwen3-1.7B backbone, a flow-matching head that makes a patch (0.16 s) at a
-time, RedAE (the codec) and a CAM++ speaker embedding. No built-in voices, no instructions: it clones.
+time, RedAE (the codec) and a CAM++ speaker embedding (on the card). No built-in voices, no instructions: it clones.
 
 ```bash
 nextsycl models pull fireredtts3
@@ -571,3 +571,13 @@ Options: `task` (tts, design, freeform, ip, basic, emotion, dialect), `emotion`,
 without the transcript is refused. Details, parity and clone scores: [ports/ming3-tts.md](ports/ming3-tts.md).
 
 - **Speed** (B70, 2026-12-04, with the model's silo): 88 latent frames/s (tg; 12.5 is real time, 7.0x), B65 57.7 frames/s (4.6x); a 32 s text in 4.9 s on the B70 (was 8.6 s), pp 0.2 s. NS_SILO=0: 51.7 / 41.
+
+## Speaker encoders on the card (`crates/speakerenc`)
+
+One shared component runs the TTS engines' speaker encoders: CAM++ (FireRedTTS3, Ming-3.0-tts) and ECAPA-TDNN (Qwen3-TTS
+Base and Libra's x-vector path, Sophon). `crates/speakerenc` holds the plan (batch norms folded into the weights), the
+fbank / mel front ends stay on the host, and `kernels/audio/speakerenc/spk.cpp` the float32 kernels; each engine's
+`campplus.rs` / `speaker.rs` loads its own format into the plan. Each has a host switch (`NS_FRT_CAMPP`, `NS_MG3_CAMPP`,
+`NS_Q3T_SPK`, `NS_SOPHON_SPK` = `host`). B65, warm: CAM++ 5 s 13 ms (host 0.16 s), 15 s 31 ms (0.40 s); ECAPA 5.2 s 12 ms
+(49 ms), 15.7 s 31 ms (137 ms); card vs host rel <= 3e-6, cos 1.000000. Zonos3's encoder was already on the card; VoxCPM2,
+S2 Pro, VibeVoice, Breeze TTS 2, Voxtral TTS, auk and OmniVoice have none.

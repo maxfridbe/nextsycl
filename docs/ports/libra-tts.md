@@ -103,7 +103,7 @@ The model has no speaker encoder: a voice is one row of codec_emb.W in the promp
 were trained. Three ways to put another voice there were tried, against Qwen3-TTS Base's own clones of the same
 recordings.
 
-**Method 1 - the x-vector (no training).** Qwen3-TTS Base's speaker encoder (ECAPA-TDNN, `speaker.rs`) on Libra's
+**Method 1 - the x-vector (no training).** Qwen3-TTS Base's speaker encoder (ECAPA-TDNN, `speaker.rs`, on the card through the shared `crates/speakerenc`; `NS_Q3T_SPK=host` for the host path) on Libra's
 own 13 sample clips (`reference/libratts/xvec.py`): every clip's x-vector is nearest the row of its own voice (13 of
 13), at cosine 0.92-0.95 - but every row is 0.90-0.95 from every clip (the rows are 0.98-0.99 like each other, norm
 14.4 against the x-vectors' 16-18), and the own row wins by 0.001-0.011. So the rows live in the x-vector space (the

@@ -67,7 +67,8 @@ one used with permission, be cloned.
 | `audio/sophon/src/brain.rs` | Qwen3-32B: q4 / q8 made on the card, prompt passes (oneDNN on matrices expanded to half a slice at a time, row buckets warmed at load), decode, cache slots with prefix reuse, a two-card layer split |
 | `audio/sophon/src/ear.rs` | Whisper features, the Qwen3-ASR encoder, the projector |
 | `audio/sophon/src/speak.rs` | the talker fed text as it comes, voices (.pt x-vectors; recordings by the speaker encoder), the codec |
-| `audio/sophon/src/talker.rs`, `sample.rs`, `speaker.rs` | copies of the Qwen3-TTS engine's (an engine depends on no other), without its silo |
+| `audio/sophon/src/talker.rs`, `sample.rs` | copies of the Qwen3-TTS engine's (an engine depends on no other), without its silo |
+| `audio/sophon/src/speaker.rs` | the ECAPA speaker encoder, a thin wrapper on the shared `crates/speakerenc` (on the card, 30 ms for 15.9 s vs 136 ms on the host; `NS_SOPHON_SPK=host`) |
 | `audio/sophon/src/text.rs` | prompts, the turn question (its option permutation precomputed), tag_clean, tool calls |
 | `audio/sophon/src/check.rs` | stage checks against reference/sophon/ref.py's and talker_ref.py's dumps; `speak` takes several voices (a recording's clone or a release voice) and a temperature for A/Bs |
 | `kernels/audio/sophon/sp.{h,cpp}` | FP8 / bf16 -> q4 / q8 on the card; their decode product; their half expansion; cache attention; the ear's patches and window attention |

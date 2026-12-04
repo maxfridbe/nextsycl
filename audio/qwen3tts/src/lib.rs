@@ -140,7 +140,7 @@ impl Qwen3Tts {
             talker.ptab = Some(talker.project_tables(&ops, &nsd)?);
         }
         log(format!("{ARCH}: the frames {}", if silo.is_some() { "on the device (the silo's kernels, a graph a frame)" } else { "on the shared kernels, the draws on the host" }));
-        let speaker = if weights.find("speaker_encoder.fc.weight").is_ok() { Some(Speaker::load(&weights)?) } else { None };
+        let speaker = if weights.find("speaker_encoder.fc.weight").is_ok() { Some(Speaker::load(&weights, gpu, log)?) } else { None };
         let codec_f = codec::Weights::open(&codec)?;
         let codec = Codec::load(gpu, &codec_f)?;
         let encoder = if speaker.is_some() { Some(Encoder::load(gpu, &codec_f)?) } else { None };
@@ -175,8 +175,14 @@ impl Qwen3Tts {
             }
             (_, Some(r), _) => {
                 let sp = self.speaker.as_ref().ok_or_else(|| Error("this checkpoint has no speaker encoder".into()))?;
+                let ts = Instant::now();
                 let wav = speaker::resample(&r.samples, r.rate);
+                let te = Instant::now();
                 let x = sp.embed(&wav)?;
+                if talker::profiling() {
+                    eprintln!("[q3t profile] speaker encoder ({}) {:.1} ms for {:.1} s of speech (the resample {:.1} ms)", if sp.on_gpu() { "card" } else { "host" },
+                              te.elapsed().as_secs_f64() * 1e3, wav.len() as f64 / speaker::RATE as f64, (te - ts).as_secs_f64() * 1e3);
+                }
                 match r.text.as_deref().filter(|t| !t.trim().is_empty()) {
                     // with its transcript: the recording's codes as the example the talker continues
                     Some(text) => {

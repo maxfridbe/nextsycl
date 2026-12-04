@@ -1,12 +1,13 @@
-// frc.cpp: FireRedTTS3's silo, the CAM++ speaker encoder's kernels (frs.h, ns_frs_cp_*): float32 direct convolutions
-// that carry their batch norms (folded into the weights and a bias; a norm before the convolution as a per-input-channel
-// scale / shift / ReLU read with the input), the context-aware masking's pooled context, and the statistics pooling.
-// Written for this encoder (no shared kernel does a strided 2-D convolution with an epilogue); a work-item makes one
-// output position's COB output channels, so the input is read once for COB channels and the weights, stored
-// [ci][tap][co], are read as vectors that every lane shares.
+// spk.cpp: the speaker encoders' kernels (spk.h, ns_audio_spk_*), shared by the speech engines whose encoder runs on the
+// card (CAM++: FireRedTTS3, Ming-3.0-tts; ECAPA-TDNN: Qwen3-TTS, Sophon): float32 direct convolutions that carry their
+// batch norms (folded into the weights and a bias; a norm before the convolution as a per-input-channel scale / shift /
+// ReLU read with the input), zero or reflect padding, the context-aware masking's pooled context, the statistics poolings,
+// and the squeeze-excitation and attention-pooling pieces of ECAPA. A work-item makes one output position's COB output
+// channels, so the input is read once for COB channels and the weights, stored [ci][tap][co], are read as vectors that
+// every lane shares. (CAM++'s ops are FireRedTTS3's, moved here unchanged; no existing shared kernel is touched.)
 #include "ns.h"
 #include "ns_internal.hpp"
-#include "frs.h"
+#include "spk.h"
 
 #include <sycl/sycl.hpp>
 #include <cmath>
@@ -29,7 +30,7 @@ constexpr int P = 8, KS = 8;
 
 template <int COB>
 void conv1d(sycl::queue& q, const float* x, int64_t ci, int64_t l, const float* w, int64_t co, int64_t k, int64_t stride, int64_t dil, int64_t pad,
-            const float* pre, const float* bias, const float* gate, int relu, float* out, int64_t lo) {
+            const float* pre, const float* bias, const float* gate, int act, int reflect, float* out, int64_t lo) {
     const int64_t cg = co / COB, n = cg * lo;
     const int64_t groups = (n + P - 1) / P;
     q.submit([&](sycl::handler& h) {
@@ -50,7 +51,12 @@ void conv1d(sycl::queue& q, const float* x, int64_t ci, int64_t l, const float* 
                         ph = pre[ci + c];
                     }
                     for (int64_t kk = 0; kk < k; ++kk) {
-                        const int64_t s = t * stride + kk * dil - pad;
+                        int64_t s = t * stride + kk * dil - pad;
+                        if (reflect) {
+                            // torch's "reflect" (no edge repeat; l > pad)
+                            if (s < 0) s = -s;
+                            if (s >= l) s = 2 * (l - 1) - s;
+                        }
                         if (s < 0 || s >= l) continue;
                         float v = x[c * l + s];
                         if (pre) v = sycl::fmax(v * ps + ph, 0.0f);
@@ -80,7 +86,9 @@ void conv1d(sycl::queue& q, const float* x, int64_t ci, int64_t l, const float* 
                 const int64_t o = (g * COB + j) * lo + t;
                 float v = acc[j];
                 if (gate) v = gate[o] / (1.0f + sycl::exp(-v));
-                if (relu) v = sycl::fmax(v, 0.0f);
+                if (act == 1) v = sycl::fmax(v, 0.0f);
+                if (act == 2) v = sycl::tanh(v);
+                if (act == 3) v = sycl::tanh(sycl::fmax(v, 0.0f));
                 out[o] = v;
             }
         });
@@ -136,31 +144,31 @@ void conv2d(sycl::queue& q, const float* x, int64_t ci, int64_t f, int64_t t, co
 
 extern "C" {
 
-int ns_frs_cp_supported(int64_t co) {
+int ns_audio_spk_supported(int64_t co) {
     return co > 0 && co % 4 == 0;
 }
 
-int ns_frs_cp_conv1d(ns_gpu* g, const float* x, int64_t ci, int64_t l, const float* w, int64_t co, int64_t k, int64_t stride, int64_t dil, int64_t pad,
-                     const float* pre, const float* bias, const float* gate, int relu, float* out) {
+int ns_audio_spk_conv1d(ns_gpu* g, const float* x, int64_t ci, int64_t l, const float* w, int64_t co, int64_t k, int64_t stride, int64_t dil, int64_t pad,
+                     const float* pre, const float* bias, const float* gate, int act, int reflect, float* out) {
     NS_TRY
     if (l <= 0 || ci <= 0) return 0;
-    if (!ns_frs_cp_supported(co)) return ns_fail("ns_frs_cp_conv1d: output channels a multiple of 4");
+    if (!ns_audio_spk_supported(co)) return ns_fail("ns_audio_spk_conv1d: output channels a multiple of 4");
     const int64_t lo = (l + 2 * pad - dil * (k - 1) - 1) / stride + 1;
     if (lo <= 0) return 0;
     switch (cob_for(co, lo, 2048)) {
-        case 16: conv1d<16>(g->q, x, ci, l, w, co, k, stride, dil, pad, pre, bias, gate, relu, out, lo); break;
-        case 8: conv1d<8>(g->q, x, ci, l, w, co, k, stride, dil, pad, pre, bias, gate, relu, out, lo); break;
-        default: conv1d<4>(g->q, x, ci, l, w, co, k, stride, dil, pad, pre, bias, gate, relu, out, lo); break;
+        case 16: conv1d<16>(g->q, x, ci, l, w, co, k, stride, dil, pad, pre, bias, gate, act, reflect, out, lo); break;
+        case 8: conv1d<8>(g->q, x, ci, l, w, co, k, stride, dil, pad, pre, bias, gate, act, reflect, out, lo); break;
+        default: conv1d<4>(g->q, x, ci, l, w, co, k, stride, dil, pad, pre, bias, gate, act, reflect, out, lo); break;
     }
     return 0;
     NS_CATCH
 }
 
-int ns_frs_cp_conv2d(ns_gpu* g, const float* x, int64_t ci, int64_t f, int64_t t, const float* w, int64_t co, int64_t kf, int64_t kt, int64_t stride,
+int ns_audio_spk_conv2d(ns_gpu* g, const float* x, int64_t ci, int64_t f, int64_t t, const float* w, int64_t co, int64_t kf, int64_t kt, int64_t stride,
                      const float* bias, const float* res, int relu, float* out) {
     NS_TRY
     if (t <= 0 || f <= 0 || ci <= 0) return 0;
-    if (!ns_frs_cp_supported(co)) return ns_fail("ns_frs_cp_conv2d: output channels a multiple of 4");
+    if (!ns_audio_spk_supported(co)) return ns_fail("ns_audio_spk_conv2d: output channels a multiple of 4");
     const int64_t pad = (kf - 1) / 2, fo = (f + 2 * pad - kf) / stride + 1;
     switch (cob_for(co, fo * t)) {
         case 16: conv2d<16>(g->q, x, ci, f, t, w, co, kf, kt, stride, bias, res, relu, out, fo); break;
@@ -171,7 +179,7 @@ int ns_frs_cp_conv2d(ns_gpu* g, const float* x, int64_t ci, int64_t f, int64_t t
     NS_CATCH
 }
 
-int ns_frs_cp_ctx(ns_gpu* g, const float* m, int64_t c, int64_t l, int64_t seg, float* out) {
+int ns_audio_spk_ctx(ns_gpu* g, const float* m, int64_t c, int64_t l, int64_t seg, float* out) {
     NS_TRY
     if (c <= 0 || l <= 0) return 0;
     // a channel's context: the mean over time plus the mean of each `seg`-frame segment, repeated over the segment; a
@@ -195,7 +203,7 @@ int ns_frs_cp_ctx(ns_gpu* g, const float* m, int64_t c, int64_t l, int64_t seg, 
     NS_CATCH
 }
 
-int ns_frs_cp_stats(ns_gpu* g, const float* x, int64_t c, int64_t l, const float* pre, float* out) {
+int ns_audio_spk_stats(ns_gpu* g, const float* x, int64_t c, int64_t l, const float* pre, float* out) {
     NS_TRY
     if (c <= 0 || l <= 0) return 0;
     const int64_t total = (c + WGS - 1) / WGS * WGS;
@@ -215,6 +223,99 @@ int ns_frs_cp_stats(ns_gpu* g, const float* x, int64_t c, int64_t l, const float
         }
         out[ch] = mean;
         out[c + ch] = sycl::sqrt(v / sycl::fmax((float) l - 1.0f, 1.0f));
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_audio_spk_add(ns_gpu* g, const float* a, const float* b, int64_t n, float* out) {
+    NS_TRY
+    if (n <= 0) return 0;
+    const int64_t total = (n + WGS - 1) / WGS * WGS;
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) total), sycl::range<1>(WGS)), [=](sycl::nd_item<1> it) {
+        const int64_t i = it.get_global_id(0);
+        if (i < n) out[i] = b ? a[i] + b[i] : a[i];
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_audio_spk_se_res(ns_gpu* g, const float* h, const float* s, const float* x, int64_t c, int64_t l, float* out) {
+    NS_TRY
+    if (c <= 0 || l <= 0) return 0;
+    const int64_t n = c * l, total = (n + WGS - 1) / WGS * WGS;
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) total), sycl::range<1>(WGS)), [=](sycl::nd_item<1> it) {
+        const int64_t i = it.get_global_id(0);
+        if (i >= n) return;
+        const float gate = 1.0f / (1.0f + sycl::exp(-s[i / l]));
+        out[i] = h[i] * gate + x[i];
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_audio_spk_tmean(ns_gpu* g, const float* x, int64_t c, int64_t l, float* out) {
+    NS_TRY
+    if (c <= 0 || l <= 0) return 0;
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) c * WGS), sycl::range<1>(WGS)), [=](sycl::nd_item<1> it) {
+        const int64_t ch = it.get_group(0);
+        const int li = (int) it.get_local_id(0);
+        const float* row = x + ch * l;
+        float sum = 0.0f;
+        for (int64_t i = li; i < l; i += WGS) sum += row[i];
+        const float s = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+        if (li == 0) out[ch] = s / (float) l;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_audio_spk_softmax(ns_gpu* g, float* x, int64_t c, int64_t l) {
+    NS_TRY
+    if (c <= 0 || l <= 0) return 0;
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) c * WGS), sycl::range<1>(WGS)), [=](sycl::nd_item<1> it) {
+        const int64_t ch = it.get_group(0);
+        const int li = (int) it.get_local_id(0);
+        float* row = x + ch * l;
+        float mx = -3.0e38f;
+        for (int64_t i = li; i < l; i += WGS) mx = sycl::fmax(mx, row[i]);
+        mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+        float sum = 0.0f;
+        for (int64_t i = li; i < l; i += WGS) {
+            const float e = sycl::exp(row[i] - mx);
+            row[i] = e;
+            sum += e;
+        }
+        const float tot = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+        for (int64_t i = li; i < l; i += WGS) row[i] /= tot;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_audio_spk_wstats(ns_gpu* g, const float* x, const float* a, int64_t c, int64_t l, float* out) {
+    NS_TRY
+    if (c <= 0 || l <= 0) return 0;
+    // out[ch] = sum_i w_i x_i, out[c + ch] = sqrt(max(sum_i w_i (x_i - mean)^2, 1e-12)); w_i = a[ch, i], or 1 / l without `a`
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) c * WGS), sycl::range<1>(WGS)), [=](sycl::nd_item<1> it) {
+        const int64_t ch = it.get_group(0);
+        const int li = (int) it.get_local_id(0);
+        const float* row = x + ch * l;
+        const float* wr = a ? a + ch * l : nullptr;
+        const float uni = 1.0f / (float) l;
+        float s = 0.0f;
+        for (int64_t i = li; i < l; i += WGS) s += (wr ? wr[i] : uni) * row[i];
+        const float mean = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
+        float v = 0.0f;
+        for (int64_t i = li; i < l; i += WGS) {
+            const float d = row[i] - mean;
+            v += (wr ? wr[i] : uni) * d * d;
+        }
+        const float var = sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>());
+        if (li == 0) {
+            out[ch] = mean;
+            out[c + ch] = sycl::sqrt(sycl::fmax(var, 1e-12f));
+        }
     });
     return 0;
     NS_CATCH

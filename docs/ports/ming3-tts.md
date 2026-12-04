@@ -35,7 +35,7 @@ nextsycl runs it as the arch `ming3` (`audio/ming3`, kernels in `kernels/audio/m
 - **One sync per step**: the LM, the ten DiT steps (the time embeddings are fixed per step: precomputed per session),
   the aggregator and the stop head run on the card without a read back; the host reads the latent and the stop
   probability.
-- **Host**: CAM++ runs in float32 on the host from a small ONNX protobuf reader (`onnx.rs`, `campplus.rs`: no
+- **Speaker encoder**: CAM++ runs on the card through the shared `crates/speakerenc` (`kernels/audio/speakerenc/spk.cpp`, float32; `campplus.rs` only turns the ONNX file into its plan; 26 MiB, 20 ms to load; 0.010 s for 3.3 s of speech, 0.027 s for 15.7 s, against 0.11 / 0.39 s on the host; card vs host rel 2e-6; `NS_MG3_CAMPP=host` keeps the host path). Only the kaldi fbank stays on the host. The rest of the host side: the ONNX protobuf reader (`onnx.rs`, `campplus.rs`: no
   onnxruntime); torchaudio's resample (sinc_interp_hann) and kaldi's fbank are written out (`dsp.rs`); the text
   splitter, the task prompts (structured captions for design / emotion / dialect / IP) and the prompt layout are
   `front.rs`; the tokenizer is the shared `nextsycl-tok`.

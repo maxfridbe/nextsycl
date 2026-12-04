@@ -212,9 +212,9 @@ impl FireRedTts3 {
         let kern = if std::env::var("NS_FRT_FAST").is_ok_and(|v| v == "0") { None } else { Kern::new(gpu)? };
         let model = Model::load(&ops, &weights, kern.is_some(), log)?;
         let redae = Redae::load(&ops, &Shards::open(&[rp])?)?;
-        let mut speaker = Campp::load(&sp)?;
+        let mut speaker = campp::load(&sp)?;
         let tc = Instant::now();
-        if kern.is_some() && !std::env::var("NS_FRT_CAMPP").is_ok_and(|v| v == "host") && speaker.attach_gpu(gpu)? {
+        if !std::env::var("NS_FRT_CAMPP").is_ok_and(|v| v == "host") && speaker.attach_gpu(gpu)? {
             log(format!("{ARCH}: the speaker encoder runs on the card ({:.0} MiB of weights, {:.0} ms to load)", speaker.card_bytes() as f64 / (1u64 << 20) as f64,
                         tc.elapsed().as_secs_f64() * 1e3));
         }

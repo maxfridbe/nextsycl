@@ -62,22 +62,6 @@ int ns_frs_linear(ns_gpu* g, const void* x, int64_t M, int64_t K, const void* w,
  * the row's position in its group (inv_freq [32]), full attention within the group, out [B x 12, 1,024] half */
 int ns_frs_dit_attn(ns_gpu* g, const float* qkv, const float* inv_freq, int64_t B, void* out);
 
-/* The CAM++ speaker encoder (frc.cpp), float32: 1 when `co` output channels are served (a multiple of 4) */
-int ns_frs_cp_supported(int64_t co);
-/* out [co, lo] = a convolution of x [ci, l] (w [ci][k][co]): stride, dilation, zero padding `pad` both ends; `pre` (null,
- * or [scale ci; shift ci]): the input is relu(x * scale + shift) first; bias [co] or null; `gate` (null, or [co, lo]):
- * out = gate / (1 + exp(-acc)); `relu` clamps the result */
-int ns_frs_cp_conv1d(ns_gpu* g, const float* x, int64_t ci, int64_t l, const float* w, int64_t co, int64_t k, int64_t stride, int64_t dil, int64_t pad,
-                     const float* pre, const float* bias, const float* gate, int relu, float* out);
-/* out [co, fo, t] = a (kf x kt) convolution of x [ci, f, t] (w [ci][kf][kt][co]), padding (kf - 1) / 2, the stride over
- * the frequency; bias [co] or null; `res` (null, or [co, fo, t]) added before the optional ReLU */
-int ns_frs_cp_conv2d(ns_gpu* g, const float* x, int64_t ci, int64_t f, int64_t t, const float* w, int64_t co, int64_t kf, int64_t kt, int64_t stride,
-                     const float* bias, const float* res, int relu, float* out);
-/* out [c, l]: each channel's mean over time plus the mean of each `seg`-frame segment of m [c, l], repeated over the segment */
-int ns_frs_cp_ctx(ns_gpu* g, const float* m, int64_t c, int64_t l, int64_t seg, float* out);
-/* out [2 c]: each channel of relu(x [c, l] * scale + shift) (pre = [scale c; shift c]): its mean, then its unbiased standard deviation */
-int ns_frs_cp_stats(ns_gpu* g, const float* x, int64_t c, int64_t l, const float* pre, float* out);
-
 /* A SYCL command graph of the queue's work between begin and end (recorded, not run), replayed by launch */
 int ns_frs_graph_begin(ns_gpu* g, void** graph);
 int ns_frs_graph_end(ns_gpu* g, void* graph, void** exec);

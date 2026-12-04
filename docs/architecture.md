@@ -29,6 +29,14 @@ crates/                    THE FOUNDATION - every kind uses it, it knows no kind
   codec12hz  nextsycl-codec12hz  the Qwen3-TTS 12 Hz speech codec the speech engines share (Qwen3-TTS, Breeze TTS 2):
                                  its decoder (codes to 24 kHz) and encoder (a recording to codes), the resampler; on the
                                  audio library's codec kernels (q3t.h, mm3.h's convolutions) and the diffusion kernels
+  speakerenc nextsycl-speakerenc the speaker encoders the speech engines share, on the card or the host: CAM++ on Kaldi's
+                                 fbank (FireRedTTS3, Ming-3.0-tts) and ECAPA-TDNN on a 24 kHz mel (Qwen3-TTS, Libra's
+                                 x-vector path, Sophon); each engine builds a plan (plain weights) from its own format
+                                 (PyTorch state dict, ONNX, safetensors); the card path runs the audio library's
+                                 `ns_audio_spk_*` kernels (`kernels/audio/speakerenc/spk.{h,cpp}`: float32 convolutions
+                                 with the batch norms folded in, zero or reflect padding, CAM++'s context pooling,
+                                 ECAPA's squeeze-excitation and attentive statistics): a shared kernel source of its
+                                 own, not any engine's silo (ZONOS3's speaker network is on the card in its own engine)
 
 llm/                       LANGUAGE MODELS
   contract   nextsycl-llm        the contract: Engine, Session / Decoder / Checkpoint, Sampler, EngineKind; host sampling
@@ -67,11 +75,11 @@ audio/                     AUDIO
   minimaxmusic3 nextsycl-audio-minimaxmusic3  MiniMax Music 3: the language model and depth decoder, the flow
                                  transformer and its windows, the decoder, stage checks
   qwen3tts   nextsycl-audio-qwen3tts  Qwen3-TTS: the prompt per voice kind, the talker and code predictor, the speaker
-                                 encoder (host), stage checks; the 12 Hz codec from nextsycl-codec12hz
+                                 encoder (nextsycl-speakerenc: ECAPA on the card), stage checks; the 12 Hz codec from nextsycl-codec12hz
   voxcpm2    nextsycl-audio-voxcpm2  VoxCPM2: MiniCPM4 language models, the local encoder and flow-matching DiT,
                                  AudioVAE V2, a .pth reader, stage checks
   ming3      nextsycl-audio-ming3  Ming-3.0-tts: Qwen2 LM, flow-matching DiT head and aggregator, AudioVAE (window-64 Qwen2
-                                 + ISTFT), CAM++ speaker model on the host (own ONNX reader), stage checks
+                                 + ISTFT), CAM++ speaker model (own ONNX reader; the network is nextsycl-speakerenc's, on the card), stage checks
   breezetts2 nextsycl-audio-breezetts2  Breeze TTS 2: the T5Gemma2 text encoder, the Qwen3 backbone and depth decoder
                                  from CrispASR's GGUF, the prompts of its four templates, guidance, stage checks; the 12 Hz
                                  codec from nextsycl-codec12hz

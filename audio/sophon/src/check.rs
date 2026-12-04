@@ -294,6 +294,24 @@ pub fn talker(files: &ModelFiles, gpu: &Arc<Gpu>, dir: &Path, stages: &[String],
             if dir.join("xvec.npy").exists() {
                 report(log, &mut worst, "talker: the clone's x-vector", voice.xvec(), &f32s(&dir.join("xvec.npy"))?);
             }
+            // the speaker encoder alone: where it runs, how long it takes (the first call, then the second), the card against the host path
+            if let (Some(sp), Some(p)) = (&talk.speaker, req["reference"].as_str()) {
+                let (samples, rate) = nextsycl_audio::decode_wav(&std::fs::read(p).map_err(|e| Error(format!("{p}: {e}")))?).map_err(|e| Error(format!("{p}: {e}")))?;
+                let w24 = crate::speaker::resample(&samples, rate);
+                let t = Instant::now();
+                let got = sp.embed(&w24)?;
+                let cold = t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let _ = sp.embed(&w24)?;
+                log(format!("speaker encoder ({}): {cold:.3} s the first time, {:.3} s the second, for {:.1} s of speech", if sp.on_gpu() { "on the card" } else { "on the host" },
+                            t.elapsed().as_secs_f64(), w24.len() as f64 / crate::speaker::RATE as f64));
+                if sp.on_gpu() {
+                    let t = Instant::now();
+                    let host = sp.embed_host(&w24)?;
+                    log(format!("speaker encoder (host reference path): {:.3} s", t.elapsed().as_secs_f64()));
+                    report(log, &mut worst, "speaker encoder (card vs host)", &got, &host);
+                }
+            }
         }
         if let Voice::InContext(i) = &voice {
             let ids_ref: Vec<u32> = read_npy(&dir.join("ref_ids.npy"))?.1.iter().map(|x| *x as u32).collect();

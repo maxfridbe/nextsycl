@@ -1002,6 +1002,7 @@ dependencies = [
  "nextsycl-core",
  "nextsycl-diffusion",
  "nextsycl-gguf",
+ "nextsycl-speakerenc",
  "nextsycl-tok",
  "serde_json",
 ]
@@ -1026,6 +1027,7 @@ dependencies = [
  "nextsycl-core",
  "nextsycl-diffusion",
  "nextsycl-gguf",
+ "nextsycl-speakerenc",
  "nextsycl-tok",
  "serde_json",
  "unicode-normalization",
@@ -1069,6 +1071,7 @@ dependencies = [
  "nextsycl-core",
  "nextsycl-diffusion",
  "nextsycl-gguf",
+ "nextsycl-speakerenc",
  "nextsycl-tok",
  "serde_json",
  "unicode-normalization",
@@ -1096,6 +1099,7 @@ dependencies = [
  "nextsycl-core",
  "nextsycl-diffusion",
  "nextsycl-gguf",
+ "nextsycl-speakerenc",
  "nextsycl-tok",
  "serde_json",
  "unicode-normalization",
@@ -1804,6 +1808,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "nextsycl-speakerenc"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-core",
 ]
 
 [[package]]

@@ -119,8 +119,20 @@ pub fn run(e: &Qwen3Tts, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String
         if let Voice::XVector(x) | Voice::InContext { spk: x, .. } = &spec.voice {
             // the recording's embedding here too, against the reference's
             if let (Some(sp), Ok(wav)) = (&e.speaker, read_wav(&dir.join("ref.wav"))) {
-                let got = sp.embed(&crate::speaker::resample(&wav, crate::speaker::RATE))?;
+                let w24 = crate::speaker::resample(&wav, crate::speaker::RATE);
+                let t = Instant::now();
+                let got = sp.embed(&w24)?;
+                let cold = t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                let _ = sp.embed(&w24)?;
+                log(format!("speaker encoder ({}): {cold:.3} s the first time, {:.3} s the second", if sp.on_gpu() { "on the card" } else { "on the host" }, t.elapsed().as_secs_f64()));
                 report(log, &mut worst, "speaker embedding", &got, x);
+                if sp.on_gpu() {
+                    let t = Instant::now();
+                    let host = sp.embed_host(&w24)?;
+                    log(format!("speaker encoder (host reference path): {:.3} s", t.elapsed().as_secs_f64()));
+                    report(log, &mut worst, "speaker embedding (card vs host)", &got, &host);
+                }
             }
         }
         if let (Voice::InContext { codes, .. }, Some(enc), Ok(wav)) = (&spec.voice, &e.encoder, read_wav(&dir.join("ref.wav"))) {

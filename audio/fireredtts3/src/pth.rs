@@ -9,10 +9,7 @@ use std::path::Path;
 use nextsycl_audio::{Error, Result};
 
 /// A tensor: its shape and values
-pub struct Tensor {
-    pub shape: Vec<usize>,
-    pub data: Vec<f32>,
-}
+pub use nextsycl_speakerenc::Tensor;
 
 fn u16le(b: &[u8], i: usize) -> usize {
     u16::from_le_bytes([b[i], b[i + 1]]) as usize
