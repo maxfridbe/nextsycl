@@ -91,6 +91,11 @@ pub struct Silo {
     pub gconv: unsafe extern "C" fn(G, *const f32, i64, i64, i64, i64, *const f32, *const f32, c_int, *mut f32) -> c_int,
     pub attn_short_supported: unsafe extern "C" fn(i64, i64) -> c_int,
     pub attn_short: unsafe extern "C" fn(G, P, P, P, i64, i64, i64, i64, i64, M) -> c_int,
+    pub gate_adaln_supported: unsafe extern "C" fn(i64) -> c_int,
+    pub gate_adaln: unsafe extern "C" fn(G, *mut f32, P, c_int, *const f32, i64, i64, *const f32, *const f32, f32, M) -> c_int,
+    pub qk_rope_supported: unsafe extern "C" fn(i64, i64) -> c_int,
+    pub qk_rope: unsafe extern "C" fn(G, M, i64, i64, i64, i64, i64, *const f32, *const f32, *const f32, *const f32, f32, *const f32) -> c_int,
+    pub quant_rows: unsafe extern "C" fn(G, *const f32, i64, i64, M, *mut f32) -> c_int,
 }
 
 // SAFETY: function pointers into the silo library, which stays loaded for the process.
@@ -120,6 +125,11 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             gconv: sym!("ns_aks_gconv"),
             attn_short_supported: sym!("ns_aks_attn_short_supported"),
             attn_short: sym!("ns_aks_attn_short"),
+            gate_adaln_supported: sym!("ns_aks_gate_adaln_supported"),
+            gate_adaln: sym!("ns_aks_gate_adaln"),
+            qk_rope_supported: sym!("ns_aks_qk_rope_supported"),
+            qk_rope: sym!("ns_aks_qk_rope"),
+            quant_rows: sym!("ns_aks_quant_rows"),
         }))
     })
     .as_ref()

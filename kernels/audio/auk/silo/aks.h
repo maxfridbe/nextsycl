@@ -30,6 +30,30 @@ int ns_aks_attn_short_supported(int64_t S, int64_t D);
  * attention, which makes a oneDNN graph for each shape (0.74 s of a first request's tower). */
 int ns_aks_attn_short(ns_gpu* g, const void* q, const void* k, const void* v, int64_t B, int64_t S, int64_t H, int64_t D, int64_t stride, void* out);
 
+/* 1 when ns_aks_gate_adaln takes rows of C features: a multiple of 512, up to 4096 */
+int ns_aks_gate_adaln_supported(int64_t C);
+
+/* x [M, C] float32 += other [M, C] * gate [C] (a gated residual add, in place; other float32, or half when other_half is 1:
+ * a product's half result as the matrix multiply left it, without the pass that widens it), then the adaptive layer norm of
+ * the new x: out [M, C] half = LN(x) * (1 + scale) + shift (eps in the variance) - the kernels the shared flow runs one after
+ * another (nsd_linear's conversion, nsd_gate_add, ns_audio_auk_adaln) in a single pass over x. shift NULL: only the add. */
+int ns_aks_gate_adaln(ns_gpu* g, float* x, const void* other, int other_half, const float* gate, int64_t M, int64_t C, const float* shift,
+                      const float* scale, float eps, void* out);
+
+/* 1 when ns_aks_qk_rope takes these heads: 64 features, a multiple of 4 of them */
+int ns_aks_qk_rope_supported(int64_t H, int64_t D);
+
+/* RMS norm (weight, eps) and rotary rotation (pairs i, 32 + i by cs [position, 32, (cos, sin)]) of q and k in place in a
+ * half qkv matrix [M1 + M2, stride] (q at column 0, k at H * 64): the shared diffusion kernels' nsd_rms_rope for q and for k,
+ * both and two streams in one launch. Rows [0, M1) are stream 1 (row r at position r % period1, norm weights qw1 / kw1,
+ * float32 [64]), rows [M1, M1 + M2) stream 2 (position r - M1, weights qw2 / kw2; M2 may be 0). */
+int ns_aks_qk_rope(ns_gpu* g, void* qkv, int64_t M1, int64_t period1, int64_t M2, int64_t H, int64_t stride, const float* qw1, const float* kw1,
+                   const float* qw2, const float* kw2, float eps, const float* cs);
+
+/* w [N, K] float32 -> q [N, K] int8 with scale [N] (max |row| / 127, at least 1e-30): per-row symmetric quantization of a matrix
+ * (the engine rotates it by the Hadamard matrix first: ConvRot). */
+int ns_aks_quant_rows(ns_gpu* g, const float* w, int64_t N, int64_t K, int8_t* q, float* scale);
+
 #ifdef __cplusplus
 }
 #endif

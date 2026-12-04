@@ -91,6 +91,55 @@ waveform differs from the reference at 5.5e-2 - 6.0e-2 with the silo against 5.1
 sampler is not deterministic (sage attention, half precision), and two runs of the same build differ by ~6e-3. Clone evaluation, same four
 speakers: likeness 0.9665 (reference + transcript) and 0.9672 (reference only), WER 0.000, against 0.9665 / 0.9673 and 0.000 before.
 
+## Tuning, round 2 (flow tg = the 32 steps, warm; B70 / B65, sentence and 30 s text; each item measured on its own after the one before)
+
+| step | B70 sentence | B70 text | B65 sentence | B65 text | kept |
+|---|---|---|---|---|---|
+| round 1 (before) | 1.704 s | 5.272 s | 2.536 s | 7.719 s | |
+| 1. both guidance passes through the single-stream blocks as one (2x rows) | 1.673 | 5.272 | 2.478 | 7.731 | no |
+| 2. `ns_aks_gconv` rewritten (silo) | 1.607 | 4.870 | 2.355 | 7.105 | yes |
+| 3. fused element-wise ops (silo) | 1.467 | 4.434 | 2.096 | 6.464 | yes |
+| 4. `auk-int8` card (option `NS_AUK_INT8`) | 1.256 | 4.005 | 1.889 | 5.993 | option |
+
+Totals now (prompt + flow + decode, warm; cold = the process's first request; x real time):
+
+| card, request | | cold | warm | x real time (cold / warm) |
+|---|---|---|---|---|
+| B70, sentence | round 1 / now / int8 | 2.7 / 2.5 / 2.3 s | 2.4 / 2.1 / 1.9 s | 2.9 / 3.1 / 3.4 and 3.4 / 3.8 / 4.2 |
+| B70, 30 s text | round 1 / now / int8 | 8.7 / 7.8 / 7.4 s | 8.2 / 7.4 / 6.9 s | 5.3 / 5.8 / 6.2 and 5.6 / 6.2 / 6.6 |
+| B65, sentence | round 1 / now / int8 | 3.8 / 3.3 / 3.1 s | 3.5 / 3.0 / 2.8 s | 2.1 / 2.4 / 2.5 and 2.3 / 2.6 / 2.8 |
+| B65, 30 s text | round 1 / now / int8 | 12.6 / 11.3 / 11.6 s | 12.2 / 11.0 / 10.5 s | 3.6 / 4.0 / 3.9 and 3.7 / 4.1 / 4.3 |
+
+(The warm totals of "now" and int8 are the measured prompt, flow and decode added; round 1's are its table's.)
+
+1. **Batching the two guidance passes** (tried, removed). The 20 single-stream blocks (two thirds of the work) ran once over both passes' rows, the
+   double-stream blocks and attention per pass (the attention kernel takes one sequence). Flow v unchanged (7.7e-4 / 3.6e-4 against 7.8e-4 / 3.6e-4).
+   It buys 1.8% on the sentence and nothing on the text on the B70, 2.3% and nothing on the B65: the products are compute-bound at 1,084 rows (80-107
+   TFLOPS), so reading the weights once instead of twice saves almost nothing, and it doubles the working buffers. Not kept.
+2. **The positional convolution**: 4.66 ms a step for the two convolutions -> 0.82 ms (`embed` 0.149 s -> 0.026 s of the flow). Round 1's tile re-read its
+   group's 1.1 MB of weights from L2 for every 4 rows (1.8 GB a convolution) and did a local-memory read per 3 multiply-adds. Now a work-group of 4
+   sub-groups takes (group, 16 rows), the sub-groups split the taps and add their partial sums in local memory, a lane's outputs are lane, +32, +64
+   (whole cache lines) and the inputs are read as float4: the arithmetic bound (~0.4 ms) is near. The float32 sums are added in another order (taps s, s + 4, ...
+   in sub-group s, then the four partials): flow v at the digits of the noise.
+3. **Fused element-wise ops**: (a) a gated residual add and the next adaptive layer norm in one kernel (`ns_aks_gate_adaln`: x += gate * product, then
+   LN(x) (1 + scale) + shift to half), which also reads the product as the half the matrix multiply writes - the shared `nsd_linear` writing a float32
+   result is the half product plus a widening pass - so attn out 0.159 -> 0.142 s, ff down 0.237 -> 0.215 s and adaln + gate add 0.211 -> 0.103 s of the
+   flow; the next block's norm comes out of the previous block's last add. (b) q and k's RMS norm and rotation in one launch for both streams
+   (`ns_aks_qk_rope`, 8 lanes a head, the partner feature through a sub-group shuffle): 0.077 -> 0.064 s. The remaining ops are at the memory's rate
+   (swiglu 0.065 s, modulations 0.076 s = 1.13 GB of weights a step). `NS_AUK_FUSE=0` runs the shared kernels. Flow v: 8.0e-4 / 3.6e-4 / 6.0e-4 / 6.2e-4.
+4. **int8** (`auk-int8` card, `NS_AUK_INT8=1`, never the default): the attention and MLP matrices of the 30 blocks in int8 ConvRot (Hadamard-rotated in
+   groups of 256, a scale a row, activations quantized per row as they arrive: the shared `nsd_int8_linear`, as MiniMax Music's flow does); modulations,
+   embeddings, the Thinker, the tower and the VAE stay as they are. Weights 9.8 -> 8.9 GiB (the Thinker is most of the rest; peak video memory was
+   not measured). Quality, teacher-forced against the reference: flow v0 cond / uncond 4.9e-3 / 4.6e-3, mid 7.1e-3 / 7.1e-3 (default 8e-4 / 3.6e-4 /
+   6e-4 / 6.2e-4), cos 0.99998. Clone evaluation (4 speakers x 2 sentences, reference + transcript / reference only): likeness 0.9667 / 0.9664,
+   WER 0.000 / 0.000, against the default's 0.9665 / 0.9673 and 0.000 / 0.000 - unchanged within noise. The Thinker text encoder was not made int8
+   (its warm prompt is 0.06 s of the 2.1 s).
+
+Exactness of the default after round 2: `check --stages dit` 8.0e-4 / 3.6e-4 / 6.0e-4 / 6.2e-4 (round 1: 7.5e-4 / 3.6e-4 / 6.0e-4 / 6.2e-4); the clone
+evaluation of the new default: likeness 0.9665 (reference + transcript) and 0.9673 (reference only), WER 0.000, as in round 1. `NS_SILO=0` is the shared
+path and unchanged. Left: the modulations' 1.13 GB a step (an int8 or half-width form), the shared sage attention (0.18 s, 76 TFLOPS-equivalent), the
+VAE decode (0.4 s of a sentence, 2.7 s of the text).
+
 ## Clone quality (Libra evaluation's four LibriSpeech speakers, two sentences each, seed 1; WavLM x-vector likeness to a held-out clip, Whisper-small WER)
 
 | system | likeness (mean of 8) | WER |

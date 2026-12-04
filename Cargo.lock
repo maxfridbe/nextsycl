@@ -861,9 +861,12 @@ dependencies = [
  "backplane-scheduler",
  "nextsycl-audio",
  "nextsycl-audio-acestep",
+ "nextsycl-audio-auk",
  "nextsycl-audio-breezetts2",
  "nextsycl-audio-example",
+ "nextsycl-audio-fireredtts3",
  "nextsycl-audio-haru",
+ "nextsycl-audio-ming3",
  "nextsycl-audio-minimaxmusic3",
  "nextsycl-audio-omnivoice",
  "nextsycl-audio-qwen3tts",
@@ -958,6 +961,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextsycl-audio-auk"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
+ "nextsycl-qwen3vl",
+ "nextsycl-tok",
+ "serde_json",
+]
+
+[[package]]
 name = "nextsycl-audio-breezetts2"
 version = "0.0.0"
 dependencies = [
@@ -979,6 +995,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextsycl-audio-fireredtts3"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
+ "nextsycl-tok",
+ "serde_json",
+]
+
+[[package]]
 name = "nextsycl-audio-haru"
 version = "0.0.0"
 dependencies = [
@@ -987,6 +1015,20 @@ dependencies = [
  "nextsycl-gguf",
  "nextsycl-tok",
  "serde_json",
+]
+
+[[package]]
+name = "nextsycl-audio-ming3"
+version = "0.0.0"
+dependencies = [
+ "fancy-regex",
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
+ "nextsycl-tok",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

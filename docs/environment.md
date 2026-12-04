@@ -407,6 +407,8 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_YUE2_COT` | full | what YuE2 writes before the music: full (a melody and chords score), melody, off (--opt-cot; a request's `cot` wins) | audio yue2 |
 | `NS_AUK_TILES` | 1 | the VAE's decoder and encoder over windows of one fixed length, so their kernels are made once (at load) and not for every request's and recording's length (~1 s each); 0: all at once | audio auk |
 | `NS_AUK_CACHE` | 8 | recordings whose audio-tower rows and VAE statistics are kept (a repeat voice skips ~1.4 s of its prompt); 0: none | audio auk |
+| `NS_AUK_FUSE` | 1 | the flow's small element-wise ops in the silo's fused kernels (a gated add with the next adaptive layer norm and the product's half result read as it is; q and k's norm and rotary rotation in one launch); 0: the shared kernels (the silo's convolution stays) | audio auk |
+| `NS_AUK_INT8` | 0 | the flow transformer's attention and MLP matrices in int8 ConvRot (the `auk-int8` card sets it): less video memory and faster flow steps, a quality trade (see docs/ports/auk.md) | audio auk |
 | `NS_AUK_PROFILE` | 0 | Debug: 1 prints a table of seconds a part (each op drained, so slower); steps prints the stage and flow step times only | audio auk |
 | `NS_AUK_REPEAT` | 1 | Debug: the one request made N times, each timed on stderr (the first pays the kernels' first use) | audio auk |
 | `NS_AUK_REPEAT_VARY` | off | Debug: 1 makes each repeat a little longer with a shorter recording (the lengths a server meets) | audio auk |

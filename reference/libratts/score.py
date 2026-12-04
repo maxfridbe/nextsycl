@@ -78,7 +78,9 @@ def main():
             table[sysname] = {k: float(np.mean([r[k] for r in rr])) for k in ("likeness", "wer", "ecapa") if k in rr[0]}
             table[sysname]["per_speaker"] = {s: float(np.mean([r["likeness"] for r in by.get((s, best.get(s) if sysname == "builtin-best" else sysname), [])] or [0]))
                                              for s in plan}
-    table["builtin-best"]["voices"] = best
+    # a run with no built-in voices (a cloning-only engine such as AuK) has no builtin-best row
+    if "builtin-best" in table:
+        table["builtin-best"]["voices"] = best
     print(json.dumps(table, indent=1))
     json.dump(table, open(out.replace(".json", "-table.json"), "w"), indent=1)
 

@@ -1,0 +1,33 @@
+# AuK 1.5B, its flow transformer's matrices in int8 (less video memory; a quality trade, never the default)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+# License: as auk (AuK MIT, text encoder Qwen Research License: non-commercial). Same files as the auk card.
+id: auk-int8
+kind: audio
+arch: auk
+license: qwen-research
+commercial: false
+license_note: 'AuK (Tencent Hunyuan) weights and code are MIT; its text encoder is Qwen2.5-Omni-3B (Qwen Research License: research and non-commercial use only, the copy keeps its notice), so the pair is non-commercial.'
+title: 'AuK 1.5B, flow transformer in int8 (less video memory; non-commercial)'
+summary: 'AuK with the attention and MLP matrices of its flow transformer in int8 ConvRot. A 7.9 s sentence in about 1.9 s on the B70 (4.2 x real time) against 2.1 s, with 0.9 GiB less video memory, for a small quality cost (the flow''s velocities drift 7e-3 from the reference against 8e-4; the cloned voice''s likeness is unchanged).'
+about: 'AuK: a 1.5B flow-matching transformer (10 double-stream and 20 single-stream blocks of 1,536) over the 64-dimensional latents of a BigVGAN VAE (50 a second, 24 kHz), its text encoder the Qwen2.5-Omni-3B Thinker. Here the blocks'' attention and MLP matrices are int8 (Hadamard-rotated in groups of 256, a scale a row, activations quantized on the fly); modulations, embeddings, the Thinker and the VAE are as in the half-precision card. Weights: AuK MIT, Qwen2.5-Omni Qwen Research License'
+gpus: '0'
+vram_gib: 10.5
+speech:
+- design
+- clone
+annotations_note: 'Plain text: AuK reads no inline tags. Send `seconds` for the exact length of the speech; without it the length is guessed from the text (and the recording''s transcript, when sent).'
+annotations: []
+defaults:
+  seconds: 0.0
+  steps: 32
+  cfg: 2.0
+env:
+  NS_AUK_INT8: '1'
+files:
+  model: auk-model
+  vae: auk-vae
+  config: auk-config
+  omni1: auk-omni-1
+  omni2: auk-omni-2
+  tokenizer: auk-omni-tokenizer
+guide: guides/auk.md

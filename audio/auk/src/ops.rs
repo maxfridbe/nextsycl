@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use nextsycl_audio::{Error, Result};
 use nextsycl_core::{DevBuf, Gpu};
-use nextsycl_diffusion::kernels::Nsd;
+use nextsycl_diffusion::kernels::{none, Dt, Nsd};
 use nextsycl_gguf::safetensors::{SafeTensors, StTensor};
 
 use crate::ffi;
@@ -163,6 +163,42 @@ impl Ops {
         ffi::check(unsafe { (s.gconv)(self.g(), x, n as i64, c as i64, groups as i64, k as i64, wt.fp(), bias, mish as i32, out) }, "silo grouped convolution")
     }
 
+    /// Whether the silo's fused element-wise kernels take the flow's shapes (`gate_adaln` for `c` features, `qk_rope` for heads of
+    /// `d`): false without the silo
+    pub fn fuse_ok(&self, c: usize, h: usize, d: usize) -> bool {
+        // SAFETY: pure checks of numbers.
+        self.silo.is_some_and(|s| unsafe { (s.gate_adaln_supported)(c as i64) == 1 && (s.qk_rope_supported)(h as i64, d as i64) == 1 })
+    }
+
+    /// x [m, c] += other * gate (a gated residual add; `other` float32, or half), then out (half) = LN(x) (1 + scale) + shift, in
+    /// one pass (the silo's); a null `shift` (and scale, out): only the add
+    #[allow(clippy::too_many_arguments)]
+    pub fn gate_adaln(&self, x: *mut f32, other: P, other_half: bool, gate: *const f32, m: usize, c: usize, shift: *const f32, scale: *const f32, eps: f32, out: M)
+                      -> Result<()> {
+        let s = self.silo.ok_or_else(|| Error("no silo".into()))?;
+        // SAFETY: x [m, c] floats, other [m, c] floats or halves, gate / shift / scale c floats, out [m, c] halves.
+        ffi::check(unsafe { (s.gate_adaln)(self.g(), x, other, other_half as i32, gate, m as i64, c as i64, shift, scale, eps, out) },
+                   "silo gate add + adaptive layer norm")
+    }
+
+    /// q's and k's RMS norm and rotary rotation in place in a half qkv matrix: rows [0, m1) of stream 1 (position r % period1,
+    /// weights `w1` = (q, k)), the next m2 rows of stream 2 (position r - m1, weights `w2`) - the silo's
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_rope(&self, qkv: M, m1: usize, period1: usize, m2: usize, heads: usize, stride: usize, w1: (&DevBuf, &DevBuf), w2: (&DevBuf, &DevBuf), eps: f32,
+                   cs: &DevBuf) -> Result<()> {
+        let s = self.silo.ok_or_else(|| Error("no silo".into()))?;
+        // SAFETY: qkv [m1 + m2, stride] halves, the weights 64 floats each, cs [positions, 32, 2] floats.
+        ffi::check(unsafe { (s.qk_rope)(self.g(), qkv, m1 as i64, period1 as i64, m2 as i64, heads as i64, stride as i64, w1.0.fp(), w1.1.fp(), w2.0.fp(), w2.1.fp(),
+                                        eps, cs.fp()) }, "silo q k norm + rope")
+    }
+
+    /// w [n, k] float32 -> int8 rows q [n, k] with a scale a row (max |w| / 127): the silo's
+    pub fn quant_rows(&self, w: *const f32, n: usize, k: usize, q: M, scale: *mut f32) -> Result<()> {
+        let s = self.silo.ok_or_else(|| Error("int8 needs the silo (dist/silo/libnextsycl-auk.so)".into()))?;
+        // SAFETY: w [n, k] floats, q n * k bytes, scale n floats.
+        ffi::check(unsafe { (s.quant_rows)(self.g(), w, n as i64, k as i64, q, scale) }, "int8 rows")
+    }
+
     /// out (half) = silu(x)
     pub fn silu_half(&self, x: *const f32, n: usize, out: M) -> Result<()> {
         // SAFETY: n floats in, n halves out.
@@ -182,12 +218,18 @@ impl Ops {
     }
 }
 
-/// A matrix [n, k] on the GPU in half, with its bias (float32) when it has one
+/// ConvRot's group: 256 inputs
+pub const GROUP: usize = 256;
+
+/// A matrix [n, k] on the GPU in half (or int8 ConvRot), with its bias (float32) when it has one
 pub struct Lin {
     pub w: DevBuf,
     pub b: Option<DevBuf>,
     pub n: usize,
     pub k: usize,
+    /// int8 ConvRot: a scale a row; the rows were rotated by the normalized Hadamard matrix in groups of `GROUP` inputs
+    /// and quantized, the activations are rotated and quantized the same way as they come (the card's int8 rate)
+    pub scale: Option<DevBuf>,
 }
 
 impl Lin {
@@ -196,7 +238,15 @@ impl Lin {
     }
 
     pub fn bytes(&self) -> usize {
-        self.w.len + self.b.as_ref().map_or(0, |b| b.len)
+        self.w.len + self.b.as_ref().map_or(0, |b| b.len) + self.scale.as_ref().map_or(0, |b| b.len)
+    }
+
+    /// out [m, n] (half or float32) = x [m, k] half . W^T + bias
+    pub fn apply(&self, nsd: &Nsd, x: P, m: usize, out: M, out_dt: Dt) -> Result<()> {
+        match &self.scale {
+            None => nsd.linear(x, Dt::F16, m, self.k, self.w.ptr(), self.n, self.bias(), out, out_dt),
+            Some(s) => nsd.int8_linear(x, Dt::F16, m, self.k, self.w.ptr(), self.n, s.ptr(), self.n, self.bias(), out, out_dt, GROUP),
+        }
     }
 }
 
@@ -252,11 +302,8 @@ impl Shards {
         DevBuf::from_f32(&ops.gpu, &self.f32(name)?)
     }
 
-    /// A matrix on the GPU as half: the rows of `parts` (tensor names, every one `k` wide) stacked, each tensor's rows
-    /// reordered by `perm` (new row i = old row perm[i]) when it names one. The file's own type is converted on the
-    /// GPU (bf16 and float32 as they are; the reordering on the host)
-    #[allow(clippy::type_complexity)]
-    pub fn half_mat(&self, ops: &Ops, parts: &[(&str, Option<&[usize]>)], bias: Option<&[(&str, Option<&[usize]>)]>) -> Result<Lin> {
+    /// The size of a matrix stacked from `parts` (tensor names, every one `k` wide): (n, k)
+    fn dims(&self, parts: &[(&str, Option<&[usize]>)]) -> Result<(usize, usize)> {
         let mut k = 0;
         let mut n = 0;
         for (name, _) in parts {
@@ -268,27 +315,57 @@ impl Shards {
             k = kk;
             n += s[0];
         }
+        Ok((n, k))
+    }
+
+    /// A tensor's raw bytes with its rows reordered by `perm` (new row i = old row perm[i]): (bytes, rows, dtype)
+    fn raw_rows(&self, name: &str, perm: Option<&[usize]>, k: usize) -> Result<(Vec<u8>, usize, String)> {
+        let (f, t) = self.find(name)?;
+        let rows = t.shape[0] as usize;
+        let mut raw = f.read(t).map_err(|e| Error(e.0))?;
+        let es = elem(t)?;
+        if let Some(p) = perm {
+            if p.len() != rows {
+                return Err(Error(format!("{name}: a reordering of {} rows for {rows}", p.len())));
+            }
+            let src = raw.clone();
+            for (i, o) in p.iter().enumerate() {
+                raw[i * k * es..(i + 1) * k * es].copy_from_slice(&src[o * k * es..(o + 1) * k * es]);
+            }
+        }
+        Ok((raw, rows, t.dtype.clone()))
+    }
+
+    /// A bias vector (the parts' biases stacked, each reordered by its permutation) as float32 on the GPU
+    #[allow(clippy::type_complexity)]
+    fn bias_buf(&self, gpu: &Arc<nextsycl_core::Gpu>, bias: Option<&[(&str, Option<&[usize]>)]>) -> Result<Option<DevBuf>> {
+        let Some(bs) = bias else { return Ok(None) };
+        let mut v = Vec::new();
+        for (name, perm) in bs {
+            let x = self.f32(name)?;
+            match perm {
+                Some(p) => v.extend(p.iter().map(|o| x[*o])),
+                None => v.extend(x),
+            }
+        }
+        Ok(Some(DevBuf::from_f32(gpu, &v)?))
+    }
+
+    /// A matrix on the GPU as half: the rows of `parts` (tensor names, every one `k` wide) stacked, each tensor's rows
+    /// reordered by `perm` (new row i = old row perm[i]) when it names one. The file's own type is converted on the
+    /// GPU (bf16 and float32 as they are; the reordering on the host)
+    #[allow(clippy::type_complexity)]
+    pub fn half_mat(&self, ops: &Ops, parts: &[(&str, Option<&[usize]>)], bias: Option<&[(&str, Option<&[usize]>)]>) -> Result<Lin> {
+        let (n, k) = self.dims(parts)?;
         let gpu = &ops.gpu;
         let w = DevBuf::new(gpu, n * k * 2)?;
         let mut row = 0;
         for (name, perm) in parts {
-            let (f, t) = self.find(name)?;
-            let rows = t.shape[0] as usize;
-            let mut raw = f.read(t).map_err(|e| Error(e.0))?;
-            let es = elem(t)?;
-            if let Some(p) = perm {
-                if p.len() != rows {
-                    return Err(Error(format!("{name}: a reordering of {} rows for {rows}", p.len())));
-                }
-                let src = raw.clone();
-                for (i, o) in p.iter().enumerate() {
-                    raw[i * k * es..(i + 1) * k * es].copy_from_slice(&src[o * k * es..(o + 1) * k * es]);
-                }
-            }
+            let (raw, rows, dtype) = self.raw_rows(name, *perm, k)?;
             let stage = DevBuf::new(gpu, raw.len())?;
             stage.write(0, &raw)?;
             let dst = hp(&w, row * k);
-            match t.dtype.as_str() {
+            match dtype.as_str() {
                 "F32" => ops.to_half(stage.fp(), dst, rows * k)?,
                 "BF16" => ops.bf16_to_half(stage.ptr(), dst, rows * k)?,
                 "F16" => w.write(row * k * 2, &raw)?,
@@ -297,21 +374,41 @@ impl Shards {
             gpu.sync()?;
             row += rows;
         }
-        let b = match bias {
-            None => None,
-            Some(bs) => {
-                let mut v = Vec::new();
-                for (name, perm) in bs {
-                    let x = self.f32(name)?;
-                    match perm {
-                        Some(p) => v.extend(p.iter().map(|o| x[*o])),
-                        None => v.extend(x),
-                    }
+        Ok(Lin { w, b: self.bias_buf(gpu, bias)?, n, k, scale: None })
+    }
+
+    /// The same matrix as int8 ConvRot: float32 on the GPU, rotated along its inputs by the normalized Hadamard matrix `had`
+    /// [GROUP, GROUP] (W . H, a GEMM), quantized per row (a scale a row: the silo's `quant_rows`)
+    #[allow(clippy::type_complexity)]
+    pub fn int8_mat(&self, ops: &Ops, parts: &[(&str, Option<&[usize]>)], bias: Option<&[(&str, Option<&[usize]>)]>, had: &DevBuf) -> Result<Lin> {
+        let (n, k) = self.dims(parts)?;
+        if k % GROUP != 0 {
+            return Err(Error(format!("{}: {k} inputs, not a multiple of {GROUP}", parts[0].0)));
+        }
+        let gpu = &ops.gpu;
+        let f = DevBuf::f32(gpu, n * k)?;
+        let mut row = 0;
+        for (name, perm) in parts {
+            let (raw, rows, dtype) = self.raw_rows(name, *perm, k)?;
+            match dtype.as_str() {
+                "F32" => f.write(row * k * 4, &raw)?,
+                "BF16" => {
+                    let stage = DevBuf::new(gpu, raw.len())?;
+                    stage.write(0, &raw)?;
+                    ops.bf16_to_float(stage.ptr(), fp(&f, row * k), rows * k)?;
+                    gpu.sync()?;
                 }
-                Some(DevBuf::from_f32(gpu, &v)?)
+                d => return Err(Error(format!("{name}: {d}, not bf16 or float32"))),
             }
-        };
-        Ok(Lin { w, b, n, k })
+            row += rows;
+        }
+        let rot = DevBuf::f32(gpu, n * k)?;
+        ops.nsd.linear(f.ptr(), Dt::F32, n * k / GROUP, GROUP, had.ptr(), GROUP, none(), rot.ptr(), Dt::F32)?;
+        let w = DevBuf::new(gpu, n * k)?;
+        let scale = DevBuf::f32(gpu, n)?;
+        ops.quant_rows(rot.fp(), n, k, w.ptr(), scale.fp())?;
+        gpu.sync()?;
+        Ok(Lin { w, b: self.bias_buf(gpu, bias)?, n, k, scale: Some(scale) })
     }
 }
 

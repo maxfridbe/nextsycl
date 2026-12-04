@@ -13,8 +13,8 @@ summary: 'Tencent Hunyuan''s AuK clones a voice from a short recording in a sing
 about: 'AuK: a 1.5B flow-matching transformer (10 double-stream and 20 single-stream blocks of 1,536) over the 64-dimensional latents of a BigVGAN VAE (50 a second, 24 kHz). Its text encoder is the Qwen2.5-Omni-3B Thinker (the 36-layer language model and the audio tower, which also hears the reference recording), every layer''s output layer-normed and summed. Cloning needs only the recording (a transcript sets the length of what is said); a description in `instructions` designs a voice instead. Weights: AuK MIT, Qwen2.5-Omni Qwen Research License'
 gpus: '0'
 vram_gib: 12.5                  # its memory on the card when it runs (estimate; see docs/ports/auk.md)
-# Speed, warm (docs/ports/auk.md; its silo tunes the positional convolution and the tower's attention): a 7.9 s sentence in 2.4 s on the B70 (3.4 x real time,
-# flow tg 18.8 steps/s) and 3.5 s on the B65 (2.3 x); a 45.6 s text in 8.2 s / 12.2 s. Load 6 s (the VAE's windows run once at load).
+# Speed, warm (docs/ports/auk.md; its silo tunes the positional convolution, the tower's attention and the flow's element-wise ops): a 7.9 s sentence in 2.1 s on the B70 (3.8 x real time,
+# flow tg 21.8 steps/s) and 3.0 s on the B65 (2.6 x); a 45.6 s text in 7.4 s / 11.0 s. Load 6 s (the VAE's windows run once at load). The auk-int8 card: 1.9 s / 2.8 s.
 speech:
 - design
 - clone

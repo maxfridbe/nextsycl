@@ -64,6 +64,12 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "cache", env: "NS_AUK_CACHE", value: "8",
                    help: "recordings whose audio tower rows and VAE statistics are kept (a repeat request with the same recording or saved voice skips them: ~0.1 s instead of ~1.6 s); 0: none",
                    at: At::Load },
+    EngineOption { name: "fuse", env: "NS_AUK_FUSE", value: "1|0",
+                   help: "the silo's fused element-wise kernels in the flow (a gated add with the next adaptive layer norm; q and k's norm and rotary rotation in one launch); 0: the shared kernels",
+                   at: At::Load },
+    EngineOption { name: "int8", env: "NS_AUK_INT8", value: "0|1",
+                   help: "the flow transformer's attention and MLP matrices in int8 ConvRot (less video memory, the card's int8 rate; a quality trade: auk-int8 card)",
+                   at: At::Load },
     EngineOption { name: "profile", env: "NS_AUK_PROFILE", value: "0|1|steps",
                    help: "1: each part timed alone (the GPU drained around it: slower), tables on stderr; steps: only the stage and flow step times", at: At::Load },
 ];
@@ -270,7 +276,8 @@ impl Auk {
         if llm.n_layers() != fusion.len() {
             return Err(Error(format!("the Thinker has {} layers, the fusion {} weights", llm.n_layers(), fusion.len())));
         }
-        let dit = Dit::load(&ops, &flow, log)?;
+        let mut dit = Dit::load(&ops, &flow, o.setting("NS_AUK_INT8").is_some_and(|v| v == "1"), log)?;
+        dit.fuse = o.setting("NS_AUK_FUSE").is_none_or(|v| v != "0") && ops.fuse_ok(dit::DIM, 24, 64);
         let vae = Vae::load(&ops, &Shards::open(&[vp])?)?;
         gpu.sync()?;
         // the tiled VAE's windows are one shape each: run them once now (the kernels' first use is ~1 s each) rather than in the first request
