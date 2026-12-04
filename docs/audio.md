@@ -570,4 +570,4 @@ Options: `task` (tts, design, freeform, ip, basic, emotion, dialect), `emotion`,
 `split`, `trim` (env `NS_MING3_*`, docs/environment.md). Inline sounds `[Laughter] [Sigh] [Breathing] ...`. A clone
 without the transcript is refused. Details, parity and clone scores: [ports/ming3-tts.md](ports/ming3-tts.md).
 
-- **Speed** (B70, 2026-12-04): 49.6 latent frames/s (tg; 12.5 is real time, 4.0x), B65 39 frames/s (3.1x).
+- **Speed** (B70, 2026-12-04, with the model's silo): 88 latent frames/s (tg; 12.5 is real time, 7.0x), B65 57.7 frames/s (4.6x); a 32 s text in 4.9 s on the B70 (was 8.6 s), pp 0.2 s. NS_SILO=0: 51.7 / 41.

@@ -10,6 +10,7 @@ title: 'Ming-3.0-tts 0.5B (speech in 7 languages at 44.1 kHz: voices cloned from
 summary: 'inclusionAI''s Ming-3.0-tts speaks Chinese, English, Japanese, Korean, German, French and Spanish (and Cantonese and Sichuanese) at 44.1 kHz. It clones a voice from a recording and its transcript, designs one from a description, speaks 36 built-in voices, and takes emotion, speed, pitch and volume and inline sounds ([Laughter], [Sigh]).'
 about: 'Ming-3.0-tts-0.5b: a Qwen2 language model (24 layers, 896 wide) that reads the prompt rows (text, the speaker''s CAM++ embedding, the recording''s AudioVAE latents) and writes a hidden state a step; a flow-matching DiT patch head (8 blocks, 1024 wide, 10 Euler steps, guidance 2) that turns it into the next 64-d latent (12.5 a second); a stop head; an 8-block aggregator that feeds each latent back as the next input row; an AudioVAE decoder (a window-64 Qwen2 and an inverse STFT) to 44.1 kHz. Text goes to the model as written: the reference''s optional text normalizer (FSTs) is not ported'
 gpus: '0'
+# speed (B70 / B65, 2026-12-04, silo kernels/audio/ming3/silo): 88 / 57.7 latent frames/s (7.0x / 4.6x real time; NS_SILO=0: 51.7 / 41)
 vram_gib: 3.5                  # weights 2.55 GiB (the engine reports it) plus working buffers; an estimate, see docs/ports/ming3-tts.md
 speech:
 - voices

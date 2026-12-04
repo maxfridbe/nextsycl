@@ -15,21 +15,21 @@ use crate::ops::{fp, Lin, Ops, Weights};
 
 pub const HEAD: usize = 64;
 
-struct Block {
-    norm1: DevBuf,
-    norm2: DevBuf,
-    qkv: Lin,
-    out: Lin,
-    f1: Lin,
-    f2: Lin,
+pub(crate) struct Block {
+    pub(crate) norm1: DevBuf,
+    pub(crate) norm2: DevBuf,
+    pub(crate) qkv: Lin,
+    pub(crate) out: Lin,
+    pub(crate) f1: Lin,
+    pub(crate) f2: Lin,
 }
 
 pub struct Blocks {
-    blocks: Vec<Block>,
+    pub(crate) blocks: Vec<Block>,
     pub hidden: usize,
     heads: usize,
     ffn: usize,
-    rope: DevBuf,
+    pub(crate) rope: DevBuf,
 }
 
 pub struct DCache {

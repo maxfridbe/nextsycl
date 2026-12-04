@@ -52,7 +52,7 @@ nextsycl runs it as the arch `ming3` (`audio/ming3`, kernels in `kernels/audio/m
    latent mean at cos 0.79; four gives 0.999999.
 2. **The LM's residual stream passes 65,504.** Layer 3's down projection takes inputs to 2e4 and sums to 7e4 (the
    residual reaches 7.4e4): half precision overflows to inf and then NaN for the rest of the prompt. The down projections
-   are done by the engine's own float32 kernel (rows in groups of 8); every other product is half with float32 sums.
+   are done by float32 kernels (the engine's, rows in groups of 8, or the silo's tiled one for a prompt); every other product is half with float32 sums.
 3. **The generation loop's 1-wide attention mask.** The reference's `sample` passes `attention_mask = ones(1, 1)` for the
    cached steps; transformers 4.57 pads it with zeros on the right to the cache length, so a step then sees only the
    first key and the speech is garbage (it ran on 40 steps and never stopped). With the mask over the whole cache (what
@@ -88,11 +88,60 @@ reference in two precisions do.
 
 ## Speed
 
-B70, `audio gen` of a 32 s text (cloned voice, 7 sentences, 6 fragments of the splitter; seed 1), 2026-12-04:
-**tg** 404 latent frames in 8.2 s = **49.6 frames/s (4.0x real time)**, the whole call 32.0 s of speech in 8.5 s
-(3.8x); the prompt (pp, 104-180 rows) 0.3 s; the decoder 0.1 s. B65: **39 frames/s (3.1x)**, 10.7 s for 32 s. A sentence
-(5.5 s of speech) takes 1.7-1.9 s on the B70 including the model's first-call set-up. One frame is the LM step, ten DiT
-steps of eight blocks (two branches) and the aggregator, one sync.
+`audio gen` of a 32 s text (cloned voice, 7 sentences, 6 fragments of the splitter; seed 1) and of one sentence (5.2 s of
+speech), 2026-12-04, two runs each (they agree to 0.1 frames/s). tg = latent frames made a second (12.5 is real time), pp
+= the prompt rows' time:
+
+| | before (shared kernels) | silo (NS_SILO=0: shared kernels) | after (silo) |
+|---|---|---|---|
+| B70, 32 s text: tg | 49.6 frames/s (4.0x) | 51.7 | **88.0 frames/s (7.0x)** |
+| B70, 32 s text: whole call | 8.6 s | | **4.9 s** (6.5x) |
+| B70, one sentence: tg / whole | 1.3 s / 1.7 s | 1.3 s / 1.7 s | **0.7 s / 1.0 s** |
+| B65, 32 s text: tg | 39.1 frames/s (3.1x) | 41 (sentence) | **57.7 frames/s (4.6x)** |
+| B65, 32 s text: whole call | 10.7 s | | **7.3 s** |
+| B65, one sentence: tg / whole | | 1.6 s / 2.0 s | **1.1 s / 1.4 s** |
+| pp (104-180 rows) | 0.3 s | 0.3 s | 0.2 s (B70), 0.3 s (B65) |
+| host launches a frame | about 1,300 kernels | about 1,300 | 2 command-graph launches |
+
+("NS_SILO=0" is today's tree with the silo off: it differs from "before" only by the prompt change below.)
+
+### Tuning (silo `kernels/audio/ming3/silo`, `audio/ming3/src/model/fast.rs`)
+
+The frame was 20 ms, made of about 1,300 small kernels. What paid:
+
+1. **The silo's own fused products** (`mgs.cpp`): one gemv takes half weights and float32 activations for 1, 2 or 6 rows,
+   with the RMS norm read into the product (the batched sum of squares, one barrier), the GELU or SwiGLU taken out of it,
+   and the residual add; the matrix is read once for its rows, two matrix rows a sub-group and eight weights a lane, K
+   split over sub-groups when N is narrow. The LM's rotary + cache store is one kernel, the 1-row attention one kernel
+   (a work-group a head, the position read from device memory), the DiT's rotary + grouped attention one, the flow's
+   input rows (with both x_embedder dots) and its final norm + projection + guided update one each. The kernel count a frame
+   fell well under the 1,300 (not counted exactly).
+2. **Two command graphs** (`ext_oneapi_graph`): the LM step and the flow + aggregator + stop head are recorded once per
+   session and replayed (position and noise read from device buffers, so one recording serves every frame): two launches a frame.
+   The graph and direct launches of the same kernels run at the same speed (the card is the limit; a graph boundary costs
+   under 1 us), so the gain is the fusion, not the launch.
+3. **Prompt**: the prompt rows' down projections (the float32 ones: sums past half precision) are a tiled float32 product
+   (64 rows x 32 outputs a group, each weight read once a tile of rows, not once a group of 8): 80 ms -> 42 ms of a
+   fragment's first two steps. The prompt pass runs a multiple of 32 rows (the extra rows are causal-masked after the real
+   ones), so oneDNN's per-shape primitives (a few ms each) are made once and reused by the next fragment, and the session
+   (buffers and graphs) is kept for the next fragment: a fragment's set-up 9 ms -> 2.6 ms.
+
+Where a frame goes now (B70, `NS_MG3_PROFILE=1`, kernels timed one at a time so each includes its own launch): the DiT is
+about 70 % of it (qkv, ffn up and ffn down 28 us each, out 15 us, attention 9 us, 440 calls each a frame), the LM 11 ms of
+every 100. What did not pay: rows of the matrix a sub-group 1 or 4 (R = 2 wins), 4 weights a lane, an unrolled k loop,
+other sub-group targets (512 to 4,096 within 2 %). The gemv is instruction-bound, not memory-bound: re-running the 6.3 MB qkv
+product with its matrix hot in cache still takes 18.5 us, and with its x reads removed the kernel took about the same.
+**Left**: an XMX (joint_matrix) product would help the DiT's 6-row products, but needs half activations, which is a
+precision change (an option with its own quality check, not the default); int8 weights likewise; a per-hardware variant
+for the B65 (57.7 frames/s with the B70's configuration; none was tried).
+
+**Exactness**: `nextsycl audio check` on the dump above, silo on: B70 worst relative error 4.95e-3 (the stage table's
+6.9e-3 before), z0 7.7e-4, z per step max 8.5e-4, stop step 23, free-running cos 0.9976, speech cos 0.999996; B65 worst
+3.6e-3, stop 23; NS_SILO=0 6.9e-3 as before. Clone evaluation (the four speakers, two sentences): mean likeness 0.953
+(0.952 before), WER 0 on all eight; per speaker 0.964 / 0.960, 0.936 / 0.931, 0.943 / 0.940, 0.973 / 0.974.
+
+Switches: `NS_SILO=0` (shared kernels), `NS_MG3_FAST=0` (the engine's own per-launch path, silo ops unused),
+`NS_MG3_GRAPH=0` (the silo's kernels launched directly, no graphs), `NS_MG3_PROFILE=1`, `NS_MG3_TIMES=1`.
 
 ## Memory
 

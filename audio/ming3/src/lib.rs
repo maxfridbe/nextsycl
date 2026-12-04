@@ -28,6 +28,7 @@ pub mod lm;
 pub mod model;
 pub mod onnx;
 pub mod ops;
+mod silo;
 pub mod vae;
 
 use std::collections::HashMap;
@@ -42,7 +43,7 @@ use nextsycl_tok::Tokenizer;
 
 use crate::campplus::CamPlus;
 use crate::front::Controls;
-use crate::model::{Model, LATENT, MAX_CTX, MAX_LAT};
+use crate::model::{Model, Session, LATENT, MAX_CTX, MAX_LAT};
 use crate::ops::{Ops, Weights};
 use crate::vae::{Vae, SPAN};
 
@@ -110,6 +111,9 @@ pub struct Ming3 {
     pub spk: CamPlus,
     /// speaker embeddings by the recording (its samples' hash), so a saved voice is embedded once
     spk_cache: Mutex<HashMap<u64, Vec<f32>>>,
+    /// the last fragment's session (its buffers and command graphs), by the flow steps it was made for: the next
+    /// fragment of the request - or the next request - takes it instead of allocating and recording again
+    spare: Mutex<Option<(usize, Session)>>,
     loaded: Instant,
     load_s: f64,
 }
@@ -173,7 +177,7 @@ impl Ming3 {
         gpu.sync()?;
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("{ARCH} on {} in {load_s:.0} s ({:.2} GiB of weights)", gpu.name, (model.bytes() + vae.bytes()) as f64 / (1u64 << 30) as f64));
-        Ok(Ming3 { ops, nsd, tok, model, vae, spk, spk_cache: Mutex::new(HashMap::new()), loaded: Instant::now(), load_s })
+        Ok(Ming3 { ops, nsd, tok, model, vae, spk, spk_cache: Mutex::new(HashMap::new()), spare: Mutex::new(None), loaded: Instant::now(), load_s })
     }
 
     /// A recording's speaker embedding (192): 16 kHz, a Kaldi filter bank, CAM++
@@ -298,15 +302,27 @@ impl Ming3 {
             )));
         }
         let (ops, nsd, m) = (&self.ops, &self.nsd, &self.model);
-        let s = m.session(ops, nsd, steps)?;
+        let times = std::env::var("NS_MG3_TIMES").is_ok_and(|v| v == "1");
+        let tf = Instant::now();
+        let spare = self.spare.lock().map_err(|_| Error("session cache".into()))?.take();
+        let s = match spare {
+            Some((k, s)) if k == steps => s,
+            _ => m.session(ops, nsd, steps)?,
+        };
         let spk_rows: Vec<(usize, Option<Vec<f32>>)> = lay.speakers.iter().map(|r| (*r, speaker.map(<[f32]>::to_vec))).collect();
         m.fill_prompt(ops, nsd, &s, &lay.ids, &spk_rows, lay.latent.zip(prompt.map(|p| p.0)))?;
+        let t_prep = tf.elapsed().as_secs_f64();
         let budget = (MAX_CTX - l).min(max);
+        let mut t_first = 0.0;
         let mut out = Vec::new();
         let (mut n, mut p0) = (l, 0usize);
         for i in 0..budget {
             let noise: Vec<f32> = (0..LATENT).map(|_| rng.normal()).collect();
+            let ts = Instant::now();
             let (lat, stop) = m.step(ops, nsd, &s, n, p0, &noise, cfg, None, None)?;
+            if times && i < 2 {
+                t_first += ts.elapsed().as_secs_f64();
+            }
             out.extend_from_slice(&lat);
             progress(Step { phase: "tokens", at: (base + i + 1) as u32, of: of as u32, seconds: t0.elapsed().as_secs_f64() })?;
             if stop > 0.5 && i > 3 {
@@ -315,6 +331,11 @@ impl Ming3 {
             p0 += n;
             n = 1;
         }
+        if times {
+            eprintln!("ming3 times: session + prompt rows {:.1} ms, steps 0-1 {:.1} ms, the {} frames {:.2} s ({:.2} ms a frame)", t_prep * 1e3, t_first * 1e3, out.len() / LATENT,
+                      tf.elapsed().as_secs_f64(), (tf.elapsed().as_secs_f64() - t_prep - t_first) * 1e3 / (out.len() / LATENT).max(1) as f64);
+        }
+        *self.spare.lock().map_err(|_| Error("session cache".into()))? = Some((steps, s));
         Ok(out)
     }
 

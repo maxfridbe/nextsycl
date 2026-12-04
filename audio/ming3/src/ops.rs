@@ -32,11 +32,13 @@ pub fn nul() -> P {
 pub struct Ops {
     pub gpu: Arc<Gpu>,
     k: &'static ffi::Api,
+    /// the model's silo (kernels/audio/ming3/silo), when there is one
+    pub silo: Option<&'static crate::silo::Silo>,
 }
 
 impl Ops {
     pub fn new(gpu: &Arc<Gpu>) -> Result<Ops> {
-        Ok(Ops { gpu: gpu.clone(), k: ffi::api()? })
+        Ok(Ops { gpu: gpu.clone(), k: ffi::api()?, silo: crate::silo::silo()? })
     }
 
     fn g(&self) -> *mut c_void {
@@ -160,6 +162,11 @@ impl Lin {
     /// model's down projections, whose inputs reach 2e4 and sums 7e4 in layer 3 - past half precision (65,504)
     pub fn apply_wide(&self, ops: &Ops, x: *const f32, m: usize, out: *mut f32, acc: bool) -> Result<()> {
         let bias = self.b.as_ref().map_or(nul(), |b| b.ptr());
+        // many rows (a prompt): the silo's tiled float32 product reads the matrix once a tile of rows, not once a group of 8
+        if let (Some(k), true, true) = (ops.silo, m > 8, self.b.is_none() && self.k.is_multiple_of(32)) {
+            // SAFETY: rows of x [m, k] and out [m, n], the half matrix [n, k].
+            return ffi::check(unsafe { (k.gemm_f32)(ops.gpu.raw(), x, m as i64, self.k as i64, self.w.ptr(), self.n as i64, out, acc as i32) }, "wide product");
+        }
         let mut r = 0;
         while r < m {
             let c = (m - r).min(8);

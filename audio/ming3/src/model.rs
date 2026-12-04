@@ -20,6 +20,8 @@ use crate::dit::{Blocks, DCache};
 use crate::lm::{Cache, Lm};
 use crate::ops::{fp, Lin, Ops, Weights};
 
+mod fast;
+
 pub const LATENT: usize = 64;
 pub const WIDTH: usize = 1024;
 pub const HID: usize = 896;
@@ -96,6 +98,8 @@ pub struct Session {
     tmb: Vec<DevBuf>,
     tyu: Vec<DevBuf>,
     times: Vec<f32>,
+    /// the silo path: a frame as fused kernels in command graphs (fast.rs)
+    fast: Option<fast::Fast>,
 }
 
 /// What a check reads back of a step
@@ -152,7 +156,9 @@ impl Model {
         let times: Vec<f32> = flow_times(steps).into_iter().map(|t| t as f32).collect();
         let rows = 2 * MAX_LAT;
         let lmc = self.lm.cache(ops, MAX_CTX, MAX_CTX)?;
-        let s = Session {
+        // the pass's extra rows start from zeros, not whatever the card's memory held
+        lmc.x.fill(0)?;
+        let mut s = Session {
             dc: self.dit.cache(ops, 6)?,
             ac: self.agg.cache(ops, rows)?,
             y: DevBuf::f32(g, LATENT)?,
@@ -172,6 +178,7 @@ impl Model {
             tmb: (0..steps).map(|_| DevBuf::f32(g, WIDTH)).collect::<Result<_>>()?,
             tyu: (0..steps).map(|_| DevBuf::f32(g, WIDTH)).collect::<Result<_>>()?,
             times,
+            fast: None,
             lmc,
         };
         // t_embedder(t_i) for every step, and its sum with the null condition (c_embedder's bias)
@@ -186,6 +193,7 @@ impl Model {
             ops.add_row(s.tmb[i].fp(), cb.fp(), WIDTH, s.tyu[i].fp())?;
         }
         g.sync()?;
+        s.fast = fast::Fast::build(self, ops, &s)?;
         Ok(s)
     }
 
@@ -262,8 +270,11 @@ impl Model {
     #[allow(clippy::too_many_arguments)]
     pub fn step(&self, ops: &Ops, nsd: &Nsd, s: &Session, n: usize, p0: usize, noise: &[f32], cfg: f32, teacher: Option<&[f32]>, trace: Option<&mut Trace>)
                 -> Result<(Vec<f32>, f32)> {
+        if let Some(f) = &s.fast {
+            return self.step_fast(ops, nsd, s, f, n, p0, noise, cfg, teacher, trace);
+        }
         let g = &ops.gpu;
-        self.lm.run(ops, nsd, &s.lmc, n, p0, None)?;
+        self.lm.run(ops, nsd, &s.lmc, pass_rows(n), p0, None)?;
         let z = fp(&s.lmc.out, (n - 1) * HID);
         self.ce.apply(ops, nsd, z, 1, &s.lmc.xh, &s.lmc.tmp, s.cz.fp(), false)?;
         self.xe.apply(ops, nsd, s.hist.fp(), 1, &s.lmc.xh, &s.lmc.tmp, s.eh.fp(), false)?;
@@ -309,6 +320,18 @@ impl Model {
             t.agg = s.lmc.x.to_f32()?[..HID].to_vec();
         }
         Ok((lat, p1))
+    }
+}
+
+/// Rows a prompt pass runs: `n` rounded up to a multiple of 32 (at most the cache's), so the half products' primitives
+/// (oneDNN makes one per shape, a few ms each) repeat from one fragment to the next. The extra rows are after the real
+/// ones and every attention is causal, so they change nothing before them; their cache entries are written over by the
+/// decode steps before anything reads them.
+pub fn pass_rows(n: usize) -> usize {
+    if n > 1 {
+        n.next_multiple_of(32).min(MAX_CTX)
+    } else {
+        n
     }
 }
 
