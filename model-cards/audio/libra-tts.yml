@@ -14,7 +14,7 @@ vram_gib: 2.1                   # its memory on the card in a run (measured on a
 speech:
 - voices
 - events
-- enrolled                      # speaks saved voices enrolled for it (experimental: reference/libratts/enroll.py; docs/ports/libra-tts.md)
+- enrolled                      # speaks saved voices enrolled for it (nextsycl audio voice enroll NAME --arch libra-tts, on the GPU; docs/ports/libra-tts.md)
 # not `clone`: a recording's x-vector in the voice's place (ref_audio, with the optional speaker file) is experimental
 # and below the nearest built-in voice in likeness (docs/ports/libra-tts.md) - saved voices go to the models that clone
 annotations_note: 'Inline vocal tags the model was trained on, each a word of its own: <laugh>, <chuckle>, <giggle>, <snicker>, <sigh>, <gasp>, <breath>, <heavy breath>, <exhales>, <phew>, <short pause>, <long pause>, <cough>, <throat-clearing>, <sneeze>, <yawn>, <sob>, <cry>, <whimper>, <groan>, <tsk>, <shout>. Numbers, dates, times and currencies are read as written.'

@@ -16,11 +16,12 @@
 //! A voice is a row of codec_emb.W (ids 3062-3071). A cloned voice puts another row there: the x-vector of a
 //! recording from Qwen3-TTS Base's speaker encoder (the card's `speaker` file: the Base checkpoint, only its
 //! speaker_encoder tensors read), or a saved voice's enrolled row (`enrolled`, a [2048] .npy:
-//! reference/libratts/enroll.py fits it to the voice's recording through the frozen model). `check` compares the
+//! enrol.rs fits it on the GPU to the voice's recording through the frozen model, as reference/libratts/enroll.py). `check` compares the
 //! stages with reference/libratts/ref.py's dumps (libra_tts' own code, float32 on the CPU).
 
 pub mod check;
 pub mod draw;
+pub mod enrol;
 pub mod front;
 pub mod model;
 
@@ -61,7 +62,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "top-k", env: "NS_LIBRA_TOP_K", value: "50", help: "the first code's top-k", at: At::Request },
     EngineOption { name: "pace", env: "NS_LIBRA_PACE", value: "slow|fast", help: "with a style (instructions): read it slower or faster", at: At::Request },
     EngineOption { name: "enrolled", env: "NS_LIBRA_ENROLLED", value: "FILE.npy",
-                   help: "a saved voice's enrolled voice row [2048] (reference/libratts/enroll.py) in the voice's place", at: At::Both },
+                   help: "a saved voice's enrolled voice row [2048] (nextsycl audio voice enroll NAME --arch libra-tts) in the voice's place", at: At::Both },
     EngineOption { name: "in-context", env: "NS_LIBRA_IN_CONTEXT", value: "0|1",
                    help: "a recording with its transcript: its codec frames ahead of the new ones, the model continuing them (default 1 for an enrolled saved voice, else 0)",
                    at: At::Request },
@@ -218,7 +219,7 @@ pub struct Layout {
 }
 
 /// The voice slot's mark in a layout
-const VOICE_SLOT: i32 = -1;
+pub(crate) const VOICE_SLOT: i32 = -1;
 
 /// build_prompt: `ids` the template's (`<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n`), `style`
 /// the instruction's (`<|im_start|>user\n{style}<|im_end|>\n`)
@@ -239,6 +240,17 @@ pub fn layout(c: &Config, ids: &[u32], lang: i32, style: &[u32]) -> Result<Layou
     codec.extend(std::iter::repeat_n(Some(c.pad), body.len() + 1));
     codec.push(Some(c.bos));
     Ok(Layout { text, codec })
+}
+
+/// The template's ids of an utterance (`<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n`, NFC first
+/// as the tokenizer's normalizer; Chinese's rare tokens split)
+pub fn template_ids(tok: &Tokenizer, front: &Front, utterance: &str, lang: &str) -> Vec<u32> {
+    let t = format!("<|im_start|>assistant\n{utterance}<|im_end|>\n<|im_start|>assistant\n").nfc().collect::<String>();
+    let ids = tok.encode(&t);
+    if lang != "zh" {
+        return ids;
+    }
+    front.split_rare(ids, &|t| tok.decode(&[t]), &|s| tok.encode_ordinary(s))
 }
 
 /// What a request asks for, resolved
@@ -337,12 +349,7 @@ impl Libra {
 
     /// The template's ids of an utterance (NFC first, as the tokenizer's normalizer)
     pub fn ids(&self, utterance: &str, lang: &str) -> Vec<u32> {
-        let t = format!("<|im_start|>assistant\n{utterance}<|im_end|>\n<|im_start|>assistant\n").nfc().collect::<String>();
-        let ids = self.tok.encode(&t);
-        if lang != "zh" {
-            return ids;
-        }
-        self.front.split_rare(ids, &|t| self.tok.decode(&[t]), &|s| self.tok.encode_ordinary(s))
+        template_ids(&self.tok, &self.front, utterance, lang)
     }
 
     /// The style instruction's ids

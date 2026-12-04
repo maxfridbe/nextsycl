@@ -1,5 +1,6 @@
 //! A saved voice enrolled for a speech model without an encoder (Voxtral TTS: its open weights have none, so a voice
-//! is fitted through its decoder - `nextsycl audio voice enroll`, experimental) as a front-door job:
+//! is fitted through its decoder - `nextsycl audio voice enroll`, experimental; Libra-TTS: its voice row fitted
+//! through the frozen model on the card, `--arch libra-tts`) as a front-door job:
 //! `audio.voices.enroll {name}` (the audio page's "enroll for Voxtral" too). The job asks for a card like any load:
 //! one of the model's cards (or `gpu`) with the fit's memory and 1.5 GiB more free - idle work there stops for it -,
 //! never one a load is under way on, nothing while a GPU run holds the cards (crate::gpulock); while it runs its
@@ -20,8 +21,20 @@ type Fail = (u16, String);
 /// What a fit takes on its card, MiB (a 15 s clip through the decoder on a B65: ~6 GiB; the command's ENROLL_GIB)
 pub(super) const ENROLL_MB: u64 = 8192;
 
-/// The fit's steps by default and at most
+/// What Libra-TTS's fit takes (its float32 weights and a 15 s clip's activations: ~2.5 GiB)
+pub(super) const LIBRA_ENROLL_MB: u64 = 4096;
+
+/// The card memory an architecture's fit takes, MiB
+pub(super) fn enroll_mb(arch: &str) -> u64 {
+    if arch == "libra-tts" { LIBRA_ENROLL_MB } else { ENROLL_MB }
+}
+
+/// The architectures that enroll voices
+const ENROLLS: &[&str] = &["voxtral-tts", "libra-tts"];
+
+/// The fit's steps by default (Voxtral's; Libra's 150) and at most
 const STEPS: u64 = 2000;
+const LIBRA_STEPS: u64 = 150;
 const MAX_STEPS: u64 = 20000;
 
 /// The step a line of the fit's output reports (enroll.py prints {"step": N, "loss": ...} every 50)
@@ -53,8 +66,8 @@ impl Home {
             return Err((404, format!("name {name}: no saved voice of that name (audio.voices.list)")));
         }
         let m = enroll_model(b, all)?;
-        if s(m, "arch") != "voxtral-tts" {
-            return Err((400, format!("model {}: only Voxtral TTS (voxtral-tts) enrolls voices", s(m, "id"))));
+        if !ENROLLS.contains(&s(m, "arch").as_str()) {
+            return Err((400, format!("model {}: only Voxtral TTS (voxtral-tts) and Libra-TTS (libra-tts) enroll voices", s(m, "id"))));
         }
         if let Some(g) = b.get("gpu").filter(|g| !g.is_null()) {
             if g.as_u64().is_none_or(|g| g as usize >= self.ncards()) {
@@ -88,9 +101,9 @@ impl Home {
                 if g.is_empty() { (0..self.ncards()).collect() } else { g }
             }
         };
-        let gpu = self.enroll_card(&name, &gpus, job)?;
-        let steps = b["steps"].as_u64().unwrap_or(STEPS);
-        let r = self.enroll_run(&name, gpu, steps, job);
+        let gpu = self.enroll_card(&name, &gpus, enroll_mb(&arch), job)?;
+        let steps = b["steps"].as_u64().unwrap_or(if arch == "libra-tts" { LIBRA_STEPS } else { STEPS });
+        let r = self.enroll_run(&name, &arch, gpu, steps, job);
         self.pending.lock().unwrap().retain(|p| !(p.gpu == gpu && p.port == 0));
         let secs = r?;
         let report: Value = lib.enrolled_path(&name, &arch).and_then(|p| std::fs::read(p.with_extension("json")).ok())
@@ -106,8 +119,8 @@ impl Home {
     /// A card for the fit: the first of `gpus` with its memory and the spare free (idle work there stopped for it),
     /// no load under way on it, no GPU run holding the cards; reserved (life.rs free_mb) until the fit ends. Waits
     /// as a job waits for room (cancel ends it)
-    fn enroll_card(&self, name: &str, gpus: &[usize], job: Option<&str>) -> Result<usize, Fail> {
-        let want = ENROLL_MB + super::life::MARGIN_MB;
+    fn enroll_card(&self, name: &str, gpus: &[usize], mb: u64, job: Option<&str>) -> Result<usize, Fail> {
+        let want = mb + super::life::MARGIN_MB;
         let what = format!("enrolling {name}");
         let mut t0 = Instant::now();
         loop {
@@ -130,7 +143,7 @@ impl Home {
                     let mut p = self.pending.lock().unwrap();
                     // (a load that started meanwhile on that card: the next try)
                     if !p.iter().any(|x| x.gpu == g && x.answered.is_none()) {
-                        p.push(super::Pending { gpu: g, port: 0, mb: ENROLL_MB, answered: None, kind: String::new(), model: String::new() });
+                        p.push(super::Pending { gpu: g, port: 0, mb, answered: None, kind: String::new(), model: String::new() });
                         return Ok(g);
                     }
                 }
@@ -152,12 +165,12 @@ impl Home {
 
     /// The fit on card `gpu`, its progress noted from its output (a run on the page), a cancel stopping its
     /// container; its seconds
-    fn enroll_run(&self, name: &str, gpu: usize, steps: u64, job: Option<&str>) -> Result<f64, Fail> {
+    fn enroll_run(&self, name: &str, arch: &str, gpu: usize, steps: u64, job: Option<&str>) -> Result<f64, Fail> {
         let (rid, log) = self.new_run(format!("audio voice enroll {name} on GPU {gpu}"));
         let f = std::fs::File::create(&log).map_err(|e| (500, format!("{}: {e}", log.display())))?;
         let f2 = f.try_clone().map_err(|e| (500, e.to_string()))?;
         let mut child = std::process::Command::new(&self.o.exe)
-            .args(["audio", "voice", "enroll", name, "--direct", "--gpu", &gpu.to_string(), "--steps", &steps.to_string()])
+            .args(["audio", "voice", "enroll", name, "--arch", arch, "--direct", "--gpu", &gpu.to_string(), "--steps", &steps.to_string()])
             .stdin(std::process::Stdio::null()).stdout(f).stderr(f2).spawn()
             .map_err(|e| {
                 self.finish(rid, -1);

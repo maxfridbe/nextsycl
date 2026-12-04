@@ -174,7 +174,8 @@ nextsycl models pull libra-tts [--optional]          # --optional: Qwen3-TTS Bas
 nextsycl audio gen "Some days, the smallest moments are the ones we remember." --model libra-tts --voice nina \
                    [--language en] [--instructions warm --opt-pace slow] [--seed N] [--opt-greedy 1]
 nextsycl audio gen "..." --model libra-tts --ref-audio voice.wav           # method 1: the recording's x-vector as the voice
-nextsycl audio voice enroll NAME --arch libra-tts    # method 2: the saved voice's row fitted (CPU); then --voice NAME
+nextsycl audio voice enroll NAME --arch libra-tts [--gpu N]   # method 2: the saved voice's row fitted on the GPU (~10 s); then --voice NAME
+nextsycl audio libra-fit --clips CLIPS.json --out ROW.npy     # the same over several recordings (enroll.py's command line)
 nextsycl audio check <reference dump dir> --model libra-tts [--stages prompt,frames,codec,speed]
 ```
 
@@ -199,9 +200,19 @@ nextsycl audio check <reference dump dir> --model libra-tts [--stages prompt,fra
   encoder - a voice is one row of codec_emb in the prompt's voice slot. Qwen3-TTS Base's x-vector of a recording lies
   nearest its own voice's row (13 of 13 of Libra's samples) but, in the slot, does not clone (WavLM likeness 0.75 on
   four LibriSpeech speakers against 0.87 for the nearest built-in voice). A row **enrolled** on the speaker's speech
-  (`nextsycl audio voice enroll NAME --arch libra-tts`: the model frozen, the row trained on teacher-forced codes,
-  `reference/libratts/enroll.py` on the CPU) together with the recording's frames **in context** (`--opt-in-context
-  1`, the default for an enrolled saved voice) reaches 0.92 (Qwen3-TTS Base's own clones 0.95-0.96), word for word.
+  (`nextsycl audio voice enroll NAME --arch libra-tts`: the model frozen, the row trained on teacher-forced codes)
+  together with the recording's frames **in context** (`--opt-in-context 1`, the default for an enrolled saved voice)
+  reaches 0.92 (Qwen3-TTS Base's own clones 0.95-0.96), word for word.
+- **Enrolment on the GPU** (`audio/qwen3tts/src/libra/enrol.rs`, the qwen3tts silo's `lts.h` kernels): the frozen
+  model's forward pass with its activations kept and the backward pass to the voice row written out in float32 (the
+  products oneMKL's, plain kernels for the norms, rotary positions, attention, SwiGLU and cross-entropy), Adam on the
+  host - enroll.py's loss exactly (the first codes and the end, plus 0.5 x the residual codes over 64 frames). With
+  enroll.py's draws replayed (`reference/libratts/plan.py`) the fitted row is enroll.py's to rel 6e-6 to 1.7e-4
+  (cosine 1.000000; the loss curve within 1e-4) on five fits; a 15 s saved voice's 150 steps take 5.5 s on the B70
+  and 9 s on the B65 (enroll.py: 64-78 s on 16 CPU threads), ~7 s from the command on the host with the container's
+  start. The recording's codes are the codec's encoder's (identical to the reference tokenizer's in 2,375 of 2,377
+  frames checked). The CPU fit stays as `--python`. The front door's job takes it too (`audio.voices.enroll`
+  with a libra-tts model: wired, not tried on the live door).
 
 ## Breeze TTS 2
 

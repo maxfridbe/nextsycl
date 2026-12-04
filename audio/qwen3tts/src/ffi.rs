@@ -143,3 +143,76 @@ pub fn check(rc: c_int, what: &str) -> nextsycl_core::Result<()> {
     let why = nextsycl_core::api().map(|a| a.error()).unwrap_or_default();
     Err(nextsycl_core::Error(format!("{what}: {why}")))
 }
+
+/// Libra-TTS's enrolment kernels (kernels/audio/qwen3tts/silo/lts.h, in the same silo library): the forward pass
+/// with its activations kept and the backward pass, float32
+#[allow(clippy::type_complexity)]
+pub struct Lts {
+    pub supported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
+    pub gemm: unsafe extern "C" fn(G, c_int, c_int, i64, i64, i64, f32, *const f32, i64, *const f32, i64, f32, *mut f32, i64, c_int) -> c_int,
+    pub rms: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *const f32, f32, *mut f32, i64, *mut f32) -> c_int,
+    pub rms_bwd: unsafe extern "C" fn(G, *const f32, i64, *const f32, i64, i64, i64, *const f32, *const f32, *mut f32, i64, c_int) -> c_int,
+    pub qk: unsafe extern "C" fn(G, *const f32, i64, i64, *const f32, f32, i64, *const f32, *mut f32, *mut f32) -> c_int,
+    pub qk_bwd: unsafe extern "C" fn(G, *const f32, *const f32, i64, i64, *const f32, *const f32, i64, *const f32, *mut f32) -> c_int,
+    pub attn: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, i64, i64, i64, i64, f32, *mut f32, *mut f32) -> c_int,
+    pub attn_bwd: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, *const f32, *const f32, i64, i64, i64, i64, f32, *mut f32, *mut f32, *mut f32,
+                                       *mut f32) -> c_int,
+    pub swiglu: unsafe extern "C" fn(G, *const f32, *const f32, i64, *mut f32) -> c_int,
+    pub swiglu_bwd: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, i64, *mut f32, *mut f32) -> c_int,
+    pub xent: unsafe extern "C" fn(G, *mut f32, i64, i64, i64, *const i32, f32, *mut f32) -> c_int,
+    pub scatter: unsafe extern "C" fn(G, *mut f32, i64, *const f32, i64, *const i32, i64, i64, c_int) -> c_int,
+    pub gather: unsafe extern "C" fn(G, *mut f32, i64, *const f32, i64, *const i32, i64, i64) -> c_int,
+    pub add_row: unsafe extern "C" fn(G, *mut f32, i64, i64, i64, *const f32, f32) -> c_int,
+    pub copy: unsafe extern "C" fn(G, *mut f32, i64, *const f32, i64, i64, i64) -> c_int,
+    pub fill: unsafe extern "C" fn(G, *mut f32, i64, f32) -> c_int,
+    pub axpy: unsafe extern "C" fn(G, *mut f32, *const f32, i64, f32) -> c_int,
+    pub silu: unsafe extern "C" fn(G, *mut f32, i64) -> c_int,
+}
+
+// SAFETY: function pointers into the silo library, which stays loaded for the process.
+unsafe impl Send for Lts {}
+unsafe impl Sync for Lts {}
+
+/// The enrolment kernels (an error without the silo: enrolment has no shared fallback)
+pub fn lts() -> nextsycl_core::Result<&'static Lts> {
+    static LTS: OnceLock<std::result::Result<Lts, String>> = OnceLock::new();
+    LTS.get_or_init(|| {
+        let lib = nextsycl_core::silo("qwen3tts").map_err(|e| e.0)?
+            .ok_or("Libra's enrolment runs on the qwen3tts silo (dist/silo/libnextsycl-qwen3tts.so: ./build.sh kernels; not with NS_SILO=0)")?;
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = lib.symbol($name);
+                if p.is_null() {
+                    return Err(format!("{}: no {} (rebuild it: ./build.sh kernels)", lib.path.display(), $name));
+                }
+                // SAFETY: the symbol is declared in lts.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }
+            }};
+        }
+        Ok(Lts {
+            supported: sym!("ns_lts_supported"),
+            gemm: sym!("ns_lts_gemm"),
+            rms: sym!("ns_lts_rms"),
+            rms_bwd: sym!("ns_lts_rms_bwd"),
+            qk: sym!("ns_lts_qk"),
+            qk_bwd: sym!("ns_lts_qk_bwd"),
+            attn: sym!("ns_lts_attn"),
+            attn_bwd: sym!("ns_lts_attn_bwd"),
+            swiglu: sym!("ns_lts_swiglu"),
+            swiglu_bwd: sym!("ns_lts_swiglu_bwd"),
+            xent: sym!("ns_lts_xent"),
+            scatter: sym!("ns_lts_scatter"),
+            gather: sym!("ns_lts_gather"),
+            add_row: sym!("ns_lts_add_row"),
+            copy: sym!("ns_lts_copy"),
+            fill: sym!("ns_lts_fill"),
+            axpy: sym!("ns_lts_axpy"),
+            silu: sym!("ns_lts_silu"),
+        })
+    })
+    .as_ref()
+    .map_err(|e| nextsycl_core::Error(e.clone()))
+}

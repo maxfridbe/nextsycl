@@ -126,13 +126,13 @@ pub fn needs_runtime(args: &[String]) -> bool {
         || (cmd.first() == Some(&"serve") && cmd.get(1).is_some_and(|m| Path::new(m).exists()))
         || (matches!(a.first(), Some(&("image" | "video" | "audio" | "model3d" | "3d"))) && matches!(a.get(1), Some(&("selftest" | "check"))))
         // commands that make an answer from a file (a recording, a picture): they need no --here
-        || (a.first() == Some(&"audio") && matches!(a.get(1), Some(&("transcribe" | "stt" | "isolate"))))
+        || (a.first() == Some(&"audio") && matches!(a.get(1), Some(&("transcribe" | "stt" | "isolate" | "libra-fit"))))
         || (a.first() == Some(&"image") && matches!(a.get(1), Some(&("upscale" | "upscale-check" | "vectorize" | "remove-background"))))
 }
 
 /// Whether the kernel library loads here: every library it links found (oneAPI's are inside the image, not on a
 /// plain host)
-fn runtime_here(cfg: &Config) -> bool {
+pub(crate) fn runtime_here(cfg: &Config) -> bool {
     let lib = nextsycl_sys::embedded_path("llm").unwrap_or_else(|| cfg.dist.join("libnextsycl-llm.so"));
     Command::new("ldd").arg(&lib).output().is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("not found"))
 }

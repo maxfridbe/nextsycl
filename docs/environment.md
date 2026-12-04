@@ -425,8 +425,9 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_LIBRA_TEMPERATURE` | 0.5 | the per-request option temperature's name: the first and the residual codes' temperature; a request's options only (--opt-temperature) | audio qwen3tts (libra-tts) |
 | `NS_LIBRA_TOP_K` | 50 | the per-request option top-k's name: the first code's top-k; a request's options only (--opt-top-k) | audio qwen3tts (libra-tts) |
 | `NS_LIBRA_PACE` | - | the per-request option pace's name: slow / fast, with a style (instructions); a request's options only (--opt-pace) | audio qwen3tts (libra-tts) |
-| `NS_LIBRA_CHECKPOINT` | - | `nextsycl audio voice enroll NAME --arch libra-tts`: the Ekam/Libra-TTS download (model.safetensors, config.json, tokenizer.json, frontend/) enroll.py reads | cli (audio voice enroll) |
-| `NS_LIBRA_CODE` | - | the same: a github.com/ekambrar100/Libra-TTS checkout (its libra_tts package, the model enroll.py runs) | cli (audio voice enroll) |
+| `NS_LIBRA_CHECKPOINT` | - | `nextsycl audio voice enroll NAME --arch libra-tts` / `audio libra-fit`: the Ekam/Libra-TTS download (model.safetensors, config.json, tokenizer.json, frontend/, speech_tokenizer/) when no `--dir` / `--model` names it (else the first registered libra-tts model); `--python`'s enroll.py reads it too | cli (audio voice enroll) |
+| `NS_LIBRA_ENROL_MODE` | 0 | Libra's GPU enrolment: the products' oneMKL compute mode - 0 float32, 1 bf16x3, 2 bf16x2, 3 tf32 (faster, less exact; 0 is the one checked against enroll.py) | audio qwen3tts (libra enrol) |
+| `NS_LIBRA_CODE` | - | `--python` (the CPU reference): a github.com/ekambrar100/Libra-TTS checkout (its libra_tts package, the model enroll.py runs) | cli (audio voice enroll) |
 | `NS_LIBRA_PYTHON` | - | the same: PyTorch (CPU), safetensors, tokenizers, librosa and qwen-tts installed with `pip --target` for the build image's Python | cli (audio voice enroll) |
 | `NS_LIBRA_TOKENIZER` | - | the same: Qwen3-TTS's speech_tokenizer directory (the 12 Hz codec's encoder: the recording's codes) | cli (audio voice enroll) |
 | `NS_LIBRA_ENROLL_TOOL` | `dist/../reference/libratts` | the same: where enroll.py is | cli (audio voice enroll) |

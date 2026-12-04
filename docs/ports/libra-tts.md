@@ -113,7 +113,7 @@ row; the nearest is never the held-out voice): too few voices to learn a map. Pu
 with the card's optional `speaker` file), the x-vector does move the voice toward the speaker by the ECAPA (0.949,
 above any built-in voice's 0.933), but not by an independent judge (WavLM, below).
 
-**Method 2 - enrolment** (`reference/libratts/enroll.py`; `nextsycl audio voice enroll NAME --arch libra-tts`): the
+**Method 2 - enrolment** (`reference/libratts/enroll.py`; on the GPU in nextsycl since 2026-12-04, below: `nextsycl audio voice enroll NAME --arch libra-tts`): the
 model frozen (libra_tts' PyTorch, float32, CPU), the voice row alone trained by Adam so the speaker's recordings'
 12 Hz codes (Qwen3-TTS's speech tokenizer: the codec Libra speaks) are likely after their transcripts' prompts -
 teacher-forced cross-entropy of every frame's first code and the end, plus 0.5 x the fifteen residual codes'
@@ -165,6 +165,55 @@ recordings: aliya, sofia, bob, omar).
   --arch libra-tts --steps 40` from its one 8.5 s clip in 20 s on the CPU, then spoken with its recording in context
   (the default for an enrolled voice): 0.932, Whisper word for word; with `"options": {"in-context": "0"}` 0.859.
 
+## Enrolment on the GPU
+
+Method 2 runs in nextsycl itself (2026-12-04): `nextsycl audio voice enroll NAME --arch libra-tts [--gpu N]` (a saved
+voice), `nextsycl audio libra-fit --clips CLIPS.json --out ROW.npy` (enroll.py's command line, several recordings).
+No Python; enroll.py stays as the reference (`--python`).
+
+- **What runs** (`audio/qwen3tts/src/libra/enrol.rs`): each recording's 12 Hz codes from the codec's encoder (on the
+  card), its transcript's prompt (enroll.py's: words joined, the English lexicon's hints, the voice slot empty), the
+  model in float32 on the card (1.2 GiB: talker, predictor, heads, the text projection; codec_emb and the residual
+  codebooks' A factors on the host, where the clips' rows are gathered). A step: the talker forward over prompt +
+  frames with every layer's activations kept (normed inputs' 1/rms, q / k before and after their norm and rotation,
+  v, the softmax, the gate and up products), codec_head and the cross-entropy of every first code and the end; 64
+  frames' [proj(h), the frame's own codes 0..14] through the predictor and its 15 heads; then backward through both
+  - activations only, the weights frozen - to the voice slot's row. Adam (torch's) on the host; enroll.py's cosine
+  learning rate, clip order and frame draws (SplitMix64 here; `--plan` replays numpy's).
+- **Kernels** (`kernels/audio/qwen3tts/silo/lts.h`, in the qwen3tts silo): oneMKL's float32 products (row-major, its
+  standard compute mode; `NS_LIBRA_ENROL_MODE` names a faster one), and plain kernels written for this fit - RMS norm
+  and its backward, per-head q / k norm with rotary positions and its backward, causal attention (GQA, a work-group a
+  query row, the scores in local memory) and its backward (dq from a query row's ds, dk / dv summed over a key row's
+  later rows and its query heads), SwiGLU, cross-entropy with its gradient in place, gather / scatter. The math is
+  written once over a `Dev` trait: the GPU's, and a plain-Rust one on the host that the unit tests check by finite
+  differences on a tiny random Libra (the gradient against central differences on coordinates and a random
+  direction).
+- **Parity**: enroll.py's draws written out by `reference/libratts/plan.py` and replayed (`--plan`), the reference's
+  codes (`--codes`) - the same steps as the CPU fit:
+
+| fit | clips, steps | loss curve (max diff) | held-out ce0 CPU / GPU | row: cosine, rel diff | fit: CPU / B70 / B65 |
+|---|---|---|---|---|---|
+| artist (a saved voice, 15 s) | 1, 150 | 1e-4 | 1.80902 / 1.80902 | 1.000000, 6.5e-6 | 68.7 / 5.5 / 9.0 s |
+| bob (16.6 s) | 1, 150 | 1e-4 | 0.88970 / 0.88970 | 1.000000, 2.5e-5 | 73.2 / 5.6 s / - |
+| ambassador-delenn (15 s) | 1, 150 | 1e-4 | 1.15741 / 1.15741 | 1.000000, 2.4e-5 | 72.3 / 5.6 s / - |
+| astronomers (15 s) | 1, 150 | 0 | 0.86255 / 0.86255 | 1.000000, 1.3e-5 | 69.3 / 5.5 s / - |
+| LibriSpeech 121 (14 clips, x-vector start) | 14, 200 of 800 frames | 1e-4 | 1.30435 / 1.30434 | 1.000000, 1.7e-4 | 590.9 / 41.0 s / - |
+
+  The built-in voices' losses and the nearest voice agree too (sam, bob, bob, bob, aliya). The codec's encoder on the
+  card against the reference tokenizer's cached codes: 2,375 of 2,377 frames identical (one frame of astronomers, one
+  of 121's 14 clips); with the encoder's codes the fitted rows stay at cosine 0.9999 / 0.9997.
+- **Speech** (seed 1-3, one sentence, the CPU-fitted row against the GPU's own fit - its own draws, cosine
+  0.985-0.999 to the CPU's; WavLM likeness against the voice's recording, gate.py): enrolled alone 0.690 (CPU) /
+  0.712 (GPU), 4 voices; enrolled + in context 0.818 / 0.799 over 12 runs each - that gap is one run (bob, seed 1:
+  the GPU row's run went on to 17 s of babble, WER 1.0; the CPU rows' runs fail likewise elsewhere: ambassador-delenn
+  seeds 1-3 WER 0.77-0.91, artist seed 3 WER 1.0); seeds 2-3 alone 0.802 / 0.842. In context the reads are fragile
+  with either row; the fit itself is the reference's.
+- **Speed**: a 15 s saved voice, 150 steps: 5.5 s on the B70, 9.0-9.3 s on the B65; the whole command from the host
+  (the container started, the model read, the codes, the built-in voices' losses, the fit) 7.2 s on the B70, 10.5-12.6 s
+  on the B65. enroll.py: 64-78 s on 16 CPU threads. 14 LibriSpeech clips x 200 steps: 41 s against 591 s.
+- **Memory**: the weights 1.2 GiB and ~(24K + 16 n) floats a position a layer of activations (n: the longest clip's
+  prompt + frames): ~2.5 GiB for a 15 s clip.
+
 ## Left
 
 - **Speed**: the frame on the device as one graph with the draws there (Qwen3-TTS's silo does it for its dense layers:
@@ -175,9 +224,9 @@ recordings: aliya, sofia, bob, omar).
   ties (the forced runs agree). A float KV cache would move the first difference later.
 - **Japanese**: kanji are read as written (the reference's OpenJTalk kana pass is C++, not brought in).
 - **Cloning**: in context with an enrolled row is the one that reaches Qwen3-TTS Base's likeness; the x-vector alone
-  does not. The front door's enrolment job and its page button are Voxtral's only: Libra's enrolment is the command
-  (`nextsycl audio voice enroll NAME --arch libra-tts`, CPU, PyTorch from `NS_LIBRA_PYTHON`) - a Rust enrolment (the
-  backward pass through the frozen model on the card) would drop the Python. A saved voice with no transcript cannot
+  does not. The front door's enrolment page button is Voxtral's only: Libra's enrolment is the command
+  (`nextsycl audio voice enroll NAME --arch libra-tts`, on the GPU since 2026-12-04, above); the door's job runs it
+  too (wired; not tried on the live door). A saved voice with no transcript cannot
   be enrolled (Whisper's transcript is not taken automatically yet). Four speakers and two sentences each: listen
   before relying on it.
 - **The card**: not registered or pulled on hardac1; `clone` is left out of its speech list (the x-vector alone is
