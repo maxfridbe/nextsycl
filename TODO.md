@@ -3,6 +3,38 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## Speech models to port, newest first (user list 2026-12-04) - not started
+Ordered by first release, newest at the top. The stars and ages are the user's figures as of 2026-12-04. Already in
+nextsycl: VoxCPM2 (`voxcpm2`), VibeVoice-1.5B (`vibevoice-1.5b`; the Realtime model is not), OmniVoice (`omnivoice`
+card) and Qwen3-TTS (`qwen3-tts-*`, `libra-tts`). Licences marked * carry extra terms; read them before porting. None
+of these cards has been read yet.
+
+| # | model | first release | age | stars | licence | GitHub | in nextsycl |
+|---|---|---|---|---|---|---|---|
+| 1 | Ming-3.0-tts-0.5B | Oct 2026 | ~1.5 months | 697 | MIT | inclusionAI/Ming-3.0-tts | no |
+| 2 | AuK | Sep 2026 | ~3 months | 1.6k | MIT | Tencent-Hunyuan/AuK | no |
+| 3 | FireRedTTS3 | Aug 2026 | ~4 months | 1.7k | Apache-2.0 | FireRedTeam/FireRedTTS3 | no |
+| 4 | Gepard | Jun 2026 | ~5.5 months | 24 (train) / 15 (infer) | Apache-2.0 | nineninesix-ai/gepard-train | no |
+| 5 | dots.tts | Jun 2026 | ~6 months | 1.4k | Apache-2.0 | studio-dots-ai/dots.tts | no |
+| 6 | OmniVoice | Apr 2026 | ~8 months | 17.7k | Apache-2.0 | k2-fsa/OmniVoice | yes (`omnivoice`) |
+| 7 | LongCat-AudioDiT | Mar 2026 | ~8 months | 596 | MIT | meituan-longcat/LongCat-AudioDiT | no |
+| 8 | MOSS-TTS | Feb 2026 (v1.5 May 2026) | ~10 months | 4.4k | Apache-2.0 | OpenMOSS/MOSS-TTS | no |
+| 9 | Qwen3-TTS | Jan 2026 | ~10 months | 14.9k | Apache-2.0 | QwenLM/Qwen3-TTS | yes (`qwen3-tts-*`) |
+| 10 | KugelAudio | early 2026 | ~10 months | 280 | MIT | Kugelaudio/kugelaudio-open | no |
+| 11 | GLM-TTS | Dec 2025 | ~1.0 year | 1.1k | MIT | zai-org/GLM-TTS | no |
+| 12 | VoxCPM2 | Sep 2025 (v2 in 2026) | ~1.2 years | 43.6k | Apache-2.0 | OpenBMB/VoxCPM | yes (`voxcpm2`) |
+| 13 | VibeVoice-Realtime | Aug 2025 (Realtime Dec 2025) | ~1.3 years | 57.7k | MIT* | microsoft/VibeVoice | 1.5B yes; Realtime no |
+| 14 | Chatterbox | Apr 2025 (archived Aug 2026) | ~1.6 years | 28.5k | MIT | resemble-ai/chatterbox | no |
+| 15 | Dia | Apr 2025 | ~1.6 years | 19.4k | Apache-2.0* | nari-labs/dia | no |
+| 16 | Orpheus-TTS | Mar 2025 | ~1.7 years | 6.4k | Apache-2.0 | canopyai/Orpheus-TTS | no |
+| 17 | Spark-TTS | Feb 2025 | ~1.8 years | 11.0k | Apache-2.0 | SparkAudio/Spark-TTS | no |
+| 18 | Fun-CosyVoice 3.0 | Jul 2024 (v3.0 Dec 2025) | ~2.4 years | 24.6k | Apache-2.0* | QwenAudio/CosyVoice | no |
+| 19 | GPT-SoVITS | Jan 2024 | ~2.9 years | ~65.2k | MIT | RVC-Boss/GPT-SoVITS | no |
+| 20 | OpenVoice | Nov 2023 | ~3.0 years | 38.4k | MIT | myshell-ai/OpenVoice | no |
+| 21 | VALL-E-X | Aug 2023 (archived) | ~3.3 years | 7.9k | MIT | Plachtaa/VALL-E-X | no |
+| 22 | StyleTTS 2 | Jun 2023 | ~3.5 years | 6.4k | MIT | yl4579/StyleTTS2 | no |
+| 23 | Tortoise-TTS | May 2022 | ~4.6 years | 14.9k | Apache-2.0 | neonbjb/tortoise-tts | no |
+
 ## VRAM overcommit: make a spill fail cleanly instead of hanging the host (user asked 2026-12-03) - not started
 
 Today every card keeps a 1.5-2 GiB VRAM guard because an allocation past VRAM is not refused: xe/TTM evicts VRAM buffers into
