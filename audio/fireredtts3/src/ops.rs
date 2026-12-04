@@ -477,9 +477,12 @@ impl Kern {
         ffi::check(unsafe { (self.k.mish_unfold)(self.g(), x, n as i64, c as i64, out.ptr(), unfold as i64) }, "silo mish")
     }
 
-    pub fn gelu_half(&self, x: *const f32, n: usize, out: &DevBuf) -> Result<()> {
-        // SAFETY: n floats, n halfs.
-        ffi::check(unsafe { (self.k.gelu_half)(self.g(), x, n as i64, out.ptr()) }, "silo gelu")
+    /// out [m, n] = xh [m, k] . W^T + bias (then GELU) on oneDNN, `xh` and the matrix half, the result half (`out_half`) or float32
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear(&self, xh: &DevBuf, m: usize, w: &Mat, bias: P, out: M, out_half: bool, gelu: bool) -> Result<()> {
+        // SAFETY: xh [m, w.k] halfs, out [m, w.n] halfs or floats.
+        ffi::check(unsafe { (self.k.linear)(self.g(), xh.ptr(), m as i64, w.k as i64, w.w.ptr(), w.n as i64, bias.cast(), out, out_half as i32, gelu as i32) },
+                   "silo linear")
     }
 
     pub fn dit_attn(&self, qkv: *const f32, inv_freq: &DevBuf, b: usize, out: &DevBuf) -> Result<()> {

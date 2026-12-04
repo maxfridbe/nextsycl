@@ -546,7 +546,7 @@ nextsycl audio check <reference dump dir> --model fireredtts3 [--stages tokens,s
 - **Checked** against the package's own code (`reference/fireredtts3/ref.py`, float32 on the CPU, its noise recorded):
   prompt token ids identical; the speaker embedding 3e-6; RedAE's latents 9e-3 and decoder 3e-3; the backbone 4e-4; the
   flow head 5e-4; each patch (teacher-forced) 3e-4 to 2e-2, the stop logits 5e-5, the speech 4e-3.
-- **Speed** (2026-12-04, half): B70 21 patches a second (6.25 is real time; 3.3x), B65 19; 4.8 GiB on the card.
+- **Speed** (2026-12-04, half, the silo): tg B70 53 patches a second (6.25 is real time; 8.5x), B65 47 (7.6x); a sentence in about 1 s, 24 s of speech in 2.8 s, prompt (pp) 0.4 s; was 21 / 19. 4.7 GiB on the card.
 - **Clone** (4 LibriSpeech speakers, 8 clips): likeness 0.953 (WavLM x-vector), WER 0.008; Qwen3-TTS Base 0.961 / 0.008.
 - Text normalization (numbers, dates) is not ported; write them as words. Details: [ports/fireredtts3.md](ports/fireredtts3.md).
 

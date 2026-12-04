@@ -7,10 +7,10 @@ license: apache-2.0
 commercial: true
 license_note: 'FireRedTTS3-Base (FireRedTeam, Apache-2.0: the weights, the code and the CAM++ speaker encoder it carries); it clones voices: clone only your own or one you have permission to use.'
 title: FireRedTTS3 Base (speech in a voice cloned from a recording and its transcript; 24 languages and 21 Chinese dialects, 24 kHz)
-summary: 'FireRedTeam''s FireRedTTS3 Base speaks 24 languages and 21 Chinese dialects at 24 kHz in a voice cloned from a recording and its transcript. Checked against the reference to float32 round-off; about 2.5x real time on a B70 in about 5 GiB.'
+summary: 'FireRedTeam''s FireRedTTS3 Base speaks 24 languages and 21 Chinese dialects at 24 kHz in a voice cloned from a recording and its transcript. Checked against the reference to float32 round-off; about 8x real time on a B70 (7.6x on a B65) in about 5 GiB.'
 about: 'FireRedTTS3-Base: a Qwen3-1.7B backbone over [speaker, text, the recording''s patches], a patch (4 latents of RedAE, 0.16 s) at a time from an 11-block flow-matching head (10 Euler steps, guidance 2), a stop head; RedAE (an 18-layer Qwen3 autoencoder with an inverse STFT) turns the recording into latents and the latents into 24 kHz sound; a CAM++ speaker embedding. The weights are float32 files, half on the card. No built-in voices, no instructions: the voice and its manner come from the recording, which needs its transcript.'
 gpus: '0,1'
-vram_gib: 5.5                   # its memory on the card when it runs (4.8 GiB loaded, measured on a B65)
+vram_gib: 5.5                   # its memory on the card when it runs (4.7 GiB loaded, measured on a B65 and a B70)
 speech:
 - clone
 - transcript                    # the recording's transcript is the start of the prompt

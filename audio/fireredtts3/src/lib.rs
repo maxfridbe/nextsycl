@@ -86,13 +86,17 @@ pub struct FireRedTts3 {
     fast: Mutex<Option<Fast>>,
     /// the flow head's modulations of the last request's steps (the graphs point into them)
     mods: Mutex<Option<(Vec<f32>, Arc<Mods>)>>,
+    /// the last recordings' prompts (their latents and speaker), by a hash of the samples: a voice used again skips them
+    prompts: Mutex<Vec<(u64, Arc<Prompt>)>>,
 }
 
 fn role(files: &ModelFiles, r: &str) -> Result<PathBuf> {
     files.get(r).cloned().ok_or_else(|| Error(format!("{ARCH}: no {r} file")))
 }
 
-/// Mono samples at `rate` to `to` (a windowed-sinc resampler: Hann, 32 zero crossings, cut at the lower Nyquist)
+/// Mono samples at `rate` to `to` (a windowed-sinc resampler: Hann, 32 zero crossings, cut at the lower Nyquist). The
+/// output samples' positions repeat every `to / gcd` samples (a whole number of input samples later), so each phase's
+/// weights are made once.
 pub fn resample(x: &[f32], rate: u32, to: u32) -> Vec<f32> {
     if rate == to || x.is_empty() {
         return x.to_vec();
@@ -102,20 +106,38 @@ pub fn resample(x: &[f32], rate: u32, to: u32) -> Vec<f32> {
     let zc = 32.0;
     let half = (zc / cut).ceil() as isize;
     let n = (x.len() as f64 * ratio).round() as usize;
-    (0..n).map(|i| {
-        let center = i as f64 / ratio;
-        let c0 = center.floor() as isize;
-        let mut s = 0.0;
-        for j in c0 - half..=c0 + half {
-            if j < 0 || j as usize >= x.len() {
-                continue;
-            }
+    let g = {
+        let (mut a, mut b) = (rate as u64, to as u64);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let (period, step) = ((to as u64 / g) as usize, (rate as u64 / g) as isize);
+    // phase p: the sample's position p * rate / to (input samples) from its group's first; taps c0 - half ..= c0 + half
+    let tables: Vec<(isize, Vec<f64>)> = (0..period.min(n.max(1))).map(|p| {
+        let center = p as f64 * rate as f64 / to as f64;
+        let c0 = (p as u64 * rate as u64 / to as u64) as isize;
+        let w = (c0 - half..=c0 + half).map(|j| {
             let d = (j as f64 - center) * cut;
             if d.abs() >= zc {
-                continue;
+                return 0.0;
             }
             let sinc = if d == 0.0 { 1.0 } else { (std::f64::consts::PI * d).sin() / (std::f64::consts::PI * d) };
-            s += x[j as usize] as f64 * sinc * (0.5 + 0.5 * (std::f64::consts::PI * d / zc).cos()) * cut;
+            sinc * (0.5 + 0.5 * (std::f64::consts::PI * d / zc).cos()) * cut
+        }).collect();
+        (c0 - half, w)
+    }).collect();
+    (0..n).map(|i| {
+        let (q, p) = (i / period, i % period);
+        let (first, w) = &tables[p];
+        let base = q as isize * step + first;
+        let mut s = 0.0;
+        for (t, wt) in w.iter().enumerate() {
+            let j = base + t as isize;
+            if j >= 0 && (j as usize) < x.len() {
+                s += x[j as usize] as f64 * wt;
+            }
         }
         s as f32
     }).collect()
@@ -195,7 +217,7 @@ impl FireRedTts3 {
         let load_s = t0.elapsed().as_secs_f64();
         let used = gpu.memory().ok().and_then(|(t, f)| f.map(|f| t.saturating_sub(f))).unwrap_or(0);
         log(format!("{ARCH} on {} in {load_s:.0} s ({:.1} GiB in use on the card)", gpu.name, used as f64 / (1u64 << 30) as f64));
-        Ok(FireRedTts3 { ops, nsd, tok, model, redae, speaker, weights, loaded: Instant::now(), load_s, kern, fast: Mutex::new(None), mods: Mutex::new(None) })
+        Ok(FireRedTts3 { ops, nsd, tok, model, redae, speaker, weights, loaded: Instant::now(), load_s, kern, fast: Mutex::new(None), mods: Mutex::new(None), prompts: Mutex::new(Vec::new()) })
     }
 
     /// The prompt text's ids: `<|lang|><|sot|>{transcript}{text}<|eot|>`
@@ -212,6 +234,22 @@ impl FireRedTts3 {
         let latents = self.redae.encode(&self.ops, &self.nsd, &wav, None)?;
         let speaker = self.speaker.embed(&resample(&wav, SAMPLE_RATE, 16000))?;
         Ok(Prompt { wav, latents, speaker })
+    }
+
+    /// `prompt`, kept for the last 4 recordings (FNV-1a of their samples' bits and rate)
+    pub fn prompt_cached(&self, samples: &[f32], rate: u32) -> Result<Arc<Prompt>> {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ rate as u64;
+        for v in samples {
+            h = (h ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if let Some((_, p)) = self.prompts.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == h) {
+            return Ok(p.clone());
+        }
+        let p = Arc::new(self.prompt(samples, rate)?);
+        let mut g = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(0, (h, p.clone()));
+        g.truncate(4);
+        Ok(p)
     }
 
     /// The patches [n][4 x 64] of one sentence (`ids`: its prompt tokens), after the recording's. `noise(i)`: patch i's
@@ -381,7 +419,7 @@ impl AudioEngine for FireRedTts3 {
         }
         let (lang, sentences) = self.sentences(req)?;
         progress(Step { phase: "prompt", at: 0, of: 1, seconds: 0.0 })?;
-        let p = self.prompt(&r.samples, r.rate)?;
+        let p = self.prompt_cached(&r.samples, r.rate)?;
         let steps = req.steps.unwrap_or(d.steps).max(1) as usize;
         let cfg = req.cfg.unwrap_or(d.cfg);
         let stop: f32 = req.extra.get("stop").map(|v| v.parse().map_err(|_| Error(format!("stop: {v}?")))).transpose()?.unwrap_or(0.5);
@@ -418,4 +456,23 @@ pub fn files_in(dir: &Path) -> Result<ModelFiles> {
         f.insert(role.into(), p);
     }
     Ok(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resample;
+
+    #[test]
+    fn resample_keeps_a_tone_and_the_length() {
+        // a 440 Hz tone at 24 kHz to 16, 48 and 24 kHz: the length scales and the tone stays (away from the edges)
+        let tone = |rate: f64, n: usize| (0..n).map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / rate).sin() as f32).collect::<Vec<_>>();
+        for to in [16000u32, 48000, 24000] {
+            let y = resample(&tone(24000.0, 24000), 24000, to);
+            assert_eq!(y.len(), to as usize);
+            let want = tone(to as f64, to as usize);
+            let worst = (2000..y.len() - 2000).map(|i| (y[i] - want[i]).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 2e-3, "to {to}: {worst}");
+        }
+        assert!(resample(&[], 24000, 16000).is_empty());
+    }
 }

@@ -55,8 +55,9 @@ int ns_frs_norm_mod(ns_gpu* g, float* x, const float* y, const float* gate, cons
                     int64_t C, void* out, int64_t unfold, int flags);
 /* Mish of x [n, C], written as half, unfolded as above (`unfold` rows a group) */
 int ns_frs_mish_unfold(ns_gpu* g, const float* x, int64_t n, int64_t C, void* out, int64_t unfold);
-/* GELU (tanh form) of x [n], written as half */
-int ns_frs_gelu_half(ns_gpu* g, const float* x, int64_t n, void* out);
+/* out [M, N] = x [M, K] . W^T (+ bias[N]) (then GELU, tanh form), x and W [N, K] half on oneDNN's matrix engine, the result
+ * written as half (out_half) or float32 straight from its accumulators */
+int ns_frs_linear(ns_gpu* g, const void* x, int64_t M, int64_t K, const void* w, int64_t N, const float* bias, void* out, int out_half, int gelu);
 /* B groups of 12 rows of qkv [B x 12, 3 x 1,024] (16 heads of 64; q and k's feature pairs as halves): q and k rotated by
  * the row's position in its group (inv_freq [32]), full attention within the group, out [B x 12, 1,024] half */
 int ns_frs_dit_attn(ns_gpu* g, const float* qkv, const float* inv_freq, int64_t B, void* out);

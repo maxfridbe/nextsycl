@@ -535,6 +535,8 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_S2P_TOP_K` | 30 | the per-request option top-k's name: the sampling top-k, slow and fast models; a request's options only, the variable itself is not read (--opt-top-k) | audio s2pro |
 | `NS_FRT_STOP` | 0.5 | the per-request option stop's name: the stop head's threshold (a sentence ends when its sigmoid reaches it, after 6 patches); a request's options only, the variable itself is not read (--opt-stop) | audio fireredtts3 |
 | `NS_FRT_FADE_MS` | 50 | the per-request option cross-fade-ms's name: the cross-fade joining a text's sentences; a request's options only, the variable itself is not read (--opt-cross-fade-ms) | audio fireredtts3 |
+| `NS_FRT_FAST` | 1 | 0 runs the FireRedTTS3 speech engine on the shared kernels, eager (the silo's fused decode and flow head off) |
+| `NS_FRT_GRAPH` | 1 | 0 runs the silo's fast path without recording the patch as two command graphs |
 | `NS_FRT_SPLIT` | 0\|1 | the per-request option split's name: 0 one generation for the whole text, else sentences of 60-80 tokens (the default); a request's options only, the variable itself is not read (--opt-split) | audio fireredtts3 |
 | `NS_OV_SPEED` | 1.0 | the per-request option speed's name: the estimated length divided by it (0.25-4); a request's options only, the variable itself is not read (--opt-speed) | audio omnivoice |
 | `NS_OV_DURATION` | the estimate | the per-request option duration's name: a fixed length in seconds instead of the estimate; a request's options only, the variable itself is not read (--opt-duration) | audio omnivoice |

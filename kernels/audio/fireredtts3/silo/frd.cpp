@@ -130,17 +130,6 @@ int ns_frs_mish_unfold(ns_gpu* g, const float* x, int64_t n, int64_t C, void* ou
     NS_CATCH
 }
 
-int ns_frs_gelu_half(ns_gpu* g, const float* x, int64_t n, void* out) {
-    NS_TRY
-    half* o = (half*) out;
-    if (n > 0) g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
-        const float v = x[i];
-        o[i] = (half) (0.5f * v * (1.0f + sycl::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v))));
-    });
-    return 0;
-    NS_CATCH
-}
-
 int ns_frs_dit_attn(ns_gpu* g, const float* qkv, const float* inv_freq, int64_t B, void* out) {
     NS_TRY
     constexpr int H = 16, QW = 3 * CW;

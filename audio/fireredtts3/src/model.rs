@@ -51,9 +51,14 @@ impl Proj {
         self.m.apply(ops, nsd, x, m, Some(xh), None, self.b.ptr(), out)
     }
 
-    /// The product of rows already half (`xh`, [m, k]) by oneDNN: out [m, n] float32
-    pub fn apply_half(&self, nsd: &Nsd, xh: &DevBuf, m: usize, out: *mut f32) -> Result<()> {
-        nsd.linear(xh.ptr(), Dt::F16, m, self.m.k, self.m.w.ptr(), self.m.n, self.b.ptr(), out.cast(), Dt::F32)
+    /// The product of rows already half (`xh`, [m, k]) on the silo's oneDNN matmul: out [m, n] float32
+    pub fn apply_half(&self, k: &Kern, xh: &DevBuf, m: usize, out: *mut f32) -> Result<()> {
+        k.linear(xh, m, &self.m, self.b.ptr(), out.cast(), false, false)
+    }
+
+    /// The same, GELU applied and the result half into `out`
+    pub fn apply_half_gelu(&self, k: &Kern, xh: &DevBuf, m: usize, out: &DevBuf) -> Result<()> {
+        k.linear(xh, m, &self.m, self.b.ptr(), out.ptr(), true, true)
     }
 }
 
@@ -242,6 +247,8 @@ pub struct DitWork {
     pub xt: DevBuf,
     v: DevBuf,
     t1: DevBuf,
+    /// the MLP's hidden rows, half
+    gh: DevBuf,
 }
 
 impl DitWork {
@@ -253,6 +260,7 @@ impl DitWork {
             xt: DevBuf::f32(g, DIT_LAYERS_ROWS * FEAT)?,
             v: DevBuf::f32(g, 2 * DIT_LAYERS_ROWS * FEAT)?,
             t1: DevBuf::f32(g, 2 * DIT_LAYERS_ROWS * HID)?,
+            gh: DevBuf::new(g, 2 * DIT_LAYERS_ROWS * 3 * HID * 2)?,
         })
     }
 }
@@ -393,24 +401,23 @@ impl Dit {
             let (Some(c1), Some(c2)) = (&b.c1p, &b.c2p) else { return Err(Error("the flow head's half convolutions are not loaded".into())) };
             // attention: shift, scale, gate = 0, 1, 2 (the previous block's last gated add first)
             k.norm_mod(w.x.fp(), pend, Some(&b.n1), chunk(li, 1), chunk(li, 0), EPS, n, &w.xh, 0, false)?;
-            b.qkv.apply_half(nsd, &w.xh, n, w.qkv.fp())?;
+            b.qkv.apply_half(k, &w.xh, n, w.qkv.fp())?;
             k.dit_attn(w.qkv.fp(), &self.rope, 2, &w.xh)?;
-            b.o.apply_half(nsd, &w.xh, n, w.tmp.fp())?;
+            b.o.apply_half(k, &w.xh, n, w.tmp.fp())?;
             // the convolution: shift, scale, gate = 6, 7, 8
             k.norm_mod(w.x.fp(), Some((w.tmp.fp(), chunk(li, 2))), Some(&b.n2), chunk(li, 7), chunk(li, 6), EPS, n, &w.xh, r, false)?;
-            c1.apply_half(nsd, &w.xh, n, w.t2.fp())?;
+            c1.apply_half(k, &w.xh, n, w.t2.fp())?;
             k.mish_unfold(w.t2.fp(), n, HID, &w.xh, r)?;
-            c2.apply_half(nsd, &w.xh, n, w.tmp.fp())?;
+            c2.apply_half(k, &w.xh, n, w.tmp.fp())?;
             // the MLP: shift, scale, gate = 3, 4, 5
             k.norm_mod(w.x.fp(), Some((w.tmp.fp(), chunk(li, 8))), Some(&b.n3), chunk(li, 4), chunk(li, 3), EPS, n, &w.xh, 0, false)?;
-            b.up.apply_half(nsd, &w.xh, n, w.gu.fp())?;
-            k.gelu_half(w.gu.fp(), n * 3 * HID, &w.xh)?;
-            b.down.apply_half(nsd, &w.xh, n, w.tmp.fp())?;
+            b.up.apply_half_gelu(k, &w.xh, n, &d.gh)?;
+            b.down.apply_half(k, &d.gh, n, w.tmp.fp())?;
             pend = Some((w.tmp.fp(), chunk(li, 5)));
         }
         let (shift, scale) = (fp(&m.fin, step * 2 * HID), fp(&m.fin, step * 2 * HID + HID));
         k.norm_mod(w.x.fp(), pend, None, scale, shift, EPS, n, &w.xh, 0, true)?;
-        self.fin.apply_half(nsd, &w.xh, n, d.v.fp())
+        self.fin.apply_half(k, &w.xh, n, d.v.fp())
     }
 
     pub fn velocity<'a>(&self, d: &'a DitWork) -> &'a DevBuf {

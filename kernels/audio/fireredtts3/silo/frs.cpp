@@ -19,27 +19,22 @@ constexpr int HD = 128;   // a head's width
 
 // ---- the decode's product. A work-group of 8 sub-groups; each sub-group R output rows (a block) over a share of K:
 // KS sub-groups split a block's K (interleaved chunks of SG * V), their sums merged through local memory. Its lanes
-// read V weights at a time (16 bytes: 8 halfs or 16 int8), x's V values once for all R rows (R large for int8, whose
-// x would otherwise be read from cache twice for every weight byte). NORM: each x row's 1 / rms reduced over the
-// work-group first, the row read normed (x * inv * weight); SWIGLU: the block is R/2 gate rows and their R/2 up rows,
-// the output silu(gate) * up.
+// read V = 8 half weights at a time (16 bytes), x's V values once for all R rows. NORM: each x row's 1 / rms reduced
+// over the work-group first, the row read normed (x * inv * weight); SWIGLU: the block is R/2 gate rows and their R/2
+// up rows, the output silu(gate) * up.
 constexpr int NSG = 8;
-constexpr int64_t KMAX_NORM = 2048;   // the widest normed input (the talker's hidden)
-constexpr int64_t Q8 = 32;            // grouped int8: weights a scale
+constexpr int64_t KMAX_NORM = 2048;   // the widest normed input (the backbone's hidden)
 
-template <typename WT, int MM, int R, bool GQ>
-void gemv(sycl::queue& q, const float* x, int M, int64_t K, const WT* w, const float* gscale, int64_t N, const float* bias, float* out,
+template <int MM, int R>
+void gemv(sycl::queue& q, const float* x, int M, int64_t K, const half* w, int64_t N, const float* bias, float* out,
           int64_t ldo, int flags, const float* norm_w, float eps, int KS) {
-    constexpr int V = sizeof(WT) == 1 ? 16 : 8, RH = R / 2;
+    constexpr int V = 8, RH = R / 2;
     const bool norm = flags & NS_FRS_NORM, acc = flags & NS_FRS_ACC, swiglu = flags & NS_FRS_SWIGLU;
     const int64_t Nh = N / 2;
     const int64_t blocks = swiglu ? (Nh + RH - 1) / RH : (N + R - 1) / R;
     const int per_wg = NSG / KS;   // blocks a work-group
     const int64_t groups = (blocks + per_wg - 1) / per_wg;
     const int64_t step = (int64_t) KS * SG * V;
-    // GQ: int8 with a half scale every Q8 weights of a row (gscale [N, K / Q8] half); else a float scale a row (or none)
-    const float* scale = GQ ? nullptr : gscale;
-    const int64_t KG = K / Q8;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> red(sycl::range<1>((size_t) NSG * MM * R), h);
         sycl::local_accessor<float, 1> inv(sycl::range<1>(MM), h);
@@ -112,19 +107,18 @@ void gemv(sycl::queue& q, const float* x, int M, int64_t K, const WT* w, const f
                         }
                     }
                 }
-                sycl::vec<WT, V> wv[R];
+                sycl::vec<half, V> wv[R];
 #pragma unroll
-                for (int r = 0; r < R; ++r) wv[r] = *reinterpret_cast<const sycl::vec<WT, V>*>(w + rows[r] * K + k);
+                for (int r = 0; r < R; ++r) wv[r] = *reinterpret_cast<const sycl::vec<half, V>*>(w + rows[r] * K + k);
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    const float gs = GQ ? (float) reinterpret_cast<const half*>(gscale)[rows[r] * KG + k / Q8] : 1.0f;
 #pragma unroll
                     for (int m = 0; m < MM; ++m) {
                         if (m < M) {
                             float s = 0.0f;
 #pragma unroll
                             for (int i = 0; i < V; ++i) s += (float) wv[r][i] * xv[m][i];
-                            a[m][r] += GQ ? s * gs : s;
+                            a[m][r] += s;
                         }
                     }
                 }
@@ -163,10 +157,6 @@ void gemv(sycl::queue& q, const float* x, int M, int64_t K, const WT* w, const f
                         const int64_t n = blk * RH + r;
                         if (n >= Nh) continue;
                         float gt = a[m][r], up = a[m][r + RH];
-                        if (scale) {
-                            gt *= scale[rows[r]];
-                            up *= scale[rows[r + RH]];
-                        }
                         if (bias) {
                             gt += bias[rows[r]];
                             up += bias[rows[r + RH]];
@@ -180,7 +170,7 @@ void gemv(sycl::queue& q, const float* x, int M, int64_t K, const WT* w, const f
                     for (int r = 0; r < R; ++r) {
                         const int64_t n = blk * R + r;
                         if (n >= N) continue;
-                        const float v = a[m][r] * (scale ? scale[n] : 1.0f) + (bias ? bias[n] : 0.0f);
+                        const float v = a[m][r] + (bias ? bias[n] : 0.0f);
                         float* o = out + m * ldo + n;
                         *o = acc ? *o + v : v;
                     }
@@ -458,7 +448,7 @@ int ns_frs_gemv(ns_gpu* g, const float* x, int64_t M, int64_t K, const void* w, 
     constexpr int R = 2;
     const int64_t blocks = (flags & NS_FRS_SWIGLU) ? (N / 2 + R / 2 - 1) / (R / 2) : (N + R - 1) / R;
     const int ks = k_shares(blocks, K, 8);
-#define FRS_GEMV(MM) gemv<half, MM, R, false>(g->q, x, (int) M, K, (const half*) w, nullptr, N, bias, out, ldo, flags, norm_w, eps, ks)
+#define FRS_GEMV(MM) gemv<MM, R>(g->q, x, (int) M, K, (const half*) w, N, bias, out, ldo, flags, norm_w, eps, ks)
     if (M == 1) FRS_GEMV(1);
     else if (M == 2) FRS_GEMV(2);
     else FRS_GEMV(8);

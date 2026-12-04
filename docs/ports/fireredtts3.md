@@ -75,16 +75,46 @@ a position error); transformers' default 10,000 fixed it.
 
 ## Speed and memory (2026-12-04; B70 = GPU 0, B65 = GPU 1; half; 10 flow steps, guidance 2)
 
-| | B70 | B65 |
-|---|---|---|
-| patches a second, generation (6.25 is real time) | 20.5-21.3 | 18.9-19.0 |
-| x real time, generation alone | 3.3 | 3.0 |
-| 6-8 s of speech, wall (prompt 0.6-2.6 s included, load 3 s excluded) | 2.4-4.8 s | 2.8-4.5 s |
-| on the card after load | 4.8 GiB (B65, measured) | |
+Before the silo (the shared kernels, eager) and after (NS_SILO default). Generation = patches a second (6.25 is real
+time; tg: one patch is 4 latents, 0.16 s of sound); prompt = RedAE encode, CAM++, resample, prefill (pp).
 
-The wall time is dominated by the generation; the prompt (RedAE encode, CAM++, prefill) is 0.6-1 s a request (the
-longer ones were the first request after another run took the card). About 3,000 launches a patch: a command graph
-(as voxcpm2's silo has) is the next step.
+| | B70 before | B70 after | B65 before | B65 after |
+|---|---|---|---|---|
+| patches a second, generation (tg) | 21.3 | 52.5-53.1 | 19.1 | 47.4 |
+| x real time, generation alone | 3.4 | 8.4-8.5 | 3.1 | 7.6 |
+| one sentence (45-54 patches), generation | 2.3-2.6 s | 0.9-1.0 s | 2.6 s | 1.1 s |
+| ~24 s of speech (145-153 patches), generation | 7.0-7.2 s | 2.7-2.8 s | 7.7-8.0 s | 3.1-3.2 s |
+| prompt (pp), a clip of 6-10 s | 0.5-0.6 s | 0.4 s | 0.5 s | 0.4 s |
+| launches a patch | about 3,000 | 2 (recorded graphs of about 1,400 + 300 nodes) | | |
+| on the card after load | 4.8 GiB | 4.7 GiB | 4.8 GiB | 4.7 GiB |
+
+Where a patch goes on the B70 now (graph timings): the flow head 11.4 ms (10 evaluations, 1.1 ms each; their floor, the
+weights read once at the card's measured 460 GB/s, is about 0.8 ms), the patch encoder and the backbone step 7.3 ms (the
+patch encoder about 1.3 ms of it). A patch is about 7.1 GB of weights read (flow head 3.7, backbone 3.4); at 53 patches a
+second the card moves about 380 GB/s of it.
+
+### Tuning (the silo, `kernels/audio/fireredtts3/silo/`)
+
+- `frs.cpp`: the backbone's decode step as five launches a layer (fused gemv with the RMS norm, the residual add and
+  SwiGLU as flags; whole attention with the position read from device memory, so a recorded graph is valid for every
+  step). Copied from the Qwen3-TTS silo's kernels, then changed.
+- `frd.cpp`: the flow head's block fused: the gated residual add, the next norm and the modulation in one kernel that
+  writes the product's half input (and, for the width-3 convolutions, the three taps unfolded); Mish with the unfold;
+  rotary and the 12-row group attention in one kernel. A block is 11 launches instead of about 36.
+- `frm.cpp`: the flow head's products on oneDNN with a half result, bias and GELU as post-ops (the shared linear
+  multiplies in one type and converts the result in a second launch). The width-3 convolutions are products over
+  K = 3 x 1,024 with the weights permuted to [co][tap][ci] and kept half.
+- The patch is two recorded SYCL graphs (flow head; patch encoder + backbone), replayed; the state they use is
+  persistent (sized once, so the pointers stay valid across sentences and requests) and they are re-recorded when
+  the modulation table or the guidance changes. The first patch of a process runs eager (oneDNN primitives made).
+- The flow modulation table is cached per engine by step count; the last 4 prompts (recording hash) are cached; the
+  resampler is a phase-table windowed sinc (prompt 0.6 s to 0.4 s).
+- `NS_FRT_FAST=0` runs the shared-kernel path; `NS_FRT_GRAPH=0` the silo without recorded graphs; `NS_SILO=0` no silo.
+- Steps 1 / 5 measured 8.6 / 13.5 ms a patch (10 steps: 19 ms).
+
+What did not pay off: four rows a sub-group in the gemv (no change, G2 7.27 ms both); a sub-group-a-row rewrite of the
+fused norm (53 to 45 patches/s: slower than the work-group version); an XMX gemm for the 24-row products (estimated 5%).
+Each graph node costs about 4 us, so launches are no longer the limit: the kernels' reads are.
 
 ## Clone quality
 
@@ -95,6 +125,7 @@ same-speaker threshold about 0.86); words: Whisper small's WER.
 | system | likeness (mean of 8) | WER (mean of 8) |
 |---|---|---|
 | FireRedTTS3 Base | 0.953 (0.923-0.984) | 0.008 (one word of 16 in one clip) |
+| FireRedTTS3 Base, after the silo (B70) | 0.952 (0.928-0.982) | 0.008 (one word of 16 in one clip) |
 | Qwen3-TTS Base, in-context (libra-tts.md's run on the same clips and sentences) | 0.961 | 0.008 |
 
 Per speaker (sentence 1 / 2): 121 0.960 / 0.935, 4970 0.941 / 0.951, 1089 0.947 / 0.923, 2300 0.981 / 0.984.
@@ -105,4 +136,7 @@ Per speaker (sentence 1 / 2): 121 0.960 / 0.935, 4970 0.941 / 0.951, 1089 0.947 
 - No non-English, dialect or Chinese check against the reference (the reference dump is English); the language tags'
   ids are unit-tested against the reference's token order (sot = 151,676), and the English prompt ids are identical.
 - Text normalization (see above).
-- Speed work: launch count, a command graph, CAM++ on the card, int8.
+- Speed work left: CAM++ on the card (0.17-0.29 s of the prompt), the patch encoder's fusions (about 0.25 ms of 1.3),
+  oneDNN post-ops for Mish (about 0.9 ms a patch), int8 flow-head weights (about 25% estimated, needs its own
+  quality check). The silo's flow-head products are half-weight oneDNN: guided flow error 4.4e-4 vs 5.1e-4 shared,
+  unguided 5.5e-4 vs 6.0e-4, all patches 2.8e-3 vs 3.4e-3, speech 4.3e-3 (unchanged).

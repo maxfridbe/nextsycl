@@ -88,6 +88,7 @@ impl Fast {
             return Err(Error(format!("a prompt of {n} rows, {p} patches; sized for {}", self.cap)));
         }
         self.s.n = n;
+        self.counters.fill(0)?;
         m.prefill(ops, nsd, &mut self.s, emb, lat, spk)?;
         m.set_speaker(ops, nsd, &self.s)?;
         let s = &self.s;
@@ -110,6 +111,7 @@ impl Fast {
 
     /// One patch [4 x 64] from `noise` (patch-major) and the backbone's step with it fed back (`forced`: a check's patch fed
     /// back in place of the made one)
+    #[allow(clippy::too_many_arguments)]
     pub fn patch(&mut self, m: &Model, ops: &Ops, nsd: &Nsd, mods: &Mods, cfg: f32, noise: &[f32], forced: Option<&[f32]>) -> Result<Vec<f32>> {
         self.noise.write(0, &crate::talker_bytes(noise))?;
         let key = (mods.table.ptr() as usize, mods.t.clone(), cfg.to_bits());
