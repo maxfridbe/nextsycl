@@ -172,6 +172,35 @@ to the held-out clip, the transcripts word for word; a designed voice (`instruct
 (the sigh is not in the transcript: Whisper drops it; unverified by ear), Chinese and the `emotion` task transcribe
 correctly. A clone without `ref_text` is refused (400) with a clear message.
 
+## Flow steps and guidance (study, 2026-12-04)
+
+The flow head's Euler steps (card `defaults.steps`, 10) and guidance (`defaults.cfg`, 2.0) are the model's settings: the
+card states them, the audio server puts them over the engine's coded values (steps 1..100, cfg 0..20, checked at load and
+per request) and reports them on `/internal_api/info`; the speech page shows steps and guidance under Advanced for
+engines with a flow stage (placeholder: the model's own). A request's `steps` / `cfg` still win. Study (B70, GPU 0,
+build copy, silo kernels of aad70a4, through the audio server, seed 1, clone from the recording and its transcript):
+LibriSpeech 4 speakers x 2 sentences (8 clips, ~8 s) and the user's 22 saved voices (one sentence, "I am the very model of
+a modern Major-General.", ~2 s; the 23rd, `greek`, whose transcript is Greek, makes 0.3 s of sound at every setting but
+cfg 2.5 and is left out). Likeness: WavLM x-vector cosine to the held-out clip / the voice's own sample; WER: Whisper small.
+Differences are paired against steps 10, with their standard error.
+
+| setting | speed, 8 LibriSpeech clips (whole call, 3 passes) | LibriSpeech likeness (d vs 10) | WER | saved voices likeness (d vs 10) | WER |
+|---|---|---|---|---|---|
+| steps 10, cfg 2 (default) | 6.83x real time, 85.4 frames/s | 0.9526 | 0 | 0.9234 | 0.018 |
+| steps 16 | 4.88x, 61.0 | 0.9485 (-0.004 +- 0.002) | 0 | 0.9223 (-0.001 +- 0.003) | 0.018 |
+| steps 24 | 3.52x, 44.0 | 0.9495 (-0.003 +- 0.003) | 0 | 0.9207 (-0.003 +- 0.004) | 0.023 |
+| steps 32 | 2.77x, 34.6 | 0.9474 (-0.005 +- 0.003) | 0 | 0.9184 (-0.005 +- 0.004) | 0.023 |
+| steps 10, cfg 1.5 | 6.81x, 85.1 | 0.9499 (-0.003 +- 0.003) | 0 | 0.9208 (-0.003 +- 0.004) | 0.018 |
+| steps 10, cfg 2.5 | 6.79x, 84.9 | 0.9433 (-0.009 +- 0.003) | 0 | 0.9237 (+0.000 +- 0.003) | 0.027 |
+
+(frames/s = latent frames of sound a second of the whole call, the prompt included; 12.5 frames are one second.) More steps
+cost time in proportion (32 steps: 2.5x slower) and buy nothing: likeness is flat to slightly lower and the word errors do
+not improve; by voice, steps 10 is the best of 10/16/24/32 for 8 of 22 voices (16: 4, 24: 6, 32: 4: noise). Guidance 1.5
+and 2.5 do not help either (2.5 lowers the LibriSpeech likeness by 0.009 +- 0.003 and raised the word errors of one saved
+voice). Steps 10, guidance 2 stay the card's defaults; no `ming3-tts-hq` card (nothing for it to improve). Listening clips of
+five saved voices at every setting: hardac1 `/var/mnt/4TBSSD/steps-work/listen/<voice>-<setting>.mp3` (sNN = steps NN at cfg 2,
+c15 / c25 = steps 10 at cfg 1.5 / 2.5, `-0-sample` = the voice's own recording).
+
 ## What is not ported / left
 
 - The reference's text normalizer (WeTextProcessing FSTs: numbers, dates, units) - the same as the reference with
