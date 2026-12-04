@@ -3,6 +3,45 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## Amazon Ergo (antirez/ergo-gguf; user asked for a plan 2026-12-03) - not started
+
+**The file.** `antirez/ergo-gguf`: one 368,112,467,968-byte GGUF, arch `ergo`, made for DwarfStar (antirez/ds4: Metal, CUDA,
+ROCm; no SYCL, no CPU path). Routed experts calibrated IQ2_XXS (up) + Q2_K (down); router and every other weight left BF16 / F32.
+Base `Amazon-FMR/Ergo` (1.1T total). Other sources: `ggml-org/Ergo-GGUF` (MXFP4, 622 GB - too big), `Amazon-FMR/Ergo-dspark`
+(official DSpark drafter, 6.5 GB safetensors), REAP-192E / 50%-cleaved prunes (MXFP4, not GGUF).
+
+**The model** (config.json): 64 layers, hidden 8192, 64 query / 8 KV heads of 128, local attention over a 512 window with a
+global layer every 4th (16 global), RoPE theta 1e6, 1M context; layer 0 dense (FFN 32768); MoE 256 experts top-8, sigmoid
+top-k with DeepSeek's balance bias, routed scale 2.83, squared ReLU with no gate (up + down only), an RMS norm on the experts'
+output, a shared expert of 8192; vocab 262,144, untied head. About 52B active ("55b" flavor) - twice Ling's 25B.
+
+**License** (Amazon Ergo Open-Weights License + AUP): use, modify, redistribute free; a Model-as-a-Service business above
+US$20M yearly revenue needs a deal with Amazon; no reconstructing training data; not for under-18s; AUP prohibitions. Card:
+`commercial: true` with that note.
+
+**Fit on hardac1 (arithmetic, not measured).**
+- Disk: 368 GB on the 4TB P310 once the DeepSeek V4.1 Q2_K_XL archive finishes (~590 GB free then).
+- The non-expert weights are BF16, about 40 GB (attention ~19, shared experts ~17, head 4.3; the embedding stays on the
+  host). Requantize at load (Q8_0 ~20 GB, or q4_K ~11 GB as deepseek41 does its dense part) - else they eat the cards.
+- Routed experts ~320 GB. Resident: VRAM after dense + cache + the 1.5-2 GiB guard ~30-40 GB, pinned ~40 GB (keep host
+  MemAvailable >= 8 GiB): ~75 GB, under a quarter. A hot-expert profile should lift hits to maybe 45-55% of uses.
+- Per token: 64 x 8 experts x (2 x 8192 x 4096) = 34B weights at ~2.3 bits = ~9.8 GB; misses ~4.5-5.5 GB from the SSD.
+- Expectation: tg ~1-2, pp low hundreds at best. The slowest LLM on the box; Mistral-Large-4 (also 52B active) is the same
+  class. The cache: 8 KV heads, 48 windowed layers -> ~64 KB a token for the 16 global ones, so context is cheap.
+
+**Plan (a port agent, as for Ling):**
+1. Download to /var/mnt/4TBSSD/nextsycl-models/ergo/ after the Q2_K_XL archive frees room; check size and sha256 (lfs oid).
+2. Reference: llama.cpp has `ergo` (ggml-org's GGUF) - check it loads antirez's file on the CPU (capped container); if
+   not, a per-layer numpy reference from the GGUF + Amazon's modeling code, teacher-forced as for Ling.
+3. Engine `llm/ergo`: minimaxm3's expert store (VRAM / pinned / O_DIRECT file tiers, profile), sliding + global GQA
+   (qwen35 / glm5next kernels), deepseek-style sigmoid routing with bias, squared-ReLU up/down experts with the output
+   norm; dense part requantized at load; IQ2_XXS + Q2_K expert kernels in a silo.
+4. Parity: teacher-forced cosines per layer, logits, greedy tokens vs the reference.
+5. Tune: profile hits, pinned budget, the copy path; numbers at 2K / 8K / 32K, code / prose, pp and tg.
+6. Drafter: bound first (docs/drafters.md, the R1 method - 1/2/3-row verify cost, distinct experts); Amazon's DSpark only if
+   the bound clears ~10%.
+7. Card `ergo-iq2xxs` (gpus all, streams), docs/ports/ergo.md, models.md, README; deploy and register on the user's word.
+
 ## Looped DeepSeek-V4.1-Flash (recurrent depth adapter; user asked 2026-12-03)
 
 blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth (2026-12-01): `sliderforthewin/Looped-DeepSeek-V4.1-Flash`,
