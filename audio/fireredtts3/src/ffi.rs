@@ -120,6 +120,11 @@ pub struct Silo {
     pub graph_end: unsafe extern "C" fn(G, M, *mut M) -> c_int,
     pub graph_launch: unsafe extern "C" fn(G, M) -> c_int,
     pub graph_free: unsafe extern "C" fn(M),
+    pub cp_supported: unsafe extern "C" fn(i64) -> c_int,
+    pub cp_conv1d: unsafe extern "C" fn(G, *const f32, i64, i64, *const f32, i64, i64, i64, i64, i64, *const f32, *const f32, *const f32, c_int, *mut f32) -> c_int,
+    pub cp_conv2d: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *const f32, i64, i64, i64, i64, *const f32, *const f32, c_int, *mut f32) -> c_int,
+    pub cp_ctx: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *mut f32) -> c_int,
+    pub cp_stats: unsafe extern "C" fn(G, *const f32, i64, i64, *const f32, *mut f32) -> c_int,
 }
 
 // SAFETY: function pointers into the silo library, which stays loaded for the process.
@@ -161,6 +166,11 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             graph_end: sym!("ns_frs_graph_end"),
             graph_launch: sym!("ns_frs_graph_launch"),
             graph_free: sym!("ns_frs_graph_free"),
+            cp_supported: sym!("ns_frs_cp_supported"),
+            cp_conv1d: sym!("ns_frs_cp_conv1d"),
+            cp_conv2d: sym!("ns_frs_cp_conv2d"),
+            cp_ctx: sym!("ns_frs_cp_ctx"),
+            cp_stats: sym!("ns_frs_cp_stats"),
         }))
     })
     .as_ref()

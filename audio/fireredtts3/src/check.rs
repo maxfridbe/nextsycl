@@ -97,9 +97,36 @@ pub fn run(e: &FireRedTts3, dir: &Path, stages: &[&str], log: &mut dyn FnMut(Str
         report(log, &mut worst, "fbank", &fb, &want("fbank.npy")?);
         let t = Instant::now();
         let emb = e.speaker.embed_fbank(&want("fbank.npy")?, fb.len() / 80)?;
-        log(format!("speaker encoder: {:.2} s", t.elapsed().as_secs_f64()));
+        let cold = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let again = e.speaker.embed_fbank(&want("fbank.npy")?, fb.len() / 80)?;
+        log(format!("speaker encoder ({}): {cold:.3} s the first time, {:.3} s the second; fbank {:.3} s", if e.speaker.on_gpu() { "on the card" } else { "on the host" },
+                    t.elapsed().as_secs_f64(), { let t = Instant::now(); let _ = crate::campp::fbank(&w16); t.elapsed().as_secs_f64() }));
+        report(log, &mut worst, "speaker (second run vs first)", &again, &emb);
+        if e.speaker.on_gpu() {
+            let t = Instant::now();
+            let host = e.speaker.embed_fbank_host(&want("fbank.npy")?, fb.len() / 80)?;
+            log(format!("speaker encoder (host reference path): {:.3} s", t.elapsed().as_secs_f64()));
+            report(log, &mut worst, "speaker (card vs host)", &emb, &host);
+        }
         report(log, &mut worst, "speaker (reference fbank)", &emb, &want("spk.npy")?);
         report(log, &mut worst, "speaker (own fbank)", &e.speaker.embed(&w16)?, &want("spk.npy")?);
+    }
+    if stages.contains(&"prompt") {
+        // the prompt's time (pp) for the dump's 24 kHz recording: RedAE encode, CAM++, as one request makes it; the first call
+        // of the process, then two more, and CAM++ alone
+        let w24 = want("prompt24k.npy")?;
+        for i in 0..3 {
+            let t = Instant::now();
+            let p = e.prompt(&w24, 24000)?;
+            log(format!("prompt (pp) of {:.1} s, speaker encoder {}: {:.3} s ({}) ", w24.len() as f64 / 24000.0, if e.speaker.on_gpu() { "on the card" } else { "on the host" },
+                        t.elapsed().as_secs_f64(), if i == 0 { "first" } else { "again" }));
+            let _ = p;
+        }
+        let w16 = crate::resample(&w24, 24000, 16000);
+        let t = Instant::now();
+        let _ = e.speaker.embed(&w16)?;
+        log(format!("speaker encoder alone, fbank and network: {:.3} s", t.elapsed().as_secs_f64()));
     }
     let p24 = want("prompt24k.npy")?;
     let lat = want("latents.npy")?;

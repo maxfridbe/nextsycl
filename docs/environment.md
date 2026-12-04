@@ -546,6 +546,7 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_FRT_FADE_MS` | 50 | the per-request option cross-fade-ms's name: the cross-fade joining a text's sentences; a request's options only, the variable itself is not read (--opt-cross-fade-ms) | audio fireredtts3 |
 | `NS_FRT_FAST` | 1 | 0 runs the FireRedTTS3 speech engine on the shared kernels, eager (the silo's fused decode and flow head off) |
 | `NS_FRT_GRAPH` | 1 | 0 runs the silo's fast path without recording the patch as two command graphs |
+| `NS_FRT_CAMPP` | card | `host` runs the FireRedTTS3 speaker encoder (CAM++) on the host, float32 (the reference path); else it runs on the card with the silo (kernels `ns_frs_cp_*`), with no silo on the host | audio fireredtts3 |
 | `NS_FRT_SPLIT` | 0\|1 | the per-request option split's name: 0 one generation for the whole text, else sentences of 60-80 tokens (the default); a request's options only, the variable itself is not read (--opt-split) | audio fireredtts3 |
 | `NS_OV_SPEED` | 1.0 | the per-request option speed's name: the estimated length divided by it (0.25-4); a request's options only, the variable itself is not read (--opt-speed) | audio omnivoice |
 | `NS_OV_DURATION` | the estimate | the per-request option duration's name: a fixed length in seconds instead of the estimate; a request's options only, the variable itself is not read (--opt-duration) | audio omnivoice |

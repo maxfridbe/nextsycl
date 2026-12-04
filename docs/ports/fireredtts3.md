@@ -40,7 +40,7 @@ What the port does differently from the reference, on purpose:
 - Text front end: the reference's text cleaning, space cleaning and sentence splitting are ported (`text.rs`); its text
   normalization (wetext / an LLM for numbers and dates) and fastText language identification are not (the script of the
   text decides the language; a request's `language` overrides it). This is the one place behaviour differs.
-- CAM++ runs on the host (0.17 s for a 8.5 s recording).
+- CAM++ runs on the card (the silo, float32: 13 ms for 5 s of speech, 23 ms for 14.6 s; the host path is `NS_FRT_CAMPP=host`, 0.16 s and 0.39 s); only its fbank stays on the host (float64, threaded, 3 ms).
 - No int8.
 
 ## Check
@@ -54,7 +54,7 @@ exam.", English, seed 0, 44 patches. Run on a B70, half weights.
 |---|---|
 | prompt token ids (40) | identical |
 | fbank | rel 2.2e-6 |
-| CAM++ speaker (512) | rel 3.2e-6 (own fbank 4.9e-6) |
+| CAM++ speaker (512) | rel 3.2e-6 (own fbank 4.9e-6) on the host; on the card rel 3.0e-6 (own fbank 4.6e-6), card vs host 2.6e-6, cos 1.000000 |
 | RedAE encoder, after its Qwen3 | rel 1.0e-2 (cos 0.99995) |
 | RedAE encoder, after the downsample | rel 9.0e-3 |
 | latents | rel 8.8e-3 (cos 0.99996) |
@@ -85,6 +85,10 @@ time; tg: one patch is 4 latents, 0.16 s of sound); prompt = RedAE encode, CAM++
 | one sentence (45-54 patches), generation | 2.3-2.6 s | 0.9-1.0 s | 2.6 s | 1.1 s |
 | ~24 s of speech (145-153 patches), generation | 7.0-7.2 s | 2.7-2.8 s | 7.7-8.0 s | 3.1-3.2 s |
 | prompt (pp), a clip of 6-10 s | 0.5-0.6 s | 0.4 s | 0.5 s | 0.4 s |
+| prompt (pp), a clip of 5 s, speaker encoder on the host / on the card | | 0.21 / 0.053 s | | 0.22 / 0.065 s |
+| prompt (pp), a clip of 14.6 s, speaker encoder on the host / on the card | | 0.45 / 0.077 s | | 0.46 / 0.10 s |
+| speaker encoder alone (fbank + network), 5 s / 14.6 s, host | | 0.157 / 0.389 s | | 0.159 / 0.383 s |
+| speaker encoder alone (fbank + network), 5 s / 14.6 s, card | | 0.010 / 0.020 s | | 0.013 / 0.029 s |
 | launches a patch | about 3,000 | 2 (recorded graphs of about 1,400 + 300 nodes) | | |
 | on the card after load | 4.8 GiB | 4.7 GiB | 4.8 GiB | 4.7 GiB |
 
@@ -109,6 +113,18 @@ second the card moves about 380 GB/s of it.
   the modulation table or the guidance changes. The first patch of a process runs eager (oneDNN primitives made).
 - The flow modulation table is cached per engine by step count; the last 4 prompts (recording hash) are cached; the
   resampler is a phase-table windowed sinc (prompt 0.6 s to 0.4 s).
+- `frc.cpp` (round 2): the CAM++ speaker encoder on the card, float32, no shared kernel touched. Direct convolutions
+  (1-D with stride / dilation / padding, 2-D 3x3 and 1x1 with a stride over the frequency) whose batch norms are folded
+  into the weights (stored [ci][tap][co], so a work-item's output channels are one vector read) and a bias; a norm
+  *before* a convolution (the dense layers' and the transitions') is read with the input as scale / shift / ReLU; the
+  residual add, ReLU and the masking's sigmoid gate are epilogues. A work-item makes 4-16 output channels of one
+  position; the 1-D convolutions split their input channels over 8 lanes of a work-group and merge through local memory
+  (the dense layers' sums are hundreds long over only ~425 positions: 17 ms to 6 ms for that alone). The pooled
+  context (mean + 100-frame segment means) is a work-group a channel, the statistics pooling one launch. The whole
+  network is about 330 launches, no host step between; the buffers are made per recording (nothing stays on the card
+  but the 27 MiB of weights, 24 ms to fold and upload at load). The fbank stays on the host in float64 (what keeps its
+  rel 2.2e-6), threaded over frames (20 ms to 3 ms for 8.5 s). `NS_FRT_CAMPP=host` runs the old host network (the
+  reference path, also the path without a silo or with `NS_SILO=0`).
 - `NS_FRT_FAST=0` runs the shared-kernel path; `NS_FRT_GRAPH=0` the silo without recorded graphs; `NS_SILO=0` no silo.
 - Steps 1 / 5 measured 8.6 / 13.5 ms a patch (10 steps: 19 ms).
 
@@ -126,6 +142,7 @@ same-speaker threshold about 0.86); words: Whisper small's WER.
 |---|---|---|
 | FireRedTTS3 Base | 0.953 (0.923-0.984) | 0.008 (one word of 16 in one clip) |
 | FireRedTTS3 Base, after the silo (B70) | 0.952 (0.928-0.982) | 0.008 (one word of 16 in one clip) |
+| FireRedTTS3 Base, CAM++ on the card (B70) | 0.952 (0.924-0.985) | 0.008 (one word of 16 in one clip) |
 | Qwen3-TTS Base, in-context (libra-tts.md's run on the same clips and sentences) | 0.961 | 0.008 |
 
 Per speaker (sentence 1 / 2): 121 0.960 / 0.935, 4970 0.941 / 0.951, 1089 0.947 / 0.923, 2300 0.981 / 0.984.
@@ -136,7 +153,8 @@ Per speaker (sentence 1 / 2): 121 0.960 / 0.935, 4970 0.941 / 0.951, 1089 0.947 
 - No non-English, dialect or Chinese check against the reference (the reference dump is English); the language tags'
   ids are unit-tested against the reference's token order (sot = 151,676), and the English prompt ids are identical.
 - Text normalization (see above).
-- Speed work left: CAM++ on the card (0.17-0.29 s of the prompt), the patch encoder's fusions (about 0.25 ms of 1.3),
+- Speed work left: what remains of the prompt is RedAE's encoder (about 0.1 s for 8.5 s; the card CAM++ is 0.01-0.03 s of it now,
+  its dense-layer products at about 0.2 TFLOP/s could go to a split-precision XMX product, worth about 5 ms), the patch encoder's fusions (about 0.25 ms of 1.3),
   oneDNN post-ops for Mish (about 0.9 ms a patch), int8 flow-head weights (about 25% estimated, needs its own
   quality check). The silo's flow-head products are half-weight oneDNN: guided flow error 4.4e-4 vs 5.1e-4 shared,
   unguided 5.5e-4 vs 6.0e-4, all patches 2.8e-3 vs 3.4e-3, speech 4.3e-3 (unchanged).
