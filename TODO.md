@@ -3,6 +3,21 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## VRAM overcommit: make a spill fail cleanly instead of hanging the host (user asked 2026-12-03) - not started
+
+Today every card keeps a 1.5-2 GiB VRAM guard because an allocation past VRAM is not refused: xe/TTM evicts VRAM buffers into
+host RAM, those pages are unswappable and charged to no process, the OOM killer kills near-empty victims and the host livelocks
+(four hard hangs Sept 2026; recovery stack and watchdog since). The stack is open source; the fix is policy, not our code.
+Leads (to check against the running 7.3 kernel's drivers/gpu/drm/{ttm,xe} source first - safe, no root):
+- TTM's host page limit (a `ttm` module parameter, root-writable at run time): low enough that eviction fails early and the
+  allocation returns an error instead of exhausting RAM?
+- The dmem (device memory) cgroup controller: does xe register VRAM regions on this kernel? A per-container VRAM cap would make
+  a runaway engine hit its own limit.
+- Charging evicted pages to the allocating process / memcg (likely a kernel change, upstream-only).
+Then a planned window (the user's approval + sudo): oversubscribe one card on purpose with one setting at a time and see
+clean error vs hang (watchdog resets in ~2 min; no production jobs running). If a setting gives clean errors, shrink the guard
+to ~0.5 GiB per card (fragmentation and runtime growth still need some) and let engines try-then-back-off.
+
 ## Amazon Ergo (antirez/ergo-gguf; user asked for a plan 2026-12-03) - not started
 
 **The file.** `antirez/ergo-gguf`: one 368,112,467,968-byte GGUF, arch `ergo`, made for DwarfStar (antirez/ds4: Metal, CUDA,
