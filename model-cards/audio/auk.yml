@@ -9,7 +9,7 @@ license: qwen-research
 commercial: false
 license_note: 'AuK (Tencent Hunyuan) weights and code are MIT; its text encoder is Qwen2.5-Omni-3B (Qwen Research License: research and non-commercial use only, the copy keeps its notice), so the pair is non-commercial.'
 title: 'AuK 1.5B (zero-shot voice cloning from a recording, or a voice described in words; 24 kHz speech; non-commercial)'
-summary: 'Tencent Hunyuan''s AuK clones a voice from a short recording in a single pass, or makes one from a description, and speaks English and Chinese at 24 kHz. A flow-matching model that needs about 12 GiB and about 30 steps of guidance, and non-commercial through its Qwen2.5-Omni text encoder.'
+summary: 'Tencent Hunyuan''s AuK clones a voice from a short recording in a single pass, or makes one from a description, and speaks English and Chinese at 24 kHz. It needs about 12 GiB of video memory and is non-commercial through its Qwen2.5-Omni text encoder.'
 about: 'AuK: a 1.5B flow-matching transformer (10 double-stream and 20 single-stream blocks of 1,536) over the 64-dimensional latents of a BigVGAN VAE (50 a second, 24 kHz). Its text encoder is the Qwen2.5-Omni-3B Thinker (the 36-layer language model and the audio tower, which also hears the reference recording), every layer''s output layer-normed and summed. Cloning needs only the recording (a transcript sets the length of what is said); a description in `instructions` designs a voice instead. Weights: AuK MIT, Qwen2.5-Omni Qwen Research License'
 gpus: '0'
 vram_gib: 12.5                  # its memory on the card when it runs (estimate; see docs/ports/auk.md)

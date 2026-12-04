@@ -425,6 +425,22 @@ nextsycl audio check <reference dump dir> --model zonos3-mini --stages prompt,lm
 Checked against Zyphra's ggml runtime and FuseAlign's CLI on the CPU; numbers, speed and VRAM in
 [docs/ports/zonos3.md](ports/zonos3.md).
 
+## AuK
+
+AuK (`auk`; Tencent Hunyuan's, MIT; its text encoder Qwen2.5-Omni-3B is under the Qwen Research License, so the pair is non-commercial): a 1.5B
+flow-matching transformer that makes the whole utterance at once over 50 latents a second (24 kHz, English and Chinese). It clones a voice from a
+recording alone (the Omni audio tower hears it); `--ref-text` only sets the length. `--instructions` designs a voice instead. No built-in voices.
+Record: [ports/auk.md](ports/auk.md).
+
+```
+nextsycl models pull auk
+nextsycl audio gen "Please remember to bring your notebook tomorrow." --model auk --ref-audio voice.wav [--ref-text "what it says"] [--seconds 6]
+nextsycl audio gen "Hello there." --model auk --instructions "A calm middle-aged man, deep voice"
+```
+
+Options: `--steps` (32), `--cfg` (2.0), `--seconds` (else guessed from the text, ~14 characters a second), `--opt-sway`, `--opt-speed`
+(`NS_AUK_SWAY`, `NS_AUK_SPEED`). The audio server's `/v1/audio/speech` takes `ref_audio` (and `ref_text`) or a saved `voice`, as for the other cloning models.
+
 ## Voice Isolator
 
 Inworld's Voice Isolator (`audio/voiceisolator`, cards `voice-isolator` and `voice-isolator-realtime`; Apache-2.0): a
