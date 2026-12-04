@@ -11,7 +11,7 @@ use nextsycl_audio::{Error, Result};
 use nextsycl_core::DevBuf;
 use nextsycl_diffusion::kernels::{none, Dt, Nsd};
 
-use crate::ops::{fp, nul, Mat, Ops, Shards};
+use crate::ops::{fp, nul, Kern, Mat, Ops, Shards, GEMV_ACC, GEMV_NORM, GEMV_SWIGLU};
 
 const HEAD: usize = 128;
 
@@ -164,6 +164,26 @@ impl Lm {
             self.residual(ops, nsd, c, &l.down, c.act.fp(), n)?;
         }
         nsd.rms_norm_mod(c.x.ptr(), Dt::F32, n, h, self.norm.ptr(), self.eps, none(), none(), none(), c.out.ptr(), Dt::F32)
+    }
+
+    /// A floats' scratch the silo's attention needs, and the keys' counters (Hkv ints)
+    pub fn step_scratch(&self, kern: &Kern) -> (usize, usize) {
+        (kern.attn_scratch(self.heads), self.kv * 4)
+    }
+
+    /// The row c.x (position *pos on the device, which advances by one) through the silo's kernels: five launches a layer;
+    /// the normed output in c.out
+    pub fn step(&self, nsd: &Nsd, kern: &Kern, c: &Cache, pos: &DevBuf, part: &DevBuf, counters: &DevBuf) -> Result<()> {
+        let (h, q) = (self.hidden, self.heads * HEAD);
+        for (li, l) in self.layers.iter().enumerate() {
+            kern.gemv(c.x.fp(), 1, h, &l.qkv, nul(), c.qkv.fp(), l.qkv.n, GEMV_NORM, Some(&l.in_norm), self.eps)?;
+            kern.attn(c.qkv.fp(), self.heads, self.kv, &l.q_norm, &l.k_norm, self.eps, &self.rope, pos, &c.k[li], &c.v[li], c.t, c.att.fp(), part, counters)?;
+            kern.gemv(c.att.fp(), 1, q, &l.o, nul(), c.x.fp(), l.o.n, GEMV_ACC, None, 0.0)?;
+            kern.gemv(c.x.fp(), 1, h, &l.gu, nul(), c.act.fp(), self.ffn, GEMV_NORM | GEMV_SWIGLU, Some(&l.post_norm), self.eps)?;
+            kern.gemv(c.act.fp(), 1, self.ffn, &l.down, nul(), c.x.fp(), l.down.n, GEMV_ACC, None, 0.0)?;
+        }
+        nsd.rms_norm_mod(c.x.ptr(), Dt::F32, 1, h, self.norm.ptr(), self.eps, none(), none(), none(), c.out.ptr(), Dt::F32)?;
+        kern.pos_add(pos, 1)
     }
 
     /// `n` new positions (c.x) causally from position p0, cached

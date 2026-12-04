@@ -26,7 +26,7 @@ pub mod redae;
 pub mod text;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nextsycl_audio::{At, Audio, AudioEngine, AudioKind, AudioRequest, Defaults, EngineOption, Error, LoadOptions, ModelFiles, Result, Speech, Step};
@@ -35,8 +35,8 @@ use nextsycl_diffusion::kernels::Nsd;
 use nextsycl_tok::Tokenizer;
 
 use crate::campp::Campp;
-use crate::model::{t_span, Mods, Model, FEAT, PATCH};
-use crate::ops::{Ops, Shards};
+use crate::model::{t_span, Fast, Mods, Model, FEAT, PATCH};
+use crate::ops::{Kern, Ops, Shards};
 use crate::redae::{Redae, HOP, SAMPLE_RATE};
 
 pub const ARCH: &str = "fireredtts3";
@@ -80,6 +80,12 @@ pub struct FireRedTts3 {
     pub weights: Shards,
     loaded: Instant,
     load_s: f64,
+    /// the silo's kernels (None: no silo, NS_SILO=0, or NS_FRT_FAST=0: the shared kernels, a step at a time)
+    pub(crate) kern: Option<Kern>,
+    /// the silo's path's buffers and graphs, kept between requests
+    fast: Mutex<Option<Fast>>,
+    /// the flow head's modulations of the last request's steps (the graphs point into them)
+    mods: Mutex<Option<(Vec<f32>, Arc<Mods>)>>,
 }
 
 fn role(files: &ModelFiles, r: &str) -> Result<PathBuf> {
@@ -181,14 +187,15 @@ impl FireRedTts3 {
         let refs: Vec<(&str, u32)> = extra.iter().map(|(s, i)| (s.as_str(), *i)).collect();
         tok = tok.with_special(&refs);
         let weights = Shards::open(&[mp])?;
-        let model = Model::load(&ops, &weights, log)?;
+        let kern = if std::env::var("NS_FRT_FAST").is_ok_and(|v| v == "0") { None } else { Kern::new(gpu)? };
+        let model = Model::load(&ops, &weights, kern.is_some(), log)?;
         let redae = Redae::load(&ops, &Shards::open(&[rp])?)?;
         let speaker = Campp::load(&sp)?;
         gpu.sync()?;
         let load_s = t0.elapsed().as_secs_f64();
         let used = gpu.memory().ok().and_then(|(t, f)| f.map(|f| t.saturating_sub(f))).unwrap_or(0);
         log(format!("{ARCH} on {} in {load_s:.0} s ({:.1} GiB in use on the card)", gpu.name, used as f64 / (1u64 << 30) as f64));
-        Ok(FireRedTts3 { ops, nsd, tok, model, redae, speaker, weights, loaded: Instant::now(), load_s })
+        Ok(FireRedTts3 { ops, nsd, tok, model, redae, speaker, weights, loaded: Instant::now(), load_s, kern, fast: Mutex::new(None), mods: Mutex::new(None) })
     }
 
     /// The prompt text's ids: `<|lang|><|sot|>{transcript}{text}<|eot|>`
@@ -224,6 +231,36 @@ impl FireRedTts3 {
             emb.extend(self.weights.rows_f32("backbone_llm.embed_tokens.weight", *t as usize, *t as usize + 1)?);
         }
         let n = 1 + ids.len() + np;
+        if let Some(kern) = &self.kern {
+            let mut guard = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_none_or(|f| f.cap() < n) {
+                *guard = None;
+                let graph = !std::env::var("NS_FRT_GRAPH").is_ok_and(|v| v == "0");
+                *guard = Some(Fast::new(m, ops, kern.clone(), (n + n / 2).max(512), MAX_PATCHES, graph)?);
+            }
+            let f = guard.as_mut().expect("just made");
+            f.start(m, ops, nsd, &emb, &p.latents, &p.speaker)?;
+            progress(Step { phase: "prompt", at: 1, of: 1, seconds: t0.elapsed().as_secs_f64() })?;
+            let mut out: Vec<Vec<f32>> = Vec::new();
+            for i in 0..max {
+                let hid = f.row(m)?;
+                let logit = m.stop_logit(&hid);
+                if let Some(st) = stops.as_deref_mut() {
+                    st.push(logit);
+                }
+                if let Some(k) = keep.as_deref_mut() {
+                    k.push(hid);
+                }
+                let ended = 1.0 / (1.0 + (-logit).exp()) >= stop && i >= MIN_PATCHES;
+                if ended || teacher.is_some_and(|t| i >= t.len()) {
+                    break;
+                }
+                let patch = f.patch(m, ops, nsd, mods, cfg, &noise(i), teacher.map(|t| t[i].as_slice()))?;
+                out.push(patch);
+                progress(Step { phase: "tokens", at: (i + 1) as u32, of: max as u32, seconds: t0.elapsed().as_secs_f64() })?;
+            }
+            return Ok(out);
+        }
         let mut s = m.session(ops, n, np, max)?;
         m.prefill(ops, nsd, &mut s, &emb, &p.latents, &p.speaker)?;
         m.set_speaker(ops, nsd, &s)?;
@@ -270,6 +307,21 @@ impl FireRedTts3 {
         }
         let wav = self.redae.decode(&self.ops, &self.nsd, &lat)?;
         Ok(wav[p.wav.len().min(wav.len())..].to_vec())
+    }
+
+    /// The flow head's modulations for `steps` Euler steps, made once and kept while the steps stay the same (the silo's
+    /// graphs point into them)
+    pub fn mods_for(&self, steps: usize) -> Result<Arc<Mods>> {
+        let t = t_span(steps);
+        let mut g = self.mods.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, m)) = g.as_ref() {
+            if *k == t {
+                return Ok(m.clone());
+            }
+        }
+        let m = Arc::new(self.model.dit.mods(&self.ops, &self.nsd, &t)?);
+        *g = Some((t, m.clone()));
+        Ok(m)
     }
 
     /// The text's sentences and their language tag
@@ -336,7 +388,7 @@ impl AudioEngine for FireRedTts3 {
         let fade_ms: f32 = req.extra.get("cross-fade-ms").map(|v| v.parse().map_err(|_| Error(format!("cross-fade-ms: {v}?")))).transpose()?.unwrap_or(50.0);
         let seconds = req.seconds.unwrap_or(d.seconds);
         let max = ((seconds * PPS).ceil() as usize).clamp(4, MAX_PATCHES);
-        let mods = self.model.dit.mods(&self.ops, &self.nsd, &t_span(steps))?;
+        let mods = self.mods_for(steps)?;
         let mut rng = Rng::new(req.seed);
         let mut wav: Vec<f32> = Vec::new();
         for (i, sent) in sentences.iter().enumerate() {

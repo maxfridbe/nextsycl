@@ -17,8 +17,11 @@ use nextsycl_audio::{Error, Result};
 use nextsycl_core::DevBuf;
 use nextsycl_diffusion::kernels::{none, Dt, Nsd};
 
+mod fast;
+pub use fast::Fast;
+
 use crate::lm::{Cache, Lm};
-use crate::ops::{fp, Mat, Ops, Shards};
+use crate::ops::{fp, Kern, Mat, Ops, Shards};
 
 /// latents a patch, their width
 pub const PATCH: usize = 4;
@@ -47,6 +50,29 @@ impl Proj {
     pub fn apply(&self, ops: &Ops, nsd: &Nsd, x: *const f32, m: usize, xh: &DevBuf, out: *mut f32) -> Result<()> {
         self.m.apply(ops, nsd, x, m, Some(xh), None, self.b.ptr(), out)
     }
+
+    /// The product of rows already half (`xh`, [m, k]) by oneDNN: out [m, n] float32
+    pub fn apply_half(&self, nsd: &Nsd, xh: &DevBuf, m: usize, out: *mut f32) -> Result<()> {
+        nsd.linear(xh.ptr(), Dt::F16, m, self.m.k, self.m.w.ptr(), self.m.n, self.b.ptr(), out.cast(), Dt::F32)
+    }
+}
+
+/// A width-3 convolution [co, ci, 3] as a product over K = 3 ci (its input unfolded by the kernel before it: row r =
+/// [x[r - 1], x[r], x[r + 1]]), half, with its bias
+fn conv_prod(ops: &Ops, f: &Shards, name: &str) -> Result<Proj> {
+    let w = f.f32(&format!("{name}.weight"))?;
+    let b = f.f32(&format!("{name}.bias"))?;
+    let (co, ci) = (b.len(), w.len() / b.len() / 3);
+    // new [co, tap, ci] from [co, ci, tap]
+    let mut t = vec![0f32; w.len()];
+    for o in 0..co {
+        for c in 0..ci {
+            for k in 0..3 {
+                t[(o * 3 + k) * ci + c] = w[(o * ci + c) * 3 + k];
+            }
+        }
+    }
+    Ok(Proj { m: Mat::from_host(ops, &t, co, 3 * ci)?, b: DevBuf::from_f32(&ops.gpu, &b)? })
 }
 
 /// q, k, v of an attention as one matrix (rows q, k, v), q and k with each head's rows in pairs-as-halves order, and the bias
@@ -177,10 +203,13 @@ struct DitBlock {
     n3: DevBuf,
     qkv: Proj,
     o: Proj,
-    c1: DevBuf,
-    c1_b: DevBuf,
-    c2: DevBuf,
-    c2_b: DevBuf,
+    /// the convolutions: float32 [co, ci, 3] on the shared path, half products on the silo's
+    c1: Option<DevBuf>,
+    c1_b: Option<DevBuf>,
+    c2: Option<DevBuf>,
+    c2_b: Option<DevBuf>,
+    c1p: Option<Proj>,
+    c2p: Option<Proj>,
     up: Proj,
     down: Proj,
     ada: Proj,
@@ -229,20 +258,24 @@ impl DitWork {
 }
 
 impl Dit {
-    fn load(ops: &Ops, f: &Shards, log: &mut dyn FnMut(String)) -> Result<Dit> {
+    fn load(ops: &Ops, f: &Shards, fast: bool, log: &mut dyn FnMut(String)) -> Result<Dit> {
         let mut blocks = Vec::new();
         for l in 0..11 {
             let p = format!("dit.blocks.{l}.");
+            let (c1p, c2p) = if fast { (Some(conv_prod(ops, f, &format!("{p}conv.block.0"))?), Some(conv_prod(ops, f, &format!("{p}conv.block.2"))?)) } else { (None, None) };
+            let dev = |n: &str| -> Result<Option<DevBuf>> { if fast { Ok(None) } else { Ok(Some(f.dev_f32(ops, &format!("{p}{n}"))?)) } };
             blocks.push(DitBlock {
                 n1: f.dev_f32(ops, &format!("{p}norm1.weight"))?,
                 n2: f.dev_f32(ops, &format!("{p}norm2.weight"))?,
                 n3: f.dev_f32(ops, &format!("{p}norm3.weight"))?,
                 qkv: qkv_pairs(ops, f, &format!("{p}attn."))?,
                 o: Proj::load(ops, f, &format!("{p}attn.to_out.0"))?,
-                c1: f.dev_f32(ops, &format!("{p}conv.block.0.weight"))?,
-                c1_b: f.dev_f32(ops, &format!("{p}conv.block.0.bias"))?,
-                c2: f.dev_f32(ops, &format!("{p}conv.block.2.weight"))?,
-                c2_b: f.dev_f32(ops, &format!("{p}conv.block.2.bias"))?,
+                c1: dev("conv.block.0.weight")?,
+                c1_b: dev("conv.block.0.bias")?,
+                c2: dev("conv.block.2.weight")?,
+                c2_b: dev("conv.block.2.bias")?,
+                c1p,
+                c2p,
                 up: Proj::load(ops, f, &format!("{p}mlp.ff.0.0"))?,
                 down: Proj::load(ops, f, &format!("{p}mlp.ff.2"))?,
                 ada: Proj::load(ops, f, &format!("{p}adaLN_modulation.1"))?,
@@ -322,9 +355,11 @@ impl Dit {
             for bi in 0..2 {
                 ops.transpose(fp(&w.hb, bi * r * HID), r, HID, fp(&d.t1, bi * r * HID))?;
             }
-            ops.conv_same(d.t1.fp(), 2, HID, r, &b.c1, HID, 3, b.c1_b.fp(), w.t2.fp())?;
+            let (c1, c1_b, c2, c2_b) = (b.c1.as_ref(), b.c1_b.as_ref(), b.c2.as_ref(), b.c2_b.as_ref());
+            let (Some(c1), Some(c1_b), Some(c2), Some(c2_b)) = (c1, c1_b, c2, c2_b) else { return Err(Error("the flow head's float32 convolutions are not loaded (silo path)".into())) };
+            ops.conv_same(d.t1.fp(), 2, HID, r, c1, HID, 3, c1_b.fp(), w.t2.fp())?;
             ops.mish(w.t2.fp(), 2 * HID * r)?;
-            ops.conv_same(w.t2.fp(), 2, HID, r, &b.c2, HID, 3, b.c2_b.fp(), d.t1.fp())?;
+            ops.conv_same(w.t2.fp(), 2, HID, r, c2, HID, 3, c2_b.fp(), d.t1.fp())?;
             for bi in 0..2 {
                 ops.transpose(fp(&d.t1, bi * r * HID), HID, r, fp(&w.tmp, bi * r * HID))?;
             }
@@ -340,6 +375,42 @@ impl Dit {
         let (shift, scale) = (fp(&m.fin, step * 2 * HID), fp(&m.fin, step * 2 * HID + HID));
         ops.modulate(w.hb.fp(), n, HID, scale, shift, w.x.fp())?;
         self.fin.apply(ops, nsd, w.x.fp(), n, &w.xh, d.v.fp())
+    }
+
+    /// `forward` on the silo's kernels (kernels/audio/fireredtts3/silo/frd.cpp): a block's steps fused, every product's input
+    /// written half by the kernel before it, the convolutions as products over K = 3 x 1,024; half convolution weights
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_fast(&self, ops: &Ops, nsd: &Nsd, k: &Kern, d: &DitWork, m: &Mods, step: usize, bb3: &DevBuf, spk: &DevBuf) -> Result<()> {
+        let w = &d.w;
+        let n = 2 * DIT_LAYERS_ROWS;
+        let r = DIT_LAYERS_ROWS;
+        ops.dit_in(d.xt.fp(), bb3.fp(), spk.fp(), r, FEAT, HID, SPK, PATCH, d.xin.fp())?;
+        self.in_proj.apply(ops, nsd, d.xin.fp(), n, &w.xh, w.x.fp())?;
+        let l = self.blocks.len();
+        let chunk = |li: usize, j: usize| -> *const f32 { fp(&m.table, (step * l + li) * 9 * HID + j * HID) };
+        let mut pend: Option<(*const f32, *const f32)> = None;
+        for (li, b) in self.blocks.iter().enumerate() {
+            let (Some(c1), Some(c2)) = (&b.c1p, &b.c2p) else { return Err(Error("the flow head's half convolutions are not loaded".into())) };
+            // attention: shift, scale, gate = 0, 1, 2 (the previous block's last gated add first)
+            k.norm_mod(w.x.fp(), pend, Some(&b.n1), chunk(li, 1), chunk(li, 0), EPS, n, &w.xh, 0, false)?;
+            b.qkv.apply_half(nsd, &w.xh, n, w.qkv.fp())?;
+            k.dit_attn(w.qkv.fp(), &self.rope, 2, &w.xh)?;
+            b.o.apply_half(nsd, &w.xh, n, w.tmp.fp())?;
+            // the convolution: shift, scale, gate = 6, 7, 8
+            k.norm_mod(w.x.fp(), Some((w.tmp.fp(), chunk(li, 2))), Some(&b.n2), chunk(li, 7), chunk(li, 6), EPS, n, &w.xh, r, false)?;
+            c1.apply_half(nsd, &w.xh, n, w.t2.fp())?;
+            k.mish_unfold(w.t2.fp(), n, HID, &w.xh, r)?;
+            c2.apply_half(nsd, &w.xh, n, w.tmp.fp())?;
+            // the MLP: shift, scale, gate = 3, 4, 5
+            k.norm_mod(w.x.fp(), Some((w.tmp.fp(), chunk(li, 8))), Some(&b.n3), chunk(li, 4), chunk(li, 3), EPS, n, &w.xh, 0, false)?;
+            b.up.apply_half(nsd, &w.xh, n, w.gu.fp())?;
+            k.gelu_half(w.gu.fp(), n * 3 * HID, &w.xh)?;
+            b.down.apply_half(nsd, &w.xh, n, w.tmp.fp())?;
+            pend = Some((w.tmp.fp(), chunk(li, 5)));
+        }
+        let (shift, scale) = (fp(&m.fin, step * 2 * HID), fp(&m.fin, step * 2 * HID + HID));
+        k.norm_mod(w.x.fp(), pend, None, scale, shift, EPS, n, &w.xh, 0, true)?;
+        self.fin.apply_half(nsd, &w.xh, n, d.v.fp())
     }
 
     pub fn velocity<'a>(&self, d: &'a DitWork) -> &'a DevBuf {
@@ -385,12 +456,12 @@ pub fn t_span(n: usize) -> Vec<f32> {
 }
 
 impl Model {
-    pub fn load(ops: &Ops, f: &Shards, log: &mut dyn FnMut(String)) -> Result<Model> {
+    pub fn load(ops: &Ops, f: &Shards, fast: bool, log: &mut dyn FnMut(String)) -> Result<Model> {
         let t0 = std::time::Instant::now();
         let base = Lm::load(ops, f, "backbone_llm.", 1e-6, 1_000_000.0)?;
         log(format!("backbone: {} layers of {} in {:.0} s", base.layers(), base.hidden, t0.elapsed().as_secs_f64()));
         let pe = PatchEnc::load(ops, f)?;
-        let dit = Dit::load(ops, f, log)?;
+        let dit = Dit::load(ops, f, fast, log)?;
         let sw = f.f32("stop_head.weight")?;
         Ok(Model {
             base,
@@ -495,11 +566,14 @@ impl Model {
     /// One flow evaluation on host arrays (a check's): xt [12, 64], bb3 [3, 1,024], spk [512] (after the projections), step
     /// `step` of `m`; the velocities [2, 12, 64]
     #[allow(clippy::too_many_arguments)]
-    pub fn flow_eval(&self, ops: &Ops, nsd: &Nsd, m: &Mods, step: usize, xt: &[f32], bb3: &[f32], spk: &[f32]) -> Result<Vec<f32>> {
+    pub fn flow_eval(&self, ops: &Ops, nsd: &Nsd, kern: Option<&Kern>, m: &Mods, step: usize, xt: &[f32], bb3: &[f32], spk: &[f32]) -> Result<Vec<f32>> {
         let d = DitWork::new(ops)?;
         d.xt.write(0, &crate::talker_bytes(xt))?;
         let (b, k) = (DevBuf::from_f32(&ops.gpu, bb3)?, DevBuf::from_f32(&ops.gpu, spk)?);
-        self.dit.forward(ops, nsd, &d, m, step, &b, &k)?;
+        match kern {
+            Some(kern) => self.dit.forward_fast(ops, nsd, kern, &d, m, step, &b, &k)?,
+            None => self.dit.forward(ops, nsd, &d, m, step, &b, &k)?,
+        }
         d.v.to_f32()
     }
 

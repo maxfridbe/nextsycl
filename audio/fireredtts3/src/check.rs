@@ -152,7 +152,7 @@ pub fn run(e: &FireRedTts3, dir: &Path, stages: &[&str], log: &mut dyn FnMut(Str
         // the first evaluation of a request: t = 0
         let mods = m.dit.mods(ops, nsd, &[t[0], 0.5])?;
         let tt = Instant::now();
-        let v = m.flow_eval(ops, nsd, &mods, 0, &xt, &bb3, &spk)?;
+        let v = m.flow_eval(ops, nsd, e.kern.as_ref(), &mods, 0, &xt, &bb3, &spk)?;
         log(format!("flow evaluation (t = {:.3}): {:.3} s", t[0], tt.elapsed().as_secs_f64()));
         report(log, &mut worst, "flow head (guided)", &v[..12 * FEAT], &want_v[..12 * FEAT]);
         report(log, &mut worst, "flow head (unguided)", &v[12 * FEAT..], &want_v[12 * FEAT..]);

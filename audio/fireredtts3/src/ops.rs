@@ -407,3 +407,125 @@ fn elem(t: &StTensor) -> Result<usize> {
 pub fn nul() -> P {
     none()
 }
+
+pub const GEMV_ACC: i32 = 1;
+pub const GEMV_NORM: i32 = 2;
+pub const GEMV_SWIGLU: i32 = 4;
+/// the attention's parts (a position's keys split in parts of about 32, at most this many used)
+pub const SPLITS: usize = 24;
+
+/// The silo's kernels (ffi::Silo) on one GPU
+#[derive(Clone)]
+pub struct Kern {
+    pub gpu: Arc<Gpu>,
+    k: &'static ffi::Silo,
+}
+
+impl Kern {
+    /// The silo's kernels, None without the silo (or NS_SILO=0), or when it does not take the backbone's shapes
+    pub fn new(gpu: &Arc<Gpu>) -> Result<Option<Kern>> {
+        let Some(k) = ffi::silo()? else { return Ok(None) };
+        // SAFETY: arithmetic only.
+        if unsafe { (k.supported)(128, 2, 2048) } != 1 || unsafe { (k.dit_supported)(1024, 12, 64) } != 1 {
+            return Ok(None);
+        }
+        Ok(Some(Kern { gpu: gpu.clone(), k }))
+    }
+
+    fn g(&self) -> M {
+        self.gpu.raw()
+    }
+
+    /// out[m] (+)= x[m] . W^T (+ bias), m < M <= 8, rows of out `ldo` apart; flags: GEMV_ACC, GEMV_NORM (x rows RMS-normed by
+    /// `norm` first), GEMV_SWIGLU (W is [gate; up]: n / 2 wide, silu(gate) * up)
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv(&self, x: *const f32, m: usize, k: usize, w: &Mat, bias: P, out: *mut f32, ldo: usize, flags: i32, norm: Option<&DevBuf>, eps: f32) -> Result<()> {
+        // SAFETY: the caller's buffers hold the sizes named.
+        ffi::check(unsafe { (self.k.gemv)(self.g(), x, m as i64, k as i64, w.w.ptr(), w.n as i64, bias.cast(), out, ldo as i64, flags,
+                                          norm.map_or(std::ptr::null(), |b| b.fp() as *const f32), eps) }, "silo gemv")
+    }
+
+    /// Floats of scratch `attn` needs
+    pub fn attn_scratch(&self, heads: usize) -> usize {
+        // SAFETY: arithmetic only.
+        unsafe { (self.k.attn_scratch)(heads as i64, SPLITS as i64) as usize }
+    }
+
+    /// The backbone's one row of attention whole (see frs.h): `qkv` the row's q, k, v; position *pos on the device
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn(&self, qkv: *mut f32, h: usize, hkv: usize, q_norm: &DevBuf, k_norm: &DevBuf, eps: f32, inv_freq: &DevBuf, pos: &DevBuf, kc: &DevBuf, vc: &DevBuf,
+                t: usize, out: *mut f32, part: &DevBuf, counters: &DevBuf) -> Result<()> {
+        // SAFETY: the buffers the caller names; the cache [hkv, t, 128] half.
+        ffi::check(unsafe { (self.k.attn)(self.g(), qkv, h as i64, hkv as i64, q_norm.fp(), k_norm.fp(), eps, inv_freq.fp(), pos.ptr().cast(), kc.ptr(), vc.ptr(),
+                                          t as i64, SPLITS as i64, out, part.fp(), counters.ptr().cast()) }, "silo attention")
+    }
+
+    /// x [n, 1,024] (first x += y * gate when `y`), normed (RMS with `w`, or a layer norm: `ln`) and modulated, as half in `out`
+    /// ([n, 1,024], or with `unfold` > 0 rows a group, [n, 3 x 1,024]: a width-3 convolution's input as a product)
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm_mod(&self, x: *mut f32, y: Option<(*const f32, *const f32)>, w: Option<&DevBuf>, scale: *const f32, shift: *const f32, eps: f32, n: usize,
+                    out: &DevBuf, unfold: usize, ln: bool) -> Result<()> {
+        let np = std::ptr::null();
+        let (yp, gp) = y.unwrap_or((np, np));
+        // SAFETY: x [n, 1,024], y likewise, gate / scale / shift / w 1,024 floats, out the half rows named.
+        ffi::check(unsafe { (self.k.norm_mod)(self.g(), x, yp, gp, w.map_or(np, |b| b.fp() as *const f32), scale, shift, eps, n as i64, 1024, out.ptr(), unfold as i64,
+                                              ln as i32) }, "silo norm")
+    }
+
+    pub fn mish_unfold(&self, x: *const f32, n: usize, c: usize, out: &DevBuf, unfold: usize) -> Result<()> {
+        // SAFETY: x [n, c] floats, out [n, 3 c] halfs.
+        ffi::check(unsafe { (self.k.mish_unfold)(self.g(), x, n as i64, c as i64, out.ptr(), unfold as i64) }, "silo mish")
+    }
+
+    pub fn gelu_half(&self, x: *const f32, n: usize, out: &DevBuf) -> Result<()> {
+        // SAFETY: n floats, n halfs.
+        ffi::check(unsafe { (self.k.gelu_half)(self.g(), x, n as i64, out.ptr()) }, "silo gelu")
+    }
+
+    pub fn dit_attn(&self, qkv: *const f32, inv_freq: &DevBuf, b: usize, out: &DevBuf) -> Result<()> {
+        // SAFETY: qkv [b x 12, 3,072] floats, out [b x 12, 1,024] halfs.
+        ffi::check(unsafe { (self.k.dit_attn)(self.g(), qkv, inv_freq.fp(), b as i64, out.ptr()) }, "silo group attention")
+    }
+
+    pub fn pos_add(&self, pos: &DevBuf, n: i32) -> Result<()> {
+        // SAFETY: one i32.
+        ffi::check(unsafe { (self.k.pos_add)(self.g(), pos.ptr().cast(), n) }, "position")
+    }
+
+    /// xt [rows, c]: its last `keep` rows to its first, the others from noise
+    pub fn flow_in(&self, xt: *mut f32, noise: *const f32, rows: usize, keep: usize, c: usize) -> Result<()> {
+        // SAFETY: xt [rows, c], noise [rows - keep, c].
+        ffi::check(unsafe { (self.k.flow_in)(self.g(), xt, noise, rows as i64, keep as i64, c as i64) }, "flow start")
+    }
+
+    /// ring [rows, c]: rows 1.. to rows 0..
+    pub fn ring_push(&self, ring: *mut f32, rows: usize, c: usize) -> Result<()> {
+        // SAFETY: ring [rows, c].
+        ffi::check(unsafe { (self.k.ring_push)(self.g(), ring, rows as i64, c as i64) }, "ring")
+    }
+
+    /// The queue's work in `f` recorded as a graph (not run); the executable graph
+    pub fn record(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<*mut c_void> {
+        let mut graph = std::ptr::null_mut();
+        // SAFETY: the GPU's handle; an out-pointer to a local.
+        ffi::check(unsafe { (self.k.graph_begin)(self.g(), &mut graph) }, "graph")?;
+        let rec = f();
+        let mut exec = std::ptr::null_mut();
+        // SAFETY: the graph begun above (ended even when the recording failed).
+        let end = ffi::check(unsafe { (self.k.graph_end)(self.g(), graph, &mut exec) }, "graph");
+        rec.and(end)?;
+        Ok(exec)
+    }
+
+    pub fn launch(&self, exec: *mut c_void) -> Result<()> {
+        // SAFETY: an executable graph of this GPU's buffers.
+        ffi::check(unsafe { (self.k.graph_launch)(self.g(), exec) }, "graph launch")
+    }
+
+    pub fn free(&self, exec: *mut c_void) {
+        if !exec.is_null() {
+            // SAFETY: an executable graph from `record`, not launched again.
+            unsafe { (self.k.graph_free)(exec) }
+        }
+    }
+}

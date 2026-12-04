@@ -100,3 +100,71 @@ pub fn check(rc: c_int, what: &str) -> nextsycl_core::Result<()> {
     Err(nextsycl_core::Error(format!("{what}: {why}")))
 }
 
+/// The silo's kernels (kernels/audio/fireredtts3/silo/frs.h, dist/silo/libnextsycl-fireredtts3.so), when it is there: the
+/// backbone's decode step in fused kernels and a patch as recorded graphs
+#[allow(clippy::type_complexity)]
+pub struct Silo {
+    pub supported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
+    pub gemv: unsafe extern "C" fn(G, *const f32, i64, i64, P, i64, *const f32, *mut f32, i64, c_int, *const f32, f32) -> c_int,
+    pub attn_scratch: unsafe extern "C" fn(i64, i64) -> i64,
+    pub attn: unsafe extern "C" fn(G, *mut f32, i64, i64, *const f32, *const f32, f32, *const f32, *const i32, M, M, i64, i64, *mut f32, *mut f32, *mut i32) -> c_int,
+    pub pos_add: unsafe extern "C" fn(G, *mut i32, i32) -> c_int,
+    pub flow_in: unsafe extern "C" fn(G, *mut f32, *const f32, i64, i64, i64) -> c_int,
+    pub ring_push: unsafe extern "C" fn(G, *mut f32, i64, i64) -> c_int,
+    pub dit_supported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
+    pub norm_mod: unsafe extern "C" fn(G, *mut f32, *const f32, *const f32, *const f32, *const f32, *const f32, f32, i64, i64, M, i64, c_int) -> c_int,
+    pub mish_unfold: unsafe extern "C" fn(G, *const f32, i64, i64, M, i64) -> c_int,
+    pub gelu_half: unsafe extern "C" fn(G, *const f32, i64, M) -> c_int,
+    pub dit_attn: unsafe extern "C" fn(G, *const f32, *const f32, i64, M) -> c_int,
+    pub graph_begin: unsafe extern "C" fn(G, *mut M) -> c_int,
+    pub graph_end: unsafe extern "C" fn(G, M, *mut M) -> c_int,
+    pub graph_launch: unsafe extern "C" fn(G, M) -> c_int,
+    pub graph_free: unsafe extern "C" fn(M),
+}
+
+// SAFETY: function pointers into the silo library, which stays loaded for the process.
+unsafe impl Send for Silo {}
+unsafe impl Sync for Silo {}
+
+/// The silo (None: no silo, or NS_SILO=0: the engine runs on the shared kernels)
+pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
+    static SILO: OnceLock<std::result::Result<Option<Silo>, String>> = OnceLock::new();
+    SILO.get_or_init(|| {
+        let Some(lib) = nextsycl_core::silo(crate::ARCH).map_err(|e| e.0)? else { return Ok(None) };
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = lib.symbol($name);
+                if p.is_null() {
+                    return Err(format!("{}: no {} (rebuild it: ./build.sh kernels)", lib.path.display(), $name));
+                }
+                // SAFETY: the symbol is declared in frs.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }
+            }};
+        }
+        Ok(Some(Silo {
+            supported: sym!("ns_frs_supported"),
+            gemv: sym!("ns_frs_gemv"),
+            attn_scratch: sym!("ns_frs_attn_scratch"),
+            attn: sym!("ns_frs_attn"),
+            pos_add: sym!("ns_frs_pos_add"),
+            flow_in: sym!("ns_frs_flow_in"),
+            ring_push: sym!("ns_frs_ring_push"),
+            dit_supported: sym!("ns_frs_dit_supported"),
+            norm_mod: sym!("ns_frs_norm_mod"),
+            mish_unfold: sym!("ns_frs_mish_unfold"),
+            gelu_half: sym!("ns_frs_gelu_half"),
+            dit_attn: sym!("ns_frs_dit_attn"),
+            graph_begin: sym!("ns_frs_graph_begin"),
+            graph_end: sym!("ns_frs_graph_end"),
+            graph_launch: sym!("ns_frs_graph_launch"),
+            graph_free: sym!("ns_frs_graph_free"),
+        }))
+    })
+    .as_ref()
+    .map(|s| s.as_ref())
+    .map_err(|e| nextsycl_core::Error(e.clone()))
+}
+
