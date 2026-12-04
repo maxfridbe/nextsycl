@@ -460,6 +460,8 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
       each query row and head); a silo GQA decode attention for D=128 is the next step for documents.
     - *deepseek41's DSpark* (Q2_K experts already, `requant-draft`): size was not what lost. A verify pass touches
       twice the experts (deepseek41-unsloth.md:85). Low.
+    - *deepseek2's (R1) MTP layer* (2026-12-03, bounded, not built): no MTP in the IQ1_S GGUF; a 2-row verify costs
+      1.63-1.66x a 1-row pass (478 -> 831 distinct experts), so +10.7% at 85% acceptance, break-even at 67%.
     - *Mistral-Large-4's DSpark* (not ported): build it with the four from the start.
     - The MTP blocks (q4x, q35, g5, ds4, nh) are not candidates. They share the target's features and caches, so there
       is no second cache to feed. qwen35's MTP file is Q4_0 already.
