@@ -6,6 +6,8 @@
 # fitted for it (`nextsycl audio voice enroll NAME`, no encoder: its codes fitted through the decoder) is spoken.
 id: voxtral-4b-tts
 kind: audio
+family: Voxtral
+released: 2025-11-17             # Hugging Face createdAt of mistralai/Voxtral-4B-TTS-2603 (the original model)
 arch: voxtral-tts
 license: cc-by-nc-4.0
 commercial: false

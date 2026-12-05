@@ -2,6 +2,9 @@
 # model card (model-cards/README.md): the same files as deepseek-v4.1-flash-xq, two approximations switched on
 id: deepseek-v4.1-flash-xq-fast
 kind: llm
+family: DeepSeek
+released: 2026-10-18             # Hugging Face createdAt of dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8 (the original model)
+tags: [uncensored]
 arch: deepseek41
 license: mit
 commercial: true

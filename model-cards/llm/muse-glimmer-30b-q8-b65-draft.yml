@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: muse-glimmer-30b-q8-b65-draft
 kind: llm
+family: Muse
+tags: [uncensored]
 arch: muse-glimmer
 license: apache-2.0
 commercial: true

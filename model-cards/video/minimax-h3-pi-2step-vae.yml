@@ -7,6 +7,8 @@
 # a last frame - NOT reference pictures, clips or voices (ref2va).
 id: minimax-h3-pi-2step-vae
 kind: video
+family: H3
+released: 2026-11-12             # Hugging Face createdAt of Lakonik/pi-H3 (the original model)
 arch: minimax-h3
 title: 'MiniMax H3 pi-H3, 2 steps, VAE decoder (int8: text, first and last frame to video with sound; no reference pictures)'
 summary: 'MiniMax H3 int8 with Lakonik''s 2-step pi-H3 adapter, decoded by H3''s own video VAE: text, first and last frame to video with sound. About 4 to 7x faster than H3''s 15 steps, with no reference pictures.'

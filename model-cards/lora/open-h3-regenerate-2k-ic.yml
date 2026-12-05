@@ -4,6 +4,8 @@
 # runs with HyperFlow's 8-step adapter and LMS Sharp under it: the minimax-h3-regen2k-ic card.
 id: open-h3-regenerate-2k-ic
 kind: lora
+family: H3
+released: 2026-11-09             # Hugging Face createdAt of Efficient-Large-Model/Open-H3-Regenerate-2K-IC (the original model)
 arch: minimax-h3
 base: minimax-h3-ref2va
 license: minimax-h3-community

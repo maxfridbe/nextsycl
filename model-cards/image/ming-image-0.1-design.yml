@@ -4,6 +4,8 @@
 # projections - Q4_K_M; that text encoder at the revision before its "UPDATED" re-upload) and Comfy-Org's VAE.
 id: ming-image-0.1-design
 kind: image
+family: Ming
+released: 2026-09-17             # Hugging Face createdAt of inclusionAI/Ming-Image-0.1-Design (the original model)
 arch: ming-image
 license: mit
 commercial: true

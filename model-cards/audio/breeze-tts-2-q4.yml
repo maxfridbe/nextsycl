@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: breeze-tts-2-q4
 kind: audio
+family: Breeze
+released: 2026-08-25             # Hugging Face createdAt of BreezeBlue/Breeze-TTS-2 (the original model)
 arch: breeze-tts-2
 license: breezeblue-research-non-commercial-1.1
 commercial: false

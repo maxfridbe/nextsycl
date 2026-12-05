@@ -3,6 +3,8 @@
 # License: MIT (OpenAI's weights and code)
 id: whisper-large-v3-turbo
 kind: audio
+family: Whisper
+released: 2024-10-01             # Hugging Face createdAt of openai/whisper-large-v3-turbo (the original model)
 arch: whisper
 license: mit
 commercial: true

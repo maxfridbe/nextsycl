@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: hunyuan3d-2.1
 kind: model3d
+family: Hunyuan
+released: 2025-06-13             # Hugging Face createdAt of tencent/Hunyuan3D-2.1 (the original model)
 arch: hunyuan3d-2.1
 license: tencent-hunyuan-community
 commercial: true

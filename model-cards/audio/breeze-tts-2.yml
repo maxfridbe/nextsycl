@@ -4,6 +4,8 @@
 # use); the upstream inference code is Apache-2.0. See the guide.
 id: breeze-tts-2
 kind: audio
+family: Breeze
+released: 2026-08-25             # Hugging Face createdAt of BreezeBlue/Breeze-TTS-2 (the original model)
 arch: breeze-tts-2
 license: breezeblue-research-non-commercial-1.1
 commercial: false

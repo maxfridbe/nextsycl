@@ -2,6 +2,9 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: qwen-image-2.1-uncensored-q4km
 kind: image
+family: Qwen
+released: 2026-09-20             # Hugging Face createdAt of abenzerps/Qwen-Image-2.1-Uncensored-GGUF (the original model) - now abenzerps/Qwen-Image-2.1-Turbo-Quantized
+tags: [uncensored]
 arch: qwen-image-2.1
 license: qwen-research
 commercial: false

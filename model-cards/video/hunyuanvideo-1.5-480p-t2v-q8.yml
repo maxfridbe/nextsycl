@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: hunyuanvideo-1.5-480p-t2v-q8
 kind: video
+family: Hunyuan
+released: 2025-11-18             # Hugging Face createdAt of tencent/HunyuanVideo-1.5 (the original model)
 arch: hunyuanvideo-1.5
 license: tencent-hunyuan-community
 commercial: true

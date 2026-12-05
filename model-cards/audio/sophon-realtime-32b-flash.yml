@@ -11,6 +11,8 @@
 # one card; the talker on the other. docs/ports/sophon-realtime.md has the checks.
 id: sophon-realtime-32b-flash
 kind: audio
+family: Sophon
+released: 2026-11-07             # Hugging Face createdAt of adventists-ai/Sophon-Realtime-32B-Flash (the original model)
 arch: sophon-realtime
 license: apache-2.0
 commercial: true

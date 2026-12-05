@@ -6,6 +6,8 @@
 # cache. Every Qwen-Image 2.1 card names the same text-encoder file, so this is their native describer.
 id: qwen3-vl-8b-instruct
 kind: image
+family: Qwen
+released: 2025-10-11             # Hugging Face createdAt of Qwen/Qwen3-VL-8B-Instruct (the original model)
 arch: qwen3vl-describe
 license: apache-2.0
 commercial: true

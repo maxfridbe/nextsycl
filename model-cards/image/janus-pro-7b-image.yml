@@ -4,6 +4,8 @@
 # deepseek-ai/Janus-Pro-7B (the generation head, aligner, embedding and the VQ-16 decoder). docs/ports/janus-pro.md has the check.
 id: janus-pro-7b-image
 kind: image
+family: Janus
+released: 2025-01-26             # Hugging Face createdAt of deepseek-ai/Janus-Pro-7B (the original model)
 arch: janus-pro
 license: other
 commercial: true

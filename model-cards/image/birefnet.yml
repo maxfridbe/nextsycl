@@ -3,6 +3,8 @@
 # image/rembg; its file is theirs (defined in model3d/trellis2.yml), downloaded once
 id: birefnet
 kind: image
+family: BiRefNet
+released: 2024-07-12             # Hugging Face createdAt of ZhengPeng7/BiRefNet (the original model)
 arch: birefnet
 license: mit
 commercial: true

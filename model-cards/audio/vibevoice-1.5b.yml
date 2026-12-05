@@ -5,6 +5,8 @@
 # impersonation without its owner's consent, no passing synthetic speech off as real. See the guide.
 id: vibevoice-1.5b
 kind: audio
+family: VibeVoice
+released: 2025-08-25             # Hugging Face createdAt of microsoft/VibeVoice-1.5B (the original model)
 arch: vibevoice
 license: mit
 commercial: true

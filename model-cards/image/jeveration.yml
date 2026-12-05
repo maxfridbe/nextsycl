@@ -8,6 +8,8 @@
 # the revision Jeveration's config.json pins.
 id: jeveration
 kind: image
+family: Jeveration
+released: 2026-11-18             # Hugging Face createdAt of linlinlinlinsdada/Jeveration (the original model)
 arch: jeveration
 license: apache-2.0
 commercial: true

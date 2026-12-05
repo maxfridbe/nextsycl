@@ -2,6 +2,7 @@
 # image.upscale / video.upscale; each file pinned at the repository's commit 64914665
 id: waifu2x
 kind: image
+family: waifu2x
 arch: waifu2x
 license: mit
 commercial: true

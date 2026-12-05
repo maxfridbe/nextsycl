@@ -5,6 +5,8 @@
 # An image-kind card: the image server serves image.upscale and video.upscale (the video kind is MiniMax H3's daemon)
 id: seedvr2
 kind: image
+family: SeedVR
+released: 2025-06-10             # Hugging Face createdAt of ByteDance-Seed/SeedVR2-3B (the original model)
 arch: seedvr2
 license: apache-2.0
 commercial: true

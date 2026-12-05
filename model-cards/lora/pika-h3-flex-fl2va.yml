@@ -3,6 +3,8 @@
 # between steps): request `loras: ["<path>:1.0"]`, `sampler: lcm`, options `knots` and `steps` (6).
 id: pika-h3-flex-fl2va
 kind: lora
+family: H3
+released: 2026-10-29             # Hugging Face createdAt of Pika-Labs/Pika-H3-Flex (the original model)
 arch: minimax-h3
 base: minimax-h3
 license: minimax-h3-community

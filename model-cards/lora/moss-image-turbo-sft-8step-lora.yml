@@ -3,6 +3,7 @@
 # Repackaged for ComfyUI's loader by the Civitai page "Moss Image Turbo LoRAs" (civitai.com/models/3006599); the weights are the original creators'.
 id: moss-image-turbo-sft-8step-lora
 kind: lora
+family: MOSS
 arch: moss-image
 license: apache-2.0
 commercial: true

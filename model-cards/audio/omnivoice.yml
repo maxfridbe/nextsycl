@@ -5,6 +5,8 @@
 # data's terms, Emilia among them); upstream's code Apache 2.0, the Higgs Audio v2 codec Apache 2.0. See the guide.
 id: omnivoice
 kind: audio
+family: OmniVoice
+released: 2026-03-30             # Hugging Face createdAt of k2-fsa/OmniVoice (the original model)
 arch: omnivoice
 title: 'OmniVoice Q8_0 (speech in 646 languages, 24 kHz: voices cloned from a recording and its transcript or designed from attributes, non-verbal tags; non-commercial)'
 summary: 'k2-fsa and Xiaomi''s OmniVoice speaks 646 languages at 24 kHz, with voices cloned from a recording and transcript or designed from attributes, plus non-verbal tags. Very light and fast (about 2 GiB, 12 to 20x real time) with the widest language range; non-commercial.'

@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: fireredtts3
 kind: audio
+family: FireRed
+released: 2026-08-13             # Hugging Face createdAt of FireRedTeam/FireRedTTS3 (the original model)
 arch: fireredtts3
 license: apache-2.0
 commercial: true

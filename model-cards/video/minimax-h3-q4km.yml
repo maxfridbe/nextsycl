@@ -3,6 +3,8 @@
 # speed (B65, 15 steps, docs/ports/pi-h3.md): 832x480 5 s 215 s, 10 s 482 s; 1344x768 5 s 696 s, 10 s 1925 s (peak 27.0 GB) - 1.15-1.35x INT8's time
 id: minimax-h3-q4km
 kind: video
+family: H3
+released: 2026-07-28             # Hugging Face createdAt of MiniMaxAI/MiniMax-H3 (the original model)
 arch: minimax-h3
 license: minimax-h3-community
 commercial: true

@@ -3,6 +3,8 @@
 # Large checkpoints are CC-BY-NC-4.0 and not offered
 id: depth-anything-v2-small
 kind: image
+family: Depth Anything
+released: 2024-06-13             # Hugging Face createdAt of depth-anything/Depth-Anything-V2-Small (the original model)
 arch: depth-anything-v2
 license: apache-2.0
 commercial: true

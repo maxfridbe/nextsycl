@@ -3,6 +3,8 @@
 # the audit's and the margin gate's reference (docs/reviews/promethevs.md), not a served model: not registered
 id: deepseek-v4.1-flash-q8kxl
 kind: llm
+family: DeepSeek
+released: 2026-10-17             # Hugging Face createdAt of deepseek-ai/DeepSeek-V4.1-Flash-1017 (the original model)
 arch: deepseek41
 license: mit
 commercial: true

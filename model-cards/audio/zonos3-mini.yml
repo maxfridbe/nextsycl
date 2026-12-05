@@ -11,6 +11,8 @@
 # and speaker embeddings (.embedding.npy). Apache-2.0 (the weights; the runtime this port follows is MIT).
 id: zonos3-mini
 kind: audio
+family: Zonos
+released: 2026-11-09             # Hugging Face createdAt of Zyphra/ZONOS3-Mini (the original model)
 arch: zonos3
 title: 'ZONOS3-Mini (speech in 43 languages at 44.1 kHz: 27 preset voices, a voice cloned from a recording, steering of pace and emotion)'
 summary: 'Zyphra''s ZONOS3-Mini speaks 43 languages at 44.1 kHz with 27 preset voices, cloning from a recording, and steering of pace and emotion. Light and fast (about 2.5 GiB, 12 to 14x real time on the B70), Apache-2.0.'

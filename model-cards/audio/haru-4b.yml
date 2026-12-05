@@ -6,6 +6,8 @@
 # 9.9 GiB loaded); one conversation holds its context (NS_HARU_CTX, an hour: 1.0 GiB). docs/ports/haru-4b.md has the checks.
 id: haru-4b
 kind: audio
+family: Haru
+released: 2026-11-12             # Hugging Face createdAt of higurashi-ai/Haru-4B (the original model)
 arch: haru
 license: apache-2.0
 commercial: true

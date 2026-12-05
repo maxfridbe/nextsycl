@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: janus-pro-7b-q4km
 kind: llm
+family: Janus
+released: 2025-01-26             # Hugging Face createdAt of deepseek-ai/Janus-Pro-7B (the original model)
 arch: llama
 license: other
 commercial: true

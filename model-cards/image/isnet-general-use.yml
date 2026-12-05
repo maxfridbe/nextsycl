@@ -3,6 +3,7 @@
 # SYCL, its weights read from the ONNX file; no ONNX runtime)
 id: isnet-general-use
 kind: image
+family: IS-Net
 arch: isnet
 license: apache-2.0
 commercial: true

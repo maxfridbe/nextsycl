@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: voice-isolator
 kind: audio
+family: Inworld
+released: 2026-11-14             # Hugging Face createdAt of inworld/voice-isolator (the original model)
 arch: voice-isolator
 title: 'Voice Isolator (Inworld, offline: a recording''s voice and its background, 48 kHz, float32)'
 summary: 'Inworld''s Voice Isolator splits a recording into the voice (speech, singing, laughter) and the background (music, noise), at 48 kHz. The offline form sees each 8-second chunk whole, for the cleanest split; the realtime card trades that for streaming.'

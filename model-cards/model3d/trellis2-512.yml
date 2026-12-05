@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: trellis2-512
 kind: model3d
+family: TRELLIS
+released: 2025-12-01             # Hugging Face createdAt of microsoft/TRELLIS.2-4B (the original model)
 arch: trellis2
 license: mit
 commercial: true

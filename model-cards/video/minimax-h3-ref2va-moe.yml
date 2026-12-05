@@ -4,6 +4,8 @@
 # Agnes-AI trained the router and the LoRA on FL2VA, not on Ref2VA (docs/ports/h3-moe.md)
 id: minimax-h3-ref2va-moe
 kind: video
+family: H3
+released: 2026-11-20             # Hugging Face createdAt of Agnes-AI/Agnes-Video-H3-MoE (the original model)
 arch: minimax-h3
 license: minimax-h3-community
 commercial: true

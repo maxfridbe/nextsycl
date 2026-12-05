@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: unlimited-svg
 kind: image
+family: Unlimited
+released: 2026-11-25             # Hugging Face createdAt of baidu/Unlimited-SVG (the original model)
 arch: unlimited-svg
 license: mit
 commercial: true

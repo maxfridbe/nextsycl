@@ -4,6 +4,8 @@
 # minimax-h3-regen2k-ic card's adaln file), so the linears alone, as a plain LoRA, are not the adapter.
 id: minimax-h3-hyperflow-8step
 kind: lora
+family: H3
+released: 2026-09-17             # Hugging Face createdAt of VideoRebirthAI/hyperflow (the original model)
 arch: minimax-h3
 base: minimax-h3-ref2va
 license: minimax-h3-community

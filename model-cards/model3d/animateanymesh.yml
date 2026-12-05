@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: animateanymesh
 kind: model3d
+family: AnimateAnyMesh
+released: 2025-08-22             # Hugging Face createdAt of JarrentWu/AnimateAnyMesh (the original model)
 arch: animateanymesh
 license: apache-2.0
 commercial: true

@@ -3,6 +3,8 @@
 # License: Apache-2.0 (ACE-Step's weights and code; Qwen3-Embedding: Apache-2.0)
 id: acestep-1.5-base
 kind: audio
+family: ACE-Step
+released: 2026-01-23             # Hugging Face createdAt of ACE-Music/acestep-v15-base (the original model)
 arch: acestep
 license: mit
 commercial: true

@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: olmocr-2-7b-q8
 kind: image
+family: olmOCR
+released: 2025-10-06             # Hugging Face createdAt of allenai/olmOCR-2-7B-1025 (the original model)
 arch: olmocr2
 license: apache-2.0
 commercial: true

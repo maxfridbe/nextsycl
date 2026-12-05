@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: starvector-1b-im2svg
 kind: image
+family: StarVector
+released: 2025-01-11             # Hugging Face createdAt of starvector/starvector-1b-im2svg (the original model)
 arch: starvector
 license: apache-2.0
 commercial: true

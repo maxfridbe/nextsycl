@@ -4,6 +4,8 @@
 # Research License (non-commercial). See the guide.
 id: auk
 kind: audio
+family: AuK
+released: 2026-08-18             # Hugging Face createdAt of tencent/AuK (the original model)
 arch: auk
 license: qwen-research
 commercial: false

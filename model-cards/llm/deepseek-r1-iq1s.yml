@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: deepseek-r1-iq1s
 kind: llm
+family: DeepSeek
+released: 2025-01-20             # Hugging Face createdAt of deepseek-ai/DeepSeek-R1 (the original model)
 arch: deepseek2
 license: mit
 commercial: true

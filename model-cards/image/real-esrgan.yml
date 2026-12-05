@@ -2,6 +2,7 @@
 # (image/upscale). image.upscale / video.upscale; the files are one zip archive's members (the 2022-04-24 release)
 id: real-esrgan
 kind: image
+family: Real-ESRGAN
 arch: realesrgan
 license: bsd-3-clause
 commercial: true

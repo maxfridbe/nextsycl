@@ -3,6 +3,8 @@
 # License: as auk (AuK MIT, text encoder Qwen Research License: non-commercial). Same files as the auk card.
 id: auk-int8
 kind: audio
+family: AuK
+released: 2026-08-18             # Hugging Face createdAt of tencent/AuK (the original model)
 arch: auk
 license: qwen-research
 commercial: false

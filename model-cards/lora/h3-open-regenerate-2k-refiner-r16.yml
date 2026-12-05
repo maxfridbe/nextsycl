@@ -4,6 +4,8 @@
 # three Euler steps on sigmas 0.909375, 0.857143, 0.666667, 0, CFG 1, the start (1 - 0.909375) x the upscaled latent + 0.909375 x noise.
 id: h3-open-regenerate-2k-refiner-r16
 kind: lora
+family: H3
+released: 2026-10-26             # Hugging Face createdAt of Efficient-Large-Model/Open-H3-Regenerate-2K (the original model)
 arch: minimax-h3
 base: minimax-h3
 license: minimax-h3-community

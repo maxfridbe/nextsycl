@@ -6,6 +6,8 @@
 # against it at 1024 x 1024; docs/ports/z-image-turbo.md).
 id: z-image-turbo-int8
 kind: image
+family: Z-Image
+released: 2025-11-25             # Hugging Face createdAt of Tongyi-MAI/Z-Image-Turbo (the original model)
 arch: z-image
 license: apache-2.0
 commercial: true

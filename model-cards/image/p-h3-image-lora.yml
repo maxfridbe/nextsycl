@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: p-h3-image-lora
 kind: image
+family: H3
+released: 2026-10-27             # Hugging Face createdAt of PrunaAI/P-H3-Image (the original model) - now PrunaAI/P-Image-OSS
 arch: p-h3-image
 license: minimax-h3-community
 commercial: true

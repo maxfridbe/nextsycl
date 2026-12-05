@@ -7,6 +7,8 @@
 # 0.55-0.84 (four saved voices, three seeds, two lines, 2026-11-17: docs/ports/sophon-realtime.md, Talkers).
 id: sophon-realtime-32b-flash-tags
 kind: audio
+family: Sophon
+released: 2026-11-07             # Hugging Face createdAt of adventists-ai/Sophon-Realtime-32B-Flash (the original model)
 arch: sophon-realtime
 license: apache-2.0
 commercial: true

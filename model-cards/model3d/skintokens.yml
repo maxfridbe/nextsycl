@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: skintokens
 kind: model3d
+family: SkinTokens
+released: 2026-04-20             # Hugging Face createdAt of VAST-AI/SkinTokens (the original model)
 arch: skintokens
 license: mit
 commercial: true

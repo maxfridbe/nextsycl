@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: ming3-tts-int8
 kind: audio
+family: Ming
+released: 2026-09-22             # Hugging Face createdAt of inclusionAI/Ming-3.0-tts-0.5B (the original model)
 arch: ming3
 license: mit
 commercial: true

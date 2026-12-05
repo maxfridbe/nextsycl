@@ -2,6 +2,9 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: qwen3.8-flash-next-coder-iq1_m-uncensored
 kind: llm
+family: Qwen
+released: 2026-09-26             # Hugging Face createdAt of ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF (the original model)
+tags: [code, uncensored]
 arch: qwen4exp
 license: qwen-community-1.0
 commercial: true

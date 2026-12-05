@@ -6,6 +6,8 @@
 # the loaded chat model reads pictures itself. docs/api/image-describe.md.
 id: qwen3.8-27b-q4-describe
 kind: llm
+family: Qwen
+released: 2026-08-05             # Hugging Face createdAt of Qwen/Qwen3.8-27B (the original model)
 arch: qwen35
 license: apache-2.0
 commercial: true

@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: nemotron-3.5-super-iq1m-b70
 kind: llm
+family: Nemotron
+released: 2026-10-12             # Hugging Face createdAt of nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16 (the original model)
 arch: nemotron_h_moe
 license: openmdw-1.1
 commercial: true

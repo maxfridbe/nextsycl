@@ -3,6 +3,8 @@
 # The files are unsloth's: the DiT GGUF (BF16), the Qwen3.5-9B text model (Q8_0), the FLUX.2 VAE from the FP8 repo.
 id: moss-image-sft-bf16
 kind: image
+family: MOSS
+released: 2026-10-11             # Hugging Face createdAt of OpenMOSS-Team/MOSS-Image-SFT (the original model)
 arch: moss-image
 license: apache-2.0
 commercial: true

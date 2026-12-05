@@ -4,6 +4,8 @@
 # use only; commercial use needs a written license from Fish Audio). See the guide.
 id: s2-pro
 kind: audio
+family: Fish Audio
+released: 2026-03-09             # Hugging Face createdAt of fishaudio/s2-pro (the original model)
 arch: s2-pro
 license: fish-audio-research
 commercial: false

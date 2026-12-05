@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: qwen4-35b-a3b-q4kxl
 kind: llm
+family: Qwen
+released: 2026-12-03             # Hugging Face createdAt of Qwen/Qwen4-35B-A3B (the original model)
 arch: qwen4exp.fused
 license: apache-2.0
 commercial: true

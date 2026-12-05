@@ -2,6 +2,8 @@
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
 id: inkling-2-mini-q8kxl
 kind: llm
+family: Inkling
+released: 2026-11-17             # Hugging Face createdAt of thinkingmachines/Inkling-2-Mini (the original model)
 arch: inkling2_loop
 license: apache-2.0
 commercial: true

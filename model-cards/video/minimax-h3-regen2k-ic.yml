@@ -10,6 +10,8 @@
 # ~177k-token 2K sequence: H3_RESIDENT_BLOCKS 0), the LoRAs from host memory (~12 GiB).
 id: minimax-h3-regen2k-ic
 kind: video
+family: H3
+released: 2026-11-09             # Hugging Face createdAt of Efficient-Large-Model/Open-H3-Regenerate-2K-IC (the original model)
 arch: minimax-h3
 title: 'MiniMax H3 Regenerate-2K IC (a 768p draft to 2560x1440; Open-H3-Regenerate-2K-IC)'
 summary: 'NVlabs'' Open-H3-Regenerate-2K-IC on the Ref2VA denoiser remakes a 768p H3 draft at 2560x1440, keeping faces, lip sync, lettering and its sound. Slow, about 21 minutes for a 5-second clip on the B70, and it only regenerates drafts.'

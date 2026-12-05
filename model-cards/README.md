@@ -14,6 +14,9 @@ models).
 # Qwen3.8-27B UD-Q4_K_M (4-bit; the B70, 128K + 32K)
 id: qwen3.8-27b-q4              # the file's name; what the registry, the API and the CLI call it
 kind: llm                       # the file's folder
+family: Qwen                    # the model's family (the front door's page sorts by it): below, Family, release day and tags
+released: 2026-08-05            # optional: the day the ORIGINAL model was published (YYYY-MM-DD; its Hugging Face createdAt)
+tags: [code]                    # optional: functionality the page cannot derive from the fields below (short lowercase words)
 arch: qwen35                    # the engine that runs it (GGUF general.architecture, or the engine's ARCH)
 title: Qwen3.8-27B UD-Q4_K_M (4-bit; the B70, 128K + 32K)
 about: Qwen's dense Qwen3.8 27B ...
@@ -98,6 +101,34 @@ name and the kind its folder; a file key is defined once (defining it again the 
 a card names is defined; links are https and pinned, with a size and a SHA-256; a model's guide exists; every
 `{role}` in `env` is one of its files or local parts. An entry registered without a card (`models add`) gets the
 guide of a card of its architecture, else of its kind.
+## Family, release day and tags
+
+The front door's page lists each kind's models in an order a person picks (as listed, by family, by release day, by
+measured speed) and filters every list by functionality tags; `system.models` rows carry the three (the entry's, else
+the card's: `family`, `released`, `tags`).
+
+- `family` (every card): the model's family as people call it - DeepSeek, Qwen, GLM, MiniMax (its chat and music
+  models), H3 (MiniMax H3 and what is built on it: H3-Image, P-H3-Image, pi-H3, its LoRAs), Hunyuan, Nemotron, Ming ...
+  A fine-tune keeps its base's family when its name does (Swift-1.5-Qwen3.8-Flash-Next: Qwen), else its own (Libra,
+  Breeze). Variants of one model (quantizations, -fast, -256k, a card per GPU) say the same.
+- `released`: the day the **original** model was published, YYYY-MM-DD - the `createdAt` of its Hugging Face repository
+  (`https://huggingface.co/api/models/<repo>`), not the quantized repository the files come from: follow the file's
+  repository's `cardData.base_model` back through quantizations to the weights the card's model is. Its own weights
+  are its own model (a fine-tune, an uncensored edit, a distillation, an expert-pruned release such as REAP or ISTA's
+  Coder, a looped adapter: that repository's day); a drafter, an engine setting or a context size is not (the base's
+  day). Variants of one model say the same day. The comment beside it names the repository. **Never guessed**: a model
+  with no Hugging Face repository of its own (files from GitHub releases, Civitai, a Drive link; a repository that is
+  private) leaves it out, and the page shows no day. Checked at load (`catalog::meta_check`: a real day) and by
+  `cargo test` (`every_model_card_has_a_family_and_a_real_release_day`).
+- `tags`: functionality the page cannot derive from the card's other fields - `code` (made for code), `uncensored`
+  (refusals removed). The rest the front door derives (glue/serve/src/home/tags.rs): `tools`, `tasks`, the context's
+  size class (`1M ctx` ... `short ctx`), `vision`, `draft` (a drafter or MTP block), `looped`; an image model's
+  `generate`, `edit`, `few-step`, `describe`, `ocr`, `upscale`, `svg`, `cutout`, `depth`, `transparent`; a speech or
+  sound model's `speech`, `clone`, `design`, `voices`, `direction`, `events`, `multi-speaker`, `realtime`,
+  `transcribe`, `isolate`, `music`; a 3D model's `mesh`, `splats`, `texture`, `paint`, `rig`, `animate`, `refine`; a
+  video model's `few-step`, `2k regen`; and for all `silo`, `streams`, `multi-gpu` (one copy over several cards),
+  `commercial` / `non-commercial`.
+
 ## Summary
 
 `summary` is two plain sentences for someone choosing a model; the front door's page shows them folded under the
