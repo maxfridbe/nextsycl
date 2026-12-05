@@ -1126,7 +1126,7 @@ impl<'g> Qwen4<'g> {
                 let emb_host = self.table.gather(&rows)?;
                 own = ar.f32(t * heads)?;
                 // SAFETY: plain floats as bytes.
-                own.write(0, unsafe { std::slice::from_raw_parts(emb_host.as_ptr().cast::<u8>(), emb_host.len() * 4) })?;
+                own.write_async(0, unsafe { std::slice::from_raw_parts(emb_host.as_ptr().cast::<u8>(), emb_host.len() * 4) })?;
                 &own
             }
         };
@@ -1577,7 +1577,7 @@ impl<'g> Qwen4<'g> {
         let m0 = ar.mark();
         let lists = ar.bytes(buf.len() * 4)?;
         // SAFETY: plain ints as bytes.
-        lists.write(0, unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 4) })?;
+        lists.write_async(0, unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 4) })?;
         let pad = total + mt;
         let xe = ar.bytes(pad * n * 2)?;
         let yg = ar.f32(total * ff)?;
@@ -1652,7 +1652,7 @@ impl<'g> Qwen4<'g> {
         let r = ar.f32(t * hcn * n)?;
         let emb = ar.f32(t * n)?;
         // SAFETY: plain floats as bytes.
-        emb.write(0, unsafe { std::slice::from_raw_parts(emb_host.as_ptr().cast::<u8>(), emb_host.len() * 4) })?;
+        emb.write_async(0, unsafe { std::slice::from_raw_parts(emb_host.as_ptr().cast::<u8>(), emb_host.len() * 4) })?;
         tap("model.input_embed", &emb)?;
         // SAFETY: emb t * n floats, r t * 4 * n.
         ffi::check(unsafe { (self.k.bcast)(self.raw(), emb.fp(), r.fp(), t as i64, hcn as i64, n as i64) }, "bcast")?;
@@ -1800,7 +1800,7 @@ impl<'g> Qwen4<'g> {
         let e_host = self.embed(tokens)?;
         let eb = ar.f32(tm * n)?;
         // SAFETY: plain floats as bytes.
-        eb.write(0, unsafe { std::slice::from_raw_parts(e_host.as_ptr().cast::<u8>(), e_host.len() * 4) })?;
+        eb.write_async(0, unsafe { std::slice::from_raw_parts(e_host.as_ptr().cast::<u8>(), e_host.len() * 4) })?;
         let en = ar.f32(tm * n)?;
         let hn = ar.f32(tm * hcn * n)?;
         let xc = ar.f32(tm * hcn * 2 * n)?;
