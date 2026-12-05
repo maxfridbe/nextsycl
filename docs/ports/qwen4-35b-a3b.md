@@ -338,7 +338,19 @@ prompt pays its drafter layer (4% at 8-32K, 9% at 200K: one more QSA layer over 
 nothing at decode: a verify pass's indexer scores and top-k scale with its rows and with the context, and dominate there.
 A first MTP build copied the drafter's input streams a row at a time (2,048 copies a prompt pass: 2K pp 470); two copies now.
 
-The B70 (GPU 0) rows: see below.
+**The B70 (GPU 0, 2026-12-05, `b70all.sh` in one lock; before = round 3's switches off - `NS_Q4_GMOE=0 NS_Q4_XATTN=0
+NS_Q4_GRAPHS=0 NS_Q4_SILO_ROUTE=0`, the phase-2 paths; same 1M-cell session and prompts):**
+
+| prompt | pp before | pp after | tg before | tg after | with `NS_Q4_MTP=1`: pp | tg | drafts accepted |
+|---|---|---|---|---|---|---|---|
+| 1,949 | 1078.1 | 2286.1 (2.12x) | 40.70 | 63.50 (1.56x) | 2291.4 | 64.96 | 12 of 14 |
+| 7,929 | 834.0 | 2285.9 (2.74x) | 40.43 | 64.61 (1.60x) | 2195.4 | 85.56 (2.12x) | 61 of 67 |
+| 32,091 | 759.3 | 2044.2 (2.69x) | 39.54 | 63.30 (1.60x) | 1923.7 | 80.55 (2.04x) | 60 of 68 |
+| 203,867 | 568.5 (358.6 s) | 1076.3 (189.4 s, 1.89x) | 34.70 | 60.45 (1.74x) | 959.8 (212.4 s) | 59.34 | 55 of 73 |
+
+B70 greedy ids (long prompt, 32): the defaults and `NS_Q4_MTP=1` give the exact path's 32 tokens, as on the B65; the
+switches-off run gives the phase-2 build's own B70 ids (checked against `nscopy-q4moe`'s dist on the B70: 8160 369 264
+11782 ... - the B70's phase-2 ids differ from the B65's at a near tie, card-dependent library kernels).
 
 **What is left after round 3 (measured, not done):**
 
@@ -353,4 +365,3 @@ The B70 (GPU 0) rows: see below.
   each expert once into a shared half buffer and one grouped half GEMM over it may beat them.
 - MTP: verify passes run eager (no graph: a two-row graph would need the snapshot buffers in the recording - they are fixed
   a session, so it is possible), one draft a step; at 200K a verify pass's indexer work cancels the gain.
-- The B70 rows (GPU 0 held production speech work for the whole round; the run is queued under the per-card lock).
