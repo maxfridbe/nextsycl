@@ -176,6 +176,45 @@ fn lend_arena() -> bool {
     *V.get_or_init(|| std::env::var("NS_LEND").map_or(true, |v| v != "0"))
 }
 
+/// Whether the experts of a GPU's layers go in a store a slot size (NS_DS4_STORES=0: one store, its slots the largest
+/// layer's)
+fn split_stores() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS4_STORES").map_or(true, |v| v != "0"))
+}
+
+/// Whether a prompt pass reads an expert only the file holds into a pinned staging slot (NS_DS4_STAGE=0: it swaps
+/// it into VRAM, the GPU waiting for each read, a VRAM expert given up to the file)
+fn stage_files() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS4_STAGE").map_or(true, |v| v != "0"))
+}
+
+/// `total` bytes shared out in proportion to `want` (bytes), none past its want: what one does not take goes to the rest
+fn share_out(total: usize, want: &[usize]) -> Vec<usize> {
+    let mut got = vec![0usize; want.len()];
+    let mut open: Vec<usize> = (0..want.len()).filter(|&i| want[i] > 0).collect();
+    let mut left = total;
+    while !open.is_empty() && left > 0 {
+        let sum: u128 = open.iter().map(|&i| (want[i] - got[i]) as u128).sum();
+        let mut capped = false;
+        let mut given = 0;
+        for &i in &open {
+            let need = want[i] - got[i];
+            let take = (((left as u128 * need as u128) / sum.max(1)) as usize).min(need);
+            got[i] += take;
+            given += take;
+            capped |= take == need;
+        }
+        left -= given;
+        open.retain(|&i| got[i] < want[i]);
+        if !capped {
+            break;
+        }
+    }
+    got
+}
+
 /// Prompt-lookup drafts (NS_NGRAM=K, 1..; 0 = off): when the last 3 tokens occurred earlier in the conversation, the
 /// up to K tokens that followed them there are verified in one pass
 pub fn ngram_k() -> usize {
@@ -370,6 +409,12 @@ struct Store {
     lent: bool,
     pf_issued: u64,
     pf_used: u64,
+    /// prompt passes: experts only the file holds, read into these pinned slots for the pass (not swapped into VRAM),
+    /// and the mark of the work queued before they were last written
+    stage: Vec<HostBuf>,
+    stage_tk: Option<i64>,
+    /// experts prompt passes read from the file
+    staged: u64,
 }
 
 impl Store {
@@ -411,11 +456,15 @@ pub struct Part {
     x16: Option<DevBuf>,
     /// Q8_1 of up to MMVQ_COLS rows of MAX_COLS
     q8: DevBuf,
-    experts: Mutex<Store>,
+    /// the routed experts' stores, one a slot size, and each layer's
+    stores: Vec<Mutex<Store>>,
+    store_of: HashMap<u64, usize>,
     esimd_gu: usize,
     hold: std::sync::atomic::AtomicBool,
     pub expert_slots: usize,
     pub host_slots: usize,
+    /// pinned host memory the stores hold
+    pub host_bytes: usize,
     pub weight_bytes: u64,
     /// pinned rings for the passes' small tables up and the routers' logits down, copied by kernels on the compute
     /// queue (the runtime's memcpy goes to a copy engine and waits there behind the expert store's copies - the
@@ -818,10 +867,25 @@ impl Part {
             groups.insert(l, gs);
         }
         let q8 = DevBuf::new(gpu, ops.q8_1_bytes(MAX_COLS, MMVQ_COLS))?;
-        // the store: slots of the largest layer's [gate | up | down], in chunks; VRAM, then pinned host memory
+        // the stores: one a slot size, [gate | up | down] of the layers whose experts are that size (a store's slots are
+        // one size, so 0731's two bigger layers - IQ2_S / MXFP4 - would size every slot: 9.4 against 7.2 MiB), in chunks;
+        // VRAM, then pinned host memory
         let moe: Vec<u64> = layers.clone().collect();
-        let n_exp = moe.len() * g.n_expert as usize;
-        let slot_bytes = moe.iter().map(|l| m.expert_bytes(*l) as usize).max().unwrap_or(256).next_multiple_of(256);
+        let mut by_size: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        for &l in &moe {
+            by_size.entry((m.expert_bytes(l) as usize).next_multiple_of(256)).or_default().push(l);
+        }
+        if !split_stores() && by_size.len() > 1 {
+            let big = *by_size.keys().next_back().unwrap_or(&256);
+            by_size = BTreeMap::from([(big, moe.clone())]);
+        }
+        // the most bytes first: store 0 also takes the big arena's memory between prompt chunks
+        let mut classes: Vec<(usize, Vec<u64>)> = by_size.into_iter().collect();
+        classes.sort_by_key(|(sb, ls)| std::cmp::Reverse(sb * ls.len()));
+        if classes.is_empty() {
+            classes.push((256, Vec::new()));
+        }
+        let store_of: HashMap<u64, usize> = classes.iter().enumerate().flat_map(|(i, (_, ls))| ls.iter().map(move |l| (*l, i))).collect();
         // the draft block's experts: [gate | up | down] an expert, as a slot
         let mtp_slot = mtp.iter().map(|&ml| (m.expert_bytes(ml) as usize).next_multiple_of(256)).max().unwrap_or(0);
         let mtp_n = mtp_experts(m.g.dspark.is_some()).clamp(g.n_expert_used as usize, g.n_expert as usize);
@@ -862,9 +926,64 @@ impl Part {
                                    reader: Some(reader), stage, tick: 0, hits: 0, misses: 0 })
             }));
         }
+        // VRAM in proportion to each store's experts' bytes (each keeps the same share of its experts), then the
+        // pinned memory in proportion to what each still lacks
+        let ne = g.n_expert as usize;
+        let want_v: Vec<usize> = classes.iter().map(|(sb, ls)| sb * ls.len() * ne).collect();
+        let nvs: Vec<usize> = share_out(budget, &want_v).iter().zip(&classes).map(|(b, (sb, ls))| (b / sb).min(ls.len() * ne)).collect();
+        let want_r: Vec<usize> = classes.iter().zip(&nvs).map(|((sb, ls), nv)| if ls.len() * ne > *nv { (ls.len() * ne - nv + 1) * sb } else { 0 }).collect();
+        let nrs: Vec<usize> = share_out(mirror_bytes, &want_r).iter().zip(&classes).map(|(b, (sb, _))| b / sb).collect();
+        let t0 = Instant::now();
+        let mut stores = Vec::new();
+        let (mut nv_all, mut nr_all, mut host_bytes) = (0, 0, 0);
+        let (mut in_v_all, mut in_r_all, mut on_file_all, mut vbytes, mut rbytes) = (0, 0, 0, 0, 0);
+        for ((slot_bytes, ls), (&nv, &nr)) in classes.iter().zip(nvs.iter().zip(&nrs)) {
+            let (store, in_v, in_r) = Part::load_store(m, gpu, ls, *slot_bytes, nv, nr)?;
+            in_v_all += in_v;
+            in_r_all += in_r;
+            on_file_all += ls.len() * ne - in_v - in_r;
+            vbytes += nv * slot_bytes;
+            rbytes += nr * slot_bytes;
+            nv_all += nv;
+            nr_all += nr;
+            host_bytes += nr * slot_bytes;
+            stores.push(Mutex::new(store));
+        }
+        let sizes: Vec<String> = classes.iter().zip(nvs.iter().zip(&nrs)).map(|((sb, ls), (v, r))| format!("{:.1} MiB x {} layers: {v} + {r}", *sb as f64 / (1 << 20) as f64, ls.len())).collect();
+        log(format!("{} (layers {}-{}): {:.2} GiB of weights; experts {} in VRAM ({:.1} GiB), {} in pinned host memory ({:.1} GiB), {} on the file only ({:.1} s; slots {})",
+                    gpu.name, layers.start, layers.end - 1, gib(bytes as usize), in_v_all, gib(vbytes), in_r_all, gib(rbytes), on_file_all,
+                    t0.elapsed().as_secs_f64(), sizes.join(", ")));
+        let big = DevBuf::new(gpu, arena_bytes())?;
+        let small = DevBuf::new(gpu, SMALL_ARENA)?;
+        let lend = {
+            let mut store = stores[0].lock().unwrap();
+            let lend = if lend_arena() && !moe.is_empty() { big.len / store.slot_bytes } else { 0 };
+            let nv = store.vowner.len();
+            if lend > 0 {
+                let sb = store.slot_bytes;
+                store.vram.push(big.view(0, lend * sb)?);
+                store.vowner.resize(nv + lend, None);
+                store.vused.resize(nv + lend, 0);
+            }
+            store.base = nv;
+            store.lend = lend;
+            store.lent = lend > 0;
+            lend
+        };
+        let arena = Arena::on(if lend > 0 { small.view(0, small.len)? } else { big.view(0, big.len)? });
+        let esimd_gu = ops.moe_esimd_gu_max();
+        let up = Mutex::new((HostBuf::new(gpu, UP_BYTES)?, 0));
+        let back = Mutex::new(HostBuf::new(gpu, BACK_BYTES)?);
+        Ok(Part { ops, arena, big, small, biases: Mutex::new(HashMap::new()), layers, mats, vecs, groups, scratch, x16, q8, esimd_gu, stores, store_of,
+                  hold: std::sync::atomic::AtomicBool::new(false), expert_slots: nv_all + lend, host_slots: nr_all, host_bytes, weight_bytes: bytes, up, back, oa_tabs: Mutex::new(HashMap::new()), multi_tabs: Mutex::new(HashMap::new()), drafts })
+    }
+
+    /// A store of `nv` VRAM and `nr` pinned host slots of `slot_bytes` for the experts of `moe`, filled from the file:
+    /// VRAM first, then host memory (all but one spare slot) - the most used in the expert profile first, else in layer
+    /// order. Its experts in VRAM and in host memory
+    fn load_store(m: &Model, gpu: &Arc<Gpu>, moe: &[u64], slot_bytes: usize, nv: usize, nr: usize) -> Result<(Store, usize, usize)> {
+        let g = &m.g;
         let per_chunk = (CHUNK / slot_bytes).max(1);
-        let nv = (budget / slot_bytes).min(n_exp);
-        let nr = if n_exp > nv { (mirror_bytes / slot_bytes).min(n_exp - nv + 1) } else { 0 };
         let alloc_v = |n: usize| -> Result<Vec<DevBuf>> {
             let mut v = Vec::new();
             let mut have = 0;
@@ -885,15 +1004,12 @@ impl Part {
                 have += k;
             }
         }
-        // what goes where at load: VRAM first, then host (all but the spare) - the most used in the expert profile
-        // first, else in layer order
         let mut all: Vec<(u64, u64)> = moe.iter().flat_map(|l| (0..g.n_expert).map(move |x| (*l, x))).collect();
         if let Some(prof) = expert_profile() {
             all.sort_by_key(|k| std::cmp::Reverse(prof.get(k).copied().unwrap_or(0.0) as u64));
         }
         let in_v: Vec<(u64, u64)> = all.iter().take(nv).copied().collect();
         let in_r: Vec<(u64, u64)> = all.iter().skip(nv).take(nr.saturating_sub(1)).copied().collect();
-        let t0 = Instant::now();
         let lay: HashMap<u64, ExpertParts> = moe.iter().map(|l| Ok((*l, expert_parts(m, *l)?))).collect::<Result<_>>()?;
         let threads = 8;
         let failed: Mutex<Option<String>> = Mutex::new(None);
@@ -941,34 +1057,19 @@ impl Part {
             loc.insert(*k, Loc::R(i));
         }
         let rfree: Vec<usize> = (in_r.len()..nr).collect();
-        let on_file = n_exp - in_v.len() - in_r.len();
-        log(format!("{} (layers {}-{}): {:.2} GiB of weights; experts {} in VRAM ({:.1} GiB), {} in pinned host memory ({:.1} GiB), {} on the file only ({:.1} s)",
-                    gpu.name, layers.start, layers.end - 1, gib(bytes as usize), in_v.len(), gib(nv * slot_bytes), in_r.len(), gib(nr * slot_bytes), on_file,
-                    t0.elapsed().as_secs_f64()));
         let mut vowner = vec![None; nv];
         for (i, k) in in_v.iter().enumerate() {
             vowner[i] = Some(*k);
         }
-        let mut store = Store { vram, host, slot_bytes, per_chunk, loc, vowner, vused: vec![0; nv], rfree, tick: 0, hits: 0, misses: 0, from_host: 0, direct: 0,
-                                rwrite: HashMap::new(), down_any: None, vfill: HashMap::new(), last_up: None, prefetched: HashMap::new(), usage: HashMap::new(),
-                                pf_issued: 0, pf_used: 0, base: nv, lend: 0, lent: false };
-        let big = DevBuf::new(gpu, arena_bytes())?;
-        let small = DevBuf::new(gpu, SMALL_ARENA)?;
-        let lend = if lend_arena() && !moe.is_empty() { big.len / slot_bytes } else { 0 };
-        if lend > 0 {
-            store.vram.push(big.view(0, lend * slot_bytes)?);
-            store.vowner.resize(nv + lend, None);
-            store.vused.resize(nv + lend, 0);
-        }
-        store.base = nv;
-        store.lend = lend;
-        store.lent = lend > 0;
-        let arena = Arena::on(if lend > 0 { small.view(0, small.len)? } else { big.view(0, big.len)? });
-        let esimd_gu = ops.moe_esimd_gu_max();
-        let up = Mutex::new((HostBuf::new(gpu, UP_BYTES)?, 0));
-        let back = Mutex::new(HostBuf::new(gpu, BACK_BYTES)?);
-        Ok(Part { ops, arena, big, small, biases: Mutex::new(HashMap::new()), layers, mats, vecs, groups, scratch, x16, q8, esimd_gu, experts: Mutex::new(store),
-                  hold: std::sync::atomic::AtomicBool::new(false), expert_slots: nv + lend, host_slots: nr, weight_bytes: bytes, up, back, oa_tabs: Mutex::new(HashMap::new()), multi_tabs: Mutex::new(HashMap::new()), drafts })
+        let store = Store { vram, host, slot_bytes, per_chunk, loc, vowner, vused: vec![0; nv], rfree, tick: 0, hits: 0, misses: 0, from_host: 0, direct: 0,
+                            rwrite: HashMap::new(), down_any: None, vfill: HashMap::new(), last_up: None, prefetched: HashMap::new(), usage: HashMap::new(),
+                            pf_issued: 0, pf_used: 0, base: nv, lend: 0, lent: false, stage: Vec::new(), stage_tk: None, staged: 0 };
+        Ok((store, in_v.len(), in_r.len()))
+    }
+
+    /// Layer `l`'s expert store
+    fn store(&self, l: u64) -> &Mutex<Store> {
+        &self.stores[self.store_of.get(&l).copied().unwrap_or(0)]
     }
 
     /// The multi-matrix table of layer l's matrices `ks` (of `roles`) for t rows (made once): entry (k, r) = matrix
@@ -1069,7 +1170,7 @@ impl Part {
 
     /// The arena a pass of `t` tokens needs: the small one, or the big one - its memory then out of the expert store.
     fn arena_for(&self, t: usize) -> Result<()> {
-        let mut c = self.experts.lock().unwrap();
+        let mut c = self.stores[0].lock().unwrap();
         if c.lend == 0 {
             return Ok(());
         }
@@ -1195,11 +1296,8 @@ impl Part {
                 return Ok((v, vec![false; need.len()], None));
             }
         }
-        let mut c = self.experts.lock().unwrap();
+        let mut c = self.store(l).lock().unwrap();
         let c = &mut *c;
-        if c.vowner.len() < need.len() {
-            return Err(Error(format!("the expert store has {} VRAM slots; one layer needs {}", c.vowner.len(), need.len())));
-        }
         c.tick += 1;
         let tick = c.tick;
         if promote {
@@ -1208,6 +1306,7 @@ impl Part {
             }
         }
         let mut missing = Vec::new();
+        let mut staged: Vec<u64> = Vec::new();
         let mut pending: Vec<(u64, u64)> = Vec::new();
         let mut last: Option<(i64, i64)> = None;
         let mut reading: HashMap<usize, i64> = HashMap::new();
@@ -1223,12 +1322,62 @@ impl Part {
                     }
                 }
                 Some(Loc::R(_)) if !promote => {}
+                None if !promote && stage_files() => staged.push(ex),
                 _ => missing.push(ex),
             }
         }
         c.prefetched.retain(|k, _| k.0 != l);
+        // a prompt pass's experts only the file holds: read (threads) into the store's pinned staging slots and used
+        // from there as host-memory ones - no VRAM expert given up for them (it would be read again next chunk) and no
+        // wait for the GPU. The slots were last read by work queued before the previous pass's mark (long done: this
+        // layer's router was read back)
+        let mut staged_at: HashMap<u64, usize> = HashMap::new();
+        if !staged.is_empty() {
+            let sb = c.slot_bytes;
+            if c.stage.len() < staged.len() {
+                if let Some(t) = c.stage_tk.take() {
+                    self.ops.ticket_wait(t)?;
+                }
+                while c.stage.len() < staged.len() {
+                    c.stage.push(HostBuf::new(&self.ops.gpu, sb)?);
+                }
+            }
+            if let Some(t) = c.stage_tk.take() {
+                self.ops.ticket_wait(t)?;
+            }
+            let parts = expert_parts(m, l)?;
+            let failed: Mutex<Option<String>> = Mutex::new(None);
+            {
+                let threads = staged.len().min(8);
+                let views: Vec<Mutex<&mut [u8]>> = c.stage.iter_mut().take(staged.len()).map(|b| Mutex::new(b.as_mut_slice())).collect();
+                std::thread::scope(|sc| {
+                    for th in 0..threads {
+                        let (staged, views, parts, failed) = (&staged, &views, &parts, &failed);
+                        sc.spawn(move || {
+                            for (i, ex) in staged.iter().enumerate().skip(th).step_by(threads) {
+                                if let Err(x) = read_expert(m, l, *ex, parts, &mut views[i].lock().unwrap()) {
+                                    *failed.lock().unwrap() = Some(x.0);
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            if let Some(x) = failed.into_inner().unwrap() {
+                return Err(Error(format!("reading layer {l}'s experts: {x}")));
+            }
+            for (i, ex) in staged.iter().enumerate() {
+                staged_at.insert(*ex, i);
+            }
+            c.staged += staged.len() as u64;
+            c.stage_tk = Some(self.ops.mark()?);
+        }
         if !missing.is_empty() {
             let order = c.victims(tick);
+            if order.len() < missing.len() {
+                return Err(Error(format!("layer {l}'s expert store has {} VRAM slots free of this pass; it needs {} more", order.len(), missing.len())));
+            }
             let mut buf: Option<Vec<u8>> = None;
             let after = if promote && !swap_wait() { None } else { Some(self.ops.mark()?) };
             for (ex, &s) in missing.iter().zip(&order) {
@@ -1241,16 +1390,19 @@ impl Part {
             }
         }
         let sb = c.slot_bytes;
-        let slots = need.iter().map(|ex| match c.loc[&(l, *ex)] {
-            Loc::V(s) => {
-                let (ch, o) = c.vat(s);
-                Ok((c.vram[ch].view(o, sb)?, false))
-            }
-            Loc::R(r) => {
-                c.direct += 1;
-                let (rch, ro) = c.rat(r);
-                Ok((c.host[rch].device_view(ro, sb)?, true))
-            }
+        let slots = need.iter().map(|ex| match staged_at.get(ex) {
+            Some(&i) => Ok((c.stage[i].device_view(0, sb)?, true)),
+            None => match c.loc[&(l, *ex)] {
+                Loc::V(s) => {
+                    let (ch, o) = c.vat(s);
+                    Ok((c.vram[ch].view(o, sb)?, false))
+                }
+                Loc::R(r) => {
+                    c.direct += 1;
+                    let (rch, ro) = c.rat(r);
+                    Ok((c.host[rch].device_view(ro, sb)?, true))
+                }
+            },
         }).collect::<Result<Vec<_>>>()?;
         let arriving = need.iter().map(|ex| pending.contains(&(l, *ex))).collect();
         if !promote {
@@ -1400,7 +1552,7 @@ impl Part {
     /// Decode: the experts layer `l` is expected to want, swapped in now so they arrive while the layer's attention
     /// runs. Only ones in host memory; at most `limit`.
     fn prefetch(&self, m: &Model, l: u64, want: &[u64], limit: usize) -> Result<()> {
-        let mut c = self.experts.lock().unwrap();
+        let mut c = self.store(l).lock().unwrap();
         let c = &mut *c;
         let tick = c.tick;
         let cand: Vec<u64> = want.iter().copied().filter(|ex| matches!(c.loc.get(&(l, *ex)), Some(Loc::R(_)))).take(limit).collect();
@@ -1553,8 +1705,10 @@ impl<'g> Ds4<'g> {
                 return Err(Error(format!("NS_SPLIT={v}: {} layer counts below {n} for {k} GPUs", k - 1)));
             }
         }
+        // the last GPU first: what of its share of the pinned memory it does not need goes to the ones before (with a
+        // store a slot size, 0731's B65 needs ~11 of its 16 GiB, the B70 all of its 22)
         let mut spare = 0usize;
-        for (i, gpu) in gpus.iter().enumerate() {
+        for (i, gpu) in gpus.iter().enumerate().rev() {
             let range = bounds[i]..bounds[i + 1];
             for l in range.clone() {
                 owner[l as usize] = i;
@@ -1578,9 +1732,10 @@ impl<'g> Ds4<'g> {
                 log(format!("{}: {:.2} GiB held for the sessions' {} tokens", gpu.name, gib(reserve), kv.0 * kv.1));
             }
             let part = Part::load(&m, gpu, range, last, &mtp_here, expert_bytes, share, reserve, log)?;
-            spare = share.saturating_sub(part.host_slots * part.experts.lock().unwrap().slot_bytes);
+            spare = share.saturating_sub(part.host_bytes);
             parts.push(part);
         }
+        parts.reverse();
         // the hash layers' tables, on the host
         let mut hash = HashMap::new();
         for l in 0..g.hash_layers {
@@ -1626,10 +1781,15 @@ impl<'g> Ds4<'g> {
         self.parts.iter().find_map(|p| p.draft_stats())
     }
 
+    /// Experts prompt passes read from the file into the staging slots
+    pub fn staged(&self) -> u64 {
+        self.parts.iter().flat_map(|p| &p.stores).map(|c| c.lock().unwrap().staged).sum()
+    }
+
     /// (VRAM hits, swaps, of them from host memory, host-memory reads by prompt passes, prefetched, prefetches used)
     pub fn expert_stats(&self) -> (u64, u64, u64, u64, u64, u64) {
-        self.parts.iter().fold((0, 0, 0, 0, 0, 0), |a, p| {
-            let c = p.experts.lock().unwrap();
+        self.parts.iter().flat_map(|p| &p.stores).fold((0, 0, 0, 0, 0, 0), |a, c| {
+            let c = c.lock().unwrap();
             (a.0 + c.hits, a.1 + c.misses, a.2 + c.from_host, a.3 + c.direct, a.4 + c.pf_issued, a.5 + c.pf_used)
         })
     }
@@ -2438,8 +2598,8 @@ impl<'g> Ds4<'g> {
             *v *= 0.5;
         }
         let mut n = 0;
-        for p in &self.parts {
-            let c = p.experts.lock().unwrap();
+        for c in self.parts.iter().flat_map(|p| &p.stores) {
+            let c = c.lock().unwrap();
             for (k, u) in &c.usage {
                 *prof.entry(*k).or_insert(0.0) += *u as f64;
                 n += 1;

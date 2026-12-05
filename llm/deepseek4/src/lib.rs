@@ -285,6 +285,10 @@ impl Engine for engine::Ds4<'_> {
         v.push(format!("[host waited {:.2} s for the routers' logits, chose the experts in {:.2} s]",
                        engine::ROUTER_WAIT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
                        engine::ROUTE_HOST_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9));
+        let staged = engine::Ds4::staged(self);
+        if staged > 0 {
+            v.push(format!("[prompt passes read {staged} experts from the file (staged)]"));
+        }
         if let Some((hits, misses)) = engine::Ds4::draft_stats(self) {
             v.push(format!("[draft experts: {hits} in VRAM, {misses} left out]"));
         }

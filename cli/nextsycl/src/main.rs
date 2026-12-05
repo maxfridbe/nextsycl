@@ -687,6 +687,15 @@ fn generate(args: &[String]) -> Result<(), String> {
         }
         Ok(())
     };
+    // --warm: the prompt read once before, in a session of its own and untimed (first-use costs - kernels built, the
+    // libraries' plans - out of the prompt's rate)
+    if args.iter().any(|a| a == "--warm") {
+        let tw = std::time::Instant::now();
+        let mut warm = eng.session(ctx).map_err(e)?;
+        eng.feed(&mut warm, &ids, &mut none).map_err(e)?;
+        drop(warm);
+        eprintln!("[warm-up read of the prompt: {:.1} s]", tw.elapsed().as_secs_f64());
+    }
     let t0 = std::time::Instant::now();
     let logits = if tap_dir.is_some() { eng.feed(&mut sess, &ids, &mut save) } else { eng.feed(&mut sess, &ids, &mut none) }.map_err(e)?;
     let prefill = t0.elapsed().as_secs_f64();
