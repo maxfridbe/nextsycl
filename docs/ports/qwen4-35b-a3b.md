@@ -365,3 +365,112 @@ switches-off run gives the phase-2 build's own B70 ids (checked against `nscopy-
   each expert once into a shared half buffer and one grouped half GEMM over it may beat them.
 - MTP: verify passes run eager (no graph: a two-row graph would need the snapshot buffers in the recording - they are fixed
   a session, so it is possible), one draft a step; at 200K a verify pass's indexer work cancels the gain.
+
+## Round 4: the indexer, decode fusion (2026-12-05)
+
+Build copies `/var/mnt/4TBSSD/nscopy-q4r4` (the measured build) and `nscopy-q4moe` (main's references, then the
+experiments and the final build), work dir `q4moe-work` (`prof4.sh` profiles, `r4test.sh` greedy ids per switch set,
+`chk4.sh` `llm check`, `ab4.sh` 8K decode A/B, `speed4all.sh` / `after64.sh` the 1M-session rows, `rbtest.sh` /
+`rbspeed.sh` the row-blocked attention, `selstats.sh` the selection overlap). All of it in the silo
+(`kernels/llm/qwen4/silo/idx.cpp`, `fuse.cpp`, `moe.cpp`, `xattn.cpp`) and the engine, each behind its switch.
+
+**Profile first (B70, `NS_Q4_PROFILE=1`, synced parts; the QSA layer now split into its own parts).** A 32K prompt
+(1M session): 15.9 s timed, QSA 7.26 s of it, and of that the indexer's pool scores 2.36 s (15% of the pass) against a
+top-k of 0.12 s - the score kernel (a work-item a (row, pool), the row's 512 query floats read from global memory for
+every product) at a small fraction of the card's float rate, and its work grows with the square of the context (5e12
+products a QSA layer at 200K: most of the 200K prompt's 190 s). Decode (8K, 128 tokens, the prompt-only profile
+subtracted): QSA 3.8 ms a token (its split attention ~1.8, the indexer scores ~0.7, q / k / v 0.45), DeltaNet 3.0, the
+hyper-connection mixes 2.2 (82 a token, ~6 MB of weights in all), the routed experts 2.3, the residual updates 1.5, the
+router 0.9, the shared expert 0.9, the head 0.75 - ~2,300 launches a token, most of them small.
+
+| change | file | switch | what | numerics |
+|---|---|---|---|---|
+| blocked indexer scores (prompt) | `idx.cpp` `ns_q4s_idx_score_tiled` | `NS_Q4_IDX_TILED` | a work-group a tile of 64 rows x 64 pools, the tile's queries and keys staged in local memory 32 inputs at a time, a work-item 4 rows x 4 pools x the 4 heads in registers | **bit for bit** the engine's: each (row, pool, head) sum is still one work-item's, over the inputs in order, the same statement (`NS_Q4_IDX_VERIFY=1` compared every score of the long prompt: 0 differ) |
+| indexer scores of a decode / verify pass | `idx.cpp` `ns_q4s_idx_score_dec` | `NS_Q4_IDX_TILED` | a work-item a pool for all (<= 8) rows, the rows' queries in local memory, the key read once; the position by value or from the card (graphs) | bit for bit (verified the same way) |
+| top-k | `idx.cpp` `ns_q4s_topk` | `NS_Q4_TOPK` | three digits of 11 / 11 / 10 bits instead of four of 8, each digit's bin found by a work-group scan (one work-item walked 256 bins), the first digit's keys copied to local memory for the last two | the shared `ns_topk`'s selection exactly (the K-th key is the same however found; `NS_Q4_TOPK_VERIFY=1`: 0 ids differ in 1,300 launches) |
+| fused decode | `fuse.cpp`, `moe.cpp` | `NS_Q4_FUSE` | passes of <= 8 rows (decode, MTP verify): DeltaNet's qkv / z / beta / alpha, QSA's q / k / v, the shared expert's gate / up each one launch over one quantized input (the shared wide Q8_0 kernel copied, its rows found in one of up to 4 matrices); every activation quantized to Q8_1 in the kernel that makes it (hc_lo, hc_mix, SwiGLU, DeltaNet's gated norm, the QSA output gate); the residual update with the next mixer's stream norm and its blocks; the FFN's tail (moe_combine, shared_add, add) one launch; DeltaNet's q / k expansion and L2 norms one launch; the gate and up experts one launch | **bit for bit**: the same statements, the same work-group shapes for every reduction (the 256-item hc_norm, the 128-item L2, the 32-lane Q8_1 blocks); ~2,300 -> ~1,300 launches a token |
+| row-blocked prompt attention | `xattn.cpp` `ns_q4s_sattn_xmx_rb` | `NS_Q4_XATTN_RB` (**off**) | a work-group a block of 4 consecutive rows of a key head over the union of their pools (32K: 963 distinct pools for 4 rows' 4 x 512, `NS_Q4_SEL_STATS`), each cell's K / V read once for the 4 rows, a cell a row did not pick masked; the union built in local memory (two rounds of a merge by binary search, equal pools folded into one entry with a bit a row) | the one-row kernel's result to float rounding (the online softmax's chunks are the union's): the long prompt's greedy ids part at token 12 (B65) - off by default |
+| split decode attention parts | engine | `NS_Q4_SATTN_PART` | measured per card: the B70 fastest at 64; the B65 ~5% faster at 128 | 128 reorders the parts' merge: the B65's long prompt differs from token 12 (a near tie) - 64 stays the default on both |
+
+**Exactness.** Greedy ids, 32 generated (`r4test.sh`), the final build on each card: the defaults and `NS_Q4_MTP=1` give
+main's ids on the long prompt (3,638 tokens: the exact path's 32, on both cards) and on the short one (the answer, then
+each card's own ignored-EOS tail: B70 `95826 97561 ...`, B65 `95826 29292 ...`, as main's), with the plain kernels
+(`NS_Q4_FUSE=0 NS_Q4_IDX_TILED=0 NS_Q4_TOPK=0`) the same; `NS_Q4_IDX_VERIFY=1 NS_Q4_TOPK_VERIFY=1` compared every blocked
+score and every selection of both prompts against the plain kernels (B70 and B65: 0 differ, 1,300 launches each).
+`llm check` (`chk4.sh`), round 4 on and off give the same numbers to the last digit: B70 long prompt against llama.cpp
+Q4 l_last-38 0.977194, logits 0.973120, the decode line 0.9977887; short against F32 logits 0.999975, decode 0.9869103;
+B65 long l_last-38 0.976862, logits 0.970078; short logits 0.992631, decode 0.9807252. (The row-blocked attention,
+`NS_Q4_XATTN_RB=1`, B65: long l_last-38 0.977196, logits 0.971983 - as close to the reference - but its greedy ids part
+from main's at token 12, 3480 for 87819; `NS_Q4_SATTN_PART=128` parts there too, the same token: a near tie of the B65's
+decode at that step.)
+
+**Speed at the full context, B70 (GPU 0, `speed4all.sh` in one lock, 1,048,576-cell session, 128 generated; before =
+round 4's switches off - `NS_Q4_FUSE=0 NS_Q4_IDX_TILED=0 NS_Q4_TOPK=0`, i.e. main's paths, on the same build; pp =
+prompt tokens/s, tg = generation tokens/s):**
+
+| prompt | pp before | pp after | tg before | tg after | with `NS_Q4_MTP=1`: pp | tg | drafts accepted |
+|---|---|---|---|---|---|---|---|
+| 1,949 | 2403.7 * | 2424.5 * | 65.11 * | 75.24 * (1.16x) | 2313.0 * | 75.77 * | 12 of 14 |
+| 7,929 | 2240.6 | 2383.9 | 64.08 | 71.43 (1.11x) | 2254.3 | 95.46 | 61 of 67 |
+| 32,091 | 2028.1 | 2364.0 (1.17x) | 62.62 | 71.27 (1.14x) | 2252.7 | 92.35 | 60 of 68 |
+| 203,867 | 1074.2 (189.8 s) | 2099.5 (97.1 s, 1.95x) | 58.37 | 63.14 (1.08x) | 1814.5 (112.4 s) | 69.81 | 55 of 73 |
+
+\* The 2K row is `warm2k.sh`'s (the file warm, two repetitions within 1%): the first run of a lock window reads the 24 GB
+file cold and its prompt comes in low (`speed4all.sh`'s 2K rows: before 2033, after 2351).
+
+Round 3's B70 rows were pp 2286 / 2286 / 2044 / 1076, tg 63.5 / 64.6 / 63.3 / 60.5, with MTP tg 65.0 / 85.6 / 80.6 /
+59.3: MTP now pays at 200K too (+11%: a verify pass's indexer scores read the keys once for both rows, and its top-k is
+the faster one). VRAM free after each row 2.82 GiB, MemAvailable 38-41 GiB, as round 3 (no memory change).
+
+**Speed at the full context, B65 (GPU 1, `speed4all.sh`'s before, `after64.sh`'s after - the final defaults - in two
+lock windows of the same build; the same session and prompts):**
+
+| prompt | pp before | pp after | tg before | tg after | with `NS_Q4_MTP=1`: pp | tg | drafts accepted |
+|---|---|---|---|---|---|---|---|
+| 1,949 | 1443.4 * | 1461.9 * | 47.82 * | 54.69 * (1.14x) | 1392.8 * | 53.96 * | 10 of 15 |
+| 7,929 | 1318.5 | 1416.0 | 48.22 | 53.28 (1.10x) | 1346.7 | 65.51 | 57 of 70 |
+| 32,091 | 1163.6 | 1380.4 (1.19x) | 48.25 | 52.26 (1.08x) | 1313.1 | 65.69 | 58 of 69 |
+| 203,867 | 604.2 (337.4 s) | 1214.2 (167.9 s, 2.01x) | 43.46 | 47.23 (1.09x) | 1101.8 (185.0 s) | 54.17 | 57 of 70 |
+
+\* `warm2k.sh`, the better of two repetitions (the B65's 2K rows swing: 497-1443 before, 1095-1462 after, the cold
+first run of a window 471 / 774). Round 3's B65 rows: pp 1143 / 1310 / 1150 / 601, tg 45.5 / 47.5 / 48.1 / 42.3, with MTP
+46.1 / 58.7 / 57.6 / 42.9. With parts of 128 in the decode attention (`NS_Q4_SATTN_PART=128`, an option: see the
+exactness note) the B65's after rows are tg 58.1 / 56.0 / 56.4 / 49.5, with MTP 55.3 / 67.7 / 62.9 / 53.8.
+
+**The row-blocked prompt attention, as an option (`NS_Q4_XATTN_RB=1`, `rbspeed.sh`, the same rows; pp):**
+
+| prompt | B70 pp after | B70 with RB | B65 pp after | B65 with RB |
+|---|---|---|---|---|
+| 1,949 | 2350.5 | 2700.0 (1.15x) | 1452.0 | 1605.3 (1.11x) |
+| 7,929 | 2383.9 | 2775.9 (1.16x) | 1430.0 | 1687.1 (1.18x) |
+| 32,091 | 2364.0 | 2589.7 (1.10x) | 1383.7 | 1539.2 (1.11x) |
+| 203,867 | 2099.5 (97.1 s) | 2215.4 (92.0 s, 1.06x) | 1214.2 (167.9 s) | 1276.3 (159.7 s, 1.05x) |
+
+(At 200K the attention is a smaller share: the rest of a pass's work, the DeltaNet chunks and the experts, and the
+indexer scores that still grow with the context. The B65 columns ran with parts of 128 in the decode attention, which does
+not touch the prompt.)
+
+**Tried, measured, not kept as defaults:**
+
+- Overlapping 2 or 4 of a sub-group's cells in the split decode attention (their loads, dot products and lane sums at
+  once, the softmax updates in order: the same numbers): B70 8K tg 73.9 / 74.0 against 74.1 with one - within noise,
+  removed. Parts of 32 or 128 cells on the B70: tg 69-71 against 74 at 64.
+- The FFN's tail (the routed experts' weighted sum, the shared expert) inside the residual update + norm kernel: that
+  kernel runs a work-group a stream (4 for a decode row), so each redid the tail's sums; two launches were faster.
+- The silo top-k: exact, ~25% faster at decode, the same as the shared kernel at prompt time (0.13 s of a 32K pass) -
+  kept for decode.
+
+**What is left after round 4 (measured, not done):**
+
+- The prompt's QSA attention is now the largest prompt part (B70 32K: ~4.5 s of a 13.5 s synced pass): every row reads
+  its ~2 K cells' K / V (8 GB a layer of a 2,048-row pass). The row-blocked kernel (`NS_Q4_XATTN_RB=1`, 4 rows over their
+  pools' union) cuts the reads 2.1x and pays pp +10-18% at 2-32K, +5-6% at 200K, but it changes the softmax's chunks and so the long prompt's
+  greedy ids at a near tie; making it the default needs the user's call (or a check that the difference stays at
+  near ties on more prompts). 8 rows a block would read 3x less (1,341 pools for 8 rows' 4,096).
+- The routed prompt experts (25% of a 32K prompt pass, ~20 TFLOPS on the B70): tiles of <= 64 rows of one expert, so the
+  weights' decoding is spread over few rows; larger N-blocks (128 columns a work-group) are the next try.
+- Decode is ~14 ms a step on the B70 (8K): QSA's split attention ~1.5 ms, DeltaNet ~3 ms (near its weights'
+  bandwidth), the mixes ~1.5 ms, the experts ~2 ms. Graphing the MTP verify pass (still eager: ~1,300 launches + host
+  queueing a step) is the next MTP step; a device-side argmax for the draft (it reads 1 MB of logits back) is small.
+- The B65 decodes ~5% faster with parts of 128 (`NS_Q4_SATTN_PART=128`), but it reorders the merge and flips its long
+  check's near tie: an option.

@@ -125,6 +125,25 @@ Examples from today:
 - adaLN + gate add went 0.211 → 0.103 s of the flow.
 - Stop when the remaining small ops already run at memory bandwidth (AuK's SwiGLU and modulations did).
 
+### 3.4a The same on an LLM's decode step (Qwen4-35B-A3B, round 4)
+- The step was ~2,300 launches a token for ~3 GB of weights: the hyper-connection mixes alone (82 a token, ~6 MB of
+  weights in all) took 2.2 ms. Fused (`kernels/llm/qwen4/silo/fuse.cpp`): products that share an input in one launch
+  (one quantized input, the rows found in one of up to 4 matrices), each activation quantized in the kernel that makes
+  it, a residual update with the next norm, a 5-launch tail in one. ~1,300 launches; tg +11-16% on the B70, +8-14% on
+  the B65 (1M-session rows, 2K-200K).
+- Bit for bit is possible and worth keeping: copy the plain kernel's statements and its work-group shape for every
+  reduction (a 256-item norm stays a 256-item norm), and only move where the values come from. Then the greedy ids
+  equal the plain path's on every card, and the switch is a pure speed switch.
+- Don't fold a cheap elementwise tail into a reduction kernel with few work-groups (a norm runs 4 of them for a decode
+  row): the tail's work was redone a stream at a time by 4 work-groups and the fused launch was slower than two.
+
+### 3.4b Quadratic kernels hide behind a short-context profile (Qwen4's indexer)
+- At 8K the indexer's pool scores were 0.4% of a prompt pass; at 32K 15%; at 200K most of the 190 s. Profile at the
+  longest context you serve, by sub-part (the attention layer split into its own parts), not only at 2-8K.
+- The fix kept the numbers: a tiled kernel where each (row, pool, head) sum is still one work-item's over the inputs in
+  order (14x at 32K; pp at 200K 1,074 -> 2,100 on the B70). A selection (top-k) can be rewritten freely as long as it
+  finds the same K-th key: the output is the same set.
+
 ### 3.5 The pipeline around the model
 - **Cache what repeats.** AuK caches a recording's encoder rows and VAE statistics (8 entries), so a saved voice used
   again skips about 1.7 of its 1.8 s of prompt. FireRedTTS3 caches its last 4 prompts and its flow modulation table.
@@ -222,6 +241,13 @@ unchanged).
 - **A persistent kernel:** skipped. There is a hang risk, and the graph already hides launch overhead.
 - **Cache-hint annotations** (an earlier Qwen3-TTS round): no effect.
 - **A custom tensor-core gemm for 24-row products** (FireRedTTS3): estimated at about 5%, not built.
+- **Overlapping a sub-group's cells in a split decode attention** (Qwen4, 2 or 4 cells' loads and lane sums at once,
+  the softmax updates in order): within noise on both cards. Its part size is per card (B70 64, B65 128 ~5% faster) but
+  another part size is another merge order - it flipped a near tie, so the default stayed.
+- **A faster top-k for the indexer at prompt time** (Qwen4): exact and 25% faster at decode, nothing at prompt - the
+  scores, not the selection, were the cost.
+- **A row-blocked attention that changes the sums' order** (Qwen4, 4 rows over their pools' union: pp +5-18%): the
+  long-prompt check's greedy ids part at a near tie, so it is an option, not the default.
 
 ## 6. Checklist for a new speech engine
 
