@@ -167,6 +167,54 @@ can change (the 26K prompt's did), as with any chunk size.
 routing put into the host tier (its file experts pass through pinned staging anyway) so decode after an unseen prompt
 starts warm; a third copy / a faster drive for the shards.
 
+## Speed round 2 (2026-12-05: the chunk trade, decode's warm-up, the dense products)
+
+Same harness as above (exact card settings, g3k = the 3,249-token document, 256 tokens; g26k = 25,964 tokens, 128).
+New measure: **decode's file reads by 32 steps** (the report's `[decode's file reads by 32 steps: ...]`). The round-1
+"decode file reads" count also held the prompt pass's own staged reads (the experts past the pinned prompt slots: ~660
+at 8K chunks, ~1,900 at 16K for g3k), so it overstated decode's and the chunk gap; the trace counts decode alone.
+
+**Where decode's reads are** (8K chunks, the round-1 card): 1005 1125 599 276 393 261 152 170 - nearly half in the
+first 64 tokens, ~5 a token at the end. Decode after an unseen prompt is a warm-up of the expert tiers, not a steady
+miss rate.
+
+**The chunk trade (target 1), why 16K cost decode:** the big arena (8 GiB a card at 16K) was lent to the largest store
+alone (layers 10-19 on the B70 held ~150 VRAM experts a layer, the others ~65); every prompt pass over ~1,000 tokens took
+all of it back plus the whole passes' reserve (5.5-5.9 GiB a card), so decode began with ~1,500 empty VRAM slots a card
+(8K: ~770), and the lent slots were empty at load anyway.
+
+| change | switch | decode reads (g3k, trace sum) |
+|---|---|---:|
+| 8K chunks, the round-1 card | - | 3,981 |
+| 16K, before | `NS_DS41_LEND_SPREAD=0 NS_DS41_TAKE_PART=0` | ~4,850 (round 1's 6,746 less ~1,900 prompt reads; not traced) |
+| 16K, the arena lent to every store by its VRAM bytes | `NS_DS41_LEND_SPREAD` (default 1) | 4,411 |
+| 16K, + a pass takes back only the lent slots under the arena part it needs (t MiB + 256 MiB, the stores' lent regions in arena order) and only the reserve buffers the free memory is short by (largest store first), + the lent slots filled from the profile at load | `NS_DS41_TAKE_PART` (default 1), `NS_DS41_FILL_LENT=1` (cards) | **4,113** |
+| 8K with the same | | 3,818 |
+
+g26k at 16K with the new path: **pp 589.4** (8K card 479.4, 16K before 554.5-559.0), tg 10.42 (8K 10.64, 16K before
+9.62); md5 b127a043 = the 16K run's before (exact). g3k md5 986528b9 in every run. The cards go back to 16K chunks with
+`NS_DS41_FILL_LENT=1`: long prompts +23% pp against the 8K card, short-prompt decode reads +3% (4,113 against 3,981).
+Load: ~20 s against ~13 s (the lent slots read at load). In a served process the partial take-back matters more than in
+these fresh-process runs: a short prompt no longer throws away the lent slots' decode-warm experts.
+
+**Seeding decode from the prompt's routing (target 2), measured and removed:** at decode's first step the empty VRAM slots
+were filled with the experts the prompt's last 1,024 tokens routed to most. From the pinned host tier only (1,579 + 1,123
+copies, 0.01 s): decode reads unchanged (1351 1198 603 278 400 230 157 178) - host-tier hits were never file reads, so
+moving them up saves PCIe copies, not drive reads. Also from the file (600 a card, 0.7-0.9 s): decode reads 4,411 ->
+3,784, but 1,200 reads to seed them - a net loss, tg unchanged. The prompt's routing predicts decode's experts at ~50%,
+not well enough to pay a read ahead of need.
+
+**The dense products (target 3), measured and not kept.** `NS_PROFILE` now times them apart (ms a token, 128 tokens,
+a GPU sync around each): o_a 7.7, q_b 6.1, o_b 4.7, q_a + kv 2.1; attend 11.2. Three exact rewrites (each g3k md5
+052a1466 at 128 tokens, the same as without) moved none of them:
+- a silo copy of the shared Q8_0 kernel (Strata's wide32: the same per-lane order and xor tree) with 4 of a lane's blocks
+  loaded before they are summed, and q_a | kv in one launch with one quantization: q_b 6.21, o_b 4.86, q_a + kv 2.11;
+- o_a's std kernel with 2 blocks loaded ahead (`NS_DS41_STD_KU=2`): 7.68;
+- o_a's std kernel at 4 rows a sub-group (x read once for 4 rows): 7.97.
+Neither more loads in flight nor less activation traffic moves them, so at one decode row these are not bandwidth- or
+latency-of-load-bound kernels; the per-section numbers are largely the launch and sync around ~7 to ~36 MB of
+weights a product. The lever left there is fewer launches (a recorded graph of the attention half, as Qwen4's), not kernel tuning.
+
 ## Open
 
 One MoE pass over a group of chunks per layer (each expert read once a prompt, not a chunk; the group's streams over

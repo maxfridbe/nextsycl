@@ -287,6 +287,14 @@ at 128K (1,030).
   the shards on a second drive, 30% of the reads, gave +9% tg / +18% pp only once reads skipped the page cache.
   Count the file reads a token (deterministic) rather than trusting single tg runs: a warming page cache moved the same
   run from 6.0 to 8.9 tg over five runs.
+- **Trace the misses over time, and check what a prompt pass hands back** (deepseek41 round 2, 2026-12-05). Counting
+  decode's file reads per 32 steps showed half of them in the first 64 tokens after an unseen prompt (a warm-up, ~5 a
+  token at the end), and that the old per-run count also held the prompt's own reads. The "bigger chunks cost decode"
+  trade was placement, not the chunk: the big arena was lent to one store (one group of layers got twice the VRAM
+  experts of the others) and every pass over ~1,000 tokens took all of it and the whole reserve back, empty slots
+  decode refilled from the drive. Lent to every store by size, taken back only as far as the pass needs, and filled
+  from the profile at load: 16K chunks back (pp +23% at 26K) for +3% decode reads at 3K. Seeding decode with the
+  prompt's own routing did not pay: ~half of the seeded experts were used, so each one read ahead cost a read.
 - **Then the kernels.** After the placement fixes, decode is GPU-bound. The IQ2_XXS / IQ3_XXS expert products are
   ALU-bound: 310 GB/s on the B70 and 150 GB/s on the B65, about a quarter of the step. Next come the Q8_0 attention
   products (~12 ms a token) and the swap waits (~4.7 ms a token).

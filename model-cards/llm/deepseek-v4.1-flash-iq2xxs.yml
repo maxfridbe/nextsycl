@@ -17,7 +17,7 @@ vram_gib: 30.0
 ctx: '131072'
 tools: false
 tasks: false
-env: {NS_DS41_FREE_GIB: "1.5", NS_PREFILL_CHUNK: "8192", NS_EFFORT: "high", NS_THINK_BUDGET: "8192", NS_DS41_PIN_GIB: "34", NS_DS41_ODIRECT: "1", NS_DS41_HOST_LRU: "1", NS_DS41_REPLICA: "/var/mnt/4TBSSD/nextsycl-models/deepseek-v4.1-flash-1017-unsloth-iq2xxs/replica", NS_DS41_REPLICA_SHARE: "30"}   # 2026-12-05: decode reads O_DIRECT, the pinned tier an LRU, 30% of expert reads from the copy of shards 2-5 on the 4 TB drive (hardac1; no copy there: unused)   # exact; deepseek-v4.1-flash-iq2xxs-fast is the same files with two approximations on (tg ~25 against ~14 tok/s sustained)   # the box rule: 1.5 GiB of VRAM free
+env: {NS_DS41_FREE_GIB: "1.5", NS_PREFILL_CHUNK: "16384", NS_DS41_FILL_LENT: "1", NS_EFFORT: "high", NS_THINK_BUDGET: "8192", NS_DS41_PIN_GIB: "34", NS_DS41_ODIRECT: "1", NS_DS41_HOST_LRU: "1", NS_DS41_REPLICA: "/var/mnt/4TBSSD/nextsycl-models/deepseek-v4.1-flash-1017-unsloth-iq2xxs/replica", NS_DS41_REPLICA_SHARE: "30"}   # 2026-12-05 round 2: 16K prompt chunks again (a pass takes back only the lent slots it needs, the lent slots filled from the profile at load)   # 2026-12-05: decode reads O_DIRECT, the pinned tier an LRU, 30% of expert reads from the copy of shards 2-5 on the 4 TB drive (hardac1; no copy there: unused)   # exact; deepseek-v4.1-flash-iq2xxs-fast is the same files with two approximations on (tg ~25 against ~14 tok/s sustained)   # the box rule: 1.5 GiB of VRAM free
 silo:                           # its expert kernels (std.cpp) exist only there
   name: deepseek41
   required: true

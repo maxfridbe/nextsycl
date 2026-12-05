@@ -64,6 +64,9 @@ pub static AHEAD_NEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub static AHEAD_FAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static AHEAD_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static STAGED_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// decode steps, and the file reads (taken read-aheads + the layers' own) at every 32nd step's start
+pub static DEC_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static READ_TRACE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 pub static ENS_STAGE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ENS_SWAP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ENS_COPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -361,6 +364,17 @@ fn hc_fused() -> bool {
 /// Whether the big arena lends its memory to the expert store while no prompt chunk needs it (NS_LEND=0: no)
 fn lend_arena() -> bool {
     std::env::var("NS_LEND").map_or(true, |v| v != "0")
+}
+
+/// A prompt pass takes back only the lent slots and reserve buffers it needs (NS_DS41_TAKE_PART, default 1; 0: all)
+fn take_part() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_TAKE_PART", 1) != 0)
+}
+
+/// The big arena lent to every store by its VRAM bytes (NS_DS41_LEND_SPREAD=0: all of it to the largest store)
+fn lend_spread() -> bool {
+    std::env::var("NS_DS41_LEND_SPREAD").map_or(true, |v| v != "0")
 }
 
 /// Whether a prompt of several chunks on two GPUs runs as a pipeline (NS_PIPELINE=0: in turn)
@@ -964,6 +978,10 @@ struct Store {
     base: usize,
     lend: usize,
     lent: bool,
+    /// the lent slots' byte offset in the big arena, and how many of them (from the first) a prompt pass took back
+    /// (unusable until decode lends them again)
+    lend_at: usize,
+    taken: usize,
     /// the lent slots' chunk of `vram` (the big arena), then the passes' reserve's: xlend more slots after them, in chunk
     /// x_chunk, the first x_on of them in use (allocated from what decode leaves free, given back before a pass that needs it)
     lend_chunk: usize,
@@ -1015,7 +1033,7 @@ impl Store {
         (s / self.per_chunk, (s % self.per_chunk) * self.slot_bytes)
     }
     fn usable(&self, s: usize) -> bool {
-        s < self.base || if s < self.base + self.lend { self.lent } else { s - self.base - self.lend < self.x_on }
+        s < self.base || if s < self.base + self.lend { self.lent && s - self.base >= self.taken } else { s - self.base - self.lend < self.x_on }
     }
     /// The slots' payload addresses on the GPU, a u64 each
     fn slot_addrs(&self) -> Vec<u8> {
@@ -1075,6 +1093,8 @@ pub struct Part {
     kv_reserve: usize,
     x_due: std::sync::atomic::AtomicBool,
     x_first: std::sync::atomic::AtomicBool,
+    /// a pass took lent slots or reserve buffers back: decode's next step lends them again
+    relend: std::sync::atomic::AtomicBool,
     pub expert_slots: usize,
     pub host_slots: usize,
     pub weight_bytes: u64,
@@ -1314,14 +1334,17 @@ impl Part {
         let Some(free) = self.ops.gpu.memory()?.1 else { return Ok(()) };
         let room = (free as usize).saturating_sub(keep_free() + self.kv_reserve + (1 << 30));
         let mut cs: Vec<_> = self.stores.iter().map(|s| s.lock().unwrap()).collect();
-        if cs.iter().any(|c| c.x_on > 0) {
-            return Ok(());
-        }
         let weight: usize = cs.iter().map(|c| c.slot_bytes * c.base).sum::<usize>().max(1);
-        // a store's share of the room, in slots (a later lend: at most the first's count)
+        // a store's share of the room, in slots; a later lend (a pass took back some stores' reserve): each of those its
+        // first count again while the room lasts, the stores still holding theirs left as they are
+        let mut left = room;
         let want: Vec<usize> = cs.iter().map(|c| {
-            let n = (room as u128 * (c.slot_bytes * c.base) as u128 / weight as u128) as usize / c.slot_bytes;
-            if c.xlend > 0 { n.min(c.xlend) } else { n }
+            if c.x_on > 0 {
+                return 0;
+            }
+            let n = if c.xlend > 0 { c.xlend.min(left / c.slot_bytes) } else { (room as u128 * (c.slot_bytes * c.base) as u128 / weight as u128) as usize / c.slot_bytes };
+            left = left.saturating_sub(n * c.slot_bytes);
+            n
         }).collect();
         let mut lent = 0;
         for (c, &n) in cs.iter_mut().zip(&want) {
@@ -1376,7 +1399,11 @@ impl Part {
         Ok(())
     }
 
-    /// The arena a pass of `t` tokens needs: the small one, or the big one (its memory then out of the stores)
+    /// The arena a pass of `t` tokens needs: the small one, or the big one (its memory then out of the stores). With
+    /// NS_DS41_TAKE_PART (default 1) a pass takes back only the lent slots under the part of the big arena it needs (~1 MiB
+    /// a token, the stores' lent regions in the arena's order) and of the passes' reserve only the stores' buffers the free
+    /// memory is short by (largest first): a 3K-token pass with 16K chunks took back ~13 GiB of experts a card, read again
+    /// from the drive by decode
     fn arena_for(&self, t: usize) -> Result<()> {
         let need = t * (arena_bytes() / prefill_chunk()).max(1) + (64 << 20);
         let lent_any = self.stores.iter().any(|s| s.lock().unwrap().lend > 0);
@@ -1385,22 +1412,47 @@ impl Part {
         }
         let hold = self.hold.load(std::sync::atomic::Ordering::Relaxed);
         let lent = self.stores.iter().any(|s| s.lock().unwrap().lent);
+        let taken_any = self.stores.iter().any(|s| { let c = s.lock().unwrap(); c.lent && c.taken > 0 });
         // lent at decode's first step (a prompt pass reads host-tier experts in place, by another kernel than a resident
         // one's: filling the slots during a prompt would change its rounding)
-        if t <= MMVQ_COLS && lent && self.x_due.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if t <= MMVQ_COLS && lent && !taken_any && self.x_due.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.lend_reserve()?;
         }
-        if need > SMALL_ARENA && lent {
+        if need > SMALL_ARENA && (lent || self.stores.iter().any(|s| s.lock().unwrap().x_on > 0)) {
+            let part = take_part();
+            let span = if part { (t << 20) + (256 << 20) } else { self.big.len }.min(self.big.len);
+            // the reserve's buffers to give back: all, or (part) the largest stores' until the pass's other buffers fit
+            let mut xs: Vec<usize> = (0..self.stores.len()).filter(|&i| self.stores[i].lock().unwrap().x_on > 0).collect();
+            if part && !xs.is_empty() {
+                let other = (900usize << 20) + t * (400 << 10) + keep_free();
+                let free = self.ops.gpu.memory()?.1.map_or(0, |f| f as usize);
+                let mut short = other.saturating_sub(free);
+                xs.sort_by_key(|&i| { let c = self.stores[i].lock().unwrap(); std::cmp::Reverse(c.x_on * c.slot_bytes) });
+                xs.retain(|&i| {
+                    if short == 0 {
+                        return false;
+                    }
+                    let c = self.stores[i].lock().unwrap();
+                    short = short.saturating_sub(c.x_on * c.slot_bytes);
+                    true
+                });
+            }
             let after = Some(self.ops.mark()?);
-            for st in &self.stores {
+            for (si, st) in self.stores.iter().enumerate() {
                 let mut c = st.lock().unwrap();
                 let c = &mut *c;
-                if c.lend == 0 && c.x_on == 0 {
+                let sb = c.slot_bytes;
+                // the lent slots under [0, span) of the big arena (all when not taking part)
+                let n_take = if !c.lent || c.lend == 0 { c.taken } else if part { span.saturating_sub(c.lend_at).div_ceil(sb).min(c.lend) } else { c.lend };
+                let mut range: Vec<usize> = if c.lent && n_take > c.taken { (c.base + c.taken..c.base + n_take).collect() } else { Vec::new() };
+                let take_x = xs.contains(&si);
+                if take_x {
+                    range.extend(c.base + c.lend..c.base + c.lend + c.x_on);
+                }
+                if range.is_empty() {
                     continue;
                 }
-                let sb = c.slot_bytes;
-                let hi = c.base + c.lend + c.x_on;
-                for s in c.base..hi {
+                for s in range {
                     let Some(v) = c.vowner[s].take() else { continue };
                     self.tab_zero(c, v)?;
                     c.loc.remove(&v);
@@ -1419,24 +1471,26 @@ impl Part {
                 for t in [c.down_any, c.last_up].into_iter().flatten() {
                     self.ops.await_ticket(t)?;
                 }
-                c.lent = false;
+                c.taken = c.taken.max(n_take);
             }
             self.ops.gpu.sync()?;
+            self.relend.store(true, std::sync::atomic::Ordering::Relaxed);
             // the passes' reserve given back: its slots' buffer freed (the pass allocates beyond its arena)
-            for st in &self.stores {
-                let mut c = st.lock().unwrap();
-                if c.x_on > 0 {
-                    let xc = c.x_chunk;
-                    c.vram[xc] = DevBuf::new(&self.ops.gpu, 256)?;
-                    c.x_on = 0;
-                }
+            for &si in &xs {
+                let mut c = self.stores[si].lock().unwrap();
+                let xc = c.x_chunk;
+                c.vram[xc] = DevBuf::new(&self.ops.gpu, 256)?;
+                c.x_on = 0;
             }
+            self.arena.set(self.big.view(0, span)?);
+        } else if need > SMALL_ARENA {
             self.arena.set(self.big.view(0, self.big.len)?);
-        } else if need <= SMALL_ARENA && !lent && !hold {
+        } else if need <= SMALL_ARENA && !hold && (!lent || self.relend.swap(false, std::sync::atomic::Ordering::Relaxed)) {
             for st in &self.stores {
                 let mut c = st.lock().unwrap();
                 if c.lend > 0 {
                     c.lent = true;
+                    c.taken = 0;
                 }
             }
             self.arena.set(self.small.view(0, self.small.len)?);
@@ -2750,21 +2804,39 @@ impl Part {
             stores.push(Mutex::new(Store { vram, host, slot_bytes, per_chunk, loc, vowner, vused: vec![0; nv], rfree: (in_r.len()..nr).collect(), rowner, rused: vec![0; nr], rmark: None, tick: 0, hits: 0, rread: HashMap::new(),
                                            slotaddr: None, vzero: HashMap::new(), n_expert: g.n_expert as usize,
                                            misses: 0, from_host: 0, from_file: 0, direct: 0, rwrite: HashMap::new(), down_any: None, vfill: HashMap::new(),
-                                           last_up: None, prefetched: HashMap::new(), usage: HashMap::new(), base: nv, lend: 0, lent: false, lend_chunk: 0, xlend: 0, x_chunk: 0, x_on: 0, pf_issued: 0,
+                                           last_up: None, prefetched: HashMap::new(), usage: HashMap::new(), base: nv, lend: 0, lent: false, lend_at: 0, taken: 0, lend_chunk: 0, xlend: 0, x_chunk: 0, x_on: 0, pf_issued: 0,
                                            pf_used: 0, stage: HostBuf::new(gpu, STAGE * slot_bytes)?, stage_tk: vec![None; STAGE], stage_next: 0,
                                            stage_rd: vec![None; STAGE], ahead: HashMap::new(), stage_held: vec![false; STAGE] }));
         }
         log(format!("{}: {:.2} GiB of weights, the experts loaded in {:.1} s", gpu.name, gib(bytes as usize), t0.elapsed().as_secs_f64()));
         let big = DevBuf::new(gpu, arena_bytes())?;
         let small = DevBuf::new(gpu, SMALL_ARENA)?;
-        // the big arena lent to the largest store while no prompt chunk needs it
+        // the big arena lent to the stores while no prompt chunk needs it: shared by their VRAM bytes (NS_DS41_LEND_SPREAD,
+        // default 1), so every layer keeps its share of VRAM experts at any prompt chunk; 0: all of it to the largest store
+        // (at a 16384-token chunk that store's layers then held twice the slots a layer of the others did)
         let mut lent = false;
         if lend_arena() {
-            if let Some(st) = stores.iter().max_by_key(|s| { let c = s.lock().unwrap(); c.slot_bytes * c.vowner.len() }) {
-                let mut c = st.lock().unwrap();
-                let n = big.len / c.slot_bytes;
+            let shares: Vec<(usize, usize, usize)> = if lend_spread() {
+                let sizes: Vec<(usize, usize)> = stores.iter().map(|s| { let c = s.lock().unwrap(); (c.slot_bytes, c.vowner.len()) }).collect();
+                let weight: usize = sizes.iter().map(|(sb, n)| sb * n).sum::<usize>().max(1);
+                let mut off = 0;
+                let mut out = Vec::new();
+                for (i, (sb, nv)) in sizes.into_iter().enumerate() {
+                    let n = ((big.len as u128 * (sb * nv) as u128 / weight as u128) as usize / sb).min(big.len.saturating_sub(off) / sb);
+                    if n > 0 {
+                        out.push((i, off, n));
+                        off = (off + n * sb).next_multiple_of(256);
+                    }
+                }
+                out
+            } else {
+                stores.iter().enumerate().max_by_key(|(_, s)| { let c = s.lock().unwrap(); c.slot_bytes * c.vowner.len() })
+                    .map(|(i, s)| (i, 0, big.len / s.lock().unwrap().slot_bytes)).into_iter().collect()
+            };
+            for (si, at, n) in shares {
+                let mut c = stores[si].lock().unwrap();
                 if n > 0 {
-                    let v = big.view(0, n * c.slot_bytes)?;
+                    let v = big.view(at, n * c.slot_bytes)?;
                     c.vram.push(v);
                     c.lend_chunk = c.vram.len() - 1;
                     let nv = c.vowner.len();
@@ -2772,6 +2844,7 @@ impl Part {
                     c.vused.resize(nv + n, 0);
                     c.base = nv;
                     c.lend = n;
+                    c.lend_at = at;
                     c.lent = true;
                     lent = true;
                     nv_all += n;
@@ -2870,7 +2943,7 @@ impl Part {
         let nfs = prompt_file_slots();
         let pstage = if ring_bytes > 0 && nfs > 0 { Some((Mutex::new(HostBuf::new(gpu, nfs * ring_slot)?), ring_slot, Mutex::new(vec![None; nfs]))) } else { None };
         Ok(Part { ops, arena, big, small, layers, mats, vecs, groups, scratch, q8, biases: Mutex::new(HashMap::new()), oa_tab: Mutex::new(HashMap::new()), pre_reads: Mutex::new(None), vq, cbs, cbf, cbh, vq_pick, stores, store_of, draft,
-                  hold: std::sync::atomic::AtomicBool::new(false), kv_reserve, x_due: std::sync::atomic::AtomicBool::new(lent && lend_extra()), x_first: std::sync::atomic::AtomicBool::new(true), expert_slots: nv_all, host_slots: nr_all, weight_bytes: bytes,
+                  hold: std::sync::atomic::AtomicBool::new(false), kv_reserve, x_due: std::sync::atomic::AtomicBool::new(lent && lend_extra()), x_first: std::sync::atomic::AtomicBool::new(true), relend: std::sync::atomic::AtomicBool::new(false), expert_slots: nv_all, host_slots: nr_all, weight_bytes: bytes,
                   up: Mutex::new((HostBuf::new(gpu, UP_BYTES)?, 0)), back: Mutex::new(HostBuf::new(gpu, BACK_BYTES)?), sel, cand, zeros, ring, ring_free: Mutex::new(None), pstage, devtab, xtags, xv: HashMap::new(), xbuf: None, exact_pass: std::sync::atomic::AtomicBool::new(false),
                   reader: if file_ahead() > 0 { Some(FileReader::new(&m.file.paths, env_usize("NS_DS41_READERS", 16).max(env_usize("NS_DS41_PROMPT_READERS", 32)))?) } else { None } })
     }
@@ -3830,7 +3903,7 @@ impl<'g> Ds41<'g> {
         // a looped core layer's extra pass: its own window of raw keys, its LoRAs
         let raw = if pass == 0 { &st.raw } else { st.loops.get(pass - 1).ok_or("a loop pass without its raw ring")? };
         let lora = |site| lp.and_then(|lp| lp.lora(l, pass, site));
-        let (qr, kv) = p.mm2((l, Role::QA), (l, Role::Kv), x, t)?;
+        let (qr, kv) = self.timed(p, "attention: q_a + kv", || p.mm2((l, Role::QA), (l, Role::Kv), x, t))?;
         if let Some(lr) = lora(crate::looped::Site::QA) {
             self.lora_add(p, lr, (x, 0, d), (&qr, 0, ql), t)?;
         }
@@ -3874,7 +3947,7 @@ impl<'g> Ds41<'g> {
         let qb = p.mat(l, Role::QB)?;
         for r0 in (0..t).step_by(rb) {
             let tr = rb.min(t - r0);
-            p.matmul(qb, tr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), false)?;
+            self.timed(p, "attention: q_b", || p.matmul(qb, tr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), false))?;
             if let Some(lr) = lora(crate::looped::Site::QB) {
                 self.lora_add(p, lr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), tr)?;
             }
@@ -3896,13 +3969,13 @@ impl<'g> Ds41<'g> {
                 }
                 o.quant_sim(&att, tr * nh, hd, 32, 0)?;
             }
-            self.out_a(p, l, &att, &q, &og, &oa, r0, tr)?;
+            self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr))?;
             if let Some(lr) = lora(crate::looped::Site::OA) {
                 // each group's LoRA on its heads' de-rotated output (the plugin's grouped_wo_a_lora_add)
                 self.lora_add(p, lr, (&att, 0, nh * hd), (&oa, r0 * ng * ol, ng * ol), tr)?;
             }
         }
-        let out = p.mm(l, Role::OutB, &oa, t)?;
+        let out = self.timed(p, "attention: o_b", || p.mm(l, Role::OutB, &oa, t))?;
         if let Some(lr) = lora(crate::looped::Site::OB) {
             self.lora_add(p, lr, (&oa, 0, ng * ol), (&out, 0, g.n_embd as usize), t)?;
         }
@@ -4590,6 +4663,14 @@ impl<'g> Ds41<'g> {
     /// The next committed token(s): the pending token with the towers' drafts in one pass, each draft kept exactly when
     /// the token drawn for its position is the draft itself (what is committed is distributed as plain sampling)
     pub fn step(&self, sess: &mut Session, dec: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
+        {
+            // decode's file reads by window of 32 steps (the report's trace)
+            let n = DEC_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n.is_multiple_of(32) {
+                let r = AHEAD_TAKEN.load(std::sync::atomic::Ordering::Relaxed) + STAGED_READS.load(std::sync::atomic::Ordering::Relaxed);
+                READ_TRACE.lock().unwrap().push(r);
+            }
+        }
         let room = sess.max_ctx.saturating_sub(sess.pos + 1);
         let (out, tail) = match dec.next {
             Some(x) if dec.mtp && !dec.drafts.is_empty() && room > 0 => {
