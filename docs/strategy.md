@@ -280,6 +280,13 @@ at 128K (1,030).
   over PCIe.
 - **Hand unused budget to the cards that need it.** The pinned-memory budget was split by layer count. The last card
   is now loaded first, and whatever share it does not use goes to the card before it.
+- **When the drive is a tier, make host RAM one tier, not two** (deepseek41, 2026-12-05). The pinned tier held a fixed
+  set (the expert profile's) and the page cache held whatever the drive last read - often experts already in VRAM or
+  pinned memory. An unseen prompt's hot experts came from the drive again and again (35 file reads a token). The pinned
+  tier as an LRU of VRAM's victims plus O_DIRECT reads: 26 a token, exact tg 8.0 -> 11.2 with the same text. A copy of
+  the shards on a second drive, 30% of the reads, gave +9% tg / +18% pp only once reads skipped the page cache.
+  Count the file reads a token (deterministic) rather than trusting single tg runs: a warming page cache moved the same
+  run from 6.0 to 8.9 tg over five runs.
 - **Then the kernels.** After the placement fixes, decode is GPU-bound. The IQ2_XXS / IQ3_XXS expert products are
   ALU-bound: 310 GB/s on the B70 and 150 GB/s on the B65, about a quarter of the step. Next come the Q8_0 attention
   products (~12 ms a token) and the swap waits (~4.7 ms a token).

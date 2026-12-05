@@ -714,6 +714,14 @@ fn read_expert(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8]) -> Result<()> 
     m.file.read_into(&vq.blob, vq.starts[ex as usize], &mut host[..vq.span]).map_err(e)
 }
 
+/// A prompt pass takes back only the lent slots its arena needs, and the passes' reserve only when the GPU's free memory
+/// is short of its other buffers (NS_DS41_TAKE_PART, default 1; 0: all of them, every pass). A 3K-token pass with 16K
+/// chunks took back ~13.5 GiB of experts a card that decode then read again from the drive
+fn take_part() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_TAKE_PART", 1) != 0)
+}
+
 /// Decode's file reads of an expert's slab in pieces of at most this many bytes, each its own read in flight
 /// (NS_DS41_READ_PIECE_KIB; 0: a slab one read). A drive answers several smaller reads in flight faster than one big one
 /// (one IQ2_XXS expert: three ~3 MB slabs, 3.7 ms buffered)
@@ -993,6 +1001,9 @@ struct Store {
     base: usize,
     lend: usize,
     lent: bool,
+    /// the lent slots a prompt pass took back, from the first (NS_DS41_TAKE_PART: only what the pass's arena needs; they are
+    /// unusable until decode gives them back)
+    taken: usize,
     /// the lent slots' chunk of `vram` (the big arena), then the passes' reserve's: xlend more slots after them, in chunk
     /// x_chunk, the first x_on of them in use (allocated from what decode leaves free, given back before a pass that needs it)
     lend_chunk: usize,
@@ -1044,7 +1055,7 @@ impl Store {
         (s / self.per_chunk, (s % self.per_chunk) * self.slot_bytes)
     }
     fn usable(&self, s: usize) -> bool {
-        s < self.base || if s < self.base + self.lend { self.lent } else { s - self.base - self.lend < self.x_on }
+        s < self.base || if s < self.base + self.lend { self.lent && s - self.base >= self.taken } else { s - self.base - self.lend < self.x_on }
     }
     /// The slots' payload addresses on the GPU, a u64 each
     fn slot_addrs(&self) -> Vec<u8> {
@@ -1428,7 +1439,7 @@ impl Part {
             if c.lend == 0 || !c.lent {
                 continue;
             }
-            let empty: Vec<usize> = (c.base..c.base + c.lend).filter(|&s| c.vowner[s].is_none()).collect();
+            let empty: Vec<usize> = (c.base + c.taken..c.base + c.lend).filter(|&s| c.vowner[s].is_none()).collect();
             if !empty.is_empty() {
                 self.fill_up(c, &empty)?;
             }
@@ -1445,14 +1456,29 @@ impl Part {
         }
         let hold = self.hold.load(std::sync::atomic::Ordering::Relaxed);
         let lent = self.stores.iter().any(|s| s.lock().unwrap().lent);
+        let taken = self.stores.iter().any(|s| s.lock().unwrap().taken > 0);
         // lent at decode's first step (a prompt pass reads host-tier experts in place, by another kernel than a resident
         // one's: filling the slots during a prompt would change its rounding)
         if t <= MMVQ_COLS && lent && self.x_due.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.refill_lent()?;
             self.lend_reserve()?;
         }
-        if need > SMALL_ARENA && lent {
+        // the part of it this pass needs: the lent slots covering `need` bytes of the big arena, the reserve only when the
+        // free memory cannot hold the pass's other buffers (the load's estimate of them); else all, as before
+        let part = take_part();
+        // (a pass measured ~1 MiB of arena a token - 3.25 GiB for 3,249 tokens -, more than `need` counts)
+        let need_part = t * (1 << 20) + (256 << 20);
+        let take_x = !part || {
+            let other = (900usize << 20) + t * (400 << 10);
+            self.ops.gpu.memory()?.1.is_none_or(|f| (f as usize) < other + keep_free())
+        };
+        let short = |c: &Store| -> bool {
+            let n = if part { need_part.div_ceil(c.slot_bytes).min(c.lend) } else { c.lend };
+            c.lend > 0 && c.lent && c.taken < n || take_x && c.x_on > 0
+        };
+        if need > SMALL_ARENA && self.stores.iter().any(|st| short(&st.lock().unwrap())) {
             let after = Some(self.ops.mark()?);
+            let mut arena_slots = None;
             for st in &self.stores {
                 let mut c = st.lock().unwrap();
                 let c = &mut *c;
@@ -1460,8 +1486,17 @@ impl Part {
                     continue;
                 }
                 let sb = c.slot_bytes;
-                let hi = c.base + c.lend + c.x_on;
-                for s in c.base..hi {
+                let n_take = if part { need_part.div_ceil(sb).min(c.lend) } else { c.lend };
+                if c.lend > 0 {
+                    arena_slots = Some(n_take * sb);
+                }
+                // the lent slots [taken, n_take) (all of them when not lent: nothing of them is in use), then the reserve's
+                let lo = if c.lent { c.base + c.taken } else { c.base + c.lend };
+                let mut range: Vec<usize> = (lo..c.base + n_take.max(c.taken)).collect();
+                if take_x {
+                    range.extend(c.base + c.lend..c.base + c.lend + c.x_on);
+                }
+                for s in range {
                     let Some(v) = c.vowner[s].take() else { continue };
                     self.tab_zero(c, v)?;
                     c.loc.remove(&v);
@@ -1484,24 +1519,36 @@ impl Part {
                 for t in [c.down_any, c.last_up].into_iter().flatten() {
                     self.ops.await_ticket(t)?;
                 }
-                c.lent = false;
+                if part && c.lend > 0 {
+                    c.taken = n_take.max(c.taken);
+                } else {
+                    c.lent = false;
+                }
             }
             self.ops.gpu.sync()?;
             // the passes' reserve given back: its slots' buffer freed (the pass allocates beyond its arena)
-            for st in &self.stores {
-                let mut c = st.lock().unwrap();
-                if c.x_on > 0 {
-                    let xc = c.x_chunk;
-                    c.vram[xc] = DevBuf::new(&self.ops.gpu, 256)?;
-                    c.x_on = 0;
+            if take_x {
+                for st in &self.stores {
+                    let mut c = st.lock().unwrap();
+                    if c.x_on > 0 {
+                        let xc = c.x_chunk;
+                        c.vram[xc] = DevBuf::new(&self.ops.gpu, 256)?;
+                        c.x_on = 0;
+                    }
                 }
             }
-            self.arena.set(self.big.view(0, self.big.len)?);
-        } else if need <= SMALL_ARENA && !lent && !hold {
+            let len = if part { arena_slots.unwrap_or(self.big.len).min(self.big.len) } else { self.big.len };
+            self.arena.set(self.big.view(0, len)?);
+        } else if need > SMALL_ARENA && part && (lent || taken) {
+            // the slots this pass needs were taken back by a pass before it: the arena over them
+            let len = self.stores.iter().map(|st| { let c = st.lock().unwrap(); c.taken * c.slot_bytes }).max().unwrap_or(self.big.len);
+            self.arena.set(self.big.view(0, if len == 0 { self.big.len } else { len.min(self.big.len) })?);
+        } else if need <= SMALL_ARENA && (!lent || taken) && !hold {
             for st in &self.stores {
                 let mut c = st.lock().unwrap();
                 if c.lend > 0 {
                     c.lent = true;
+                    c.taken = 0;
                 }
             }
             self.arena.set(self.small.view(0, self.small.len)?);
@@ -2816,7 +2863,7 @@ impl Part {
             stores.push(Mutex::new(Store { vram, host, slot_bytes, per_chunk, loc, vowner, vused: vec![0; nv], rfree: (in_r.len()..nr).collect(), rowner, rused: vec![0; nr], rmark: None, tick: 0, hits: 0, rread: HashMap::new(),
                                            slotaddr: None, vzero: HashMap::new(), n_expert: g.n_expert as usize,
                                            misses: 0, from_host: 0, from_file: 0, direct: 0, rwrite: HashMap::new(), down_any: None, vfill: HashMap::new(),
-                                           last_up: None, prefetched: HashMap::new(), usage: HashMap::new(), base: nv, lend: 0, lent: false, lend_chunk: 0, xlend: 0, x_chunk: 0, x_on: 0, pf_issued: 0,
+                                           last_up: None, prefetched: HashMap::new(), usage: HashMap::new(), base: nv, lend: 0, lent: false, taken: 0, lend_chunk: 0, xlend: 0, x_chunk: 0, x_on: 0, pf_issued: 0,
                                            pf_used: 0, stage: HostBuf::new(gpu, STAGE * slot_bytes)?, stage_tk: vec![None; STAGE], stage_next: 0,
                                            stage_rd: vec![None; STAGE], ahead: HashMap::new(), stage_held: vec![false; STAGE] }));
         }

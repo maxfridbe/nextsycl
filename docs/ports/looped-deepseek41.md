@@ -57,6 +57,34 @@ x = layers 36..39 with the coda LoRAs (36, 37)
 - Card `deepseek-v4.1-flash-iq2xxs-looped` (T = 3, omega 0.3, prev; 32K context; prompt chunks of 4,096 because a pass
   keeps whole copies of a chunk's streams), not registered.
 
-## Checks and speed
+## Sanity (2026-12-05, B70 + B65, IQ2_XXS, greedy; `ds41s-work/p5.sh`, `p9.sh`)
 
-See "Sanity" below (filled from the run).
+| run | prompt | pp | tg | text |
+|---|---|---:|---:|---|
+| stock (no `NS_DS41_LOOP`) | story, 20 tokens | - | 15.36 | md5 39e9241a |
+| `NS_DS41_LOOP=1` (+ the adapter's folder) | story | - | 15.27 | **md5 39e9241a: the stock text** |
+| T = 3, LoopCD 0.3 prev | story | - | 10.16 | a coherent story, another opening ("Elias was the keeper of the Saltrock Light, ...") |
+| T = 2, omega 0 | story | - | - | coherent ("Elias was the keeper of the Salt Rock Light, ...") |
+| stock, this round's decode settings, chunks of 4,096 | the 3,249-token document ("say in one sentence what it is about") | 240.4 | 14.00 | a right one-sentence summary |
+| T = 3 + LoopCD 0.3 | the same | 145.0 | 10.35 | a right one-sentence summary (worded differently) |
+| T = 3 + LoopCD 0.3 | the document twice (6,494 tokens: two chunks, the two-card pipeline) | 146.0 | 9.32 | a right one-sentence summary |
+
+- **T = 1 is the stock model bit for bit**: `settings()` returns nothing for T = 1, so not one step of the pass differs (the
+  same text, md5 above).
+- **Cost**: T = 3 runs 64 layers a token instead of 40 and routes the core's experts three times (decode VRAM hits 58K -> 99K
+  over 256 tokens), so pp -40% and tg -26% on the 3K document, tg -34% on the short story. On this streamed model the extra
+  passes' experts mostly hit VRAM (their layers were just read), which is why tg drops less than the layer count rises.
+- **Not checked**: no CPU reference of the plugin's math was run (the Qwen3.8 port's `reference/looped-qwen38` has no
+  DeepSeek counterpart yet), so T >= 2 is checked only by coherent text and by construction; no evaluation of whether it
+  solves more or thinks less on the 2-bit quant (the authors' gains are on the MXFP4 / full-precision model). Verify
+  passes (the DSpark drafter, off by default) were not run with the loop; the LoRA products sum each output in one order
+  whatever the rows, as the Qwen3.8 port's `_gemv` does.
+- One difference from the plugin: `wo_a`'s LoRA reads the attention output after the engine's fp8 activation simulation
+  (the plugin's input is the unquantized bf16), a small change to the LoRA's input only.
+
+## How to turn it on
+
+The card `deepseek-v4.1-flash-iq2xxs-looped` (not registered) sets `NS_DS41_LOOP=3`, `NS_DS41_LOOP_DIR={loop_json}`,
+`NS_DS41_LOOP_OMEGA=0.3`, `NS_DS41_LOOP_CD_REF=prev` and prompt chunks of 4,096 on the exact IQ2_XXS files. By hand:
+`NS_DS41_LOOP=3 NS_DS41_LOOP_DIR=/var/mnt/4TBSSD/nextsycl-models/looped-deepseek-v4.1-flash NS_DS41_LOOP_OMEGA=0.3
+nextsycl llm generate <IQ2_XXS shard 1> ...`. `NS_DS41_LOOP=2` with omega 0 is the README's lower-latency recipe.

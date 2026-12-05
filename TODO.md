@@ -127,11 +127,14 @@ stated on the post. Not started.
     as on deepseek41, after training one. Not worth it.
   - `outerreaches/inkling-2-mini-looped-fok-sidecars` (MIT): not recurrent depth - small GGUF "skill cartridges" and a coda adapter
     for Inkling-2-Mini (already a looped model); a different idea, unread.
-- [ ] Bound the prize first: deepseek41 with layers 24-35 run twice, no adapter (timing and expert misses only); guess tg -25..40%
-- [ ] Read the plugin + sushi code: the LoRA targets, how the entry meets V4's 4-stream hyper-connection, what the per-pass KV covers
-      (sliding window vs compressed attention / indexer)
-- [ ] `NS_DS41_LOOP*` on the deepseek41 engine, as `NS_Q35_LOOP` on qwen35: T = 1 byte for byte, T = 2/3 against the plugin's math
-      on the CPU, verify = one-row decode, the prompt cache carries the passes; LoopCD as an option
+- [x] Read the plugin's code (repo `vllm_loop/`: math_ops.py, plugin.py, DESIGN.md): the LoRA targets (wq_a, wkv, wq_b, wo_a by
+      group, wo_b, shared w1 / w3 / w2), the entry per hc stream with the anchor's carried mix, per-pass 128-key windows only
+      (layers 21-39 read layer 20's compressed keys), the indexer re-run at 24 / 28 / 32 (2026-12-05)
+- [x] `NS_DS41_LOOP*` on the deepseek41 engine (2026-12-05, docs/ports/looped-deepseek41.md): T = 1 the stock text (md5), T = 2 / 3
+      coherent; the prompt cache carries the passes' rings; LoopCD as an option; card `deepseek-v4.1-flash-iq2xxs-looped`
+      (T = 3 + LoopCD 0.3, not registered); the adapter (root, v41-000060) in /var/mnt/4TBSSD/nextsycl-models/looped-deepseek-v4.1-flash
+  - cost on the 3K document: pp 240 -> 145, tg 14.0 -> 10.35
+- [ ] T = 2 / 3 against the plugin's math on the CPU (a reference as reference/looped-qwen38's); verify rows with the drafter
 - [ ] Our cards are IQ2_XXS / IQ1_M / Q2_K_XL (it was trained on MXFP4): expect to need LoopCD; Q3_K_XL is closest but tg ~4.4
 - [ ] Eval sampled as they did (temperature 1.0, 32K): 9-problem subset first (~5.5 h both arms), 33 problems ~20 h of both cards
 
@@ -240,6 +243,9 @@ lighthouse keeper on a drifting space station. Do not stop early."), unique-word
         pp ~450-475 tok/s from 10K to 140K; tg 7-9 exact / 11-13 `-fast` in the first few hundred tokens at every depth (the
         drive's reads, not attention); 256K / 1M not run (tg under 15)
   - [x] an LRU pinned host tier (`NS_DS41_HOST_LRU`): tg 12.2 against 12.9 tok/s, no gain, opt-in
+  - [x] speed round 2026-12-05 (docs/ports/deepseek41-unsloth.md "Speed round"): the pinned tier an LRU + O_DIRECT decode reads
+        + 30% of reads from the 4 TB replica, the lent slots kept over prompt passes: exact g3k pp 183 -> 221, tg 8.0 -> 12.3;
+        code tg 8.7 -> 12.3; fast tg 18.3 -> 21.1, pp 256 -> 324 (same exact text)
   - [ ] tg after a prompt: the cache is cold to the text (tg ~11-13 `-fast` for the first ~1K tokens, ~23 sustained) - warm the
         tiers from the prompt's own routing (the prompt passes already read those experts from the file)
   - [ ] one MoE pass over a GROUP of chunks per layer (attention chunk by chunk, then all the group's tokens through the experts:
