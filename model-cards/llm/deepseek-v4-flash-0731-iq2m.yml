@@ -1,0 +1,38 @@
+# DeepSeek-V4-Flash-0731 284B UD-IQ2_M · 128K context (both GPUs and pinned memory)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: deepseek-v4-flash-0731-iq2m
+kind: llm
+arch: deepseek4.0731
+license: mit
+commercial: true
+license_note: 'DeepSeek-V4-Flash-0731 (DeepSeek, MIT); unsloth''s GGUF inherits it.'
+title: DeepSeek-V4-Flash-0731 284B UD-IQ2_M · 128K context (both GPUs and pinned memory)
+summary: 'SUMMARY128'
+about: unsloth's dynamic 2-bit quant of DeepSeek-V4-Flash-0731, DeepSeek's official V4-Flash release (84.7 GiB; 13B active, 256 experts; the preview's architecture with new weights and stronger agentic skills); the experts beyond VRAM in pinned host memory. Its prompt's efforts are 0731's (high the preview's maximum, max a stronger one). No draft here (deepseek-v4-flash-0731-iq2m-dspark adds the DSpark drafter)
+gpus: all
+streams: true                   # experts beyond VRAM and pinned memory read from the file while it serves: keep it on the fastest drive
+vram_gib: 30.0
+ctx: '131072'
+tools: false
+tasks: false
+env: {}
+files:
+  model:
+    key: deepseek-v4-flash-0731-ud-iq2m-1
+    url: https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF/resolve/fbbb5b93fb787c21338159b0af3318bb3f4d9768/UD-IQ2_M/DeepSeek-V4-Flash-0731-UD-IQ2_M-00001-of-00003.gguf
+    size: 5257664
+    sha256: 057a3aacf912e079f22d07b94bc3b4ef46c6632476bc0bd1761347eb08edb2aa
+    path: deepseek-v4-flash-0731/UD-IQ2_M/DeepSeek-V4-Flash-0731-UD-IQ2_M-00001-of-00003.gguf
+  shard-2:
+    key: deepseek-v4-flash-0731-ud-iq2m-2
+    url: https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF/resolve/fbbb5b93fb787c21338159b0af3318bb3f4d9768/UD-IQ2_M/DeepSeek-V4-Flash-0731-UD-IQ2_M-00002-of-00003.gguf
+    size: 49956780160
+    sha256: 700405274473b58fa26be4f14e4a194c2e7554fa3a052f62a0c50c568e89fc1f
+    path: deepseek-v4-flash-0731/UD-IQ2_M/DeepSeek-V4-Flash-0731-UD-IQ2_M-00002-of-00003.gguf
+  shard-3:
+    key: deepseek-v4-flash-0731-ud-iq2m-3
+    url: https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF/resolve/fbbb5b93fb787c21338159b0af3318bb3f4d9768/UD-IQ2_M/DeepSeek-V4-Flash-0731-UD-IQ2_M-00003-of-00003.gguf
+    size: 40964890464
+    sha256: a69102ddfaf4a84426e11fdb66716654f4260dc3a1de3ade9fd50e006b8691d3
+    path: deepseek-v4-flash-0731/UD-IQ2_M/DeepSeek-V4-Flash-0731-UD-IQ2_M-00003-of-00003.gguf
+guide: guides/chat.md
