@@ -228,15 +228,30 @@ fn load_experts(f: &Gguf, gpu: &Arc<Gpu>, name: &str, n_expert: usize, bytes: &m
 
 // ---- conversations
 
-/// One QSA layer's cache: K and V [kv head][cell][256] half, and the pooled keys [pool][128] half
+/// One QSA layer's cache: K and V [kv head][cell][256] half, and the pooled keys [pool][128] half. In one tier (k / v the
+/// whole cache, VRAM or pinned host) or two (cells [0, ndev) in `dev`, VRAM; the rest in k / v, pinned host)
 struct Cache {
     /// pinned host memory the two views read in place (None: the views are device buffers of their own)
     _host: Option<HostBuf>,
     k: DevBuf,
     v: DevBuf,
+    /// the VRAM tier (two tiers: cells [0, ndev) here, [ndev, cap) in k / v)
+    dev: Option<(DevBuf, DevBuf)>,
+    ndev: usize,
+    cap: usize,
     pooled: DevBuf,
     /// the raw indexer keys of the incomplete pool's cells, [4][128] float32 (a cell at position p in row p % 4)
     ring: DevBuf,
+}
+
+impl Cache {
+    /// The tiers: (K, V, first cell, cells)
+    fn tiers(&self) -> Vec<(&DevBuf, &DevBuf, usize, usize)> {
+        match &self.dev {
+            Some((kd, vd)) => vec![(kd, vd, 0, self.ndev), (&self.k, &self.v, self.ndev, self.cap - self.ndev)],
+            None => vec![(&self.k, &self.v, 0, self.cap)],
+        }
+    }
 }
 
 struct GdnState {
@@ -377,6 +392,15 @@ pub struct Qwen4<'g> {
     idx_round: bool,
     /// NS_Q4_PROFILE=1: each part of a pass timed with a sync around it (slower; the totals in the report lines), by [`PARTS`]
     profile: Option<Mutex<[(f64, u64); PARTS.len()]>>,
+    /// the silo's split attention for passes of at most 8 rows: the cells of a part (NS_Q4_SATTN_PART, default 64; 0 = the
+    /// plain kernel), when the silo has it
+    split_part: usize,
+    /// the silo's decode experts (the router's ids stay on the card: no read-back a layer; NS_Q4_SILO_EXPERTS=0 off)
+    silo_experts: bool,
+    /// a host-resident cache's first cells in VRAM (two tiers; needs the silo's attention; NS_Q4_KV_TIERS=0 off)
+    tiers: bool,
+    /// the last session's cells in VRAM / in pinned host memory (the report line)
+    last_tiers: Mutex<(usize, usize)>,
 }
 
 /// The parts of a pass the profile times
@@ -513,6 +537,18 @@ impl<'g> Qwen4<'g> {
         let kv_mode = env_str("NS_Q4_KV").unwrap_or_else(|| "auto".to_string());
         let exact = env_str("NS_Q4_EXACT").is_some_and(|v| v != "0");
         let idx_round = env_str("NS_Q4_IDX_ROUND").is_none_or(|v| v != "0");
+        // SAFETY: plain query.
+        let split_ok = k.silo.as_ref().is_some_and(|s| unsafe { (s.sattn_split_supported)(g.head_dim as i64, g.n_head as i64, g.n_head_kv as i64) } != 0);
+        let split_part = if split_ok { env_f64("NS_Q4_SATTN_PART").map_or(64, |v| v as usize) } else { 0 };
+        let split_part = if split_part > 0 { split_part.max(4) } else { 0 };
+        // SAFETY: plain queries.
+        let silo_experts = env_str("NS_Q4_SILO_EXPERTS").is_none_or(|v| v != "0")
+            && k.silo.as_ref().is_some_and(|s| layers.iter().all(|l| [&l.moe.gate, &l.moe.up, &l.moe.down].iter().all(|x| unsafe { (s.experts_supported)(x.ty.code() as i32, x.cols as i64) } != 0)));
+        log(format!("silo: {}{}", if silo_experts { "decode experts on the card's ids; " } else { "" }, match (&k.silo, split_part) {
+            (None, _) => "none (the engine's own kernels)".to_string(),
+            (Some(_), 0) => "loaded; split attention off".to_string(),
+            (Some(_), p) => format!("loaded; decode attention split in parts of {p} cells"),
+        }));
         if exact {
             log("NS_Q4_EXACT: every product in float32 (the parity path; slow)".to_string());
         }
@@ -544,6 +580,10 @@ impl<'g> Qwen4<'g> {
             exact,
             idx_round,
             profile: env_str("NS_Q4_PROFILE").filter(|v| v != "0").map(|_| Mutex::new([(0.0, 0); PARTS.len()])),
+            split_part,
+            silo_experts,
+            tiers: k.silo.is_some() && env_str("NS_Q4_KV_TIERS").is_none_or(|v| v != "0"),
+            last_tiers: Mutex::new((0, 0)),
         })
     }
 
@@ -596,7 +636,8 @@ impl<'g> Qwen4<'g> {
             .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<usize>().ok()))
             .unwrap_or(0)
             * 1024;
-        vec![format!("[arena: {:.2} GiB, its most used {:.2} GiB, {} requests past it; committed {:.2} GiB of VRAM; planned for {} cells; VRAM free now {free} GiB; process RSS {:.1} GiB; host MemAvailable {:.1} GiB]",
+        let (td, th) = *self.last_tiers.lock().unwrap();
+        vec![format!("[arena: {:.2} GiB, its most used {:.2} GiB, {} requests past it; committed {:.2} GiB of VRAM; planned for {} cells; the last session's K / V: {td} cells in VRAM, {th} in pinned host memory; VRAM free now {free} GiB; process RSS {:.1} GiB; host MemAvailable {:.1} GiB]",
                      gib(self.arena.len()), gib(self.arena.peak.load(Relaxed)), self.arena.spills.load(Relaxed), gib(self.committed.load(Relaxed)), self.ctx_wanted, gib(rss), gib(mem_available()))]
         .into_iter()
         .chain(self.profile.as_ref().map(|p| {
@@ -627,10 +668,24 @@ impl<'g> Qwen4<'g> {
             "host" => true,
             _ => !fits(fixed + kv),
         };
+        // a host-resident cache keeps its first cells in VRAM where they fit (the silo reads the two tiers): what the card
+        // has beside the states, the spare and NS_Q4_KV_RESERVE_GIB (default 1: another session), whole pools, 4096 cells at least
+        let per_cell = kv_bytes(g, 1);
+        // (NS_Q4_KV_DEV_CELLS=N: at most N cells in VRAM - a check of the two tiers on a short prompt, with NS_Q4_KV=host too)
+        let most = env_f64("NS_Q4_KV_DEV_CELLS").map_or(usize::MAX, |v| v as usize);
+        let ndev = if on_host && self.tiers && (self.kv_mode != "host" || most < usize::MAX) {
+            let reserve = (env_f64("NS_Q4_KV_RESERVE_GIB").unwrap_or(1.0).max(0.0) * GIB as f64) as usize;
+            let room = (total as usize).saturating_sub(committed + fixed + self.spare + reserve).min(free.map_or(usize::MAX, |x| (x as usize).saturating_sub(fixed + self.spare + reserve)));
+            let n = (room / per_cell).min(cap).min(most) / g.kpool * g.kpool;
+            if n >= 4096.min(most) && n < cap { n } else { 0 }
+        } else {
+            0
+        };
+        let host_kv = kv_bytes(g, cap - ndev);
         if on_host {
             let avail = mem_available();
-            if kv + (8 << 30) > avail {
-                return Err(nextsycl_core::Error::no_room(format!("a session of {cap} cells needs {:.2} GiB of pinned host memory for its K / V rows; {:.2} GiB are available (8 GiB kept)", gib(kv), gib(avail))));
+            if host_kv + (8 << 30) > avail {
+                return Err(nextsycl_core::Error::no_room(format!("a session of {cap} cells needs {:.2} GiB of pinned host memory for its K / V rows; {:.2} GiB are available (8 GiB kept)", gib(host_kv), gib(avail))));
             }
         } else if !fits(fixed + kv) {
             return Err(nextsycl_core::Error::no_room(format!("a session of {cap} cells needs {:.2} GiB of VRAM for its K / V rows beside the {:.2} GiB of states; the card has {:.2} GiB left (NS_Q4_KV=host)",
@@ -643,7 +698,8 @@ impl<'g> Qwen4<'g> {
         };
         let mut gdn = Vec::new();
         let mut qsa = Vec::new();
-        let per_kv = cap * g.n_head_kv * g.head_dim * 2;
+        let cell_bytes = g.n_head_kv * g.head_dim * 2;
+        let per_kv = (cap - ndev) * cell_bytes;
         for l in 0..g.n_layer {
             if g.is_gdn(l) {
                 gdn.push(GdnState { s: zeros(g.gdn_v * g.gdn_d * g.gdn_d * 4)?, conv: zeros((g.gdn_conv - 1) * g.conv_dim() * 4)? });
@@ -656,12 +712,14 @@ impl<'g> Qwen4<'g> {
                 } else {
                     (None, DevBuf::new(&self.gpu, per_kv)?, DevBuf::new(&self.gpu, per_kv)?)
                 };
-                qsa.push(Cache { _host: host, k, v, pooled: DevBuf::new(&self.gpu, (cap / g.kpool + 2) * g.idx_dim * 2)?, ring: zeros(g.kpool * g.idx_dim * 4)? });
+                let dev = if ndev > 0 { Some((DevBuf::new(&self.gpu, ndev * cell_bytes)?, DevBuf::new(&self.gpu, ndev * cell_bytes)?)) } else { None };
+                qsa.push(Cache { _host: host, k, v, dev, ndev, cap, pooled: DevBuf::new(&self.gpu, (cap / g.kpool + 2) * g.idx_dim * 2)?, ring: zeros(g.kpool * g.idx_dim * 4)? });
             }
         }
         let ple_hist = zeros((g.ple_conv - 1) * g.ple_ngram * g.hc * g.n_embd * 4)?;
         self.gpu.sync()?;
-        let dev_bytes = fixed + if on_host { 0 } else { kv };
+        let dev_bytes = fixed + if on_host { kv_bytes(g, ndev) } else { kv };
+        *self.last_tiers.lock().unwrap() = if on_host { (ndev, cap - ndev) } else { (cap, 0) };
         self.committed.fetch_add(dev_bytes, Relaxed);
         Ok(Session { pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone() })
     }
@@ -682,13 +740,20 @@ impl<'g> Qwen4<'g> {
         Ok(())
     }
 
-    /// The rows [0, n) of each kv head of a cache of `cap` cells of `row` bytes a row
-    fn copy_heads(&self, dst: &DevBuf, dcap: usize, src: &DevBuf, scap: usize, n: usize, row: usize) -> Result<()> {
-        if n == 0 {
-            return Ok(());
-        }
-        for h in 0..self.g.n_head_kv {
-            dst.copy_within(h * dcap * row, src, h * scap * row, n * row)?;
+    /// The cells [0, n) of each kv head (K: `v` false, V: true) from one cache to another, tier by tier
+    fn copy_heads(&self, dst: &Cache, src: &Cache, n: usize, v: bool) -> Result<()> {
+        let row = self.g.head_dim * 2;
+        for (dk, dv, d0, dl) in dst.tiers() {
+            for (sk, sv, s0, sl) in src.tiers() {
+                let (a, b) = (d0.max(s0), (d0 + dl).min(s0 + sl).min(n));
+                if a >= b {
+                    continue;
+                }
+                let (db, sb) = if v { (dv, sv) } else { (dk, sk) };
+                for h in 0..self.g.n_head_kv {
+                    db.copy_within((h * dl + a - d0) * row, sb, (h * sl + a - s0) * row, (b - a) * row)?;
+                }
+            }
         }
         Ok(())
     }
@@ -697,15 +762,14 @@ impl<'g> Qwen4<'g> {
         if src.pos > dst.cap {
             return Err(e(format!("a session of {} tokens into one of {}", src.pos, dst.cap)));
         }
-        let row = self.g.head_dim * 2;
         for (d, s) in dst.gdn.iter().zip(&src.gdn) {
             d.s.copy_within(0, &s.s, 0, s.s.len)?;
             d.conv.copy_within(0, &s.conv, 0, s.conv.len)?;
         }
         let pools = src.pos / self.g.kpool;
         for (d, s) in dst.qsa.iter().zip(&src.qsa) {
-            self.copy_heads(&d.k, dst.cap, &s.k, src.cap, src.pos, row)?;
-            self.copy_heads(&d.v, dst.cap, &s.v, src.cap, src.pos, row)?;
+            self.copy_heads(d, s, src.pos, false)?;
+            self.copy_heads(d, s, src.pos, true)?;
             if pools > 0 {
                 d.pooled.copy_within(0, &s.pooled, 0, pools * self.g.idx_dim * 2)?;
             }
@@ -945,7 +1009,7 @@ impl<'g> Qwen4<'g> {
 
     /// A QSA layer on h [t, n] at positions p0..: its output [t, n]
     #[allow(clippy::too_many_arguments)]
-    fn qsa_layer(&self, a: &Qsa, c: &Cache, cap: usize, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap) -> Result<DevBuf> {
+    fn qsa_layer(&self, a: &Qsa, c: &Cache, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap) -> Result<DevBuf> {
         let g = &self.g;
         let (hq, hkv, d, n) = (g.n_head, g.n_head_kv, g.head_dim, g.n_embd);
         let (id, ih) = (g.idx_dim, g.idx_heads);
@@ -966,8 +1030,23 @@ impl<'g> Qwen4<'g> {
         unsafe {
             ffi::check((self.k.qk_norm_rope)(raw, qf.fp(), (hq * d * 2) as i64, (2 * d) as i64, qn.fp(), (hq * d) as i64, t as i64, hq as i64, d as i64, a.qn.fp(), eps, n_rot, theta, p0 as i64), "q norm rope")?;
             ffi::check((self.k.qk_norm_rope)(raw, kr.fp(), (hkv * d) as i64, d as i64, kn.fp(), (hkv * d) as i64, t as i64, hkv as i64, d as i64, a.kn.fp(), eps, n_rot, theta, p0 as i64), "k norm rope")?;
-            ffi::check((self.k.kv_store)(raw, kn.fp(), (hkv * d) as i64, vr.fp(), (hkv * d) as i64, t as i64, hkv as i64, d as i64, cap as i64, p0 as i64, c.k.ptr(), c.v.ptr()), "kv_store")?;
+            for (tk, tv, first, len) in c.tiers() {
+                let (a, b) = (p0.max(first), (p0 + t).min(first + len));
+                if a < b {
+                    let r = a - p0;
+                    ffi::check((self.k.kv_store)(raw, kn.fp().add(r * hkv * d), (hkv * d) as i64, vr.fp().add(r * hkv * d), (hkv * d) as i64, (b - a) as i64, hkv as i64, d as i64, len as i64,
+                                                 (a - first) as i64, tk.ptr(), tv.ptr()), "kv_store")?;
+                }
+            }
         }
+        // the tiers as the attention kernels take them: (VRAM K, V, cells), (host K, V, cells)
+        let tiers = c.tiers();
+        let (kd, vd, ndev, kh, vh, hcap) = if tiers.len() == 2 {
+            (tiers[0].0.ptr().cast_const(), tiers[0].1.ptr().cast_const(), tiers[0].3, tiers[1].0.ptr().cast_const(), tiers[1].1.ptr().cast_const(), tiers[1].3)
+        } else {
+            (tiers[0].0.ptr().cast_const(), tiers[0].1.ptr().cast_const(), tiers[0].3, std::ptr::null(), std::ptr::null(), 0)
+        };
+        let tiered = tiers.len() == 2;
         tap(&format!("Qcur-{l}"), &qn)?;
         // (llama.cpp's last write of "Kcur" is the raw projection: its graph runs the rotated copy into the cache first)
         tap(&format!("Kcur-{l}"), &kr)?;
@@ -1006,7 +1085,11 @@ impl<'g> Qwen4<'g> {
         if top == 0 {
             // SAFETY: the tail cells only (no selection).
             unsafe {
-                ffi::check((self.k.sattn)(raw, qn.fp(), (hq * d) as i64, c.k.ptr(), c.v.ptr(), std::ptr::null(), 0, t as i64, hq as i64, hkv as i64, d as i64, cap as i64, p0 as i64, att.fp()), "sattn")?;
+                if let (true, Some(sf)) = (tiered, self.k.silo.as_ref()) {
+                    ffi::check((sf.sattn_tiered)(raw, qn.fp(), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, std::ptr::null(), 0, t as i64, hq as i64, hkv as i64, d as i64, p0 as i64, att.fp()), "sattn_tiered")?;
+                } else {
+                    ffi::check((self.k.sattn)(raw, qn.fp(), (hq * d) as i64, kd, vd, std::ptr::null(), 0, t as i64, hq as i64, hkv as i64, d as i64, ndev as i64, p0 as i64, att.fp()), "sattn")?;
+                }
             }
         } else {
             // the scores of a group of rows at a time (a row is `pools` floats: 1 MB at 262,144 pools)
@@ -1022,8 +1105,23 @@ impl<'g> Qwen4<'g> {
                 unsafe {
                     ffi::check((self.k.idx_score)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, ih as i64, id as i64, scale), "idx_score")?;
                     ffi::check((self.k.topk)(raw, score.fp(), sel.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64), "topk")?;
-                    ffi::check((self.k.sattn)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, c.k.ptr(), c.v.ptr(), sel.ptr().cast::<i32>().cast_const(), top as i64, gr as i64, hq as i64, hkv as i64, d as i64, cap as i64,
-                                              (p0 + r0) as i64, att.fp().add(r0 * hq * d)), "sattn")?;
+                    let selp = sel.ptr().cast::<i32>().cast_const();
+                    match (self.k.silo.as_ref(), self.split_part > 0 && gr <= 8) {
+                        (Some(sf), true) => {
+                            let part = self.split_part as i64;
+                            let scratch = ar.bytes((sf.sattn_split_scratch)(gr as i64, hkv as i64, top as i64, part))?;
+                            ffi::check((sf.sattn_split)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
+                                                        (p0 + r0) as i64, att.fp().add(r0 * hq * d), scratch.ptr(), part), "sattn_split")?;
+                        }
+                        (Some(sf), false) if tiered => {
+                            ffi::check((sf.sattn_tiered)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
+                                                         (p0 + r0) as i64, att.fp().add(r0 * hq * d)), "sattn_tiered")?;
+                        }
+                        _ => {
+                            ffi::check((self.k.sattn)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64, ndev as i64, (p0 + r0) as i64,
+                                                      att.fp().add(r0 * hq * d)), "sattn")?;
+                        }
+                    }
                 }
                 ar.rewind(m2);
                 r0 += gr;
@@ -1061,12 +1159,40 @@ impl<'g> Qwen4<'g> {
         // SAFETY: logits t * E floats, ids / wts t * K.
         ffi::check(unsafe { (self.k.route)(raw, logits.fp(), ids.ptr().cast::<i32>(), wts.fp(), t as i64, ne as i64, nu as i64) }, "route")?;
         // the routed experts' sum into `out`
-        let mut idb = vec![0u8; t * nu * 4];
-        ids.read(0, &mut idb)?;
-        let idv: Vec<usize> = idb.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize).collect();
+        // SAFETY: plain size query.
+        let col = unsafe { (self.k.q8_1_bytes)(ff as i64, 1) };
+        let on_card = t == 1 && self.mmvq_experts && !self.exact && self.silo_experts && col.is_multiple_of(36);
+        let idv: Vec<usize> = if on_card {
+            Vec::new()
+        } else {
+            let mut idb = vec![0u8; t * nu * 4];
+            ids.read(0, &mut idb)?;
+            idb.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize).collect()
+        };
         self.lap(5, &mut t0)?;
         out.fill(0)?;
-        if t == 1 && self.mmvq_experts && !self.exact {
+        if let (true, Some(sf)) = (on_card, self.k.silo.as_ref()) {
+            // the silo: one launch a matrix kind for the 8 experts, their matrices found by the ids on the card
+            let mm = ar.mark();
+            let xq = self.quantize(h.fp(), 1, n)?;
+            let yg = ar.f32(nu * ff)?;
+            let yu = ar.f32(nu * ff)?;
+            let ys = ar.f32(nu * n)?;
+            let idp = ids.ptr().cast::<i32>().cast_const();
+            // SAFETY: the experts' buffers hold n_expert strides; ids nu ids < n_expert (route's); xq one column, yg / yu nu * ff, ys nu * n floats.
+            unsafe {
+                ffi::check((sf.experts)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.gate.stride as i64, idp, xq.ptr(), 0, yg.fp(), n as i64, ff as i64, nu as i64), "experts gate")?;
+                ffi::check((sf.experts)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), w.up.stride as i64, idp, xq.ptr(), 0, yu.fp(), n as i64, ff as i64, nu as i64), "experts up")?;
+                ffi::check((self.k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (nu * ff) as i64), "swiglu")?;
+            }
+            let aq = self.quantize(yg.fp(), nu, ff)?;
+            // SAFETY: as above; aq nu columns of col bytes (36-byte blocks).
+            unsafe {
+                ffi::check((sf.experts)(raw, w.down.ty.code() as i32, w.down.buf.ptr(), w.down.stride as i64, idp, aq.ptr(), (col / 36) as i64, ys.fp(), ff as i64, n as i64, nu as i64), "experts down")?;
+                ffi::check((self.k.moe_combine)(raw, out.fp(), ys.fp(), wts.fp(), 1, nu as i64, n as i64), "moe_combine")?;
+            }
+            ar.rewind(mm);
+        } else if t == 1 && self.mmvq_experts && !self.exact {
             let mm = ar.mark();
             let xq = self.quantize(h.fp(), 1, n)?;
             let yg = ar.f32(nu * ff)?;
@@ -1079,8 +1205,6 @@ impl<'g> Qwen4<'g> {
             // SAFETY: yg / yu nu * ff floats.
             ffi::check(unsafe { (self.k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (nu * ff) as i64) }, "swiglu")?;
             let aq = self.quantize(yg.fp(), nu, ff)?;
-            // SAFETY: plain size query.
-            let col = unsafe { (self.k.q8_1_bytes)(ff as i64, 1) };
             for (kx, &ex) in idv.iter().enumerate() {
                 // SAFETY: column kx of aq (col bytes each), ys row kx.
                 let (ap, yp) = unsafe { (aq.ptr().cast::<u8>().add(kx * col).cast_const(), ys.fp().add(kx * n)) };
@@ -1237,7 +1361,7 @@ impl<'g> Qwen4<'g> {
                         o
                     }
                     Mixer::Qsa(a) => {
-                        let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], s.cap, &mixed, t, p0, l, &mut *tap))?;
+                        let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], &mixed, t, p0, l, &mut *tap))?;
                         qi += 1;
                         tap(&format!("attn_output-{l}"), &o)?;
                         o
@@ -1347,20 +1471,33 @@ impl<'g> Qwen4<'g> {
 
     // ---- checkpoints
 
-    fn read_heads(&self, b: &DevBuf, cap: usize, n: usize, row: usize) -> Result<Vec<u8>> {
-        let mut v = vec![0u8; self.g.n_head_kv * n * row];
-        if n > 0 {
+    /// The cells [0, n) of each kv head as [head][cell][row] bytes (K: `v` false), tier by tier
+    fn read_heads(&self, c: &Cache, n: usize, v: bool) -> Result<Vec<u8>> {
+        let row = self.g.head_dim * 2;
+        let mut out = vec![0u8; self.g.n_head_kv * n * row];
+        for (k, vb, first, len) in c.tiers() {
+            let b = if v { vb } else { k };
+            let (a, e2) = (first, (first + len).min(n));
+            if a >= e2 {
+                continue;
+            }
             for h in 0..self.g.n_head_kv {
-                b.read(h * cap * row, &mut v[h * n * row..(h + 1) * n * row])?;
+                b.read((h * len + a - first) * row, &mut out[(h * n + a) * row..(h * n + e2) * row])?;
             }
         }
-        Ok(v)
+        Ok(out)
     }
 
-    fn write_heads(&self, b: &DevBuf, cap: usize, n: usize, row: usize, src: &[u8]) -> Result<()> {
-        if n > 0 {
+    fn write_heads(&self, c: &Cache, n: usize, v: bool, src: &[u8]) -> Result<()> {
+        let row = self.g.head_dim * 2;
+        for (k, vb, first, len) in c.tiers() {
+            let b = if v { vb } else { k };
+            let (a, e2) = (first, (first + len).min(n));
+            if a >= e2 {
+                continue;
+            }
             for h in 0..self.g.n_head_kv {
-                b.write(h * cap * row, &src[h * n * row..(h + 1) * n * row])?;
+                b.write((h * len + a - first) * row, &src[(h * n + a) * row..(h * n + e2) * row])?;
             }
         }
         Ok(())
@@ -1368,7 +1505,6 @@ impl<'g> Qwen4<'g> {
 
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {
         let g = &self.g;
-        let row = g.head_dim * 2;
         let pools = s.pos / g.kpool;
         let mut parts = Vec::new();
         let mut bytes = 0;
@@ -1388,8 +1524,8 @@ impl<'g> Qwen4<'g> {
             push(rd(&st.conv, st.conv.len)?);
         }
         for c in &s.qsa {
-            push(self.read_heads(&c.k, s.cap, s.pos, row)?);
-            push(self.read_heads(&c.v, s.cap, s.pos, row)?);
+            push(self.read_heads(c, s.pos, false)?);
+            push(self.read_heads(c, s.pos, true)?);
             push(rd(&c.pooled, pools * g.idx_dim * 2)?);
             push(rd(&c.ring, c.ring.len)?);
         }
@@ -1422,9 +1558,9 @@ impl<'g> Qwen4<'g> {
         }
         for c in &s.qsa {
             let kb = next(g.n_head_kv * ck.pos * row)?;
-            self.write_heads(&c.k, s.cap, ck.pos, row, kb)?;
+            self.write_heads(c, ck.pos, false, kb)?;
             let vb = next(g.n_head_kv * ck.pos * row)?;
-            self.write_heads(&c.v, s.cap, ck.pos, row, vb)?;
+            self.write_heads(c, ck.pos, true, vb)?;
             let pb = next(pools * g.idx_dim * 2)?;
             if !pb.is_empty() {
                 c.pooled.write(0, pb)?;

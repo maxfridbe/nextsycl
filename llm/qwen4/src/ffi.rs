@@ -9,6 +9,19 @@ use std::sync::OnceLock;
 
 pub type Gpu = *mut c_void;
 
+/// The silo's ops (kernels/llm/qwen4/silo/q4s.h), each behind its `_supported` check; None without the silo (NS_SILO=0)
+pub struct SiloFns {
+    pub sattn_split_supported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
+    pub sattn_split_scratch: unsafe extern "C" fn(i64, i64, i64, i64) -> usize,
+    #[allow(clippy::type_complexity)]
+    pub sattn_split: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32, *mut c_void, i64) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub sattn_tiered: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
+    pub experts_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub experts: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, *const i32, *const c_void, i64, *mut f32, i64, i64, i64) -> c_int,
+}
+
 pub struct Api {
     // glm.h
     pub dequant: unsafe extern "C" fn(Gpu, c_int, *const c_void, usize, *mut f32) -> c_int,
@@ -54,6 +67,7 @@ pub struct Api {
     pub idx_ring: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, i64, i64) -> c_int,
     pub idx_score: unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int,
     pub sattn: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, *const i32, i64, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
+    pub silo: Option<SiloFns>,
 }
 
 /// The table, bound once (an error when the library lacks a symbol: an older build)
@@ -116,6 +130,22 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             idx_ring: sym!("ns_q4_idx_ring"),
             idx_score: sym!("ns_q4_idx_score"),
             sattn: sym!("ns_q4_sattn"),
+            silo: nextsycl_core::silo(crate::SILO).ok().flatten().and_then(|s| {
+                let (a, b, c) = (s.symbol("ns_q4s_sattn_split_supported"), s.symbol("ns_q4s_sattn_split_scratch"), s.symbol("ns_q4s_sattn_split"));
+                let (d, f, t) = (s.symbol("ns_q4s_experts_supported"), s.symbol("ns_q4s_experts"), s.symbol("ns_q4s_sattn_tiered"));
+                // SAFETY: the symbols are declared in q4s.h with SiloFns's signatures.
+                #[allow(clippy::missing_transmute_annotations)]
+                [a, b, c, d, f, t].iter().all(|p| !p.is_null()).then(|| unsafe {
+                    SiloFns {
+                        sattn_split_supported: std::mem::transmute::<*mut c_void, _>(a),
+                        sattn_split_scratch: std::mem::transmute::<*mut c_void, _>(b),
+                        sattn_split: std::mem::transmute::<*mut c_void, _>(c),
+                        sattn_tiered: std::mem::transmute::<*mut c_void, _>(t),
+                        experts_supported: std::mem::transmute::<*mut c_void, _>(d),
+                        experts: std::mem::transmute::<*mut c_void, _>(f),
+                    }
+                })
+            }),
         })
     })
     .as_ref()

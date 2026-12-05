@@ -189,13 +189,15 @@ pp = prompt tokens/s, tg = generation tokens/s (128 generated).
 
 | prompt | pp | tg | VRAM free after (driver) | MemAvailable |
 |---|---|---|---|---|
-| 1,949 | 382.6 | 17.48 | 7.38 GiB | 35.8 GiB |
-| 7,929 | 396.1 | 17.53 | 7.38 GiB | 35.8 GiB |
-| 32,091 | 358.3 | 16.88 | 7.38 GiB | 33.7 GiB |
-| 203,867 | 276.6 (736.9 s) | 13.13 | 7.38 GiB | 35.4 GiB |
+| 1,949 | 564.2 | 17.59 | 7.38 GiB | 35.8 GiB |
+| 7,929 | 396.9 | 17.30 | 7.38 GiB | 35.8 GiB |
+| 32,091 | 358.8 | 16.91 | 7.38 GiB | 33.7 GiB |
+| 203,867 | 277.0 (736.1 s) | 14.44 | 7.38 GiB | 35.4 GiB |
 
-The same 1,949-token prompt with a session of its own size (K / V in VRAM): pp 667.5, tg 18.18 - the host-resident cache
-costs the prompt passes ~40% (their attention reads every selected cell over PCIe), little at decode. The B70 rows were not
+(Re-run with the box's CPUs otherwise idle, NS_SILO=0 on the phase-2 build = phase 1's kernels and cache: the first run's
+1,949-token row, 382.6, overlapped a cargo test run; its other rows agreed within 1%.) The same 1,949-token prompt with a
+session of its own size (K / V in VRAM): pp 693, tg 18.2 - the host-resident cache costs the prompt passes 20-40% (their
+attention reads every selected cell over PCIe), little at decode. The B70 rows were not
 run in this round (GPU 0 had production work; the first worker's B70 rows are the table above).
 
 **Profile (B65, `NS_Q4_PROFILE=1`, 1,949-token prompt + 64 tokens, K / V in VRAM; each part synced, so slower than real):**
@@ -223,3 +225,57 @@ and 40 host syncs a token) with one slow kernel (QSA).
   sessions are made at the server's start, so in practice at load); models without `ram_gib`, CPU-side jobs and test runs
   outside the door are not counted; MemAvailable includes page cache that the engram table (11.5 GB, declared as
   `ram_cache_gib`) and other models' files re-fill.
+
+## Phase 2: the silo (2026-12-04)
+
+`kernels/llm/qwen4/silo` (`dist/silo/libnextsycl-qwen4.so`, `q4s.h`; each op behind its `_supported` check; NS_SILO=0 runs
+the engine's own kernels as in phase 1). Method per docs/strategy.md: profile first (`NS_Q4_PROFILE`, phase 1 above), then
+the parts that dominate, one at a time, the default exact.
+
+| change | what | why (the profile) |
+|---|---|---|
+| split decode attention (`attn.cpp`, `NS_Q4_SATTN_PART`, default 64) | the engine's QSA kernel copied, a row's ~2 K selected cells cut into parts of 64, a work-group a (row, key head, part), the parts' softmax states merged by a second launch | the plain kernel runs a work-group a (row, key head): 2 work-groups for a decode row, ~26 ms of a ~55 ms step |
+| decode experts on the card's ids (`moe.cpp`, `NS_Q4_SILO_EXPERTS`) | the shared decode products (generic K-quant rows, wide Q6_K) copied with the expert's matrix found from the router's ids in device memory: 3 launches a layer instead of 24, no read-back of the ids | 40 host syncs a token (one a layer) |
+| two-tier K / V (`attn.cpp` `sattn_tiered`, the split kernel too; `NS_Q4_KV_TIERS`, `NS_Q4_KV_RESERVE_GIB`) | a host-resident (1M) session keeps its first cells in VRAM - as many as fit beside the states, the 1.9 GiB spare and a 1 GiB reserve for a second session (B65: 238,436 cells) - and only the rest in pinned host memory; K / V stores, copies and checkpoints go tier by tier | at a 1M context every prompt pass read its selected cells over PCIe: at 7,929 tokens pp 397 against ~490 with the cache in VRAM |
+
+**Exactness.** Greedy ids of the long prompt (3,638 tokens, 32 generated, B65) with the silo, with the two tiers forced
+across the prompt (`NS_Q4_KV=host NS_Q4_KV_DEV_CELLS=2048`), without the decode experts, without the split, without the
+silo: all five **identical** to phase 1's (and to llama.cpp Q4's but its one 0.34-gap token). The decode experts are bit for
+bit the shared products (same lanes, same order); the tiered prompt kernel is the plain kernel's arithmetic; `llm check`
+against the F32 reference with the tiers at 2,048 cells gives phase 1's default numbers to the last digit (l_last-38
+0.989888, logits 0.988542). The split only reorders the softmax's sums (short-prompt decode-vs-prompt cosine unchanged at
+0.9697233).
+
+| B65, long prompt (3,638), 32 generated | tg |
+|---|---|
+| NS_SILO=0 (phase 1) | 18.78 |
+| silo, split off | 19.57 |
+| silo, experts off | 31.12 |
+| silo (split + experts) | 32.86 |
+
+**Speed at the full context, before / after (B65, 1,048,576-cell session, 128 generated, the box's CPUs otherwise idle;
+before = NS_SILO=0 on the same build; pp = prompt tokens/s, tg = generation tokens/s):**
+
+| prompt | pp before | pp after | tg before | tg after |
+|---|---|---|---|---|
+| 1,949 | 564.2 | 710.2 | 17.59 | 32.32 (1.84x) |
+| 7,929 | 396.9 | 489.0 | 17.30 | 32.26 (1.86x) |
+| 32,091 | 358.8 | 435.4 | 16.91 | 31.20 (1.85x) |
+| 203,867 | 277.0 (736.1 s) | 318.8 (639.5 s) | 14.44 | 25.84 (1.79x) |
+
+After: the session's first 238,436 cells' K / V in VRAM (all four prompts fit in that tier; past ~238K tokens the far cells
+are read from the host tier, not measured here), 810,140 in pinned host memory (15.5 GiB). VRAM free at the full context: **2.83 GiB** of 31.9 (was
+7.38: the tier takes what is left beside the 1.9 GiB spare and the 1 GiB reserve; the server's 32K second session fits in
+the reserve, leaving ~2.1 GiB); MemAvailable 40.3 GiB (was 35.4). The B70 was not measured in this round.
+
+**What is left (measured, not done):**
+
+- The prompt's QSA attention is still the engine's scalar float32 scheme (a work-group a row and key head, ~60% of a
+  prompt pass): an XMX kernel over the selected cells (rows of a chunk share most of their pools) is the next prompt win.
+- Command graphs: a decode step still makes ~3,000 launches and reads its embedding row and engram rows on the host; the
+  shared rotary / cache-store kernels take the position by value, so a recorded step needs silo copies that read it from
+  device memory, and the engram gather a device-side path. Not started.
+- The MTP drafter (blk.40.nextn): needs verify passes, i.e. DeltaNet states kept inside a pass for rollback (the engine
+  refuses a rollback inside a pass today). Not started.
+- Q6_K / grouped prompt MoE with per-expert pointers: the prompt's experts still loop over the 256 experts with a
+  dequantize + half GEMM each (18% of a prompt pass); the decode side is done (above).

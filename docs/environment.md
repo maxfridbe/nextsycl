@@ -1037,6 +1037,11 @@ Qwen4-35B-A3B (`llm/qwen4`, its kernels `kernels/llm/qwen4`; docs/ports/qwen4-35
 | `NS_Q4_PLE_PREFETCH` | 1 | 0: a decode pass's engram rows read one after another, not asked for together first (fadvise WILLNEED) | llm qwen4 |
 | `NS_Q4_EXACT` | 0 | 1: every qwen4 product in float32 (the weights expanded to float32, no half or 8-bit activation rounding): the parity check's gold path (llama.cpp on the F32-expanded file: cosine 1.000000 on the short prompt), slow | llm qwen4 |
 | `NS_Q4_IDX_ROUND` | 1 | The QSA indexer's inputs rounded as llama.cpp's are: the block input to bfloat16 before the BF16 indexer projections, the raw keys to half before pooling (its index cache), so near-tied pools are picked as the reference picks them; 0: float32 | llm qwen4 |
+| `NS_Q4_SATTN_PART` | 64 | The qwen4 silo's split decode attention (passes of up to 8 rows): cells a work-group takes of a row's ~2 K selected cells, the parts merged after; 0: the engine's plain kernel (a work-group a key head) | llm qwen4 (silo) |
+| `NS_Q4_SILO_EXPERTS` | 1 | 0: a qwen4 decode row's routed experts as 24 shared products launched from the host (the router's ids read back each layer), not the silo's 3 launches that find the experts by the ids on the card | llm qwen4 (silo) |
+| `NS_Q4_KV_TIERS` | 1 | A host-resident qwen4 cache keeps its first cells in VRAM where they fit (two tiers, read by the silo's attention); 0: all of it in pinned host memory | llm qwen4 (silo) |
+| `NS_Q4_KV_RESERVE_GIB` | 1.0 | VRAM the two-tier cache leaves beside the spare (for another session, e.g. the server's 32K one) | llm qwen4 (silo) |
+| `NS_Q4_KV_DEV_CELLS` | all that fit | At most this many cells in the VRAM tier (with NS_Q4_KV=host: the two tiers forced, a check of them on a short prompt) | llm qwen4 (silo) |
 | `NS_Q4_PROFILE` | 0 | 1: each part of a qwen4 pass timed with a sync around it (slower); the totals by part in the report lines | llm qwen4 |
 
 ## Tests and checks
