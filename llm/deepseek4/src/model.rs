@@ -60,8 +60,47 @@ pub struct Geometry {
     /// per layer: 0, 4 or 128
     pub ratio: Vec<u64>,
     /// draft (MTP) blocks after the layers: 1 when the file - or a sidecar opened with it - has block n_layer's
-    /// projections (it is then that layer: window-only attention, its MoE, its own mHC head)
+    /// projections (it is then that layer: window-only attention, its MoE, its own mHC head); the DSpark drafter's
+    /// stages when it is attached (`dspark`)
     pub n_mtp: u64,
+    /// the DSpark drafter (V4-Flash-0731's speculative module: its own file, blocks n_layer.. after `dspark_name`)
+    pub dspark: Option<Dspark>,
+}
+
+/// The DSpark drafter's settings (from its file's `dflash.*` metadata)
+#[derive(Clone, Debug)]
+pub struct Dspark {
+    /// tokens a draft block holds: the committed token, then noise tokens
+    pub block: u64,
+    pub noise: u32,
+    /// the layers whose input streams' means feed it (`n_layer`: the last layer's output)
+    pub targets: Vec<u64>,
+    pub markov_rank: u64,
+}
+
+/// the layers V4-Flash's DSpark stages follow (their blocks are named from here)
+pub const DSPARK_AFTER: u64 = 43;
+
+/// Unsloth's DSpark drafter file (`dspark-*.gguf`, architecture `dflash`) names as this engine's: stage `blk.N` block
+/// n_layer + N, its projection, norms and heads the `dspark.*` globals (llama.cpp's converter: mtp.0.main_proj /
+/// main_norm -> fc / enc.output_norm, the last stage's norm and hc_head -> output_norm / output_hc_*, markov_head ->
+/// markov_w1 / markov_w2, confidence_head.proj -> conf_proj)
+pub fn dspark_name(n_layer: u64, n: &str) -> String {
+    match n {
+        "fc.weight" => "dspark.main_proj.weight".into(),
+        "enc.output_norm.weight" => "dspark.main_norm.weight".into(),
+        "output_norm.weight" => "dspark.out_norm.weight".into(),
+        "output_hc_fn.weight" => "dspark.hc_head_fn.weight".into(),
+        "output_hc_base.weight" => "dspark.hc_head_base.weight".into(),
+        "output_hc_scale.weight" => "dspark.hc_head_scale.weight".into(),
+        "markov_w1.weight" => "dspark.markov_embd.weight".into(),
+        "markov_w2.weight" => "dspark.markov_head.weight".into(),
+        "conf_proj.weight" => "dspark.confidence.weight".into(),
+        _ => match n.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+            Some((i, rest)) if i.parse::<u64>().is_ok() => format!("blk.{}.{rest}", n_layer + i.parse::<u64>().unwrap_or(0)),
+            _ => format!("dspark.{n}"),
+        },
+    }
 }
 
 impl Geometry {
@@ -71,9 +110,9 @@ impl Geometry {
     pub fn is_hash(&self, layer: u64) -> bool {
         layer < self.hash_layers
     }
-    /// whether `layer` is the draft block
+    /// whether `layer` is a draft block (the MTP block, or a DSpark stage)
     pub fn is_mtp(&self, layer: u64) -> bool {
-        self.n_mtp > 0 && layer == self.n_layer
+        layer >= self.n_layer && layer < self.n_layer + self.n_mtp
     }
     /// the layers a model holds: n_layer, and the draft block
     pub fn n_blocks(&self) -> u64 {
@@ -150,7 +189,22 @@ pub enum Role {
     MtpHcFn,
     MtpHcBase,
     MtpHcScale,
+    // the DSpark drafter's own (globals): the target streams' projection and its norm, its head's mHC and norm, the
+    // Markov head (a rank-r embedding of the previous token and its projection to the vocabulary), the confidence head
+    DsMainProj,
+    DsMainNorm,
+    DsOutNorm,
+    DsHcFn,
+    DsHcBase,
+    DsHcScale,
+    DsMarkovEmbd,
+    DsMarkovHead,
+    DsConfidence,
 }
+
+/// The DSpark drafter's global roles
+pub const DSPARK: [Role; 9] = [Role::DsMainProj, Role::DsMainNorm, Role::DsOutNorm, Role::DsHcFn, Role::DsHcBase, Role::DsHcScale, Role::DsMarkovEmbd,
+                               Role::DsMarkovHead, Role::DsConfidence];
 
 /// What a role belongs to, for the memory plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -229,11 +283,20 @@ impl Role {
             MtpHcFn => "nextn.hc_head_fn.weight",
             MtpHcBase => "nextn.hc_head_base.weight",
             MtpHcScale => "nextn.hc_head_scale.weight",
+            DsMainProj => "dspark.main_proj.weight",
+            DsMainNorm => "dspark.main_norm.weight",
+            DsOutNorm => "dspark.out_norm.weight",
+            DsHcFn => "dspark.hc_head_fn.weight",
+            DsHcBase => "dspark.hc_head_base.weight",
+            DsHcScale => "dspark.hc_head_scale.weight",
+            DsMarkovEmbd => "dspark.markov_embd.weight",
+            DsMarkovHead => "dspark.markov_head.weight",
+            DsConfidence => "dspark.confidence.weight",
         }
     }
 
     fn global(self) -> bool {
-        matches!(self, Role::TokenEmbd | Role::OutputNorm | Role::Output | Role::HeadHcFn | Role::HeadHcBase | Role::HeadHcScale)
+        matches!(self, Role::TokenEmbd | Role::OutputNorm | Role::Output | Role::HeadHcFn | Role::HeadHcBase | Role::HeadHcScale) || DSPARK.contains(&self)
     }
 }
 
@@ -262,6 +325,11 @@ fn meta_f(f: &Gguf, keys: &[&str], default: Option<f64>) -> Result<f64> {
 
 impl<'g> Model<'g> {
     pub fn open(file: &'g Gguf) -> Result<Model<'g>> {
+        Self::open_with(file, None)
+    }
+
+    /// `open`, with the DSpark drafter's settings when its file is attached (its tensors renamed by `dspark_name`)
+    pub fn open_with(file: &'g Gguf, dspark: Option<Dspark>) -> Result<Model<'g>> {
         let n_layer = meta_u(file, &["block_count"])?;
         let ratios = file.arch_meta("attention.compress_ratios").and_then(Value::as_array).ok_or("attention.compress_ratios is missing")?;
         let ratio: Vec<u64> = (0..n_layer as usize).map(|i| ratios.get(i).and_then(Value::as_u64).unwrap_or(0)).collect();
@@ -306,7 +374,17 @@ impl<'g> Model<'g> {
             yarn_beta_fast: meta_f(file, &["rope.scaling.yarn_beta_fast"], Some(32.0))?,
             yarn_beta_slow: meta_f(file, &["rope.scaling.yarn_beta_slow"], Some(1.0))?,
             ratio,
-            n_mtp: u64::from(file.tensor(&format!("blk.{n_layer}.{}", Role::MtpEProj.name())).is_some()),
+            n_mtp: match &dspark {
+                Some(ds) => {
+                    let n = (n_layer..).take_while(|l| file.tensor(&format!("blk.{l}.{}", Role::AttnNorm.name())).is_some()).count() as u64;
+                    if n == 0 || ds.targets.is_empty() || ds.block < 2 {
+                        return Err(Error(format!("the DSpark drafter: {n} stages, targets {:?}, block {}", ds.targets, ds.block)));
+                    }
+                    n
+                }
+                None => u64::from(file.tensor(&format!("blk.{n_layer}.{}", Role::MtpEProj.name())).is_some()),
+            },
+            dspark,
         };
         if g.hc != 4 {
             return Err(Error(format!("{} mHC streams: the engine takes 4", g.hc)));
@@ -338,7 +416,7 @@ impl<'g> Model<'g> {
         }
         v.extend(MOE);
         v.push(if g.is_hash(layer) { Role::HashTable } else { Role::RouterBias });
-        if g.is_mtp(layer) {
+        if g.is_mtp(layer) && g.dspark.is_none() {
             v.extend(MTP);
         }
         v
@@ -387,6 +465,13 @@ impl<'g> Model<'g> {
             MtpHcFn => vec![hc, hc * d],
             MtpHcBase => vec![hc],
             MtpHcScale => vec![1],
+            DsMainProj => vec![d, d * g.dspark.as_ref().map_or(0, |s| s.targets.len() as u64)],
+            DsMainNorm | DsOutNorm => vec![d],
+            DsHcFn => vec![hc, hc * d],
+            DsHcBase => vec![hc],
+            DsHcScale => vec![1],
+            DsMarkovEmbd | DsMarkovHead => vec![g.n_vocab, g.dspark.as_ref().map_or(0, |s| s.markov_rank)],
+            DsConfidence => vec![1, d + g.dspark.as_ref().map_or(0, |s| s.markov_rank)],
         }
     }
 
@@ -397,6 +482,11 @@ impl<'g> Model<'g> {
         let mut seen = std::collections::HashSet::new();
         for r in [Role::TokenEmbd, Role::OutputNorm, Role::Output, Role::HeadHcFn, Role::HeadHcBase, Role::HeadHcScale] {
             self.check_one(0, r, &mut errs, &mut seen);
+        }
+        if self.g.dspark.is_some() {
+            for r in DSPARK {
+                self.check_one(0, r, &mut errs, &mut seen);
+            }
         }
         for l in 0..self.g.n_blocks() {
             for r in self.roles(l) {

@@ -269,6 +269,12 @@ fn multi_dense() -> bool {
 }
 
 /// Drafts a verify pass checks (NS_DS4_DRAFTS: 1, or 2 - the draft block chained on its own output)
+/// NS_DS4_DSPARK_DRAFTS: the DSpark drafter's tokens a verify pass checks (1 .. its block)
+pub fn dspark_drafts() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS4_DSPARK_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, MAX_VERIFY - 1))
+}
+
 fn mtp_drafts() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("NS_DS4_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 2))
@@ -420,9 +426,9 @@ pub struct Part {
     oa_tabs: Mutex<HashMap<(u64, usize), Arc<DevBuf>>>,
     /// the dense matrices' multi-matrix tables (mm_many), by layer, rows and matrices
     multi_tabs: Mutex<HashMap<String, Arc<DevBuf>>>,
-    /// the draft block's experts (their own slots: its MXFP4 experts are near twice the IQ2 layers', and the store
-    /// has one slot size)
-    draft: Option<Mutex<Draft>>,
+    /// the draft blocks' experts, a store each (their own slots: their MXFP4 experts are near twice the IQ2 layers',
+    /// and the store has one slot size): the MTP block, or the DSpark stages
+    drafts: Vec<(u64, Mutex<Draft>)>,
 }
 
 /// The draft block's experts in VRAM: the most recently used `NS_DS4_MTP_EXPERTS` of them (all would be 3.2 GiB the
@@ -430,7 +436,6 @@ pub struct Part {
 /// verification exact: keeping 128 costs ~3 points of acceptance, 64 ~6) and read in for the passes after: a reader
 /// thread from the file into a pinned staging slot, then a copy into the least recently used slot.
 struct Draft {
-    l: u64,
     buf: DevBuf,
     /// a slot's bytes
     slot: usize,
@@ -463,10 +468,10 @@ impl Drop for Draft {
     }
 }
 
-/// NS_DS4_MTP_EXPERTS: the draft block's experts kept in VRAM (default 128 of 256)
-fn mtp_experts() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("NS_DS4_MTP_EXPERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
+/// NS_DS4_MTP_EXPERTS: a draft block's experts kept in VRAM (default 128 of 256 for the MTP block, 64 for each of
+/// the DSpark drafter's three stages)
+fn mtp_experts(dspark: bool) -> usize {
+    std::env::var("NS_DS4_MTP_EXPERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(if dspark { 64 } else { 128 })
 }
 
 /// the draft block's staging slots: its experts being read at once, at most
@@ -532,6 +537,14 @@ pub struct Session {
     snapped: Option<(usize, usize)>,
     /// the draft block's side (its window's ring is `layers`' last)
     mtp: Option<MtpS>,
+    /// the DSpark drafter's side (each stage's window of keys is its block's raw ring in `layers`)
+    ds: Option<DsS>,
+}
+
+/// The DSpark drafter's pending rows: the last pass's stream means at the target layers for its last rows,
+/// [targets][MTP_KEEP][d] (each stage's window keys are made from them once the pass is done)
+struct DsS {
+    mh: DevBuf,
 }
 
 /// The draft block's pending rows: the last pass's final streams for its last rows (at most MTP_KEEP: the block's
@@ -613,6 +626,9 @@ pub struct Decoder {
     draft: Option<u32>,
     draft2: Option<u32>,
     mtp: bool,
+    /// the DSpark drafter's tokens for the positions after `next`, and whether it drafts
+    ds_drafts: Vec<u32>,
+    dspark: bool,
     /// drafts verified, and accepted
     pub drafted: u64,
     pub accepted: u64,
@@ -661,6 +677,7 @@ impl Decoder {
     pub fn pending(&mut self) -> Option<u32> {
         self.draft = None;
         self.draft2 = None;
+        self.ds_drafts.clear();
         self.next.take()
     }
 }
@@ -681,11 +698,14 @@ pub struct Ds4<'g> {
     decoding: std::sync::atomic::AtomicBool,
     /// the draft block's layer (MTP: block n_layer, on the last part), when loaded
     pub mtp: Option<u64>,
+    /// the DSpark drafter's stages are loaded (blocks n_layer.., on the last part)
+    pub dspark: bool,
 }
 
-const VECTORS: [Role; 20] = [Role::OutputNorm, Role::AttnNorm, Role::FfnNorm, Role::HcAttnBase, Role::HcAttnScale, Role::HcFfnBase, Role::HcFfnScale,
+const VECTORS: [Role; 24] = [Role::OutputNorm, Role::AttnNorm, Role::FfnNorm, Role::HcAttnBase, Role::HcAttnScale, Role::HcFfnBase, Role::HcFfnScale,
                              Role::HeadHcBase, Role::HeadHcScale, Role::QANorm, Role::KvNorm, Role::Sinks, Role::CompNorm, Role::IdxCompNorm,
-                             Role::RouterBias, Role::MtpENorm, Role::MtpHNorm, Role::MtpNorm, Role::MtpHcBase, Role::MtpHcScale];
+                             Role::RouterBias, Role::MtpENorm, Role::MtpHNorm, Role::MtpNorm, Role::MtpHcBase, Role::MtpHcScale, Role::DsMainNorm,
+                             Role::DsOutNorm, Role::DsHcBase, Role::DsHcScale];
 /// the compressors' position terms: float32 [ratio][W], read as they are
 const APES: [Role; 2] = [Role::CompApe, Role::IdxCompApe];
 
@@ -738,7 +758,7 @@ fn read_expert(m: &Model, l: u64, ex: u64, p: &ExpertParts, host: &mut [u8]) -> 
 impl Part {
     /// The part's layers onto its GPU (and the head when `last`), its expert cache and mirror.
     #[allow(clippy::too_many_arguments)]
-    fn load(m: &Model, gpu: &Arc<Gpu>, layers: Range<u64>, last: bool, mtp: Option<u64>, expert_bytes: Option<usize>, mirror_bytes: usize,
+    fn load(m: &Model, gpu: &Arc<Gpu>, layers: Range<u64>, last: bool, mtp: &[u64], expert_bytes: Option<usize>, mirror_bytes: usize,
             kv_reserve: usize, log: &mut dyn FnMut(String)) -> Result<Part> {
         let g = &m.g;
         let ops = Ops::new(gpu.clone())?;
@@ -754,9 +774,13 @@ impl Part {
         let mut todo: Vec<(u64, Vec<Role>)> = Vec::new();
         if last {
             todo.push((0, vec![Role::OutputNorm, Role::Output, Role::HeadHcFn, Role::HeadHcBase, Role::HeadHcScale]));
+            if m.g.dspark.is_some() && !mtp.is_empty() {
+                // the confidence head is not used (every draft is verified)
+                todo.push((0, crate::model::DSPARK.iter().copied().filter(|r| *r != Role::DsConfidence).collect()));
+            }
         }
         todo.extend(layers.clone().map(|l| (l, m.roles(l))));
-        if let Some(ml) = mtp {
+        for &ml in mtp {
             todo.push((ml, m.roles(ml)));
         }
         for (l, roles) in todo {
@@ -788,7 +812,7 @@ impl Part {
         gpu.sync()?;
         // o_a by group: its rows [g * o_lora, ..) read the group's 8 heads
         let mut groups = BTreeMap::new();
-        for l in layers.clone().chain(mtp) {
+        for l in layers.clone().chain(mtp.iter().copied()) {
             let w = mats.get(&(l, Role::OutA)).ok_or_else(|| Error(format!("block {l}: o_a missing")))?;
             let gs = (0..g.o_groups as usize).map(|gi| w.rows_view(gi * g.o_lora as usize, g.o_lora as usize)).collect::<Result<Vec<_>>>()?;
             groups.insert(l, gs);
@@ -799,9 +823,9 @@ impl Part {
         let n_exp = moe.len() * g.n_expert as usize;
         let slot_bytes = moe.iter().map(|l| m.expert_bytes(*l) as usize).max().unwrap_or(256).next_multiple_of(256);
         // the draft block's experts: [gate | up | down] an expert, as a slot
-        let mtp_slot = mtp.map_or(0, |ml| (m.expert_bytes(ml) as usize).next_multiple_of(256));
-        let mtp_n = mtp_experts().clamp(g.n_expert_used as usize, g.n_expert as usize);
-        let mtp_bytes = mtp_slot * mtp_n;
+        let mtp_slot = mtp.iter().map(|&ml| (m.expert_bytes(ml) as usize).next_multiple_of(256)).max().unwrap_or(0);
+        let mtp_n = mtp_experts(m.g.dspark.is_some()).clamp(g.n_expert_used as usize, g.n_expert as usize);
+        let mtp_bytes = mtp_slot * mtp_n * mtp.len();
         let budget = match expert_bytes {
             Some(b) => b,
             // what is free less the arena, the forward pass's own buffers, and the sessions' attention caches - sized
@@ -811,9 +835,10 @@ impl Part {
                 (f as usize).saturating_sub(pass + arena_bytes().max(1 << 30) + SMALL_ARENA + kv_reserve + mtp_bytes)
             })?,
         };
-        let draft = match mtp {
-            Some(ml) => {
-                let buf = DevBuf::new(gpu, mtp_bytes)?;
+        let mut drafts = Vec::new();
+        for &ml in mtp {
+            drafts.push((ml, {
+                let buf = DevBuf::new(gpu, mtp_slot * mtp_n)?;
                 let lp = expert_parts(m, ml)?;
                 let mut host = vec![0u8; mtp_slot];
                 for ex in 0..mtp_n as u64 {
@@ -830,14 +855,13 @@ impl Part {
                 let base = stage.device_view(0, 1)?.ptr() as usize;
                 let reader = std::thread::Builder::new().name("ds4-draft-reader".into())
                     .spawn(move || draft_reader(src, base, mtp_slot, rx, tx)).map_err(|x| Error(format!("the draft experts' reader: {x}")))?;
-                log(format!("{}: the draft block (layer {ml}): {mtp_n} of its {} experts in VRAM ({:.2} GiB)", gpu.name, g.n_expert, gib(mtp_bytes)));
-                Some(Mutex::new(Draft { l: ml, buf, slot: mtp_slot, owner: (0..mtp_n as u64).map(Some).collect(), used: vec![0; mtp_n],
-                                        at: (0..mtp_n).map(|i| (i as u64, i)).collect(), fill: HashMap::new(), reading: HashSet::new(),
-                                        stage_free: vec![true; STAGE_SLOTS], stage_tk: vec![None; STAGE_SLOTS], jobs: Some(jobs), done,
-                                        reader: Some(reader), stage, tick: 0, hits: 0, misses: 0 }))
-            }
-            None => None,
-        };
+                log(format!("{}: the draft block (layer {ml}): {mtp_n} of its {} experts in VRAM ({:.2} GiB)", gpu.name, g.n_expert, gib(mtp_slot * mtp_n)));
+                Mutex::new(Draft { buf, slot: mtp_slot, owner: (0..mtp_n as u64).map(Some).collect(), used: vec![0; mtp_n],
+                                   at: (0..mtp_n).map(|i| (i as u64, i)).collect(), fill: HashMap::new(), reading: HashSet::new(),
+                                   stage_free: vec![true; STAGE_SLOTS], stage_tk: vec![None; STAGE_SLOTS], jobs: Some(jobs), done,
+                                   reader: Some(reader), stage, tick: 0, hits: 0, misses: 0 })
+            }));
+        }
         let per_chunk = (CHUNK / slot_bytes).max(1);
         let nv = (budget / slot_bytes).min(n_exp);
         let nr = if n_exp > nv { (mirror_bytes / slot_bytes).min(n_exp - nv + 1) } else { 0 };
@@ -944,7 +968,7 @@ impl Part {
         let up = Mutex::new((HostBuf::new(gpu, UP_BYTES)?, 0));
         let back = Mutex::new(HostBuf::new(gpu, BACK_BYTES)?);
         Ok(Part { ops, arena, big, small, biases: Mutex::new(HashMap::new()), layers, mats, vecs, groups, scratch, x16, q8, esimd_gu, experts: Mutex::new(store),
-                  hold: std::sync::atomic::AtomicBool::new(false), expert_slots: nv + lend, host_slots: nr, weight_bytes: bytes, up, back, oa_tabs: Mutex::new(HashMap::new()), multi_tabs: Mutex::new(HashMap::new()), draft })
+                  hold: std::sync::atomic::AtomicBool::new(false), expert_slots: nv + lend, host_slots: nr, weight_bytes: bytes, up, back, oa_tabs: Mutex::new(HashMap::new()), multi_tabs: Mutex::new(HashMap::new()), drafts })
     }
 
     /// The multi-matrix table of layer l's matrices `ks` (of `roles`) for t rows (made once): entry (k, r) = matrix
@@ -1157,9 +1181,9 @@ impl Part {
     /// the experts whose copy is still on its way, the third the tickets of the last copy.
     #[allow(clippy::type_complexity)]
     fn ensure(&self, m: &Model, l: u64, need: &[u64], promote: bool) -> Result<(Vec<(DevBuf, bool)>, Vec<bool>, Option<(i64, i64)>)> {
-        if let Some(d) = &self.draft {
+        if let Some(d) = self.draft_of(l) {
             let mut d = d.lock().unwrap();
-            if d.l == l {
+            {
                 let mut v = Vec::with_capacity(need.len());
                 for x in need {
                     let s = *d.at.get(x).ok_or_else(|| Error(format!("draft expert {x} is not in VRAM")))?;
@@ -1240,11 +1264,8 @@ impl Part {
     /// The draft block's pass: its experts not in VRAM left out of `by` (scaling the kept ones up to the whole
     /// measured no better), the ones left out returned, most wanted first
     fn draft_pick(&self, l: u64, by: &mut BTreeMap<usize, Vec<(i32, f32)>>) -> Vec<u64> {
-        let Some(d) = &self.draft else { return Vec::new() };
+        let Some(d) = self.draft_of(l) else { return Vec::new() };
         let mut d = d.lock().unwrap();
-        if d.l != l {
-            return Vec::new();
-        }
         d.tick += 1;
         let tick = d.tick;
         let mut out: Vec<(u64, f32)> = Vec::new();
@@ -1266,8 +1287,8 @@ impl Part {
 
     /// The draft block's reads done so far into their slots (each the least recently used: copies after everything
     /// queued so far, for the passes after this one), then `want`'s next ones to the reader, as staging slots allow
-    fn draft_fill(&self, want: &[u64]) -> Result<()> {
-        let Some(d) = &self.draft else { return Ok(()) };
+    fn draft_fill(&self, l: u64, want: &[u64]) -> Result<()> {
+        let Some(d) = self.draft_of(l) else { return Ok(()) };
         let mut d = d.lock().unwrap();
         let d = &mut *d;
         let sb = d.slot;
@@ -1307,12 +1328,17 @@ impl Part {
         Ok(())
     }
 
-    /// The draft block's experts found in VRAM, and not
+    /// The draft blocks' experts found in VRAM, and not
     pub fn draft_stats(&self) -> Option<(u64, u64)> {
-        self.draft.as_ref().map(|d| {
+        (!self.drafts.is_empty()).then(|| self.drafts.iter().fold((0, 0), |a, (_, d)| {
             let d = d.lock().unwrap();
-            (d.hits, d.misses)
-        })
+            (a.0 + d.hits, a.1 + d.misses)
+        }))
+    }
+
+    /// The store of draft block `l`'s experts
+    fn draft_of(&self, l: u64) -> Option<&Mutex<Draft>> {
+        self.drafts.iter().find(|(dl, _)| *dl == l).map(|(_, d)| d)
     }
 
     /// Expert `(l, ex)` into VRAM slot `s` (glm5next's swap: the slot's expert down to a free host slot, the wanted
@@ -1485,10 +1511,11 @@ impl<'g> Ds4<'g> {
     /// host memory in all for the experts that do not fit (None: what the host has available less 10 GiB), shared by
     /// the parts in proportion to their layers. `kv`: (context, sessions) - their attention caches are held back from
     /// the expert store.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(file: &'g nextsycl_gguf::Gguf, gpus: &[Arc<Gpu>], expert_bytes: Option<usize>, mirror_bytes: Option<usize>, kv: (usize, usize),
-                draft: bool, log: &mut dyn FnMut(String)) -> Result<Ds4<'g>> {
+                draft: bool, dspark: Option<crate::model::Dspark>, log: &mut dyn FnMut(String)) -> Result<Ds4<'g>> {
         let t0 = Instant::now();
-        let m = Model::open(file).map_err(e)?;
+        let m = Model::open_with(file, dspark).map_err(e)?;
         let errs = m.check();
         if !errs.is_empty() {
             return Err(Error(format!("the file's layout: {}", errs.join("; "))));
@@ -1535,8 +1562,8 @@ impl<'g> Ds4<'g> {
             let last = i + 1 == gpus.len();
             let share = mirror * (range.end - range.start) as usize / n as usize + spare;
             // per session and layer: the raw ring, and a compressed layer's blocks (fp16) and indexer keys (float32)
-            let mtp_here = (last && draft && g.n_mtp > 0).then_some(n);
-            let reserve: usize = range.clone().chain(mtp_here).map(|l| {
+            let mtp_here: Vec<u64> = if last && draft { (n..n + g.n_mtp).collect() } else { Vec::new() };
+            let reserve: usize = range.clone().chain(mtp_here.iter().copied()).map(|l| {
                 let r = g.ratio(l) as usize;
                 let mut b = raw_ring() * 512 * 2;
                 if let Some(q) = kv.0.checked_div(r) {
@@ -1550,7 +1577,7 @@ impl<'g> Ds4<'g> {
             if reserve > 0 {
                 log(format!("{}: {:.2} GiB held for the sessions' {} tokens", gpu.name, gib(reserve), kv.0 * kv.1));
             }
-            let part = Part::load(&m, gpu, range, last, mtp_here, expert_bytes, share, reserve, log)?;
+            let part = Part::load(&m, gpu, range, last, &mtp_here, expert_bytes, share, reserve, log)?;
             spare = share.saturating_sub(part.host_slots * part.experts.lock().unwrap().slot_bytes);
             parts.push(part);
         }
@@ -1566,11 +1593,19 @@ impl<'g> Ds4<'g> {
             hash.insert(l, v);
         }
         let load_bytes = parts.iter().map(|p| p.weight_bytes).sum();
-        let mtp = (draft && g.n_mtp > 0).then_some(n);
+        let dspark = draft && g.n_mtp > 0 && g.dspark.is_some();
+        if let Some(ds) = g.dspark.as_ref().filter(|_| dspark) {
+            // the target streams are read on the last part, where the stages run
+            if let Some(t) = ds.targets.iter().find(|&&t| t < n && owner[t as usize] != parts.len() - 1) {
+                return Err(Error(format!("the DSpark drafter reads layer {t}'s input, which is not on the last GPU (NS_SPLIT)")));
+            }
+            log(format!("deepseek4: the DSpark drafter, {} stages over targets {:?}, blocks of {}", g.n_mtp, ds.targets, ds.block));
+        }
+        let mtp = (draft && g.n_mtp > 0 && !dspark).then_some(n);
         let gpu_prof = std::env::var("NS_PROFILE").is_ok_and(|v| v == "gpu");
         let prof = std::env::var("NS_PROFILE").is_ok_and(|v| v == "1" || v == "gpu").then(|| Mutex::new(BTreeMap::new()));
         Ok(Ds4 { m, parts, owner, load_seconds: t0.elapsed().as_secs_f64(), load_bytes, hash, prof, gpu_prof, stamps: Mutex::new(Vec::new()),
-                 decoding: false.into(), mtp })
+                 decoding: false.into(), mtp, dspark })
     }
 
     pub fn gpu_info(&self) -> Vec<GpuInfo> {
@@ -1668,7 +1703,7 @@ impl<'g> Ds4<'g> {
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
         let g = &self.m.g;
         let mut layers = Vec::new();
-        for l in 0..g.n_layer + u64::from(self.mtp.is_some()) {
+        for l in 0..g.n_layer + self.draft_blocks() {
             let gpu = &self.parts[self.owner.get(l as usize).copied().unwrap_or(self.parts.len() - 1)].ops.gpu;
             let r = g.ratio(l) as usize;
             let raw = DevBuf::new(gpu, raw_ring() * 512 * 2)?;
@@ -1698,7 +1733,16 @@ impl<'g> Ds4<'g> {
             }
             None => None,
         };
-        Ok(Session { pos: 0, max_ctx, layers, snapped: None, mtp })
+        let ds = match (self.dspark, g.dspark.as_ref()) {
+            (true, Some(c)) => Some(DsS { mh: DevBuf::f32(&self.parts.last().unwrap().ops.gpu, c.targets.len() * MTP_KEEP * g.n_embd as usize)? }),
+            _ => None,
+        };
+        Ok(Session { pos: 0, max_ctx, layers, snapped: None, mtp, ds })
+    }
+
+    /// The draft blocks after the layers this engine runs: the MTP block, or the DSpark stages
+    fn draft_blocks(&self) -> u64 {
+        if self.dspark { self.m.g.n_mtp } else { u64::from(self.mtp.is_some()) }
     }
 
     /// The raw ring's slots of the window before `pos` (at most 136 positions: (first byte, bytes) of up to two runs)
@@ -2087,7 +2131,7 @@ impl<'g> Ds4<'g> {
         for p in &self.parts {
             p.arena_for(rows)?;
         }
-        let Session { layers, pos, snapped, mtp, .. } = sess;
+        let Session { layers, pos, snapped, mtp, ds, .. } = sess;
         let layers: &[Att] = layers;
         let start = *pos;
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>>>(1);
@@ -2099,7 +2143,7 @@ impl<'g> Ds4<'g> {
                     if i > 0 && stop(chunks[..i].iter().map(|c| c.len()).sum()) {
                         return;
                     }
-                    let r = self.streams(c, &mut none).and_then(|x| self.run_layers(layers, runs.0, x, at, c, &mut none)).and_then(|x| {
+                    let r = self.streams(c, &mut none).and_then(|x| self.run_layers(layers, runs.0, x, at, c, None, &mut none)).and_then(|x| {
                         let mut v = vec![0u8; x.len];
                         x.read(0, &mut v)?;
                         Ok(v)
@@ -2127,9 +2171,12 @@ impl<'g> Ds4<'g> {
                     if let Some(ms) = mtp.as_mut() {
                         self.mtp_run(layers, ms, c[0], false, &mut *tap)?;
                     }
-                    let x = self.run_layers(layers, runs.1, x, at, c, &mut *tap)?;
+                    let x = self.run_layers(layers, runs.1, x, at, c, ds.as_mut(), &mut *tap)?;
                     if let Some(ms) = mtp.as_mut() {
                         self.mtp_keep(ms, &x, at, c)?;
+                    }
+                    if let Some(ms) = ds.as_ref() {
+                        self.dspark_push(layers, ms, at, c.len())?;
                     }
                     let l = self.head(&x, c.len(), 1, &mut *tap)?.pop().unwrap_or_default();
                     check_vram(&p1.ops.gpu)?;
@@ -2179,10 +2226,14 @@ impl<'g> Ds4<'g> {
             if k > 0 {
                 x = self.to_part(run.0, &x, &mut staging)?;
             }
-            x = self.run_layers(&sess.layers, run, x, pos0, tokens, &mut *tap)?;
+            let last = run.0 + 1 == self.parts.len();
+            x = self.run_layers(&sess.layers, run, x, pos0, tokens, if last { sess.ds.as_mut() } else { None }, &mut *tap)?;
         }
         if let Some(ms) = sess.mtp.as_mut() {
             self.mtp_keep(ms, &x, pos0, tokens)?;
+        }
+        if let Some(ms) = sess.ds.as_ref() {
+            self.dspark_push(&sess.layers, ms, pos0, t)?;
         }
         let out = self.head(&x, t, n_out, &mut *tap)?;
         sess.pos += t;
@@ -2279,7 +2330,9 @@ impl<'g> Ds4<'g> {
     }
 
     /// One run of layers (`run`: its part, first layer, end) over the stream `x` of the pass's `tokens` at `pos0`
-    fn run_layers(&self, layers: &[Att], run: (usize, u64, u64), x: DevBuf, pos0: usize, tokens: &[u32], tap: Tap) -> Result<DevBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn run_layers(&self, layers: &[Att], run: (usize, u64, u64), x: DevBuf, pos0: usize, tokens: &[u32], mut ds: Option<&mut DsS>, tap: Tap)
+                  -> Result<DevBuf> {
         let g = &self.m.g;
         let t = tokens.len();
         self.decoding.store(profile_split() && t <= MMVQ_COLS, std::sync::atomic::Ordering::Relaxed);
@@ -2297,6 +2350,9 @@ impl<'g> Ds4<'g> {
             let x = &ring[ix];
             let (x1, x2) = (&ring[(ix + 1) % 3], &ring[(ix + 2) % 3]);
             let (normed, post, comb) = (&ws[2], &ws[3], &ws[4]);
+            if let Some(ms) = ds.as_deref_mut() {
+                self.dspark_mean(p, ms, l, x, t)?;
+            }
             self.timed(p, "hc pre", || self.hc_pre(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, x, &ws, t))?;
             tap(&format!("attn_norm-{l}"), normed)?;
             let att = self.attention(p, l, normed, &layers[l as usize], pos0, t, &mut *tap)?;
@@ -2310,7 +2366,26 @@ impl<'g> Ds4<'g> {
             tap(&format!("l_last-{l}"), x2)?;
             ix = (ix + 2) % 3;
         }
+        if let Some(ms) = ds {
+            // the last layer's output, when a target
+            if run.2 == g.n_layer {
+                self.dspark_mean(p, ms, g.n_layer, &ring[ix], t)?;
+            }
+        }
         Ok(ring.swap_remove(ix))
+    }
+
+    /// The DSpark drafter's target `l` (the streams x [t, 4, d] going into layer l): their mean for the pass's last
+    /// rows into `ms.mh`
+    fn dspark_mean(&self, p: &Part, ms: &mut DsS, l: u64, x: &DevBuf, t: usize) -> Result<()> {
+        let g = &self.m.g;
+        let Some(k) = g.dspark.as_ref().and_then(|c| c.targets.iter().position(|x| *x == l)) else { return Ok(()) };
+        let d = g.n_embd as usize;
+        let keep = t.min(MTP_KEEP);
+        let mean = p.arena.f32(keep * d)?;
+        p.ops.hc_mean(&x.view((t - keep) * 4 * d * 4, keep * 4 * d * 4)?, &mean, keep, d)?;
+        p.ops.kcopy(&ms.mh, k * MTP_KEEP * d * 4, &mean, 0, keep * d * 4)?;
+        Ok(())
     }
 
     /// The head after the last layer (`x` [t, 4, d], on the last part) for the last `n_out` rows: the streams by the
@@ -2537,7 +2612,7 @@ impl<'g> Ds4<'g> {
             }
         }
         tap("mtp_in", &x)?;
-        let y = self.run_layers(layers, (pi, ml, ml + 1), x, slot0, toks, &mut *tap)?;
+        let y = self.run_layers(layers, (pi, ml, ml + 1), x, slot0, toks, None, &mut *tap)?;
         let out = match head {
             Some((chain, chain_pos)) => {
                 o.kcopy(chain, 0, &y, (n - 1) * 4 * d * 4, 4 * d * 4)?;
@@ -2550,13 +2625,194 @@ impl<'g> Ds4<'g> {
         Ok(out)
     }
 
+    /// The pass's rows (their means at the targets, in `ms.mh`) into each DSpark stage's window: main_x =
+    /// main_norm(main_proj(the means)), the stage's key kv_norm(wkv(main_x)) rotated at the row's position, into its
+    /// block's raw ring (only the last 128 rows: the window). A rolled back row's key stays in its slot until that
+    /// position is fed again; the draft reads only the window before its position, which that slot is not in.
+    fn dspark_push(&self, layers: &[Att], ms: &DsS, pos0: usize, t: usize) -> Result<()> {
+        let g = &self.m.g;
+        let Some(c) = g.dspark.as_ref() else { return Ok(()) };
+        let (d, hd, rd, eps) = (g.n_embd as usize, g.head_dim as usize, g.rope_dim as usize, g.rms_eps as f32);
+        let p = self.parts.last().unwrap();
+        let o = &p.ops;
+        let m0 = self.mark(p);
+        p.arena.reset();
+        let nt = c.targets.len();
+        let keep = t.min(MTP_KEEP);
+        let first = pos0 + t - keep;
+        // [targets][keep][d] -> [keep][targets][d]: main_hidden is the targets' means side by side
+        let src = if keep == MTP_KEEP {
+            ms.mh.view(0, nt * keep * d * 4)?
+        } else {
+            let s = p.arena.f32(nt * keep * d)?;
+            for k in 0..nt {
+                o.kcopy(&s, k * keep * d * 4, &ms.mh, k * MTP_KEEP * d * 4, keep * d * 4)?;
+            }
+            s
+        };
+        let cat = p.arena.f32(keep * nt * d)?;
+        o.permute(&src, &cat, nt, keep, d)?;
+        let (n, skip) = (keep.min(g.window as usize), keep.saturating_sub(g.window as usize));
+        let catv = cat.view(skip * nt * d * 4, n * nt * d * 4)?;
+        let mx = p.mm(0, Role::DsMainProj, &catv, n)?;
+        let mxn = p.arena.f32(n * d)?;
+        o.rms_norm(&mx, Some(p.vec(0, Role::DsMainNorm)?), &mxn, n, d, eps)?;
+        for ti in 0..g.n_mtp {
+            let l = g.n_layer + ti;
+            let kv = p.mm(l, Role::Kv, &mxn, n)?;
+            let kvn = p.arena.f32(n * hd)?;
+            o.rms_norm(&kv, Some(p.vec(l, Role::KvNorm)?), &kvn, n, hd, eps)?;
+            o.rope(&kvn, n, 1, hd, hd, hd - rd, rd, first + skip, 1, self.m.rope(l), false)?;
+            o.ring_put(&kvn, &layers[l as usize].raw, n, first + skip, raw_ring(), hd)?;
+        }
+        self.lap(p, "DSpark: window keys", m0);
+        Ok(())
+    }
+
+    /// A DSpark stage's attention over the draft block x [b, d] at positions pos..: each row reads the window's keys
+    /// (the stage's ring, positions pos - 128 .. pos - 1) and every key of the block (no causal mask), with the sinks;
+    /// the output rotated back and through the grouped o_a and o_b, as the layers' attention
+    fn dspark_attend(&self, p: &Part, l: u64, x: &DevBuf, ring: &DevBuf, pos: usize, b: usize) -> Result<DevBuf> {
+        let g = &self.m.g;
+        let o = &p.ops;
+        let eps = g.rms_eps as f32;
+        let (nh, hd, rd, ql) = (g.n_head as usize, g.head_dim as usize, g.rope_dim as usize, g.q_lora as usize);
+        let (ng, ol) = (g.o_groups as usize, g.o_lora as usize);
+        let gw = nh * hd / ng;
+        let rope = self.m.rope(l);
+        let qa = p.mm(l, Role::QA, x, b)?;
+        let qr = p.arena.f32(b * ql)?;
+        o.rms_norm(&qa, Some(p.vec(l, Role::QANorm)?), &qr, b, ql, eps)?;
+        let q0 = p.mm(l, Role::QB, &qr, b)?;
+        let q = p.arena.f32(b * nh * hd)?;
+        o.rms_norm(&q0, None, &q, b * nh, hd, eps)?;
+        o.rope(&q, b, nh, nh * hd, hd, hd - rd, rd, pos, 1, rope, false)?;
+        let kv0 = p.mm(l, Role::Kv, x, b)?;
+        let kv = p.arena.f32(b * hd)?;
+        o.rms_norm(&kv0, Some(p.vec(l, Role::KvNorm)?), &kv, b, hd, eps)?;
+        o.rope(&kv, b, 1, hd, hd, hd - rd, rd, pos, 1, rope, false)?;
+        // the keys as one list: the window's (copied out of the ring), then the block's; every row picks all of them
+        let rr = raw_ring();
+        let nw = pos.min(g.window as usize);
+        let nk = nw + b;
+        // (rows past the list: the kernel's bound for rows that see nk + 1 .. nk + b of them)
+        let keys = p.arena.bytes((nk + b + 1) * hd * 2)?;
+        let row = hd * 2;
+        if nw > 0 {
+            let first = (pos - nw) % rr;
+            let a = nw.min(rr - first);
+            o.kcopy(&keys, 0, ring, first * row, a * row)?;
+            if a < nw {
+                o.kcopy(&keys, a * row, ring, 0, (nw - a) * row)?;
+            }
+        }
+        o.rows_f16(&kv, &keys, b, nw, hd)?;
+        let sel: Vec<u8> = (0..b).flat_map(|_| 0..nk as i32).flat_map(|i| i.to_le_bytes()).collect();
+        let selb = p.arena.bytes(sel.len())?;
+        p.upload(&selb, &sel)?;
+        let att = p.arena.f32(b * nh * hd)?;
+        // as compressed keys at ratio 1 seen from position nk (each row sees more than nk of them, so the picks apply),
+        // no raw window
+        o.attend(&q, &keys, 1, Some((&keys, 1, nk + b + 1)), Some((&selb, nk)), p.vec(l, Role::Sinks)?, &att, b, nh, nk, 0, 1.0 / (hd as f32).sqrt())?;
+        o.rope(&att, b, nh, nh * hd, hd, hd - rd, rd, pos, 1, rope, true)?;
+        let gm = p.groups.get(&l).ok_or("o_a's groups")?;
+        let perm = q.view(0, b * nh * hd * 4)?;
+        o.permute(&att, &perm, b, ng, gw)?;
+        let og = p.arena.f32(b * ng * ol)?;
+        for (gi, w) in gm.iter().enumerate() {
+            p.matmul(w, b, (&perm, gi * b * gw, gw), (&og, gi * b * ol, ol), false)?;
+        }
+        let oa = p.arena.f32(b * ng * ol)?;
+        o.permute(&og, &oa, ng, b, ol)?;
+        p.mm(l, Role::OutB, &oa, b)
+    }
+
+    /// The DSpark draft after the committed token `tail` (fed next, at position `pos`): the block [tail, noise ...]
+    /// through the stages (each: mHC, its attention, mHC, its MoE - a stage's experts not in VRAM left out), its
+    /// head's mHC and norm into the shared output matrix, then token by token the Markov bias of the previous token
+    /// (tail, then each draft) added and the argmax taken. Up to `k` drafts, for positions pos + 1 ..
+    fn dspark_draft(&self, layers: &[Att], tail: u32, pos: usize, k: usize, tap: Tap) -> Result<Vec<u32>> {
+        let g = &self.m.g;
+        let Some(c) = g.dspark.as_ref() else { return Ok(Vec::new()) };
+        let (d, eps) = (g.n_embd as usize, g.rms_eps as f32);
+        let b = c.block as usize;
+        let k = k.min(b);
+        if k == 0 || pos == 0 {
+            return Ok(Vec::new());
+        }
+        let p = self.parts.last().unwrap();
+        let o = &p.ops;
+        let gpu = &o.gpu;
+        let mut toks = vec![c.noise; b];
+        toks[0] = tail;
+        p.arena.reset();
+        let e0 = self.embed(p, &toks)?;
+        let mut x = DevBuf::f32(gpu, b * 4 * d)?;
+        for ti in 0..b {
+            for st in 0..4 {
+                o.kcopy(&x, (ti * 4 + st) * d * 4, &e0, ti * d * 4, d * 4)?;
+            }
+        }
+        let x1 = DevBuf::f32(gpu, b * 4 * d)?;
+        let mut x2 = DevBuf::f32(gpu, b * 4 * d)?;
+        let ws = [DevBuf::f32(gpu, b * 4 * d)?, DevBuf::f32(gpu, b * d)?, DevBuf::f32(gpu, b * d)?, DevBuf::f32(gpu, b * 4)?, DevBuf::f32(gpu, b * 16)?,
+                  DevBuf::f32(gpu, b * 4)?];
+        for si in 0..g.n_mtp {
+            let l = g.n_layer + si;
+            p.arena.reset();
+            let (normed, post, comb) = (&ws[2], &ws[3], &ws[4]);
+            self.hc_pre(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &x, &ws, b)?;
+            let att = self.timed(p, "DSpark: attention", || self.dspark_attend(p, l, normed, &layers[l as usize].raw, pos, b))?;
+            o.hc_post(&att, &x, post, comb, &x1, b, d)?;
+            self.hc_pre(p, l, Role::HcFfnFn, Role::HcFfnBase, Role::HcFfnScale, Role::FfnNorm, &x1, &ws, b)?;
+            let ffn = self.timed(p, "DSpark: moe", || self.moe(p, l, &toks, normed, &mut *tap))?;
+            o.hc_post(&ffn, &x1, post, comb, &x2, b, d)?;
+            std::mem::swap(&mut x, &mut x2);
+        }
+        // the head: the rows drafts are taken from (row i: the token after position pos + i)
+        p.arena.reset();
+        let xv = x.view(0, k * 4 * d * 4)?;
+        let flat = p.arena.f32(k * 4 * d)?;
+        o.rms_norm(&xv, None, &flat, k, 4 * d, eps)?;
+        let w = p.mat(0, Role::DsHcFn)?;
+        let mixes = p.arena.f32(k * 4)?;
+        p.matmul(w, k, (&flat, 0, w.cols), (&mixes, 0, w.rows), false)?;
+        let h = p.arena.f32(k * d)?;
+        o.hc_head(&mixes, p.vec(0, Role::DsHcScale)?, p.vec(0, Role::DsHcBase)?, &xv, &h, k, d, g.hc_eps as f32)?;
+        let hn = p.arena.f32(k * d)?;
+        o.rms_norm(&h, Some(p.vec(0, Role::DsOutNorm)?), &hn, k, d, eps)?;
+        let logits = p.mm(0, Role::Output, &hn, k)?;
+        tap("dspark_logits", &logits)?;
+        let vocab = g.n_vocab as usize;
+        let emb = p.mat(0, Role::DsMarkovEmbd)?;
+        let me = p.arena.f32(emb.cols)?;
+        let idx = p.arena.bytes(64)?;
+        let mut out = Vec::with_capacity(k);
+        let mut prev = tail;
+        for i in 0..k {
+            p.upload(&idx, &(prev as i32).to_le_bytes())?;
+            o.gather(&emb.buf, &idx, &me, 1, emb.cols)?;
+            let bias = p.mm(0, Role::DsMarkovHead, &me, 1)?;
+            let row = logits.view(i * vocab * 4, vocab * 4)?;
+            o.add(&row, &bias, vocab)?;
+            let v = match p.read_start(&[(&row, vocab)])? {
+                Some((tk, spans)) => p.read_finish(tk, &spans)?.into_iter().next().unwrap_or_default(),
+                None => row.to_f32()?,
+            };
+            prev = argmax(&v);
+            out.push(prev);
+        }
+        Ok(out)
+    }
+
     pub fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder { logits, next: None, look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft2: None, mtp: draft && self.mtp.is_some(), drafted: 0, accepted: 0 }
+        Decoder { logits, next: None, look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft2: None, mtp: draft && self.mtp.is_some(), ds_drafts: Vec::new(),
+                  dspark: draft && self.dspark, drafted: 0, accepted: 0 }
     }
 
     pub fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
         Decoder { logits: Vec::new(), next: Some(next), look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft2: None, mtp: draft && self.mtp.is_some(),
-                  drafted: 0, accepted: 0 }
+                  ds_drafts: Vec::new(), dspark: draft && self.dspark, drafted: 0, accepted: 0 }
     }
 
     /// The next committed token(s): one, or more when prompt-lookup drafts (NS_NGRAM) are accepted - each exactly when
@@ -2570,7 +2826,39 @@ impl<'g> Ds4<'g> {
             }
             _ => Vec::new(),
         };
-        let (out, tail) = if let (Some(x), true) = (dec.next, ng.len() >= 2) {
+        let ds: Vec<u32> = match dec.next {
+            Some(_) if dec.dspark && ng.len() < 2 => {
+                let mut v = std::mem::take(&mut dec.ds_drafts);
+                v.truncate(sess.max_ctx.saturating_sub(sess.pos + 1).min(MAX_VERIFY - 1));
+                v
+            }
+            _ => Vec::new(),
+        };
+        let (out, tail) = if let (Some(x), false) = (dec.next, ds.is_empty()) {
+            // the DSpark drafts verified with the token in one pass, each kept exactly when the token drawn for its
+            // position is the draft itself
+            let mut toks = vec![x];
+            toks.extend_from_slice(&ds);
+            let rows = self.forward_rows(sess, &toks, toks.len(), &mut *tap)?;
+            let mut out = Vec::with_capacity(toks.len());
+            for (i, r) in rows.iter().enumerate() {
+                let y = smp.sample(r);
+                out.push(y);
+                if i < ds.len() {
+                    dec.drafted += 1;
+                    if y == ds[i] {
+                        dec.accepted += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if out.len() < toks.len() {
+                self.rollback(sess, out.len())?;
+            }
+            let tail = *out.last().unwrap();
+            (out, tail)
+        } else if let (Some(x), true) = (dec.next, ng.len() >= 2) {
             let mut toks = vec![x];
             toks.extend_from_slice(&ng);
             let rows = self.forward_rows(sess, &toks, toks.len(), &mut *tap)?;
@@ -2650,6 +2938,12 @@ impl<'g> Ds4<'g> {
         dec.draft2 = match (dec.draft, mtp_drafts() >= 2, sess.mtp.as_mut()) {
             (Some(d), true, Some(ms)) => self.mtp_chain(&sess.layers, ms, d, sess.max_ctx, &mut *tap)?.map(|l| argmax(&l)),
             _ => None,
+        };
+        dec.ds_drafts = if dec.dspark && sess.ds.is_some() && sess.pos + 2 <= sess.max_ctx {
+            let p = self.parts.last().unwrap();
+            self.timed(p, "DSpark draft", || self.dspark_draft(&sess.layers, tail, sess.pos, dspark_drafts(), &mut *tap))?
+        } else {
+            Vec::new()
         };
         dec.next = Some(tail);
         Ok(out)
@@ -2735,7 +3029,7 @@ impl<'g> Ds4<'g> {
         // the draft block: only its experts in VRAM (the rest read in after this pass)
         let fill = if g.is_mtp(l) { p.draft_pick(l, &mut by) } else { Vec::new() };
         if by.is_empty() {
-            p.draft_fill(&fill)?;
+            p.draft_fill(l, &fill)?;
             return Ok(y);
         }
         // the shared expert (queued above), then each routed expert added into it
@@ -3055,7 +3349,7 @@ impl<'g> Ds4<'g> {
             self.timed(p, "expert prefetch", || p.prefetch(&self.m, l + 1, &want, pf))?;
         }
         if g.is_mtp(l) {
-            self.timed(p, "draft experts: reading", || p.draft_fill(&fill))?;
+            self.timed(p, "draft experts: reading", || p.draft_fill(l, &fill))?;
         }
         Ok(y)
     }

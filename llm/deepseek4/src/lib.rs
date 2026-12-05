@@ -58,7 +58,64 @@ pub fn kind() -> EngineKind {
                  info: tools::info, kernels: Some(tools::kernels), chat: nextsycl_tok::deepseek4_chat, options: OPTIONS, prepare: Some(mtp::prepare) }
 }
 
+/// DeepSeek-V4-Flash-0731 (`general.version` 0731, `deepseek4.0731` to the runtime): the same engine and file form,
+/// its own prompt (the efforts' instructions of its template) and its DSpark drafter beside it
+pub fn kind_0731() -> EngineKind {
+    EngineKind { archs: &["deepseek4.0731"], name: "DeepSeek-V4-Flash-0731 (the deepseek4 engine; its prompt and its DSpark drafter)", load, info: tools::info,
+                 kernels: Some(tools::kernels), chat: nextsycl_tok::deepseek4_0731_chat, options: OPTIONS, prepare: None }
+}
+
+/// The DSpark drafter's file (V4-Flash-0731's speculative module, published apart as `dspark-*.gguf`, architecture
+/// `dflash`): NS_DS4_DSPARK names it (0: none), else the first such file beside the model or in its parent folder
+pub fn drafter(f: &Gguf) -> Option<std::path::PathBuf> {
+    match std::env::var("NS_DS4_DSPARK").ok().as_deref() {
+        Some("0") => return None,
+        Some(p) if !p.is_empty() && p != "1" => return Some(std::path::PathBuf::from(p)).filter(|p| p.is_file()),
+        _ => {}
+    }
+    let dir = f.paths.first()?.parent()?;
+    for d in [Some(dir), dir.parent()].into_iter().flatten() {
+        let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(d).ok()?.filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dspark-") && n.ends_with(".gguf")))
+            .collect();
+        found.sort();
+        if let Some(p) = found.into_iter().next() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// The drafter file's settings (`dflash.*`): its block, noise token, target layers and Markov rank
+fn dspark_settings(path: &std::path::Path) -> std::result::Result<model::Dspark, String> {
+    let d = Gguf::open(path).map_err(|e| e.0)?;
+    if d.architecture() != "dflash" {
+        return Err(format!("{}: architecture {:?}, not a DSpark drafter (dflash)", path.display(), d.architecture()));
+    }
+    let u = |k: &str| d.arch_meta(k).and_then(nextsycl_gguf::Value::as_u64);
+    let targets: Vec<u64> = d.arch_meta("target_layers").and_then(nextsycl_gguf::Value::as_array).map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
+        .unwrap_or_default();
+    let noise = d.meta("tokenizer.ggml.mask_token_id").and_then(nextsycl_gguf::Value::as_u64).ok_or("the drafter names no mask (noise) token")?;
+    let markov_rank = d.tensor("markov_w1.weight").map(|t| t.shape.last().copied().unwrap_or(0)).unwrap_or(0);
+    Ok(model::Dspark { block: u("block_size").ok_or("dflash.block_size is missing")?, noise: noise as u32, targets, markov_rank })
+}
+
 fn load<'g>(f: &'g Gguf, gpus: &[Arc<nextsycl_core::Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
+    // V4-Flash-0731: its DSpark drafter attached as a further shard, its stages renamed blocks n_layer.. (the model's
+    // file held for the process)
+    if o.draft && f.tensor("blk.43.nextn.e_proj.weight").is_none() {
+        if let Some(d) = drafter(f) {
+            let ds = dspark_settings(&d).map_err(nextsycl_core::Error)?;
+            let n_layer = f.arch_meta("block_count").and_then(nextsycl_gguf::Value::as_u64).unwrap_or(0);
+            if n_layer != model::DSPARK_AFTER {
+                return Err(nextsycl_core::Error(format!("the DSpark drafter follows {} layers; this file has {n_layer}", model::DSPARK_AFTER)));
+            }
+            log(format!("deepseek4: the DSpark drafter from {}", d.display()));
+            let rename = (|n: &str| model::dspark_name(model::DSPARK_AFTER, n)) as fn(&str) -> String;
+            let f: &'g Gguf = Box::leak(Box::new(Gguf::open_with_map(&f.paths[0], &[(d, rename)]).map_err(|e| nextsycl_core::Error(e.0))?));
+            return Ok(Box::new(engine::Ds4::load(f, gpus, o.expert_bytes, o.mirror_bytes, o.kv, true, Some(ds), log)?));
+        }
+    }
     // with a draft asked for and the sidecar there, the model again with it as a further shard (held for the process)
     let side = f.paths.first().and_then(|p| p.parent()).map(|d| d.join(mtp::SIDECAR)).filter(|p| p.is_file());
     let f: &'g Gguf = match (o.draft, side) {
@@ -68,7 +125,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<nextsycl_core::Gpu>], o: &LoadOptions, log:
         }
         _ => f,
     };
-    Ok(Box::new(engine::Ds4::load(f, gpus, o.expert_bytes, o.mirror_bytes, o.kv, o.draft, log)?))
+    Ok(Box::new(engine::Ds4::load(f, gpus, o.expert_bytes, o.mirror_bytes, o.kv, o.draft, None, log)?))
 }
 
 // ---- the contract's opaque handles over this engine's own types
@@ -139,17 +196,17 @@ impl Engine for engine::Ds4<'_> {
         self.load_bytes
     }
     fn has_draft(&self) -> bool {
-        self.mtp.is_some()
+        self.mtp.is_some() || self.dspark
     }
     fn prefill_chunk(&self) -> usize {
         engine::prefill_chunk()
     }
     fn max_verify(&self) -> usize {
         // the prompt-lookup drafts' pass (NS_NGRAM)
-        (engine::ngram_k() + 1).max(if self.mtp.is_some() { 3 } else { 1 }).min(engine::MAX_VERIFY)
+        (engine::ngram_k() + 1).max(if self.mtp.is_some() { 3 } else { 1 }).max(if self.dspark { engine::dspark_drafts() + 1 } else { 1 }).min(engine::MAX_VERIFY)
     }
     fn cache_fingerprint(&self) -> String {
-        format!("deepseek4 raw-ring={} nsd42{}", engine::raw_ring(), if self.mtp.is_some() { " mtp" } else { "" })
+        format!("deepseek4 raw-ring={} nsd42{}{}", engine::raw_ring(), if self.mtp.is_some() { " mtp" } else { "" }, if self.dspark { " dspark" } else { "" })
     }
 
     fn session(&self, max_ctx: usize) -> Result<Session> {
