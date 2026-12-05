@@ -28,12 +28,40 @@ pub struct SiloFns {
     pub route: Option<unsafe extern "C" fn(Gpu, *const f32, *mut i32, *mut f32, i64, i64, i64) -> c_int>,
     /// the MTP block's input rows (gdec.cpp)
     pub cat_streams: Option<unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int>,
+    /// the prompt pass's QSA attention on XMX a block of 4 rows over their pools' union (xattn.cpp; sattn_tiered's arguments)
+    #[allow(clippy::type_complexity)]
+    pub xattn_rb: Option<unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int>,
+    /// the indexer's scores of a decode / verify pass (idx.cpp; ns_q4_idx_score's numbers; the position by value or on the card)
+    #[allow(clippy::type_complexity)]
+    pub idx_dec: Option<unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, *const i64, i64, i64, f32) -> c_int>,
+    /// the indexer's top-k (idx.cpp; ns_topk's arguments and selection)
+    pub topk: Option<unsafe extern "C" fn(Gpu, *const f32, *mut i32, i64, i64, i64, i64) -> c_int>,
+    /// the fused decode kernels (fuse.cpp; None in a silo without them)
+    pub fuse: Option<Fuse>,
+    /// the prompt pass's indexer scores, blocked (idx.cpp; ns_q4_idx_score's arguments and numbers): supported (heads, dim), the call
+    #[allow(clippy::type_complexity)]
+    pub idx_score: Option<(unsafe extern "C" fn(i64, i64) -> c_int, unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int)>,
     /// the prompt pass's QSA attention on XMX (xattn.cpp): supported, the call (sattn_tiered's arguments)
     #[allow(clippy::type_complexity)]
     pub xattn: Option<(
         unsafe extern "C" fn(i64, i64, i64) -> c_int,
         unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
     )>,
+}
+
+/// The silo's fused decode kernels (q4s.h, fuse.cpp): the plain launches' numbers bit for bit
+#[allow(clippy::type_complexity)]
+pub struct Fuse {
+    pub q80_multi: unsafe extern "C" fn(Gpu, c_int, *const *const c_void, *const *mut f32, *const i64, *const c_void, i64, i64) -> c_int,
+    pub experts_pair: unsafe extern "C" fn(Gpu, c_int, *const c_void, *const c_void, i64, *const i32, *const c_void, i64, i64, *mut f32, *mut f32, i64, i64, i64) -> c_int,
+    pub gate_mul_q: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64, *mut c_void, i64, i64, i64) -> c_int,
+    pub ffn_tail: unsafe extern "C" fn(Gpu, *const f32, *const f32, i64, *const f32, *const f32, *mut f32, i64, i64) -> c_int,
+    pub combine_norm: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, *const f32, *mut f32, *mut c_void, i64, i64, i64, f32) -> c_int,
+    pub lo_q: unsafe extern "C" fn(Gpu, *const f32, i64, *mut f32, *mut f32, *mut c_void, i64, i64, i64) -> c_int,
+    pub mix_q: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, *mut c_void, i64, i64, i64) -> c_int,
+    pub swiglu_q: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *mut c_void, i64) -> c_int,
+    pub gdn_out_q: unsafe extern "C" fn(Gpu, *const f32, *const f32, i64, *const f32, *mut f32, *mut c_void, i64, i64, i64, f32) -> c_int,
+    pub gdn_prep: unsafe extern "C" fn(Gpu, *const f32, i64, *mut f32, *mut f32, *mut f32, i64, i64, i64, i64, f32) -> c_int,
 }
 
 /// The silo's decode kernels that read the first position from device memory (q4s.h, gdec.cpp)
@@ -189,6 +217,48 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                         experts: std::mem::transmute::<*mut c_void, _>(f),
                         xattn: {
                             let (a, b) = (s.symbol("ns_q4s_sattn_xmx_supported"), s.symbol("ns_q4s_sattn_xmx"));
+                            (!a.is_null() && !b.is_null()).then(|| (std::mem::transmute::<*mut c_void, _>(a), std::mem::transmute::<*mut c_void, _>(b)))
+                        },
+                        xattn_rb: {
+                            let p = s.symbol("ns_q4s_sattn_xmx_rb");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        idx_dec: {
+                            let p = s.symbol("ns_q4s_idx_score_dec");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        topk: {
+                            let p = s.symbol("ns_q4s_topk");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        fuse: {
+                            let p = [
+                                s.symbol("ns_q4s_q80_multi"),
+                                s.symbol("ns_q4s_combine_norm"),
+                                s.symbol("ns_q4s_lo_q"),
+                                s.symbol("ns_q4s_mix_q"),
+                                s.symbol("ns_q4s_swiglu_q"),
+                                s.symbol("ns_q4s_gdn_out_q"),
+                                s.symbol("ns_q4s_gdn_prep"),
+                                s.symbol("ns_q4s_ffn_tail"),
+                                s.symbol("ns_q4s_experts_pair"),
+                                s.symbol("ns_q4s_gate_mul_q"),
+                            ];
+                            p.iter().all(|x| !x.is_null()).then(|| Fuse {
+                                q80_multi: std::mem::transmute::<*mut c_void, _>(p[0]),
+                                combine_norm: std::mem::transmute::<*mut c_void, _>(p[1]),
+                                lo_q: std::mem::transmute::<*mut c_void, _>(p[2]),
+                                mix_q: std::mem::transmute::<*mut c_void, _>(p[3]),
+                                swiglu_q: std::mem::transmute::<*mut c_void, _>(p[4]),
+                                gdn_out_q: std::mem::transmute::<*mut c_void, _>(p[5]),
+                                gdn_prep: std::mem::transmute::<*mut c_void, _>(p[6]),
+                                ffn_tail: std::mem::transmute::<*mut c_void, _>(p[7]),
+                                experts_pair: std::mem::transmute::<*mut c_void, _>(p[8]),
+                                gate_mul_q: std::mem::transmute::<*mut c_void, _>(p[9]),
+                            })
+                        },
+                        idx_score: {
+                            let (a, b) = (s.symbol("ns_q4s_idx_score_tiled_supported"), s.symbol("ns_q4s_idx_score_tiled"));
                             (!a.is_null() && !b.is_null()).then(|| (std::mem::transmute::<*mut c_void, _>(a), std::mem::transmute::<*mut c_void, _>(b)))
                         },
                         route: {

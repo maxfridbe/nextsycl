@@ -36,16 +36,22 @@ int lanes_for(int n_in) {
 }
 
 // y [k][n_out] = W_{ids[k]} [n_out, n_in] . x_k for k < K: W_e at base + e * stride bytes, x_k the Q8_1 column at
-// x + (k / xdiv) * xstep blocks (xstep 0: one column for all; xdiv: the experts of a row of a verify pass share its column)
+// x + (k / xdiv) * xstep blocks (xstep 0: one column for all; xdiv: the experts of a row of a verify pass share its column);
+// with base2 (gate and up together): y2 [k][n_out] = W2_{ids[k]} . x_k too, in the same launch
 template <typename F, int L>
-void experts_launch(sycl::queue& q, const uint8_t* base, int64_t stride, const int32_t* ids, const void* x, int64_t xstep, int64_t xdiv, float* y, int n_in, int n_out, int K) {
+void experts_launch(sycl::queue& q, const uint8_t* base, const uint8_t* base2, int64_t stride, const int32_t* ids, const void* x, int64_t xstep, int64_t xdiv, float* y, float* y2,
+                    int n_in, int n_out, int K) {
     constexpr int R = WARP / L;
     const auto* X0 = static_cast<const block_q8_1*>(x);
     const unsigned groups = unsigned((std::size_t(n_out) + WARPS * R - 1) / (WARPS * R));
-    q.parallel_for(sycl::nd_range<2>(sycl::range<2>(std::size_t(K) * groups * WARPS, WARP), sycl::range<2>(WARPS, WARP)),
+    const int nmat = base2 ? 2 : 1;
+    q.parallel_for(sycl::nd_range<2>(sycl::range<2>(std::size_t(nmat) * std::size_t(K) * groups * WARPS, WARP), sycl::range<2>(WARPS, WARP)),
                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
-        const int k = int(it.get_group(0)) / int(groups), gr = int(it.get_group(0)) % int(groups);
-        const auto* W0 = reinterpret_cast<const typename F::Block*>(base + std::size_t(ids[k]) * std::size_t(stride));
+        const int kk = int(it.get_group(0)) / int(groups), gr = int(it.get_group(0)) % int(groups);
+        const bool second = kk >= K;
+        const int k = second ? kk - K : kk;
+        float* yo = second ? y2 : y;
+        const auto* W0 = reinterpret_cast<const typename F::Block*>((second ? base2 : base) + std::size_t(ids[k]) * std::size_t(stride));
         const block_q8_1* xs = X0 + std::size_t(k / xdiv) * std::size_t(xstep);
         const int lane = int(it.get_local_id(1)), l = lane % L;
         const std::size_t bpr = std::size_t(n_in / QK);
@@ -54,15 +60,16 @@ void experts_launch(sycl::queue& q, const uint8_t* base, int64_t stride, const i
         row_wide<F, L>(W0 + std::size_t(sycl::min(row, n_out - 1)) * bpr, n_in / QK, xs, l, acc);
         auto sg = it.get_sub_group();
         for (int o = L / 2; o > 0; o >>= 1) acc += sycl::permute_group_by_xor(sg, acc, o);
-        if (l == 0 && row < n_out) y[std::size_t(k) * n_out + row] = acc;
+        if (l == 0 && row < n_out) yo[std::size_t(k) * n_out + row] = acc;
     });
 }
 template <typename F>
-void experts_any(sycl::queue& q, const uint8_t* base, int64_t stride, const int32_t* ids, const void* x, int64_t xstep, int64_t xdiv, float* y, int n_in, int n_out, int K) {
+void experts_any(sycl::queue& q, const uint8_t* base, const uint8_t* base2, int64_t stride, const int32_t* ids, const void* x, int64_t xstep, int64_t xdiv, float* y, float* y2,
+                 int n_in, int n_out, int K) {
     switch (lanes_for<F>(n_in)) {
-        case 32: experts_launch<F, 32>(q, base, stride, ids, x, xstep, xdiv, y, n_in, n_out, K); return;
-        case 16: experts_launch<F, 16>(q, base, stride, ids, x, xstep, xdiv, y, n_in, n_out, K); return;
-        default: experts_launch<F, 8>(q, base, stride, ids, x, xstep, xdiv, y, n_in, n_out, K); return;
+        case 32: experts_launch<F, 32>(q, base, base2, stride, ids, x, xstep, xdiv, y, y2, n_in, n_out, K); return;
+        case 16: experts_launch<F, 16>(q, base, base2, stride, ids, x, xstep, xdiv, y, y2, n_in, n_out, K); return;
+        default: experts_launch<F, 8>(q, base, base2, stride, ids, x, xstep, xdiv, y, y2, n_in, n_out, K); return;
     }
 }
 
@@ -128,10 +135,25 @@ int ns_q4s_experts(ns_gpu* g, int type, const void* base, int64_t stride, const 
     if (xdiv < 1) xdiv = 1;
     const auto* b = static_cast<const uint8_t*>(base);
     switch (type) {
-        case 12: experts_any<TQ4K>(g->q, b, stride, ids, x_q8_1, xstep, xdiv, y, (int) n_in, (int) n_out, (int) K); break;
-        case 13: experts_any<TQ5K>(g->q, b, stride, ids, x_q8_1, xstep, xdiv, y, (int) n_in, (int) n_out, (int) K); break;
+        case 12: experts_any<TQ4K>(g->q, b, nullptr, stride, ids, x_q8_1, xstep, xdiv, y, nullptr, (int) n_in, (int) n_out, (int) K); break;
+        case 13: experts_any<TQ5K>(g->q, b, nullptr, stride, ids, x_q8_1, xstep, xdiv, y, nullptr, (int) n_in, (int) n_out, (int) K); break;
         default: q6k_experts(g->q, b, stride, ids, x_q8_1, xstep, xdiv, y, (int) n_in, (int) n_out, (int) K); break;
     }
+    return 0;
+    NS_CATCH
+}
+
+int ns_q4s_experts_pair(ns_gpu* g, int type, const void* base, const void* base2, int64_t stride, const int32_t* ids, const void* x_q8_1, int64_t xstep, int64_t xdiv, float* y,
+                        float* y2, int64_t n_in, int64_t n_out, int64_t K) {
+    NS_TRY
+    using namespace q4s_moe;
+    if ((type != 12 && type != 13) || !ns_q4s_experts_supported(type, n_in)) return ns_fail("ns_q4s_experts_pair: Q4_K or Q5_K rows of a multiple of 256");
+    if (K <= 0 || n_out <= 0) return 0;
+    if (xdiv < 1) xdiv = 1;
+    const auto* b = static_cast<const uint8_t*>(base);
+    const auto* b2 = static_cast<const uint8_t*>(base2);
+    if (type == 12) experts_any<TQ4K>(g->q, b, b2, stride, ids, x_q8_1, xstep, xdiv, y, y2, (int) n_in, (int) n_out, (int) K);
+    else experts_any<TQ5K>(g->q, b, b2, stride, ids, x_q8_1, xstep, xdiv, y, y2, (int) n_in, (int) n_out, (int) K);
     return 0;
     NS_CATCH
 }

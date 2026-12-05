@@ -486,6 +486,14 @@ struct GraphIo {
     logits: DevBuf,
 }
 
+/// A fused decode FFN's parts, summed into the residual by combine_norm
+struct Tail {
+    ys: DevBuf,
+    wts: DevBuf,
+    sd: DevBuf,
+    gl: DevBuf,
+}
+
 /// What a recorded pass's position-taking kernels read instead: the position on the card, the indexer's pools rounded up
 #[derive(Clone, Copy)]
 struct GPass {
@@ -547,6 +555,15 @@ pub struct Qwen4<'g> {
     silo_route: bool,
     /// the prompt passes' QSA attention on XMX (the silo's; NS_Q4_XATTN=0: the vector kernel)
     xattn: bool,
+    /// the silo's top-k of the indexer's scores (ns_topk's selection; NS_Q4_TOPK=0: the shared kernel)
+    silo_topk: bool,
+    /// decode passes (<= 8 rows) through the silo's fused kernels (NS_Q4_FUSE=0 off; the plain launches' numbers)
+    fuse: bool,
+    /// the prompt passes' XMX attention a block of 4 rows over their pools' union (NS_Q4_XATTN_RB=1; the one-row kernel's
+    /// numbers to float rounding)
+    xattn_rb: bool,
+    /// the prompt passes' indexer scores blocked (the silo's, the engine's numbers; NS_Q4_IDX_TILED=0: the engine's kernel)
+    idx_tiled: bool,
     /// a host-resident cache's first cells in VRAM (two tiers; needs the silo's attention; NS_Q4_KV_TIERS=0 off)
     tiers: bool,
     /// decode passes recorded as SYCL graphs and replayed (NS_Q4_GRAPHS=0 off; needs the silo's position-free kernels)
@@ -568,7 +585,27 @@ pub struct Qwen4<'g> {
 }
 
 /// The parts of a pass the profile times
-const PARTS: [&str; 9] = ["embed + engram", "hc mix", "deltanet", "qsa", "hc combine", "router + ids", "routed experts", "shared expert", "head"];
+const PARTS: [&str; 17] = [
+    "embed + engram",
+    "hc mix",
+    "deltanet",
+    "qsa",
+    "hc combine",
+    "router + ids",
+    "routed experts",
+    "shared expert",
+    "head",
+    "(of qsa) q k v",
+    "(of qsa) norms, rope, store",
+    "(of qsa) indexer projections",
+    "(of qsa) pools, indexer q",
+    "(of qsa) indexer scores",
+    "(of qsa) indexer top-k",
+    "(of qsa) attention",
+    "(of qsa) gate, output",
+];
+/// the parts that are inside another (not in the total)
+const SUB_PARTS: usize = 9;
 
 /// The arena a pass of `chunk` rows needs: ~0.3 MB a row of activations and scratch, and the scores of a row group
 fn arena_bytes(chunk: usize) -> usize {
@@ -661,7 +698,10 @@ impl<'g> Qwen4<'g> {
         let idx_round = env_str("NS_Q4_IDX_ROUND").is_none_or(|v| v != "0");
         // SAFETY: plain query.
         let split_ok = k.silo.as_ref().is_some_and(|s| unsafe { (s.sattn_split_supported)(g.head_dim as i64, g.n_head as i64, g.n_head_kv as i64) } != 0);
-        let split_part = if split_ok { env_f64("NS_Q4_SATTN_PART").map_or(64, |v| v as usize) } else { 0 };
+        // (per card, measured at 8K: the B70's 32 Xe cores take parts of 64 best - tg 74 against 70 at 128 - the B65's fewer
+        // take 128 - tg 57-58 against 53-55 at 64)
+        let part_default = if gpu.name.contains("B65") { 128 } else { 64 };
+        let split_part = if split_ok { env_f64("NS_Q4_SATTN_PART").map_or(part_default, |v| v as usize) } else { 0 };
         let split_part = if split_part > 0 { split_part.max(4) } else { 0 };
         // SAFETY: plain queries.
         let silo_experts = env_str("NS_Q4_SILO_EXPERTS").is_none_or(|v| v != "0")
@@ -674,6 +714,23 @@ impl<'g> Qwen4<'g> {
         // SAFETY: plain query.
         let xattn = env_str("NS_Q4_XATTN").is_none_or(|v| v != "0")
             && k.silo.as_ref().and_then(|s| s.xattn).is_some_and(|(sup, _)| unsafe { sup(g.head_dim as i64, g.n_head as i64, g.n_head_kv as i64) } != 0);
+        // the fused decode path: the silo's kernels, every decode product an mmvq (types and widths), the decode experts on the card
+        let mm_ok = |m: &Mat| m.cols.is_multiple_of(256) && Self::mmvq_type_ok(k, m.ty);
+        let fuse = env_str("NS_Q4_FUSE").is_none_or(|v| v != "0")
+            && !exact
+            && silo_experts
+            && mmvq_experts
+            && g.n_embd.is_multiple_of(256)
+            && g.ff_exp.is_multiple_of(256)
+            && g.ff_shared.is_multiple_of(256)
+            && k.silo.as_ref().is_some_and(|s| s.fuse.is_some())
+            && layers.iter().all(|l| {
+                let mix = match &l.mix {
+                    Mixer::Gdn(a) => [&a.qkv, &a.z, &a.beta, &a.alpha, &a.out].iter().all(|m| mm_ok(m)) && g.gdn_d == 128,
+                    Mixer::Qsa(a) => [&a.q, &a.k, &a.v, &a.o].iter().all(|m| mm_ok(m)),
+                };
+                mix && [&l.hc_attn, &l.hc_ffn].iter().all(|h| mm_ok(&h.down_inject) && mm_ok(&h.up) && h.inject) && [&l.moe.sh_gate, &l.moe.sh_up, &l.moe.sh_down].iter().all(|m| mm_ok(m))
+            });
         let graphs = env_str("NS_Q4_GRAPHS").is_none_or(|v| v != "0") && silo_experts && mmvq_experts && split_part > 0 && k.silo.as_ref().is_some_and(|s| s.gdec.is_some());
         let graph_io = if graphs {
             let heads = g.ple_heads() * g.ple_dim;
@@ -681,7 +738,7 @@ impl<'g> Qwen4<'g> {
         } else {
             None
         };
-        log(format!("silo: {}{}{}{}{}", if graphs { "decode passes as graphs; " } else { "" }, if xattn { "prompt attention on XMX; " } else { "" }, if gmoe { "prompt experts grouped (XMX); " } else { "" }, if silo_experts { "decode experts on the card's ids; " } else { "" }, match (&k.silo, split_part) {
+        log(format!("silo: {}{}{}{}{}{}", if fuse { "decode kernels fused; " } else { "" }, if graphs { "decode passes as graphs; " } else { "" }, if xattn { "prompt attention on XMX; " } else { "" }, if gmoe { "prompt experts grouped (XMX); " } else { "" }, if silo_experts { "decode experts on the card's ids; " } else { "" }, match (&k.silo, split_part) {
             (None, _) => "none (the engine's own kernels)".to_string(),
             (Some(_), 0) => "loaded; split attention off".to_string(),
             (Some(_), p) => format!("loaded; decode attention split in parts of {p} cells"),
@@ -723,6 +780,10 @@ impl<'g> Qwen4<'g> {
             silo_experts,
             gmoe,
             silo_route: env_str("NS_Q4_SILO_ROUTE").is_none_or(|v| v != "0"),
+            idx_tiled: env_str("NS_Q4_IDX_TILED").is_none_or(|v| v != "0"),
+            fuse,
+            xattn_rb: env_str("NS_Q4_XATTN_RB").is_some_and(|v| v != "0"),
+            silo_topk: env_str("NS_Q4_TOPK").is_none_or(|v| v != "0"),
             xattn,
             graphs,
             mtp,
@@ -806,7 +867,7 @@ impl<'g> Qwen4<'g> {
         }))
         .chain(self.profile.as_ref().map(|p| {
             let p = p.lock().unwrap();
-            let total: f64 = p.iter().map(|x| x.0).sum();
+            let total: f64 = p.iter().take(SUB_PARTS).map(|x| x.0).sum();
             let parts: Vec<String> = PARTS.iter().zip(p.iter()).map(|(n, (s, c))| format!("{n} {:.3} s ({:.1}%, {c} calls)", s, 100.0 * s / total.max(1e-9))).collect();
             format!("[profile, {total:.3} s timed: {}]", parts.join("; "))
         }))
@@ -1070,6 +1131,107 @@ impl<'g> Qwen4<'g> {
         self.prod(GType::F32, w.ptr().cast::<u8>().cast_const(), rows, cols, x.fp(), t, y.fp())
     }
 
+    /// The silo's fused decode kernels for a pass of `t` rows (None: the plain launches)
+    fn fz(&self, t: usize) -> Option<&ffi::Fuse> {
+        if !self.fuse || t > 8 {
+            return None;
+        }
+        self.k.silo.as_ref().and_then(|s| s.fuse.as_ref())
+    }
+
+    fn q8_bytes(&self, cols: usize, t: usize) -> usize {
+        // SAFETY: plain size query.
+        unsafe { (self.k.q8_1_bytes)(cols as i64, t as i64) }
+    }
+
+    /// y [t, rows] = W . x for the Q8_1 columns xq (t of w.cols values, already quantized)
+    fn mm_q(&self, w: &Mat, xq: &DevBuf, t: usize, y: &DevBuf) -> Result<()> {
+        if y.floats() < t * w.rows || xq.len < self.q8_bytes(w.cols, t) {
+            return Err(e(format!("mm_q {}x{}: buffers too small for {t} rows", w.rows, w.cols)));
+        }
+        self.mmvq_at(w.ty, w.ptr(), xq.ptr().cast_const().cast(), w.cols, w.rows, t, y.fp())
+    }
+
+    /// Products of matrices sharing the quantized input xq: one launch (the silo's Q8_0 kernel) when all are Q8_0 of
+    /// >= 1,024 inputs, else one mmvq each - the same sums either way
+    fn mm_many(&self, f: &ffi::Fuse, ws: &[(&Mat, &DevBuf)], xq: &DevBuf, t: usize) -> Result<()> {
+        let cols = ws[0].0.cols;
+        if ws.len() <= 4 && cols >= 1024 && ws.iter().all(|(m, _)| m.ty == GType::Q8_0 && m.cols == cols) {
+            for (m, y) in ws {
+                if y.floats() < t * m.rows {
+                    return Err(e("mm_many: an output too small"));
+                }
+            }
+            if xq.len < self.q8_bytes(cols, t) {
+                return Err(e("mm_many: the input too small"));
+            }
+            let w: Vec<*const std::ffi::c_void> = ws.iter().map(|(m, _)| m.ptr().cast()).collect();
+            let y: Vec<*mut f32> = ws.iter().map(|(_, y)| y.fp()).collect();
+            let rows: Vec<i64> = ws.iter().map(|(m, _)| m.rows as i64).collect();
+            // SAFETY: the matrices are rows x cols Q8_0 on the card, y each t * rows floats, xq t columns (checked above); the arrays are read at the call.
+            return ffi::check(unsafe { (f.q80_multi)(self.raw(), ws.len() as i32, w.as_ptr(), y.as_ptr(), rows.as_ptr(), xq.ptr().cast_const(), cols as i64, t as i64) }, "q80_multi");
+        }
+        for (m, y) in ws {
+            self.mm_q(m, xq, t, y)?;
+        }
+        Ok(())
+    }
+
+    /// The fused residual update + the next mixer's stream norm (+ its Q8_1 input): R += blk (or the FFN's tail, summed
+    /// first) x 2 sigmoid(inj); with `nw`, xn = hc_norm(R) and xq its blocks
+    #[allow(clippy::too_many_arguments)]
+    fn combine_norm(&self, f: &ffi::Fuse, r: &DevBuf, blk: Option<&DevBuf>, tail: Option<&Tail>, inj: Option<&DevBuf>, nw: Option<&DevBuf>, xn: &DevBuf, xq: &DevBuf, t: usize) -> Result<()> {
+        let g = &self.g;
+        let nul = std::ptr::null::<f32>();
+        let ar = self.ar();
+        let m = ar.mark();
+        let summed;
+        let blk = match tail {
+            Some(x) => {
+                summed = ar.f32(t * g.n_embd)?;
+                // SAFETY: ys t * K * n floats, wts t * K, sd / summed t * n, gl t.
+                ffi::check(unsafe { (f.ffn_tail)(self.raw(), x.ys.fp(), x.wts.fp(), g.n_used as i64, x.sd.fp(), x.gl.fp(), summed.fp(), t as i64, g.n_embd as i64) }, "ffn_tail")?;
+                Some(&summed)
+            }
+            None => blk,
+        };
+        // SAFETY: r / xn t * 4 * n floats, xq their blocks, blk t * n, inj t * 4, nw [4, n] (the callers').
+        let rc = unsafe {
+            (f.combine_norm)(self.raw(), r.fp(), blk.map_or(nul, |b| b.fp().cast_const()), inj.map_or(nul, |b| b.fp().cast_const()), nw.map_or(nul, |b| b.fp().cast_const()), xn.fp(), xq.ptr(), t as i64, g.hc as i64,
+                             g.n_embd as i64, g.eps)
+        };
+        ar.rewind(m);
+        ffi::check(rc, "combine_norm")
+    }
+
+    /// hc_mix on the streams' norm xn (and its blocks xq) already made: the mixed row [t, n], its Q8_1 blocks, the inject weights [t, 4]
+    fn hc_mix_fz(&self, f: &ffi::Fuse, hc: &Hc, xn: &DevBuf, xq: &DevBuf, t: usize) -> Result<(DevBuf, DevBuf, DevBuf)> {
+        let g = &self.g;
+        let (n, s, rank) = (g.n_embd, g.hc, g.hc_rank);
+        let ar = self.ar();
+        let mixed = ar.f32(t * n)?;
+        let mq = ar.bytes(self.q8_bytes(n, t))?;
+        let inj = ar.f32(t * s)?;
+        let m = ar.mark();
+        let ld = rank + s;
+        let li = ar.f32(t * ld)?;
+        let lo = ar.f32(t * rank)?;
+        let loq = ar.bytes(self.q8_bytes(rank, t))?;
+        let gate = ar.f32(t * s * n)?;
+        self.mm_q(&hc.down_inject, xq, t, &li)?;
+        // SAFETY: li t * ld floats, lo t * rank, inj t * 4, loq its blocks; xn / gate t * 4 * n, mixed t * n, mq its blocks.
+        unsafe {
+            ffi::check((f.lo_q)(self.raw(), li.fp(), ld as i64, lo.fp(), inj.fp(), loq.ptr(), t as i64, rank as i64, s as i64), "lo_q")?;
+        }
+        self.mm_q(&hc.up, &loq, t, &gate)?;
+        // SAFETY: as above.
+        unsafe {
+            ffi::check((f.mix_q)(self.raw(), xn.fp(), gate.fp(), mixed.fp(), mq.ptr(), t as i64, s as i64, n as i64), "mix_q")?;
+        }
+        ar.rewind(m);
+        Ok((mixed, mq, inj))
+    }
+
     // ---- hyper-connections
 
     /// The mixed stream [t, n] and the inject weights [t, 4] (None: the final mixer's) of the streams `r` [t, 4, n]
@@ -1165,7 +1327,7 @@ impl<'g> Qwen4<'g> {
 
     /// A DeltaNet layer on h [t, n]: its output [t, n]
     #[allow(clippy::too_many_arguments)]
-    fn gdn_layer(&self, a: &Gdn, st: &GdnState, snap: Option<&(DevBuf, DevBuf)>, l: usize, h: &DevBuf, t: usize, tap: Tap) -> Result<DevBuf> {
+    fn gdn_layer(&self, a: &Gdn, st: &GdnState, snap: Option<&(DevBuf, DevBuf)>, l: usize, h: &DevBuf, t: usize, tap: Tap, mq: Option<(&ffi::Fuse, &DevBuf)>) -> Result<DevBuf> {
         let g = &self.g;
         let (hv, hk, d, cd, inner) = (g.gdn_v, g.gdn_k, g.gdn_d, g.conv_dim(), g.inner());
         let ar = self.ar();
@@ -1175,10 +1337,14 @@ impl<'g> Qwen4<'g> {
         let z = ar.f32(t * inner)?;
         let beta = ar.f32(t * hv)?;
         let alpha = ar.f32(t * hv)?;
-        self.matmul(&a.qkv, h, t, &qkv)?;
-        self.matmul(&a.z, h, t, &z)?;
-        self.matmul(&a.beta, h, t, &beta)?;
-        self.matmul(&a.alpha, h, t, &alpha)?;
+        if let Some((f, hq)) = mq {
+            self.mm_many(f, &[(&a.qkv, &qkv), (&a.z, &z), (&a.beta, &beta), (&a.alpha, &alpha)], hq, t)?;
+        } else {
+            self.matmul(&a.qkv, h, t, &qkv)?;
+            self.matmul(&a.z, h, t, &z)?;
+            self.matmul(&a.beta, h, t, &beta)?;
+            self.matmul(&a.alpha, h, t, &alpha)?;
+        }
         let eg = ar.f32(t * hv * d)?;
         let co = ar.f32(t * cd)?;
         let q = ar.f32(t * hv * d)?;
@@ -1194,36 +1360,58 @@ impl<'g> Qwen4<'g> {
             let (ss, sc) = snap.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |x| (x.0.fp(), x.1.fp()));
             ffi::check((self.k.conv_silu)(raw, qkv.fp(), st.conv.fp(), a.conv.fp(), co.fp(), t as i64, cd as i64, g.gdn_conv as i32, sc), "conv_silu")?;
             tap(&format!("conv_output_silu-{l}"), &co)?;
-            ffi::check((self.k.expand)(raw, co.fp(), cd as i64, q.fp(), t as i64, hk as i64, hv as i64, d as i64), "expand q")?;
-            ffi::check((self.k.expand)(raw, co.fp().add(qd), cd as i64, kk.fp(), t as i64, hk as i64, hv as i64, d as i64), "expand k")?;
-            ffi::check((self.k.expand)(raw, co.fp().add(2 * qd), cd as i64, v.fp(), t as i64, hv as i64, hv as i64, d as i64), "expand v")?;
-            ffi::check((self.k.l2_norm)(raw, q.fp(), (t * hv) as i64, d as i64, g.eps), "l2 q")?;
-            ffi::check((self.k.l2_norm)(raw, kk.fp(), (t * hv) as i64, d as i64, g.eps), "l2 k")?;
+            if let Some((f, _)) = mq {
+                ffi::check((f.gdn_prep)(raw, co.fp(), cd as i64, q.fp(), kk.fp(), v.fp(), t as i64, hk as i64, hv as i64, d as i64, g.eps), "gdn_prep")?;
+            } else {
+                ffi::check((self.k.expand)(raw, co.fp(), cd as i64, q.fp(), t as i64, hk as i64, hv as i64, d as i64), "expand q")?;
+                ffi::check((self.k.expand)(raw, co.fp().add(qd), cd as i64, kk.fp(), t as i64, hk as i64, hv as i64, d as i64), "expand k")?;
+                ffi::check((self.k.expand)(raw, co.fp().add(2 * qd), cd as i64, v.fp(), t as i64, hv as i64, hv as i64, d as i64), "expand v")?;
+                ffi::check((self.k.l2_norm)(raw, q.fp(), (t * hv) as i64, d as i64, g.eps), "l2 q")?;
+                ffi::check((self.k.l2_norm)(raw, kk.fp(), (t * hv) as i64, d as i64, g.eps), "l2 k")?;
+            }
             ffi::check((self.k.kda_scan)(raw, q.fp(), kk.fp(), v.fp(), eg.fp(), beta.fp(), st.s.fp(), o.fp(), t as i64, hv as i64, d as i64, ss), "delta rule")?;
-            ffi::check((self.k.gdn_out)(raw, o.fp(), z.fp(), inner as i64, a.norm.fp(), y.fp(), t as i64, hv as i64, d as i64, g.eps), "gated norm")?;
+            if mq.is_none() {
+                ffi::check((self.k.gdn_out)(raw, o.fp(), z.fp(), inner as i64, a.norm.fp(), y.fp(), t as i64, hv as i64, d as i64, g.eps), "gated norm")?;
+            }
         }
-        tap(&format!("attn_output-{l}"), &o)?;
-        tap(&format!("final_output-{l}"), &y)?;
-        self.matmul(&a.out, &y, t, &out)?;
+        if let Some((f, _)) = mq {
+            let yq = ar.bytes(self.q8_bytes(inner, t))?;
+            // SAFETY: o / y t * inner floats, z rows inner apart, yq its blocks.
+            ffi::check(unsafe { (f.gdn_out_q)(raw, o.fp(), z.fp(), inner as i64, a.norm.fp(), y.fp(), yq.ptr(), t as i64, hv as i64, d as i64, g.eps) }, "gdn_out_q")?;
+            tap(&format!("attn_output-{l}"), &o)?;
+            tap(&format!("final_output-{l}"), &y)?;
+            self.mm_q(&a.out, &yq, t, &out)?;
+        } else {
+            tap(&format!("attn_output-{l}"), &o)?;
+            tap(&format!("final_output-{l}"), &y)?;
+            self.matmul(&a.out, &y, t, &out)?;
+        }
         ar.rewind(m);
         Ok(out)
     }
 
     /// A QSA layer on h [t, n] at positions p0..: its output [t, n]
     #[allow(clippy::too_many_arguments)]
-    fn qsa_layer(&self, a: &Qsa, c: &Cache, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap, gp: Option<GPass>) -> Result<DevBuf> {
+    fn qsa_layer(&self, a: &Qsa, c: &Cache, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap, gp: Option<GPass>, mq: Option<(&ffi::Fuse, &DevBuf)>) -> Result<DevBuf> {
         let g = &self.g;
         let (hq, hkv, d, n) = (g.n_head, g.n_head_kv, g.head_dim, g.n_embd);
         let (id, ih) = (g.idx_dim, g.idx_heads);
         let ar = self.ar();
         let out = ar.f32(t * n)?;
         let m = ar.mark();
+        let mut t1 = None;
+        self.lap(usize::MAX, &mut t1)?;
         let qf = ar.f32(t * hq * d * 2)?;
         let kr = ar.f32(t * hkv * d)?;
         let vr = ar.f32(t * hkv * d)?;
-        self.matmul(&a.q, h, t, &qf)?;
-        self.matmul(&a.k, h, t, &kr)?;
-        self.matmul(&a.v, h, t, &vr)?;
+        if let Some((f, hq)) = mq {
+            self.mm_many(f, &[(&a.q, &qf), (&a.k, &kr), (&a.v, &vr)], hq, t)?;
+        } else {
+            self.matmul(&a.q, h, t, &qf)?;
+            self.matmul(&a.k, h, t, &kr)?;
+            self.matmul(&a.v, h, t, &vr)?;
+        }
+        self.lap(9, &mut t1)?;
         let qn = ar.f32(t * hq * d)?;
         let kn = ar.f32(t * hkv * d)?;
         let raw = self.raw();
@@ -1256,6 +1444,7 @@ impl<'g> Qwen4<'g> {
                 }
             }
         } }
+        self.lap(10, &mut t1)?;
         // the tiers as the attention kernels take them: (VRAM K, V, cells), (host K, V, cells)
         let tiers = c.tiers();
         let (kd, vd, ndev, kh, vh, hcap) = if tiers.len() == 2 {
@@ -1289,6 +1478,7 @@ impl<'g> Qwen4<'g> {
             // SAFETY: kraw t * id floats.
             ffi::check(unsafe { (self.k.round)(raw, kraw.fp(), kraw.fp(), (t * id) as i64, 0) }, "round half")?;
         }
+        self.lap(11, &mut t1)?;
         // SAFETY: kraw t * 128 floats, the ring [4][128], pooled [cap / 4 + 2][128] half; iqp / qi t * 4 * 128.
         unsafe {
             if let (Some(gp), Some(gd)) = (gp, gd) {
@@ -1301,6 +1491,7 @@ impl<'g> Qwen4<'g> {
                 ffi::check((self.k.qk_norm_rope)(raw, iqp.fp(), (ih * id) as i64, id as i64, qi.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64, a.iqn.fp(), eps, n_rot, theta, p0 as i64), "indexer q")?;
             }
         }
+        self.lap(12, &mut t1)?;
         tap(&format!("indexer_q-{l}"), &qi)?;
         let pools = (p0 + t) / g.kpool;
         let top = pools.min(g.idx_top / g.kpool);
@@ -1326,13 +1517,65 @@ impl<'g> Qwen4<'g> {
                 let score = ar.f32(gr * pools)?;
                 let sel = ar.bytes(gr * top * 4)?;
                 // SAFETY: qi rows r0.. (4 x 128), pooled's first `pools` rows, score gr * pools, sel gr * top ids, qn rows r0.., att rows r0...
+                let dec = self.k.silo.as_ref().and_then(|x| x.idx_dec).filter(|_| self.idx_tiled && gr <= 8 && ih == 4 && id == 128);
                 unsafe {
-                    if let (Some(gp), Some(gd)) = (gp, gd) {
+                    if let Some(dec) = dec {
+                        let pp = gp.map_or(std::ptr::null(), |x| x.pos);
+                        ffi::check(dec(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, pp, ih as i64, id as i64, scale), "idx_score_dec")?;
+                    } else if let (Some(gp), Some(gd)) = (gp, gd) {
                         ffi::check((gd.idx_score_pos)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, gp.pos, ih as i64, id as i64, scale), "idx_score_pos")?;
+                    } else if let Some((_, tiled)) = self.k.silo.as_ref().and_then(|x| x.idx_score).filter(|x| self.idx_tiled && gr > 8 && (x.0)(ih as i64, id as i64) != 0) {
+                        ffi::check(tiled(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, ih as i64, id as i64, scale), "idx_score_tiled")?;
                     } else {
                         ffi::check((self.k.idx_score)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, ih as i64, id as i64, scale), "idx_score")?;
                     }
-                    ffi::check((self.k.topk)(raw, score.fp(), sel.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64), "topk")?;
+                    if gp.is_none() && self.idx_tiled && env_str("NS_Q4_IDX_VERIFY").is_some() {
+                        // (a check: the engine's kernel into a second buffer, every score compared bit for bit)
+                        let s2 = ar.f32(gr * pools)?;
+                        ffi::check((self.k.idx_score)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), s2.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, ih as i64, id as i64, scale), "idx_score")?;
+                        let (a1, a2) = (score.to_f32()?, s2.to_f32()?);
+                        let bad = a1.iter().zip(a2.iter()).take(gr * pools).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                        eprintln!("[idx verify: layer {l} rows {r0}+{gr} pools {pools}: {bad} scores differ]");
+                    }
+                }
+                self.lap(13, &mut t1)?;
+                // SAFETY: as above.
+                unsafe {
+                    let topk = self.k.silo.as_ref().and_then(|x| x.topk).filter(|_| self.silo_topk).unwrap_or(self.k.topk);
+                    ffi::check(topk(raw, score.fp(), sel.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64), "topk")?;
+                    if gr > 8 && env_str("NS_Q4_SEL_STATS").is_some() {
+                        // (a measurement: how many distinct pools blocks of 4 / 8 / 16 consecutive rows select together)
+                        let mut b = vec![0u8; gr * top * 4];
+                        sel.read(0, &mut b)?;
+                        let ids: Vec<i32> = b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        let mut line = format!("[sel stats: layer {l} rows {r0}+{gr} top {top}:");
+                        for rb in [4usize, 8, 16] {
+                            let (mut tot, mut nb) = (0usize, 0usize);
+                            for b0 in (0..gr).step_by(rb).filter(|b0| b0 + rb <= gr) {
+                                let mut u: Vec<i32> = ids[b0 * top..(b0 + rb) * top].to_vec();
+                                u.sort_unstable();
+                                u.dedup();
+                                tot += u.len();
+                                nb += 1;
+                            }
+                            line += &format!(" union of {rb} rows {:.0}", tot as f64 / nb.max(1) as f64);
+                        }
+                        eprintln!("{line}]");
+                    }
+                    if env_str("NS_Q4_TOPK_VERIFY").is_some() && self.silo_topk {
+                        // (a check: the shared kernel's selection into a second buffer, compared)
+                        let s2 = ar.bytes(gr * top * 4)?;
+                        ffi::check((self.k.topk)(raw, score.fp(), s2.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64), "topk")?;
+                        let (mut a1, mut a2) = (vec![0u8; gr * top * 4], vec![0u8; gr * top * 4]);
+                        sel.read(0, &mut a1)?;
+                        s2.read(0, &mut a2)?;
+                        let bad = a1.chunks(4).zip(a2.chunks(4)).filter(|(x, y)| x != y).count();
+                        eprintln!("[topk verify: layer {l} rows {r0}+{gr} pools {pools} top {top}: {bad} ids differ]");
+                    }
+                }
+                self.lap(14, &mut t1)?;
+                // SAFETY: as above.
+                unsafe {
                     let selp = sel.ptr().cast::<i32>().cast_const();
                     match (self.k.silo.as_ref(), self.split_part > 0 && gr <= 8) {
                         (Some(sf), true) => {
@@ -1345,6 +1588,11 @@ impl<'g> Qwen4<'g> {
                                 ffi::check((sf.sattn_split)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
                                                             (p0 + r0) as i64, att.fp().add(r0 * hq * d), scratch.ptr(), part), "sattn_split")?;
                             }
+                        }
+                        (Some(sf), false) if self.xattn && gr > 8 && self.xattn_rb && sf.xattn_rb.is_some() && top <= 512 => {
+                            let xf = sf.xattn_rb.ok_or_else(|| e("no xattn_rb"))?;
+                            ffi::check(xf(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
+                                          (p0 + r0) as i64, att.fp().add(r0 * hq * d)), "sattn_xmx_rb")?;
                         }
                         (Some(sf), false) if self.xattn && gr > 8 => {
                             let (_, xf) = sf.xattn.ok_or_else(|| e("no xattn"))?;
@@ -1361,17 +1609,28 @@ impl<'g> Qwen4<'g> {
                         }
                     }
                 }
+                self.lap(15, &mut t1)?;
                 ar.rewind(m2);
                 r0 += gr;
             }
         }
+        self.lap(15, &mut t1)?;
         tap(&format!("kqv_out-{l}"), &att)?;
-        // SAFETY: att t * H * D floats; qf's gates at row stride 2 H D.
-        unsafe {
-            ffi::check((self.k.gate_mul)(raw, att.fp(), qf.fp(), (hq * d * 2) as i64, t as i64, hq as i64, d as i64), "gate_mul")?;
+        if let Some((f, _)) = mq {
+            let aq = ar.bytes(self.q8_bytes(hq * d, t))?;
+            // SAFETY: att t * H * D floats, aq their blocks; qf's gates at row stride 2 H D.
+            ffi::check(unsafe { (f.gate_mul_q)(raw, att.fp(), qf.fp(), (hq * d * 2) as i64, aq.ptr(), t as i64, hq as i64, d as i64) }, "gate_mul_q")?;
+            tap(&format!("attn_gated-{l}"), &att)?;
+            self.mm_q(&a.o, &aq, t, &out)?;
+        } else {
+            // SAFETY: att t * H * D floats; qf's gates at row stride 2 H D.
+            unsafe {
+                ffi::check((self.k.gate_mul)(raw, att.fp(), qf.fp(), (hq * d * 2) as i64, t as i64, hq as i64, d as i64), "gate_mul")?;
+            }
+            tap(&format!("attn_gated-{l}"), &att)?;
+            self.matmul(&a.o, &att, t, &out)?;
         }
-        tap(&format!("attn_gated-{l}"), &att)?;
-        self.matmul(&a.o, &att, t, &out)?;
+        self.lap(16, &mut t1)?;
         ar.rewind(m);
         Ok(out)
     }
@@ -1538,6 +1797,60 @@ impl<'g> Qwen4<'g> {
         tap(&format!("ffn_out-{l}"), &out)?;
         ar.rewind(m);
         Ok(out)
+    }
+
+    /// The FFN of a decode pass through the fused kernels, on h [t, n] and its Q8_1 blocks hq: its parts (the routed
+    /// experts' rows and weights, the shared expert's row and gate logit), summed by the residual update that follows
+    /// (combine_norm: moe_combine, shared_add, add as the plain path's)
+    #[allow(clippy::too_many_arguments)]
+    fn ffn_fz(&self, f: &ffi::Fuse, w: &Moe, h: &DevBuf, hq: &DevBuf, t: usize) -> Result<Tail> {
+        let g = &self.g;
+        let (n, ne, nu, ff, ffs) = (g.n_embd, g.n_expert, g.n_used, g.ff_exp, g.ff_shared);
+        let ar = self.ar();
+        let raw = self.raw();
+        let ne_ = t * nu;
+        let tail = Tail { ys: ar.f32(ne_ * n)?, wts: ar.f32(t * nu)?, sd: ar.f32(t * n)?, gl: ar.f32(t)? };
+        let m = ar.mark();
+        let mut t0 = None;
+        self.lap(usize::MAX, &mut t0)?;
+        let logits = ar.f32(t * ne)?;
+        let ids = ar.bytes(t * nu * 4)?;
+        self.matmul(&w.router, h, t, &logits)?;
+        let route = self.k.silo.as_ref().and_then(|x| x.route).filter(|_| ne % 32 == 0 && ne <= 256 && self.silo_route).unwrap_or(self.k.route);
+        // SAFETY: logits t * E floats, ids / wts t * K.
+        ffi::check(unsafe { route(raw, logits.fp(), ids.ptr().cast::<i32>(), tail.wts.fp(), t as i64, ne as i64, nu as i64) }, "route")?;
+        self.lap(5, &mut t0)?;
+        let sf = self.k.silo.as_ref().ok_or_else(|| e("no silo"))?;
+        let yg = ar.f32(ne_ * ff)?;
+        let yu = ar.f32(ne_ * ff)?;
+        let aq = ar.bytes(self.q8_bytes(ff, ne_))?;
+        let idp = ids.ptr().cast::<i32>().cast_const();
+        let xcol = (n / 32) as i64;
+        // SAFETY: the experts' buffers hold n_expert strides; ids t * nu ids < n_expert (route's); hq t columns, yg / yu ne_ * ff floats, aq their blocks, ys ne_ * n.
+        unsafe {
+            if w.gate.ty == w.up.ty && w.gate.stride == w.up.stride && matches!(w.gate.ty, GType::Q4K | GType::Q5K) {
+                ffi::check((f.experts_pair)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.up.buf.ptr(), w.gate.stride as i64, idp, hq.ptr(), xcol, nu as i64, yg.fp(), yu.fp(), n as i64, ff as i64, ne_ as i64), "experts gate | up")?;
+            } else {
+                ffi::check((sf.experts)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.gate.stride as i64, idp, hq.ptr(), xcol, nu as i64, yg.fp(), n as i64, ff as i64, ne_ as i64), "experts gate")?;
+                ffi::check((sf.experts)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), w.up.stride as i64, idp, hq.ptr(), xcol, nu as i64, yu.fp(), n as i64, ff as i64, ne_ as i64), "experts up")?;
+            }
+            ffi::check((f.swiglu_q)(raw, yg.fp(), yu.fp(), aq.ptr(), (ne_ * ff) as i64), "swiglu_q")?;
+            let col = self.q8_bytes(ff, 1);
+            ffi::check((sf.experts)(raw, w.down.ty.code() as i32, w.down.buf.ptr(), w.down.stride as i64, idp, aq.ptr(), (col / 36) as i64, 1, tail.ys.fp(), ff as i64, n as i64, ne_ as i64), "experts down")?;
+        }
+        self.lap(6, &mut t0)?;
+        let sg = ar.f32(t * ffs)?;
+        let su = ar.f32(t * ffs)?;
+        let sq = ar.bytes(self.q8_bytes(ffs, t))?;
+        self.mm_many(f, &[(&w.sh_gate, &sg), (&w.sh_up, &su)], hq, t)?;
+        // SAFETY: sg / su t * ffs floats, sq their blocks.
+        ffi::check(unsafe { (f.swiglu_q)(raw, sg.fp(), su.fp(), sq.ptr(), (t * ffs) as i64) }, "swiglu_q")?;
+        self.mm_q(&w.sh_down, &sq, t, &tail.sd)?;
+        // SAFETY: h t * n floats, sh_gate_inp n, gl t.
+        ffi::check(unsafe { (self.k.dot_rows)(raw, h.fp(), w.sh_gate_inp.fp(), tail.gl.fp(), t as i64, n as i64) }, "dot_rows")?;
+        self.lap(7, &mut t0)?;
+        ar.rewind(m);
+        Ok(tail)
     }
 
     /// A prompt pass's routed experts grouped by expert (the silo's XMX tiles, NS_Q4_GMOE): the rows in expert order as half,
@@ -1712,38 +2025,70 @@ impl<'g> Qwen4<'g> {
         let g = &self.g;
         let ar = self.ar();
         let (mut gi, mut qi) = (0, 0);
+        // the fused decode path: the streams' norm for the next mixer (and its blocks) made by the residual update before it
+        let fz = self.fz(t);
+        let xb = match fz {
+            Some(_) => Some((ar.f32(t * g.hc * g.n_embd)?, ar.bytes(self.q8_bytes(g.hc * g.n_embd, t))?)),
+            None => None,
+        };
+        let mut normed = false;
         for l in 0..g.n_layer {
             let lw = &self.layers[l];
             if l == g.ple_layer {
                 self.timed(0, || self.ple_block(s, l, r, t, tokens, &mut *tap, ple_in))?;
+                normed = false;
             }
             let m = ar.mark();
-            let (mixed, inj) = self.timed(1, || self.hc_mix(&lw.hc_attn, r.fp(), t, &mut *tap, &format!("-{l}")))?;
-            let inj = inj.ok_or_else(|| e("hc inject"))?;
+            let (mixed, mq, inj) = if let (Some(f), Some((xn, xq))) = (fz, xb.as_ref()) {
+                if !normed {
+                    self.timed(1, || self.combine_norm(f, r, None, None, None, Some(&lw.hc_attn.norm), xn, xq, t))?;
+                }
+                let (a, b, c) = self.timed(1, || self.hc_mix_fz(f, &lw.hc_attn, xn, xq, t))?;
+                (a, Some((f, b)), c)
+            } else {
+                let (a, c) = self.timed(1, || self.hc_mix(&lw.hc_attn, r.fp(), t, &mut *tap, &format!("-{l}")))?;
+                (a, None, c.ok_or_else(|| e("hc inject"))?)
+            };
+            let mq = mq.as_ref().map(|(f, b)| (*f, b));
             tap(&format!("hc_mixed-{l}"), &mixed)?;
             let cur = match &lw.mix {
                 Mixer::Gdn(a) => {
                     let snap = s.mtp.as_ref().filter(|m| m.verify && t == 2).map(|m| &m.snaps[gi]);
-                    let o = self.timed(2, || self.gdn_layer(a, &s.gdn[gi], snap, l, &mixed, t, &mut *tap))?;
+                    let o = self.timed(2, || self.gdn_layer(a, &s.gdn[gi], snap, l, &mixed, t, &mut *tap, mq))?;
                     gi += 1;
                     tap(&format!("linear_attn_out-{l}"), &o)?;
                     o
                 }
                 Mixer::Qsa(a) => {
-                    let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], &mixed, t, p0, l, &mut *tap, gp))?;
+                    let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], &mixed, t, p0, l, &mut *tap, gp, mq))?;
                     qi += 1;
                     tap(&format!("attn_output-{l}"), &o)?;
                     o
                 }
             };
-            self.timed(4, || self.hc_combine(r, &cur, &inj, t))?;
+            if let (Some(f), Some((xn, xq))) = (fz, xb.as_ref()) {
+                self.timed(4, || self.combine_norm(f, r, Some(&cur), None, Some(&inj), Some(&lw.hc_ffn.norm), xn, xq, t))?;
+                normed = true;
+            } else {
+                self.timed(4, || self.hc_combine(r, &cur, &inj, t))?;
+            }
             ar.rewind(m);
             let m = ar.mark();
-            let (mixed, inj) = self.timed(1, || self.hc_mix(&lw.hc_ffn, r.fp(), t, &mut *tap, &format!("-{l}#2")))?;
-            let inj = inj.ok_or_else(|| e("hc inject"))?;
-            tap(&format!("hc_mixed-{l}#2"), &mixed)?;
-            let cur = self.ffn(&lw.moe, l, &mixed, t, &mut *tap)?;
-            self.timed(4, || self.hc_combine(r, &cur, &inj, t))?;
+            if let (Some(f), Some((xn, xq))) = (fz, xb.as_ref()) {
+                let (mixed, mq, inj) = self.timed(1, || self.hc_mix_fz(f, &lw.hc_ffn, xn, xq, t))?;
+                tap(&format!("hc_mixed-{l}#2"), &mixed)?;
+                let tail = self.ffn_fz(f, &lw.moe, &mixed, &mq, t)?;
+                // the next layer's attention norm with the update (not before the engram block, which changes the streams first)
+                let next = self.layers.get(l + 1).filter(|_| l + 1 != g.ple_layer).map(|x| &x.hc_attn.norm);
+                self.timed(4, || self.combine_norm(f, r, None, Some(&tail), Some(&inj), next, xn, xq, t))?;
+                normed = next.is_some();
+            } else {
+                let (mixed, inj) = self.timed(1, || self.hc_mix(&lw.hc_ffn, r.fp(), t, &mut *tap, &format!("-{l}#2")))?;
+                let inj = inj.ok_or_else(|| e("hc inject"))?;
+                tap(&format!("hc_mixed-{l}#2"), &mixed)?;
+                let cur = self.ffn(&lw.moe, l, &mixed, t, &mut *tap)?;
+                self.timed(4, || self.hc_combine(r, &cur, &inj, t))?;
+            }
             tap(&format!("l_last-{l}"), r)?;
             ar.rewind(m);
         }
@@ -1824,7 +2169,7 @@ impl<'g> Qwen4<'g> {
         let (mixed, inj) = self.hc_mix(&lw.hc_attn, res.fp(), tm, &mut *noop, "")?;
         let inj = inj.ok_or_else(|| e("hc inject"))?;
         let Mixer::Qsa(a) = &lw.mix else { return Err(e("the MTP block is not QSA")) };
-        let cur = self.qsa_layer(a, &s.qsa[nq], &mixed, tm, q0, l, &mut *noop, None)?;
+        let cur = self.qsa_layer(a, &s.qsa[nq], &mixed, tm, q0, l, &mut *noop, None, None)?;
         self.hc_combine(&res, &cur, &inj, tm)?;
         ar.rewind(m1);
         let m2 = ar.mark();

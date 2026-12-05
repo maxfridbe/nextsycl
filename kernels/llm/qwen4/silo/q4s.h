@@ -36,6 +36,9 @@ int ns_q4s_sattn_tiered(ns_gpu* g, const float* q, int64_t qs, const void* kd, c
 int ns_q4s_experts_supported(int type, int64_t n_in);
 int ns_q4s_experts(ns_gpu* g, int type, const void* base, int64_t stride, const int32_t* ids, const void* x_q8_1, int64_t xstep, int64_t xdiv, float* y, int64_t n_in,
                    int64_t n_out, int64_t K);
+/* the gate and up matrices (both Q4_K or both Q5_K, the same stride) in one launch: y and y2 as two ns_q4s_experts calls */
+int ns_q4s_experts_pair(ns_gpu* g, int type, const void* base, const void* base2, int64_t stride, const int32_t* ids, const void* x_q8_1, int64_t xstep, int64_t xdiv, float* y,
+                        float* y2, int64_t n_in, int64_t n_out, int64_t K);
 
 /* ---- the prompt pass's routed experts on XMX (pmoe.cpp) ----
  * tiles [ntiles][3] = (expert, first row, rows - at most ns_q4s_moe_tile_rows()) over x [rows][n_in] half in expert order
@@ -56,6 +59,12 @@ int ns_q4s_sattn_xmx_supported(int64_t D, int64_t Hq, int64_t Hkv);
 int ns_q4s_sattn_xmx(ns_gpu* g, const float* q, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
                      const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t p0, float* out);
 
+/* the same, a block of 4 consecutive rows a work-group over the union of their pools (each cell read once for the 4 rows;
+ * a cell a row did not pick masked); K at most 512; the one-row kernel's result to float rounding (the online softmax's
+ * chunks are the union's) */
+int ns_q4s_sattn_xmx_rb(ns_gpu* g, const float* q, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
+                        const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t p0, float* out);
+
 /* ---- a decode pass as a graph (gdec.cpp, attn.cpp): the kernels that took the first position by value read it from pos[0]
  * (device memory) - ns_q35_kv_store's store into the cache's tier (q4s_sattn's two tiers), ns_q4_idx_pool / ns_q4_idx_ring /
  * ns_q4_idx_score (q4.h), ns_q4s_sattn_split; bit for bit the by-value kernels */
@@ -74,6 +83,39 @@ int ns_q4s_cat_streams(ns_gpu* g, const float* e, const float* h, float* x, int6
 
 /* ---- the router: ns_q4_route's ids [T][K] and weights [T][K] (q4.h) bit for bit, a sub-group a row (gdec.cpp) */
 int ns_q4s_route(ns_gpu* g, const float* logits, int32_t* ids, float* w, int64_t T, int64_t E, int64_t K);
+
+/* ---- the prompt pass's indexer scores, blocked (idx.cpp): ns_q4_idx_score's arguments and numbers bit for bit (q4.h), a
+ * work-group a tile of 64 rows x 64 pools, its query values and keys staged in local memory; 4 heads of 128 */
+int ns_q4s_idx_score_tiled_supported(int64_t H, int64_t D);
+int ns_q4s_idx_score_tiled(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, int64_t H, int64_t D,
+                           float scale);
+/* the same for a few rows (T <= 8: decode, verify), a work-item a pool for every row, the queries in local memory; the first
+ * position p0, or pp[0] when pp is not null (a recorded pass) */
+int ns_q4s_idx_score_dec(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, int64_t H,
+                         int64_t D, float scale);
+
+/* ---- fused decode kernels (fuse.cpp): each the plain launches' numbers bit for bit ----
+ * ns_q4s_q80_multi: y_m [ncols][rows_m] = W_m . x for nm (1..4) Q8_0 matrices of n_in (>= 1,024) inputs sharing the Q8_1
+ *   columns x_q8_1 (w, y, rows: host arrays of nm) - the shared wide Q8_0 kernel's rows, one launch
+ * ns_q4s_ffn_tail: out [T][N] = moe_combine(ys [T][K][N], wk [T][K]) + sigmoid(gl [T]) sd [T][N] (as moe_combine into a zeroed
+ *   row, shared_add into another and add sum it)
+ * ns_q4s_combine_norm: R [T][S][N] += blk [T][N] x 2 sigmoid(inj [T][S]) (hc_combine; blk null: no update); then with
+ *   nw [S][N]: xn = hc_norm(R) and xq its Q8_1 blocks (T columns of S N)
+ * ns_q4s_lo_q: hc_lo (inj may be null) + the Q8_1 blocks of lo [T][R]
+ * ns_q4s_mix_q: hc_mix + the Q8_1 blocks of mixed [T][N]
+ * ns_q4s_swiglu_q: gate = silu(gate) up (n values) + its Q8_1 blocks
+ * ns_q4s_gdn_out_q: ns_q4_gdn_out (d 128) + the Q8_1 blocks of y [T][H d]
+ * ns_q4s_gdn_prep: q, k [T][Hv][d] = co's q / k heads (h % Hk) L2-normed, v = co's v heads (ns_q35_expand x 3 + ns_l2_norm x 2) */
+int ns_q4s_q80_multi(ns_gpu* g, int nm, const void* const* w, float* const* y, const int64_t* rows, const void* x_q8_1, int64_t n_in, int64_t ncols);
+int ns_q4s_ffn_tail(ns_gpu* g, const float* ys, const float* wk, int64_t K, const float* sd, const float* gl, float* out, int64_t T, int64_t N);
+int ns_q4s_combine_norm(ns_gpu* g, float* R, const float* blk, const float* inj, const float* nw, float* xn, void* xq, int64_t T, int64_t S, int64_t N, float eps);
+int ns_q4s_lo_q(ns_gpu* g, const float* li, int64_t ld, float* lo, float* inj, void* loq, int64_t T, int64_t R, int64_t S);
+int ns_q4s_mix_q(ns_gpu* g, const float* xn, const float* gate, float* mixed, void* mq, int64_t T, int64_t S, int64_t N);
+int ns_q4s_swiglu_q(ns_gpu* g, float* gate, const float* up, void* outq, int64_t n);
+int ns_q4s_gdn_out_q(ns_gpu* g, const float* o, const float* z, int64_t zs, const float* w, float* y, void* yq, int64_t T, int64_t H, int64_t d, float eps);
+/* ns_q35_gate_mul (out [T][H D] *= sigmoid of q_full's gate halves) + the Q8_1 blocks of out */
+int ns_q4s_gate_mul_q(ns_gpu* g, float* out, const float* q_full, int64_t gs, void* oq, int64_t T, int64_t H, int64_t D);
+int ns_q4s_gdn_prep(ns_gpu* g, const float* co, int64_t cs, float* q, float* k, float* v, int64_t T, int64_t Hk, int64_t Hv, int64_t d, float eps);
 
 #ifdef __cplusplus
 }
