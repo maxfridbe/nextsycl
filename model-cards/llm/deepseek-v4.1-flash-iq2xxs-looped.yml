@@ -23,6 +23,10 @@ env:
   NS_EFFORT: high
   NS_THINK_BUDGET: '8192'
   NS_DS41_PIN_GIB: '34'
+  NS_DS41_ODIRECT: '1'                   # decode's expert reads past the page cache, the pinned tier an LRU (2026-12-05 speed round)
+  NS_DS41_HOST_LRU: '1'
+  NS_DS41_REPLICA: '/var/mnt/4TBSSD/nextsycl-models/deepseek-v4.1-flash-1017-unsloth-iq2xxs/replica'   # 30% of the reads from the 4 TB copy (hardac1)
+  NS_DS41_REPLICA_SHARE: '30'
   NS_DS41_LOOP: '3'                      # the core layers' passes in all (1: the stock model)
   NS_DS41_LOOP_DIR: '{loop_json}'        # the adapter's folder (its loop.json; entry.safetensors, core/ and coda/ beside it)
   NS_DS41_LOOP_OMEGA: '0.3'              # LoopCD-Hidden (the adapter's T = 3 recipe)

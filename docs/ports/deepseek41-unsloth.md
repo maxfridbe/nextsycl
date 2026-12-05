@@ -89,6 +89,67 @@ more reader threads, more pinned memory, a smaller VRAM reserve, prefetch thresh
 of +-5%); an LRU pinned host tier (`NS_DS41_HOST_LRU`: tg 12.2 against 12.9 tok/s over 1,024 tokens); the grouped `o_a` in one launch (98 against 138 us alone, no gain end to end); unrolling the expert kernel
 over blocks (register spills).
 
+## Speed round (2026-12-05: the host tier, the page cache and the second drive)
+
+Harness: `nextsycl llm generate <IQ2_XXS> --ctx 131072 --gpu 0,1 --ignore-eos --max 256`, greedy, the exact card's
+settings (`NS_DS41_FREE_GIB=1.5 NS_PREFILL_CHUNK=16384 NS_DS41_PIN_GIB=34`, the production expert profile copied), a
+fresh process a run, B70 layers 0-23 + B65 24-39. Prompts: the 3,249-token document ("g3k", unseen by the profile) and
+the 1,770-token code edit. Build copy `/var/mnt/4TBSSD/nscopy-ds41s`, logs `/var/mnt/4TBSSD/ds41s-work/out/`.
+pp = prompt tokens/s, tg = generated tokens/s. Run-to-run noise ~3-5%; the first exact run of the day read 6.0 tg on a
+page cache full of other files, so "decode file reads" (a count, the same in every run of one setting) is the steadier
+measure.
+
+**Where a decode token went** (exact, g3k, `NS_PROFILE=1`: a GPU sync around each section, ms a token):
+
+| part | before (34 GiB pinned, profile-fixed host tier, buffered reads) | after (below) |
+|---|---:|---:|
+| expert misses (file reads the layer waits for) | 70.6 | 38.9 |
+| expert products (+ the copies up they wait for) | 36.6 | 14.6 |
+| attention (q_a / kv / q_b / o_a / o_b products, attend 7.8, indexer 1.6, compressor 0.6) | 28.8 | 28.6 |
+| mHC halves | 4.1 | 6.8 |
+| Engram (rows + wait) | 1.8 | 1.9 |
+| decode file reads a token | 34.6 | 26.3 |
+
+The prompt: 14.1 of its 17.6 s in the routed experts (`experts: prompt products`), nearly all of it reading the ~6,000
+experts only the file holds (64% of the 146 GiB: VRAM holds ~22 GiB of experts a card during decode, pinned memory 34 GiB,
+the rest is the drive); attention and the indexer are small at 3K.
+
+Why the misses were so many: the pinned tier was the profile's set, fixed (a VRAM expert moved down only into a free
+host slot, else dropped), so an unseen prompt's hot experts that the profile did not rank came from the file again and
+again; and the page cache, the only tier that followed the text, held duplicates of experts already in VRAM or pinned
+memory.
+
+| change | switch (cards) | what | exact text |
+|---|---|---|---|
+| the pinned tier an LRU, decode reads past the page cache | `NS_DS41_HOST_LRU=1 NS_DS41_ODIRECT=1` (existing switches, now on in the three IQ2_XXS cards) | VRAM's victims kept in pinned memory (its least recent given back to the file); the RAM the page cache used for duplicate experts is no longer spent | same md5 (placement only) |
+| a second drive | `NS_DS41_REPLICA=<the 4 TB copy of shards 2-5> NS_DS41_REPLICA_SHARE=30` | 30% of the experts (by offset) read from the copy on the P310 beside the system NVMe; with O_DIRECT both drives read at once (buffered, the copy measured slower: the page cache split in two) | same md5 |
+
+| | before | LRU + O_DIRECT | + replica 30% |
+|---|---|---|---|
+| exact, g3k: pp / tg | 182.6-186.4 / 8.0-8.1 (6.0 cold) | 186-194 / 11.15-11.28 | **221.5 / 12.27-12.30** (two runs) |
+| exact, code: pp / tg | 125.8 / 8.70 | - | **139.7 / 12.32** |
+| fast, g3k: pp / tg | 245.5-255.9 / 17.4-18.3 | 289.4 / 19.39 | **323.8 / 21.08** |
+| decode file reads (exact g3k, 256 tokens) | 8,846 | 6,742 | 6,742 |
+
+The fast card's text changes with the placement (which cold experts it leaves out depends on what is resident); the exact
+cards' does not.
+
+**Measured and not kept** (all on the LRU + O_DIRECT setting unless said):
+
+- More pinned memory: 36 GiB tg 11.57 (MemAvailable's low 10 GB), 38 GiB 11.69 (low 8 GB: the box's floor), 44 GiB 12.01
+  (low ~3 GB: not allowed); +2-4%, within noise up to 36. The card stays at 34 (low 12-13 GB).
+- Expert reads in 1 MiB pieces (`NS_DS41_READ_PIECE_KIB=1024`, new, default off): 11.35 against 11.15-11.28.
+- Read-ahead: a lower bar (`NS_DS41_FILE_AHEAD_P=0.25`) 10.39, two layers further (`NS_DS41_FILE_AHEAD_FAR=2`) 7.25: the
+  drive is the limit, so wasted guesses cost the reads that matter.
+- The replica at 20% or 45% (10.57, 11.98) and buffered (5.29): 30% kept.
+- `SYCL_UR_USE_LEVEL_ZERO_V2=1`: 8.79 against 8.12-8.86 (noise).
+
+**What is slow now** (exact, ~81 ms a token at tg 12.3): the drive (26 file experts a token, ~40 ms; the drives give
+~3-4 GB/s to 3-MB random reads), the dense attention products in Q8_0 (~18 ms: the fast card's q4_K halves them), attend
+(~8 ms, 3 launches a layer), the host-tier copies up (~27 a token over PCIe). The next steps for the misses: the prompt's
+routing put into the host tier (its file experts pass through pinned staging anyway) so decode after an unseen prompt
+starts warm; a third copy / a faster drive for the shards.
+
 ## Open
 
 One MoE pass over a group of chunks per layer (each expert read once a prompt, not a chunk; the group's streams over

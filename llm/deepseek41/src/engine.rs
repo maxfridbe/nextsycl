@@ -1378,29 +1378,60 @@ impl Part {
             // filled from the host tier's first slots
             let sb = c.slot_bytes;
             let x0 = c.base + c.lend;
-            let from: Vec<(usize, (u64, u64))> = (0..c.rowner.len()).filter_map(|r| c.rowner[r].map(|v| (r, v))).take(n).collect();
-            for (k, (r, key)) in from.into_iter().enumerate() {
-                let sl = x0 + k;
-                let (vch, vo) = c.vat(sl);
-                let (rch, ro) = c.rat(r);
-                let t = self.ops.stream_copy_on(1, &c.vram[vch], vo, &c.host[rch].device_view(ro, sb)?, 0, sb, &[c.rwrite.get(&r).copied()])?;
-                c.rread.insert(r, t);
-                c.rfree.push(r);
-                c.rowner[r] = None;
-                c.vfill.insert(sl, t);
-                c.last_up = Some(t);
-                c.vowner[sl] = Some(key);
-                c.vused[sl] = c.tick;
-                self.tab_set_after(c, key, sl, t)?;
-                c.loc.insert(key, Loc::V(sl));
-                // a product the host routes waits for the copy as for a prefetch's
-                c.prefetched.insert(key, t);
-            }
+            let slots: Vec<usize> = (x0..x0 + n).collect();
+            self.fill_up(c, &slots)?;
             lent += n * sb;
         }
         if lent > 0 && (std::env::var("NS_PROFILE").is_ok() || self.x_first.swap(false, std::sync::atomic::Ordering::Relaxed)) {
             eprintln!("[{}: {:.1} GiB of the passes' reserve lent to the expert stores ({:.1} GiB was free): {} more slots]", self.ops.gpu.name,
                       gib(lent), gib(free as usize), want.iter().sum::<usize>());
+        }
+        Ok(())
+    }
+
+    /// VRAM slots `slots` (empty) filled from the host tier: its first slots, or with the LRU host tier (NS_DS41_HOST_LRU) its
+    /// most recently used - the experts a prompt pass moved down out of the lent slots come back first
+    fn fill_up(&self, c: &mut Store, slots: &[usize]) -> Result<()> {
+        let sb = c.slot_bytes;
+        let mut from: Vec<(usize, (u64, u64))> = (0..c.rowner.len()).filter_map(|r| c.rowner[r].map(|v| (r, v))).collect();
+        if host_lru() {
+            from.sort_by_key(|(r, _)| std::cmp::Reverse(c.rused[*r]));
+        }
+        for (&sl, (r, key)) in slots.iter().zip(from) {
+            let (vch, vo) = c.vat(sl);
+            let (rch, ro) = c.rat(r);
+            let t = self.ops.stream_copy_on(1, &c.vram[vch], vo, &c.host[rch].device_view(ro, sb)?, 0, sb, &[c.rwrite.get(&r).copied()])?;
+            c.rread.insert(r, t);
+            c.rfree.push(r);
+            c.rowner[r] = None;
+            c.vfill.insert(sl, t);
+            c.last_up = Some(t);
+            c.vowner[sl] = Some(key);
+            c.vused[sl] = c.tick;
+            self.tab_set_after(c, key, sl, t)?;
+            c.loc.insert(key, Loc::V(sl));
+            // a product the host routes waits for the copy as for a prefetch's
+            c.prefetched.insert(key, t);
+        }
+        Ok(())
+    }
+
+    /// Decode's first step after a prompt pass took the big arena back (NS_DS41_HOST_LRU): its slots, empty again, refilled from
+    /// the host tier's most recent experts (else they waited for decode's misses, one file read at a time)
+    fn refill_lent(&self) -> Result<()> {
+        if !host_lru() {
+            return Ok(());
+        }
+        for st in &self.stores {
+            let mut c = st.lock().unwrap();
+            let c = &mut *c;
+            if c.lend == 0 || !c.lent {
+                continue;
+            }
+            let empty: Vec<usize> = (c.base..c.base + c.lend).filter(|&s| c.vowner[s].is_none()).collect();
+            if !empty.is_empty() {
+                self.fill_up(c, &empty)?;
+            }
         }
         Ok(())
     }
@@ -1417,6 +1448,7 @@ impl Part {
         // lent at decode's first step (a prompt pass reads host-tier experts in place, by another kernel than a resident
         // one's: filling the slots during a prompt would change its rounding)
         if t <= MMVQ_COLS && lent && self.x_due.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.refill_lent()?;
             self.lend_reserve()?;
         }
         if need > SMALL_ARENA && lent {
@@ -1435,13 +1467,17 @@ impl Part {
                     c.loc.remove(&v);
                     c.prefetched.remove(&v);
                     let (vch, vo) = c.vat(s);
-                    if let Some(f) = c.rfree.pop() {
+                    // a free host slot, or (NS_DS41_HOST_LRU) the least recently used one's: the lent slots' experts kept for
+                    // the next lend (dropped before - decode after every long-chunk prompt restarted cold on those slots)
+                    if let Some((f, gone)) = self.host_slot(c)? {
                         let (rch, ro) = c.rat(f);
-                        let t = self.ops.stream_copy_on(0, &c.host[rch].device_view(ro, sb)?, 0, &c.vram[vch], vo, sb, &[after, c.vfill.get(&s).copied(), c.rwrite.get(&f).copied()])?;
+                        let t = self.ops.stream_copy_on(0, &c.host[rch].device_view(ro, sb)?, 0, &c.vram[vch], vo, sb,
+                                                        &[after, c.vfill.get(&s).copied(), c.rwrite.get(&f).copied(), gone])?;
                         c.rwrite.insert(f, t);
                         c.down_any = Some(t);
                         c.loc.insert(v, Loc::R(f));
                         c.rowner[f] = Some(v);
+                        c.rused[f] = c.vused[s];
                     }
                     c.vfill.remove(&s);
                 }
@@ -1472,6 +1508,7 @@ impl Part {
             if lend_extra() {
                 self.x_due.store(true, std::sync::atomic::Ordering::Relaxed);
                 if t <= MMVQ_COLS && self.x_due.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    self.refill_lent()?;
                     self.lend_reserve()?;
                 }
             }
