@@ -38,7 +38,8 @@ async function pollInfo(): Promise<void> {
     if (i.defaults || !state.info) state.info = i;
     state.error = null;
   } catch (e) {
-    state.error = `the server does not answer (${String(e)})`;
+    // asleep (it went for idleness; polling does not wake it): not an error, the next request loads it
+    state.error = String(e).includes('asleep') ? null : `the server does not answer (${String(e)})`;
   }
   render();
   setTimeout(() => void pollInfo(), state.info?.defaults ? 30000 : 1500);

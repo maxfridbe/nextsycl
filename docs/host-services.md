@@ -106,7 +106,7 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
     machine only and another machine reaches them here. The video studio and the chat page are sent to by redirect.
   - **Enabled** models load on their first request - an API call, their page, Open WebUI through the switcher - and
     unload after `NS_IDLE_MINUTES` (10) without one (the image and music servers exit, `--idle-exit`; the switcher
-    sets the chat mode to none; the video daemon's workers let their card go), staying enabled. A load waits for its
+    sets the chat mode to none; the video daemon's workers let their card go), staying enabled. A page left open does not wake its model: its polling of a server that is not up is answered 503 `asleep` (opening the page, its work or its live conversation load it). A load waits for its
     card to have the model's memory free plus 1.5 GiB (past the card the xe driver spills into host memory); idle
     work holding it is stopped for it at once (picture and sound servers without a request, the video worker while
     the studio has nothing to make, a chat model answering nothing that no `X-Keep-Up-S` keeps - never a render or a

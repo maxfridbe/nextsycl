@@ -722,6 +722,12 @@ impl Home {
                 // the page opened, its work (a POST) and its live conversation are requests of the model; the page's
                 // polling and its files are not (as the servers' own idle clocks count: crate::idle)
                 let work = req.method == "POST" || sub.is_empty() || sub == "index.html" || http::is_upgrade(&req.head);
+                // a page left open polls for ever: its polling never starts a server that is not up (it went for
+                // idleness, and polling is not use - 2026-12-05 an open ming3-tts page reloaded it 2 s after every
+                // --idle-exit, all night, and the B70 never came free). The page's next real request loads it.
+                if !work && !self.servers(kind).iter().any(|x| x.model.as_deref() == Some(id)) {
+                    return http::respond(s, 503, &json!({"error": format!("{id} is asleep (it went for idleness): its next request loads it"), "asleep": true, "retryable": true}));
+                }
                 let lease = match if work { self.ensure(id) } else { self.ensure_quiet(id) } {
                     Ok(l) => l,
                     Err((c, e)) => return http::respond(s, c, &err(e)),
