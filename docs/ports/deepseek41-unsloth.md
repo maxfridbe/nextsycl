@@ -126,7 +126,7 @@ memory.
 
 | | before | LRU + O_DIRECT | + replica 30% |
 |---|---|---|---|
-| exact, g3k: pp / tg | 182.6-186.4 / 8.0-8.1 (6.0 cold) | 186-194 / 11.15-11.28 | **221.5 / 12.27-12.30** (two runs) |
+| exact, g3k: pp / tg | 182.6-186.4 / 8.0-8.1 (6.0 cold) | 186-194 / 11.15-11.28 | **221.5 / 12.27-12.30** (two runs); chunk 8192: 236.1 / 13.07 |
 | exact, code: pp / tg | 125.8 / 8.70 | - | **139.7 / 12.32** |
 | fast, g3k: pp / tg | 245.5-255.9 / 17.4-18.3 | 289.4 / 19.39 | **323.8 / 21.08** |
 | decode file reads (exact g3k, 256 tokens) | 8,846 | 6,742 | 6,742 |
@@ -134,11 +134,28 @@ memory.
 The fast card's text changes with the placement (which cold experts it leaves out depends on what is resident); the exact
 cards' does not.
 
+**Prompt chunks: 16384 -> 8192 in the cards.** The planner holds a pass's buffers and its arena back from the expert stores
+(at 16384: 6.25 + 8 GiB a card, of which decode borrows only part back), so a big chunk costs decode VRAM experts. With the
+settings above (exact):
+
+| `NS_PREFILL_CHUNK` | 3K document pp / tg | decode file reads (3K, 256) | 26K prompt pp / tg |
+|---|---|---:|---|
+| 4096 | 243.7 / 13.85 | 3,878 | 350.2 / 11.92 |
+| **8192 (the cards now)** | **236.1 / 13.07** | 4,623 | **479.4 / 10.64** |
+| 16384 (before) | 205.5-221.5 / 11.95-12.30 | 6,746 | 554.5-559.0 / 9.55-9.62 |
+
+8192 trades 14% of pp past 16K tokens for +6-11% tg and +7-15% pp on short prompts. A prompt of one chunk either way gives
+the same text (the 3K document's md5 is equal at all three); a longer one is summed in other chunks, so its greedy text
+can change (the 26K prompt's did), as with any chunk size.
+
 **Measured and not kept** (all on the LRU + O_DIRECT setting unless said):
 
 - More pinned memory: 36 GiB tg 11.57 (MemAvailable's low 10 GB), 38 GiB 11.69 (low 8 GB: the box's floor), 44 GiB 12.01
   (low ~3 GB: not allowed); +2-4%, within noise up to 36. The card stays at 34 (low 12-13 GB).
-- Expert reads in 1 MiB pieces (`NS_DS41_READ_PIECE_KIB=1024`, new, default off): 11.35 against 11.15-11.28.
+- Expert reads in 1 MiB pieces, each its own read in flight (a switch tried, then removed): 11.35 against 11.15-11.28.
+- The lent slots' experts kept in the LRU tier over a prompt pass and refilled at decode, and a prompt pass taking back only
+  the lent slots its arena needs (both tried, then removed): decode file reads 6,746 against 6,742 - the lent slots are not
+  where the misses come from.
 - Read-ahead: a lower bar (`NS_DS41_FILE_AHEAD_P=0.25`) 10.39, two layers further (`NS_DS41_FILE_AHEAD_FAR=2`) 7.25: the
   drive is the limit, so wasted guesses cost the reads that matter.
 - The replica at 20% or 45% (10.57, 11.98) and buffered (5.29): 30% kept.

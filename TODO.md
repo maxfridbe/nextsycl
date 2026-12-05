@@ -244,8 +244,8 @@ lighthouse keeper on a drifting space station. Do not stop early."), unique-word
         drive's reads, not attention); 256K / 1M not run (tg under 15)
   - [x] an LRU pinned host tier (`NS_DS41_HOST_LRU`): tg 12.2 against 12.9 tok/s, no gain, opt-in
   - [x] speed round 2026-12-05 (docs/ports/deepseek41-unsloth.md "Speed round"): the pinned tier an LRU + O_DIRECT decode reads
-        + 30% of reads from the 4 TB replica, the lent slots kept over prompt passes: exact g3k pp 183 -> 221, tg 8.0 -> 12.3;
-        code tg 8.7 -> 12.3; fast tg 18.3 -> 21.1, pp 256 -> 324 (same exact text)
+        + 30% of reads from the 4 TB replica (cards): exact g3k pp 183 -> 221, tg 8.0 -> 12.3; code tg 8.7 -> 12.3; fast tg
+        18.3 -> 21.1, pp 256 -> 324 (same exact text); prompt chunks 16384 -> 8192 (cards): 3K pp 236 / tg 13.1, 26K pp 559 -> 479
   - [ ] tg after a prompt: the cache is cold to the text (tg ~11-13 `-fast` for the first ~1K tokens, ~23 sustained) - warm the
         tiers from the prompt's own routing (the prompt passes already read those experts from the file)
   - [ ] one MoE pass over a GROUP of chunks per layer (attention chunk by chunk, then all the group's tokens through the experts:
