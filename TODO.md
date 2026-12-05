@@ -3,7 +3,7 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
-## DeepSeek-V4-Flash-0731 (unsloth GGUF; user asked 2026-12-04) - ported 2026-12-05, not merged
+## DeepSeek-V4-Flash-0731 (unsloth GGUF; user asked 2026-12-04) - ported, merged and deployed 2026-12-05 (speed round 8970126e)
 Source: https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF. Files on hardac1 in
 /var/mnt/4TBSSD/nextsycl-models/deepseek-v4-flash-0731/ (UD-IQ2_M, 3 shards, + the DSpark drafter beside them).
 Done (docs/ports/deepseek-v4-flash-0731.md): the same architecture as the preview (the engine `deepseek4` reads it as
@@ -17,7 +17,7 @@ Q2_K_XL 96.8, IQ3_XXS 104.2, IQ3_S 116.1, Q3_K_M/XL 128, IQ4_XS/NL 136.7, Q4_K_X
 The old V4-Flash (deepseek-v4-flash-iq2m and -256k cards) is disabled and its files moved to brainiac's HDD
 /var/mnt/24tb/nextsycl-models-archive (archive.json records them).
 
-## Speech models to port, newest first (user list 2026-12-04) - not started
+## Speech models to port, newest first (user list 2026-12-04) - 1-3 done and deployed (Ming-3.0-tts, AuK, FireRedTTS3); 4 (Gepard) next
 Ordered by first release, newest at the top. The stars and ages are the user's figures as of 2026-12-04. Already in
 nextsycl: VoxCPM2 (`voxcpm2`), VibeVoice-1.5B (`vibevoice-1.5b`; the Realtime model is not), OmniVoice (`omnivoice`
 card) and Qwen3-TTS (`qwen3-tts-*`, `libra-tts`). Licences marked * carry extra terms; read them before porting. None
