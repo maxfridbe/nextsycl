@@ -5,6 +5,7 @@ kind: llm
 family: Qwen
 released: 2026-12-03             # Hugging Face createdAt of Qwen/Qwen4-35B-A3B (the original model)
 arch: qwen4exp.fused
+tags: [draft]                   # the MTP drafter is on through env (NS_Q4_MTP), not a draft role the page can see
 license: apache-2.0
 commercial: true
 license_note: 'Qwen4-35B-A3B (Apache-2.0); Unsloth''s GGUF under the same terms.'

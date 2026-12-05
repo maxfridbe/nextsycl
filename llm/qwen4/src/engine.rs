@@ -559,7 +559,7 @@ pub struct Qwen4<'g> {
     silo_topk: bool,
     /// decode passes (<= 8 rows) through the silo's fused kernels (NS_Q4_FUSE=0 off; the plain launches' numbers)
     fuse: bool,
-    /// the prompt passes' XMX attention a block of 4 rows over their pools' union (NS_Q4_XATTN_RB=1; the one-row kernel's
+    /// the prompt passes' XMX attention a block of 4 rows over their pools' union (NS_Q4_XATTN_RB=0: one row a work-group; the one-row kernel's
     /// numbers to float rounding)
     xattn_rb: bool,
     /// the prompt passes' indexer scores blocked (the silo's, the engine's numbers; NS_Q4_IDX_TILED=0: the engine's kernel)
@@ -781,7 +781,7 @@ impl<'g> Qwen4<'g> {
             silo_route: env_str("NS_Q4_SILO_ROUTE").is_none_or(|v| v != "0"),
             idx_tiled: env_str("NS_Q4_IDX_TILED").is_none_or(|v| v != "0"),
             fuse,
-            xattn_rb: env_str("NS_Q4_XATTN_RB").is_some_and(|v| v != "0"),
+            xattn_rb: env_str("NS_Q4_XATTN_RB").is_none_or(|v| v != "0"),
             silo_topk: env_str("NS_Q4_TOPK").is_none_or(|v| v != "0"),
             xattn,
             graphs,
