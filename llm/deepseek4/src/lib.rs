@@ -50,6 +50,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "lend", env: "NS_LEND", value: "0|1", help: "the prompt arena holds experts while no chunk needs it (default 1)", at: At::Load },
     EngineOption { name: "expert-profile", env: "NS_EXPERT_PROFILE", value: "FILE", help: "which experts fill VRAM first", at: At::Load },
     EngineOption { name: "arena-mib", env: "NS_ARENA_MIB", value: "MIB", help: "the prompt path's temporaries", at: At::Load },
+    EngineOption { name: "dspark", env: "NS_DS4_DSPARK", value: "FILE", help: "V4-Flash-0731's DSpark drafter (dspark-*.gguf; 1: the one beside the model)", at: At::Load },
+    EngineOption { name: "dspark-drafts", env: "NS_DS4_DSPARK_DRAFTS", value: "N", help: "the DSpark drafts a verify pass checks (default 3)", at: At::Load },
 ];
 
 /// This engine's registry entry
@@ -66,12 +68,13 @@ pub fn kind_0731() -> EngineKind {
 }
 
 /// The DSpark drafter's file (V4-Flash-0731's speculative module, published apart as `dspark-*.gguf`, architecture
-/// `dflash`): NS_DS4_DSPARK names it (0: none), else the first such file beside the model or in its parent folder
+/// `dflash`): NS_DS4_DSPARK names it (a draft card: `{draft}`), or 1: the first such file beside the model or in its
+/// parent folder. Unset or 0: none (a missing file never fails the load)
 pub fn drafter(f: &Gguf) -> Option<std::path::PathBuf> {
     match std::env::var("NS_DS4_DSPARK").ok().as_deref() {
-        Some("0") => return None,
-        Some(p) if !p.is_empty() && p != "1" => return Some(std::path::PathBuf::from(p)).filter(|p| p.is_file()),
-        _ => {}
+        None | Some("") | Some("0") => return None,
+        Some("1") => {}
+        Some(p) => return Some(std::path::PathBuf::from(p)).filter(|p| p.is_file()),
     }
     let dir = f.paths.first()?.parent()?;
     for d in [Some(dir), dir.parent()].into_iter().flatten() {
