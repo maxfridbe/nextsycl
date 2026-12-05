@@ -142,3 +142,32 @@ the Hub's LFS records; the files on hardac1 have those sizes). No draft card yet
 - `forward_batch` (two sessions decoding together) does not feed the drafter's windows; a session that decoded in a
   batch drafts from stale keys until its window refills (verification stays exact).
 - The other quants of the repo are not tried.
+
+## Two-card rows (2026-12-05, B70 layers 0-24 + B65 layers 25-42, `v4f-work/s1.sh`, log `v4f-work/out/s1.log`)
+
+Check on two cards (7,928-token reference): l_last 0.9999 / 0.9988 / 0.9931 / 0.9954 / 0.9950 at layers 0 / 10 / 20 / 30 / 40,
+logits 0.9990, next token the reference's ("Tor").
+
+Speed, plain (no draft), 128 generated (pp = prompt tok/s, tg = generation tok/s):
+
+| prompt | pp | tg |
+|---|---|---|
+| 3,249 | 376.6 | 20.18 |
+| 37,549 | 336.5 | 21.63 |
+| 126,914 | 1029.8 | 20.12 |
+| 254,821 | 675.2 | 17.31 |
+
+DSpark drafter, 256 generated (text identical to no draft in every row - md5 equal):
+
+| drafts | story tg (accepted) | code tg (accepted) |
+|---|---|---|
+| none | 23.28 | 22.21 |
+| 1 | 20.47 (100/155) | 19.46 (127/128) |
+| 2 | 20.31 (127/212) | 21.46 (169/173) |
+| 3 | 18.70 (142/235) | 22.52 (189/196) |
+| 4 | 17.28 (147/247) | 22.43 (199/218) |
+
+The drafter does not pay on two cards: even at 94-97% acceptance on code it only ties the plain rate (the verify pass's extra
+expert traffic eats the saving), and on prose it loses up to 26%. It stays off (no `-dspark` card). tg matches the preview's
+plain 21.8; pp at 3K and 256K is below the preview's 2026-10 rows (635 / 943) - not tuned yet (left: why the short and 256K
+prompt rows are slower than the preview's on the same engine).
