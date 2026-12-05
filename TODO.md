@@ -3,17 +3,19 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
-## DeepSeek-V4-Flash-0731 (unsloth GGUF; user asked 2026-12-04) - NEXT after Qwen4-35B-A3B; do not start before that is done
-Source: https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF (a newer V4-Flash checkpoint). Downloading 2026-12-04
-on hardac1 to /var/mnt/4TBSSD/nextsycl-models/deepseek-v4-flash-0731/: UD-IQ2_M (90.9 GB, 3 shards - the quant the old
-V4-Flash cards ran) + the DSpark drafter `dspark-DeepSeek-V4-Flash-0731-Q8_0.gguf` (10.9 GB). Other quants in the repo:
-IQ1_S 82.5, IQ1_M 86.9, IQ2_XXS 90.9, Q2_K_XL 96.8, IQ3_XXS 104.2, IQ3_S 116.1, Q3_K_M/XL 128, IQ4_XS/NL 136.7, Q4_K_XL
-155.1, Q8_K_XL 161.9 GB.
-The old V4-Flash (deepseek-v4-flash-iq2m and -256k cards, engine `deepseek4`) is disabled and its files (the IQ2_M folder
-and deepseek-v4-flash-mtp) moved to brainiac's HDD /var/mnt/24tb/nextsycl-models-archive (archive.json records them).
-Plan when started: check whether the `deepseek4` engine runs the 0731 file as is (diff the GGUF metadata / tensor list
-against the old one), parity vs llama.cpp, new cards replacing the old ones, the DSpark drafter per docs/drafters.md,
-then tuning per docs/strategy.md.
+## DeepSeek-V4-Flash-0731 (unsloth GGUF; user asked 2026-12-04) - ported 2026-12-05, not merged
+Source: https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF. Files on hardac1 in
+/var/mnt/4TBSSD/nextsycl-models/deepseek-v4-flash-0731/ (UD-IQ2_M, 3 shards, + the DSpark drafter beside them).
+Done (docs/ports/deepseek-v4-flash-0731.md): the same architecture as the preview (the engine `deepseek4` reads it as
+it is); its own entry `deepseek4.0731` for the prompt's changed efforts; its DSpark drafter in the engine
+(`NS_DS4_DSPARK`, exact, prose 48% / code 94% of drafts kept); parity against llama.cpp on the CPU (three prompts,
+the same next token); cards deepseek-v4-flash-0731-iq2m and -256k.
+Left: the speed rows on B70 + B65 (4K / 32K / 128K / 256K) and whether the drafter pays there (a draft card if it
+does) - not measured: production's ming3-tts audio holds the B70 (~2.8 GB, respawned after each idle exit), so the
+all-card lock never came; then the tuning pass. Other quants in the repo: IQ1_S 82.5, IQ1_M 86.9, IQ2_XXS 90.9,
+Q2_K_XL 96.8, IQ3_XXS 104.2, IQ3_S 116.1, Q3_K_M/XL 128, IQ4_XS/NL 136.7, Q4_K_XL 155.1, Q8_K_XL 161.9 GB.
+The old V4-Flash (deepseek-v4-flash-iq2m and -256k cards) is disabled and its files moved to brainiac's HDD
+/var/mnt/24tb/nextsycl-models-archive (archive.json records them).
 
 ## Speech models to port, newest first (user list 2026-12-04) - not started
 Ordered by first release, newest at the top. The stars and ages are the user's figures as of 2026-12-04. Already in

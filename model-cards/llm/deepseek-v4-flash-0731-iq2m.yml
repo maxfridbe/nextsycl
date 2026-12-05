@@ -7,7 +7,7 @@ license: mit
 commercial: true
 license_note: 'DeepSeek-V4-Flash-0731 (DeepSeek, MIT); unsloth''s GGUF inherits it.'
 title: DeepSeek-V4-Flash-0731 284B UD-IQ2_M · 128K context (both GPUs and pinned memory)
-summary: 'SUMMARY128'
+summary: 'DeepSeek-V4-Flash-0731 284B, DeepSeek''s official V4-Flash release, in Unsloth''s dynamic 2-bit quant (84.7 GiB, 13B active) over both cards and pinned host memory with a 128K context. The preview''s architecture and engine with new weights (much stronger at agentic coding); checked against llama.cpp layer by layer.'
 about: unsloth's dynamic 2-bit quant of DeepSeek-V4-Flash-0731, DeepSeek's official V4-Flash release (84.7 GiB; 13B active, 256 experts; the preview's architecture with new weights and stronger agentic skills); the experts beyond VRAM in pinned host memory. Its prompt's efforts are 0731's (high the preview's maximum, max a stronger one). No draft here (deepseek-v4-flash-0731-iq2m-dspark adds the DSpark drafter)
 gpus: all
 streams: true                   # experts beyond VRAM and pinned memory read from the file while it serves: keep it on the fastest drive

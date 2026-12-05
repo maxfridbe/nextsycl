@@ -7,7 +7,7 @@ license: mit
 commercial: true
 license_note: 'DeepSeek-V4-Flash-0731 (DeepSeek, MIT); unsloth''s GGUF inherits it.'
 title: DeepSeek-V4-Flash-0731 284B UD-IQ2_M · 256K context + a 32K chat (both GPUs and pinned memory)
-summary: 'SUMMARY256'
+summary: 'The same DeepSeek-V4-Flash-0731 UD-IQ2_M files as deepseek-v4-flash-0731-iq2m, set up for one 256K-token session beside a 32K chat. It costs only about 1.9 GiB more cache over both cards, for documents too long for the 128K card.'
 about: the same files as deepseek-v4-flash-0731-iq2m with a 256K session (its compressed caches ~1.9 GiB over both cards) beside a 32K one
 gpus: all
 streams: true                   # experts beyond VRAM and pinned memory read from the file while it serves: keep it on the fastest drive

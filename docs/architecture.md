@@ -350,6 +350,13 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   with the next in a 2-row pass that is bit for bit two one-row passes (attention splits by a row's own cells, a
   token's experts summed in expert order): spec-check 0 difference, the same text with and without. 64-93% of the
   drafts accepted; B70 + B65 +8-16% (26 tok/s at 3.7K).
+  **V4-Flash-0731** (the official release, `general.version` 0731: entry `deepseek4.0731`, its own prompt - the
+  efforts' instructions changed) is the same file form; its speculative module is DSpark instead of the MTP block,
+  published as a file of its own (`dspark-*.gguf`, architecture `dflash`, `NS_DS4_DSPARK`): three stages (blocks
+  43-45, renamed at load) over the means of the streams into layers 41 and 42 and out of 42, a window of 128 keys
+  from those plus a 5-token block [token, noise x 4] read without a causal mask, its own mHC head, and a rank-256
+  Markov bias of the previous token added before each draft's argmax; `step` verifies 3 drafts in one pass (the same
+  text, spec-check 0 difference). [Port notes](ports/deepseek-v4-flash-0731.md).
 - **muse-glimmer** (`llm/museglimmer`) - Muse Glimmer 30B (Meta's dense agentic model; the abliterated Q8_0): 52
   layers of gated attention (32 / 2 heads of 128, q / k norms, a sigmoid gate from its own projection) and a SwiGLU,
   each followed by its own RMS norm (eps 1e-8) before the residual; 39 layers over a 2,048 sliding window with rotary
