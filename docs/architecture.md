@@ -356,7 +356,10 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   43-45, renamed at load) over the means of the streams into layers 41 and 42 and out of 42, a window of 128 keys
   from those plus a 5-token block [token, noise x 4] read without a causal mask, its own mHC head, and a rank-256
   Markov bias of the previous token added before each draft's argmax; `step` verifies 3 drafts in one pass (the same
-  text, spec-check 0 difference). [Port notes](ports/deepseek-v4-flash-0731.md).
+  text, spec-check 0 difference). A GPU's experts go in a store per expert size (0731's two IQ2_S / MXFP4 layers no
+  longer size every slot), and a prompt pass reads an expert only the file holds into pinned staging slots instead of
+  swapping it into VRAM. B70 + B65 with 38 GiB pinned: pp 661 (3K, warm) / 1,208 (37.5K) / 1,202 (127K) / 1,070
+  (255K), tg 24.1 / 23.6 / 21.6 / 20.1. [Port notes](ports/deepseek-v4-flash-0731.md).
 - **muse-glimmer** (`llm/museglimmer`) - Muse Glimmer 30B (Meta's dense agentic model; the abliterated Q8_0): 52
   layers of gated attention (32 / 2 heads of 128, q / k norms, a sigmoid gate from its own projection) and a SwiGLU,
   each followed by its own RMS norm (eps 1e-8) before the residual; 39 layers over a 2,048 sliding window with rotary

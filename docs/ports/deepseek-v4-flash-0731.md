@@ -135,8 +135,9 @@ the Hub's LFS records; the files on hardac1 have those sizes). No draft card yet
 
 ## Open
 
-- The speed rows on B70 + B65 and the drafter's pay-off (above); then a draft card if it pays, and the tuning pass
-  (docs/strategy.md: profile a decode step first).
+- The DSpark drafter with the store-per-slot-size plan (its re-run hit a B65 engine fault under host memory pressure:
+  "Speed round"); decode's remaining costs: the ALU-bound IQ expert products (B65 150 GB/s), the Q8_0 attention
+  products, the swaps from pinned memory.
 - The drafter's confidence head (`conf_proj`) is not loaded: every draft is verified; it could cut the drafts a step
   checks on prose.
 - `forward_batch` (two sessions decoding together) does not feed the drafter's windows; a session that decoded in a
@@ -170,4 +171,98 @@ DSpark drafter, 256 generated (text identical to no draft in every row - md5 equ
 The drafter does not pay on two cards: even at 94-97% acceptance on code it only ties the plain rate (the verify pass's extra
 expert traffic eats the saving), and on prose it loses up to 26%. It stays off (no `-dspark` card). tg matches the preview's
 plain 21.8; pp at 3K and 256K is below the preview's 2026-10 rows (635 / 943) - not tuned yet (left: why the short and 256K
-prompt rows are slower than the preview's on the same engine).
+prompt rows are slower than the preview's on the same engine) - answered in "Speed round" below: the B65's padded
+slots and the prompt's file reads.
+
+## Speed round (2026-12-05, B70 layers 0-24 + B65 25-42, `--mirror-gib 38`, `v4f-work/s3.sh`)
+
+**What the profile showed.** A synced profile (`NS_PROFILE=1 NS_PROFILE_SPLIT=1`) of the 37.5K prompt put 60.7 s of
+the GPUs' 93 s in "expert misses (swaps / file)" and 30.4 s in the routed experts themselves. The B65 held 302-378
+experts on the file only (B70: 6-137), and a prompt pass took each one it needed into VRAM: a GPU sync, a read from
+the file, and the least recently used VRAM expert dropped to the file (the host slots were full) - to be read again
+the next chunk. A 4,096-token chunk routes to nearly every expert of a layer, so every chunk read ~300 experts this
+way, one at a time behind a sync. Why the B65 had a file tier at all: its store's slots were all the size of its
+largest layer's expert - layers 26 (IQ2_S gate / up, MXFP4 down) and 42 (MXFP4 down) at 9.4 / 8.4 MiB, against
+7.2 MiB in the other 16 - so 23% of its VRAM and pinned memory held padding. The 37.5K row below 128K's (337 against
+1,030) was the same thing: the g36k prompt routes more widely than the repetitive b128k one (8,534 against 4,450
+experts swapped in), and the pinned / file churn dominates either way. The preview's 2026-10 rows predate the
+pinned-memory cap these runs pass (the default is what is available less 10 GiB).
+
+| change | switch | what | numerics |
+|---|---|---|---|
+| a store a slot size | `NS_DS4_STORES` (default on) | a GPU's experts in one store per distinct expert size (B65: 7.2 MiB x 16 layers, 9.4 MiB x 1, 8.4 MiB x 1); VRAM and pinned memory shared out in proportion to each store's bytes (`share_out`), the last GPU loaded first so the pinned share it does not need goes to the ones before. B65: 2,570 -> 3,266 experts in VRAM, 1,736 -> 1,342 pinned, 302 -> 0 on the file | none (placement only): story / code md5 equal |
+| prompt passes stage file experts | `NS_DS4_STAGE` (default on) | an expert only the file holds, wanted by a prompt pass (> 8 rows), is read by threads into a pinned staging slot of its store and used from there like a host-memory one (through the copy ring): no GPU sync, no VRAM expert given up | none |
+| `generate --warm` | - | the prompt read once, untimed, before the timed read (first-use costs out of the short rows) | - |
+
+**Before / after** (B70 + B65, plain, no draft, 128 generated, `--mirror-gib 38`; before = the two-card rows above at
+2efd1d92, after = `v4f-work/r9.sh` on the commit; pp = prompt tok/s, tg = generation tok/s):
+
+| prompt | pp before | pp after | tg before | tg after |
+|---|---|---|---|---|
+| 3,249 (first prompt of the process) | 376.6 | 520-616 (cold, noisy) | 20.18 | 24.07 |
+| 3,249 (`--warm`: read once before) | - | 661.0 | - | 23.95 |
+| 37,549 | 336.5 | 1,207.7 (3.6x) | 21.63 | 23.63 |
+| 126,914 | 1,029.8 | 1,201.8 | 20.12 | 21.60 |
+| 254,821 | 675.2 | 1,070.4 (1.6x) | 17.31 | 20.14 |
+| story (20, 256 generated) | - | - | 23.28 | 26.94 |
+| code edit (1,770, 256 generated) | 124.2 | 377.7 | 22.21 | 24.72 |
+
+Every row is above the preview's 2026-10 rows (pp ~635 / 873 / 943 at 3.7K / 128K / 256K, tg 21.8 plain).
+The 37.5K row is no longer below the 128K one.
+
+Staging alone (`NS_DS4_STORES=0`, staging on) measured pp 1,123 at 37.5K, 577 at 3K, tg 22.3-22.5. Staging also
+helps decode: the prompt no longer evicts decode's hot experts to the file.
+
+**Exactness.** The greedy story and code texts are byte for byte main's (md5 39f2842e... / 5193a9df..., 256 tokens).
+`llm check` against `ref/p6k` on two cards matches main's run to every printed digit:
+- logits 0.999025;
+- l_last 0.99993 / 0.99875 / 0.99313 / 0.99541 / 0.99500 at layers 0 / 10 / 20 / 30 / 40;
+- next token "Tor", the reference's.
+
+Both changes move experts between tiers only; the kernels and their inputs are the same.
+
+**The DSpark drafter with the new plan: not measured.** The first DSpark run (story, 3 drafts) stalled after its
+first tokens. The B65 logged "Fault response: Unsuccessful -ENOMEM" on its compute and copy engines (07:43:31-33,
+engine resets, recovered), with a host fault address. That was the same second another job's 12 GiB test container
+hit its memory cgroup's OOM killer, with 6 GiB of swap in use. The B65's VRAM plan was the earlier DSpark runs'
+(20.4 GiB of experts), so the cause is unproved. Re-run it on a quiet box before a `-dspark` card.
+
+**Measured and not kept** (B70 + B65, the two changes above in):
+
+- **The layer split** (`NS_SPLIT`): 23 / 24 / 25 / 26 layers on the B70 give tg 23.4-24.0 at 3K (flat), pp at 37.5K
+  1,043 / 1,079 / 1,206 / 1,215. 25 (the default) stays; the greedy story text changes with the split (card-dependent
+  library kernels), the code text does not.
+- **6,144-token prompt chunks** (`NS_PREFILL_CHUNK`): pp at 37.5K 1,203 against 1,206. The bigger arena costs ~300
+  experts of VRAM a card.
+- **More prefetch** (`NS_PREFETCH=16 NS_PREFETCH_P=0.4`): tg 23.8 against 24.1.
+- **q_b / o_b through the silo's multi-matrix kernel at decode**: story tg 26.6 / 27.0 against 26.7 - noise - and
+  the text changes (another sum order). `llm kernels` agrees: the shared Q8_0 product reads q_b at 570 GB/s on the
+  B70 (multi 541), 394 on the B65 (multi 308). Removed.
+- **A swapped-in expert's gate | up before its down has landed** (decode's multi path, as the grouped one does):
+  story tg 26.8 / 27.1 against 27.0 / 27.0. Removed.
+- **The multi-expert kernels' work-group count** (`NS_DS4_MULTI_GROUPS`, `llm kernels`, layer 5's 6 experts): the
+  B65 at 256 groups gate | up 154 / down 113 us against 172 / 128 at the default 1,024, the B70 best at 512 (80 / 58
+  against 83 / 61). That is ~0.6 ms of a ~41 ms token (~1.5%), within run-to-run noise. Not made into a B65 variant.
+- **Routing on the card** (deepseek41's `NS_DS41_GPU_ROUTE`, +2-6% there): not ported. The GPU-stamp profile shows
+  the host's turn is mostly hidden behind the shared expert, which is queued before the router's logits are read.
+  ds41 also found the GPU's sqrt-softplus changes the text at near ties.
+
+**Where a decode token goes now** (B70 + B65, 3K, `NS_PROFILE=gpu`, ms a token, the stamps' overhead included):
+
+| part | ms |
+|---|---|
+| routed experts: gate / up products | 5.5 |
+| routed experts: down products | 3.8 |
+| routed experts: waiting for swaps from pinned memory | 4.7 |
+| attention: q_b / o_a / o_b (Q8_0) | 5.2 / 3.8 / 3.4 |
+| attention: attend, projections, indexer | 3.4, 2.7, 2.0 |
+| shared expert, mHC | 2.9, 1.9 |
+
+The IQ2_XXS / IQ3_XXS products are ALU-bound (`llm kernels`): 310 GB/s on the B70 and 150 GB/s on the B65, so the
+B65's 18 layers take more expert time than the B70's 25.
+
+The swaps are ~12 experts a token over PCIe. The B70 keeps 49% of its experts in pinned memory and the B65 29%; a
+VRAM expert slot is worth more there than any kernel change measured.
+
+A first prompt in a process is noisy: 3K cold 418-616 tok/s over six identical runs. Warm, the same prompt reads at
+663 (`--warm`). That points to first-use costs in oneMKL's GEMM plans.

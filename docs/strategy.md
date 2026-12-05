@@ -234,3 +234,34 @@ unchanged).
 7. The pipeline: cache repeated prompts and recordings; pad and warm shapes at load; a streaming schedule that
    doesn't redo codec work; small helper networks (speaker encoders) on the card.
 8. Every change: an off switch, both cards, cold and warm, short and long, before and after. Record what didn't pay.
+
+## 7. Big MoE language models: look at the memory plan before the kernels
+
+Added 2026-12-05 from the DeepSeek-V4-Flash-0731 speed round (docs/ports/deepseek-v4-flash-0731.md, "Speed round").
+The model's 11,008 routed experts (79 GB) live in three tiers: VRAM, pinned host memory and the file. The engine and
+its kernels were the preview's, which had measured pp ~635 at 3.7K; 0731 measured 377, and 337 at 37.5K - less than
+at 128K (1,030).
+
+- **Profile with the GPU synced per section first** (`NS_PROFILE=1`): 60.7 s of 93 s went to "expert misses",
+  not to any kernel. A prompt pass took each expert only the file held into VRAM, one at a time behind a full GPU
+  sync, and dropped another VRAM expert to the file to make room - read again the next chunk. The fix was host-side:
+  read such experts with threads into pinned staging slots and use them like host-memory experts. pp at 37.5K went
+  336 -> 1,123 from that alone.
+- **Check what a slot holds.** One store per GPU had every slot sized for the largest layer's expert. Two layers of
+  0731 (IQ2_S / MXFP4) are 30% bigger than the other 16 on the B65, so 23% of that card's VRAM and pinned memory was
+  padding, and 302 experts fell to the file. A store per slot size took the B65 from 2,570 to 3,266 experts in VRAM
+  and emptied the file tier. That paid for decode too: tg 20.2 -> 24.1 at 3K, because fewer swaps per token come in
+  over PCIe.
+- **Hand unused budget to the cards that need it.** The pinned-memory budget was split by layer count. The last card
+  is now loaded first, and whatever share it does not use goes to the card before it.
+- **Then the kernels.** After the placement fixes, decode is GPU-bound. The IQ2_XXS / IQ3_XXS expert products are
+  ALU-bound: 310 GB/s on the B70 and 150 GB/s on the B65, about a quarter of the step. Next come the Q8_0 attention
+  products (~12 ms a token) and the swap waits (~4.7 ms a token).
+
+  The routing turnaround is hidden behind the shared expert, so routing on the card has little to win. The levers
+  tried that did not pay are in the port record:
+  - the layer split;
+  - bigger prompt chunks;
+  - more prefetch;
+  - the multi-matrix kernel for q_b / o_b;
+  - work-group counts.
