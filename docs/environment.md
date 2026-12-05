@@ -1041,8 +1041,13 @@ Qwen4-35B-A3B (`llm/qwen4`, its kernels `kernels/llm/qwen4`; docs/ports/qwen4-35
 | `NS_Q4_SILO_EXPERTS` | 1 | 0: a qwen4 decode row's routed experts as 24 shared products launched from the host (the router's ids read back each layer), not the silo's 3 launches that find the experts by the ids on the card | llm qwen4 (silo) |
 | `NS_Q4_KV_TIERS` | 1 | A host-resident qwen4 cache keeps its first cells in VRAM where they fit (two tiers, read by the silo's attention); 0: all of it in pinned host memory | llm qwen4 (silo) |
 | `NS_Q4_KV_RESERVE_GIB` | 1.0 | VRAM the two-tier cache leaves beside the spare (for another session, e.g. the server's 32K one) | llm qwen4 (silo) |
+| `NS_Q4_GMOE` | 1 | A qwen4 prompt pass's routed experts grouped by expert and run as the silo's XMX tiles (one launch a projection, the weights decoded in local memory); 0: an expansion to half + a half GEMM an expert (256 a layer) | llm qwen4 (silo) |
+| `NS_Q4_XATTN` | 1 | A qwen4 prompt pass's QSA attention on XMX (the silo's: the 8 query heads of a key head as the DPAS rows, Q and P as hi + lo halves); 0: the vector kernel | llm qwen4 (silo) |
+| `NS_Q4_XATTN_CH` | 32 | Cells a chunk of the qwen4 silo's XMX prompt attention (16, 32 or 64) | llm qwen4 (silo) |
+| `NS_Q4_GRAPHS` | 1 | qwen4 decode passes past 2,048 tokens (no drafts, no profile) recorded once as SYCL graphs a session and 4,096 positions, replayed (positions read from the card: the eager pass's numbers bit for bit); 0: kernel by kernel (--opt-graphs) | llm qwen4 (silo) |
+| `NS_Q4_MTP` | 0 | 1: the qwen4 file's MTP block (blk.40) loaded; a step past 2,048 tokens drafts one token and verifies it in a two-row pass (DeltaNet snapshots roll back a rejected draft; the tokens are those without drafts) (--opt-mtp) | llm qwen4 (silo) |
 | `NS_Q4_KV_DEV_CELLS` | all that fit | At most this many cells in the VRAM tier (with NS_Q4_KV=host: the two tiers forced, a check of them on a short prompt) | llm qwen4 (silo) |
-| `NS_Q4_PROFILE` | 0 | 1: each part of a qwen4 pass timed with a sync around it (slower); the totals by part in the report lines | llm qwen4 |
+| `NS_Q4_PROFILE` | 0 | 1: each part of a qwen4 pass timed with a sync around it (slower); the totals by part in the report lines; `host`: no syncs, a decode pass's host queueing time against its whole time | llm qwen4 |
 
 ## Tests and checks
 

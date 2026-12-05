@@ -72,6 +72,9 @@ int ns_q4s_sattn_split_pos(ns_gpu* g, const float* q, int64_t qs, const void* kd
 /* ---- the MTP block's input: x [T][S][2N] = [e_t ; h_{t,s}] for e [T][N], h [T][S][N] */
 int ns_q4s_cat_streams(ns_gpu* g, const float* e, const float* h, float* x, int64_t T, int64_t S, int64_t N);
 
+/* ---- the router: ns_q4_route's ids [T][K] and weights [T][K] (q4.h) bit for bit, a sub-group a row (gdec.cpp) */
+int ns_q4s_route(ns_gpu* g, const float* logits, int32_t* ids, float* w, int64_t T, int64_t E, int64_t K);
+
 #ifdef __cplusplus
 }
 #endif

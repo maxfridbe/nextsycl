@@ -3,7 +3,8 @@
 // kernels/llm/common/quants.hpp's readers). The prompt pass used to loop over the 256 experts of a layer: for each, the
 // gate / up / down matrices expanded to half (ns_dequant_f16) and a half GEMM over its rows (~770 launches a layer, every
 // expert's whole matrix written and read again). Here the rows are grouped by expert (tiles of up to 64 rows of one
-// expert) and one launch a projection runs every tile: a work-group a tile, over the output 64 columns at a time; a step of
+// expert) and one launch a projection runs every tile: a work-group a (tile, 64 output columns) - a work-group a tile looping over
+// the columns was latency-bound (B65, 1,590 rows: gate 2.66 ms, down 4.4 ms); a step of
 // 128 inputs: each of its 64 lanes decodes one output row's 4 sub-blocks of 32 weights into a half tile in local memory,
 // then its 4 sub-groups of 16 multiply their 16 rows of it against the tile's rows (half DPAS 8 x 16 x 16, float sums).
 // A weight is the value ns_dequant_f16 gives (the format's float value rounded to half once), the activations the halves
@@ -41,16 +42,18 @@ void moe_gemm(sycl::queue& q, const uint8_t* base, int64_t stride, const int32_t
     const int64_t rb = int64_t(K / QK) * int64_t(sizeof(typename F::Block));
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> bt(sycl::range<1>(TILE), h);
-        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ntiles * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const int nblk = (N + NT - 1) / NT;
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ntiles * nblk * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             auto sg = it.get_sub_group();
             const int lid = (int) it.get_local_id(0), sgi = lid / SGS;
             uint32_t* tl = bt.get_multi_ptr<sycl::access::decorated::no>().get();
             float* sp = reinterpret_cast<float*>(tl);
-            const int ti = (int) it.get_group(0);
+            const int ti = (int) it.get_group(0) / nblk, nb = (int) it.get_group(0) % nblk;
             const int e = tiles[3 * ti], a = tiles[3 * ti + 1], m = tiles[3 * ti + 2];
             const uint8_t* wb = base + std::size_t(e) * std::size_t(stride);
             const int nsb = K / 32;
-            for (int n0 = 0; n0 < N; n0 += NT) {
+            {
+                const int n0 = nb * NT;
                 jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16> acc[MA][NB];
 #pragma unroll
                 for (int i = 0; i < MA; ++i)
@@ -108,7 +111,6 @@ void moe_gemm(sycl::queue& q, const uint8_t* base, int64_t stride, const int32_t
                     const std::size_t row = out_rows ? std::size_t(out_rows[a + r]) : std::size_t(a + r);
                     yf[row * N + n0 + c] = sp[idx];
                 }
-                // (the next stage's first barrier keeps its tile writes after these reads)
             }
         });
     });

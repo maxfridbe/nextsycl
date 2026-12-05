@@ -162,3 +162,54 @@ int ns_q4s_cat_streams(ns_gpu* g, const float* e, const float* h, float* x, int6
 }
 
 }  // extern "C"
+
+// ---- the router (ns_q4_route's selection and weights, q4.cpp): a sub-group a row, not a work-item - the engine's kernel
+// scans a row's 256 logits 8 times in one work-item (~0.25 ms a decode layer: ~10 ms of a ~31 ms step). The same picks
+// (the largest untaken logit, the lower index on a tie) and the same weights (exp(l - max), summed in pick order): bit for
+// bit the engine's
+extern "C" int ns_q4s_route(ns_gpu* g, const float* logits, int32_t* ids, float* w, int64_t T, int64_t E, int64_t K) {
+    NS_TRY
+    using namespace q4s_g;
+    constexpr int RSG = 32;
+    if (T <= 0) return 0;
+    if (E > 8 * RSG || E % RSG != 0 || K > 16) return ns_fail("ns_q4s_route: at most 256 experts (a multiple of 32), 16 used");
+    g->q.parallel_for(sycl::nd_range<1>((size_t) T * RSG, RSG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(RSG)]] {
+        auto sg = it.get_sub_group();
+        const int64_t t = it.get_group(0);
+        const int lane = (int) sg.get_local_linear_id();
+        const float* l = logits + t * E;
+        const int per = (int) (E / RSG);   // the lane's logits: expert lane + 32 j
+        float v[8];
+        float mx = NEG_INF;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = j < per ? l[lane + RSG * j] : NEG_INF;
+            if (j < per) mx = sycl::fmax(mx, v[j]);
+        }
+        mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+        uint32_t taken = 0;
+        float mine = 0.0f, sum = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            // the lane's best untaken (j ascending is the expert ascending within a lane: the lower index on a tie)
+            float bv = NEG_INF;
+            int be = -1;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (j >= per || (taken & (1u << j))) continue;
+                if (be < 0 || v[j] > bv) { bv = v[j]; be = lane + RSG * j; }
+            }
+            // over the sub-group: the largest value, then the lowest expert holding it
+            const float gb = sycl::reduce_over_group(sg, be >= 0 ? bv : NEG_INF, sycl::maximum<float>());
+            const int cand = (be >= 0 && bv == gb) ? be : (int) E;
+            const int best = sycl::reduce_over_group(sg, cand, sycl::minimum<int>());
+            if (best % RSG == lane) taken |= 1u << (best / RSG);
+            if (lane == 0) ids[t * K + k] = (int32_t) best;
+            const float pk = sycl::exp(gb - mx);
+            sum += pk;
+            if (lane == k) mine = pk;
+        }
+        if (lane < K) w[t * K + lane] = mine / sum;
+    });
+    return 0;
+    NS_CATCH
+}

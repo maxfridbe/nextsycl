@@ -1391,7 +1391,9 @@ impl<'g> Qwen4<'g> {
         self.matmul(&w.router, h, t, &logits)?;
         tap(&format!("ffn_moe_logits-{l}"), &logits)?;
         // SAFETY: logits t * E floats, ids / wts t * K.
-        ffi::check(unsafe { (self.k.route)(raw, logits.fp(), ids.ptr().cast::<i32>(), wts.fp(), t as i64, ne as i64, nu as i64) }, "route")?;
+        // (the silo's router: a sub-group a row, the engine's numbers; the engine's kernel is one work-item a row)
+        let route = self.k.silo.as_ref().and_then(|x| x.route).filter(|_| ne % 32 == 0 && ne <= 256).unwrap_or(self.k.route);
+        ffi::check(unsafe { route(raw, logits.fp(), ids.ptr().cast::<i32>(), wts.fp(), t as i64, ne as i64, nu as i64) }, "route")?;
         // the routed experts' sum into `out`
         // SAFETY: plain size query.
         let col = unsafe { (self.k.q8_1_bytes)(ff as i64, 1) };

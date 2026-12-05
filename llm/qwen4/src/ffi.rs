@@ -24,6 +24,8 @@ pub struct SiloFns {
     pub pmoe: Option<PMoe>,
     /// the position-free decode kernels (gdec.cpp, attn.cpp; a decode pass as a graph)
     pub gdec: Option<GDec>,
+    /// the router, a sub-group a row (gdec.cpp; ns_q4_route's numbers)
+    pub route: Option<unsafe extern "C" fn(Gpu, *const f32, *mut i32, *mut f32, i64, i64, i64) -> c_int>,
     /// the MTP block's input rows (gdec.cpp)
     pub cat_streams: Option<unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int>,
     /// the prompt pass's QSA attention on XMX (xattn.cpp): supported, the call (sattn_tiered's arguments)
@@ -188,6 +190,10 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                         xattn: {
                             let (a, b) = (s.symbol("ns_q4s_sattn_xmx_supported"), s.symbol("ns_q4s_sattn_xmx"));
                             (!a.is_null() && !b.is_null()).then(|| (std::mem::transmute::<*mut c_void, _>(a), std::mem::transmute::<*mut c_void, _>(b)))
+                        },
+                        route: {
+                            let p = s.symbol("ns_q4s_route");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
                         },
                         cat_streams: {
                             let p = s.symbol("ns_q4s_cat_streams");
