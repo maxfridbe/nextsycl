@@ -883,7 +883,11 @@ source and finds none in the file).
 `system.stats {model, limit}` answers a model's runs newest first, each with `outlier` and `why` (contention in its
 snapshot - other jobs running, MemAvailable under 4 GiB, the load over the CPUs - or its chart's figure more than 2x
 off the model's median), and the chart its kind is read with (`chart`: x, the y series, which way is better). System
-rows carry `stats_runs`; the page shows a graph icon beside a model only when it is above 0. The chart is hand-drawn
+rows carry `stats_runs`; the page shows a graph icon beside a model only when it is above 0. They also carry `speed`:
+the medians of the kind's figure over the model's kept runs (llm tg then pp, image seconds a megapixel, video seconds a
+frame, audio the real-time factor, 3D seconds a run; a model whose runs lack the figure falls back to the time a run),
+every model's read from the file in one read-only pass at most every 30 s - the page shows it above the model's name
+beside its release day and sorts a kind by it (wfe/home/src/components/Sort.tsx). The chart is hand-drawn
 SVG: llm pp and tg (one chart each) against the prompt's length, image seconds against megapixels, video seconds a
 frame by resolution, audio the real-time factor and 3D the time run by run; outliers are rings with the snapshot in
 their tooltip. Comparing: the graph icon of another model of the same kind adds it to the open chart as a series of

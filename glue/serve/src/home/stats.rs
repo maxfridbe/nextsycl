@@ -62,6 +62,61 @@ pub struct Stats {
     kinds: Mutex<BTreeMap<String, String>>,
     /// the chat server's last request read in (its `ended`), kept beside the file
     chat_mark: Mutex<Option<f64>>,
+    /// every model's speed figures (`speed`), read from the file at most every [`SPEED_EVERY`] seconds: when, and model
+    /// id -> metrics key -> (median, runs that have it)
+    speeds: Mutex<(Option<std::time::Instant>, Medians)>,
+}
+
+/// model id -> metrics key -> (median, runs that have it)
+type Medians = BTreeMap<String, BTreeMap<String, (f64, usize)>>;
+
+/// How often the speed figures are read again from the file, seconds (the page's sort by speed: a run is a minute late)
+const SPEED_EVERY: u64 = 30;
+
+/// The metrics a model's speed is told by, by kind, in order: the first a model's runs have is its speed (its `tier`,
+/// 0 the kind's own figure): key, label, unit, which way is better. llm: tg (generation tok/s), then pp beside it.
+pub fn speed_figures(kind: &str) -> &'static [(&'static str, &'static str, &'static str, &'static str)] {
+    match kind {
+        "llm" => &[("tg_tok_s", "tg", "tok/s", "higher"), ("pp_tok_s", "pp", "tok/s", "higher")],
+        "image" => &[("s_per_mp", "time a megapixel", "s/MP", "lower"), ("seconds", "time a run", "s", "lower")],
+        "video" => &[("s_per_frame", "time a frame", "s/frame", "lower"), ("seconds", "time a run", "s", "lower")],
+        "audio" => &[("realtime", "real-time factor", "x", "higher"), ("took_s", "time a run", "s", "lower")],
+        "model3d" => &[("took_s", "time a run", "s", "lower")],
+        _ => &[("seconds", "time a run", "s", "lower")],
+    }
+}
+
+/// Each model's medians of the speed metrics over its kept runs (the rows as the file has them)
+fn medians(rows: impl Iterator<Item = (String, Map<String, Value>)>) -> Medians {
+    let mut keys: Vec<&str> = ["llm", "image", "video", "audio", "model3d", ""].iter().flat_map(|k| speed_figures(k).iter().map(|f| f.0)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut all: BTreeMap<String, BTreeMap<String, Vec<f64>>> = BTreeMap::new();
+    for (model, m) in rows {
+        for k in &keys {
+            if let Some(x) = m.get(*k).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0) {
+                all.entry(model.clone()).or_default().entry(k.to_string()).or_default().push(x);
+            }
+        }
+    }
+    all.into_iter().map(|(model, by)| (model, by.into_iter().map(|(k, mut v)| {
+        v.sort_by(f64::total_cmp);
+        let n = v.len();
+        let med = if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 };
+        (k, (round(med, 3), n))
+    }).collect())).collect()
+}
+
+/// A model's speed from its medians: its kind's figures it has, the first the one it sorts by (null: no runs that
+/// say) - each {key, label, unit, better, value (the median), runs (how many have it), tier (its place in the kind's
+/// order: 0 the kind's own figure)}
+pub fn speed_of(kind: &str, med: Option<&BTreeMap<String, (f64, usize)>>) -> Value {
+    let Some(med) = med else { return Value::Null };
+    let figs: Vec<Value> = speed_figures(kind).iter().enumerate().filter_map(|(tier, (key, label, unit, better))| {
+        let (value, runs) = med.get(*key)?;
+        Some(json!({"key": key, "label": label, "unit": unit, "better": better, "value": value, "runs": runs, "tier": tier}))
+    }).collect();
+    if figs.is_empty() { Value::Null } else { json!(figs) }
 }
 
 fn open_rw(file: &Path) -> Result<Connection, String> {
@@ -130,7 +185,8 @@ impl Stats {
         let (tx, rx) = sync_channel::<Run>(256);
         let mark = std::fs::read_to_string(file.with_extension("chat.mark")).ok().and_then(|t| t.trim().parse::<f64>().ok());
         let st = Arc::new(Stats { file: file.clone(), tx: Mutex::new(Some(tx)), counts: Arc::new(Mutex::new(BTreeMap::new())),
-                                  ring: Arc::new(Mutex::new(VecDeque::new())), kinds: Mutex::new(BTreeMap::new()), chat_mark: Mutex::new(mark) });
+                                  ring: Arc::new(Mutex::new(VecDeque::new())), kinds: Mutex::new(BTreeMap::new()), chat_mark: Mutex::new(mark),
+                                  speeds: Mutex::new((None, BTreeMap::new())) });
         let (counts, ring) = (st.counts.clone(), st.ring.clone());
         std::thread::spawn(move || {
             let mut conn: Option<Connection> = None;
@@ -243,6 +299,34 @@ impl Stats {
             .map_err(|e| format!("{}: {e}", self.file.display()))?;
         let _ = c.busy_timeout(std::time::Duration::from_secs(5));
         read_rows(&c, model, limit)
+    }
+
+    /// A model's speed (system.models rows' `speed`: the page sorts a kind's models by it): the median of its kind's
+    /// figure over its kept runs - llm tg, image seconds a megapixel, video seconds a frame, audio the real-time
+    /// factor, 3D seconds a run ([`speed_figures`]); null when it has no runs that say. Every model's medians are read
+    /// from the file at most every 30 s (one read-only pass), never on the recorder's path.
+    pub fn speed(&self, model: &str, kind: &str) -> Value {
+        let mut s = self.speeds.lock().unwrap();
+        if s.0.is_none_or(|t| t.elapsed().as_secs() >= SPEED_EVERY) {
+            s.1 = self.read_medians().unwrap_or_else(|e| {
+                eprintln!("statistics: speeds not read: {e}");
+                BTreeMap::new()
+            });
+            s.0 = Some(std::time::Instant::now());
+        }
+        speed_of(kind, s.1.get(model))
+    }
+
+    fn read_medians(&self) -> Result<Medians, String> {
+        if !self.file.is_file() {
+            return Ok(BTreeMap::new());
+        }
+        let c = Connection::open_with_flags(&self.file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .map_err(|e| format!("{}: {e}", self.file.display()))?;
+        let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+        let mut q = c.prepare("SELECT model_id, metrics FROM runs").map_err(|e| e.to_string())?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+        Ok(medians(rows.flatten().map(|(m, t)| (m, serde_json::from_str::<Value>(&t).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default()))))
     }
 
     /// system.stats: a model's runs with each one's outlier flag, and the chart its kind is read with
@@ -677,6 +761,41 @@ mod tests {
             }
             assert!(!row.contains(&seed.to_string()), "the seed stored: {row}");
         }
+        let _ = std::fs::remove_dir_all(f.parent().unwrap());
+    }
+
+    /// A model's speed: the median of its kind's figure (llm tg first, pp beside it; audio the real-time factor, else
+    /// the time a run), null without runs that say
+    #[test]
+    fn a_models_speed_is_the_median_of_its_kinds_figure() {
+        let rows = vec![
+            ("q".to_string(), json!({"tg_tok_s": 10.0, "pp_tok_s": 300.0})),
+            ("q".to_string(), json!({"tg_tok_s": 30.0})),
+            ("q".to_string(), json!({"tg_tok_s": 20.0, "pp_tok_s": 500.0})),
+            ("s".to_string(), json!({"took_s": 4.0})),
+            ("s".to_string(), json!({"took_s": 6.0, "bad": "x"})),
+            ("z".to_string(), json!({"tg_tok_s": 0.0, "note": 3})),
+            ("i".to_string(), json!({"seconds": 3.0})),
+        ].into_iter().map(|(m, v)| (m, v.as_object().cloned().unwrap()));
+        let med = medians(rows);
+        let q = speed_of("llm", med.get("q"));
+        assert_eq!((q[0]["key"].clone(), q[0]["value"].clone(), q[0]["runs"].clone(), q[0]["tier"].clone()), (json!("tg_tok_s"), json!(20.0), json!(3), json!(0)));
+        assert_eq!((q[1]["label"].clone(), q[1]["value"].clone(), q[1]["runs"].clone()), (json!("pp"), json!(400.0), json!(2)));
+        let s = speed_of("audio", med.get("s"));
+        assert_eq!((s[0]["key"].clone(), s[0]["value"].clone(), s[0]["tier"].clone(), s[0]["better"].clone()), (json!("took_s"), json!(5.0), json!(1), json!("lower")));
+        assert!(speed_of("llm", med.get("z")).is_null(), "a zero is no figure");
+        assert!(speed_of("image", med.get("none")).is_null());
+        let i = speed_of("image", med.get("i"));
+        assert_eq!((i[0]["key"].clone(), i[0]["runs"].clone(), i[0]["tier"].clone()), (json!("seconds"), json!(1), json!(1)), "a run counted once");
+        // through the file
+        let f = tmp("speed");
+        let st = Stats::open(f.clone());
+        for (i, tg) in [12.0, 14.0, 13.0].iter().enumerate() {
+            st.record(Run { model: "c".into(), kind: "llm".into(), method: "llm.chat".into(), started: None, at: i as f64, metrics: json!({"tg_tok_s": tg}) });
+        }
+        wait_for(&st, "c", 3);
+        assert_eq!(st.speed("c", "llm")[0]["value"], json!(13.0));
+        assert!(st.speed("other", "llm").is_null());
         let _ = std::fs::remove_dir_all(f.parent().unwrap());
     }
 

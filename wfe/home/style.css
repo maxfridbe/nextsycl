@@ -123,3 +123,11 @@
  svg.chart .grid{stroke:#232833} svg.chart .axis{stroke:#4b5563} svg.chart .ax{fill:#9ca3af;font-size:11px} svg.chart .ax.lbl{fill:#cbd5e1;font-size:12px}
  svg.chart .pt{stroke:none;opacity:.9} svg.chart .pt.out{fill:none;stroke-width:2} svg.chart .pt:hover{opacity:1;stroke:#fff;stroke-width:1.5}
  @media (max-width:640px){ .statsdlg{right:8px;bottom:8px;width:calc(100vw - 16px)} }
+/* the model lists' sort and filter (components/Sort.tsx): a kind's header with its sort, the tag chips, the line above a name */
+ .khead{display:flex;align-items:center;gap:8px;flex-wrap:wrap} .khead h4{flex:1 1 auto;min-width:0} .sortpick{display:inline-flex;align-items:center;gap:5px} .sortpick select{font-size:12px;padding:2px 4px}
+ .above{display:flex;flex-wrap:wrap;gap:0 10px;font-size:11px;color:#6b7280;line-height:1.3} .above .rel{font-variant-numeric:tabular-nums} .above .spd{color:#7dd3fc}
+ .tagbar{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin:2px 0 8px} .tagbar .filterlbl{margin-right:2px}
+ button.chip{background:#1b1f27;color:#cbd5e1;border:1px solid #2f3646;border-radius:999px;padding:1px 8px;font-size:11px;line-height:18px;white-space:nowrap}
+ button.chip .n{color:#6b7280;margin-left:4px;font-variant-numeric:tabular-nums} button.chip:hover{border-color:#3b82f6} button.chip.on{background:#1e3a5f;border-color:#3b82f6;color:#e0f2fe} button.chip.on .n{color:#93c5fd}
+ button.chip.clear{background:#3b2a0a;border-color:#b45309;color:#fde68a}
+ @media (max-width:640px){ .tagbar{flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px;scrollbar-width:thin} .khead{gap:2px 8px} }

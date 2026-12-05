@@ -998,6 +998,75 @@ fn every_model_card_has_a_two_sentence_summary() {
     assert!(bad.is_empty(), "every model card's summary is two sentences (model-cards/README.md):\n{}", bad.join("\n"));
 }
 
+/// Every model card names its model's family, and its release day, when it gives one, is a real day (YYYY-MM-DD) no
+/// later than today and the same for every card of one model (cards sharing their main file's repository say one
+/// day); its own tags are short lowercase words (model-cards/README.md: Family, release day and tags). The page shows
+/// the day above each model's name and sorts and filters by the three (wfe/home/src/components/Sort.tsx).
+#[test]
+fn every_model_card_has_a_family_and_a_real_release_day() {
+    let dir = root().join("model-cards");
+    let mut bad = Vec::new();
+    let (mut seen, mut dated) = (0, 0);
+    let today = {
+        let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 86400;
+        // days since 1970-01-01 to a civil date (Howard Hinnant's algorithm)
+        let z = d + 719468;
+        let era = z.div_euclid(146097);
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        format!("{year:04}-{month:02}-{day:02}")
+    };
+    for kind in std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_dir()) {
+        for f in std::fs::read_dir(kind.path()).unwrap().flatten().map(|e| e.path()) {
+            if !f.extension().is_some_and(|x| x == "yml" || x == "yaml") {
+                continue;
+            }
+            seen += 1;
+            let card: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            let name = f.strip_prefix(&dir).unwrap().display().to_string();
+            if !card["family"].as_str().is_some_and(|x| !x.trim().is_empty()) {
+                bad.push(format!("{name}: no family"));
+            }
+            if let Err(e) = nextsycl_models::catalog::meta_check(&card) {
+                bad.push(format!("{name}: {e}"));
+            }
+            if let Some(r) = card.get("released") {
+                dated += 1;
+                let r = r.as_str().unwrap_or_default().to_string();
+                if r > today {
+                    bad.push(format!("{name}: released {r}, after today ({today})"));
+                }
+                // a variant of another card's model (its context, its card, its drafter, its speed settings) says its day
+                let base = ["-fast", "-256k", "-512k", "-1m", "-128k", "-b70", "-b65", "-draft", "-int8"].iter()
+                    .find_map(|s| f.file_stem().and_then(|x| x.to_str()).and_then(|x| x.strip_suffix(s)));
+                if let Some(b) = base {
+                    let sib = f.with_file_name(format!("{b}.yml"));
+                    if let Ok(t) = std::fs::read_to_string(&sib) {
+                        let other: serde_json::Value = serde_yaml::from_str(&t).unwrap();
+                        if other["released"].as_str() != Some(r.as_str()) {
+                            bad.push(format!("{name}: released {r}, but {} (the same model) says {}", sib.file_name().unwrap().to_string_lossy(), other["released"]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen > 100 && dated > seen / 2, "{seen} model cards, {dated} with a release day under {}", dir.display());
+    assert!(bad.is_empty(), "every model card's family and release day (model-cards/README.md: Family, release day and tags):\n{}", bad.join("\n"));
+    // the page: the day above the name, a sort per kind, the tag filter over every list
+    let sort = std::fs::read_to_string(root().join("wfe/home/src/components/Sort.tsx")).unwrap();
+    let app = std::fs::read_to_string(root().join("wfe/home/src/components/App.tsx")).unwrap();
+    assert!(sort.contains("export function Above(") && app.contains("{Above(m)}\n        <div class=\"name\">"), "the release day above a model's name");
+    let main = std::fs::read_to_string(root().join("wfe/home/src/main.ts")).unwrap();
+    assert!(app.contains("SortPick(k.kind)") && app.contains("sorted(k.kind,") && main.contains("localStorage.setItem(\"ns-sort\""), "each kind's sort, kept across reloads");
+    assert!(app.contains("TagBar(") && app.contains(".filter(passes)"), "the tag filter over the lists");
+}
+
 /// The sentence count reads versions, decimals, abbreviations and initials as no sentence end
 #[test]
 fn the_sentence_count_reads_versions_and_abbreviations() {

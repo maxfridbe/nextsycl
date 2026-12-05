@@ -79,7 +79,18 @@ export interface Model {
   trained_resolution?: Trained | null;
   /** runs kept in statistics.db (system.stats); 0: none, no graph icon */
   stats_runs?: number;
+  /** its model card's family and the day its original model was published (YYYY-MM-DD); null: not stated */
+  family?: string | null;
+  released?: string | null;
+  /** its functionality, for the filter (derived from its entry and card, and the card's own tags) */
+  tags?: string[];
+  /** its measured speed (medians over its kept runs), the first figure the one it sorts by; null: no runs that say */
+  speed?: Speed[] | null;
 }
+
+/** One speed figure: the metric, its label (tg, pp, time a megapixel ...), unit, which way is better, the median, the
+ *  runs that have it, its place in the kind's order (0: the kind's own figure) */
+export interface Speed { key: string; label: string; unit: string; better: "higher" | "lower"; value: number; runs: number; tier: number }
 
 /** A model card's trained_resolution: sizes (WxH) and / or areas, the area below which it is worse, where it comes from */
 export interface Trained { sizes?: string[]; pixels?: number[]; min_pixels?: number; note: string }
@@ -140,6 +151,10 @@ export interface Available {
   trained_resolution?: Trained | null;
   /** no longer in service: its files were moved off this box (`nextsycl models archive`) - where, when; null: not archived */
   archived?: Archived | null;
+  /** its card's family, release day (YYYY-MM-DD) and functionality tags, as a registered model's */
+  family?: string | null;
+  released?: string | null;
+  tags?: string[];
 }
 
 /** An archived model's record: the folder (or file) recorded, where its files went, the day (YYYY-MM-DD), a note */

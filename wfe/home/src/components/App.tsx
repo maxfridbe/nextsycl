@@ -9,6 +9,7 @@ import { Describe } from "./Describe.js";
 import { ConfigView } from "./Config.js";
 import { DrivesPanel, ModelDisk } from "./Drives.js";
 import { Spinner } from "./Spinner.js";
+import { Above, passes, SortPick, sorted, TagBar } from "./Sort.js";
 import { StatsIcon, StatsPanel, trainedText } from "./Stats.js";
 
 const gib = (mb: number) => (mb / 1024).toFixed(1);
@@ -349,6 +350,7 @@ function ModelRow(m: Model) {
     <div class={{ mrow: true, off: !m.enabled }}>
       <span class={{ dot: true, off: !loaded, busy: m.state === "busy" || m.state === "loading" }} />
       <div class="mname">
+        {Above(m)}
         <div class="name">{m.title ?? m.id}</div>
         <div class="sub">{m.id} · <span attrs={{ title: m.measured ? "as seen while it ran" : "an estimate from its files, until it has run" }}>{vouch}{m.measured ? "" : " (est.)"}</span></div>
         {m.trained_resolution ? <div class="hint trained" attrs={{ title: m.trained_resolution.note }}>{trainedText(m.trained_resolution)}</div> : null}
@@ -400,19 +402,26 @@ function Models() {
       <div class="phead"><span class="i" props={{ innerHTML: "&#xf1b3;" }} /><span class="ptitle">Models</span>
         <span class="hint">enabled models load on their first request and unload after {st.idle_minutes} min idle · disabled ones are off Open WebUI and the API</span></div>
       <div class="pbody">
+        {/* the functionality tags of every model (registered and not downloaded): chosen ones filter both lists */}
+        {TagBar([...st.models, ...(st.available ?? [])])}
         {KINDS.map((k) => {
-          const list = st.models.filter((m) => m.kind === k.kind);
-          if (!list.length) return null;
-          const on = list.filter((m) => m.enabled).length;
+          const all = st.models.filter((m) => m.kind === k.kind);
+          if (!all.length) return null;
+          const list = sorted(k.kind, all.filter(passes));
+          if (ui.tags.length && !list.length) return null;
+          const on = all.filter((m) => m.enabled).length;
           const shut = !!ui.collapsed[k.kind];
           return (
             <div class={{ kind: true, shut }} key={k.kind}>
-              <h4 style={{ color: color(k.kind) }} class={{ fold: true }}
-                attrs={{ role: "button", tabindex: 0, "aria-expanded": String(!shut), title: shut ? `show the ${k.title.toLowerCase()} models` : `fold the ${k.title.toLowerCase()} models away` }}
-                on={{ click: () => toggleKind(k.kind), keydown: (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleKind(k.kind); } } }}>
-                <span class="chev" props={{ innerHTML: shut ? "&#9656;" : "&#9662;" }} />
-                <span class="i" props={{ innerHTML: k.icon }} /> {k.title}
-                <span class="hint"> {on} of {list.length} enabled</span></h4>
+              <div class="khead">
+                <h4 style={{ color: color(k.kind) }} class={{ fold: true }}
+                  attrs={{ role: "button", tabindex: 0, "aria-expanded": String(!shut), title: shut ? `show the ${k.title.toLowerCase()} models` : `fold the ${k.title.toLowerCase()} models away` }}
+                  on={{ click: () => toggleKind(k.kind), keydown: (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleKind(k.kind); } } }}>
+                  <span class="chev" props={{ innerHTML: shut ? "&#9656;" : "&#9662;" }} />
+                  <span class="i" props={{ innerHTML: k.icon }} /> {k.title}
+                  <span class="hint"> {on} of {all.length} enabled{ui.tags.length ? ` · ${list.length} shown` : ""}</span></h4>
+                {shut ? null : SortPick(k.kind)}
+              </div>
               {shut ? null : list.map(ModelRow)}
             </div>
           );
@@ -448,6 +457,7 @@ function AvailableRow(a: Available) {
     <div class={{ mrow: true, off: true, archived: !!arch }}>
       <span class={{ dot: true, off: !going, busy: going }} />
       <div class="mname">
+        {Above(a)}
         <div class="name">{a.title ?? a.id}</div>
         <div class="sub">{a.id} · {size(a.bytes)}{arch ? "" : <span> · to {a.drive}</span>}{a.fits || arch ? "" : <span class="bad"> - not enough room ({size(a.free)} free)</span>}</div>
         {arch ? <div class="hint archived" attrs={{ title: `recorded on this box (nextsycl models archive): ${arch.path} moved to ${arch.where}; nextsycl models unarchive ${a.id} clears it` }}>{archivedText(arch)}</div> : null}
@@ -484,7 +494,8 @@ function AvailableRow(a: Available) {
 
 function NotDownloaded() {
   const st = ui.state;
-  const list = st?.available ?? [];
+  // (filtered by the Models panel's chosen tags, each kind in its own order)
+  const list = (st?.available ?? []).filter(passes);
   if (!st || !list.length) return null;
   const kinds = [...new Set(list.map((a) => a.kind))];
   return (
@@ -499,7 +510,7 @@ function NotDownloaded() {
       <div class="pbody">
         {kinds.map((k) => {
           // the archived ones (no longer in service, their files moved off this box) after the rest
-          const of = list.filter((a) => a.kind === k);
+          const of = sorted(k, list.filter((a) => a.kind === k));
           const archived = of.filter((a) => a.archived);
           const rest = of.filter((a) => !a.archived);
           return (

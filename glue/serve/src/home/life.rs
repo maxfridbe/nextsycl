@@ -180,8 +180,13 @@ fn max_seconds(m: &Value, cards: &[Value]) -> Value {
 /// A field of a model's registry entry, else of its model card (the card it was pulled from, else the one of its id);
 /// null when neither has it
 pub(super) fn from_card(m: &Value, cards: &[Value], k: &str) -> Value {
-    let card = cards.iter().find(|c| [s(m, "catalog"), s(m, "id")].iter().any(|i| !i.is_empty() && c["id"] == i.as_str()));
+    let card = card_of(m, cards);
     Some(&m[k]).filter(|v| !v.is_null()).or_else(|| card.map(|c| &c[k])).cloned().unwrap_or(Value::Null)
+}
+
+/// An entry's model card: the one it was pulled from (`catalog`), else the one of its id
+pub(super) fn card_of<'a>(m: &Value, cards: &'a [Value]) -> Option<&'a Value> {
+    cards.iter().find(|c| [s(m, "catalog"), s(m, "id")].iter().any(|i| !i.is_empty() && c["id"] == i.as_str()))
 }
 
 /// A card's free memory, MiB: total less used, less what each load under way (its server's port, the MiB it was
@@ -1025,6 +1030,12 @@ impl Home {
                                                   "video" => json!(self.o.ports.video), _ => json!(self.o.ports.chat_ui) }});
             if let Some(o) = row.as_object_mut() {
                 o.extend(times);
+                // its family and the day its original model was published (its card's), its functionality tags and its
+                // measured speed (statistics.db): the page's sort and filter
+                o.insert("family".into(), from_card(m, lc, "family"));
+                o.insert("released".into(), from_card(m, lc, "released"));
+                o.insert("tags".into(), json!(super::tags::tags(m, card_of(m, lc))));
+                o.insert("speed".into(), self.stats.speed(&s(m, "id"), &kind));
             }
             row
         }).collect()

@@ -39,6 +39,7 @@ mod precheck;
 mod pulls;
 mod spec;
 pub(crate) mod stats;
+mod tags;
 mod timing;
 mod transcribe;
 mod unload;

@@ -34,7 +34,31 @@ export function toggleRsvp(): void {
   render();
 }
 
+/** A kind's models sorted by family, release day or speed (or as listed): kept across reloads, per kind */
+export function setSort(kind: string, by: SortBy): void {
+  ui.sort[kind] = by;
+  try { localStorage.setItem("ns-sort", JSON.stringify(ui.sort)); } catch { /* a private window: it is only not kept */ }
+  render();
+}
+
+/** Add a functionality tag to the filter (every kind's list shows the models with all of them), or take it off */
+export function toggleTag(tag: string | null): void {
+  ui.tags = tag === null ? [] : ui.tags.includes(tag) ? ui.tags.filter((t) => t !== tag) : [...ui.tags, tag];
+  render();
+}
+
+export type SortBy = "listed" | "family" | "released" | "speed";
+
 export const ui = {
+  /** per kind: how its models are sorted (Sort.tsx) - kept across reloads */
+  sort: (() => {
+    try {
+      const v: unknown = JSON.parse(localStorage.getItem("ns-sort") ?? "{}");
+      return (v && typeof v === "object" ? v : {}) as Record<string, SortBy>;
+    } catch { return {} as Record<string, SortBy>; }
+  })(),
+  /** the functionality tags the model lists are filtered by (all of them: AND); not kept across reloads */
+  tags: [] as string[],
   state: null as State | null,
   spec: null as Spec | null,
   error: null as string | null,

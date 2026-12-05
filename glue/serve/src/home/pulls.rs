@@ -321,7 +321,8 @@ impl Home {
         let archived = self.o.cfg.archived(&names).unwrap_or(Value::Null);
         Some(json!({"id": id, "kind": card["kind"], "title": card["title"], "summary": card["summary"], "about": card["about"], "trained_resolution": card["trained_resolution"], "gpus": card["gpus"], "bytes": bytes,
                     "downloaded": false, "drive": drive, "folder": folder, "fits": fits, "free": free, "pull": pull,
-                    "runs_here": runs_here, "why_not": why_not, "archived": archived}))
+                    "runs_here": runs_here, "why_not": why_not, "archived": archived,
+                    "family": card["family"], "released": card["released"], "tags": super::tags::tags(&card, None)}))
     }
 
     /// Whether a card's model can run on this box's cards: what it needs on each card (its `vram_gib`, else its files:
