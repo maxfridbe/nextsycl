@@ -44,6 +44,7 @@ llm/                       LANGUAGE MODELS
   qwen4exp   nextsycl-llm-qwen4exp   the Qwen3.8-Flash-Next family (IQ2_XS, Coder IQ1_M, Swift 1.5)
   qwen35     nextsycl-llm-qwen35     dense Qwen3.5 / Qwen3.8 (Qwen3.8-27B): gated DeltaNet + gated full attention
   ling3      nextsycl-llm-ling3      Ling-3.1-flash (bailingmoe3): Kimi Delta Attention + gated MLA, 512 experts streamed
+  mistrallarge4 nextsycl-llm-mistrallarge4 Mistral-Large-4 (mistral-large4): MLA + NoPE layers + DSA indexer, 128 experts streamed (not run yet)
   example    nextsycl-llm-example    a template: the contract filled with documented stubs
 
 image/                     IMAGES
@@ -475,6 +476,16 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   with the layer's own). Its silo (`kernels/llm/ling3/silo`) has the decode experts' fused gate+up and down launches
   (minimaxm3's, with two gate / up types and IQ2_XS). Verify rows equal one-token passes (`spec-check` 0); no drafter
   yet. [Port notes](ports/ling3.md).
+- **mistrallarge4** - Mistral-Large-4 (`mistral-large4`, llama.cpp's graph): 72 layers of MLA without a query rank
+  (latent 512, 54 rotating layers with learned RoPE factors under YaRN, 18 NoPE of which 9 read layer 35's cache),
+  scalable-softmax query scales, the DSA lightning indexer on 44 layers (its keys always cached; past 2,048 positions a
+  row attends to its top 2,048, the selection a bitmask the following shared layers reuse); layer 0 dense, 71 MoE of 128
+  experts top 4 (softmax) and a shared one; logits soft-capped at 30. ling3's expert store (VRAM / pinned / warm tier /
+  O_DIRECT file reads, recency places, read-ahead on the card's guess), the pinned budget by layers with the last card
+  first. Its own kernels (`kernels/llm/mistrallarge4`: RoPE with factors, the cache rows, SSMax, MLA over a selection,
+  the indexer's scores and top-k) and a silo of the qwen4 silo's fused decode kernels (Q8_0 gate | up in one launch,
+  SwiGLU with its quantization, the router on the card). Written 2026-12-05, not run on a GPU yet.
+  [Port notes](ports/mistral-large-4.md).
 - **qwen-image-2.1** (`image/qwenimage21`) - Qwen-Image 2.1's DiT, VAE and pipeline (text to image, edits).
 - **hunyuanimage-2.1** (`image/hunyuanimage21`) - Tencent's HunyuanImage 2.1 from calcuis' GGUFs (ComfyUI's names):
   the DiT's Q8_0 matrices stay Q8_0 (18.3 GiB) and are expanded to half (the shared dequant) into one scratch just

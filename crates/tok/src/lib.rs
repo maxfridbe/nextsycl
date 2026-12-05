@@ -46,6 +46,9 @@ const DEEPSEEK_LLM_SPLITS: [&str; 6] = [
 /// letters, single digits
 /// Mistral's Tekken (llama.cpp's TEKKEN: tokenizer.json's own pattern - no contractions, single digits)
 const TEKKEN_SPLIT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Tekken's with numbers in right-aligned groups of three digits (llama.cpp's LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3, `tekken-num3`:
+/// Mistral-Large-4): `\p{N}` becomes `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}`
+const TEKKEN_NUM3_SPLIT: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// GPT-2's own split (tokenizers' ByteLevel pre-tokenizer with use_regex, no Split of its own: Whisper's tokenizer.json)
 const GPT2_SPLIT: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 /// MiniMax-M2/M3's own (tokenizer.json's: llama.cpp's `minimax-m2` pre-type, whose second pattern is the same split with lookaheads for
@@ -282,12 +285,13 @@ impl Tokenizer {
             "minimax-m2" => (MINIMAX2_SPLIT, &[]),
             // Nemotron 3.5's
             "tekken" => (TEKKEN_SPLIT, &[]),
+            "tekken-num3" => (TEKKEN_NUM3_SPLIT, &[]),
             // DeepSeek-V4's `joyai-llm`: llama.cpp gives it DeepSeek-V3's three patterns
             "deepseek-v3" | "joyai-llm" => (DEEPSEEK3_SPLITS[2], &DEEPSEEK3_SPLITS[..2]),
             "deepseek-llm" => (DEEPSEEK_LLM_SPLITS[5], &DEEPSEEK_LLM_SPLITS[..5]),
             // Ling's (llama.cpp's LLAMA_VOCAB_PRE_TYPE_BAILINGMOE: bailingmoe, bailingmoe2, llada-moe)
             "bailingmoe" | "bailingmoe2" | "llada-moe" => (BAILING_SPLIT, &[]),
-            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, qwen4, dbrx, deepseek-v3, joyai-llm, llama4, tekken, minimax-m2, bailingmoe2)")),
+            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, qwen4, dbrx, deepseek-v3, joyai-llm, llama4, tekken, tekken-num3, minimax-m2, bailingmoe2)")),
         };
         let tokens = strs(g.meta("tokenizer.ggml.tokens"));
         let types: Vec<u64> = g.meta("tokenizer.ggml.token_type").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_u64().unwrap_or(1)).collect()).unwrap_or_default();
@@ -329,7 +333,7 @@ impl Tokenizer {
             split: Regex::new(split).map_err(|e| e.to_string())?,
             pre: pre_splits.iter().map(|p| Regex::new(p).map_err(|e| e.to_string())).collect::<Result<_, _>>()?,
             // llama.cpp takes a piece the vocabulary has whole for GLM's (not the old chatglm-bpe); Qwen's merge by rank
-            ignore_merges: matches!(pre, "glm4" | "glm5" | "tekken"),
+            ignore_merges: matches!(pre, "glm4" | "glm5" | "tekken" | "tekken-num3"),
             tiktoken: false,
             sentencepiece: false,
             prepend: false,
@@ -569,7 +573,7 @@ impl Effort {
 /// Where a user turn begins in each chat template's prompt (GLM; DeepSeek R1 and V4; ChatML: Qwen, Nemotron; Muse):
 /// the server checkpoints a prompt there, since a template rewrites what follows the last user turn's start for the
 /// next turn (CONTRIBUTING.md rule 1). A template whose user turns begin otherwise adds its marker here.
-pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "]~b]user", "<|message_user|>", "<|User|>", "<role>HUMAN</role>"];
+pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "]~b]user", "<|message_user|>", "<|User|>", "<role>HUMAN</role>", "[INST]"];
 /// The same for the assistant's turns (where the reply a prompt asks for begins)
 pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "]~b]ai", "<|message_model|>", "<|Assistant|>", "<role>ASSISTANT</role>"];
 
@@ -743,6 +747,9 @@ pub fn json_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
 /// The tool calls in an answer, in whichever form its template asked for: Qwen's `<function=...>` blocks, Ripple's
 /// JSON objects, or GLM's `NAME<arg_key>...` (the first call's body tells which)
 pub fn tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
+    if answer.contains("[TOOL_CALLS]") && answer.contains("[ARGS]") {
+        return mistral_tool_calls(answer);
+    }
     if answer.find("<tool_call>").is_some_and(|i| answer[i + "<tool_call>".len()..].trim_start().starts_with('{')) {
         return json_tool_calls(answer);
     }
@@ -1679,6 +1686,97 @@ const QWEN_TOOL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply 
 /// The tool calls in a Qwen answer (`<tool_call><function=NAME><parameter=P>\nvalue\n</parameter>...`): the text
 /// before the first call, and each call's name and raw parameter values (a value's single leading and trailing
 /// newline dropped, as the template writes them)
+/// Mistral-Large-4's chat template (`tokenizer.chat_template`), its text path: `<s>`; before the first user turn the tools
+/// (`[AVAILABLE_TOOLS]` a JSON list `[/AVAILABLE_TOOLS]`) and the model settings (`[MODEL_SETTINGS]{"reasoning_effort":
+/// "low|medium|high"}[/MODEL_SETTINGS]`: low, medium, and high for high and max); consecutive user or assistant messages
+/// joined by a blank line as the template aggregates them; `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, `[INST]...[/INST]` user
+/// turns (the user-turn marker in `USER_TURNS`), assistant turns as `[THINK]reasoning[/THINK]` (kept) and the text, each
+/// call `[TOOL_CALLS]name[ARGS]{json}`, then `</s>`; tool results `[TOOL_RESULTS]...[/TOOL_RESULTS]`. The reply is
+/// generated straight after the last `[/INST]` (or tool result): the template adds nothing for it
+pub fn mistral_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    let mut s = String::from("<s>");
+    let effort = match effort {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High | Effort::Max => "high",
+    };
+    let settings = format!("[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS]");
+    let mut emitted = false;
+    let mut i = 0;
+    while i < messages.len() {
+        let m = &messages[i];
+        match m.role {
+            "user" | "assistant" => {
+                // the template's aggregation: a run of one role (not system or tool) is one turn
+                let mut j = i + 1;
+                while j < messages.len() && messages[j].role == m.role {
+                    j += 1;
+                }
+                let run = &messages[i..j];
+                if m.role == "user" {
+                    if !emitted {
+                        if !tools.is_empty() {
+                            s += &format!("[AVAILABLE_TOOLS][{}][/AVAILABLE_TOOLS]", tools.join(", "));
+                        }
+                        s += &settings;
+                        emitted = true;
+                    }
+                    let text: Vec<&str> = run.iter().map(|x| x.content).collect();
+                    s += &format!("[INST]{}[/INST]", text.join("\n\n"));
+                } else {
+                    let thinking: Vec<&str> = run.iter().filter_map(|x| x.reasoning.filter(|r| !r.is_empty())).collect();
+                    if !thinking.is_empty() {
+                        s += &format!("[THINK]{}[/THINK]", thinking.join(""));
+                    }
+                    let text: Vec<&str> = run.iter().map(|x| x.content).filter(|c| !c.is_empty()).collect();
+                    s += &text.join("\n\n");
+                    for c in run.iter().flat_map(|x| x.calls.iter()) {
+                        let args: serde_json::Map<String, serde_json::Value> = c.args.iter()
+                            .map(|(k, v)| (k.clone(), serde_json::from_str(v).unwrap_or_else(|_| serde_json::Value::String(v.clone()))))
+                            .collect();
+                        s += &format!("[TOOL_CALLS]{}[ARGS]{}", c.name, serde_json::Value::Object(args));
+                    }
+                    s += "</s>";
+                }
+                i = j;
+                continue;
+            }
+            "system" => s += &format!("[SYSTEM_PROMPT]{}[/SYSTEM_PROMPT]", m.content),
+            "tool" => s += &format!("[TOOL_RESULTS]{}[/TOOL_RESULTS]", m.content),
+            _ => {}
+        }
+        i += 1;
+    }
+    s
+}
+
+/// The tool calls in a Mistral answer: `[TOOL_CALLS]name[ARGS]{json}`, one after another. A string argument is its text;
+/// anything else (a number, a list, an object) its JSON.
+pub fn mistral_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
+    let Some(start) = answer.find("[TOOL_CALLS]") else { return (answer.to_string(), Vec::new()) };
+    let mut calls = Vec::new();
+    let mut rest = &answer[start..];
+    while let Some(i) = rest.find("[TOOL_CALLS]") {
+        let body = &rest[i + "[TOOL_CALLS]".len()..];
+        let Some(a) = body.find("[ARGS]") else { break };
+        let name = body[..a].trim().to_string();
+        let json = body[a + "[ARGS]".len()..].trim_start();
+        let mut stream = serde_json::Deserializer::from_str(json).into_iter::<serde_json::Value>();
+        let used = match stream.next() {
+            Some(Ok(v)) => {
+                let args = v.as_object().map(|o| o.iter().map(|(k, x)| (k.clone(), x.as_str().map_or_else(|| x.to_string(), str::to_string))).collect()).unwrap_or_default();
+                if !name.is_empty() {
+                    calls.push(ToolCall { name, args });
+                }
+                stream.byte_offset()
+            }
+            _ => break,
+        };
+        rest = &json[used..];
+    }
+    (answer[..start].trim_end().to_string(), calls)
+}
+
 pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
     let Some(start) = answer.find("<tool_call>") else { return (answer.to_string(), Vec::new()) };
     let mut calls = Vec::new();
@@ -1756,6 +1854,34 @@ mod tests {
     fn janus_turn_markers_are_cache_boundaries() {
         assert!(USER_TURNS.contains(&"<|User|>"));
         assert!(ASSISTANT_TURNS.contains(&"<|Assistant|>"));
+    }
+
+    #[test]
+    fn mistrals_template_and_calls() {
+        let calls = [ToolCall { name: "weather".into(), args: vec![("city".into(), "Paris".into()), ("days".into(), "3".into())] }];
+        let m = [Message { role: "system", content: "Be brief.", ..Default::default() },
+                 Message { role: "user", content: "Hi", ..Default::default() },
+                 Message { role: "assistant", content: "Hello", reasoning: Some("greet"), ..Default::default() },
+                 Message { role: "user", content: "Weather?", ..Default::default() },
+                 Message { role: "assistant", content: "", calls: &calls, ..Default::default() },
+                 Message { role: "tool", content: "sunny", ..Default::default() }];
+        assert_eq!(mistral_chat(&m, Effort::Low, &[]),
+                   "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]greet[/THINK]Hello</s>\
+                    [INST]Weather?[/INST][TOOL_CALLS]weather[ARGS]{\"city\":\"Paris\",\"days\":3}</s>[TOOL_RESULTS]sunny[/TOOL_RESULTS]");
+        assert!(mistral_chat(&m[..2], Effort::Max, &["{}".to_string()])
+            .ends_with("[AVAILABLE_TOOLS][{}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]"));
+        let (text, c) = tool_calls("Sure.[TOOL_CALLS]weather[ARGS]{\"city\": \"Paris\", \"days\": 3}[TOOL_CALLS]time[ARGS]{}");
+        assert_eq!(text, "Sure.");
+        assert_eq!(c, vec![ToolCall { name: "weather".into(), args: vec![("city".into(), "Paris".into()), ("days".into(), "3".into())] },
+                           ToolCall { name: "time".into(), args: vec![] }]);
+        assert!(USER_TURNS.contains(&"[INST]"));
+    }
+
+    #[test]
+    fn tekken_num3_groups_digits_from_the_right() {
+        let re = fancy_regex::Regex::new(super::TEKKEN_NUM3_SPLIT).unwrap();
+        let parts: Vec<&str> = re.find_iter("x 1234567 and 12").map(|m| m.unwrap().as_str()).collect();
+        assert_eq!(parts, vec!["x", " ", "1", "234", "567", " and", " ", "12"]);
     }
 
     #[test]

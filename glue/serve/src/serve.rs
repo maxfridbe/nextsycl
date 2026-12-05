@@ -406,8 +406,10 @@ pub fn assistant_turn_marks(tok: &Tokenizer) -> Vec<Vec<u32>> {
 }
 
 fn turn_marks(tok: &Tokenizer, marks: &[&str]) -> Vec<Vec<u32>> {
+    // the leading special token: up to its '>', or for a bracketed one (Mistral's `[INST]`) up to its ']'
+    let lead = |m: &str| if m.starts_with('[') { m.find(']') } else { m.find('>') };
     marks.iter()
-        .filter(|m| m.find('>').and_then(|e| tok.id(&m[..=e])).is_some())
+        .filter(|m| lead(m).and_then(|e| tok.id(&m[..=e])).is_some())
         .map(|m| tok.encode(m))
         .collect()
 }

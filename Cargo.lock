@@ -912,6 +912,7 @@ dependencies = [
  "nextsycl-llm-ling3",
  "nextsycl-llm-llama",
  "nextsycl-llm-minimaxm3",
+ "nextsycl-llm-mistrallarge4",
  "nextsycl-llm-museglimmer",
  "nextsycl-llm-nemotronh",
  "nextsycl-llm-qwen35",
@@ -1568,6 +1569,16 @@ version = "0.0.0"
 dependencies = [
  "nextsycl-core",
  "nextsycl-diffusion",
+ "nextsycl-gguf",
+ "nextsycl-llm",
+ "nextsycl-tok",
+]
+
+[[package]]
+name = "nextsycl-llm-mistrallarge4"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-core",
  "nextsycl-gguf",
  "nextsycl-llm",
  "nextsycl-tok",

@@ -1029,6 +1029,38 @@ Ling-3.1-flash (`llm/ling3`, its kernels `kernels/llm/ling3`; docs/ports/ling3.m
 | `NS_L3_FORCE` | unset | Debug: a reference dump directory; each ling3 layer's output of a wide pass replaced by the dump's `l_out-N` (exactness per layer) | llm ling3 |
 | `NS_L3_FILE` | unset | The ling3 model's first shard: `cargo test -p nextsycl-llm-ling3` checks it against the description and prints the types by role | llm ling3 (test) |
 
+### mistrallarge4
+
+Mistral-Large-4 (`llm/mistrallarge4`, its kernels `kernels/llm/mistrallarge4`, its silo `kernels/llm/mistrallarge4/silo`;
+docs/ports/mistral-large-4.md). Not run on a GPU yet: every default below is ling3's measured one or an estimate.
+
+| Variable | Default | What it does | Read by |
+|---|---|---|---|
+| `NS_ML4_CHUNK` | the largest the cards hold, at most 4096 | The mistrallarge4 engine's prompt pass rows (4096, 2048, 1024 or 512: its arena and pass beside the layers and the floor) (--opt-chunk) | llm mistrallarge4 |
+| `NS_ML4_ARENA_GIB` | the plan's (0.44 GiB + 768 KiB a prompt row) | The mistrallarge4 prompt arena, GiB, in place of the plan's estimate (the run's profile lines give its most used) | llm mistrallarge4 |
+| `NS_ML4_SPLIT` | 40% of the layers | With two GPUs, the layers on the first (the one that computes less unless NS_ML4_ORDER=asis), moved down to a layer that owns its indexer and leaves no later layer's kv source (layer 35) on the other card (--opt-split) | llm mistrallarge4 |
+| `NS_ML4_ORDER` | by speed | `asis`: the mistrallarge4 engine's cards in the order given, not the slower first | llm mistrallarge4 |
+| `NS_ML4_VRAM_GIB` | what is free after the arena, the caches and the spare | VRAM a card may fill with kept experts (--opt-vram-gib) | llm mistrallarge4 |
+| `NS_ML4_PIN_GIB` | MemAvailable less 16 GiB, at most 40 | Pinned host memory, in all, for more kept experts; shared by the cards' layers, the last card first, a share it cannot use handed to the card before it (--opt-pin-gib) | llm mistrallarge4 |
+| `NS_ML4_SPARE_GIB` | 1.9 (at least 1.6) | VRAM a card keeps free beside the engine's layers, arena and caches | llm mistrallarge4 |
+| `NS_ML4_CACHE_GIB` | MemAvailable less the margin | The warm tier: experts read through the page cache at load, at most this (--opt-cache-gib) | llm mistrallarge4 |
+| `NS_ML4_CACHE_MARGIN_GIB` | 8 | MemAvailable the warm tier leaves | llm mistrallarge4 |
+| `NS_ML4_CACHE_DROP` | 1 | 0: the model files' pages earlier runs left in the page cache stay at load (by default dropped first) | llm mistrallarge4 |
+| `NS_ML4_DIRECT` | by the expert | 1: every expert read O_DIRECT; 0: all through the page cache; default the warm tier cached, the rest O_DIRECT (--opt-direct) | llm mistrallarge4 |
+| `NS_ML4_SPLITREAD` | 4 | Pieces an expert matrix is read in at once, each its own request to the drive | llm mistrallarge4 |
+| `NS_ML4_DYNAMIC` | 1 | 0: the experts stay where the load put them; by default decode keeps each layer's most recently used in VRAM, the next in pinned memory (--opt-dynamic) | llm mistrallarge4 |
+| `NS_ML4_FREE` | 2 | VRAM places a layer keeps empty for experts coming in (decode) | llm mistrallarge4 |
+| `NS_ML4_LANE` | 1 | The copy lane (0, 1, 2 = alternating) pinned and file-read experts are copied into VRAM on | llm mistrallarge4 |
+| `NS_ML4_EXTRA` | 1 | 0: the prompt arena stays while decoding (by default its VRAM becomes empty expert places between prompts) | llm mistrallarge4 |
+| `NS_ML4_AHEAD` | 4 | Decode: the next layer's routing guessed on the card (its norm and router on this layer's residual) and its best K guessed experts that are in the file read ahead; 0 = none, at most 12 (--opt-ahead) | llm mistrallarge4 |
+| `NS_ML4_DSA` | 1 | 0: every row attends to all its positions (the indexer's keys are still kept); default: past the file's top_k (2048) positions the indexer's selection, as llama.cpp (--opt-dsa) | llm mistrallarge4 |
+| `NS_ML4_FUSE` | 1 | 0: decode's shared expert and layer 0's FFN as the plain launches; default with the silo: gate and up in one launch over one quantized input, SwiGLU with its own quantization (the plain launches' numbers bit for bit) (--opt-fuse) | llm mistrallarge4 |
+| `NS_ML4_SILO_ROUTE` | 1 | 0: the router's logits read back and routed on the host; default with the silo: routed on the card, a sub-group a row, the picks read back (--opt-silo-route) | llm mistrallarge4 |
+| `NS_ML4_PIPE` | 1 | 0: a long prompt on two cards goes chunk after chunk, not the two cards on neighbouring chunks at once | llm mistrallarge4 |
+| `NS_ML4_PROFILE_PROMPTS` | 0 | 1: prompt passes count toward the expert profile (NS_EXPERT_PROFILE) too, not only decode's requests | llm mistrallarge4 |
+| `NS_ML4_FORCE` | unset | Debug: a reference dump directory; each layer's output of a wide pass replaced by the dump's `l_out-N` (exactness per layer) | llm mistrallarge4 |
+| `NS_ML4_FILE` | unset | The model's first shard: `cargo test -p nextsycl-llm-mistrallarge4` checks it against the description and prints the types by role | llm mistrallarge4 (test) |
+
 ### qwen4
 
 Qwen4-35B-A3B (`llm/qwen4`, its kernels `kernels/llm/qwen4`; docs/ports/qwen4-35b-a3b.md).

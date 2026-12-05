@@ -1,0 +1,12 @@
+[package]
+name = "nextsycl-llm-mistrallarge4"
+description = "Mistral-Large-4 (mistral-large4): its model description and its engine - MLA with NoPE layers and DSA, 4 of 128 experts streamed from the file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-llm.workspace = true
+nextsycl-tok.workspace = true
