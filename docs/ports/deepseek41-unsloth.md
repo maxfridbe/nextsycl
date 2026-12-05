@@ -194,7 +194,10 @@ all of it back plus the whole passes' reserve (5.5-5.9 GiB a card), so decode be
 g26k at 16K with the new path: **pp 589.4** (8K card 479.4, 16K before 554.5-559.0), tg 10.42 (8K 10.64, 16K before
 9.62); md5 b127a043 = the 16K run's before (exact). g3k md5 986528b9 in every run. The cards go back to 16K chunks with
 `NS_DS41_FILL_LENT=1`: long prompts +23% pp against the 8K card, short-prompt decode reads +3% (4,113 against 3,981).
-Load: ~20 s against ~13 s (the lent slots read at load). In a served process the partial take-back matters more than in
+Load: ~20 s against ~13 s (the lent slots read at load).
+Back to back on a quiet box (g3k, 256): the round-1 card (8K) **pp 259.6 / tg 13.42**, the new card (16K) **pp 238.5 /
+tg 13.20**, same md5. So the trade is now: long prompts +23% pp, short prompts -8% pp and -1.6% tg (the prompt pass at
+16K holds fewer VRAM experts - the load reserves the bigger pass - and reads ~1,200 more from the drive). In a served process the partial take-back matters more than in
 these fresh-process runs: a short prompt no longer throws away the lent slots' decode-warm experts.
 
 **Seeding decode from the prompt's routing (target 2), measured and removed:** at decode's first step the empty VRAM slots
