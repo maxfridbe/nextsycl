@@ -477,8 +477,11 @@ pub fn inputs_of(quant: &str) -> Value {
                                            "control_end"].iter()).collect::<Vec<_>>(),
                "chosen": "by engine: H3 in 2 or 4 steps (pi-H3); its steps are fixed", "ignored": ignored_keys()})
     } else if ref2va_engine(quant) {
-        json!({"takes": common.iter().chain(["ref_images", "ref_videos", "ref_image_size", "ref_video_sound", "te_pictures"].iter()).collect::<Vec<_>>(),
-               "not": ["control_video", "control_mask", "control_source", "control_strength", "control_start", "control_end"],
+        // Ref2VA with the ControlNet (video.control.refs): the control video steers the layout and motion, the references
+        // the look (crates/h3 control.rs: residuals on every row but the sound's, FL2VA's curve for its blocks)
+        json!({"takes": common.iter().chain(["ref_images", "ref_videos", "ref_image_size", "ref_video_sound", "te_pictures", "control_video", "control_mask",
+                                             "control_source", "control_strength", "control_start", "control_end"].iter()).collect::<Vec<_>>(),
+               "not": [],
                "chosen": if quant == "REF2VA" { "by itself when ref_images or ref_videos are given" } else {
                    "by engine (also for MOE's references): the H3 MoE on Ref2VA - its router was trained on FL2VA, untested against dense Ref2VA; a LoRA's MLP part in blocks 15-34 is skipped" },
                "ignored": ignored_keys()})
@@ -950,10 +953,9 @@ impl Studio {
                 it.insert(k.into(), Value::Null);
             }
         }
+        // (with references too: REF2VA and REF2VA-MOE run the ControlNet beside the references - video.control.refs; pi-H3
+        // and MPEG refuse it in their own checks below)
         if !it["control_video"].is_null() || !it["control_mask"].is_null() {
-            if it["engine"].as_str().is_some_and(ref2va_engine) {
-                return Err(RpcError::param("the ControlNet steers the text/image-to-video denoiser, not Ref2VA: references and control do not mix"));
-            }
             it.insert("control_strength".into(), num(p, "control_strength", 1.0, 0.0, 10.0, false)?);
             it.insert("control_start".into(), num(p, "control_start", 0.0, 0.0, 1.0, false)?);
             it.insert("control_end".into(), num(p, "control_end", 1.0, 0.0, 1.0, false)?);
@@ -1180,10 +1182,30 @@ mod tests {
         assert_eq!(engine_name(Some("moe")), "MOE");
         assert!(pi_steps("MOE").is_none() && engine_rules("MOE").is_none() && engine_rules("REF2VA-MOE").is_none(), "H3's rules, not pi-H3's or HV1.5's");
         let takes = |q: &str, k: &str| inputs_of(q)["takes"].as_array().is_some_and(|a| a.iter().any(|v| v == k));
-        assert!(takes("REF2VA-MOE", "ref_images") && takes("REF2VA-MOE", "ref_videos") && !takes("REF2VA-MOE", "control_video"));
+        assert!(takes("REF2VA-MOE", "ref_images") && takes("REF2VA-MOE", "ref_videos") && takes("REF2VA-MOE", "control_video"));
         assert!(takes("MOE", "control_video") && !takes("MOE", "ref_images") && takes("MOE", "te_key"));
         assert!(inputs_of("REF2VA-MOE")["chosen"].as_str().is_some_and(|c| c.contains("trained on FL2VA")));
         assert!(te_choice(&json!({"te_key": "ridge", "te_donor": "9b"}), "MOE").is_ok(), "the stand-in text encoders compose");
+    }
+
+    /// Ref2VA takes the ControlNet beside its references (video.control.refs): REF2VA and REF2VA-MOE list the control keys
+    /// under takes, nothing under not; pi-H3 over Ref2VA still refuses them
+    #[test]
+    fn ref2va_takes_references_and_control_together() {
+        use super::*;
+        let keys = ["ref_images", "ref_videos", "control_video", "control_mask", "control_source", "control_strength", "control_start", "control_end"];
+        for q in ["REF2VA", "REF2VA-MOE"] {
+            let i = inputs_of(q);
+            for k in keys {
+                assert!(i["takes"].as_array().unwrap().iter().any(|v| v == k), "{q} takes {k}");
+            }
+            assert!(i["not"].as_array().unwrap().is_empty(), "{q}: {}", i["not"]);
+        }
+        let pi = inputs_of("PI4-REF2VA");
+        assert!(pi["takes"].as_array().unwrap().iter().any(|v| v == "ref_images"));
+        assert!(pi["not"].as_array().unwrap().iter().any(|v| v == "control_video") && !pi["takes"].as_array().unwrap().iter().any(|v| v == "control_video"));
+        let item = json!({"engine": "PI4-REF2VA", "ref_images": ["r.png"], "control_video": "c.mp4"}).as_object().unwrap().clone();
+        assert!(pi_check(&item, "PI4-REF2VA").unwrap_err().message.contains("control_video"));
     }
 
     /// HunyuanVideo-1.5's models by id, and its rules: 4k + 1 frames, its steps, sides of 16

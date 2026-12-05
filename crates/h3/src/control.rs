@@ -12,6 +12,13 @@
 //!                           strength * after_proj_k(c) added on every row but the audio ones
 //! ```
 //!
+//! On Ref2VA (minimax-h3-ref2va, feature video.control.refs) the references are packed into the sequence between the
+//! keyframes and the targets (layout.rs); their rows get zero hints in the control stream, like a keyframe's, and the
+//! residuals like every row but the audio ones (ComfyUI's patch, nextcuda) - `on_refs`, default on. The blocks read
+//! FL2VA's timestep curve there (`curve`: the denoiser the patch was trained beside). Both measured on a platform shot
+//! (docs/ports/video-control.md): with the residuals kept off the references, or on Ref2VA's own curve, the clip took
+//! the references' look but lost the control's layout; with both, it follows the control and keeps the look.
+//!
 //! Version 2.0 (`control_blocks_places` in the file's metadata): ten blocks, after layers 0, 5, 10 ... 45; the blocks
 //! are int8 ConvRot like the denoiser's and their tables come from the same timestep curve.
 
@@ -36,6 +43,12 @@ pub struct Control {
     after: Vec<Linear>,
     /// active from noise level `start` down to `end`
     pub sigmas: (f32, f32),
+    /// the timestep curve its blocks' AdaLN projections are read on ([grid, t_dim], `adaln_t_table`), when it is not
+    /// the denoiser's: the patch was trained beside the FL2VA denoiser, whose curve Ref2VA's differs from (~2%)
+    pub curve: Option<Vec<f32>>,
+    /// its residuals on Ref2VA's reference rows too (ComfyUI's patch and nextcuda: every row but the audio ones); on
+    /// by default - off (the job's control_on_refs false) leaves the references' rows alone, which lost the layout
+    pub on_refs: bool,
 }
 
 fn f32_tensor(dev: &Arc<Device>, v: &[f32], shape: &[usize]) -> Result<Tensor> {
@@ -84,6 +97,8 @@ impl Control {
             before: bf16_linear(dev, ck, "control_blocks.0.before_proj", 1.0)?,
             after: (0..n).map(|i| bf16_linear(dev, ck, &format!("control_blocks.{i}.after_proj"), strength)).collect::<Result<_>>()?,
             sigmas,
+            curve: None,
+            on_refs: true,
         })
     }
 
@@ -106,7 +121,8 @@ impl Control {
     }
 
     /// Control block `k` on the stream `c`, and its addition to the denoiser's stream `x` (`skip` scratch of the
-    /// stream's size; `audio`: the audio rows, which get none: (first row, rows) and a zero tensor at least that long)
+    /// stream's size; `audio`: the rows which get none - the audio ones (and Ref2VA's references when `on_refs` is
+    /// off): (first row, rows) and a zero tensor at least that long)
     #[allow(clippy::too_many_arguments)]
     pub fn step(&self, k: usize, c: &Tensor, x: &Tensor, skip: &Tensor, step: &crate::dit::Step, s: &crate::dit::Scratch,
                 audio: (&[(usize, usize)], &Tensor)) -> Result<()> {

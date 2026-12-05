@@ -570,7 +570,9 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
             }
             if id.contains("ref2va") {
                 c.extend(["reference_images", "reference_videos"]);
-            } else if !pi {
+            }
+            // the ControlNet: on every H3 denoiser but pi-H3's (Ref2VA's too, beside its references: video.control.refs)
+            if !pi {
                 c.extend(["controlnet", "inpaint"]);
             }
             (c, vec!["video.generate"])
@@ -2185,6 +2187,9 @@ mod tests {
         assert!(!caps.iter().any(|c| ["controlnet", "inpaint", "reference_images", "voice_reference"].contains(c)), "{caps:?}");
         let (caps, _) = capabilities(&json!({"id": "minimax-h3-pi-4step-ref2va", "kind": "video", "arch": "minimax-h3"}));
         assert!(caps.contains(&"reference_images") && caps.contains(&"voice_reference") && !caps.contains(&"controlnet"), "{caps:?}");
+        // Ref2VA itself: references and the ControlNet
+        let (caps, _) = capabilities(&json!({"id": "minimax-h3-ref2va", "kind": "video", "arch": "minimax-h3"}));
+        assert!(caps.contains(&"reference_images") && caps.contains(&"controlnet"), "{caps:?}");
         let (caps, methods) = capabilities(&json!({"id": "haru-4b", "kind": "audio", "arch": "haru", "speech": ["realtime", "lockstep"]}));
         assert_eq!((caps, methods), (vec!["realtime", "lockstep"], vec![]), "a live conversation only: no audio.speak");
         let (caps, methods) = capabilities(&json!({"id": "sophon", "kind": "audio", "arch": "sophon-realtime", "speech": ["clone", "realtime"]}));

@@ -544,7 +544,8 @@ fn final_head(dev: &Arc<Device>, o: &Outer, hidden: usize, x: &Tensor, start: us
     Ok(out)
 }
 
-/// A ControlNet's per-clip state: its hint rows per video-like segment, the audio rows it leaves alone, and the
+/// A ControlNet's per-clip state: its hint rows per video-like segment, the rows it leaves alone (audio-like and
+/// references: `control_kept`), and the
 /// buffers of its stream
 struct ControlRun<'a> {
     net: &'a crate::control::Control,
@@ -697,8 +698,7 @@ impl<'a> Denoiser<'a> {
             }
             rows.push((seg.start, Tensor::from_bytes(&dev, DType::F32, &[n, cols], &f32_bytes(&r))?));
         }
-        let audio: Vec<(usize, usize)> = self.layout.segments.iter().filter(|s| matches!(s.kind, Kind::Audio | Kind::CondAudio | Kind::RefAudio))
-            .map(|s| (s.start, s.stop - s.start)).collect();
+        let audio = Self::control_kept(&self.layout, net.on_refs);
         let longest = audio.iter().map(|a| a.1).max().unwrap_or(1).max(1);
         let hidden = self.blocks.cfg.hidden;
         let s = self.layout.tokens();
@@ -712,6 +712,16 @@ impl<'a> Denoiser<'a> {
             skip: Tensor::new(&dev, DType::BF16, &[s, hidden])?,
         });
         Ok(())
+    }
+
+    /// The rows the ControlNet's residuals leave alone: the audio-like ones (as ComfyUI's patch), and, with `on_refs`
+    /// off, Ref2VA's reference pictures and clips. The references are packed into the sequence after the keyframes
+    /// (layout.rs: text, keyframes, references, audio, video) with zero hint rows in the control stream; by default
+    /// they get the residuals like the text, keyframe and target rows (ComfyUI, nextcuda): kept off them, a platform
+    /// shot took the references' look and lost the control's layout (docs/ports/video-control.md).
+    fn control_kept(layout: &Layout, on_refs: bool) -> Vec<(usize, usize)> {
+        layout.segments.iter().filter(|s| matches!(s.kind, Kind::Audio | Kind::CondAudio | Kind::RefAudio) || (s.kind == Kind::RefImg && !on_refs))
+            .map(|s| (s.start, s.stop - s.start)).collect()
     }
 
     pub fn tokens(&self) -> usize {
@@ -830,7 +840,8 @@ impl<'a> Denoiser<'a> {
         let cstep = match control {
             Some(c) => {
                 c.stream.copy_rows(0, &self.x, 0, self.layout.tokens())?; // the stream before block 0
-                Some(Step::new(&dev, &c.net.blocks, &ts.rows, &self.layout.positions, &o.inv_freq, &t_emb)?)
+                let own = c.net.curve.as_ref().map(|t| ts.embeddings(t, cfg.t_dim));
+                Some(Step::new(&dev, &c.net.blocks, &ts.rows, &self.layout.positions, &o.inv_freq, own.as_deref().unwrap_or(&t_emb))?)
             }
             None => None,
         };
@@ -1314,6 +1325,31 @@ mod tests {
         // row 1 = left channel, frame 1: a[c, 0, 1] for c in 0..4
         assert_eq!(&r[4..8], &[1.0, 11.0, 21.0, 31.0]);
         assert_eq!(unpack_audio(&r, 4, 5), a);
+    }
+
+    #[test]
+    fn control_residuals_skip_the_sound_and_on_request_the_references() {
+        // Ref2VA + ControlNet: three reference pictures (one of another size) and a clip reference with sound, packed
+        // between the text and the targets; with on_refs off the residuals reach the text and the target video only
+        use crate::layout::RefBlock;
+        let refs = [RefBlock::Image { h: 30, w: 52 }, RefBlock::Image { h: 30, w: 52 }, RefBlock::Image { h: 32, w: 32 },
+                    RefBlock::Video { t: 2, h: 30, w: 52, audio_t: 5 }];
+        let l = Layout::new(40, 3, 30, 52, 25, &[], &refs).unwrap();
+        let kept = Denoiser::control_kept(&l, false);
+        let covered = |row: usize| kept.iter().any(|(a, n)| (*a..a + n).contains(&row));
+        for s in &l.segments {
+            let skip = matches!(s.kind, Kind::RefImg | Kind::RefAudio | Kind::Audio | Kind::CondAudio);
+            assert!((s.start..s.stop).all(|r| covered(r) == skip), "{:?} rows {}..{}", s.kind, s.start, s.stop);
+        }
+        let video = l.segment(Kind::Video).unwrap();
+        assert_eq!(video.stop, l.tokens(), "the target video is the sequence's tail");
+        assert_eq!(kept.iter().filter(|(a, _)| l.segments.iter().any(|s| s.start == *a && s.kind == Kind::RefImg)).count(), 4);
+        // the plain model: only the sound kept
+        let plain = Layout::new(40, 3, 30, 52, 25, &[], &[]).unwrap();
+        assert_eq!(Denoiser::control_kept(&plain, false), vec![(plain.segment(Kind::Audio).unwrap().start, 50)]);
+        // on_refs (the default: ComfyUI's and nextcuda's placement): the reference pictures' rows get them too, never the sound's
+        let on = Denoiser::control_kept(&l, true);
+        assert!(on.iter().all(|(a, _)| l.segments.iter().any(|s| s.start == *a && matches!(s.kind, Kind::RefAudio | Kind::Audio))), "{on:?}");
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub const ARCH: &str = "minimax-h3";
 /// The files it takes, by role (the denoiser at load; the others go into each job, where a job does not name its own)
 pub const ROLES: &[&str] = &["denoiser", "text-encoder", "tokenizer", "vae", "audio-vae", "vision", "controlnet", "ic-lora", "hyperflow", "adaln", "sharp-lora",
                              "silence", "fast-vae", "mpeg-maps", "region-head", "adapter", "curve",
+                             // the FL2VA denoiser whose timestep curve the ControlNet's blocks read under Ref2VA
+                             "control-curve",
                              // the Agnes shared + 8 routed experts of blocks 15-34 (crates/h3/src/moe.rs: the minimax-h3-moe cards)
                              "experts",
                              // the stand-in text encoder (te_key; also its te-donor-<donor>-<quant> and te-key-<donor>-<kind> roles, any number)
@@ -33,6 +35,7 @@ pub const ROLES: &[&str] = &["denoiser", "text-encoder", "tokenizer", "vae", "au
 /// A role and the job key it fills
 const ROLE_KEYS: &[(&str, &str)] = &[("text-encoder", "te"), ("tokenizer", "tokenizer"), ("vae", "vae"), ("audio-vae", "audio_vae"),
                                      ("upscaler", "upscaler"), ("pixel-upscaler", "pixel_upscaler"), ("vision", "te_visual"), ("controlnet", "controlnet"),
+                                     ("control-curve", "control_curve"),
                                      // Open-H3-Regenerate-2K-IC's parts (the regen2k job)
                                      ("ic-lora", "ic_lora"), ("hyperflow", "hyperflow"), ("adaln", "adaln"), ("sharp-lora", "sharp_lora"), ("silence", "silence"),
                                      ("fast-vae", "regen_fast_vae"),

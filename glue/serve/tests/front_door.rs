@@ -473,6 +473,8 @@ fn video_control_depth_needs_a_depth_model_and_is_an_image_job() {
     // system.version does not offer depth control videos (canny and gray it does)
     let has = |f: &str| ok(&a, "system.version", json!({}))["features"].as_array().unwrap().iter().any(|x| x == f);
     assert!(has("video.control") && has("video.control.canny") && has("video.control.gray") && !has("video.control.depth"));
+    // references and a control video in one clip (Ref2VA with the ControlNet): always offered
+    assert!(has("video.control.refs"));
     // a model named that does not estimate depth: 400
     let mut named = ask.clone();
     named["model"] = json!("qwen-image-2.1-q8");

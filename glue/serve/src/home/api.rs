@@ -51,6 +51,9 @@ const FEATURES: &[&str] = &[
     // studio, on the CPU), for control_video; video.control.depth (a depth model's job in the image queue: Depth Anything
     // V2 Small) is listed only while a depth model is enabled (features_now)
     "video.control", "video.control.canny", "video.control.gray", "video.control.depth",
+    // 2026-12-05: control_video (and control_mask) with ref_images / ref_videos in one clip - Ref2VA run with the
+    // ControlNet (nextcuda's clip_refs + clip_control_hint), its residuals kept off the references' rows
+    "video.control.refs",
     // 2026-11-17: YuE2's instrumental covers (the `instrumental` option: a recording's lead played, not sung), as nextcuda's
     "audio.yue2.instrumental",
 ];

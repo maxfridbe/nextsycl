@@ -364,7 +364,7 @@ function ControlNet() {
             </label>
           </div>
         : null}
-      <div class="hint">The Fun ControlNet-Union on the text/image-to-video denoiser (not with references). The clip's canvas and
+      <div class="hint">The Fun ControlNet-Union on the H3 denoisers (with references too: Ref2VA follows the control, the references keep their look). The clip's canvas and
         length are the control's: pick a canvas of its aspect.</div>
     </div>
   );

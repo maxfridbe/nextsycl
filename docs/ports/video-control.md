@@ -61,3 +61,57 @@ keys and `video.generate`'s `control_video`, `control_mask`, `control_source`, `
   checked at submit, 404 for a missing clip; with one: the feature listed and a job of the image queue; the model's
   capabilities and methods), home/control.rs unit tests, studio control.rs's (canny, gray, the depth clip through
   ffmpeg with a stand-in estimator, a cancel).
+
+## video.control.refs: reference pictures and a control video in one clip (Ref2VA + ControlNet)
+
+Goal (2026-12-05): nextcuda's H3 clip runs `clip_refs` and `clip_control_hint` together; here the studio refused
+(`"references and control do not mix"`). A platform shot hit it (h3_20261205_122430: a depth control video of a
+lighthouse shot, three reference pictures - a dry-stone wall, a white lighthouse with a red band at dawn, a figure on a
+cliff edge - that never reached the clip; it ran on INT8 and came out a grey stone tower under a midday sky).
+
+### What changed
+
+- **Engine** (crates/h3): the ControlNet runs on the Ref2VA denoiser as on the plain one (same ten blocks after layers
+  0, 5 ... 45, the same strength and start / end window). Ref2VA packs the references between the keyframes and the
+  targets (layout.rs: text, keyframes, references, audio, video); in the control stream their rows get zero hints,
+  like a keyframe's, and the residuals go to every row but the audio ones - the references' rows too, as ComfyUI's
+  patch and nextcuda place them (`Control::on_refs`, the job's `control_on_refs`, default true; false keeps them off
+  the references, an A/B). The control blocks read **FL2VA's timestep curve** under Ref2VA (`Control::curve`, the
+  job's `control_curve`: a checkpoint whose `adaln_t_table` is read; the Ref2VA cards' `control-curve` role names the
+  FL2VA int8 denoiser, 32 KB of it is read). The patch was trained beside FL2VA, whose curve Ref2VA's differs from by
+  ~2% (cos 0.99985) - the same thing pi-H3 over Ref2VA needed (`H3_PI_CURVE`).
+- **Cards**: minimax-h3-ref2va and minimax-h3-ref2va-moe gain the `controlnet` and `control-curve` roles (registered
+  entries get them with `nextsycl models refresh <id>`).
+- **Studio / API**: REF2VA and REF2VA-MOE take `control_video`, `control_mask`, `control_source`,
+  `control_strength`, `control_start`, `control_end` beside `ref_images` / `ref_videos` (video.engines.list: under
+  `takes`, nothing under `not`); refs + control picks REF2VA (REF2VA-MOE when asked) instead of the 400. pi-H3 over
+  Ref2VA (PI2-REF2VA, PI4-REF2VA) and MPEG still refuse control. Feature `video.control.refs`; the Ref2VA models'
+  capabilities now include `controlnet` and `inpaint`. REF2VA-MOE runs the same code path (the experts are inside the
+  denoiser's blocks, the control blocks are their own), not run on a GPU with control. `control_mask` with references
+  goes the same way (its hint channels), not run on a GPU either.
+
+### The shot, A/B (B70, a build copy, `video job generate --here`, minimax-h3-ref2va, 832 x 480, 8 s, 20 steps, seed 1180912046)
+
+The platform's prompt and three references, its depth control video. Contact sheets (frames 12, 48, 84, 120, 156,
+187) in /var/mnt/4TBSSD/refctl-work/sheet-*.png on hardac1; each clip ~360-380 s (control adds ~25 s to ~335).
+
+| run | control | placement / curve | layout follows the depth video | look follows the references |
+|---|---|---|---|---|
+| INT8 (the platform's) | 1.0, 0-1 | no references | yes, closely | no references sent: grey stone tower, midday blue sky |
+| C | none | - | no (wall, sun, camera tilts to an empty sky) | yes: lichen wall, white + red lighthouse, dawn sun |
+| A | 0.7, 0-0.55 | refs kept off, Ref2VA curve | no (camera pans along wall and cliffs; lighthouse small at the end) | wall and lighthouse yes; light overcast, not dawn |
+| B | 1.0, 0-1 | refs kept off, Ref2VA curve | barely (a wall across frame 0; then cliffs) | partly; overcast |
+| D | 1.0, 0-1 | no references (the look in words) | yes, exactly (the Ref2VA denoiser takes the patch) | dawn, white + red tower from the prompt |
+| E | 1.0, 0-1 | refs kept off, FL2VA curve | partly (wall in frame 0; the tower comes to the centre late) | yes: the reference lighthouse, dawn sun |
+| F | 1.0, 0-1 | **refs too, FL2VA curve** | **yes: the tower where the depth has it, the camera rising to the lantern, the wall in frame 0** | **yes: the reference lighthouse and keeper's house, sun on the horizon, the dry-stone wall** |
+| G | 2.0, 0-1 | refs kept off, FL2VA curve | yes, exactly | no: a dark silhouette tower, murky colour, blocky - over-driven |
+| A2 | 0.7, 0-0.55 | refs too, FL2VA curve | no - almost frame for frame A | as A |
+
+What it says:
+- The residuals belong on the references' rows too. Kept off them (A, B, E, G), the references win the layout unless
+  the strength is pushed until the look breaks (G). With them (F) both hold. ComfyUI's and nextcuda's placement is
+  the right one; it is the default.
+- FL2VA's curve for the control blocks helps (B -> E: the same seed, the layout starts to come through).
+- **control_end is a fraction of the schedule in noise space** (ComfyUI's percent_to_sigma on H3's shift-12 video
+  schedule): 0.55 is noise level 0.907, the first ~11 of 20 steps - over before the layout settles. A and A2 (0.55)
+  follow nothing whatever the placement. Ends of 0.8 (noise 0.75, 17 of 20 steps) and up are where it steers.

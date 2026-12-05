@@ -1563,6 +1563,12 @@ pub struct ClipInputs<'a> {
     pub control_range: (f32, f32),
     /// the patch masks pixels after normalizing them (its `inpaint_masked_pixel_mode`)
     pub control_post_norm: bool,
+    /// a checkpoint whose timestep curve (adaln_t_table) the ControlNet's blocks read instead of the denoiser's (the
+    /// FL2VA denoiser's, under Ref2VA: the curve the patch was trained on)
+    pub control_curve: Option<&'a Path>,
+    /// the ControlNet's residuals on the references' rows too (ComfyUI's and nextcuda's placement; default on - false
+    /// leaves the references' rows alone, an A/B)
+    pub control_on_refs: bool,
     /// a masked run: a previous clip's `.latents.safetensors`; the parts not regenerated are kept from it (a source
     /// shorter than the clip is extended)
     pub source: Option<&'a Path>,
@@ -2269,8 +2275,22 @@ pub fn generate(e: &Engine, c: &ClipSpec, out: &Path, ctl: &mut Ctl) -> Result<V
                     f => s * (1.0 - f) / (1.0 + (s - 1.0) * (1.0 - f)),
                 }
             };
-            let net = crate::control::Control::load(&e.dev, &Checkpoint::open(p)?, e.model.cfg, c.inputs.control_strength,
-                                                    (at(c.inputs.control_range.0), at(c.inputs.control_range.1)), e.threads)?;
+            let mut net = crate::control::Control::load(&e.dev, &Checkpoint::open(p)?, e.model.cfg, c.inputs.control_strength,
+                                                        (at(c.inputs.control_range.0), at(c.inputs.control_range.1)), e.threads)?;
+            net.on_refs = c.inputs.control_on_refs;
+            if !net.on_refs && !cond.refs.is_empty() {
+                ctl.say("control: its residuals kept off the references' rows (control_on_refs false)".to_string());
+            }
+            if let Some(cp) = c.inputs.control_curve {
+                let t = crate::dit::host(&Checkpoint::open(cp)?, "adaln_t_table")?;
+                if t.len() != e.outer.t_table.len() {
+                    return Err(Error(format!("control_curve {}: a timestep curve of {} values, the denoiser's has {}", cp.display(), t.len(), e.outer.t_table.len())));
+                }
+                if t != e.outer.t_table {
+                    ctl.say(format!("control: its blocks on the timestep curve of {}", cp.display()));
+                    net.curve = Some(t);
+                }
+            }
             ctl.say(format!("control: {} blocks after layers {:?}, strength {}, loaded in {:.1} s", net.at.len(), net.at, c.inputs.control_strength,
                             t0.elapsed().as_secs_f64()));
             Some(net)
@@ -2813,6 +2833,8 @@ pub fn run(e: &Engine, spec: &Value, ctl: &mut Ctl) -> Result<Value> {
                     control_source: s("control_source").map(Path::new),
                     control_strength: n("control_strength").unwrap_or(1.0) as f32,
                     control_range: (n("control_start").unwrap_or(0.0) as f32, n("control_end").unwrap_or(1.0) as f32),
+                    control_curve: s("control_curve").map(Path::new),
+                    control_on_refs: spec.get("control_on_refs").and_then(Value::as_bool).unwrap_or(true),
                     control_post_norm: s("controlnet").and_then(|p| Checkpoint::open(Path::new(p)).ok())
                         .is_some_and(|ck| ck.metadata.get("inpaint_masked_pixel_mode").is_some_and(|m| m == "post_norm")),
                     source: s("source").map(Path::new),

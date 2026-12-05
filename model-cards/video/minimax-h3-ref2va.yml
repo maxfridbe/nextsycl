@@ -43,6 +43,11 @@ files:
   embedding-spiral-ascent: h3-embedding-spiral-ascent
   embedding-storm-magic: h3-embedding-storm-magic
   embedding-truman-show: h3-embedding-truman-show
+  # the Fun ControlNet-Union 2.0 (control_video / control_mask beside the references: video.control.refs)
+  controlnet: h3-controlnet-union-int8
+  # the ControlNet's blocks read FL2VA's timestep curve (the denoiser the patch was trained beside; Ref2VA's differs ~2%):
+  # one 32 KB tensor of the FL2VA denoiser file (on a box without the minimax-h3 card this role downloads it, 21 GB)
+  control-curve: h3-denoiser-int8
 # the stand-in text encoder (a request's te_key / te_donor / te_quant; crates/h3/src/standin.rs, docs/ports/h3-platos-key.md):
 # Qwen3.5 0.8B-9B (unsloth's GGUFs) and Qwen3.8-27B through ComfyUI-H3-Text-Encoders' Plato's Keys, and the 32B's token-0
 # row. Optional: `nextsycl models pull <id> --optional` fetches them (~60 GiB); registered when already in place

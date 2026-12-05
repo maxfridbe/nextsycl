@@ -40,6 +40,11 @@ files:
   embedding-spiral-ascent: h3-embedding-spiral-ascent
   embedding-storm-magic: h3-embedding-storm-magic
   embedding-truman-show: h3-embedding-truman-show
+  # the Fun ControlNet-Union 2.0 (control_video / control_mask beside the references: video.control.refs)
+  controlnet: h3-controlnet-union-int8
+  # the ControlNet's blocks read FL2VA's timestep curve (the denoiser the patch was trained beside; Ref2VA's differs ~2%):
+  # one 32 KB tensor of the FL2VA denoiser file (on a box without the minimax-h3 card this role downloads it, 21 GB)
+  control-curve: h3-denoiser-int8
   experts:
     key: h3-moe-experts-ref2va-int8
     url: https://huggingface.co/Winnougan/MiniMax-H3-MoE-Experts/resolve/100a79f23acaa03c8a91a79fe90fae018bd249a6/h3_moe_minimax-h3_ref2va_pruned_int8_convrot.safetensors
