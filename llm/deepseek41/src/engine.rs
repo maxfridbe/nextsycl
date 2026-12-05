@@ -4171,7 +4171,7 @@ impl<'g> Ds41<'g> {
             let ws_f = [v(&ws[0])?, v(&ws[1])?, v(&ws[2])?, v(&ws[3])?, x2.view(t * 4 * d * 4, t * 16)?, v(&ws[5])?];
             self.timed(p, "hc", || self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws_a, t))?;
             tap(&format!("attn_norm-{l}"), normed)?;
-            let att = self.timed(p, "attention", || self.attention(p, l, normed, layers, pos0, t, &mut sh, (pass, lp), &mut *tap))?;
+            let att = self.timed(p, "attention", || self.attention(p, l, normed, layers, pos0, t, &mut sh, (pass, self.looped.as_ref()), &mut *tap))?;
             if self.mirror_src == Some(l) {
                 self.timed(p, "mirror", || self.mirror_up(l, &layers[l as usize], pos0, t, sh.cand))?;
             }
@@ -4183,7 +4183,7 @@ impl<'g> Ds41<'g> {
                 gpu.sync()?;
                 Ok(Instant::now())
             }).transpose()?;
-            let ffn = self.moe(p, l, t, normed, tokens, (pass, lp), &mut *tap)?;
+            let ffn = self.moe(p, l, t, normed, tokens, (pass, self.looped.as_ref()), &mut *tap)?;
             if let Some(t1) = split {
                 gpu.sync()?;
                 let (a, m) = (t1.duration_since(lt0).as_secs_f64(), t1.elapsed().as_secs_f64());
