@@ -1025,6 +1025,17 @@ Ling-3.1-flash (`llm/ling3`, its kernels `kernels/llm/ling3`; docs/ports/ling3.m
 | `NS_L3_FORCE` | unset | Debug: a reference dump directory; each ling3 layer's output of a wide pass replaced by the dump's `l_out-N` (exactness per layer) | llm ling3 |
 | `NS_L3_FILE` | unset | The ling3 model's first shard: `cargo test -p nextsycl-llm-ling3` checks it against the description and prints the types by role | llm ling3 (test) |
 
+### qwen4
+
+Qwen4-35B-A3B (`llm/qwen4`, its kernels `kernels/llm/qwen4`; docs/ports/qwen4-35b-a3b.md).
+
+| Variable | Default | What it does | Read by |
+|---|---|---|---|
+| `NS_Q4_CHUNK` | 2048 | The qwen4 engine's prompt pass rows (the arena is ~0.3 MB a row + 0.4 GiB; at most 8192) (--opt-chunk) | llm qwen4 |
+| `NS_Q4_KV` | auto | Where a qwen4 session's K / V rows live: `dev` (VRAM), `host` (pinned host memory the kernels read in place: QSA reads ~2 K cells a token), `auto` (VRAM when the cache fits beside the weights, the arena and the spare, else host) (--opt-kv) | llm qwen4 |
+| `NS_Q4_SPARE_GIB` | 1.9 | VRAM the qwen4 engine keeps free beside the weights, the arena and a device KV cache (never below 1.6: a VRAM spill hangs the box) (--opt-vram-gib) | llm qwen4 |
+| `NS_Q4_PLE_PREFETCH` | 1 | 0: a decode pass's engram rows read one after another, not asked for together first (fadvise WILLNEED) | llm qwen4 |
+
 ## Tests and checks
 
 Inputs of the checks and unit tests that need files outside the repository (unset: the test is skipped), and the parity tools.
@@ -1035,6 +1046,10 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_L3_REF_MODEL` | the IQ1_M's first shard on hardac1 | reference/ling3/l3-dump.sh: the model file the reference reads | reference/ling3/l3-dump.sh |
 | `NS_L3_REF_MEM` | 28g | reference/ling3/l3-dump.sh: the reference container's memory cap | reference/ling3/l3-dump.sh |
 | `NS_L3_REF_THREADS` | 16 | reference/ling3/l3-dump.sh: the reference's CPU threads | reference/ling3/l3-dump.sh |
+| `NS_Q4_REF_LLAMA` | ~/src/llama.cpp-ling | reference/qwen4/q4-dump.sh: the llama.cpp checkout the qwen4 reference is built in | reference/qwen4/q4-dump.sh |
+| `NS_Q4_REF_MODEL` | the UD-Q4_K_XL's first shard on hardac1 | reference/qwen4/q4-dump.sh: the model file the reference reads | reference/qwen4/q4-dump.sh |
+| `NS_Q4_REF_MEM` | 36g | reference/qwen4/q4-dump.sh: the reference container's memory cap | reference/qwen4/q4-dump.sh |
+| `NS_Q4_REF_THREADS` | 16 | reference/qwen4/q4-dump.sh: the reference's CPU threads | reference/qwen4/q4-dump.sh |
 | `NS_CHECK_COND` | the reference's cond_latents.npy | edit-dit check: a raw float32 file of condition latents to use instead | image qwenimage21 (check) |
 | `NS_CHECK_EMBEDS` | the reference's embeddings | edit-dit check: a raw float32 file of embeddings to use instead (the engine's own, to see their effect) | image qwenimage21 (check) |
 | `NS_GATE_HOST` | this machine | the merge gate's GPU box, over ssh; empty or `local`: this machine, no ssh (a contributor's own card) | tooling/gate.sh |

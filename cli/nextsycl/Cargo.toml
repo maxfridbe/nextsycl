@@ -18,6 +18,7 @@ nextsycl-llm-deepseek41.workspace = true
 nextsycl-llm-minimaxm3.workspace = true
 nextsycl-llm-ling3.workspace = true
 nextsycl-llm-qwen4exp.workspace = true
+nextsycl-llm-qwen4.workspace = true
 nextsycl-llm-qwen35.workspace = true
 nextsycl-llm-nemotronh.workspace = true
 nextsycl-llm-ricursive.workspace = true

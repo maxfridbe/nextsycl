@@ -273,7 +273,7 @@ impl Tokenizer {
         }
         let (split, pre_splits): (&str, &[&str]) = match pre {
             "glm4" | "glm5" | "chatglm-bpe" => (GLM4_SPLIT, &[]),
-            "qwen35" => (QWEN35_SPLIT, &[]),
+            "qwen35" | "qwen4" => (QWEN35_SPLIT, &[]),
             "dbrx" => (DBRX_SPLIT, &[]),
             // llama.cpp's QWEN2: the contractions either case, letters, single digits
             "qwen2" => (QWEN2_SPLIT, &[]),
@@ -287,7 +287,7 @@ impl Tokenizer {
             "deepseek-llm" => (DEEPSEEK_LLM_SPLITS[5], &DEEPSEEK_LLM_SPLITS[..5]),
             // Ling's (llama.cpp's LLAMA_VOCAB_PRE_TYPE_BAILINGMOE: bailingmoe, bailingmoe2, llada-moe)
             "bailingmoe" | "bailingmoe2" | "llada-moe" => (BAILING_SPLIT, &[]),
-            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, dbrx, deepseek-v3, joyai-llm, llama4, tekken, minimax-m2, bailingmoe2)")),
+            _ => return Err(format!("pre-tokenizer {pre:?} is not one this tokenizer has (glm4, qwen2, qwen35, qwen4, dbrx, deepseek-v3, joyai-llm, llama4, tekken, minimax-m2, bailingmoe2)")),
         };
         let tokens = strs(g.meta("tokenizer.ggml.tokens"));
         let types: Vec<u64> = g.meta("tokenizer.ggml.token_type").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_u64().unwrap_or(1)).collect()).unwrap_or_default();
@@ -1587,6 +1587,74 @@ pub fn nemotron_chat(messages: &[Message], effort: Effort, tools: &[String]) -> 
     s
 }
 
+/// Qwen4's chat template (Qwen4-35B-A3B's `tokenizer.chat_template`), its text path: always a system turn first,
+/// `Reasoning effort is set to <effort>.` (and with tools the list and the call format), the system / developer and user
+/// turns as they come, an assistant turn as `<think>REASONING</think>CONTENT` and its calls (a turn without kept thinking
+/// has an empty one), a tool message as its own `tool` turn, then `<|im_start|>assistant\n<think>` to generate (closed at
+/// once for effort off). Effort: Low is off, Medium low, High high, Max xhigh.
+pub fn qwen4_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    let level = match effort {
+        Effort::Low => "off",
+        Effort::Medium => "low",
+        Effort::High => "high",
+        Effort::Max => "xhigh",
+    };
+    let mut s = String::from("<|im_start|>system\nReasoning effort is set to ");
+    s += level;
+    s += ".";
+    if !tools.is_empty() {
+        s += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for t in tools {
+            s += t;
+            s += "\n";
+        }
+        s += "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    }
+    s += "<|im_end|>\n";
+    for m in messages {
+        match m.role {
+            "system" | "developer" | "user" => {
+                s += "<|im_start|>";
+                s += if m.role == "user" { "user" } else { "system" };
+                s += "\n";
+                s += m.content;
+                s += "<|im_end|>\n";
+            }
+            "assistant" => {
+                s += "<|im_start|>assistant\n<think>";
+                s += m.reasoning.unwrap_or("").trim();
+                s += "</think>";
+                s += m.content.trim();
+                for call in m.calls {
+                    s += "<tool_call>\n<function=";
+                    s += &call.name;
+                    s += ">\n";
+                    for (k, v) in &call.args {
+                        s += "<parameter=";
+                        s += k;
+                        s += ">\n";
+                        s += v;
+                        s += "\n</parameter>\n";
+                    }
+                    s += "</function>\n</tool_call>";
+                }
+                s += "<|im_end|>\n";
+            }
+            "tool" => {
+                s += "<|im_start|>tool\n";
+                s += m.content;
+                s += "\n<|im_end|>\n";
+            }
+            _ => {}
+        }
+    }
+    s += "<|im_start|>assistant\n<think>";
+    if effort == Effort::Low {
+        s += "</think>";
+    }
+    s
+}
+
 /// The template's call-format instructions after the tool list
 const QWEN_TOOL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
@@ -1670,6 +1738,17 @@ mod tests {
     fn janus_turn_markers_are_cache_boundaries() {
         assert!(USER_TURNS.contains(&"<|User|>"));
         assert!(ASSISTANT_TURNS.contains(&"<|Assistant|>"));
+    }
+
+    #[test]
+    fn qwen4s_template() {
+        let m = [Message { role: "user", content: "Hi", ..Default::default() },
+                 Message { role: "assistant", content: " Hello ", reasoning: Some("ok\n"), ..Default::default() },
+                 Message { role: "user", content: "Bye", ..Default::default() }];
+        assert_eq!(qwen4_chat(&m, Effort::Low, &[]),
+                   "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>ok</think>Hello<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think></think>");
+        assert!(qwen4_chat(&m[..1], Effort::High, &[]).ends_with("<|im_start|>assistant\n<think>"));
+        assert!(qwen4_chat(&m[..1], Effort::Max, &["{}".to_string()]).starts_with("<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools"));
     }
 
     #[test]

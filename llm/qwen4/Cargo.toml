@@ -1,0 +1,12 @@
+[package]
+name = "nextsycl-llm-qwen4"
+description = "Qwen4-35B-A3B (qwen4exp, fused layout): its model description and its engine - Gated DeltaNet and QSA, hyper-connections, 256 experts, one card at the full context"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-llm.workspace = true
+nextsycl-tok.workspace = true

@@ -40,7 +40,7 @@ fn every_llm_card_writes_ctx_as_text() {
 /// Each engine as (kind, the architectures it loads) - the program's own lists: `engines()` in image.rs, audio.rs, model3d.rs, main.rs
 fn engines() -> Vec<(&'static str, Vec<&'static str>)> {
     let mut v: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
-    for k in [nextsycl_llm_glm5next::kind(), nextsycl_llm_qwen4exp::kind(), nextsycl_llm_qwen35::kind(), nextsycl_llm_deepseek2::kind(), nextsycl_llm_deepseek4::kind(),
+    for k in [nextsycl_llm_glm5next::kind(), nextsycl_llm_qwen4exp::kind(), nextsycl_llm_qwen4::kind(), nextsycl_llm_qwen35::kind(), nextsycl_llm_deepseek2::kind(), nextsycl_llm_deepseek4::kind(),
               nextsycl_llm_deepseek41::kind(), nextsycl_llm_museglimmer::kind(), nextsycl_llm_inkling2::kind(), nextsycl_llm_nemotronh::kind(), nextsycl_llm_minimaxm3::kind(), nextsycl_llm_ling3::kind(), nextsycl_llm_ricursive::kind(), nextsycl_llm_llama::kind(), nextsycl_llm_example::kind()] {
         v.push(("llm", k.archs.to_vec()));
     }

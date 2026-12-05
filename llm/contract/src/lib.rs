@@ -341,6 +341,9 @@ pub fn engine_arch(g: &Gguf) -> String {
     let arch = g.architecture();
     match g.arch_meta("variant").and_then(|v| v.as_str()) {
         Some(v) => format!("{arch}.{v}"),
+        // Qwen4-35B-A3B's file keeps the `qwen4exp` name but fuses what Flash-Next's keeps apart (the hyper-connection
+        // down + inject, qkv + z, beta + alpha): the fused tensors tell it from the Flash-Next layout (llm/qwen4)
+        None if arch == "qwen4exp" && g.tensor("blk.0.hc_attn_down_inject.weight").is_some() => format!("{arch}.fused"),
         None => arch.to_string(),
     }
 }

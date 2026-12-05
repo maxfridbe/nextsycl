@@ -1,0 +1,128 @@
+//! The kernels this engine runs, bound by name from the language kind's kernel library: its own
+//! (`kernels/llm/qwen4/q4.h`), the generic ones of the glm5next engine's (`kernels/llm/glm5next/glm.h`: the dequantization,
+//! the GEMMs, the DeltaNet convolution, L2 norm and scan, the top-k) and the qwen35 engine's (`kernels/llm/qwen35/q35.h`: the
+//! rotary + norm, the cache store, the gate, DeltaNet's gates and head expansion), the decode products of
+//! `kernels/llm/common/mmvq.cpp`.
+
+use std::ffi::{c_int, c_void};
+use std::sync::OnceLock;
+
+pub type Gpu = *mut c_void;
+
+pub struct Api {
+    // glm.h
+    pub dequant_f16: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, *mut u16) -> c_int,
+    pub gemm: unsafe extern "C" fn(Gpu, i64, i64, i64, *const f32, i64, *const f32, *mut f32, i64, c_int) -> c_int,
+    pub gemm_f16: unsafe extern "C" fn(Gpu, i64, i64, i64, *const u16, i64, *const u16, *mut f32, i64, c_int) -> c_int,
+    pub to_f16: unsafe extern "C" fn(Gpu, *const f32, *mut u16, i64) -> c_int,
+    pub gather: unsafe extern "C" fn(Gpu, *const f32, *const i32, *mut f32, i64, i64) -> c_int,
+    pub scatter_add: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const i32, *const f32, i64, i64) -> c_int,
+    pub q8_1_bytes: unsafe extern "C" fn(i64, i64) -> usize,
+    pub mmvq_supported: unsafe extern "C" fn(c_int) -> c_int,
+    pub quantize_q8_1: unsafe extern "C" fn(Gpu, *const f32, *mut c_void, i64, i64) -> c_int,
+    pub mmvq: unsafe extern "C" fn(Gpu, c_int, *const c_void, *const c_void, *mut f32, i64, i64, i64) -> c_int,
+    pub conv_silu: unsafe extern "C" fn(Gpu, *const f32, *mut f32, *const f32, *mut f32, i64, i64, c_int, *mut f32) -> c_int,
+    pub l2_norm: unsafe extern "C" fn(Gpu, *mut f32, i64, i64, f32) -> c_int,
+    pub kda_scan: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, i64, i64, i64, *mut f32) -> c_int,
+    pub topk: unsafe extern "C" fn(Gpu, *const f32, *mut i32, i64, i64, i64, i64) -> c_int,
+    // q35.h
+    pub qk_norm_rope: unsafe extern "C" fn(Gpu, *const f32, i64, i64, *mut f32, i64, i64, i64, i64, *const f32, f32, i64, f32, i64) -> c_int,
+    pub kv_store: unsafe extern "C" fn(Gpu, *const f32, i64, *const f32, i64, i64, i64, i64, i64, i64, *mut c_void, *mut c_void) -> c_int,
+    pub gate_mul: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64, i64, i64, i64) -> c_int,
+    pub gdn_gates: unsafe extern "C" fn(Gpu, *const f32, *mut f32, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int,
+    pub expand: unsafe extern "C" fn(Gpu, *const f32, i64, *mut f32, i64, i64, i64, i64) -> c_int,
+    // q4.h
+    pub hc_norm: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64, f32) -> c_int,
+    pub hc_lo: unsafe extern "C" fn(Gpu, *const f32, i64, *mut f32, *mut f32, i64, i64, i64) -> c_int,
+    pub hc_mix: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int,
+    pub hc_combine: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, i64, i64, i64) -> c_int,
+    pub bcast: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, i64, i64) -> c_int,
+    pub gdn_out: unsafe extern "C" fn(Gpu, *const f32, *const f32, i64, *const f32, *mut f32, i64, i64, i64, f32) -> c_int,
+    pub route: unsafe extern "C" fn(Gpu, *const f32, *mut i32, *mut f32, i64, i64, i64) -> c_int,
+    pub swiglu: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64) -> c_int,
+    pub moe_combine: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, i64, i64, i64) -> c_int,
+    pub dot_rows: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64) -> c_int,
+    pub shared_add: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, i64, i64) -> c_int,
+    pub add: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64) -> c_int,
+    pub ple_gate: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *const f32, *mut f32, i64, i64, i64, f32) -> c_int,
+    pub ple_gated: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int,
+    pub ple_conv: unsafe extern "C" fn(Gpu, *const f32, *mut f32, *mut f32, *const f32, *mut f32, i64, i64, i64, i64) -> c_int,
+    pub ple_add: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, i64) -> c_int,
+    pub idx_pool: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *mut c_void, i64, i64, i64, f32, i64, f32) -> c_int,
+    pub idx_ring: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, i64, i64) -> c_int,
+    pub idx_score: unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int,
+    pub sattn: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, *const i32, i64, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
+}
+
+/// The table, bound once (an error when the library lacks a symbol: an older build)
+pub fn api() -> nextsycl_core::Result<&'static Api> {
+    static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
+    API.get_or_init(|| {
+        let lib = nextsycl_core::api().map_err(|e| e.0)?;
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = lib.symbol($name);
+                if p.is_null() {
+                    return Err(format!("{} is not in the kernel library (rebuild it: ./build.sh kernels)", $name));
+                }
+                // SAFETY: the symbol is declared in glm.h / q35.h / q4.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }
+            }};
+        }
+        Ok(Api {
+            dequant_f16: sym!("ns_dequant_f16"),
+            gemm: sym!("ns_gemm"),
+            gemm_f16: sym!("ns_gemm_f16"),
+            to_f16: sym!("ns_to_f16"),
+            gather: sym!("ns_gather"),
+            scatter_add: sym!("ns_scatter_add"),
+            q8_1_bytes: sym!("ns_q8_1_bytes"),
+            mmvq_supported: sym!("ns_mmvq_supported"),
+            quantize_q8_1: sym!("ns_quantize_q8_1"),
+            mmvq: sym!("ns_mmvq"),
+            conv_silu: sym!("ns_conv_silu"),
+            l2_norm: sym!("ns_l2_norm"),
+            kda_scan: sym!("ns_kda_scan"),
+            topk: sym!("ns_topk"),
+            qk_norm_rope: sym!("ns_q35_qk_norm_rope"),
+            kv_store: sym!("ns_q35_kv_store"),
+            gate_mul: sym!("ns_q35_gate_mul"),
+            gdn_gates: sym!("ns_q35_gdn_gates"),
+            expand: sym!("ns_q35_expand"),
+            hc_norm: sym!("ns_q4_hc_norm"),
+            hc_lo: sym!("ns_q4_hc_lo"),
+            hc_mix: sym!("ns_q4_hc_mix"),
+            hc_combine: sym!("ns_q4_hc_combine"),
+            bcast: sym!("ns_q4_bcast"),
+            gdn_out: sym!("ns_q4_gdn_out"),
+            route: sym!("ns_q4_route"),
+            swiglu: sym!("ns_q4_swiglu"),
+            moe_combine: sym!("ns_q4_moe_combine"),
+            dot_rows: sym!("ns_q4_dot_rows"),
+            shared_add: sym!("ns_q4_shared_add"),
+            add: sym!("ns_q4_add"),
+            ple_gate: sym!("ns_q4_ple_gate"),
+            ple_gated: sym!("ns_q4_ple_gated"),
+            ple_conv: sym!("ns_q4_ple_conv"),
+            ple_add: sym!("ns_q4_ple_add"),
+            idx_pool: sym!("ns_q4_idx_pool"),
+            idx_ring: sym!("ns_q4_idx_ring"),
+            idx_score: sym!("ns_q4_idx_score"),
+            sattn: sym!("ns_q4_sattn"),
+        })
+    })
+    .as_ref()
+    .map_err(|e| nextsycl_core::Error(e.clone()))
+}
+
+/// A call's return code as a result (the reason from the library)
+pub fn check(rc: c_int, what: &str) -> nextsycl_core::Result<()> {
+    if rc == 0 {
+        return Ok(());
+    }
+    let why = nextsycl_core::api().map(|a| a.error()).unwrap_or_default();
+    Err(nextsycl_core::Error(format!("{what}: {why}")))
+}
