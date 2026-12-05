@@ -714,8 +714,27 @@ fn read_expert(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8]) -> Result<()> 
     m.file.read_into(&vq.blob, vq.starts[ex as usize], &mut host[..vq.span]).map_err(e)
 }
 
+/// Decode's file reads of an expert's slab in pieces of at most this many bytes, each its own read in flight
+/// (NS_DS41_READ_PIECE_KIB; 0: a slab one read). A drive answers several smaller reads in flight faster than one big one
+/// (one IQ2_XXS expert: three ~3 MB slabs, 3.7 ms buffered)
+fn read_piece() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_READ_PIECE_KIB", 0) << 10)
+}
+
+/// [0, n) in pieces of at most read_piece() bytes (4 KiB-aligned starts): (start, len)
+fn pieces(n: usize) -> Vec<(usize, usize)> {
+    let p = read_piece();
+    if p == 0 || n <= p {
+        return vec![(0, n)];
+    }
+    let k = n.div_ceil(p);
+    let step = n.div_ceil(k).next_multiple_of(4096);
+    (0..n).step_by(step).map(|a| (a, step.min(n - a))).collect()
+}
+
 /// `read_expert`, a ggml-typed expert's three slabs on threads of their own (a synchronous read of one expert is the wait of
-/// a decode layer: 3 reads in flight keep the drive busier than 1 does)
+/// a decode layer: 3 reads in flight keep the drive busier than 1 does), each in pieces (NS_DS41_READ_PIECE_KIB)
 fn read_expert_par(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8], force: bool) -> Result<()> {
     if vq.std.is_none() {
         return read_expert(m, vq, ex, host);
@@ -723,11 +742,21 @@ fn read_expert_par(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8], force: boo
     let (_, up, down, _) = vq.lay(ex);
     let (a, rest) = host.split_at_mut(up);
     let (b, c) = rest.split_at_mut(down - up);
+    let mut jobs: Vec<(usize, usize, &mut [u8])> = Vec::new();
+    for (i, buf) in [(0usize, a), (1, b), (2, c)] {
+        let (_, _, n, _) = vq.mat_of(ex, i).ok_or("an expert's matrix")?;
+        let mut rest = &mut buf[..n];
+        for (at, len) in pieces(n) {
+            let (piece, r) = std::mem::take(&mut rest).split_at_mut(len);
+            rest = r;
+            jobs.push((i, at, piece));
+        }
+    }
     let res: Vec<Result<()>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = [(0usize, a), (1, b), (2, c)].into_iter().map(|(i, buf)| {
+        let hs: Vec<_> = jobs.into_iter().map(|(i, at, buf)| {
             sc.spawn(move || {
-                let (t, off, n, _) = vq.mat_of(ex, i).ok_or_else(|| Error("an expert's matrix".into()))?;
-                read_slab(m, t, off, &mut buf[..n], force)
+                let (t, off, _, _) = vq.mat_of(ex, i).ok_or_else(|| Error("an expert's matrix".into()))?;
+                read_slab(m, t, off + at as u64, buf, force)
             })
         }).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("an expert reader panicked".into())))).collect()
@@ -912,8 +941,8 @@ fn expert_segs(vq: &LayerVq, x: u64, dst: usize) -> Vec<(usize, u64, usize, usiz
     match &vq.std {
         Some(_) => (0..3).filter_map(|i| {
             let (t, off, n, _) = vq.mat_of(x, i)?;
-            Some((t.shard, t.offset + off, n, dst + vq.mat_at(x, i)))
-        }).collect(),
+            Some(pieces(n).into_iter().map(move |(a, len)| (t.shard, t.offset + off + a as u64, len, dst + vq.mat_at(x, i) + a)))
+        }).flatten().collect(),
         None => vec![(vq.blob.shard, vq.blob.offset + vq.starts[x as usize], vq.span, dst)],
     }
 }
