@@ -284,6 +284,110 @@ void attend_merge(sycl::queue& queue, const float* part, const float* sinks, flo
     });
 }
 
+// ---- decode's attention fused with what was around it (ns_ds41_attend_dec, NS_DS41_ATT_FUSE): the rotation of the
+// queries and their fp16 copy in one launch (ns_ds41_rope + attend_q16 were two), the merge with the output's
+// rotation back and E4M3 simulation (attend_merge + ns_ds41_att_post were two). The same statements as those kernels
+// (ds41.cpp's yarn_cs, k41.cpp's kv_yarn_cs - one body - pow2_ceil, e4m3_round copied here): the same numbers.
+inline float dec_yarn_ramp(float low, float high, int i0) {
+    const float y = ((float) (i0 / 2) - low) / sycl::fmax(0.001f, high - low);
+    return 1.0f - sycl::fmin(1.0f, sycl::fmax(0.0f, y));
+}
+inline void dec_yarn_cs(float p, int i0, int n_dims, float freq_base, float freq_scale, float ext_factor, float mscale, float corr0, float corr1,
+                        float& c, float& s) {
+    const float theta_scale = sycl::pow(freq_base, -2.0f / (float) n_dims);
+    float theta_extrap = p;
+    for (int k = 0; k < i0 / 2; ++k) theta_extrap *= theta_scale;
+    const float theta_interp = freq_scale * theta_extrap;
+    float theta = theta_interp;
+    if (ext_factor != 0.0f) {
+        const float ramp_mix = dec_yarn_ramp(corr0, corr1, i0) * ext_factor;
+        theta = theta_interp * (1 - ramp_mix) + theta_extrap * ramp_mix;
+    }
+    c = sycl::cos(theta) * mscale;
+    s = sycl::sin(theta) * mscale;
+}
+inline float dec_pow2_ceil(float x) {
+    int e;
+    const float m = sycl::frexp(x, &e);
+    if (m == 0.5f) e -= 1;
+    return sycl::ldexp(1.0f, e);
+}
+inline float dec_e4m3_round(float x) {
+    const float a = sycl::fabs(x);
+    if (a == 0.f) return x;
+    int e;
+    sycl::frexp(a, &e);
+    int be = e - 1;
+    if (be < -6) be = -6;
+    const float step = sycl::ldexp(1.0f, be - 3);
+    float q = sycl::rint(a / step) * step;
+    q = sycl::fmin(q, 448.f);
+    return x < 0 ? -q : q;
+}
+struct DecRope {
+    int64_t rd;
+    float base, fscale, ext, mscale, c0, c1;
+};
+// q [T][H][D]: each head's last rd values rotated at pos0 + t (in place, a pair a work-item), and all of it as fp16
+// scaled by qscale into qh
+void attend_q16_rope(sycl::queue& queue, float* q, half* qh, int64_t T, int64_t H, int64_t pos0, float qscale, DecRope r) {
+    const int64_t pairs = T * H * D / 2, off = D - r.rd;
+    queue.parallel_for(sycl::range<1>((size_t) pairs), [=](sycl::id<1> id) {
+        const int64_t i = 2 * (int64_t) id[0];
+        const int64_t c = i % D, t = i / (H * D);
+        float x0 = q[i], x1 = q[i + 1];
+        if (c >= off) {
+            const int i0 = (int) (c - off);
+            float cs, sn;
+            dec_yarn_cs((float) (pos0 + t), i0, (int) r.rd, r.base, r.fscale, r.ext, r.mscale, r.c0, r.c1, cs, sn);
+            sn *= 1.f;
+            const float v0 = x0 * cs - x1 * sn;
+            const float v1 = x0 * sn + x1 * cs;
+            x0 = v0;
+            x1 = v1;
+            q[i] = x0;
+            q[i + 1] = x1;
+        }
+        qh[i] = (half) (x0 * qscale);
+        qh[i + 1] = (half) (x1 * qscale);
+    });
+}
+// attend_merge, then ns_ds41_att_post's rotation back and E4M3 simulation on the merged value (a sub-group of 32 a block)
+void attend_merge_post(sycl::queue& queue, const float* part, const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window,
+                       int64_t ratio, bool has_comp, bool has_sel, int64_t K, int64_t kb, int64_t ns, DecRope r) {
+    queue.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (T * H) * D), sycl::range<1>(D)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int64_t rh = it.get_group(0), t = rh / H, hh = rh % H, d = it.get_local_id(0);
+        const int64_t p = pos0 + t;
+        const int64_t vis = has_comp ? (p + 1) / ratio : 0;
+        const int64_t n = sycl::min<int64_t>(window, p + 1) + (has_sel && vis > K ? K : vis);
+        const int64_t nsr = (n + kb - 1) / kb;
+        const float* pp = part + rh * ns * PS;
+        float mx = sinks[hh] * LOG2E;
+        for (int64_t k = 0; k < nsr; ++k) mx = sycl::fmax(mx, pp[k * PS + D]);
+        float Ls = sycl::exp2(sinks[hh] * LOG2E - mx), A = 0.0f;
+        for (int64_t k = 0; k < nsr; ++k) {
+            const float e = sycl::exp2(pp[k * PS + D] - mx);
+            Ls += pp[k * PS + D + 1] * e;
+            A += pp[k * PS + d] * e;
+        }
+        // att_post from here, on the value attend_merge stored
+        const auto sg = it.get_sub_group();
+        float v = A / Ls;
+        const int64_t c = d, off = D - r.rd;
+        const float o = sycl::permute_group_by_xor(sg, v, 1);
+        if (c >= off) {
+            const int i0 = (int) ((c - off) & ~int64_t(1));
+            float cs, sn;
+            dec_yarn_cs((float) p, i0, (int) r.rd, r.base, r.fscale, r.ext, r.mscale, r.c0, r.c1, cs, sn);
+            sn = -sn;
+            v = (c - off) % 2 == 0 ? v * cs - o * sn : o * sn + v * cs;
+        }
+        const float amax = sycl::reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
+        const float s = dec_pow2_ceil(sycl::fmax(amax, 1e-4f) / 448.f);
+        out[rh * D + d] = dec_e4m3_round(sycl::fmin(sycl::fmax(v / s, -448.f), 448.f)) * s;
+    });
+}
+
 // the partials' memory, a GPU's: kept for the process (the most a decode pass asks: 8 rows x 64 splits x 64 heads)
 float* part_buf(ns_gpu* g, size_t floats) {
     static std::mutex mu;
@@ -354,6 +458,51 @@ int ns_ds41_attend_xmx(ns_gpu* g, const float* q, const uint16_t* raw, int64_t R
     else if (G >= 4 && H % 32 == 0) attend_xmx<4, false>(g->q, q, r16, R, c16, ratio, sel, K, sinks, out, T, H, pos0, window, scale, 0, 1, nullptr);
     else if (G >= 2 && H % 16 == 0) attend_xmx<2, false>(g->q, q, r16, R, c16, ratio, sel, K, sinks, out, T, H, pos0, window, scale, 0, 1, nullptr);
     else attend_xmx<1, false>(g->q, q, r16, R, c16, ratio, sel, K, sinks, out, T, H, pos0, window, scale, 0, 1, nullptr);
+    return 0;
+    NS_CATCH
+}
+
+// Decode's attention (T <= 8 rows, the split form) with the queries' rotation before it and the output's rotation back
+// and E4M3 simulation after it: three launches instead of five. q is rotated in place (as ns_ds41_rope leaves it), out
+// is what ns_ds41_attend + ns_ds41_att_post leave. Fails (nothing queued) where the split form does not apply.
+int ns_ds41_attend_dec(ns_gpu* g, float* q, const uint16_t* raw, int64_t R, const uint16_t* comp, int64_t ratio, const int32_t* sel, int64_t K,
+                       const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window, float scale, int64_t rd, float freq_base,
+                       float freq_scale, float ext_factor, float mscale, float corr0, float corr1) {
+    NS_TRY
+    static const bool xmx = [] { const char* v = getenv("NS_DS41_ATTN_XMX"); return !v || v[0] != '0'; }();
+    static const bool split = [] { const char* v = getenv("NS_DS41_ATTN_SPLIT"); return !v || v[0] != '0'; }();
+    if (!xmx || !split || T < 1 || T > 8 || !ns_ds41_attend_xmx_supported(H, D) || rd % 2 != 0 || rd > D)
+        return ns_fail("ns_ds41_attend_dec: not the split form");
+    const half* r16 = reinterpret_cast<const half*>(raw);
+    const half* c16 = reinterpret_cast<const half*>(comp);
+    static const int64_t force_kb = [] { const char* v = getenv("NS_DS41_ATTN_KB"); return v ? (int64_t) atoi(v) : (int64_t) 0; }();
+    auto cells = [&](int64_t p) {
+        const int64_t vis = comp ? (p + 1) / ratio : 0;
+        return sycl::min<int64_t>(window, p + 1) + (sel && vis > K ? K : vis);
+    };
+    auto kb_of = [&](int64_t n) {
+        int64_t kb = std::max<int64_t>(force_kb > 0 ? force_kb : 2 * DS4_ATTN_CH_DEC, (n + 63) / 64);
+        return (kb + DS4_ATTN_CH_DEC - 1) / DS4_ATTN_CH_DEC * DS4_ATTN_CH_DEC;
+    };
+    bool same = true;
+    for (int64_t r = 1; r < T; ++r) same = same && kb_of(cells(pos0 + r)) == kb_of(cells(pos0));
+    float* part = part_buf(g, (size_t) 8 * 64 * 64 * PS + (size_t) 8 * 64 * 512 / 2);
+    if (!part) return ns_fail("ns_ds41_attend_dec: the partials' buffer is too small");
+    half* qh = reinterpret_cast<half*>(part + (size_t) 8 * 64 * 64 * PS);
+    const DecRope rp{rd, freq_base, freq_scale, ext_factor, mscale, corr0, corr1};
+    auto launch = [&](int64_t r0, int64_t rows) {
+        const int64_t kb = kb_of(cells(pos0 + r0 + rows - 1));
+        const int64_t ns = (cells(pos0 + r0 + rows - 1) + kb - 1) / kb;
+        float* qr = q + r0 * H * 512;
+        float* outr = out + r0 * H * 512;
+        const int32_t* selr = sel ? sel + r0 * K : nullptr;
+        attend_q16_rope(g->q, qr, qh, rows, H, pos0 + r0, scale * LOG2E, rp);
+        attend_xmx<1, true, DS4_ATTN_CH_DEC>(g->q, qr, r16, R, c16, ratio, selr, K, sinks, outr, rows, H, pos0 + r0, window, scale, kb, ns, part, qh);
+        attend_merge_post(g->q, part, sinks, outr, rows, H, pos0 + r0, window, ratio, comp != nullptr, sel != nullptr, K, kb, ns, rp);
+    };
+    if (same) launch(0, T);
+    else
+        for (int64_t r = 0; r < T; ++r) launch(r, 1);
     return 0;
     NS_CATCH
 }

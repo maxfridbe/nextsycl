@@ -3,6 +3,8 @@
 #include "ns.h"
 #include "ns_internal.hpp"
 #include "ds41.h"
+#include "ns_q8_1.hpp"
+#include "ns_gguf.h"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -664,13 +666,103 @@ int ns_ds41_kv_post(ns_gpu* g, float* kv, const float* w, int64_t T, int64_t D, 
     NS_CATCH
 }
 
+// The attention's two norms after q_a | kv in one launch (NS_DS41_FUSE): work-groups [0, T) ns_ds41_kv_post's rows (its
+// statements), [T, 2T) glm5next's ns_rms_norm of the q LoRA rows qr [T][Cq] in place (its 256-item sums, SIMD32 as it
+// compiles) with each normed value also quantized to Q8_1 into q8 (ns_quantize_q8_1's arithmetic: a sub-group holds a
+// block's 32 values in order) - q_b's input, which matmul quantized again later
+int ns_ds41_qkv_post(ns_gpu* g, float* kv, const float* w, int64_t T, int64_t D, float eps, int64_t rd, int64_t pos0, float freq_base, float freq_scale,
+                     float ext_factor, float mscale, float corr0, float corr1, uint16_t* ring, int64_t R, float* qr, const float* wq, int64_t Cq, void* q8) {
+    NS_TRY
+    constexpr int WG = 256;
+    if (D % 32 != 0 || D > 2 * WG || rd % 2 != 0 || rd > D) return ns_fail("ns_ds41_qkv_post: a row of at most 512 in blocks of 32");
+    if (Cq % WG != 0) return ns_fail("ns_ds41_qkv_post: a q row of whole 256s");
+    sycl::half* r16 = reinterpret_cast<sycl::half*>(ring);
+    block_q8_1* qb = static_cast<block_q8_1*>(q8);
+    g->q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> y(sycl::range<1>(2 * WG), h);
+        h.parallel_for(sycl::nd_range<1>(2 * T * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int64_t grp = it.get_group(0);
+            if (grp >= T) {
+                // ns_rms_norm
+                const int64_t r = grp - T;
+                const float* xr = qr + r * Cq;
+                float s = 0.f;
+                for (int64_t c = it.get_local_id(0); c < Cq; c += WG) s += xr[c] * xr[c];
+                s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
+                const float inv = 1.f / sycl::sqrt(s / (float) Cq + eps);
+                const auto sg = it.get_sub_group();
+                for (int64_t c = it.get_local_id(0); c < Cq; c += WG) {
+                    const float v = xr[c] * inv * (wq ? wq[c] : 1.f);
+                    qr[r * Cq + c] = v;
+                    // ns_quantize_q8_1
+                    const size_t i = (size_t) (r * Cq + c);
+                    float amax = sycl::fabs(v), sum = v;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, o));
+                        sum += sycl::permute_group_by_xor(sg, sum, o);
+                    }
+                    const float d = ns::q8_1_finite(amax / 127.0f);
+                    block_q8_1* b = qb + i / 32;
+                    b->qs[i % 32] = ns::q8_1_quant(v, d, amax);
+                    if (i % 32 == 0) b->ds = ns::q8_1_ds(d, sum);
+                }
+                return;
+            }
+            // ns_ds41_kv_post
+            const int64_t t = grp;
+            const int lid = (int) it.get_local_id(0);
+            float* xr = kv + t * D;
+            float s = 0.f;
+            for (int64_t c = lid; c < D; c += WG) s += xr[c] * xr[c];
+            s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
+            const float inv = 1.f / sycl::sqrt(s / (float) D + eps);
+            for (int64_t c = lid; c < D; c += WG) y[c] = xr[c] * inv * w[c];
+            sycl::group_barrier(it.get_group());
+            const int64_t off = D - rd;
+            if (lid < rd / 2) {
+                const int i0 = 2 * lid;
+                float cs, sn;
+                kv_yarn_cs((float) (pos0 + t), i0, (int) rd, freq_base, freq_scale, ext_factor, mscale, corr0, corr1, cs, sn);
+                const float x0 = y[off + i0], x1 = y[off + i0 + 1];
+                y[off + i0] = x0 * cs - x1 * sn;
+                y[off + i0 + 1] = x0 * sn + x1 * cs;
+            }
+            sycl::group_barrier(it.get_group());
+            const auto sg = it.get_sub_group();
+            for (int64_t c0 = 0; c0 < D; c0 += WG) {
+                const int64_t c = c0 + lid;
+                const bool in = c < D;
+                const float v = in ? y[c] : 0.f;
+                const float amax = sycl::reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
+                if (in) {
+                    const float sc = pow2_ceil(sycl::fmax(amax, 1e-4f) / 448.f);
+                    const float q = e4m3_round(sycl::fmin(sycl::fmax(v / sc, -448.f), 448.f)) * sc;
+                    xr[c] = q;
+                    r16[((pos0 + t) % R) * D + c] = (sycl::half) q;
+                }
+            }
+        });
+    });
+    return 0;
+    NS_CATCH
+}
+
 // mHC before a half at decode widths, its input collapsed by the half before's mix: glm5next's ns_hc_pre_fused
 // (copied) with h = sum_i pre_in_i X_i in its second launch instead of its own pre - that one's h and norm were
 // replaced by ns_ds41_hc_collapse + ns_rms_norm after it (two of a layer's launches a half)
-int ns_ds41_hc_pre_in(ns_gpu* g, const float* x, const float* pre_in, const float* fn, const float* scale, const float* base, const float* nw, float* h,
-                    float* post, float* comb, float* pre, float* normed, float* part, int64_t T, int64_t C, float eps, float hc_eps, int iters) {
-    NS_TRY
+}  // extern "C"
+
+namespace {
+// POST: the half before's residual update (glm5next's ns_hc_post: Xo = post0 y + comb0 X, the same statement) made in the
+// first launch - each work-group writes its columns of x (= Xo) and uses them; the second launch reads x as before
+template <bool POST>
+void hc_pre_in_impl(ns_gpu* g, const float* x_, const float* pre_in, const float* fn, const float* scale, const float* base, const float* nw, float* h,
+                    float* post, float* comb, float* pre, float* normed, float* part, int64_t T, int64_t C, float eps, float hc_eps, int iters,
+                    const float* py, const float* pX, const float* post0, const float* comb0) {
     constexpr int WG = 512, M = 24, NB = 32, WA = 256;
+    const float* x = x_;
+    float* xo = const_cast<float*>(x_);
     const int64_t n = 4 * C;
     const float heps = hc_eps;
     // 1. the 24 dots and the sum of squares, NB blocks of columns a token (ns_hc_mix's first pass)
@@ -690,7 +782,16 @@ int ns_ds41_hc_pre_in(ns_gpu* g, const float* x, const float* pre_in, const floa
             float ss = 0.f, acc[M];
             for (int o = 0; o < M; ++o) acc[o] = 0.f;
             for (int64_t c = c0 + lid; c < c1; c += WA) {
-                const float v = xr[c];
+                float v;
+                if constexpr (POST) {
+                    const int64_t d = c / C, k = c % C;
+                    float s = post0[t * 4 + d] * py[t * C + k];
+                    for (int src = 0; src < 4; ++src) s += comb0[t * 16 + d + 4 * src] * pX[(t * 4 + src) * C + k];
+                    xo[t * n + c] = s;
+                    v = s;
+                } else {
+                    v = xr[c];
+                }
                 ss += v * v;
                 for (int o = 0; o < M; ++o) acc[o] += fn[o * n + c] * v;
             }
@@ -771,6 +872,26 @@ int ns_ds41_hc_pre_in(ns_gpu* g, const float* x, const float* pre_in, const floa
             for (int64_t k = lid; k < C; k += WG) normed[t * C + k] = h[t * C + k] * inv2 * nw[k];
         });
     });
+}
+}  // namespace
+
+extern "C" {
+
+int ns_ds41_hc_pre_in(ns_gpu* g, const float* x, const float* pre_in, const float* fn, const float* scale, const float* base, const float* nw, float* h,
+                    float* post, float* comb, float* pre, float* normed, float* part, int64_t T, int64_t C, float eps, float hc_eps, int iters) {
+    NS_TRY
+    hc_pre_in_impl<false>(g, x, pre_in, fn, scale, base, nw, h, post, comb, pre, normed, part, T, C, eps, hc_eps, iters, nullptr, nullptr, nullptr, nullptr);
+    return 0;
+    NS_CATCH
+}
+
+// ns_hc_post (Xo = post0 y + comb0 X, glm5next's statement) and ns_ds41_hc_pre_in on Xo in the same two launches; post0 /
+// comb0 may be the buffers this half's post / comb are written to (the first launch reads them, the second writes)
+int ns_ds41_hc_post_pre_in(ns_gpu* g, const float* y, const float* X, const float* post0, const float* comb0, float* Xo, const float* pre_in, const float* fn,
+                           const float* scale, const float* base, const float* nw, float* h, float* post, float* comb, float* pre, float* normed,
+                           float* part, int64_t T, int64_t C, float eps, float hc_eps, int iters) {
+    NS_TRY
+    hc_pre_in_impl<true>(g, Xo, pre_in, fn, scale, base, nw, h, post, comb, pre, normed, part, T, C, eps, hc_eps, iters, y, X, post0, comb0);
     return 0;
     NS_CATCH
 }

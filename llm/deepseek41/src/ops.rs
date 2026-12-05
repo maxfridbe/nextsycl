@@ -412,6 +412,58 @@ impl Ops {
         };
         self.ok(rc, "ds41_attend")
     }
+    /// Up to 8 Q8_0 products in one launch (ns_ds41_q80_multi): y_i [ncols][rows_i] = W_i [rows_i][n_in] . x_i, x_i Q8_1
+    /// blocks (ncols columns of n_in) at byte x_i.1 of x_i.0 - the same numbers as one `mmvq` each
+    pub fn q80_multi(&self, w: &[&DevBuf], x: &[(&DevBuf, usize)], y: &[(&DevBuf, usize)], rows: &[usize], n_in: usize, ncols: usize) -> Result<()> {
+        let nm = w.len();
+        if nm == 0 || nm > 8 || x.len() != nm || y.len() != nm || rows.len() != nm || !n_in.is_multiple_of(32) || n_in < 1024 || !(1..=8).contains(&ncols) {
+            return Err(Error(format!("q80_multi: {nm} matrices of {n_in} inputs, {ncols} columns")));
+        }
+        let xb = self.q8_1_bytes(n_in, ncols);
+        for i in 0..nm {
+            w[i].bounds(0, rows[i] * n_in / 32 * 34)?;
+            x[i].0.bounds(x[i].1, xb)?;
+            need!(y[i].0, y[i].1 + ncols * rows[i], "q80_multi y");
+        }
+        let wp: Vec<*const c_void> = w.iter().map(|b| b.ptr().cast_const().cast()).collect();
+        // SAFETY: each offset checked in bounds above.
+        let xp: Vec<*const c_void> = x.iter().map(|(b, at)| unsafe { b.ptr().cast::<u8>().add(*at).cast_const().cast() }).collect();
+        // SAFETY: as above, float offsets.
+        let yp: Vec<*mut f32> = y.iter().map(|(b, at)| unsafe { b.fp().add(*at) }).collect();
+        let rs: Vec<i64> = rows.iter().map(|r| *r as i64).collect();
+        // SAFETY: the arrays hold nm entries; every range checked.
+        let rc = unsafe { (self.k.ds41_q80_multi)(self.raw(), nm as i32, wp.as_ptr(), xp.as_ptr(), yp.as_ptr(), rs.as_ptr(), n_in as i64, ncols as i64) };
+        self.ok(rc, "ds41_q80_multi")
+    }
+    /// `attend` at decode (t <= 8, the split form) with q's rotation before it (q rotated in place at pos0.., as `rope`
+    /// leaves it) and `att_post` after it, in three launches instead of five (ns_ds41_attend_dec): the same numbers
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_dec(&self, q: &DevBuf, raw: &DevBuf, r: usize, comp: Option<(&DevBuf, usize, usize)>, sel: Option<(&DevBuf, usize)>, sinks: &DevBuf,
+                      out: &DevBuf, t: usize, h: usize, pos0: usize, window: usize, scale: f32, rd: usize, rope: crate::model::Rope) -> Result<()> {
+        const D: usize = 512;
+        need!(q, t * h * D, "attend_dec q");
+        need!(out, t * h * D, "attend_dec out");
+        need!(sinks, h, "attend_dec sinks");
+        raw.bounds(0, r * D * 2)?;
+        if let Some((c, ratio, rows)) = comp {
+            if (pos0 + t) / ratio > rows {
+                return Err(Error(format!("attend_dec: {} blocks seen, the cache holds {rows}", (pos0 + t) / ratio)));
+            }
+            c.bounds(0, rows * D * 2)?;
+        }
+        if let Some((s, k)) = sel {
+            s.bounds(0, t * k * 4)?;
+        }
+        let (cp, ratio) = comp.map_or((std::ptr::null(), 1), |(c, ratio, _)| (c.ptr().cast_const().cast(), ratio));
+        let (sp, k) = sel.map_or((std::ptr::null(), 0), |(s, k)| (s.ptr().cast_const().cast(), k));
+        // SAFETY: sizes checked; the picks are the indexer's (blocks below what each row sees).
+        let rc = unsafe {
+            (self.k.ds41_attend_dec)(self.raw(), q.fp(), raw.ptr().cast(), r as i64, cp, ratio as i64, sp, k as i64, sinks.fp(), out.fp(), t as i64, h as i64,
+                                    pos0 as i64, window as i64, scale, rd as i64, rope.base, rope.freq_scale, rope.ext_factor, rope.mscale, rope.corr0,
+                                    rope.corr1)
+        };
+        self.ok(rc, "ds41_attend_dec")
+    }
     /// dst [b][a][c] = src [a][b][c]
     pub fn permute(&self, src: &DevBuf, dst: &DevBuf, a: usize, b: usize, c: usize) -> Result<()> {
         need!(src, a * b * c, "permute src");
@@ -477,6 +529,35 @@ impl Ops {
                                     normed.fp(), part.fp(), t as i64, c as i64, eps, hc_eps, iters as i32)
         };
         self.ok(rc, "ds41_hc_pre_in")
+    }
+    /// `hc_post` (xo = post0 y + comb0 x) and `hc_pre_in` on xo in hc_pre_in's two launches (ns_ds41_hc_post_pre_in): the
+    /// same numbers as the two calls; post0 / comb0 may be post / comb (read before they are written)
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_post_pre_in(&self, y: &DevBuf, x: &DevBuf, post0: &DevBuf, comb0: &DevBuf, xo: &DevBuf, pre_in: &DevBuf, fn_: &DevBuf, scale: &DevBuf,
+                          base: &DevBuf, nw: &DevBuf, h: &DevBuf, post: &DevBuf, comb: &DevBuf, pre: &DevBuf, normed: &DevBuf, part: &DevBuf, t: usize,
+                          c: usize, eps: f32, hc_eps: f32, iters: u32) -> Result<()> {
+        need!(y, t * c, "hc_post_pre_in y");
+        need!(x, t * 4 * c, "hc_post_pre_in X");
+        need!(post0, t * 4, "hc_post_pre_in post0");
+        need!(comb0, t * 16, "hc_post_pre_in comb0");
+        need!(xo, t * 4 * c, "hc_post_pre_in Xo");
+        need!(part, t * 32 * 25, "hc_post_pre_in scratch");
+        need!(pre_in, t * 4, "hc_post_pre_in pre_in");
+        need!(fn_, 24 * 4 * c, "hc_post_pre_in fn");
+        need!(scale, 3, "hc_post_pre_in scale");
+        need!(base, 24, "hc_post_pre_in base");
+        need!(nw, c, "hc_post_pre_in norm");
+        need!(h, t * c, "hc_post_pre_in h");
+        need!(normed, t * c, "hc_post_pre_in normed");
+        need!(post, t * 4, "hc_post_pre_in post");
+        need!(comb, t * 16, "hc_post_pre_in comb");
+        need!(pre, t * 4, "hc_post_pre_in pre");
+        // SAFETY: sizes checked.
+        let rc = unsafe {
+            (self.k.ds41_hc_post_pre_in)(self.raw(), y.fp(), x.fp(), post0.fp(), comb0.fp(), xo.fp(), pre_in.fp(), fn_.fp(), scale.fp(), base.fp(), nw.fp(),
+                                         h.fp(), post.fp(), comb.fp(), pre.fp(), normed.fp(), part.fp(), t as i64, c as i64, eps, hc_eps, iters as i32)
+        };
+        self.ok(rc, "ds41_hc_post_pre_in")
     }
     /// One column against two q4_K matrices of the same x in one launch (ns_ds41_q4k_mv2; rows1 a multiple of 4): y1 [rows1]
     /// = W1 . x, y2 [rows2] = W2 . x, each row's sums exactly q4k_mv's
@@ -585,6 +666,27 @@ impl Ops {
                                   r.corr0, r.corr1, ring.ptr().cast(), rn as i64)
         };
         self.ok(rc, "ds41_kv_post")
+    }
+    /// `kv_post` and `rms_norm` of qr [t][cq] in place by wq, the normed rows also quantized to Q8_1 into q8 (as
+    /// `quantize_q8_1` would), in one launch (ns_ds41_qkv_post): the same numbers
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_post(&self, kv: &DevBuf, w: &DevBuf, t: usize, d: usize, eps: f32, rd: usize, pos0: usize, r: crate::model::Rope, ring: &DevBuf, rn: usize,
+                    qr: &DevBuf, wq: &DevBuf, cq: usize, q8: &DevBuf) -> Result<()> {
+        if t == 0 {
+            return Ok(());
+        }
+        need!(kv, t * d, "qkv_post kv");
+        need!(w, d, "qkv_post w");
+        need!(qr, t * cq, "qkv_post qr");
+        need!(wq, cq, "qkv_post wq");
+        ring.bounds(0, rn * d * 2)?;
+        q8.bounds(0, self.q8_1_bytes(cq, t))?;
+        // SAFETY: sizes checked.
+        let rc = unsafe {
+            (self.k.ds41_qkv_post)(self.raw(), kv.fp(), w.fp(), t as i64, d as i64, eps, rd as i64, pos0 as i64, r.base, r.freq_scale, r.ext_factor, r.mscale,
+                                   r.corr0, r.corr1, ring.ptr().cast(), rn as i64, qr.fp(), wq.fp(), cq as i64, q8.ptr())
+        };
+        self.ok(rc, "ds41_qkv_post")
     }
 
     /// The model's low-precision simulation in place on x [rows][cols], a scale a `block` (kind 0 E4M3 / power-of-two

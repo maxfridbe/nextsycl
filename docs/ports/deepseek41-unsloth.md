@@ -218,6 +218,69 @@ Neither more loads in flight nor less activation traffic moves them, so at one d
 latency-of-load-bound kernels; the per-section numbers are largely the launch and sync around ~7 to ~36 MB of
 weights a product. The lever left there is fewer launches (a recorded graph of the attention half, as Qwen4's), not kernel tuning.
 
+## Speed round 3 (2026-12-05: a device trace instead of the synced profile, fewer launches)
+
+Same harness (exact card settings, g3k 256 tokens; runner `run3.sh` / `g3.sh` in `ds41s-work`, which waits for the H3
+agent's `refctl-*` containers to be gone). New measures: **unitrace** device traces (`UT=... g3.sh`: `-d` per-kernel
+device time, `--chrome-device-logging` the timeline; `tl.py` / `tl2.py` / `tl3.py` read them) and **decode's ms a token by
+32 steps** (the report's new `[decode's ms a token by 32 steps: ...]`, beside the file reads by 32 steps): the warm-up
+windows swing with the page cache (the first 116-194 ms), the later ones repeat to ~1%.
+
+**What the synced profile got wrong.** `NS_PROFILE=1` syncs the GPU around each section, so a section's time includes a
+sync and the launch latency after it: "mHC halves 5-21 ms" is ~1.8 ms of device time a token (`ns_ds41_hc_pre_in`: 7 +
+16 us a half, 80 halves); "attention ~37 ms synced" is ~16 ms on the device. Device time a decode token (3K, B70 + B65):
+dense Q8_0 / Q6_K products ~16 ms, routed experts (RunK) ~12, the split attention ~3.6, the routers (f32 gemv) 1.3, route1
+0.8, mHC 1.8, Q8_1 quantizations 1.35 (600 launches). Steady decode is ~53 ms a token (tokens 224-256), of which the cards
+compute ~35; the rest is the drive and the host tier's copies (10 MB an expert at 28 GB/s, ~350 us each, both ways: every
+expert copied up pushes a VRAM victim down to the LRU tier) and the hand-over between the cards.
+
+**The launch gaps.** In the timeline a clean decode layer on the B70 was ~820 us of kernels and ~300 us of gaps, almost
+all ~13 us gaps in two stretches where the kernels are shorter than the host's launch: from the experts' combine to q_b
+(combine, hc_post, the two mHC launches, two quantize + q80 pairs, rms_norm, kv_post, quantize) and o_a's tail (8 x
+quantize + q80 and two permutes). Fused in the silo, each the plain kernels' statements and work-group shapes (`NS_DS41_FUSE`,
+`NS_DS41_ATT_FUSE`, both default 1):
+
+| change | where | launches a layer | exact |
+|---|---|---|---|
+| Q8_0 products in one launch over one quantization: q_a + kv, shared gate + up, o_a's 8 groups (one row: the groups are consecutive slices of att's row, so one quantization and no permutes) | `fuse.cpp` `ns_ds41_q80_multi` (qwen4's q80_multi with an input a matrix) | -20 | md5 986528b9 |
+| q_a's norm + its Q8_1 for q_b + kv_post in one launch | `k41.cpp` `ns_ds41_qkv_post` | -2 | same |
+| the attention's residual update (hc_post) inside the FFN half's first mHC launch | `k41.cpp` `ns_ds41_hc_post_pre_in` | -1 | same |
+| q's rotation + fp16 copy, and the merge + att_post (rotation back, E4M3) of the split attention | `attn.cpp` `ns_ds41_attend_dec` | -2 | same |
+
+A clean layer after: ~790 us of kernels, ~125-150 us of gaps (54 -> 33 kernels a clean layer). End to end it pays
+less than the gaps suggest: the host waits on the routers' logits as long as before (12.0 s over the run either way) -
+decode is bound by the expert waits and the products behind them, not by the launches.
+
+| exact, g3k 256 (same build, same lock window) | pp | tg | ms a token by 32 steps |
+|---|---|---|---|
+| `NS_DS41_FUSE=0 NS_DS41_ATT_FUSE=0` | 242.2 | 13.24 | 118.0 103.6 75.8 59.7 71.3 63.9 58.2 53.8 |
+| the round's defaults | 241.5 / 221.3 | 13.40 / 13.35 | 116.5 103.4 74.3 58.7 70.8 62.8 57.1 53.2 |
+
+So ~1-2% in steady decode (0.5-1.5 ms a token); main's build in other windows read tg 11.70-13.26 (the warm-up's swing). The
+code prompt (1,770 tokens): md5 e33f0bf8 on both builds.
+
+**Measured and not kept:** route1 on a work-group of the layer's experts instead of 1,024 items (exact): no change (53.3
+against 53.1 ms at the end).
+
+**Graphs (target 1), not built, with the numbers why:** what a recorded graph removes is the host-launch gaps, now ~4-6 ms
+a token over both cards in the last third of the run (B70 ~92 ms of <50-us gaps in 2 s, B65 ~77 ms), and the round's 6 ms
+of removed gaps bought ~1 ms. The stretches are also position-dependent (kv_post, the compressor every ratio-th token, the
+indexer's sizes, the attention's split count from the context) and the run_layers buffers (ws, the stream ring) are
+allocated a pass, so a graph needs fixed buffers and a "skip the submissions" replay mode in Ops; expected <= 3-5%.
+
+**128K (target 3), 104K-token prompt (`g104k.txt`, `NS_PROFILE=1`, 32 tokens, the round's build):** pp 769.7 (135 s; 59,099
+experts read from the drive in 86.8 s). The prompt's synced attention 66.9 s: attend 30.9, o_a 11.2, the indexer 6.8 (scores
+3.9, top-k 0.64), q_b 6.5, o_b 3.5 - the indexer is small here (unlike Qwen4's), the attend of the HCA layers (no picks: a
+row reads all its (p + 1) / 128 blocks) is what grows; the routed experts' 124.8 s (synced) are mostly the drive. Not changed.
+
+**The warm-up (target 4):** not attempted - rounds 1-2 showed the drive is the limit (more read-ahead, further guesses and a
+higher replica share all lost), and decode's first 64 tokens still read ~2,250 experts.
+
+**What is slow now** (steady, 3K): the routed experts' products and their waits (RunK ~230 us a B70 layer, ALU-bound, plus
+the host-tier copies at 28 GB/s), the dense Q8_0 products (~350 us a B70 layer at 410-480 GB/s: q_b 84, o_a 75, o_b 87,
+shared 82, q_a + kv 22), the split attention (~83 us a layer at 3K - 640 cells for 64 heads; it should be a few us of
+math), the routers (gemv2 33 + route1 19 us). In the prompt at 104K: the drive, then the HCA layers' attend.
+
 ## Open
 
 One MoE pass over a group of chunks per layer (each expert read once a prompt, not a chunk; the group's streams over

@@ -44,6 +44,11 @@ pub struct Api {
     pub ds41_rows_f16: unsafe extern "C" fn(Gpu, *const f32, *mut u16, i64, i64, i64) -> c_int,
     #[allow(clippy::type_complexity)]
     pub ds41_attend: unsafe extern "C" fn(Gpu, *const f32, *const u16, i64, *const u16, i64, *const i32, i64, *const f32, *mut f32, i64, i64, i64, i64, f32) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub ds41_attend_dec: unsafe extern "C" fn(Gpu, *mut f32, *const u16, i64, *const u16, i64, *const i32, i64, *const f32, *mut f32, i64, i64, i64, i64, f32,
+                                              i64, f32, f32, f32, f32, f32, f32) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub ds41_q80_multi: unsafe extern "C" fn(Gpu, c_int, *const *const c_void, *const *const c_void, *const *mut f32, *const i64, i64, i64) -> c_int,
     pub ds41_permute: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, i64, i64) -> c_int,
     pub ds41_kcopy: unsafe extern "C" fn(Gpu, *mut c_void, *const c_void, usize, *mut i64) -> c_int,
     pub ds41_ticket_wait: unsafe extern "C" fn(Gpu, i64) -> c_int,
@@ -60,6 +65,9 @@ pub struct Api {
     pub ds41_att_post: unsafe extern "C" fn(Gpu, *mut f32, i64, i64, i64, i64, i64, f32, f32, f32, f32, f32, f32) -> c_int,
     pub ds41_hc_pre_in: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, *mut f32,
                                              *mut f32, *mut f32, i64, i64, f32, f32, c_int) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub ds41_hc_post_pre_in: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *const f32, *mut f32, *const f32, *const f32, *const f32, *const f32,
+                                                  *const f32, *mut f32, *mut f32, *mut f32, *mut f32, *mut f32, *mut f32, i64, i64, f32, f32, c_int) -> c_int,
     pub ds41_q4k_mv2: unsafe extern "C" fn(Gpu, *const c_void, i64, *const c_void, i64, i64, *const f32, *mut f32, *mut f32) -> c_int,
     pub ds41_gemv2: unsafe extern "C" fn(Gpu, *const f32, *const f32, i64, *const f32, i64, i64, *mut f32, *mut f32) -> c_int,
     pub gemm_batch: unsafe extern "C" fn(Gpu, i64, i64, i64, i64, *const f32, i64, i64, *const f32, i64, *mut f32, i64, i64, c_int) -> c_int,
@@ -69,6 +77,9 @@ pub struct Api {
     pub ds41_bias_act: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64, i64, c_int) -> c_int,
     pub ds41_silu_mul: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, i64) -> c_int,
     pub ds41_kv_post: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64, i64, f32, i64, i64, f32, f32, f32, f32, f32, f32, *mut u16, i64) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub ds41_qkv_post: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64, i64, f32, i64, i64, f32, f32, f32, f32, f32, f32, *mut u16, i64, *mut f32,
+                                            *const f32, i64, *mut c_void) -> c_int,
     pub ds41_cand_mask: unsafe extern "C" fn(Gpu, *mut f32, *const i32, *mut u8, i64, i64, i64, i64, i64) -> c_int,
     pub ds41_vq_supported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
     pub ds41_vq_dequant: unsafe extern "C" fn(Gpu, *const c_void, *const u8, i64, i64, i64, *mut c_void, c_int) -> c_int,
@@ -166,6 +177,9 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             ds41_ring_put: own!("ns_ds41_ring_put"),
             ds41_rows_f16: own!("ns_ds41_rows_f16"),
             ds41_attend: own!("ns_ds41_attend"),
+            ds41_attend_dec: own!("ns_ds41_attend_dec"),
+            ds41_q80_multi: own!("ns_ds41_q80_multi"),
+            ds41_qkv_post: own!("ns_ds41_qkv_post"),
             ds41_permute: own!("ns_ds41_permute"),
             ds41_kcopy: own!("ns_ds41_kcopy"),
             ds41_ticket_wait: own!("ns_ds41_ticket_wait"),
@@ -189,6 +203,7 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             ds41_gemv2: own!("ns_ds41_gemv2"),
             ds41_att_post: own!("ns_ds41_att_post"),
             ds41_hc_pre_in: own!("ns_ds41_hc_pre_in"),
+            ds41_hc_post_pre_in: own!("ns_ds41_hc_post_pre_in"),
             ds41_idx_score_cand: own!("ns_ds41_idx_score_cand"),
             ds41_cand_pos: own!("ns_ds41_cand_pos"),
             ds41_vq_supported: own!("ns_ds41_vq_supported"),

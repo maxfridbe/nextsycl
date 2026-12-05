@@ -32,6 +32,15 @@ int ns_ds41_rows_f16(ns_gpu* g, const float* x, uint16_t* cache, int64_t n, int6
 int ns_ds41_attend(ns_gpu* g, const float* q, const uint16_t* raw, int64_t R, const uint16_t* comp, int64_t ratio, const int32_t* sel, int64_t K,
                    const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window, float scale);
 int ns_ds41_attend_xmx_supported(int64_t H, int64_t D);
+/* nm (1..8) Q8_0 products in one launch (fuse.cpp): y[i] [ncols][rows[i]] = W_i [rows[i]][n_in] . x_i (Q8_1, ncols columns
+ * of n_in), q80_wide's sums - the same numbers as nm calls of ns_mmvq */
+int ns_ds41_q80_multi(ns_gpu* g, int nm, const void* const* w, const void* const* x_q8_1, float* const* y, const int64_t* rows, int64_t n_in,
+                      int64_t ncols);
+/* decode (T <= 8): q's rotation (in place), the split attention, the output rotated back and E4M3-simulated - what
+ * ns_ds41_rope + ns_ds41_attend + ns_ds41_att_post do, in three launches */
+int ns_ds41_attend_dec(ns_gpu* g, float* q, const uint16_t* raw, int64_t R, const uint16_t* comp, int64_t ratio, const int32_t* sel, int64_t K,
+                       const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window, float scale, int64_t rd, float freq_base,
+                       float freq_scale, float ext_factor, float mscale, float corr0, float corr1);
 int ns_ds41_attend_xmx(ns_gpu* g, const float* q, const uint16_t* raw, int64_t R, const uint16_t* comp, int64_t ratio, const int32_t* sel, int64_t K,
                        const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window, float scale);
 /* dst [B][A][C] = src [A][B][C] */
@@ -73,6 +82,13 @@ int ns_ds41_cand_mask(ns_gpu* g, float* score, const int32_t* cand, uint8_t* mar
 /* glm5next's ns_hc_pre_fused with h (and its norm) collapsed by pre_in, the half before's mix */
 int ns_ds41_hc_pre_in(ns_gpu* g, const float* x, const float* pre_in, const float* fn, const float* scale, const float* base, const float* nw, float* h,
                       float* post, float* comb, float* pre, float* normed, float* part, int64_t T, int64_t C, float eps, float hc_eps, int iters);
+/* ns_ds41_kv_post on kv and ns_rms_norm of qr [T][Cq] in place (its normed rows also as Q8_1 into q8) in one launch */
+int ns_ds41_qkv_post(ns_gpu* g, float* kv, const float* w, int64_t T, int64_t D, float eps, int64_t rd, int64_t pos0, float freq_base, float freq_scale,
+                     float ext_factor, float mscale, float corr0, float corr1, uint16_t* ring, int64_t R, float* qr, const float* wq, int64_t Cq, void* q8);
+/* ns_hc_post (Xo = post0 y + comb0 X) made inside ns_ds41_hc_pre_in's first launch, which then runs on Xo (NS_DS41_FUSE) */
+int ns_ds41_hc_post_pre_in(ns_gpu* g, const float* y, const float* X, const float* post0, const float* comb0, float* Xo, const float* pre_in, const float* fn,
+                           const float* scale, const float* base, const float* nw, float* h, float* post, float* comb, float* pre, float* normed,
+                           float* part, int64_t T, int64_t C, float eps, float hc_eps, int iters);
 /* the attention's output: each head's last rd values rotated back at their positions, then the E4M3 simulation in 32s;
  * x [T][H][D] */
 int ns_ds41_att_post(ns_gpu* g, float* x, int64_t T, int64_t H, int64_t D, int64_t rd, int64_t pos0, float freq_base, float freq_scale, float ext_factor,

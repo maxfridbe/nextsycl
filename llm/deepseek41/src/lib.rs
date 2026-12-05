@@ -268,6 +268,17 @@ impl Engine for engine::Ds41<'_> {
                 let mut tr = engine::READ_TRACE.lock().unwrap().clone();
                 tr.push(ld(&engine::AHEAD_TAKEN) + ld(&engine::STAGED_READS));
                 v.push(format!("[decode's file reads by 32 steps: {}]", tr.windows(2).map(|w| (w[1] - w[0]).to_string()).collect::<Vec<_>>().join(" ")));
+                let tt = engine::TIME_TRACE.lock().unwrap().clone();
+                let n = engine::DEC_STEPS.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                let mut ms: Vec<String> = tt.windows(2).map(|w| format!("{:.1}", w[1].duration_since(w[0]).as_secs_f64() * 1e3 / 32.0)).collect();
+                // the last (part) window: its steps up to the last one's start
+                if let Some(last) = tt.last() {
+                    let k = n.saturating_sub(32 * (tt.len() - 1));
+                    if k > 0 {
+                        ms.push(format!("{:.1}", last.elapsed().as_secs_f64() * 1e3 / k as f64));
+                    }
+                }
+                v.push(format!("[decode's ms a token by 32 steps: {}]", ms.join(" ")));
             }
             v.push(format!("[cold experts (neither in VRAM nor host memory) of {} decode layers: {} layers have one, {} of them all under 0.1 of the routing weight; by share <0.05 / <0.1 / <0.15 / <0.2 / <0.3 / more: {}]",
                            ld(&engine::DEC_LAYERS), ld(&engine::COLD_LAYERS), ld(&engine::COLD_LAYERS_LOW),

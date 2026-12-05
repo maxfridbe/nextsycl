@@ -295,6 +295,12 @@ at 128K (1,030).
   decode refilled from the drive. Lent to every store by size, taken back only as far as the pass needs, and filled
   from the profile at load: 16K chunks back (pp +23% at 26K) for +3% decode reads at 3K. Seeding decode with the
   prompt's own routing did not pay: ~half of the seeded experts were used, so each one read ahead cost a read.
+- **Read a synced profile's small sections as latency, not work** (deepseek41 round 3, 2026-12-05). A GPU sync around
+  each section adds the sync and the next launch's latency: "mHC 5-21 ms" was 1.8 ms of device time, "attention 37 ms"
+  ~16. A unitrace timeline showed the real launch cost (~13 us gaps where kernels are shorter than the host's launch,
+  ~300 us of a 1.1 ms layer); fusing 21 of a layer's 54 kernels (exact) took the gaps to ~140 us but tg only +1-2%: the host
+  waited on the routers' logits as long as before, so the step was bound by the expert waits, not the launches. Check that
+  wait before building graphs.
 - **Then the kernels.** After the placement fixes, decode is GPU-bound. The IQ2_XXS / IQ3_XXS expert products are
   ALU-bound: 310 GB/s on the B70 and 150 GB/s on the B65, about a quarter of the step. Next come the Q8_0 attention
   products (~12 ms a token) and the swap waits (~4.7 ms a token).

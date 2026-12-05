@@ -67,6 +67,8 @@ pub static STAGED_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// decode steps, and the file reads (taken read-aheads + the layers' own) at every 32nd step's start
 pub static DEC_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static READ_TRACE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// the wall time at every 32nd decode step's start (the report's ms a token by 32 steps: steady decode apart from the warm-up)
+pub static TIME_TRACE: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 pub static ENS_STAGE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ENS_SWAP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ENS_COPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1633,6 +1635,13 @@ impl Part {
         self.ops.vq_mmv(table, entries, (cb, vq_wide((&self.cbf, &self.cbh), l, var)), x, y, y_rows, rows, cols, v.nbit, var, lut)
     }
 
+    /// Whether these matrices' products of `t` decode rows would each be matmul's quantize + Q8_0 `mmvq` (q80_wide: whole
+    /// rows of at least 1,024 inputs), so that ns_ds41_q80_multi gives the same numbers in one launch (NS_DS41_FUSE)
+    fn q80_fusable(&self, ws: &[&Mat], t: usize) -> bool {
+        fuse() && (1..=MMVQ_COLS).contains(&t) && ws.len() <= 8
+            && ws.iter().all(|w| w.ty == GType::Q8_0 && w.cols >= 1024 && w.cols.is_multiple_of(32) && !w.f32() && self.ops.mmvq_supported(w.ty.code()))
+    }
+
     /// Two products of the same x: at one decode row, both q4_K (or both float32) in one launch (NS_DS41_KV_FUSE=0: two)
     fn mm2(&self, (l1, r1): (u64, Role), (l2, r2): (u64, Role), x: &DevBuf, t: usize) -> Result<(DevBuf, DevBuf)> {
         let (w1, w2) = (self.mat(l1, r1)?, self.mat(l2, r2)?);
@@ -1647,6 +1656,13 @@ impl Part {
                 self.ops.gemv2(x, &w1.buf, w1.rows, &w2.buf, w2.rows, w1.cols, &y1, &y2)?;
                 return Ok((y1, y2));
             }
+        }
+        if self.q80_fusable(&[w1, w2], t) && w1.cols == w2.cols {
+            // decode rows, both Q8_0 on the same input (q_a | kv, the shared gate | up): one quantization, one launch
+            let (y1, y2) = (self.arena.f32(t * w1.rows)?, self.arena.f32(t * w2.rows)?);
+            self.ops.quantize_q8_1((x, 0), &self.q8, w1.cols, t)?;
+            self.ops.q80_multi(&[&w1.buf, &w2.buf], &[(&self.q8, 0), (&self.q8, 0)], &[(&y1, 0), (&y2, 0)], &[w1.rows, w2.rows], w1.cols, t)?;
+            return Ok((y1, y2));
         }
         Ok((self.mm(l1, r1, x, t)?, self.mm(l2, r2, x, t)?))
     }
@@ -3910,12 +3926,23 @@ impl<'g> Ds41<'g> {
         if let Some(lr) = lora(crate::looped::Site::Kv) {
             self.lora_add(p, lr, (x, 0, d), (&kv, 0, hd), t)?;
         }
-        o.rms_norm(&qr, Some(p.vec(l, Role::QANorm)?), &qr, t, ql, eps)?;
         let rr = raw_ring();
-        if kv_fused() {
+        let qb = p.mat(l, Role::QB)?;
+        // decode rows: q_a's norm, its Q8_1 quantization for q_b and kv's post in one launch (q_b then reads that)
+        let q8b = if kv_fused() && t <= MMVQ_COLS && p.q80_fusable(&[qb], t) && qb.cols == ql && ql.is_multiple_of(256) && qb.rows == nh * hd {
+            Some(p.arena.bytes(o.q8_1_bytes(ql, t))?)
+        } else {
+            None
+        };
+        if let Some(q8b) = &q8b {
+            o.qkv_post(&kv, p.vec(l, Role::KvNorm)?, t, hd, eps, rd, pos0, rope, raw, rr, &qr, p.vec(l, Role::QANorm)?, ql, q8b)?;
+            tap(&format!("kv-{l}"), &kv)?;
+        } else if kv_fused() {
+            o.rms_norm(&qr, Some(p.vec(l, Role::QANorm)?), &qr, t, ql, eps)?;
             o.kv_post(&kv, p.vec(l, Role::KvNorm)?, t, hd, eps, rd, pos0, rope, raw, rr)?;
             tap(&format!("kv-{l}"), &kv)?;
         } else {
+            o.rms_norm(&qr, Some(p.vec(l, Role::QANorm)?), &qr, t, ql, eps)?;
             o.rms_norm(&kv, Some(p.vec(l, Role::KvNorm)?), &kv, t, hd, eps)?;
             o.rope(&kv, t, 1, hd, hd, hd - rd, rd, pos0, 1, rope, false)?;
             o.quant_sim(&kv, t, hd, 32, 0)?;
@@ -3944,19 +3971,36 @@ impl<'g> Ds41<'g> {
         let og = p.arena.f32(rb * ng * ol)?;
         let sinks = p.vec(l, Role::Sinks)?;
         let scale = 1.0 / (hd as f32).sqrt();
-        let qb = p.mat(l, Role::QB)?;
         for r0 in (0..t).step_by(rb) {
             let tr = rb.min(t - r0);
-            self.timed(p, "attention: q_b", || p.matmul(qb, tr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), false))?;
+            match &q8b {
+                // matmul's Q8_0 path on the quantization made with the norm (tr = t: one block of rows)
+                Some(q8b) => self.timed(p, "attention: q_b", || o.mmvq(qb.ty.code(), (&qb.buf, 0), qb.buf.len, q8b, (&q, 0), ql, qb.rows, tr))?,
+                None => self.timed(p, "attention: q_b", || p.matmul(qb, tr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), false))?,
+            }
             if let Some(lr) = lora(crate::looped::Site::QB) {
                 self.lora_add(p, lr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), tr)?;
+            }
+            let compv = comp.map(|c| (&c.cache, c.ratio, c.cache.len / (512 * 2)));
+            let sel = if comp.is_some() && sh.sel { Some((p.sel.view(r0 * kp * 4, tr * kp * 4)?, kp)) } else { None };
+            if tr <= MMVQ_COLS && kv_fused() && att_fuse() && hd == 512 && nh % 8 == 0 {
+                // decode: q's rotation, the attention and its output's rotation back + simulation in three launches
+                self.timed(p, "attention: attend", || {
+                    o.attend_dec(&q, raw, rr, compv, sel.as_ref().map(|(s, k)| (s, *k)), sinks, &att, tr, nh, pos0 + r0, g.window as usize, scale, rd, rope)
+                })?;
+                if r0 == 0 && tr == t {
+                    tap(&format!("q-{l}"), &q)?;
+                }
+                self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr))?;
+                if let Some(lr) = lora(crate::looped::Site::OA) {
+                    self.lora_add(p, lr, (&att, 0, nh * hd), (&oa, r0 * ng * ol, ng * ol), tr)?;
+                }
+                continue;
             }
             o.rope(&q, tr, nh, nh * hd, hd, hd - rd, rd, pos0 + r0, 1, rope, false)?;
             if r0 == 0 && tr == t {
                 tap(&format!("q-{l}"), &q)?;
             }
-            let compv = comp.map(|c| (&c.cache, c.ratio, c.cache.len / (512 * 2)));
-            let sel = if comp.is_some() && sh.sel { Some((p.sel.view(r0 * kp * 4, tr * kp * 4)?, kp)) } else { None };
             self.timed(p, "attention: attend", || {
                 o.attend(&q, raw, rr, compv, sel.as_ref().map(|(s, k)| (s, *k)), sinks, &att, tr, nh, pos0 + r0, g.window as usize, scale)
             })?;
@@ -4078,6 +4122,16 @@ impl<'g> Ds41<'g> {
                 }
                 Ok(())
             }
+            Some(gm) if tr == 1 && p.q80_fusable(&gm.iter().collect::<Vec<_>>(), 1) && gm.len() == ng && gm.iter().all(|w| w.cols == gw && w.rows == ol) => {
+                // one decode row: its groups are consecutive slices of att's row (the permutes move nothing), so one
+                // quantization of the row and the eight products in one launch, written where the permute put them
+                let blk = gw / 32 * 36;
+                o.quantize_q8_1((att, 0), &p.q8, ng * gw, 1)?;
+                let ws: Vec<&DevBuf> = gm.iter().map(|w| &w.buf).collect();
+                let xs: Vec<(&DevBuf, usize)> = (0..ng).map(|gi| (&p.q8, gi * blk)).collect();
+                let ys: Vec<(&DevBuf, usize)> = (0..ng).map(|gi| (oa, r0 * ng * ol + gi * ol)).collect();
+                o.q80_multi(&ws, &xs, &ys, &vec![ol; ng], gw, 1)
+            }
             Some(gm) => {
                 let perm = perm.view(0, tr * ng * gw * 4)?;
                 o.permute(att, &perm, tr, ng, gw)?;
@@ -4111,7 +4165,8 @@ impl<'g> Ds41<'g> {
     /// The mixes of a half of block l on the streams x: post, comb and this half's pre (for the half after); the
     /// half's input collapsed by `pre_in` (the half before's), normed into `normed`
     #[allow(clippy::too_many_arguments)]
-    fn hc_half(&self, p: &Part, l: u64, fn_: Role, base: Role, scale: Role, norm: Role, x: &DevBuf, pre_in: &DevBuf, ws: &[DevBuf; 6], t: usize) -> Result<()> {
+    fn hc_half(&self, p: &Part, l: u64, fn_: Role, base: Role, scale: Role, norm: Role, x: &DevBuf, pre_in: &DevBuf, ws: &[DevBuf; 6], t: usize,
+               post_in: Option<(&DevBuf, &DevBuf)>) -> Result<()> {
         let g = &self.m.g;
         let o = &p.ops;
         let (d, eps) = (g.n_embd as usize, g.rms_eps as f32);
@@ -4119,6 +4174,15 @@ impl<'g> Ds41<'g> {
         let w = p.mat(l, fn_)?;
         if !w.f32() || w.rows != 24 {
             return Err(Error(format!("block {l}: the mHC mixes are float32 [24, 4 d]")));
+        }
+        if let (Some((y, xin)), true) = (post_in, t <= MMVQ_COLS && hc_fused() && fused() && fuse()) {
+            // the half before's residual update x = post y + comb xin made in the mixes' first launch (with post / comb
+            // read there before this half writes them)
+            return o.hc_post_pre_in(y, xin, post, comb, x, pre_in, &w.buf, p.vec(l, scale)?, p.vec(l, base)?, p.vec(l, norm)?, h, post, comb, pre_out, normed,
+                                    &p.arena.f32(t * 32 * 25)?, t, d, eps, g.hc_eps as f32, g.hc_iters as u32);
+        }
+        if let Some((y, xin)) = post_in {
+            o.hc_post(y, xin, post, comb, x, t, d)?;
         }
         if t <= MMVQ_COLS && hc_fused() && fused() {
             // decode widths: the mixes, the Sinkhorn, h by the half before's mix and its norm in two launches
@@ -4213,15 +4277,16 @@ impl<'g> Ds41<'g> {
             let v = |b: &DevBuf| b.view(0, b.len);
             let ws_a = [v(&ws[0])?, v(&ws[1])?, v(&ws[2])?, v(&ws[3])?, v(&attn_pre)?, v(&ws[5])?];
             let ws_f = [v(&ws[0])?, v(&ws[1])?, v(&ws[2])?, v(&ws[3])?, x2.view(t * 4 * d * 4, t * 16)?, v(&ws[5])?];
-            self.timed(p, "hc", || self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws_a, t))?;
+            self.timed(p, "hc", || self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws_a, t, None))?;
             tap(&format!("attn_norm-{l}"), normed)?;
             let att = self.timed(p, "attention", || self.attention(p, l, normed, layers, pos0, t, &mut sh, (pass, self.looped.as_ref()), &mut *tap))?;
             if self.mirror_src == Some(l) {
                 self.timed(p, "mirror", || self.mirror_up(l, &layers[l as usize], pos0, t, sh.cand))?;
             }
-            o.hc_post(&att, &xs, post, comb, x1, t, d)?;
+            // the attention's residual update made with the FFN half's mixes (one launch fewer; hc_half does it apart off
+            // the fused path)
+            self.timed(p, "hc", || self.hc_half(p, l, Role::HcFfnFn, Role::HcFfnBase, Role::HcFfnScale, Role::FfnNorm, x1, &attn_pre, &ws_f, t, Some((&att, &xs))))?;
             tap(&format!("hc_attn_post-{l}"), &x1.view(0, t * 4 * d * 4)?)?;
-            self.timed(p, "hc", || self.hc_half(p, l, Role::HcFfnFn, Role::HcFfnBase, Role::HcFfnScale, Role::FfnNorm, x1, &attn_pre, &ws_f, t))?;
             tap(&format!("ffn_norm-{l}"), normed)?;
             let split = (t > MMVQ_COLS && pipe_split()).then(|| -> Result<Instant> {
                 gpu.sync()?;
@@ -4590,7 +4655,7 @@ impl<'g> Ds41<'g> {
             let xs = x.view(0, b * 4 * d * 4)?;
             let pre_in = x.view(b * 4 * d * 4, b * 16)?;
             let (normed, post, comb, pre_out) = (&ws[1], &ws[2], &ws[3], &ws[4]);
-            self.timed(p, "draft: hc", || self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws, b))?;
+            self.timed(p, "draft: hc", || self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws, b, None))?;
             o.kcopy(&attn_pre, 0, pre_out, 0, b * 16)?;
             let ta = Instant::now();
             // the attention: q and the block's keys from the block, the window's from the ring
@@ -4620,7 +4685,7 @@ impl<'g> Ds41<'g> {
             let a = p.mm(l, Role::OutB, &oa, b)?;
             self.lap(p, "draft: attention", ta)?;
             o.hc_post(&a, &xs, post, comb, &x1, b, d)?;
-            self.hc_half(p, l, Role::HcFfnFn, Role::HcFfnBase, Role::HcFfnScale, Role::FfnNorm, &x1, &attn_pre, &ws, b)?;
+            self.hc_half(p, l, Role::HcFfnFn, Role::HcFfnBase, Role::HcFfnScale, Role::FfnNorm, &x1, &attn_pre, &ws, b, None)?;
             let ffn = self.timed(p, "draft: moe", || self.moe(p, l, b, normed, &[], (0, None), &mut *tap))?;
             o.hc_post(&ffn, &x1, post, comb, &x2, b, d)?;
             o.kcopy(&x2, b * 4 * d * 4, pre_out, 0, b * 16)?;
@@ -4669,6 +4734,7 @@ impl<'g> Ds41<'g> {
             if n.is_multiple_of(32) {
                 let r = AHEAD_TAKEN.load(std::sync::atomic::Ordering::Relaxed) + STAGED_READS.load(std::sync::atomic::Ordering::Relaxed);
                 READ_TRACE.lock().unwrap().push(r);
+                TIME_TRACE.lock().unwrap().push(Instant::now());
             }
         }
         let room = sess.max_ctx.saturating_sub(sess.pos + 1);
@@ -5630,6 +5696,21 @@ fn idx_two_min() -> usize {
 fn fused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_KV_FUSE").map_or(true, |v| v != "0"))
+}
+/// Decode's Q8_0 products that share an input or a quantized row in one launch (ns_ds41_q80_multi: q_a | kv, the shared
+/// gate | up, o_a's groups; NS_DS41_FUSE=0: a launch each) - the same numbers
+fn fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_FUSE").map_or(true, |v| !v.starts_with('0')))
+}
+/// Decode's attention with q's rotation and att_post in its launches (ns_ds41_attend_dec; NS_DS41_ATT_FUSE=0: apart).
+/// Needs the XMX split form (NS_DS41_ATTN_XMX / NS_DS41_ATTN_SPLIT not 0)
+fn att_fuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = |k: &str| std::env::var(k).map_or(true, |v| !v.starts_with('0'));
+        on("NS_DS41_ATT_FUSE") && on("NS_DS41_ATTN_XMX") && on("NS_DS41_ATTN_SPLIT")
+    })
 }
 /// The fused chains that end in the simulation (kv_post, att_post): not without it
 fn kv_fused() -> bool {
