@@ -495,7 +495,9 @@ fn check(model: &Path, dump: &Path, gpus: &[usize]) -> Result<(), String> {
             let row = n / total;
             (&mine[..row * tc], &theirs[row * (total - tc)..])
         } else if mine.len() >= n {
-            (&mine[..n], &theirs[..])
+            // the reference pruned the last layer to its output rows (fewer rows than the prompt has): my last rows
+            let skip = if n % total != 0 && mine.len() % n == 0 { mine.len() - n } else { 0 };
+            (&mine[skip..skip + n], &theirs[..])
         } else {
             println!("{name:<26} sizes differ: mine {}, the reference {n}", mine.len());
             return Ok(());
