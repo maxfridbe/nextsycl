@@ -698,10 +698,9 @@ impl<'g> Qwen4<'g> {
         let idx_round = env_str("NS_Q4_IDX_ROUND").is_none_or(|v| v != "0");
         // SAFETY: plain query.
         let split_ok = k.silo.as_ref().is_some_and(|s| unsafe { (s.sattn_split_supported)(g.head_dim as i64, g.n_head as i64, g.n_head_kv as i64) } != 0);
-        // (per card, measured at 8K: the B70's 32 Xe cores take parts of 64 best - tg 74 against 70 at 128 - the B65's fewer
-        // take 128 - tg 57-58 against 53-55 at 64)
-        let part_default = if gpu.name.contains("B65") { 128 } else { 64 };
-        let split_part = if split_ok { env_f64("NS_Q4_SATTN_PART").map_or(part_default, |v| v as usize) } else { 0 };
+        // (64 on every card: the B65 decodes ~5% faster with 128 - tg 57-58 against 53-55 at 8K - but the parts' merge order
+        // flips a near tie of its long-prompt check at token 12, so 128 stays an option there; the B70 is fastest at 64)
+        let split_part = if split_ok { env_f64("NS_Q4_SATTN_PART").map_or(64, |v| v as usize) } else { 0 };
         let split_part = if split_part > 0 { split_part.max(4) } else { 0 };
         // SAFETY: plain queries.
         let silo_experts = env_str("NS_Q4_SILO_EXPERTS").is_none_or(|v| v != "0")
