@@ -8,16 +8,16 @@ commercial: true
 license_note: 'Qwen4-35B-A3B (Apache-2.0); Unsloth''s GGUF under the same terms.'
 title: Qwen4-35B-A3B UD-Q4_K_XL (one card, 1M context)
 summary: 'Qwen4-35B-A3B, a 35B mixture of experts (3B active; Gated DeltaNet and sparse QSA attention, 256 experts) in Unsloth''s UD-Q4_K_XL (36 GB with its engram table), on ONE card at its full 1,048,576-token context: the trunk (23 GB) in VRAM, the K / V rows of the long context in pinned host memory the kernels read in place. Thinking on or off, tool calls, text only.'
-about: 'Qwen''s Qwen4-35B-A3B (the `qwen4exp` architecture in its fused layout): 40 layers of 2,048, each the residual as four hyper-connected streams; three of every four layers Gated DeltaNet (a fixed-size state), the fourth QSA - gated attention (16 heads, 2 KV heads of 256) over the cells an indexer picks (the best 512 pools of 4 cells by pooled-key score, and the newest cells), so a token reads ~2 K cells whatever the context; 256 experts (8 a token) and a shared one in every layer; an engram block (n-gram hashed rows of a 160M-row table, 11.5 GB, read from the file) at layer 1. Unsloth''s UD-Q4_K_XL: attention, DeltaNet, hyper-connections and shared experts Q8_0, routed experts Q4_K / Q5_K with Q6_K / Q5_K down. Text only; the file''s MTP block is not used yet.'
+about: 'Qwen''s Qwen4-35B-A3B (the `qwen4exp` architecture in its fused layout): 40 layers of 2,048, each the residual as four hyper-connected streams; three of every four layers Gated DeltaNet (a fixed-size state), the fourth QSA - gated attention (16 heads, 2 KV heads of 256) over the cells an indexer picks (the best 512 pools of 4 cells by pooled-key score, and the newest cells), so a token reads ~2 K cells whatever the context; 256 experts (8 a token) and a shared one in every layer; an engram block (n-gram hashed rows of a 160M-row table, 11.5 GB, read from the file) at layer 1. Unsloth''s UD-Q4_K_XL: attention, DeltaNet, hyper-connections and shared experts Q8_0, routed experts Q4_K / Q5_K with Q6_K / Q5_K down. Text only. The file''s MTP block drafts a token a step past 2,048 tokens (exact: the same tokens as without; B65 1M session: tg 58 at 8K against 48 without).'
 gpus: '0|1'                     # one of the cards, the B70 preferred: the whole model on whichever has the room
-vram_gib: 29.8                  # measured (B65, a 1,048,576-cell session): 29.1 GiB used (2.83 of 31.9 free: the silo's two-tier cache keeps the first 238K cells' K / V in VRAM), + the 32K session's K / V 0.7; NS_Q4_KV_TIERS=0: 24.5 + 0.7
-ram_gib: 22                     # measured: MemAvailable fell 20.5 GiB with the 1M session (its K / V 20 GiB pinned host, half) + the process 0.7 GiB
+vram_gib: 29.8                  # measured (B65, a 1,048,576-cell session, round 3 with MTP): 29.1 GiB used (2.82 of 31.9 free: the silo's two-tier cache keeps the first 184K cells' K / V in VRAM - 238K without MTP's 0.6 GiB), + the 32K session's K / V 0.7; NS_Q4_KV_TIERS=0: 25.1 + 0.8
+ram_gib: 24                     # measured: MemAvailable fell ~22.5 GiB with the 1M session (its K / V 22 GiB with MTP's cache, pinned host, half; 20 without) + the process 0.7 GiB
 ram_cache_gib: 11.5             # the engram table, read from the file through the page cache (reclaimable)
 streams: true                   # the engram rows are read from the file as decode needs them
-ctx: '1048576,32768'          # two sessions (--parallel 2): ONE of the full context (its K / V 20 GiB pinned host), one of 32K (in VRAM); never 2 x 1M (40 GiB pinned)
+ctx: '1048576,32768'          # two sessions (--parallel 2): ONE of the full context (its K / V 22 GiB pinned host with the drafter's), one of 32K (in VRAM); never 2 x 1M (40 GiB pinned)
 tools: true
 tasks: true
-env: {}
+env: {NS_Q4_MTP: "1"}   # the MTP drafter (--opt-mtp): exact, +23% tg at 8-32K for 4% of pp, nothing at 200K (docs/ports/qwen4-35b-a3b.md round 3)
 silo:                   # its tuned kernels: kernels/llm/qwen4/silo (dist/silo/libnextsycl-qwen4.so)
   name: qwen4
   required: false       # its own kernels run it too (slower)

@@ -1042,6 +1042,7 @@ Qwen4-35B-A3B (`llm/qwen4`, its kernels `kernels/llm/qwen4`; docs/ports/qwen4-35
 | `NS_Q4_KV_TIERS` | 1 | A host-resident qwen4 cache keeps its first cells in VRAM where they fit (two tiers, read by the silo's attention); 0: all of it in pinned host memory | llm qwen4 (silo) |
 | `NS_Q4_KV_RESERVE_GIB` | 1.0 | VRAM the two-tier cache leaves beside the spare (for another session, e.g. the server's 32K one) | llm qwen4 (silo) |
 | `NS_Q4_GMOE` | 1 | A qwen4 prompt pass's routed experts grouped by expert and run as the silo's XMX tiles (one launch a projection, the weights decoded in local memory); 0: an expansion to half + a half GEMM an expert (256 a layer) | llm qwen4 (silo) |
+| `NS_Q4_SILO_ROUTE` | 1 | The qwen4 router (softmax top 8 of 256) as the silo's kernel, a sub-group a row (the same ids and weights bit for bit); 0: the engine's, one work-item a row (~0.25 ms a decode layer) | llm qwen4 (silo) |
 | `NS_Q4_XATTN` | 1 | A qwen4 prompt pass's QSA attention on XMX (the silo's: the 8 query heads of a key head as the DPAS rows, Q and P as hi + lo halves); 0: the vector kernel | llm qwen4 (silo) |
 | `NS_Q4_XATTN_CH` | 32 | Cells a chunk of the qwen4 silo's XMX prompt attention (16, 32 or 64) | llm qwen4 (silo) |
 | `NS_Q4_GRAPHS` | 1 | qwen4 decode passes past 2,048 tokens (no drafts, no profile) recorded once as SYCL graphs a session and 4,096 positions, replayed (positions read from the card: the eager pass's numbers bit for bit); 0: kernel by kernel (--opt-graphs) | llm qwen4 (silo) |

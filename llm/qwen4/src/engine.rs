@@ -543,6 +543,8 @@ pub struct Qwen4<'g> {
     silo_experts: bool,
     /// the prompt passes' experts grouped by expert on XMX (the silo's; NS_Q4_GMOE=0: the per-expert expansion + half GEMM)
     gmoe: bool,
+    /// the silo's router, a sub-group a row (NS_Q4_SILO_ROUTE=0: the engine's, a work-item a row; the same numbers)
+    silo_route: bool,
     /// the prompt passes' QSA attention on XMX (the silo's; NS_Q4_XATTN=0: the vector kernel)
     xattn: bool,
     /// a host-resident cache's first cells in VRAM (two tiers; needs the silo's attention; NS_Q4_KV_TIERS=0 off)
@@ -720,6 +722,7 @@ impl<'g> Qwen4<'g> {
             split_part,
             silo_experts,
             gmoe,
+            silo_route: env_str("NS_Q4_SILO_ROUTE").is_none_or(|v| v != "0"),
             xattn,
             graphs,
             mtp,
@@ -1392,7 +1395,7 @@ impl<'g> Qwen4<'g> {
         tap(&format!("ffn_moe_logits-{l}"), &logits)?;
         // SAFETY: logits t * E floats, ids / wts t * K.
         // (the silo's router: a sub-group a row, the engine's numbers; the engine's kernel is one work-item a row)
-        let route = self.k.silo.as_ref().and_then(|x| x.route).filter(|_| ne % 32 == 0 && ne <= 256).unwrap_or(self.k.route);
+        let route = self.k.silo.as_ref().and_then(|x| x.route).filter(|_| ne % 32 == 0 && ne <= 256 && self.silo_route).unwrap_or(self.k.route);
         ffi::check(unsafe { route(raw, logits.fp(), ids.ptr().cast::<i32>(), wts.fp(), t as i64, ne as i64, nu as i64) }, "route")?;
         // the routed experts' sum into `out`
         // SAFETY: plain size query.
@@ -1766,14 +1769,15 @@ impl<'g> Qwen4<'g> {
             let mk = ar.mark();
             let tm = p0 + t - q0;
             let hin = ar.f32(tm * hb / 4)?;
-            for i in 0..tm {
-                let q = q0 + i;
-                if q == p0 {
-                    let m = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?;
-                    hin.copy_within(i * hb, &m.h, 0, hb)?;
-                } else {
-                    hin.copy_within(i * hb, r, (q - 1 - p0) * hb, hb)?;
+            // (two copies at most: a copy a row was ~1 ms each, 2 s on a 2,048-row pass)
+            if q0 == p0 {
+                let m = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?;
+                hin.copy_within(0, &m.h, 0, hb)?;
+                if tm > 1 {
+                    hin.copy_within(hb, r, 0, (tm - 1) * hb)?;
                 }
+            } else {
+                hin.copy_within(0, r, (q0 - 1 - p0) * hb, tm * hb)?;
             }
             self.mtp_rows(s, &tokens[q0 - p0..], &hin, q0, false)?;
             ar.rewind(mk);

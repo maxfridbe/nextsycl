@@ -268,7 +268,7 @@ are read from the host tier, not measured here), 810,140 in pinned host memory (
 7.38: the tier takes what is left beside the 1.9 GiB spare and the 1 GiB reserve; the server's 32K second session fits in
 the reserve, leaving ~2.1 GiB); MemAvailable 40.3 GiB (was 35.4). The B70 was not measured in this round.
 
-**What is left (measured, not done):**
+**What was left after phase 2 (all four done in round 3, below):**
 
 - The prompt's QSA attention is still the engine's scalar float32 scheme (a work-group a row and key head, ~60% of a
   prompt pass): an XMX kernel over the selected cells (rows of a chunk share most of their pools) is the next prompt win.
@@ -279,3 +279,78 @@ the reserve, leaving ~2.1 GiB); MemAvailable 40.3 GiB (was 35.4). The B70 was no
   refuses a rollback inside a pass today). Not started.
 - Q6_K / grouped prompt MoE with per-expert pointers: the prompt's experts still loop over the 256 experts with a
   dequantize + half GEMM each (18% of a prompt pass); the decode side is done (above).
+
+## Round 3: prompt kernels on XMX, the router, graphs, the MTP drafter (2026-12-04)
+
+Build copy `/var/mnt/4TBSSD/nscopy-q4r3` (round 3's own; the phase-2 copy was busy with the coordinator's B70 run), work
+dir `q4moe-work` (`r3test.sh`: greedy ids per switch set; `chk3.sh`: `llm check`; `prof3.sh`: profiles; `speed3.sh` /
+`speedall.sh`: the 1M-session rows). Every change is in the silo (`kernels/llm/qwen4/silo`) or the engine, each behind its
+switch.
+
+| change | file | switch | what | numerics |
+|---|---|---|---|---|
+| prompt attention on XMX | `xattn.cpp` | `NS_Q4_XATTN` (`NS_Q4_XATTN_CH` 16/32/64) | the QSA attention of prompt rows (> 8) on joint_matrix: a work-group a (row, key head), its 8 query heads the DPAS rows, the row's selected cells streamed through local memory 32 at a time (K and V packed as XMX's B operand, from either tier), Q and P as hi + lo halves (so the scores and the weighted sum are the float ones to rounding), the online softmax between; after the qwen35 silo's flash attention | changes the sums' order (the attention taps equal F32 to ~1e-4 as before: `Qcur`/`attn_gated`/`attn_output` cosines 1.000000) |
+| grouped prompt experts | `pmoe.cpp` | `NS_Q4_GMOE` | a prompt pass's (token, expert) rows sorted by expert into tiles of 64, one launch a projection (gate, up, down) over every tile: a work-group a (tile, 64 output columns) decodes its rows' Q4_K / Q5_K / Q6_K blocks into local memory a step of 128 inputs and multiplies on XMX (the Nemotron silo's `moe_gemm`, its decoders replaced; a weight is exactly `ns_dequant_f16`'s value), the down rows written back to (token, rank) order and summed by `moe_combine` | half activations for every expert (the per-expert path ran experts of <= 8 rows through Q8_1 `mmvq`): more accurate, another sum order |
+| the router | `gdec.cpp` `ns_q4s_route` | `NS_Q4_SILO_ROUTE` | the softmax top 8 of 256 a sub-group a row; the engine's kernel ran a row in ONE work-item (8 serial scans of 256 logits: ~0.25 ms a decode layer, ~10 ms of a 31 ms step - found by the profile, not in the plan) | bit for bit the engine's (same picks, ties to the lower index, weights summed in pick order) |
+| decode graphs | `gdec.cpp`, `attn.cpp` `_pos` kernels; engine `pass_graphed` | `NS_Q4_GRAPHS` (`--opt-graphs`) | a decode pass past 2,048 tokens recorded once as a SYCL graph a (session, 4,096 positions) and replayed: the cache store (tier chosen on the card), the indexer's pool / ring / scores and the split attention read the position from device memory (silo copies of the by-value kernels), the rotary is qwen35's `_pos` kernel with every section at the row's position (the plain rotary's numbers), the scores cover the pools rounded up to 1,024 (past the row's: -inf, so the top-k - ascending positions - is the same); the embedding and engram rows are gathered on the host and copied into fixed buffers before the replay (no device gather needed) | bit for bit the eager pass |
+| the MTP drafter | engine (`mtp_rows`, `mtp_follow`, `mtp_draft`, `mtp_rollback`), `gdec.cpp` `ns_q4s_cat_streams`, `moe.cpp` (a row's experts on its own column) | `NS_Q4_MTP` (`--opt-mtp`; default off) | blk.40 loaded (a QSA layer + MoE with its hyper-connections, `nextn.eh_proj` / `enorm` / `hnorm` / its head mixer; llama.cpp's `graph_mtp`); its cache is an 11th QSA cache of the session, filled after every main pass with rows (token q, the main streams at q - 1); a step past 2,048 tokens drafts one token (greedy), runs [x, draft] as one verify pass with the DeltaNet states and convolution histories snapshotted after the first row (`ns_kda_scan` / `ns_conv_silu`'s snap) and the engram history's shifted-out row kept; the model's own token (sampled as without drafts) keeps the draft's row when equal, else the pass rolls back to its first row | none: a verify row equals a one-row pass bit for bit (Q8_1 `mmvq` columns are independent; the silo's decode experts now take up to 8 rows, each row's experts on its column; the split attention, F32 products a row at a time, the scan's rows); drafting waits for 512 complete pools (2,048 tokens) so a verify row's top-k size is the one-row pass's |
+| host uploads | engine | - | the embedding / engram / expert-list uploads inside a pass by `write_async` (the engram write at layer 1 synced mid-pass) | none |
+
+**Correctness (B65, greedy ids, 32 generated, `r3test.sh`).**
+
+| run | long prompt (3,638) | short (35) |
+|---|---|---|
+| round 3 defaults (XMX attention + grouped experts + silo router + graphs) | **32 of 32 = the exact path's** (`NS_Q4_EXACT=1`, = llama.cpp on the F32-expanded file); its first token is F32's 8160 "Here" where phase 2 (and llama.cpp Q4) took 6458 "•" at a 0.018 logit gap | the answer (8 tokens to `<|im_end|>`) equal; after the end-of-turn the ignored-EOS tail differs (noise) |
+| switches off (`NS_Q4_GMOE=0 NS_Q4_XATTN=0 NS_Q4_GRAPHS=0`), silo router on | **identical to phase 2's ids** (the router and the async uploads change nothing) | identical to phase 2 |
+| graphs off | identical to the defaults | identical |
+| `NS_Q4_MTP=1` | **identical to the defaults** (15 of 16 drafts accepted on this text) | identical (no drafts below 2,048 tokens) |
+| one of XMX attention / grouped experts alone | each flips near-tied tokens on its own (XMX alone: phase 2's first 12 tokens; grouped alone: F32's first 3); together they follow F32 | - |
+
+`llm check` (`chk3.sh`): short prompt against F32 - logits cosine 0.9926 (phase-2 paths 0.9906), the decode line
+0.9807 (0.9697); the grouped experts alone 0.99931 (the per-expert path's few-row Q8_1 activations were its main error),
+XMX attention chunk 64 0.99998, chunk 32 0.9926 - the attention taps equal F32 to 1e-4 in every variant (`chk4.sh`), the
+logits' spread is routing ties multiplied (phase 2's analysis). Long prompt against llama.cpp Q4 (one 3,638-row pass):
+l_last-38 0.9769 (phase-2 paths 0.9775), logits 0.9701 (0.9697) - unchanged within the reference's own noise. (The long
+F32 dump was not on the box any more.) The `old` / `nographs` / `mtp` id equalities are the exactness claims of the router,
+the graphs and the drafter.
+
+**Profile (B65, 8K prompt, 128 tokens; `prof3.sh`).** A prompt pass's QSA went 13.6 s -> 3.1 s (synced parts, 4 chunks +
+the decode share); its routed experts 1.82 -> 1.44 s for 4 chunks (the XMX tiles: gather 0.56 ms, gate 2.2, up 2.5, down 3.6
+ms a layer at 1,590 rows; the tile loop over all the columns in one work-group was 25% slower). Decode: host queueing 10.2 ms
+of a 33 ms step before the router fix, 4.4 of 21 ms after - GPU-bound, not launch-bound, which is why the graphs pay only
+3-6% (31.8 vs 29.9 tg before the router fix, 49.6 vs 46.9 after). The router's one-work-item rows were the largest decode
+cost; replacing oneMKL's one-row F32 GEMM (router, indexer, engram) by a silo GEMV was tried first and gained nothing (33.3
+vs 33.4 tg) while changing the router's sums: dropped.
+
+**Speed at the full context, before / after (B65, GPU 1, 1,048,576-cell session, 128 generated, `speed3.sh`; before =
+phase 2's table above; pp = prompt tokens/s, tg = generation tokens/s):**
+
+| prompt | pp before | pp after | tg before | tg after | with `NS_Q4_MTP=1`: pp | tg | drafts accepted |
+|---|---|---|---|---|---|---|---|
+| 1,949 | 710.2 | 1143.4 (1.61x) | 32.32 | 45.46 (1.41x) | 1347.1 | 46.08 | 10 of 15 (drafts start at 2,048) |
+| 7,929 | 489.0 | 1310.3 (2.68x) | 32.26 | 47.54 (1.47x) | 1262.6 | 58.70 (1.82x) | 57 of 70 |
+| 32,091 | 435.4 | 1150.3 (2.64x) | 31.20 | 48.14 (1.54x) | 1108.2 | 57.59 (1.85x) | 58 of 69 |
+| 203,867 | 318.8 (639.5 s) | 601.1 (339.2 s, 1.89x) | 25.84 | 42.28 (1.64x) | 548.7 (371.6 s) | 42.90 | 57 of 70 |
+
+VRAM free after each row 2.82 GiB (the tier absorbs what is left); MemAvailable 38-40 GiB (34-38 with MTP: its cache is a
+tenth more K / V, 22 GiB at 1M; the VRAM tier 184,216 cells with MTP's 0.6 GiB of weights, 238,380 without). With MTP the
+prompt pays its drafter layer (4% at 8-32K, 9% at 200K: one more QSA layer over the long context) and the 200K row gains
+nothing at decode: a verify pass's indexer scores and top-k scale with its rows and with the context, and dominate there.
+A first MTP build copied the drafter's input streams a row at a time (2,048 copies a prompt pass: 2K pp 470); two copies now.
+
+The B70 (GPU 0) rows: see below.
+
+**What is left after round 3 (measured, not done):**
+
+- Decode is GPU-bound at ~21 ms a step (B65, 8K) against ~6 ms of weight reads: by part (synced) QSA ~5.7 ms (10 layers:
+  the naive indexer score kernel - a work-item a (row, pool) looping 128 x 4 - and the 1,024-item radix top-k a row grow
+  with the context: tg 48 at 32K, 42 at 200K), DeltaNet ~4.7, the routed experts ~3.8, the hyper-connection mixes ~3.2
+  (80 a token), the shared expert ~1.6. Fusing the small kernels (mixes, norms, gates) and an XMX / sub-group indexer score
+  are the next decode wins; graphs only remove host queueing (3-6%).
+- The prompt's indexer scores (`ns_q4_idx_score`, the same naive kernel at 2,048 rows) and top-k are what is left of the
+  long-context prompt cost (pp 1,150 at 32K, 601 at 200K against 1,310 at 8K).
+- The grouped prompt experts run at ~10 TFLOPS (their per-tile weight decoding and the A tiles read from memory); expanding
+  each expert once into a shared half buffer and one grouped half GEMM over it may beat them.
+- MTP: verify passes run eager (no graph: a two-row graph would need the snapshot buffers in the recording - they are fixed
+  a session, so it is possible), one draft a step; at 200K a verify pass's indexer work cancels the gain.
+- The B70 rows (GPU 0 held production speech work for the whole round; the run is queued under the per-card lock).
