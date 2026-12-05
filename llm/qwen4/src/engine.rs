@@ -10,7 +10,8 @@
 //! in VRAM when the conversation's cache fits beside the weights, else in pinned host memory the kernels read in place
 //! (QSA reads ~2 K cells a token, ~2 MB a layer). The pooled keys (64 bytes a cell a layer) are always on the card.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use nextsycl_core::{Arena, DevBuf, Gpu, HostBuf, Result};
@@ -226,6 +227,78 @@ fn load_experts(f: &Gguf, gpu: &Arc<Gpu>, name: &str, n_expert: usize, bytes: &m
     Ok(Experts { buf, ty: t.ty, cols, stride })
 }
 
+/// Layer `l`'s weights (a QSA layer when `qsa`, else DeltaNet)
+fn load_layer(f: &Gguf, gpu: &Arc<Gpu>, g: &Geometry, l: usize, qsa: bool, bytes: &mut u64) -> Result<Layer> {
+    let n = g.n_embd;
+        let p = |s: &str| format!("blk.{l}.{s}");
+        let hc = |part: &str, bytes: &mut u64| -> Result<Hc> {
+            Ok(Hc {
+                down_inject: load_mat(f, gpu, &p(&format!("hc_{part}_down_inject.weight")), bytes)?,
+                up: load_mat(f, gpu, &p(&format!("hc_{part}_up.weight")), bytes)?,
+                norm: load_f32(f, gpu, &p(&format!("hc_{part}_norm.weight")), g.hc * n, bytes)?,
+                inject: true,
+            })
+        };
+        let hc_attn = hc("attn", bytes)?;
+        let hc_ffn = hc("ffn", bytes)?;
+        let mix = if !qsa {
+            let qkvz = load_split(f, gpu, &p("attn_qkv_gate.weight"), &[g.conv_dim(), g.inner()], bytes)?;
+            let mut qz = qkvz.into_iter();
+            let (qkv, z) = (qz.next().unwrap(), qz.next().unwrap());
+            let ba = load_split(f, gpu, &p("ssm_beta_alpha.weight"), &[g.gdn_v, g.gdn_v], bytes)?;
+            let mut ba = ba.into_iter();
+            let (beta, alpha) = (ba.next().unwrap(), ba.next().unwrap());
+            Mixer::Gdn(Box::new(Gdn {
+                qkv,
+                z,
+                beta,
+                alpha,
+                conv: load_f32(f, gpu, &p("ssm_conv1d.weight"), g.conv_dim() * g.gdn_conv, bytes)?,
+                a: load_f32(f, gpu, &p("ssm_a"), g.gdn_v, bytes)?,
+                dt: load_f32(f, gpu, &p("ssm_dt.bias"), g.gdn_v, bytes)?,
+                norm: load_f32(f, gpu, &p("ssm_norm.weight"), g.gdn_d, bytes)?,
+                out: load_mat(f, gpu, &p("ssm_out.weight"), bytes)?,
+            }))
+        } else {
+            Mixer::Qsa(Box::new(Qsa {
+                q: load_mat(f, gpu, &p("attn_q.weight"), bytes)?,
+                k: load_mat(f, gpu, &p("attn_k.weight"), bytes)?,
+                v: load_mat(f, gpu, &p("attn_v.weight"), bytes)?,
+                o: load_mat(f, gpu, &p("attn_output.weight"), bytes)?,
+                qn: load_f32(f, gpu, &p("attn_q_norm.weight"), g.head_dim, bytes)?,
+                kn: load_f32(f, gpu, &p("attn_k_norm.weight"), g.head_dim, bytes)?,
+                iq: load_f32(f, gpu, &p("indexer.q_proj.weight"), g.idx_heads * g.idx_dim * n, bytes)?,
+                ik: load_f32(f, gpu, &p("indexer.k_proj.weight"), g.idx_dim * n, bytes)?,
+                iqn: load_f32(f, gpu, &p("indexer.q_norm.weight"), g.idx_dim, bytes)?,
+                ikn: load_f32(f, gpu, &p("indexer.k_norm.weight"), g.idx_dim, bytes)?,
+            }))
+        };
+        let moe = Moe {
+            router: load_mat(f, gpu, &p("ffn_gate_inp.weight"), bytes)?,
+            sh_gate_inp: load_f32(f, gpu, &p("ffn_gate_inp_shexp.weight"), n, bytes)?,
+            gate: load_experts(f, gpu, &p("ffn_gate_exps.weight"), g.n_expert, bytes)?,
+            up: load_experts(f, gpu, &p("ffn_up_exps.weight"), g.n_expert, bytes)?,
+            down: load_experts(f, gpu, &p("ffn_down_exps.weight"), g.n_expert, bytes)?,
+            sh_gate: load_mat(f, gpu, &p("ffn_gate_shexp.weight"), bytes)?,
+            sh_up: load_mat(f, gpu, &p("ffn_up_shexp.weight"), bytes)?,
+            sh_down: load_mat(f, gpu, &p("ffn_down_shexp.weight"), bytes)?,
+        };
+        let ple = if l == g.ple_layer {
+            let heads = g.ple_heads() * g.ple_dim;
+            Some(PleW {
+                key: load_f32(f, gpu, &p("ple_key.weight"), g.hc * n * heads, bytes)?,
+                value: load_f32(f, gpu, &p("ple_value.weight"), n * heads, bytes)?,
+                nk: load_f32(f, gpu, &p("ple_norm_key.weight"), g.hc * n, bytes)?,
+                nq: load_f32(f, gpu, &p("ple_norm_query.weight"), g.hc * n, bytes)?,
+                nc: load_f32(f, gpu, &p("ple_norm_conv.weight"), g.hc * n, bytes)?,
+                conv: load_f32(f, gpu, &p("ple_conv1d.weight"), g.hc * n * g.ple_conv, bytes)?,
+            })
+        } else {
+            None
+        };
+    Ok(Layer { hc_attn, hc_ffn, mix, moe, ple })
+}
+
 // ---- conversations
 
 /// One QSA layer's cache: K and V [kv head][cell][256] half, and the pooled keys [pool][128] half. In one tier (k / v the
@@ -261,6 +334,8 @@ struct GdnState {
 
 /// A conversation
 pub struct Session {
+    /// the engine's number for it (a decode graph records its buffers: the graphs are a session's own)
+    id: u64,
     pub pos: usize,
     pub max_ctx: usize,
     cap: usize,
@@ -272,6 +347,23 @@ pub struct Session {
     last_rows: usize,
     dev_bytes: usize,
     committed: Arc<AtomicUsize>,
+    /// the MTP drafter's state (NS_Q4_MTP; its cache is the last of `qsa`)
+    mtp: Option<MtpState>,
+}
+
+/// A session's MTP state: the main model's last streams (the drafter's next h), the streams of a few-row pass's rows (a
+/// verify pass rolled back takes its first), the drafter's cache filled below `pos`, the DeltaNet states after a verify
+/// pass's first row and the engram history's row it shifts out
+struct MtpState {
+    h: DevBuf,
+    hrows: DevBuf,
+    pos: usize,
+    snaps: Vec<(DevBuf, DevBuf)>,
+    ple_back: DevBuf,
+    /// the next pass is a verify pass (two rows: keep the snapshots)
+    verify: bool,
+    /// the last verify pass: its first position and the tokens before it
+    before: Option<(usize, [i32; 2])>,
 }
 
 impl Drop for Session {
@@ -359,6 +451,55 @@ impl Decoder {
     }
 }
 
+// ---- the MTP drafter (blk.40.nextn)
+
+/// The MTP block: a QSA layer and MoE with its hyper-connections, fed [enorm(e) ; hnorm(h)_s] -> eh_proj a stream, its own
+/// head mixer before the shared output matrix (llama.cpp's qwen4exp graph_mtp)
+struct Mtp {
+    layer: Layer,
+    eh: Mat,
+    enorm: DevBuf,
+    hnorm: DevBuf,
+    head: Hc,
+}
+
+// ---- decode passes as graphs
+
+/// A recorded SYCL graph (ns_q35_graph_*), freed with it
+struct GraphH(*mut std::ffi::c_void, &'static ffi::Api);
+// SAFETY: a handle used under the engine's `work` lock only.
+unsafe impl Send for GraphH {}
+impl Drop for GraphH {
+    fn drop(&mut self) {
+        // SAFETY: made by ns_q35_graph_begin, freed once here.
+        unsafe { (self.1.graph_free)(self.0) };
+    }
+}
+
+/// The fixed buffers a graphed decode pass reads and writes (its recording holds their addresses): the token's embedding
+/// row, its engram rows, the first position (int64, and int32 x 3 for the rotary), the logits
+struct GraphIo {
+    emb: DevBuf,
+    ple: DevBuf,
+    pos: DevBuf,
+    pos3: DevBuf,
+    logits: DevBuf,
+}
+
+/// What a recorded pass's position-taking kernels read instead: the position on the card, the indexer's pools rounded up
+#[derive(Clone, Copy)]
+struct GPass {
+    pos: *const i64,
+    pos3: *const i32,
+    pools: usize,
+}
+
+/// pools a graph's indexer scores cover: the pass's pools rounded up to this (4,096 positions), so one recording serves
+/// 4,096 positions before the next is made
+const GRAPH_POOLS: usize = 1024;
+/// recordings kept (a few sessions' current ones)
+const GRAPHS_KEPT: usize = 6;
+
 // ---- the engine
 
 pub struct Qwen4<'g> {
@@ -392,13 +533,34 @@ pub struct Qwen4<'g> {
     idx_round: bool,
     /// NS_Q4_PROFILE=1: each part of a pass timed with a sync around it (slower; the totals in the report lines), by [`PARTS`]
     profile: Option<Mutex<[(f64, u64); PARTS.len()]>>,
+    /// NS_Q4_PROFILE=host: no syncs; each decode pass's host time to queue its work (before the logits' read) and its whole
+    /// time - a launch-bound pass queues for about as long as it runs
+    host_prof: Option<Mutex<(f64, f64, u64)>>,
     /// the silo's split attention for passes of at most 8 rows: the cells of a part (NS_Q4_SATTN_PART, default 64; 0 = the
     /// plain kernel), when the silo has it
     split_part: usize,
     /// the silo's decode experts (the router's ids stay on the card: no read-back a layer; NS_Q4_SILO_EXPERTS=0 off)
     silo_experts: bool,
+    /// the prompt passes' experts grouped by expert on XMX (the silo's; NS_Q4_GMOE=0: the per-expert expansion + half GEMM)
+    gmoe: bool,
+    /// the prompt passes' QSA attention on XMX (the silo's; NS_Q4_XATTN=0: the vector kernel)
+    xattn: bool,
     /// a host-resident cache's first cells in VRAM (two tiers; needs the silo's attention; NS_Q4_KV_TIERS=0 off)
     tiers: bool,
+    /// decode passes recorded as SYCL graphs and replayed (NS_Q4_GRAPHS=0 off; needs the silo's position-free kernels)
+    graphs: bool,
+    /// the MTP drafter (NS_Q4_MTP=1 at load): drafts a token, a two-row verify pass keeps it when the model agrees
+    mtp: Option<Mtp>,
+    /// (drafts made, accepted)
+    mtp_count: Mutex<(u64, u64)>,
+    graph_io: Option<GraphIo>,
+    graph_map: Mutex<HashMap<(u64, usize), (GraphH, u64)>>,
+    /// a recording failed here: graphs off for the process
+    graphs_off: AtomicBool,
+    graph_tick: AtomicU64,
+    /// (passes replayed, recorded)
+    graph_count: Mutex<(u64, u64)>,
+    next_session: AtomicU64,
     /// the last session's cells in VRAM / in pinned host memory (the report line)
     last_tiers: Mutex<(usize, usize)>,
 }
@@ -412,12 +574,14 @@ fn arena_bytes(chunk: usize) -> usize {
 }
 
 /// The host bytes of the K / V rows of `cap` cells in all the QSA layers, and the VRAM the pooled keys and the fixed states take
-fn kv_bytes(g: &Geometry, cap: usize) -> usize {
-    g.n_qsa() * cap * g.n_head_kv * g.head_dim * 2 * 2
+fn kv_bytes(g: &Geometry, cap: usize, nc: usize) -> usize {
+    nc * cap * g.n_head_kv * g.head_dim * 2 * 2
 }
-fn fixed_bytes(g: &Geometry, cap: usize) -> usize {
-    let gdn = (g.n_layer - g.n_qsa()) * (g.gdn_v * g.gdn_d * g.gdn_d * 4 + (g.gdn_conv - 1) * g.conv_dim() * 4);
-    let pooled = g.n_qsa() * ((cap / g.kpool + 2) * g.idx_dim * 2 + g.kpool * g.idx_dim * 4);
+fn fixed_bytes(g: &Geometry, cap: usize, nc: usize) -> usize {
+    // (nc past the QSA layers: the MTP block's cache, and the DeltaNet snapshots its verify passes keep)
+    let per_gdn = g.gdn_v * g.gdn_d * g.gdn_d * 4 + (g.gdn_conv - 1) * g.conv_dim() * 4;
+    let gdn = (g.n_layer - g.n_qsa()) * per_gdn * if nc > g.n_qsa() { 2 } else { 1 };
+    let pooled = nc * ((cap / g.kpool + 2) * g.idx_dim * 2 + g.kpool * g.idx_dim * 4);
     gdn + pooled + (g.ple_conv - 1) * g.ple_ngram * g.hc * g.n_embd * 4
 }
 
@@ -439,7 +603,7 @@ impl<'g> Qwen4<'g> {
         // the weights that go to the card: everything but the engram table and the token embedding (read from the file)
         let weights: u64 = f.tensors.iter().filter(|t| !t.name.starts_with("per_layer_token_embd") && !t.name.starts_with("token_embd") && !t.name.contains("blk.40.")).map(|t| t.bytes).sum();
         let arena_n = arena_bytes(chunk);
-        let need = weights as usize + arena_n + fixed_bytes(&g, ctx_wanted) + spare;
+        let need = weights as usize + arena_n + fixed_bytes(&g, ctx_wanted, g.n_qsa()) + spare;
         if need > total as usize || free.is_some_and(|x| need > x as usize) {
             return Err(nextsycl_core::Error::no_room(format!("qwen4: the weights ({:.2} GiB), the arena ({:.2} GiB) and the {:.1} GiB spare need {:.2} GiB; the card has {:.2} GiB{}",
                 gib(weights as usize), gib(arena_n), gib(spare), gib(need), gib(total as usize), free.map_or(String::new(), |x| format!(" ({:.2} free)", gib(x as usize))))));
@@ -448,73 +612,7 @@ impl<'g> Qwen4<'g> {
         let n = g.n_embd;
         let mut layers = Vec::with_capacity(g.n_layer);
         for l in 0..g.n_layer {
-            let p = |s: &str| format!("blk.{l}.{s}");
-            let hc = |part: &str, bytes: &mut u64| -> Result<Hc> {
-                Ok(Hc {
-                    down_inject: load_mat(f, &gpu, &p(&format!("hc_{part}_down_inject.weight")), bytes)?,
-                    up: load_mat(f, &gpu, &p(&format!("hc_{part}_up.weight")), bytes)?,
-                    norm: load_f32(f, &gpu, &p(&format!("hc_{part}_norm.weight")), g.hc * n, bytes)?,
-                    inject: true,
-                })
-            };
-            let hc_attn = hc("attn", &mut bytes)?;
-            let hc_ffn = hc("ffn", &mut bytes)?;
-            let mix = if g.is_gdn(l) {
-                let qkvz = load_split(f, &gpu, &p("attn_qkv_gate.weight"), &[g.conv_dim(), g.inner()], &mut bytes)?;
-                let mut qz = qkvz.into_iter();
-                let (qkv, z) = (qz.next().unwrap(), qz.next().unwrap());
-                let ba = load_split(f, &gpu, &p("ssm_beta_alpha.weight"), &[g.gdn_v, g.gdn_v], &mut bytes)?;
-                let mut ba = ba.into_iter();
-                let (beta, alpha) = (ba.next().unwrap(), ba.next().unwrap());
-                Mixer::Gdn(Box::new(Gdn {
-                    qkv,
-                    z,
-                    beta,
-                    alpha,
-                    conv: load_f32(f, &gpu, &p("ssm_conv1d.weight"), g.conv_dim() * g.gdn_conv, &mut bytes)?,
-                    a: load_f32(f, &gpu, &p("ssm_a"), g.gdn_v, &mut bytes)?,
-                    dt: load_f32(f, &gpu, &p("ssm_dt.bias"), g.gdn_v, &mut bytes)?,
-                    norm: load_f32(f, &gpu, &p("ssm_norm.weight"), g.gdn_d, &mut bytes)?,
-                    out: load_mat(f, &gpu, &p("ssm_out.weight"), &mut bytes)?,
-                }))
-            } else {
-                Mixer::Qsa(Box::new(Qsa {
-                    q: load_mat(f, &gpu, &p("attn_q.weight"), &mut bytes)?,
-                    k: load_mat(f, &gpu, &p("attn_k.weight"), &mut bytes)?,
-                    v: load_mat(f, &gpu, &p("attn_v.weight"), &mut bytes)?,
-                    o: load_mat(f, &gpu, &p("attn_output.weight"), &mut bytes)?,
-                    qn: load_f32(f, &gpu, &p("attn_q_norm.weight"), g.head_dim, &mut bytes)?,
-                    kn: load_f32(f, &gpu, &p("attn_k_norm.weight"), g.head_dim, &mut bytes)?,
-                    iq: load_f32(f, &gpu, &p("indexer.q_proj.weight"), g.idx_heads * g.idx_dim * n, &mut bytes)?,
-                    ik: load_f32(f, &gpu, &p("indexer.k_proj.weight"), g.idx_dim * n, &mut bytes)?,
-                    iqn: load_f32(f, &gpu, &p("indexer.q_norm.weight"), g.idx_dim, &mut bytes)?,
-                    ikn: load_f32(f, &gpu, &p("indexer.k_norm.weight"), g.idx_dim, &mut bytes)?,
-                }))
-            };
-            let moe = Moe {
-                router: load_mat(f, &gpu, &p("ffn_gate_inp.weight"), &mut bytes)?,
-                sh_gate_inp: load_f32(f, &gpu, &p("ffn_gate_inp_shexp.weight"), n, &mut bytes)?,
-                gate: load_experts(f, &gpu, &p("ffn_gate_exps.weight"), g.n_expert, &mut bytes)?,
-                up: load_experts(f, &gpu, &p("ffn_up_exps.weight"), g.n_expert, &mut bytes)?,
-                down: load_experts(f, &gpu, &p("ffn_down_exps.weight"), g.n_expert, &mut bytes)?,
-                sh_gate: load_mat(f, &gpu, &p("ffn_gate_shexp.weight"), &mut bytes)?,
-                sh_up: load_mat(f, &gpu, &p("ffn_up_shexp.weight"), &mut bytes)?,
-                sh_down: load_mat(f, &gpu, &p("ffn_down_shexp.weight"), &mut bytes)?,
-            };
-            let ple = if l == g.ple_layer {
-                let heads = g.ple_heads() * g.ple_dim;
-                Some(PleW {
-                    key: load_f32(f, &gpu, &p("ple_key.weight"), g.hc * n * heads, &mut bytes)?,
-                    value: load_f32(f, &gpu, &p("ple_value.weight"), n * heads, &mut bytes)?,
-                    nk: load_f32(f, &gpu, &p("ple_norm_key.weight"), g.hc * n, &mut bytes)?,
-                    nq: load_f32(f, &gpu, &p("ple_norm_query.weight"), g.hc * n, &mut bytes)?,
-                    nc: load_f32(f, &gpu, &p("ple_norm_conv.weight"), g.hc * n, &mut bytes)?,
-                    conv: load_f32(f, &gpu, &p("ple_conv1d.weight"), g.hc * n * g.ple_conv, &mut bytes)?,
-                })
-            } else {
-                None
-            };
-            layers.push(Layer { hc_attn, hc_ffn, mix, moe, ple });
+            layers.push(load_layer(f, &gpu, &g, l, !g.is_gdn(l), &mut bytes)?);
             if l % 8 == 7 {
                 log(format!("loaded {} layers, {:.1} GiB, {:.0} s", l + 1, gib(bytes as usize), t0.elapsed().as_secs_f64()));
             }
@@ -526,6 +624,28 @@ impl<'g> Qwen4<'g> {
             inject: false,
         };
         let output = load_mat(f, &gpu, "output.weight", &mut bytes)?;
+        let mtp = if env_str("NS_Q4_MTP").is_some_and(|v| v != "0") && f.tensor(&format!("blk.{}.nextn.eh_proj.weight", g.n_layer)).is_some() {
+            let l = g.n_layer;
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let layer = load_layer(f, &gpu, &g, l, true, &mut bytes)?;
+            Some(Mtp {
+                layer,
+                eh: load_mat(f, &gpu, &p("nextn.eh_proj.weight"), &mut bytes)?,
+                enorm: load_f32(f, &gpu, &p("nextn.enorm.weight"), n, &mut bytes)?,
+                hnorm: load_f32(f, &gpu, &p("nextn.hnorm.weight"), g.hc * n, &mut bytes)?,
+                head: Hc {
+                    down_inject: load_mat(f, &gpu, &p("nextn.hc_head_down.weight"), &mut bytes)?,
+                    up: load_mat(f, &gpu, &p("nextn.hc_head_up.weight"), &mut bytes)?,
+                    norm: load_f32(f, &gpu, &p("nextn.hc_head_norm.weight"), g.hc * n, &mut bytes)?,
+                    inject: false,
+                },
+            })
+        } else {
+            None
+        };
+        if mtp.is_some() {
+            log(format!("NS_Q4_MTP: the MTP block (blk.{}) drafts a token a step", g.n_layer));
+        }
         let embd = tensor(f, "token_embd.weight")?.clone();
         let embd_levels = ple::levels(embd.ty).ok_or_else(|| e(format!("token_embd.weight: {} rows; this engine reads IQ4_NL or Q4_0", embd.ty.name())))?;
         let table = ple::Table::open(&g, f)?;
@@ -544,7 +664,22 @@ impl<'g> Qwen4<'g> {
         // SAFETY: plain queries.
         let silo_experts = env_str("NS_Q4_SILO_EXPERTS").is_none_or(|v| v != "0")
             && k.silo.as_ref().is_some_and(|s| layers.iter().all(|l| [&l.moe.gate, &l.moe.up, &l.moe.down].iter().all(|x| unsafe { (s.experts_supported)(x.ty.code() as i32, x.cols as i64) } != 0)));
-        log(format!("silo: {}{}", if silo_experts { "decode experts on the card's ids; " } else { "" }, match (&k.silo, split_part) {
+        // SAFETY: plain queries.
+        let gmoe = env_str("NS_Q4_GMOE").is_none_or(|v| v != "0")
+            && k.silo.as_ref().and_then(|s| s.pmoe.as_ref()).is_some_and(|pm| {
+                layers.iter().all(|l| [(&l.moe.gate, g.ff_exp), (&l.moe.up, g.ff_exp), (&l.moe.down, n)].iter().all(|(x, rows)| unsafe { (pm.supported)(x.ty.code() as i32, x.cols as i64, *rows as i64) } != 0))
+            });
+        // SAFETY: plain query.
+        let xattn = env_str("NS_Q4_XATTN").is_none_or(|v| v != "0")
+            && k.silo.as_ref().and_then(|s| s.xattn).is_some_and(|(sup, _)| unsafe { sup(g.head_dim as i64, g.n_head as i64, g.n_head_kv as i64) } != 0);
+        let graphs = env_str("NS_Q4_GRAPHS").is_none_or(|v| v != "0") && silo_experts && mmvq_experts && split_part > 0 && k.silo.as_ref().is_some_and(|s| s.gdec.is_some());
+        let graph_io = if graphs {
+            let heads = g.ple_heads() * g.ple_dim;
+            Some(GraphIo { emb: DevBuf::new(&gpu, n * 4)?, ple: DevBuf::new(&gpu, heads * 4)?, pos: DevBuf::new(&gpu, 8)?, pos3: DevBuf::new(&gpu, 16)?, logits: DevBuf::new(&gpu, g.n_vocab * 4)? })
+        } else {
+            None
+        };
+        log(format!("silo: {}{}{}{}{}", if graphs { "decode passes as graphs; " } else { "" }, if xattn { "prompt attention on XMX; " } else { "" }, if gmoe { "prompt experts grouped (XMX); " } else { "" }, if silo_experts { "decode experts on the card's ids; " } else { "" }, match (&k.silo, split_part) {
             (None, _) => "none (the engine's own kernels)".to_string(),
             (Some(_), 0) => "loaded; split attention off".to_string(),
             (Some(_), p) => format!("loaded; decode attention split in parts of {p} cells"),
@@ -553,9 +688,10 @@ impl<'g> Qwen4<'g> {
             log("NS_Q4_EXACT: every product in float32 (the parity path; slow)".to_string());
         }
         log(format!("{:.2} GiB on the card in {:.1} s; prompt passes of {chunk} rows (arena {:.2} GiB); K / V rows: {kv_mode}; fast decode experts: {mmvq_experts}", gib(bytes as usize), load_seconds, gib(arena_n)));
-        let (dev_kv, host_kv) = (kv_bytes(&g, ctx_wanted), kv_bytes(&g, ctx_wanted));
+        let nc = g.n_qsa() + usize::from(mtp.is_some());
+        let (dev_kv, host_kv) = (kv_bytes(&g, ctx_wanted, nc), kv_bytes(&g, ctx_wanted, nc));
         log(format!("plan for {ctx_wanted} cells: K / V {:.2} GiB (VRAM or pinned host), pooled keys + states {:.2} GiB on the card; after the weights and the arena {:.2} GiB of the card are left, {:.1} GiB of it spare",
-                    gib(dev_kv.max(host_kv)), gib(fixed_bytes(&g, ctx_wanted)), gib((total as usize).saturating_sub(bytes as usize + arena_n)), gib(spare)));
+                    gib(dev_kv.max(host_kv)), gib(fixed_bytes(&g, ctx_wanted, nc)), gib((total as usize).saturating_sub(bytes as usize + arena_n)), gib(spare)));
         Ok(Qwen4 {
             f,
             g,
@@ -579,9 +715,21 @@ impl<'g> Qwen4<'g> {
             ctx_wanted,
             exact,
             idx_round,
-            profile: env_str("NS_Q4_PROFILE").filter(|v| v != "0").map(|_| Mutex::new([(0.0, 0); PARTS.len()])),
+            profile: env_str("NS_Q4_PROFILE").filter(|v| v != "0" && v != "host").map(|_| Mutex::new([(0.0, 0); PARTS.len()])),
+            host_prof: env_str("NS_Q4_PROFILE").filter(|v| v == "host").map(|_| Mutex::new((0.0, 0.0, 0))),
             split_part,
             silo_experts,
+            gmoe,
+            xattn,
+            graphs,
+            mtp,
+            mtp_count: Mutex::new((0, 0)),
+            graph_io,
+            graph_map: Mutex::new(HashMap::new()),
+            graphs_off: AtomicBool::new(false),
+            graph_tick: AtomicU64::new(0),
+            graph_count: Mutex::new((0, 0)),
+            next_session: AtomicU64::new(1),
             tiers: k.silo.is_some() && env_str("NS_Q4_KV_TIERS").is_none_or(|v| v != "0"),
             last_tiers: Mutex::new((0, 0)),
         })
@@ -640,6 +788,19 @@ impl<'g> Qwen4<'g> {
         vec![format!("[arena: {:.2} GiB, its most used {:.2} GiB, {} requests past it; committed {:.2} GiB of VRAM; planned for {} cells; the last session's K / V: {td} cells in VRAM, {th} in pinned host memory; VRAM free now {free} GiB; process RSS {:.1} GiB; host MemAvailable {:.1} GiB]",
                      gib(self.arena.len()), gib(self.arena.peak.load(Relaxed)), self.arena.spills.load(Relaxed), gib(self.committed.load(Relaxed)), self.ctx_wanted, gib(rss), gib(mem_available()))]
         .into_iter()
+        .chain(self.mtp.as_ref().map(|_| {
+            let (d, a) = *self.mtp_count.lock().unwrap();
+            format!("[mtp drafts: {a} of {d} accepted]")
+        }))
+        .chain(self.graphs.then(|| {
+            let (r, c) = *self.graph_count.lock().unwrap();
+            format!("[decode graphs: {r} passes replayed, {c} recorded{}]", if self.graphs_off.load(Relaxed) { " (off: a recording failed)" } else { "" })
+        }))
+        .chain(self.host_prof.as_ref().map(|h| {
+            let (q, w, n) = *h.lock().unwrap();
+            let n1 = n.max(1) as f64;
+            format!("[decode passes: {n}; host queueing {:.2} ms a pass, the pass {:.2} ms]", 1e3 * q / n1, 1e3 * w / n1)
+        }))
         .chain(self.profile.as_ref().map(|p| {
             let p = p.lock().unwrap();
             let total: f64 = p.iter().map(|x| x.0).sum();
@@ -654,8 +815,9 @@ impl<'g> Qwen4<'g> {
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
         let g = &self.g;
         let cap = max_ctx.max(16);
-        let kv = kv_bytes(g, cap);
-        let fixed = fixed_bytes(g, cap);
+        let nc = g.n_qsa() + usize::from(self.mtp.is_some());
+        let kv = kv_bytes(g, cap, nc);
+        let fixed = fixed_bytes(g, cap, nc);
         let (total, free) = self.gpu.memory()?;
         let committed = self.committed.load(Relaxed);
         let fits = |extra: usize| committed + extra + self.spare <= total as usize && free.is_none_or(|x| extra + self.spare <= x as usize);
@@ -670,7 +832,7 @@ impl<'g> Qwen4<'g> {
         };
         // a host-resident cache keeps its first cells in VRAM where they fit (the silo reads the two tiers): what the card
         // has beside the states, the spare and NS_Q4_KV_RESERVE_GIB (default 1: another session), whole pools, 4096 cells at least
-        let per_cell = kv_bytes(g, 1);
+        let per_cell = kv_bytes(g, 1, nc);
         // (NS_Q4_KV_DEV_CELLS=N: at most N cells in VRAM - a check of the two tiers on a short prompt, with NS_Q4_KV=host too)
         let most = env_f64("NS_Q4_KV_DEV_CELLS").map_or(usize::MAX, |v| v as usize);
         let ndev = if on_host && self.tiers && (self.kv_mode != "host" || most < usize::MAX) {
@@ -681,7 +843,7 @@ impl<'g> Qwen4<'g> {
         } else {
             0
         };
-        let host_kv = kv_bytes(g, cap - ndev);
+        let host_kv = kv_bytes(g, cap - ndev, nc);
         if on_host {
             let avail = mem_available();
             if host_kv + (8 << 30) > avail {
@@ -700,8 +862,8 @@ impl<'g> Qwen4<'g> {
         let mut qsa = Vec::new();
         let cell_bytes = g.n_head_kv * g.head_dim * 2;
         let per_kv = (cap - ndev) * cell_bytes;
-        for l in 0..g.n_layer {
-            if g.is_gdn(l) {
+        for l in 0..g.n_layer + usize::from(self.mtp.is_some()) {
+            if l < g.n_layer && g.is_gdn(l) {
                 gdn.push(GdnState { s: zeros(g.gdn_v * g.gdn_d * g.gdn_d * 4)?, conv: zeros((g.gdn_conv - 1) * g.conv_dim() * 4)? });
             } else {
                 let (host, k, v) = if on_host {
@@ -718,10 +880,20 @@ impl<'g> Qwen4<'g> {
         }
         let ple_hist = zeros((g.ple_conv - 1) * g.ple_ngram * g.hc * g.n_embd * 4)?;
         self.gpu.sync()?;
-        let dev_bytes = fixed + if on_host { kv_bytes(g, ndev) } else { kv };
+        let dev_bytes = fixed + if on_host { kv_bytes(g, ndev, nc) } else { kv };
         *self.last_tiers.lock().unwrap() = if on_host { (ndev, cap - ndev) } else { (cap, 0) };
         self.committed.fetch_add(dev_bytes, Relaxed);
-        Ok(Session { pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone() })
+        let id = self.next_session.fetch_add(1, Relaxed);
+        let mtp = match self.mtp {
+            Some(_) => {
+                let hb = g.hc * g.n_embd * 4;
+                let snaps = gdn.iter().map(|st| Ok((DevBuf::new(&self.gpu, st.s.len)?, DevBuf::new(&self.gpu, st.conv.len)?))).collect::<Result<Vec<_>>>()?;
+                Some(MtpState { h: zeros(hb)?, hrows: zeros(8 * hb)?, pos: 0, snaps, ple_back: DevBuf::new(&self.gpu, g.hc * g.n_embd * 4)?, verify: false, before: None })
+            }
+            None => None,
+        };
+        self.gpu.sync()?;
+        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -733,6 +905,12 @@ impl<'g> Qwen4<'g> {
             c.ring.fill(0)?;
         }
         s.ple_hist.fill(0)?;
+        if let Some(m) = s.mtp.as_mut() {
+            m.h.fill(0)?;
+            m.pos = 0;
+            m.verify = false;
+            m.before = None;
+        }
         self.gpu.sync()?;
         s.pos = 0;
         s.prev = [-1, -1];
@@ -776,6 +954,12 @@ impl<'g> Qwen4<'g> {
             d.ring.copy_within(0, &s.ring, 0, s.ring.len)?;
         }
         dst.ple_hist.copy_within(0, &src.ple_hist, 0, src.ple_hist.len)?;
+        if let (Some(d), Some(sm)) = (dst.mtp.as_mut(), src.mtp.as_ref()) {
+            d.h.copy_within(0, &sm.h, 0, sm.h.len)?;
+            d.pos = sm.pos;
+            d.verify = false;
+            d.before = None;
+        }
         self.gpu.sync()?;
         dst.pos = src.pos;
         dst.prev = src.prev;
@@ -926,22 +1110,30 @@ impl<'g> Qwen4<'g> {
 
     // ---- the engram block
 
-    fn ple_block(&self, s: &mut Session, l: usize, r: &DevBuf, t: usize, tokens: &[u32], tap: Tap) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn ple_block(&self, s: &mut Session, l: usize, r: &DevBuf, t: usize, tokens: &[u32], tap: Tap, pre: Option<&DevBuf>) -> Result<()> {
         let g = &self.g;
         let w = self.layers[l].ple.as_ref().ok_or_else(|| e("no engram weights"))?;
         let (n, hcn) = (g.n_embd, g.hc);
         let heads = g.ple_heads() * g.ple_dim;
-        let rows = self.table.rows(tokens, &mut s.prev);
-        let emb_host = self.table.gather(&rows)?;
         let ar = self.ar();
         let m = ar.mark();
-        let emb = ar.f32(t * heads)?;
-        // SAFETY: plain floats as bytes.
-        emb.write(0, unsafe { std::slice::from_raw_parts(emb_host.as_ptr().cast::<u8>(), emb_host.len() * 4) })?;
+        let own;
+        let emb = match pre {
+            Some(b) => b,
+            None => {
+                let rows = self.table.rows(tokens, &mut s.prev);
+                let emb_host = self.table.gather(&rows)?;
+                own = ar.f32(t * heads)?;
+                // SAFETY: plain floats as bytes.
+                own.write(0, unsafe { std::slice::from_raw_parts(emb_host.as_ptr().cast::<u8>(), emb_host.len() * 4) })?;
+                &own
+            }
+        };
         let key = ar.f32(t * hcn * n)?;
         let value = ar.f32(t * n)?;
-        self.matmul_f32(&w.key, hcn * n, heads, &emb, t, &key)?;
-        self.matmul_f32(&w.value, n, heads, &emb, t, &value)?;
+        self.matmul_f32(&w.key, hcn * n, heads, emb, t, &key)?;
+        self.matmul_f32(&w.value, n, heads, emb, t, &value)?;
         let gate = ar.f32(t * hcn)?;
         let gated = ar.f32(t * hcn * n)?;
         let normed = ar.f32(t * hcn * n)?;
@@ -954,6 +1146,10 @@ impl<'g> Qwen4<'g> {
             tap(&format!("ple_gate-{l}"), &gate)?;
             ffi::check((self.k.ple_gated)(rawp, value.fp(), gate.fp(), gated.fp(), t as i64, hcn as i64, n as i64), "ple_gated")?;
             ffi::check((self.k.hc_norm)(rawp, gated.fp(), w.nc.fp(), normed.fp(), t as i64, hcn as i64, n as i64, g.eps), "ple norm")?;
+            if let Some(m) = s.mtp.as_ref().filter(|m| m.verify && t == 2) {
+                // the history's row 1 (row 0 after one row): a rollback to the first row puts it back in front
+                m.ple_back.copy_within(0, &s.ple_hist, hcn * n * 4, hcn * n * 4)?;
+            }
             ffi::check((self.k.ple_conv)(rawp, normed.fp(), s.ple_hist.fp(), hist2.fp(), w.conv.fp(), conv.fp(), t as i64, (hcn * n) as i64, g.ple_conv as i64, g.ple_ngram as i64), "ple_conv")?;
             tap(&format!("ple_conv_out-{l}"), &conv)?;
             ffi::check((self.k.ple_add)(rawp, r.fp(), gated.fp(), conv.fp(), tn * n as i64), "ple_add")?;
@@ -965,7 +1161,8 @@ impl<'g> Qwen4<'g> {
     // ---- the mixers
 
     /// A DeltaNet layer on h [t, n]: its output [t, n]
-    fn gdn_layer(&self, a: &Gdn, st: &GdnState, l: usize, h: &DevBuf, t: usize, tap: Tap) -> Result<DevBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_layer(&self, a: &Gdn, st: &GdnState, snap: Option<&(DevBuf, DevBuf)>, l: usize, h: &DevBuf, t: usize, tap: Tap) -> Result<DevBuf> {
         let g = &self.g;
         let (hv, hk, d, cd, inner) = (g.gdn_v, g.gdn_k, g.gdn_d, g.conv_dim(), g.inner());
         let ar = self.ar();
@@ -990,14 +1187,16 @@ impl<'g> Qwen4<'g> {
         // SAFETY: the buffers as named in glm.h / q35.h / q4.h.
         unsafe {
             ffi::check((self.k.gdn_gates)(raw, alpha.fp(), beta.fp(), a.dt.fp(), a.a.fp(), eg.fp(), t as i64, hv as i64, d as i64), "gdn_gates")?;
-            ffi::check((self.k.conv_silu)(raw, qkv.fp(), st.conv.fp(), a.conv.fp(), co.fp(), t as i64, cd as i64, g.gdn_conv as i32, std::ptr::null_mut()), "conv_silu")?;
+            // (a verify pass of two rows: the states after its first row into `snap`)
+            let (ss, sc) = snap.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |x| (x.0.fp(), x.1.fp()));
+            ffi::check((self.k.conv_silu)(raw, qkv.fp(), st.conv.fp(), a.conv.fp(), co.fp(), t as i64, cd as i64, g.gdn_conv as i32, sc), "conv_silu")?;
             tap(&format!("conv_output_silu-{l}"), &co)?;
             ffi::check((self.k.expand)(raw, co.fp(), cd as i64, q.fp(), t as i64, hk as i64, hv as i64, d as i64), "expand q")?;
             ffi::check((self.k.expand)(raw, co.fp().add(qd), cd as i64, kk.fp(), t as i64, hk as i64, hv as i64, d as i64), "expand k")?;
             ffi::check((self.k.expand)(raw, co.fp().add(2 * qd), cd as i64, v.fp(), t as i64, hv as i64, hv as i64, d as i64), "expand v")?;
             ffi::check((self.k.l2_norm)(raw, q.fp(), (t * hv) as i64, d as i64, g.eps), "l2 q")?;
             ffi::check((self.k.l2_norm)(raw, kk.fp(), (t * hv) as i64, d as i64, g.eps), "l2 k")?;
-            ffi::check((self.k.kda_scan)(raw, q.fp(), kk.fp(), v.fp(), eg.fp(), beta.fp(), st.s.fp(), o.fp(), t as i64, hv as i64, d as i64, std::ptr::null_mut()), "delta rule")?;
+            ffi::check((self.k.kda_scan)(raw, q.fp(), kk.fp(), v.fp(), eg.fp(), beta.fp(), st.s.fp(), o.fp(), t as i64, hv as i64, d as i64, ss), "delta rule")?;
             ffi::check((self.k.gdn_out)(raw, o.fp(), z.fp(), inner as i64, a.norm.fp(), y.fp(), t as i64, hv as i64, d as i64, g.eps), "gated norm")?;
         }
         tap(&format!("attn_output-{l}"), &o)?;
@@ -1009,7 +1208,7 @@ impl<'g> Qwen4<'g> {
 
     /// A QSA layer on h [t, n] at positions p0..: its output [t, n]
     #[allow(clippy::too_many_arguments)]
-    fn qsa_layer(&self, a: &Qsa, c: &Cache, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap) -> Result<DevBuf> {
+    fn qsa_layer(&self, a: &Qsa, c: &Cache, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap, gp: Option<GPass>) -> Result<DevBuf> {
         let g = &self.g;
         let (hq, hkv, d, n) = (g.n_head, g.n_head_kv, g.head_dim, g.n_embd);
         let (id, ih) = (g.idx_dim, g.idx_heads);
@@ -1027,7 +1226,22 @@ impl<'g> Qwen4<'g> {
         let raw = self.raw();
         let (theta, n_rot, eps) = (g.rope_base, g.n_rot as i64, g.eps);
         // SAFETY: the buffers as named in q35.h: qf rows of H x 2D (q | gate per head), kr / vr rows of Hkv x D; the caches [Hkv][cap][D] half.
-        unsafe {
+        let gd = gp.and_then(|_| self.k.silo.as_ref().and_then(|x| x.gdec.as_ref()));
+        // SAFETY: as above; a recorded pass's position buffers (pos 1 int64, pos3 3 int32) on the card.
+        if let (Some(gp), Some(gd)) = (gp, gd) {
+            unsafe {
+                // (the sectioned rotary with every section at the row's one position: the plain rotary's numbers)
+                ffi::check((self.k.qk_norm_rope_pos)(raw, qf.fp(), (hq * d * 2) as i64, (2 * d) as i64, qn.fp(), (hq * d) as i64, t as i64, hq as i64, d as i64, a.qn.fp(), eps, n_rot, theta, gp.pos3, 1, 1, 1), "q norm rope")?;
+                ffi::check((self.k.qk_norm_rope_pos)(raw, kr.fp(), (hkv * d) as i64, d as i64, kn.fp(), (hkv * d) as i64, t as i64, hkv as i64, d as i64, a.kn.fp(), eps, n_rot, theta, gp.pos3, 1, 1, 1), "k norm rope")?;
+                let tiers = c.tiers();
+                let (kd, vd, ndev, kh, vh, hcap) = if tiers.len() == 2 {
+                    (tiers[0].0.ptr(), tiers[0].1.ptr(), tiers[0].3, tiers[1].0.ptr(), tiers[1].1.ptr(), tiers[1].3)
+                } else {
+                    (tiers[0].0.ptr(), tiers[0].1.ptr(), tiers[0].3, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+                };
+                ffi::check((gd.kv_store_pos)(raw, kn.fp(), (hkv * d) as i64, vr.fp(), (hkv * d) as i64, t as i64, hkv as i64, d as i64, gp.pos, kd, vd, ndev as i64, kh, vh, hcap as i64), "kv_store_pos")?;
+            }
+        } else { unsafe {
             ffi::check((self.k.qk_norm_rope)(raw, qf.fp(), (hq * d * 2) as i64, (2 * d) as i64, qn.fp(), (hq * d) as i64, t as i64, hq as i64, d as i64, a.qn.fp(), eps, n_rot, theta, p0 as i64), "q norm rope")?;
             ffi::check((self.k.qk_norm_rope)(raw, kr.fp(), (hkv * d) as i64, d as i64, kn.fp(), (hkv * d) as i64, t as i64, hkv as i64, d as i64, a.kn.fp(), eps, n_rot, theta, p0 as i64), "k norm rope")?;
             for (tk, tv, first, len) in c.tiers() {
@@ -1038,7 +1252,7 @@ impl<'g> Qwen4<'g> {
                                                  (a - first) as i64, tk.ptr(), tv.ptr()), "kv_store")?;
                 }
             }
-        }
+        } }
         // the tiers as the attention kernels take them: (VRAM K, V, cells), (host K, V, cells)
         let tiers = c.tiers();
         let (kd, vd, ndev, kh, vh, hcap) = if tiers.len() == 2 {
@@ -1074,13 +1288,20 @@ impl<'g> Qwen4<'g> {
         }
         // SAFETY: kraw t * 128 floats, the ring [4][128], pooled [cap / 4 + 2][128] half; iqp / qi t * 4 * 128.
         unsafe {
-            ffi::check((self.k.idx_pool)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, p0 as i64, id as i64, eps, n_rot, theta), "idx_pool")?;
-            ffi::check((self.k.idx_ring)(raw, kraw.fp(), c.ring.fp(), t as i64, p0 as i64, id as i64), "idx_ring")?;
-            ffi::check((self.k.qk_norm_rope)(raw, iqp.fp(), (ih * id) as i64, id as i64, qi.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64, a.iqn.fp(), eps, n_rot, theta, p0 as i64), "indexer q")?;
+            if let (Some(gp), Some(gd)) = (gp, gd) {
+                ffi::check((gd.idx_pool_pos)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, gp.pos, id as i64, eps, n_rot, theta), "idx_pool_pos")?;
+                ffi::check((gd.idx_ring_pos)(raw, kraw.fp(), c.ring.fp(), t as i64, gp.pos, id as i64), "idx_ring_pos")?;
+                ffi::check((self.k.qk_norm_rope_pos)(raw, iqp.fp(), (ih * id) as i64, id as i64, qi.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64, a.iqn.fp(), eps, n_rot, theta, gp.pos3, 1, 1, 1), "indexer q")?;
+            } else {
+                ffi::check((self.k.idx_pool)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, p0 as i64, id as i64, eps, n_rot, theta), "idx_pool")?;
+                ffi::check((self.k.idx_ring)(raw, kraw.fp(), c.ring.fp(), t as i64, p0 as i64, id as i64), "idx_ring")?;
+                ffi::check((self.k.qk_norm_rope)(raw, iqp.fp(), (ih * id) as i64, id as i64, qi.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64, a.iqn.fp(), eps, n_rot, theta, p0 as i64), "indexer q")?;
+            }
         }
         tap(&format!("indexer_q-{l}"), &qi)?;
         let pools = (p0 + t) / g.kpool;
         let top = pools.min(g.idx_top / g.kpool);
+        let pools = gp.map_or(pools, |x| x.pools);
         let att = ar.f32(t * hq * d)?;
         if top == 0 {
             // SAFETY: the tail cells only (no selection).
@@ -1103,15 +1324,29 @@ impl<'g> Qwen4<'g> {
                 let sel = ar.bytes(gr * top * 4)?;
                 // SAFETY: qi rows r0.. (4 x 128), pooled's first `pools` rows, score gr * pools, sel gr * top ids, qn rows r0.., att rows r0...
                 unsafe {
-                    ffi::check((self.k.idx_score)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, ih as i64, id as i64, scale), "idx_score")?;
+                    if let (Some(gp), Some(gd)) = (gp, gd) {
+                        ffi::check((gd.idx_score_pos)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, gp.pos, ih as i64, id as i64, scale), "idx_score_pos")?;
+                    } else {
+                        ffi::check((self.k.idx_score)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, ih as i64, id as i64, scale), "idx_score")?;
+                    }
                     ffi::check((self.k.topk)(raw, score.fp(), sel.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64), "topk")?;
                     let selp = sel.ptr().cast::<i32>().cast_const();
                     match (self.k.silo.as_ref(), self.split_part > 0 && gr <= 8) {
                         (Some(sf), true) => {
                             let part = self.split_part as i64;
                             let scratch = ar.bytes((sf.sattn_split_scratch)(gr as i64, hkv as i64, top as i64, part))?;
-                            ffi::check((sf.sattn_split)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
-                                                        (p0 + r0) as i64, att.fp().add(r0 * hq * d), scratch.ptr(), part), "sattn_split")?;
+                            if let (Some(gp), Some(gd)) = (gp, gd) {
+                                ffi::check((gd.sattn_split_pos)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64,
+                                                                d as i64, gp.pos, att.fp().add(r0 * hq * d), scratch.ptr(), part), "sattn_split_pos")?;
+                            } else {
+                                ffi::check((sf.sattn_split)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
+                                                            (p0 + r0) as i64, att.fp().add(r0 * hq * d), scratch.ptr(), part), "sattn_split")?;
+                            }
+                        }
+                        (Some(sf), false) if self.xattn && gr > 8 => {
+                            let (_, xf) = sf.xattn.ok_or_else(|| e("no xattn"))?;
+                            ffi::check(xf(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
+                                          (p0 + r0) as i64, att.fp().add(r0 * hq * d)), "sattn_xmx")?;
                         }
                         (Some(sf), false) if tiered => {
                             ffi::check((sf.sattn_tiered)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
@@ -1141,9 +1376,8 @@ impl<'g> Qwen4<'g> {
     // ---- the experts
 
     /// The FFN of a layer on h [t, n]: [t, n]
-    fn ffn(&self, l: usize, h: &DevBuf, t: usize, tap: Tap) -> Result<DevBuf> {
+    fn ffn(&self, w: &Moe, l: usize, h: &DevBuf, t: usize, tap: Tap) -> Result<DevBuf> {
         let g = &self.g;
-        let w = &self.layers[l].moe;
         let (n, ne, nu, ff) = (g.n_embd, g.n_expert, g.n_used, g.ff_exp);
         let ar = self.ar();
         let raw = self.raw();
@@ -1161,7 +1395,7 @@ impl<'g> Qwen4<'g> {
         // the routed experts' sum into `out`
         // SAFETY: plain size query.
         let col = unsafe { (self.k.q8_1_bytes)(ff as i64, 1) };
-        let on_card = t == 1 && self.mmvq_experts && !self.exact && self.silo_experts && col.is_multiple_of(36);
+        let on_card = t <= 8 && self.mmvq_experts && !self.exact && self.silo_experts && col.is_multiple_of(36);
         let idv: Vec<usize> = if on_card {
             Vec::new()
         } else {
@@ -1172,24 +1406,27 @@ impl<'g> Qwen4<'g> {
         self.lap(5, &mut t0)?;
         out.fill(0)?;
         if let (true, Some(sf)) = (on_card, self.k.silo.as_ref()) {
-            // the silo: one launch a matrix kind for the 8 experts, their matrices found by the ids on the card
+            // the silo: one launch a matrix kind for the rows' 8 experts each, their matrices found by the ids on the card (a row's
+            // experts on its own column: a verify pass's rows are the one-row passes', bit for bit)
             let mm = ar.mark();
-            let xq = self.quantize(h.fp(), 1, n)?;
-            let yg = ar.f32(nu * ff)?;
-            let yu = ar.f32(nu * ff)?;
-            let ys = ar.f32(nu * n)?;
+            let ne_ = t * nu;
+            let xq = self.quantize(h.fp(), t, n)?;
+            let yg = ar.f32(ne_ * ff)?;
+            let yu = ar.f32(ne_ * ff)?;
+            let ys = ar.f32(ne_ * n)?;
             let idp = ids.ptr().cast::<i32>().cast_const();
-            // SAFETY: the experts' buffers hold n_expert strides; ids nu ids < n_expert (route's); xq one column, yg / yu nu * ff, ys nu * n floats.
+            let xcol = (n / 32) as i64;
+            // SAFETY: the experts' buffers hold n_expert strides; ids t * nu ids < n_expert (route's); xq t columns, yg / yu t * nu * ff, ys t * nu * n floats.
             unsafe {
-                ffi::check((sf.experts)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.gate.stride as i64, idp, xq.ptr(), 0, yg.fp(), n as i64, ff as i64, nu as i64), "experts gate")?;
-                ffi::check((sf.experts)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), w.up.stride as i64, idp, xq.ptr(), 0, yu.fp(), n as i64, ff as i64, nu as i64), "experts up")?;
-                ffi::check((self.k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (nu * ff) as i64), "swiglu")?;
+                ffi::check((sf.experts)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.gate.stride as i64, idp, xq.ptr(), xcol, nu as i64, yg.fp(), n as i64, ff as i64, ne_ as i64), "experts gate")?;
+                ffi::check((sf.experts)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), w.up.stride as i64, idp, xq.ptr(), xcol, nu as i64, yu.fp(), n as i64, ff as i64, ne_ as i64), "experts up")?;
+                ffi::check((self.k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (ne_ * ff) as i64), "swiglu")?;
             }
-            let aq = self.quantize(yg.fp(), nu, ff)?;
-            // SAFETY: as above; aq nu columns of col bytes (36-byte blocks).
+            let aq = self.quantize(yg.fp(), ne_, ff)?;
+            // SAFETY: as above; aq t * nu columns of col bytes (36-byte blocks).
             unsafe {
-                ffi::check((sf.experts)(raw, w.down.ty.code() as i32, w.down.buf.ptr(), w.down.stride as i64, idp, aq.ptr(), (col / 36) as i64, ys.fp(), ff as i64, n as i64, nu as i64), "experts down")?;
-                ffi::check((self.k.moe_combine)(raw, out.fp(), ys.fp(), wts.fp(), 1, nu as i64, n as i64), "moe_combine")?;
+                ffi::check((sf.experts)(raw, w.down.ty.code() as i32, w.down.buf.ptr(), w.down.stride as i64, idp, aq.ptr(), (col / 36) as i64, 1, ys.fp(), ff as i64, n as i64, ne_ as i64), "experts down")?;
+                ffi::check((self.k.moe_combine)(raw, out.fp(), ys.fp(), wts.fp(), t as i64, nu as i64, n as i64), "moe_combine")?;
             }
             ar.rewind(mm);
         } else if t == 1 && self.mmvq_experts && !self.exact {
@@ -1213,6 +1450,8 @@ impl<'g> Qwen4<'g> {
             // SAFETY: out t * n floats, ys nu * n, wts nu.
             ffi::check(unsafe { (self.k.moe_combine)(raw, out.fp(), ys.fp(), wts.fp(), 1, nu as i64, n as i64) }, "moe_combine")?;
             ar.rewind(mm);
+        } else if let (true, Some(pm)) = (self.gmoe && t > 8 && !self.exact, self.k.silo.as_ref().and_then(|s| s.pmoe.as_ref())) {
+            self.experts_grouped(pm, w, h, t, &idv, &wts, &out)?;
         } else {
             let mut wb = vec![0u8; t * nu * 4];
             wts.read(0, &mut wb)?;
@@ -1296,6 +1535,71 @@ impl<'g> Qwen4<'g> {
         Ok(out)
     }
 
+    /// A prompt pass's routed experts grouped by expert (the silo's XMX tiles, NS_Q4_GMOE): the rows in expert order as half,
+    /// one launch a projection over every expert's tiles, the down rows back to (token, rank) order, then the weighted sum
+    #[allow(clippy::too_many_arguments)]
+    fn experts_grouped(&self, pm: &ffi::PMoe, w: &Moe, h: &DevBuf, t: usize, idv: &[usize], wts: &DevBuf, out: &DevBuf) -> Result<()> {
+        let g = &self.g;
+        let (n, ne, nu, ff) = (g.n_embd, g.n_expert, g.n_used, g.ff_exp);
+        let raw = self.raw();
+        let ar = self.ar();
+        // SAFETY: plain query.
+        let mt = unsafe { (pm.tile_rows)() } as usize;
+        let total = t * nu;
+        let mut start = vec![0usize; ne + 1];
+        for &x in idv {
+            start[x + 1] += 1;
+        }
+        for x in 0..ne {
+            start[x + 1] += start[x];
+        }
+        // [rows: each entry's token | orig: its (token, rank) slot | tiles: (expert, first entry, entries)]
+        let mut fill = start.clone();
+        let mut buf = vec![0i32; 2 * total];
+        for (i, &x) in idv.iter().enumerate() {
+            let at = fill[x];
+            buf[at] = (i / nu) as i32;
+            buf[total + at] = i as i32;
+            fill[x] += 1;
+        }
+        let mut ntiles = 0;
+        for x in 0..ne {
+            let mut a = start[x];
+            while a < start[x + 1] {
+                let m = mt.min(start[x + 1] - a);
+                buf.extend_from_slice(&[x as i32, a as i32, m as i32]);
+                a += m;
+                ntiles += 1;
+            }
+        }
+        let m0 = ar.mark();
+        let lists = ar.bytes(buf.len() * 4)?;
+        // SAFETY: plain ints as bytes.
+        lists.write(0, unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 4) })?;
+        let pad = total + mt;
+        let xe = ar.bytes(pad * n * 2)?;
+        let yg = ar.f32(total * ff)?;
+        let yu = ar.f32(total * ff)?;
+        let ge = ar.bytes(pad * ff * 2)?;
+        let ys = ar.f32(total * n)?;
+        let lp = lists.ptr().cast::<i32>().cast_const();
+        // SAFETY: lists holds rows [total], orig [total], tiles [ntiles][3]; h t * n floats; xe pad * n halves; yg / yu total * ff floats, ge pad * ff halves
+        // (its rows past total are read by the last tile's products and never written out: rows of a product are independent), ys total * n floats;
+        // the experts' buffers hold n_expert strides.
+        unsafe {
+            let tiles = lp.add(2 * total);
+            ffi::check((pm.gather_f16)(raw, h.fp(), lp, total as i64, pad as i64, n as i64, xe.ptr()), "gather_f16")?;
+            ffi::check((pm.gemm)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.gate.stride as i64, tiles, ntiles as i64, xe.ptr(), n as i64, ff as i64, yg.fp(), std::ptr::null()), "moe_gemm gate")?;
+            ffi::check((pm.gemm)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), w.up.stride as i64, tiles, ntiles as i64, xe.ptr(), n as i64, ff as i64, yu.fp(), std::ptr::null()), "moe_gemm up")?;
+            ffi::check((self.k.swiglu)(raw, yg.fp(), yu.fp(), yg.fp(), (total * ff) as i64), "swiglu")?;
+            ffi::check((self.k.to_f16)(raw, yg.fp(), ge.ptr().cast::<u16>(), (total * ff) as i64), "to_f16")?;
+            ffi::check((pm.gemm)(raw, w.down.ty.code() as i32, w.down.buf.ptr(), w.down.stride as i64, tiles, ntiles as i64, ge.ptr(), ff as i64, n as i64, ys.fp(), lp.add(total)), "moe_gemm down")?;
+            ffi::check((self.k.moe_combine)(raw, out.fp(), ys.fp(), wts.fp(), t as i64, nu as i64, n as i64), "moe_combine")?;
+        }
+        ar.rewind(m0);
+        Ok(())
+    }
+
     // ---- a pass
 
     fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
@@ -1314,7 +1618,7 @@ impl<'g> Qwen4<'g> {
     }
 
     /// One forward pass of at most a chunk: the last `n_out` rows' logits
-    fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+    fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap, graph_ok: bool) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
         let g = &self.g;
         let t = tokens.len();
@@ -1328,6 +1632,15 @@ impl<'g> Qwen4<'g> {
             return Err(e(format!("context full: {} + {t} past {}", s.pos, s.max_ctx)));
         }
         let n_out = n_out.min(t);
+        if graph_ok && self.graphed(s, t, n_out) {
+            match self.pass_graphed(s, tokens[0]) {
+                Ok(v) => return Ok(v),
+                // a recording that failed ran nothing: the pass runs eager below
+                Err(_) if self.graphs_off.load(Relaxed) => {}
+                Err(x) => return Err(x),
+            }
+        }
+        let t_start = std::time::Instant::now();
         let (n, hcn) = (g.n_embd, g.hc);
         let p0 = s.pos;
         let ar = self.ar();
@@ -1342,48 +1655,21 @@ impl<'g> Qwen4<'g> {
         // SAFETY: emb t * n floats, r t * 4 * n.
         ffi::check(unsafe { (self.k.bcast)(self.raw(), emb.fp(), r.fp(), t as i64, hcn as i64, n as i64) }, "bcast")?;
         tap("hc_init", &r)?;
-        let (mut gi, mut qi) = (0, 0);
-        let res = (|| -> Result<()> {
-            for l in 0..g.n_layer {
-                let lw = &self.layers[l];
-                if l == g.ple_layer {
-                    self.timed(0, || self.ple_block(s, l, &r, t, tokens, &mut *tap))?;
-                }
-                let m = ar.mark();
-                let (mixed, inj) = self.timed(1, || self.hc_mix(&lw.hc_attn, r.fp(), t, &mut *tap, &format!("-{l}")))?;
-                let inj = inj.ok_or_else(|| e("hc inject"))?;
-                tap(&format!("hc_mixed-{l}"), &mixed)?;
-                let cur = match &lw.mix {
-                    Mixer::Gdn(a) => {
-                        let o = self.timed(2, || self.gdn_layer(a, &s.gdn[gi], l, &mixed, t, &mut *tap))?;
-                        gi += 1;
-                        tap(&format!("linear_attn_out-{l}"), &o)?;
-                        o
-                    }
-                    Mixer::Qsa(a) => {
-                        let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], &mixed, t, p0, l, &mut *tap))?;
-                        qi += 1;
-                        tap(&format!("attn_output-{l}"), &o)?;
-                        o
-                    }
-                };
-                self.timed(4, || self.hc_combine(&r, &cur, &inj, t))?;
-                ar.rewind(m);
-                let m = ar.mark();
-                let (mixed, inj) = self.timed(1, || self.hc_mix(&lw.hc_ffn, r.fp(), t, &mut *tap, &format!("-{l}#2")))?;
-                let inj = inj.ok_or_else(|| e("hc inject"))?;
-                tap(&format!("hc_mixed-{l}#2"), &mixed)?;
-                let cur = self.ffn(l, &mixed, t, &mut *tap)?;
-                self.timed(4, || self.hc_combine(&r, &cur, &inj, t))?;
-                tap(&format!("l_last-{l}"), &r)?;
-                ar.rewind(m);
-            }
-            Ok(())
-        })();
+        let res = self.layers_fwd(s, &r, t, p0, tokens, &mut *tap, None, None);
         if let Err(x) = res {
             // the state of the layers run so far is not the conversation's any more: make the failure visible, not silent
             self.gpu.sync().ok();
             return Err(x);
+        }
+        if self.mtp.is_some() && s.mtp.is_some() {
+            if let Err(x) = self.mtp_follow(s, &r, t, p0, tokens) {
+                self.gpu.sync().ok();
+                return Err(x);
+            }
+        }
+        if let Some(m) = s.mtp.as_mut() {
+            m.before = m.verify.then_some((p0, prev));
+            m.verify = false;
         }
         s.pos += t;
         s.last_rows = t;
@@ -1401,14 +1687,287 @@ impl<'g> Qwen4<'g> {
         // the head on the last n_out rows
         let rows = unsafe { r.fp().add((t - n_out) * hcn * n) };
         let logits = ar.f32(n_out * g.n_vocab)?;
+        self.head_fwd(rows, n_out, logits.fp(), &mut *tap)?;
+        tap("result_output", &logits)?;
+        let queued = t_start.elapsed().as_secs_f64();
+        let all = logits.to_f32()?;
+        if let (Some(h), true) = (&self.host_prof, t == 1) {
+            let mut h = h.lock().unwrap();
+            h.0 += queued;
+            h.1 += t_start.elapsed().as_secs_f64();
+            h.2 += 1;
+        }
+        Ok(all.chunks(g.n_vocab).map(<[f32]>::to_vec).collect())
+    }
+
+    /// The layers of a pass on the streams `r` [t, 4, n] at positions p0..; `gp`: a recorded pass's (positions on the card),
+    /// `ple_in`: its engram rows, already on the card
+    #[allow(clippy::too_many_arguments)]
+    fn layers_fwd(&self, s: &mut Session, r: &DevBuf, t: usize, p0: usize, tokens: &[u32], tap: Tap, gp: Option<GPass>, ple_in: Option<&DevBuf>) -> Result<()> {
+        let g = &self.g;
+        let ar = self.ar();
+        let (mut gi, mut qi) = (0, 0);
+        for l in 0..g.n_layer {
+            let lw = &self.layers[l];
+            if l == g.ple_layer {
+                self.timed(0, || self.ple_block(s, l, r, t, tokens, &mut *tap, ple_in))?;
+            }
+            let m = ar.mark();
+            let (mixed, inj) = self.timed(1, || self.hc_mix(&lw.hc_attn, r.fp(), t, &mut *tap, &format!("-{l}")))?;
+            let inj = inj.ok_or_else(|| e("hc inject"))?;
+            tap(&format!("hc_mixed-{l}"), &mixed)?;
+            let cur = match &lw.mix {
+                Mixer::Gdn(a) => {
+                    let snap = s.mtp.as_ref().filter(|m| m.verify && t == 2).map(|m| &m.snaps[gi]);
+                    let o = self.timed(2, || self.gdn_layer(a, &s.gdn[gi], snap, l, &mixed, t, &mut *tap))?;
+                    gi += 1;
+                    tap(&format!("linear_attn_out-{l}"), &o)?;
+                    o
+                }
+                Mixer::Qsa(a) => {
+                    let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], &mixed, t, p0, l, &mut *tap, gp))?;
+                    qi += 1;
+                    tap(&format!("attn_output-{l}"), &o)?;
+                    o
+                }
+            };
+            self.timed(4, || self.hc_combine(r, &cur, &inj, t))?;
+            ar.rewind(m);
+            let m = ar.mark();
+            let (mixed, inj) = self.timed(1, || self.hc_mix(&lw.hc_ffn, r.fp(), t, &mut *tap, &format!("-{l}#2")))?;
+            let inj = inj.ok_or_else(|| e("hc inject"))?;
+            tap(&format!("hc_mixed-{l}#2"), &mixed)?;
+            let cur = self.ffn(&lw.moe, l, &mixed, t, &mut *tap)?;
+            self.timed(4, || self.hc_combine(r, &cur, &inj, t))?;
+            tap(&format!("l_last-{l}"), r)?;
+            ar.rewind(m);
+        }
+        Ok(())
+    }
+
+    /// The head on the streams of `n_out` rows at `rows`: logits [n_out, vocab] into `logits`
+    fn head_fwd(&self, rows: *const f32, n_out: usize, logits: *mut f32, tap: Tap) -> Result<()> {
         self.timed(8, || {
             let (mixed, _) = self.hc_mix(&self.head, rows, n_out, &mut *tap, "")?;
             tap("result_norm", &mixed)?;
-            self.prod(self.output.ty, self.output.ptr(), self.output.rows, self.output.cols, mixed.fp(), n_out, logits.fp())
-        })?;
-        tap("result_output", &logits)?;
-        let all = logits.to_f32()?;
-        Ok(all.chunks(g.n_vocab).map(<[f32]>::to_vec).collect())
+            self.prod(self.output.ty, self.output.ptr(), self.output.rows, self.output.cols, mixed.fp(), n_out, logits)
+        })
+    }
+
+    /// After a main pass of t rows at p0 (streams `r`): the drafter's cache rows it has not got yet - row q is (token q, the
+    /// main model's streams at q - 1) - and the streams kept for the next draft (and a rollback)
+    fn mtp_follow(&self, s: &mut Session, r: &DevBuf, t: usize, p0: usize, tokens: &[u32]) -> Result<()> {
+        let hb = self.g.hc * self.g.n_embd * 4;
+        let q0 = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?.pos.max(p0);
+        if q0 < p0 + t {
+            let ar = self.ar();
+            let mk = ar.mark();
+            let tm = p0 + t - q0;
+            let hin = ar.f32(tm * hb / 4)?;
+            for i in 0..tm {
+                let q = q0 + i;
+                if q == p0 {
+                    let m = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?;
+                    hin.copy_within(i * hb, &m.h, 0, hb)?;
+                } else {
+                    hin.copy_within(i * hb, r, (q - 1 - p0) * hb, hb)?;
+                }
+            }
+            self.mtp_rows(s, &tokens[q0 - p0..], &hin, q0, false)?;
+            ar.rewind(mk);
+        }
+        let m = s.mtp.as_mut().ok_or_else(|| e("no mtp state"))?;
+        m.h.copy_within(0, r, (t - 1) * hb, hb)?;
+        if t <= 8 {
+            m.hrows.copy_within(0, r, 0, t * hb)?;
+        }
+        m.pos = p0 + t;
+        Ok(())
+    }
+
+    /// The drafter over rows q0.. (tokens, the main streams before each `hin` [rows, 4, n]): its cache filled, and with
+    /// `logits` the last row's logits
+    fn mtp_rows(&self, s: &mut Session, tokens: &[u32], hin: &DevBuf, q0: usize, logits: bool) -> Result<Option<Vec<f32>>> {
+        let g = &self.g;
+        let w = self.mtp.as_ref().ok_or_else(|| e("no mtp"))?;
+        let cat = self.k.silo.as_ref().and_then(|x| x.cat_streams).ok_or_else(|| e("no cat_streams"))?;
+        let (n, hcn, tm) = (g.n_embd, g.hc, tokens.len());
+        let raw = self.raw();
+        let ar = self.ar();
+        let mk = ar.mark();
+        let e_host = self.embed(tokens)?;
+        let eb = ar.f32(tm * n)?;
+        // SAFETY: plain floats as bytes.
+        eb.write(0, unsafe { std::slice::from_raw_parts(e_host.as_ptr().cast::<u8>(), e_host.len() * 4) })?;
+        let en = ar.f32(tm * n)?;
+        let hn = ar.f32(tm * hcn * n)?;
+        let xc = ar.f32(tm * hcn * 2 * n)?;
+        let res = ar.f32(tm * hcn * n)?;
+        // SAFETY: eb / en tm * n floats, hin / hn tm * 4 * n, xc tm * 4 * 2n; the norms n and 4 * n.
+        unsafe {
+            ffi::check((self.k.hc_norm)(raw, eb.fp(), w.enorm.fp(), en.fp(), tm as i64, 1, n as i64, g.eps), "mtp enorm")?;
+            ffi::check((self.k.hc_norm)(raw, hin.fp(), w.hnorm.fp(), hn.fp(), tm as i64, hcn as i64, n as i64, g.eps), "mtp hnorm")?;
+            ffi::check(cat(raw, en.fp(), hn.fp(), xc.fp(), tm as i64, hcn as i64, n as i64), "mtp cat")?;
+        }
+        self.matmul(&w.eh, &xc, tm * hcn, &res)?;
+        let lw = &w.layer;
+        let l = g.n_layer;
+        let nq = s.qsa.len() - 1;
+        let noop: Tap = &mut |_, _| Ok(());
+        let m1 = ar.mark();
+        let (mixed, inj) = self.hc_mix(&lw.hc_attn, res.fp(), tm, &mut *noop, "")?;
+        let inj = inj.ok_or_else(|| e("hc inject"))?;
+        let Mixer::Qsa(a) = &lw.mix else { return Err(e("the MTP block is not QSA")) };
+        let cur = self.qsa_layer(a, &s.qsa[nq], &mixed, tm, q0, l, &mut *noop, None)?;
+        self.hc_combine(&res, &cur, &inj, tm)?;
+        ar.rewind(m1);
+        let m2 = ar.mark();
+        let (mixed, inj) = self.hc_mix(&lw.hc_ffn, res.fp(), tm, &mut *noop, "")?;
+        let inj = inj.ok_or_else(|| e("hc inject"))?;
+        let cur = self.ffn(&lw.moe, l, &mixed, tm, &mut *noop)?;
+        self.hc_combine(&res, &cur, &inj, tm)?;
+        ar.rewind(m2);
+        let out = if logits {
+            let lg = ar.f32(g.n_vocab)?;
+            // SAFETY: the last row's streams.
+            let last = unsafe { res.fp().add((tm - 1) * hcn * n) };
+            let (mixed, _) = self.hc_mix(&w.head, last, 1, &mut *noop, "")?;
+            self.prod(self.output.ty, self.output.ptr(), self.output.rows, self.output.cols, mixed.fp(), 1, lg.fp())?;
+            Some(lg.to_f32()?)
+        } else {
+            None
+        };
+        ar.rewind(mk);
+        Ok(out)
+    }
+
+    /// The drafter's guess at the token after `x` (the pending token at position s.pos): its row at s.pos, greedy
+    fn mtp_draft(&self, s: &mut Session, x: u32) -> Result<u32> {
+        let _w = self.work.lock().unwrap();
+        let hb = self.g.hc * self.g.n_embd * 4;
+        let ar = self.ar();
+        ar.reset();
+        let hin = ar.f32(hb / 4)?;
+        let p = s.pos;
+        {
+            let m = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?;
+            hin.copy_within(0, &m.h, 0, hb)?;
+        }
+        let lg = self.mtp_rows(s, &[x], &hin, p, true)?.ok_or_else(|| e("mtp logits"))?;
+        if let Some(m) = s.mtp.as_mut() {
+            m.pos = p + 1;
+        }
+        let mut best = 0usize;
+        for (i, v) in lg.iter().enumerate() {
+            if *v > lg[best] {
+                best = i;
+            }
+        }
+        Ok(best as u32)
+    }
+
+    /// A verify pass of two rows rolled back to its first: the DeltaNet states and convolution histories after row 0
+    /// (its snapshots), the engram history shifted back, the drafter's streams those of row 0
+    fn mtp_rollback(&self, s: &mut Session) -> Result<()> {
+        let _w = self.work.lock().unwrap();
+        let (n, hcn) = (self.g.n_embd, self.g.hc);
+        let c = hcn * n * 4;
+        let rows = s.ple_hist.len / c;
+        let m = s.mtp.as_mut().ok_or_else(|| e("no mtp state"))?;
+        let (p0, prev) = m.before.take().ok_or_else(|| e("a rollback without a verify pass"))?;
+        for (st, (ss, sc)) in s.gdn.iter().zip(&m.snaps) {
+            st.s.copy_within(0, ss, 0, st.s.len)?;
+            st.conv.copy_within(0, sc, 0, st.conv.len)?;
+        }
+        // history after two rows: [old 2.., x0, x1]; after one: [old 1, old 2.., x0] = [kept row, the first rows - 1 of now]
+        let ar = self.ar();
+        ar.reset();
+        let tmp = ar.bytes((rows - 1) * c)?;
+        tmp.copy_within(0, &s.ple_hist, 0, (rows - 1) * c)?;
+        s.ple_hist.copy_within(c, &tmp, 0, (rows - 1) * c)?;
+        s.ple_hist.copy_within(0, &m.ple_back, 0, c)?;
+        m.h.copy_within(0, &m.hrows, 0, c)?;
+        m.pos = m.pos.min(p0 + 1);
+        self.gpu.sync()?;
+        s.pos = p0 + 1;
+        s.last_rows = 1;
+        s.prev = [prev[1], s.prev[0]];
+        Ok(())
+    }
+
+    /// Whether the next step drafts: the drafter loaded, past the indexer's first 512 pools (so a verify row's top-k is the
+    /// one-row pass's: the selection, and the attention's sums, bit for bit) and room for two rows
+    fn drafting(&self, s: &Session) -> bool {
+        self.mtp.is_some() && s.mtp.is_some() && self.silo_experts && self.split_part > 0 && (s.pos + 1) / self.g.kpool > self.g.idx_top / self.g.kpool && s.pos + 2 <= s.max_ctx
+    }
+
+    /// Whether this pass runs as a graph: a decode row of `step` (no profile), past the indexer's first 512 pools (the top-k
+    /// size fixed), with the silo's position-free kernels
+    fn graphed(&self, s: &Session, t: usize, n_out: usize) -> bool {
+        self.graphs && s.mtp.is_none() && t == 1 && n_out == 1 && self.profile.is_none() && !self.graphs_off.load(Relaxed) && (s.pos + 1) / self.g.kpool >= self.g.idx_top / self.g.kpool
+    }
+
+    /// A decode pass as a recorded graph: the inputs into the fixed buffers, the recording replayed (made first when this
+    /// session has none for these pools), the logits read. Bit for bit the eager pass (the same kernels, positions from the card)
+    fn pass_graphed(&self, s: &mut Session, tok: u32) -> Result<Vec<Vec<f32>>> {
+        let g = &self.g;
+        let io = self.graph_io.as_ref().ok_or_else(|| e("no graph buffers"))?;
+        let p0 = s.pos;
+        let pools = ((p0 + 1) / g.kpool).div_ceil(GRAPH_POOLS) * GRAPH_POOLS;
+        let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        io.emb.write(0, &bytes(&self.embed(&[tok])?))?;
+        let mut prev = s.prev;
+        let rows = self.table.rows(&[tok], &mut prev);
+        io.ple.write(0, &bytes(&self.table.gather(&rows)?))?;
+        io.pos.write(0, &(p0 as i64).to_le_bytes())?;
+        let p3: Vec<u8> = [p0 as i32; 4].iter().flat_map(|x| x.to_le_bytes()).collect();
+        io.pos3.write(0, &p3)?;
+        let key = (s.id, pools);
+        let tick = self.graph_tick.fetch_add(1, Relaxed);
+        let mut map = self.graph_map.lock().unwrap();
+        if !map.contains_key(&key) {
+            let raw = self.raw();
+            let mut h = std::ptr::null_mut();
+            // SAFETY: the queue records from here; h receives the graph.
+            ffi::check(unsafe { (self.k.graph_begin)(raw, &mut h) }, "graph begin")?;
+            let gh = GraphH(h, self.k);
+            let gp = GPass { pos: io.pos.ptr().cast::<i64>().cast_const(), pos3: io.pos3.ptr().cast::<i32>().cast_const(), pools };
+            let rec = (|| -> Result<()> {
+                let ar = self.ar();
+                ar.reset();
+                let (n, hcn) = (g.n_embd, g.hc);
+                let r = ar.f32(hcn * n)?;
+                // SAFETY: emb n floats, r 4 * n.
+                ffi::check(unsafe { (self.k.bcast)(raw, io.emb.fp(), r.fp(), 1, hcn as i64, n as i64) }, "bcast")?;
+                self.layers_fwd(s, &r, 1, p0, &[tok], &mut |_, _| Ok(()), Some(gp), Some(&io.ple))?;
+                self.head_fwd(r.fp(), 1, io.logits.fp(), &mut |_, _| Ok(()))
+            })();
+            // SAFETY: the recording ends (finalized when it succeeded; nothing it holds ran).
+            let end = ffi::check(unsafe { (self.k.graph_end)(raw, gh.0) }, "graph end");
+            if let Err(x) = rec.and(end) {
+                // nothing ran: the pass goes eager, and so does every later one
+                self.graphs_off.store(true, Relaxed);
+                eprintln!("[qwen4: a decode pass could not be recorded as a graph ({}): decode runs kernel by kernel]", x.0);
+                return Err(x);
+            }
+            if map.len() >= GRAPHS_KEPT {
+                if let Some(old) = map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
+                    map.remove(&old);
+                }
+            }
+            map.insert(key, (gh, tick));
+            self.graph_count.lock().unwrap().1 += 1;
+        }
+        let entry = map.get_mut(&key).ok_or_else(|| e("graph"))?;
+        entry.1 = tick;
+        // SAFETY: a finished graph of this GPU and this session's buffers.
+        ffi::check(unsafe { (self.k.graph_launch)(self.raw(), entry.0 .0) }, "graph launch")?;
+        drop(map);
+        self.graph_count.lock().unwrap().0 += 1;
+        s.pos += 1;
+        s.last_rows = 1;
+        s.prev = [s.prev[1], tok as i32];
+        Ok(vec![io.logits.to_f32()?])
     }
 
     pub fn feed_until(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> Result<(usize, Vec<f32>)> {
@@ -1420,7 +1979,7 @@ impl<'g> Qwen4<'g> {
                 break;
             }
             let last = i + 1 == chunks.len();
-            let rows = self.pass(s, c, usize::from(last), &mut *tap)?;
+            let rows = self.pass(s, c, usize::from(last), &mut *tap, false)?;
             if last {
                 logits = rows.into_iter().next().unwrap_or_default();
             }
@@ -1430,7 +1989,7 @@ impl<'g> Qwen4<'g> {
     }
 
     pub fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
-        self.pass(s, tokens, n_out, tap)
+        self.pass(s, tokens, n_out, tap, false)
     }
 
     pub fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
@@ -1446,7 +2005,7 @@ impl<'g> Qwen4<'g> {
     pub fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(tokens.len());
         for (s, t) in sessions.iter_mut().zip(tokens) {
-            out.push(self.pass(s, &[*t], 1, &mut *tap)?.pop().unwrap_or_default());
+            out.push(self.pass(s, &[*t], 1, &mut *tap, true)?.pop().unwrap_or_default());
         }
         Ok(out)
     }
@@ -1459,8 +2018,31 @@ impl<'g> Qwen4<'g> {
                 d.next = Some(y);
                 Ok(vec![y])
             }
+            (None, Some(x)) if self.drafting(s) => {
+                // the drafter's guess, then x and it in one verify pass: the model's own token at x's row (sampled as without
+                // drafts) keeps the guess's row when they agree
+                let dr = self.mtp_draft(s, x)?;
+                if let Some(m) = s.mtp.as_mut() {
+                    m.verify = true;
+                }
+                let rows = self.pass(s, &[x, dr], 2, tap, false)?;
+                let y0 = smp.sample(&rows[0]);
+                let mut c = self.mtp_count.lock().unwrap();
+                c.0 += 1;
+                if y0 == dr {
+                    c.1 += 1;
+                    drop(c);
+                    let y1 = smp.sample(&rows[1]);
+                    d.next = Some(y1);
+                    return Ok(vec![y0, y1]);
+                }
+                drop(c);
+                self.mtp_rollback(s)?;
+                d.next = Some(y0);
+                Ok(vec![y0])
+            }
             (None, Some(x)) => {
-                let rows = self.pass(s, &[x], 1, tap)?;
+                let rows = self.pass(s, &[x], 1, tap, true)?;
                 let y = smp.sample(&rows[0]);
                 d.next = Some(y);
                 Ok(vec![y])
@@ -1530,6 +2112,9 @@ impl<'g> Qwen4<'g> {
             push(rd(&c.ring, c.ring.len)?);
         }
         push(rd(&s.ple_hist, s.ple_hist.len)?);
+        if let Some(m) = &s.mtp {
+            push(rd(&m.h, m.h.len)?);
+        }
         Ok(Checkpoint { pos: s.pos, bytes, prev: s.prev, parts })
     }
 
@@ -1538,7 +2123,7 @@ impl<'g> Qwen4<'g> {
         if ck.pos > s.cap {
             return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.cap)));
         }
-        let want = 2 * s.gdn.len() + 4 * s.qsa.len() + 1;
+        let want = 2 * s.gdn.len() + 4 * s.qsa.len() + 1 + usize::from(s.mtp.is_some());
         if ck.parts.len() != want {
             return Err(e("a checkpoint of another layout"));
         }
@@ -1568,6 +2153,12 @@ impl<'g> Qwen4<'g> {
             c.ring.write(0, next(c.ring.len)?)?;
         }
         s.ple_hist.write(0, next(s.ple_hist.len)?)?;
+        if let Some(m) = s.mtp.as_mut() {
+            m.h.write(0, next(m.h.len)?)?;
+            m.pos = ck.pos;
+            m.verify = false;
+            m.before = None;
+        }
         self.gpu.sync()?;
         s.pos = ck.pos;
         s.prev = ck.prev;

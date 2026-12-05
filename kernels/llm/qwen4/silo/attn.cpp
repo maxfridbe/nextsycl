@@ -114,9 +114,10 @@ size_t ns_q4s_sattn_split_scratch(int64_t T, int64_t Hkv, int64_t K, int64_t par
     return (size_t) (T * Hkv * q4s::n_parts(K, part > 0 ? part : 1) * q4s::STATE) * sizeof(float);
 }
 
-int ns_q4s_sattn_split(ns_gpu* g, const float* qp, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
-                       const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dd, int64_t p0, float* out, void* scratch, int64_t part) {
-    NS_TRY
+// the split kernel, its first position p0 or (pp not null) read from pp[0] on the card (a pass recorded as a graph)
+static int sattn_split_impl(ns_gpu* g, const float* qp, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
+                            const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dd, int64_t p0_, const int64_t* pp, float* out, void* scratch,
+                            int64_t part) {
     using namespace q4s;
     if (!ns_q4s_sattn_split_supported(Dd, Hq, Hkv)) return ns_fail("ns_q4s_sattn_split: head dim 256, 8 query heads a key head");
     if (T <= 0) return 0;
@@ -130,6 +131,7 @@ int ns_q4s_sattn_split(ns_gpu* g, const float* qp, int64_t qs, const void* kd, c
         sycl::local_accessor<float, 1> sacc(sycl::range<1>(NSG * GQ * D), h);
         h.parallel_for(sycl::nd_range<1>((size_t) (T * Hkv * NP) * (NSG * SGZ), NSG * SGZ), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SGZ)]] {
             const int64_t gi = it.get_group(0), pi = gi % NP, hk = (gi / NP) % Hkv, t = gi / (NP * Hkv);
+            const int64_t p0 = pp ? pp[0] : p0_;
             const int64_t n_items = 4 * K + (p0 + t + 1) % 4;
             const int64_t i0 = pi * part, i1 = sycl::min<int64_t>(n_items, i0 + part);
             float* lm = sm.get_multi_ptr<sycl::access::decorated::no>().get();
@@ -162,6 +164,19 @@ int ns_q4s_sattn_split(ns_gpu* g, const float* qp, int64_t qs, const void* kd, c
         out[t * (Hkv * GQ * D) + (hk * GQ + j) * D + d] = L > 0.0f ? A / L : 0.0f;
     });
     return 0;
+}
+
+int ns_q4s_sattn_split(ns_gpu* g, const float* qp, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
+                       const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dd, int64_t p0, float* out, void* scratch, int64_t part) {
+    NS_TRY
+    return sattn_split_impl(g, qp, qs, kd, vd, ndev, kh, vh, hcap, sel, K, T, Hq, Hkv, Dd, p0, nullptr, out, scratch, part);
+    NS_CATCH
+}
+
+int ns_q4s_sattn_split_pos(ns_gpu* g, const float* qp, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
+                           const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dd, const int64_t* pos, float* out, void* scratch, int64_t part) {
+    NS_TRY
+    return sattn_split_impl(g, qp, qs, kd, vd, ndev, kh, vh, hcap, sel, K, T, Hq, Hkv, Dd, 0, pos, out, scratch, part);
     NS_CATCH
 }
 

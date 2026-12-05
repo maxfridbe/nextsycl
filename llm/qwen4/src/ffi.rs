@@ -19,7 +19,38 @@ pub struct SiloFns {
     pub sattn_tiered: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
     pub experts_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
     #[allow(clippy::type_complexity)]
-    pub experts: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, *const i32, *const c_void, i64, *mut f32, i64, i64, i64) -> c_int,
+    pub experts: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, *const i32, *const c_void, i64, i64, *mut f32, i64, i64, i64) -> c_int,
+    /// the prompt pass's grouped experts on XMX (pmoe.cpp; None in a silo without them)
+    pub pmoe: Option<PMoe>,
+    /// the position-free decode kernels (gdec.cpp, attn.cpp; a decode pass as a graph)
+    pub gdec: Option<GDec>,
+    /// the MTP block's input rows (gdec.cpp)
+    pub cat_streams: Option<unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int>,
+    /// the prompt pass's QSA attention on XMX (xattn.cpp): supported, the call (sattn_tiered's arguments)
+    #[allow(clippy::type_complexity)]
+    pub xattn: Option<(
+        unsafe extern "C" fn(i64, i64, i64) -> c_int,
+        unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
+    )>,
+}
+
+/// The silo's decode kernels that read the first position from device memory (q4s.h, gdec.cpp)
+#[allow(clippy::type_complexity)]
+pub struct GDec {
+    pub kv_store_pos: unsafe extern "C" fn(Gpu, *const f32, i64, *const f32, i64, i64, i64, i64, *const i64, *mut c_void, *mut c_void, i64, *mut c_void, *mut c_void, i64) -> c_int,
+    pub idx_pool_pos: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *mut c_void, i64, *const i64, i64, f32, i64, f32) -> c_int,
+    pub idx_ring_pos: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, *const i64, i64) -> c_int,
+    pub idx_score_pos: unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, *const i64, i64, i64, f32) -> c_int,
+    pub sattn_split_pos: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, *const i64, *mut f32, *mut c_void, i64) -> c_int,
+}
+
+/// The silo's grouped prompt experts (q4s.h, pmoe.cpp)
+pub struct PMoe {
+    pub tile_rows: unsafe extern "C" fn() -> c_int,
+    pub supported: unsafe extern "C" fn(c_int, i64, i64) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub gemm: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, *const i32, i64, *const c_void, i64, i64, *mut f32, *const i32) -> c_int,
+    pub gather_f16: unsafe extern "C" fn(Gpu, *const f32, *const i32, i64, i64, i64, *mut c_void) -> c_int,
 }
 
 pub struct Api {
@@ -45,6 +76,12 @@ pub struct Api {
     pub gate_mul: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64, i64, i64, i64) -> c_int,
     pub gdn_gates: unsafe extern "C" fn(Gpu, *const f32, *mut f32, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int,
     pub expand: unsafe extern "C" fn(Gpu, *const f32, i64, *mut f32, i64, i64, i64, i64) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub qk_norm_rope_pos: unsafe extern "C" fn(Gpu, *const f32, i64, i64, *mut f32, i64, i64, i64, i64, *const f32, f32, i64, f32, *const i32, i64, i64, i64) -> c_int,
+    pub graph_begin: unsafe extern "C" fn(Gpu, *mut *mut c_void) -> c_int,
+    pub graph_end: unsafe extern "C" fn(Gpu, *mut c_void) -> c_int,
+    pub graph_launch: unsafe extern "C" fn(Gpu, *mut c_void) -> c_int,
+    pub graph_free: unsafe extern "C" fn(*mut c_void),
     // q4.h
     pub hc_norm: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64, f32) -> c_int,
     pub hc_lo: unsafe extern "C" fn(Gpu, *const f32, i64, *mut f32, *mut f32, i64, i64, i64) -> c_int,
@@ -109,6 +146,11 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             gate_mul: sym!("ns_q35_gate_mul"),
             gdn_gates: sym!("ns_q35_gdn_gates"),
             expand: sym!("ns_q35_expand"),
+            qk_norm_rope_pos: sym!("ns_q35_qk_norm_rope_pos"),
+            graph_begin: sym!("ns_q35_graph_begin"),
+            graph_end: sym!("ns_q35_graph_end"),
+            graph_launch: sym!("ns_q35_graph_launch"),
+            graph_free: sym!("ns_q35_graph_free"),
             hc_norm: sym!("ns_q4_hc_norm"),
             hc_lo: sym!("ns_q4_hc_lo"),
             hc_mix: sym!("ns_q4_hc_mix"),
@@ -143,6 +185,33 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                         sattn_tiered: std::mem::transmute::<*mut c_void, _>(t),
                         experts_supported: std::mem::transmute::<*mut c_void, _>(d),
                         experts: std::mem::transmute::<*mut c_void, _>(f),
+                        xattn: {
+                            let (a, b) = (s.symbol("ns_q4s_sattn_xmx_supported"), s.symbol("ns_q4s_sattn_xmx"));
+                            (!a.is_null() && !b.is_null()).then(|| (std::mem::transmute::<*mut c_void, _>(a), std::mem::transmute::<*mut c_void, _>(b)))
+                        },
+                        cat_streams: {
+                            let p = s.symbol("ns_q4s_cat_streams");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        gdec: {
+                            let p = [s.symbol("ns_q4s_kv_store_pos"), s.symbol("ns_q4s_idx_pool_pos"), s.symbol("ns_q4s_idx_ring_pos"), s.symbol("ns_q4s_idx_score_pos"), s.symbol("ns_q4s_sattn_split_pos")];
+                            p.iter().all(|x| !x.is_null()).then(|| GDec {
+                                kv_store_pos: std::mem::transmute::<*mut c_void, _>(p[0]),
+                                idx_pool_pos: std::mem::transmute::<*mut c_void, _>(p[1]),
+                                idx_ring_pos: std::mem::transmute::<*mut c_void, _>(p[2]),
+                                idx_score_pos: std::mem::transmute::<*mut c_void, _>(p[3]),
+                                sattn_split_pos: std::mem::transmute::<*mut c_void, _>(p[4]),
+                            })
+                        },
+                        pmoe: {
+                            let p = [s.symbol("ns_q4s_moe_tile_rows"), s.symbol("ns_q4s_moe_gemm_supported"), s.symbol("ns_q4s_moe_gemm"), s.symbol("ns_q4s_gather_f16")];
+                            p.iter().all(|x| !x.is_null()).then(|| PMoe {
+                                tile_rows: std::mem::transmute::<*mut c_void, _>(p[0]),
+                                supported: std::mem::transmute::<*mut c_void, _>(p[1]),
+                                gemm: std::mem::transmute::<*mut c_void, _>(p[2]),
+                                gather_f16: std::mem::transmute::<*mut c_void, _>(p[3]),
+                            })
+                        },
                     }
                 })
             }),
