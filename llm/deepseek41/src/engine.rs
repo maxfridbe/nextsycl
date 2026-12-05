@@ -4736,6 +4736,12 @@ impl<'g> Ds41<'g> {
                 READ_TRACE.lock().unwrap().push(r);
                 TIME_TRACE.lock().unwrap().push(Instant::now());
             }
+            // NS_PROFILE_FROM=N: the synced profile restarts at decode step N (decode only, past the warm-up)
+            if let Some(pr) = &self.prof {
+                if std::env::var("NS_PROFILE_FROM").ok().and_then(|v| v.parse::<u64>().ok()) == Some(n) {
+                    pr.lock().unwrap().clear();
+                }
+            }
         }
         let room = sess.max_ctx.saturating_sub(sess.pos + 1);
         let (out, tail) = match dec.next {

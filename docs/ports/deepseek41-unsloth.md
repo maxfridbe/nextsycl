@@ -268,13 +268,29 @@ of removed gaps bought ~1 ms. The stretches are also position-dependent (kv_post
 indexer's sizes, the attention's split count from the context) and the run_layers buffers (ws, the stream ring) are
 allocated a pass, so a graph needs fixed buffers and a "skip the submissions" replay mode in Ops; expected <= 3-5%.
 
-**128K (target 3), 104K-token prompt (`g104k.txt`, `NS_PROFILE=1`, 32 tokens, the round's build):** pp 769.7 (135 s; 59,099
-experts read from the drive in 86.8 s). The prompt's synced attention 66.9 s: attend 30.9, o_a 11.2, the indexer 6.8 (scores
-3.9, top-k 0.64), q_b 6.5, o_b 3.5 - the indexer is small here (unlike Qwen4's), the attend of the HCA layers (no picks: a
-row reads all its (p + 1) / 128 blocks) is what grows; the routed experts' 124.8 s (synced) are mostly the drive. Not changed.
+**128K (target 3), 104K-token prompt (`g104k.txt`, the round's build).** The prompt, `NS_PROFILE=1`, 32 tokens: pp 769.7
+(135 s; 59,099 experts read from the drive in 86.8 s); its synced attention 66.9 s: attend 30.9, o_a 11.2, the indexer 6.8
+(scores 3.9, top-k 0.64), q_b 6.5, o_b 3.5 - the attend of the HCA layers (no picks: a row reads all its (p + 1) / 128
+blocks) is what grows; the routed experts' 124.8 s (synced) are mostly the drive. Decode, unsynced, 160 tokens: **pp
+797.2, tg 11.03**, ms a token by 32 steps 130.2 96.2 77.5 **58.1** 91.3 (the last window a burst of 826 drive reads) -
+steady ~58 against ~53 at 3K, so 104K of context adds ~5 ms a token. Decode alone, synced (new `NS_PROFILE_FROM=64`:
+the profile restarts at decode step 64; steps 64-128, a step): attention 21 ms, of it attend 4.5, q_b 4.2, o_a 4.0, o_b
+3.8, q_a + kv 1.5, the indexer 1.4 + scores 0.2 + top-k 0.3 + the candidate source 0.4; mHC 2.5; expert misses 21,
+products 11. The indexer and top-k stay ~2 ms a token at 104K (unlike Qwen4's), so its blocked indexer / silo top-k
+were not ported. MemAvailable fell to 8-9 GB in these runs (the page cache's floor with 104K of prompt).
 
-**The warm-up (target 4):** not attempted - rounds 1-2 showed the drive is the limit (more read-ahead, further guesses and a
-higher replica share all lost), and decode's first 64 tokens still read ~2,250 experts.
+**mHC (target 2).** Its "5-21 ms" swing is the synced profile's: a sync and the next launch's latency on each of 80
+small sections a token. Device time is ~1.8 ms a token at 3K (`ns_ds41_hc_pre_in` 7 + 16 us a half), 2.5 ms synced at
+104K - stable; the round's fusion folded the attention's residual update into the FFN half's first launch. Nothing
+left to make cheap there.
+
+**The warm-up (target 4), measured and removed:** a prompt pass's file reads kept in the host tier as well (a copy from
+the pinned staging slot on the down lane, the least recently used host expert giving way; no extra drive reads). g3k
+256, same build, back to back: off pp 246.3 / 240.4, tg 13.40 / 13.29, decode reads 4,113; on (9,478 kept: the 3K
+prompt reads most of every layer's cold experts) pp 156-165, tg 12.90-12.99, decode reads 4,416; md5 986528b9 in all.
+The kept experts push out the profile-ranked host experts that the same pass's later layers and decode both wanted
+(prompt host hits 3,434 -> 1,046). With round 2's seeding result: the load's profile predicts decode better than this
+prompt's routing, and the warm-up is the drive's (rounds 1-2: more read-ahead and a higher replica share lost too).
 
 **What is slow now** (steady, 3K): the routed experts' products and their waits (RunK ~230 us a B70 layer, ALU-bound, plus
 the host-tier copies at 28 GB/s), the dense Q8_0 products (~350 us a B70 layer at 410-480 GB/s: q_b 84, o_a 75, o_b 87,
