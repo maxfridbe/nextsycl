@@ -368,7 +368,19 @@ pub struct Qwen4<'g> {
     kv_mode: String,
     mmvq_experts: bool,
     ctx_wanted: usize,
+    /// NS_Q4_EXACT=1: every product in float32 (the weights expanded to float32, float32 activations; no half or 8-bit
+    /// rounding) - the parity check's gold path, slow
+    exact: bool,
+    /// the indexer's inputs rounded as llama.cpp's are (NS_Q4_IDX_ROUND, default on): the block input to bfloat16 before
+    /// the BF16 projections (ggml's BF16 product converts its activations), the raw keys to half before pooling (its
+    /// index cache is half) - so a near tie between two pools is decided as the reference decides it
+    idx_round: bool,
+    /// NS_Q4_PROFILE=1: each part of a pass timed with a sync around it (slower; the totals in the report lines), by [`PARTS`]
+    profile: Option<Mutex<[(f64, u64); PARTS.len()]>>,
 }
+
+/// The parts of a pass the profile times
+const PARTS: [&str; 9] = ["embed + engram", "hc mix", "deltanet", "qsa", "hc combine", "router + ids", "routed experts", "shared expert", "head"];
 
 /// The arena a pass of `chunk` rows needs: ~0.3 MB a row of activations and scratch, and the scores of a row group
 fn arena_bytes(chunk: usize) -> usize {
@@ -499,6 +511,11 @@ impl<'g> Qwen4<'g> {
         let committed = Arc::new(AtomicUsize::new(bytes as usize + arena_n));
         let load_seconds = t0.elapsed().as_secs_f64();
         let kv_mode = env_str("NS_Q4_KV").unwrap_or_else(|| "auto".to_string());
+        let exact = env_str("NS_Q4_EXACT").is_some_and(|v| v != "0");
+        let idx_round = env_str("NS_Q4_IDX_ROUND").is_none_or(|v| v != "0");
+        if exact {
+            log("NS_Q4_EXACT: every product in float32 (the parity path; slow)".to_string());
+        }
         log(format!("{:.2} GiB on the card in {:.1} s; prompt passes of {chunk} rows (arena {:.2} GiB); K / V rows: {kv_mode}; fast decode experts: {mmvq_experts}", gib(bytes as usize), load_seconds, gib(arena_n)));
         let (dev_kv, host_kv) = (kv_bytes(&g, ctx_wanted), kv_bytes(&g, ctx_wanted));
         log(format!("plan for {ctx_wanted} cells: K / V {:.2} GiB (VRAM or pinned host), pooled keys + states {:.2} GiB on the card; after the weights and the arena {:.2} GiB of the card are left, {:.1} GiB of it spare",
@@ -524,7 +541,37 @@ impl<'g> Qwen4<'g> {
             kv_mode,
             mmvq_experts,
             ctx_wanted,
+            exact,
+            idx_round,
+            profile: env_str("NS_Q4_PROFILE").filter(|v| v != "0").map(|_| Mutex::new([(0.0, 0); PARTS.len()])),
         })
+    }
+
+    /// `f` timed as part `part` of the profile (a sync before and after) when profiling, else just run
+    fn timed<T>(&self, part: usize, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some(p) = &self.profile else { return f() };
+        self.gpu.sync()?;
+        let t0 = std::time::Instant::now();
+        let r = f()?;
+        self.gpu.sync()?;
+        let mut p = p.lock().unwrap();
+        p[part].0 += t0.elapsed().as_secs_f64();
+        p[part].1 += 1;
+        Ok(r)
+    }
+
+    /// When profiling: the time since the last lap (a sync first) into part `part` (none past the parts: the start)
+    fn lap(&self, part: usize, t0: &mut Option<std::time::Instant>) -> Result<()> {
+        let Some(p) = &self.profile else { return Ok(()) };
+        self.gpu.sync()?;
+        let now = std::time::Instant::now();
+        if let (Some(s), true) = (*t0, part < PARTS.len()) {
+            let mut p = p.lock().unwrap();
+            p[part].0 += (now - s).as_secs_f64();
+            p[part].1 += 1;
+        }
+        *t0 = Some(now);
+        Ok(())
     }
 
     fn mmvq_type_ok(k: &ffi::Api, ty: GType) -> bool {
@@ -542,8 +589,23 @@ impl<'g> Qwen4<'g> {
     }
 
     pub fn profile_lines(&self, _tokens: usize) -> Vec<String> {
-        vec![format!("[arena: {:.2} GiB, its most used {:.2} GiB, {} requests past it; committed {:.2} GiB of VRAM; planned for {} cells]", gib(self.arena.len()), gib(self.arena.peak.load(Relaxed)),
-                     self.arena.spills.load(Relaxed), gib(self.committed.load(Relaxed)), self.ctx_wanted)]
+        // what the driver reports free now (sysman), and the host's MemAvailable: the measured figures for the card
+        let free = self.gpu.memory().ok().and_then(|(_, f)| f).map_or("?".to_string(), |f| format!("{:.2}", gib(f as usize)));
+        let rss = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<usize>().ok()))
+            .unwrap_or(0)
+            * 1024;
+        vec![format!("[arena: {:.2} GiB, its most used {:.2} GiB, {} requests past it; committed {:.2} GiB of VRAM; planned for {} cells; VRAM free now {free} GiB; process RSS {:.1} GiB; host MemAvailable {:.1} GiB]",
+                     gib(self.arena.len()), gib(self.arena.peak.load(Relaxed)), self.arena.spills.load(Relaxed), gib(self.committed.load(Relaxed)), self.ctx_wanted, gib(rss), gib(mem_available()))]
+        .into_iter()
+        .chain(self.profile.as_ref().map(|p| {
+            let p = p.lock().unwrap();
+            let total: f64 = p.iter().map(|x| x.0).sum();
+            let parts: Vec<String> = PARTS.iter().zip(p.iter()).map(|(n, (s, c))| format!("{n} {:.3} s ({:.1}%, {c} calls)", s, 100.0 * s / total.max(1e-9))).collect();
+            format!("[profile, {total:.3} s timed: {}]", parts.join("; "))
+        }))
+        .collect()
     }
 
     // ---- sessions
@@ -693,6 +755,25 @@ impl<'g> Qwen4<'g> {
             }
             return Ok(());
         }
+        if self.exact {
+            // the matrix a chunk of rows at a time expanded to float32, the float32 GEMM
+            let row_bytes = ty.bytes(cols as u64).ok_or_else(|| e("row bytes"))? as usize;
+            let chunk = ((64 << 20) / (cols * 4)).max(1);
+            let m = self.ar().mark();
+            let tmp = self.ar().f32(chunk.min(rows) * cols)?;
+            let mut r0 = 0;
+            while r0 < rows {
+                let nr = chunk.min(rows - r0);
+                // SAFETY: rows [r0, r0 + nr) are inside the matrix; tmp holds nr * cols floats; y has t * rows floats.
+                unsafe {
+                    ffi::check((self.k.dequant)(raw, ty.code() as i32, w.add(r0 * row_bytes).cast(), nr * cols, tmp.fp()), "dequant")?;
+                    ffi::check((self.k.gemm)(raw, t as i64, nr as i64, cols as i64, x, cols as i64, tmp.fp().cast_const(), y.add(r0), rows as i64, 0), "gemm")?;
+                }
+                r0 += nr;
+            }
+            self.ar().rewind(m);
+            return Ok(());
+        }
         if t <= 8 && cols.is_multiple_of(256) && Self::mmvq_type_ok(self.k, ty) {
             let m = self.ar().mark();
             let xq = self.quantize(x, t, cols)?;
@@ -741,7 +822,7 @@ impl<'g> Qwen4<'g> {
     // ---- hyper-connections
 
     /// The mixed stream [t, n] and the inject weights [t, 4] (None: the final mixer's) of the streams `r` [t, 4, n]
-    fn hc_mix(&self, hc: &Hc, r: *const f32, t: usize) -> Result<(DevBuf, Option<DevBuf>)> {
+    fn hc_mix(&self, hc: &Hc, r: *const f32, t: usize, tap: Tap, sfx: &str) -> Result<(DevBuf, Option<DevBuf>)> {
         let g = &self.g;
         let (n, s, rank) = (g.n_embd, g.hc, g.hc_rank);
         let ar = self.ar();
@@ -757,12 +838,14 @@ impl<'g> Qwen4<'g> {
         unsafe {
             ffi::check((self.k.hc_norm)(self.raw(), r, hc.norm.fp(), xn.fp(), t as i64, s as i64, n as i64, g.eps), "hc_norm")?;
         }
+        tap(&format!("hc_norm{sfx}"), &xn)?;
         self.matmul(&hc.down_inject, &xn, t, &li)?;
         // SAFETY: as above.
         unsafe {
             ffi::check((self.k.hc_lo)(self.raw(), li.fp(), ld as i64, lo.fp(), inj.as_ref().map_or(std::ptr::null_mut(), |b| b.fp()), t as i64, rank as i64, s as i64), "hc_lo")?;
         }
         self.matmul(&hc.up, &lo, t, &gate)?;
+        tap(&format!("hc_gate{sfx}"), &gate)?;
         // SAFETY: as above.
         unsafe {
             ffi::check((self.k.hc_mix)(self.raw(), xn.fp(), gate.fp(), mixed.fp(), t as i64, s as i64, n as i64), "hc_mix")?;
@@ -844,6 +927,7 @@ impl<'g> Qwen4<'g> {
         unsafe {
             ffi::check((self.k.gdn_gates)(raw, alpha.fp(), beta.fp(), a.dt.fp(), a.a.fp(), eg.fp(), t as i64, hv as i64, d as i64), "gdn_gates")?;
             ffi::check((self.k.conv_silu)(raw, qkv.fp(), st.conv.fp(), a.conv.fp(), co.fp(), t as i64, cd as i64, g.gdn_conv as i32, std::ptr::null_mut()), "conv_silu")?;
+            tap(&format!("conv_output_silu-{l}"), &co)?;
             ffi::check((self.k.expand)(raw, co.fp(), cd as i64, q.fp(), t as i64, hk as i64, hv as i64, d as i64), "expand q")?;
             ffi::check((self.k.expand)(raw, co.fp().add(qd), cd as i64, kk.fp(), t as i64, hk as i64, hv as i64, d as i64), "expand k")?;
             ffi::check((self.k.expand)(raw, co.fp().add(2 * qd), cd as i64, v.fp(), t as i64, hv as i64, hv as i64, d as i64), "expand v")?;
@@ -853,6 +937,7 @@ impl<'g> Qwen4<'g> {
             ffi::check((self.k.gdn_out)(raw, o.fp(), z.fp(), inner as i64, a.norm.fp(), y.fp(), t as i64, hv as i64, d as i64, g.eps), "gated norm")?;
         }
         tap(&format!("attn_output-{l}"), &o)?;
+        tap(&format!("final_output-{l}"), &y)?;
         self.matmul(&a.out, &y, t, &out)?;
         ar.rewind(m);
         Ok(out)
@@ -860,7 +945,7 @@ impl<'g> Qwen4<'g> {
 
     /// A QSA layer on h [t, n] at positions p0..: its output [t, n]
     #[allow(clippy::too_many_arguments)]
-    fn qsa_layer(&self, a: &Qsa, c: &Cache, cap: usize, h: &DevBuf, t: usize, p0: usize) -> Result<DevBuf> {
+    fn qsa_layer(&self, a: &Qsa, c: &Cache, cap: usize, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap) -> Result<DevBuf> {
         let g = &self.g;
         let (hq, hkv, d, n) = (g.n_head, g.n_head_kv, g.head_dim, g.n_embd);
         let (id, ih) = (g.idx_dim, g.idx_heads);
@@ -883,18 +968,38 @@ impl<'g> Qwen4<'g> {
             ffi::check((self.k.qk_norm_rope)(raw, kr.fp(), (hkv * d) as i64, d as i64, kn.fp(), (hkv * d) as i64, t as i64, hkv as i64, d as i64, a.kn.fp(), eps, n_rot, theta, p0 as i64), "k norm rope")?;
             ffi::check((self.k.kv_store)(raw, kn.fp(), (hkv * d) as i64, vr.fp(), (hkv * d) as i64, t as i64, hkv as i64, d as i64, cap as i64, p0 as i64, c.k.ptr(), c.v.ptr()), "kv_store")?;
         }
+        tap(&format!("Qcur-{l}"), &qn)?;
+        // (llama.cpp's last write of "Kcur" is the raw projection: its graph runs the rotated copy into the cache first)
+        tap(&format!("Kcur-{l}"), &kr)?;
+        tap(&format!("Kcur_roped-{l}"), &kn)?;
+        tap(&format!("Vcur-{l}"), &vr)?;
         // the indexer: raw keys of these cells -> the pools they complete; the queries
         let kraw = ar.f32(t * id)?;
         let iqp = ar.f32(t * ih * id)?;
         let qi = ar.f32(t * ih * id)?;
-        self.matmul_f32(&a.ik, id, n, h, t, &kraw)?;
-        self.matmul_f32(&a.iq, ih * id, n, h, t, &iqp)?;
+        let hb = if self.idx_round {
+            let b = ar.f32(t * n)?;
+            // SAFETY: h and b t * n floats.
+            ffi::check(unsafe { (self.k.round)(raw, h.fp(), b.fp(), (t * n) as i64, 1) }, "round bf16")?;
+            Some(b)
+        } else {
+            None
+        };
+        let hi = hb.as_ref().unwrap_or(h);
+        self.matmul_f32(&a.ik, id, n, hi, t, &kraw)?;
+        self.matmul_f32(&a.iq, ih * id, n, hi, t, &iqp)?;
+        tap(&format!("indexer_k_raw-{l}"), &kraw)?;
+        if self.idx_round {
+            // SAFETY: kraw t * id floats.
+            ffi::check(unsafe { (self.k.round)(raw, kraw.fp(), kraw.fp(), (t * id) as i64, 0) }, "round half")?;
+        }
         // SAFETY: kraw t * 128 floats, the ring [4][128], pooled [cap / 4 + 2][128] half; iqp / qi t * 4 * 128.
         unsafe {
             ffi::check((self.k.idx_pool)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, p0 as i64, id as i64, eps, n_rot, theta), "idx_pool")?;
             ffi::check((self.k.idx_ring)(raw, kraw.fp(), c.ring.fp(), t as i64, p0 as i64, id as i64), "idx_ring")?;
             ffi::check((self.k.qk_norm_rope)(raw, iqp.fp(), (ih * id) as i64, id as i64, qi.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64, a.iqn.fp(), eps, n_rot, theta, p0 as i64), "indexer q")?;
         }
+        tap(&format!("indexer_q-{l}"), &qi)?;
         let pools = (p0 + t) / g.kpool;
         let top = pools.min(g.idx_top / g.kpool);
         let att = ar.f32(t * hq * d)?;
@@ -924,10 +1029,12 @@ impl<'g> Qwen4<'g> {
                 r0 += gr;
             }
         }
+        tap(&format!("kqv_out-{l}"), &att)?;
         // SAFETY: att t * H * D floats; qf's gates at row stride 2 H D.
         unsafe {
             ffi::check((self.k.gate_mul)(raw, att.fp(), qf.fp(), (hq * d * 2) as i64, t as i64, hq as i64, d as i64), "gate_mul")?;
         }
+        tap(&format!("attn_gated-{l}"), &att)?;
         self.matmul(&a.o, &att, t, &out)?;
         ar.rewind(m);
         Ok(out)
@@ -944,18 +1051,22 @@ impl<'g> Qwen4<'g> {
         let raw = self.raw();
         let out = ar.f32(t * n)?;
         let m = ar.mark();
+        let mut t0 = None;
+        self.lap(usize::MAX, &mut t0)?;
         let logits = ar.f32(t * ne)?;
         let ids = ar.bytes(t * nu * 4)?;
         let wts = ar.f32(t * nu)?;
         self.matmul(&w.router, h, t, &logits)?;
+        tap(&format!("ffn_moe_logits-{l}"), &logits)?;
         // SAFETY: logits t * E floats, ids / wts t * K.
         ffi::check(unsafe { (self.k.route)(raw, logits.fp(), ids.ptr().cast::<i32>(), wts.fp(), t as i64, ne as i64, nu as i64) }, "route")?;
         // the routed experts' sum into `out`
         let mut idb = vec![0u8; t * nu * 4];
         ids.read(0, &mut idb)?;
         let idv: Vec<usize> = idb.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize).collect();
+        self.lap(5, &mut t0)?;
         out.fill(0)?;
-        if t == 1 && self.mmvq_experts {
+        if t == 1 && self.mmvq_experts && !self.exact {
             let mm = ar.mark();
             let xq = self.quantize(h.fp(), 1, n)?;
             let yg = ar.f32(nu * ff)?;
@@ -1028,6 +1139,7 @@ impl<'g> Qwen4<'g> {
                 at += cnt;
             }
         }
+        self.lap(6, &mut t0)?;
         tap(&format!("ffn_moe_out-{l}"), &out)?;
         // the shared expert, behind its sigmoid gate
         let sg = ar.f32(t * g.ff_shared)?;
@@ -1054,6 +1166,7 @@ impl<'g> Qwen4<'g> {
         tap(&format!("ffn_shexp_gated-{l}"), &shg)?;
         // SAFETY: out / shg t * n floats.
         ffi::check(unsafe { (self.k.add)(raw, out.fp(), shg.fp(), (t * n) as i64) }, "add")?;
+        self.lap(7, &mut t0)?;
         tap(&format!("ffn_out-{l}"), &out)?;
         ar.rewind(m);
         Ok(out)
@@ -1110,34 +1223,34 @@ impl<'g> Qwen4<'g> {
             for l in 0..g.n_layer {
                 let lw = &self.layers[l];
                 if l == g.ple_layer {
-                    self.ple_block(s, l, &r, t, tokens, &mut *tap)?;
+                    self.timed(0, || self.ple_block(s, l, &r, t, tokens, &mut *tap))?;
                 }
                 let m = ar.mark();
-                let (mixed, inj) = self.hc_mix(&lw.hc_attn, r.fp(), t)?;
+                let (mixed, inj) = self.timed(1, || self.hc_mix(&lw.hc_attn, r.fp(), t, &mut *tap, &format!("-{l}")))?;
                 let inj = inj.ok_or_else(|| e("hc inject"))?;
                 tap(&format!("hc_mixed-{l}"), &mixed)?;
                 let cur = match &lw.mix {
                     Mixer::Gdn(a) => {
-                        let o = self.gdn_layer(a, &s.gdn[gi], l, &mixed, t, &mut *tap)?;
+                        let o = self.timed(2, || self.gdn_layer(a, &s.gdn[gi], l, &mixed, t, &mut *tap))?;
                         gi += 1;
                         tap(&format!("linear_attn_out-{l}"), &o)?;
                         o
                     }
                     Mixer::Qsa(a) => {
-                        let o = self.qsa_layer(a, &s.qsa[qi], s.cap, &mixed, t, p0)?;
+                        let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], s.cap, &mixed, t, p0, l, &mut *tap))?;
                         qi += 1;
                         tap(&format!("attn_output-{l}"), &o)?;
                         o
                     }
                 };
-                self.hc_combine(&r, &cur, &inj, t)?;
+                self.timed(4, || self.hc_combine(&r, &cur, &inj, t))?;
                 ar.rewind(m);
                 let m = ar.mark();
-                let (mixed, inj) = self.hc_mix(&lw.hc_ffn, r.fp(), t)?;
+                let (mixed, inj) = self.timed(1, || self.hc_mix(&lw.hc_ffn, r.fp(), t, &mut *tap, &format!("-{l}#2")))?;
                 let inj = inj.ok_or_else(|| e("hc inject"))?;
                 tap(&format!("hc_mixed-{l}#2"), &mixed)?;
                 let cur = self.ffn(l, &mixed, t, &mut *tap)?;
-                self.hc_combine(&r, &cur, &inj, t)?;
+                self.timed(4, || self.hc_combine(&r, &cur, &inj, t))?;
                 tap(&format!("l_last-{l}"), &r)?;
                 ar.rewind(m);
             }
@@ -1163,10 +1276,12 @@ impl<'g> Qwen4<'g> {
         }
         // the head on the last n_out rows
         let rows = unsafe { r.fp().add((t - n_out) * hcn * n) };
-        let (mixed, _) = self.hc_mix(&self.head, rows, n_out)?;
-        tap("result_norm", &mixed)?;
         let logits = ar.f32(n_out * g.n_vocab)?;
-        self.prod(self.output.ty, self.output.ptr(), self.output.rows, self.output.cols, mixed.fp(), n_out, logits.fp())?;
+        self.timed(8, || {
+            let (mixed, _) = self.hc_mix(&self.head, rows, n_out, &mut *tap, "")?;
+            tap("result_norm", &mixed)?;
+            self.prod(self.output.ty, self.output.ptr(), self.output.rows, self.output.cols, mixed.fp(), n_out, logits.fp())
+        })?;
         tap("result_output", &logits)?;
         let all = logits.to_f32()?;
         Ok(all.chunks(g.n_vocab).map(<[f32]>::to_vec).collect())

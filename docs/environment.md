@@ -1035,6 +1035,9 @@ Qwen4-35B-A3B (`llm/qwen4`, its kernels `kernels/llm/qwen4`; docs/ports/qwen4-35
 | `NS_Q4_KV` | auto | Where a qwen4 session's K / V rows live: `dev` (VRAM), `host` (pinned host memory the kernels read in place: QSA reads ~2 K cells a token), `auto` (VRAM when the cache fits beside the weights, the arena and the spare, else host) (--opt-kv) | llm qwen4 |
 | `NS_Q4_SPARE_GIB` | 1.9 | VRAM the qwen4 engine keeps free beside the weights, the arena and a device KV cache (never below 1.6: a VRAM spill hangs the box) (--opt-vram-gib) | llm qwen4 |
 | `NS_Q4_PLE_PREFETCH` | 1 | 0: a decode pass's engram rows read one after another, not asked for together first (fadvise WILLNEED) | llm qwen4 |
+| `NS_Q4_EXACT` | 0 | 1: every qwen4 product in float32 (the weights expanded to float32, no half or 8-bit activation rounding): the parity check's gold path (llama.cpp on the F32-expanded file: cosine 1.000000 on the short prompt), slow | llm qwen4 |
+| `NS_Q4_IDX_ROUND` | 1 | The QSA indexer's inputs rounded as llama.cpp's are: the block input to bfloat16 before the BF16 indexer projections, the raw keys to half before pooling (its index cache), so near-tied pools are picked as the reference picks them; 0: float32 | llm qwen4 |
+| `NS_Q4_PROFILE` | 0 | 1: each part of a qwen4 pass timed with a sync around it (slower); the totals by part in the report lines | llm qwen4 |
 
 ## Tests and checks
 
@@ -1048,7 +1051,7 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_L3_REF_THREADS` | 16 | reference/ling3/l3-dump.sh: the reference's CPU threads | reference/ling3/l3-dump.sh |
 | `NS_Q4_REF_LLAMA` | ~/src/llama.cpp-ling | reference/qwen4/q4-dump.sh: the llama.cpp checkout the qwen4 reference is built in | reference/qwen4/q4-dump.sh |
 | `NS_Q4_REF_MODEL` | the UD-Q4_K_XL's first shard on hardac1 | reference/qwen4/q4-dump.sh: the model file the reference reads | reference/qwen4/q4-dump.sh |
-| `NS_Q4_REF_MEM` | 36g | reference/qwen4/q4-dump.sh: the reference container's memory cap | reference/qwen4/q4-dump.sh |
+| `NS_Q4_REF_MEM` | 20g | reference/qwen4/q4-dump.sh: the reference container's memory cap | reference/qwen4/q4-dump.sh |
 | `NS_Q4_REF_THREADS` | 16 | reference/qwen4/q4-dump.sh: the reference's CPU threads | reference/qwen4/q4-dump.sh |
 | `NS_CHECK_COND` | the reference's cond_latents.npy | edit-dit check: a raw float32 file of condition latents to use instead | image qwenimage21 (check) |
 | `NS_CHECK_EMBEDS` | the reference's embeddings | edit-dit check: a raw float32 file of embeddings to use instead (the engine's own, to see their effect) | image qwenimage21 (check) |
@@ -1063,6 +1066,7 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_CHECK_PICTURE` | edit-pre check fails | edit-pre check: the original picture (PNG) resized and compared with the reference's | image qwenimage21 (check) |
 | `NS_CHECK_PROMPT` | no ids compared | edit-te check: an edit prompt whose token ids are compared with the reference's | image qwenimage21 (check) |
 | `NS_CHECK_SAVE` | off | llm check: DIR gets this engine's tensors too (<name>.f32), beside the reference's | cli (llm check) |
+| `NS_CHECK_SAVE_ONLY` | all | llm check with NS_CHECK_SAVE: only the tensors whose names contain one of these (comma list, e.g. `ffn_moe_logits`) | cli (llm check) |
 | `NS_TAP_SAVE` | off | llm generate: DIR gets every named step of the prompt's pass (<name>.f32, the last chunk's) - two runs' folders compared offline | cli (llm generate) |
 | `NS_DUMP_DIR` | ns-dump | Directory llama-ns-dump writes its float32 tensors and index.tsv to | reference/llama-dump (ns-dump.cpp, llama.cpp parity tool) |
 | `NS_DUMP_RE` | the GLM layer outputs (inp_embd, attn_norm-N, l_out-N, result_output, ...) | Regex of the llama.cpp graph tensor names llama-ns-dump writes | reference/llama-dump (ns-dump.cpp, llama.cpp parity tool) |

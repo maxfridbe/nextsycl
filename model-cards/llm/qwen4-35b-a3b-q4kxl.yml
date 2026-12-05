@@ -10,11 +10,11 @@ title: Qwen4-35B-A3B UD-Q4_K_XL (one card, 1M context)
 summary: 'Qwen4-35B-A3B, a 35B mixture of experts (3B active; Gated DeltaNet and sparse QSA attention, 256 experts) in Unsloth''s UD-Q4_K_XL (36 GB with its engram table), on ONE card at its full 1,048,576-token context: the trunk (23 GB) in VRAM, the K / V rows of the long context in pinned host memory the kernels read in place. Thinking on or off, tool calls, text only.'
 about: 'Qwen''s Qwen4-35B-A3B (the `qwen4exp` architecture in its fused layout): 40 layers of 2,048, each the residual as four hyper-connected streams; three of every four layers Gated DeltaNet (a fixed-size state), the fourth QSA - gated attention (16 heads, 2 KV heads of 256) over the cells an indexer picks (the best 512 pools of 4 cells by pooled-key score, and the newest cells), so a token reads ~2 K cells whatever the context; 256 experts (8 a token) and a shared one in every layer; an engram block (n-gram hashed rows of a 160M-row table, 11.5 GB, read from the file) at layer 1. Unsloth''s UD-Q4_K_XL: attention, DeltaNet, hyper-connections and shared experts Q8_0, routed experts Q4_K / Q5_K with Q6_K / Q5_K down. Text only; the file''s MTP block is not used yet.'
 gpus: '0|1'                     # one of the cards, the B70 preferred: the whole model on whichever has the room
-vram_gib: 26.5                  # estimated from the plan (docs/ports/qwen4-35b-a3b.md): the weights 22.75 GiB, the arena ~1.0, pooled keys + states 0.7 at 1M; re-measured by the first run on the box
-ram_gib: 24                     # the K / V rows of the full context in pinned host memory (20 GiB at 1M: half precision) + the process
+vram_gib: 25.5                  # measured (B65, a 1,048,576-cell session): 24.5 GiB used (7.38 of 31.9 free; committed 23.96), + the 32K session's K / V in VRAM 0.7
+ram_gib: 22                     # measured: MemAvailable fell 20.5 GiB with the 1M session (its K / V 20 GiB pinned host, half) + the process 0.7 GiB
 ram_cache_gib: 11.5             # the engram table, read from the file through the page cache (reclaimable)
 streams: true                   # the engram rows are read from the file as decode needs them
-ctx: '1048576'
+ctx: '1048576,32768'          # two sessions (--parallel 2): ONE of the full context (its K / V 20 GiB pinned host), one of 32K (in VRAM); never 2 x 1M (40 GiB pinned)
 tools: true
 tasks: true
 env: {}

@@ -292,6 +292,23 @@ int ns_q4_add(ns_gpu* g, float* y, const float* x, int64_t n) {
     NS_CATCH
 }
 
+// y = x rounded to half (mode 0) or bfloat16 (mode 1, round to nearest even, as ggml's fp32 -> bf16), kept as float32
+int ns_q4_round(ns_gpu* g, const float* x, float* y, int64_t n, int mode) {
+    NS_TRY
+    if (n <= 0) return 0;
+    if (mode == 0) {
+        g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) { y[id[0]] = (float) (half) x[id[0]]; });
+    } else {
+        g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+            uint32_t u = sycl::bit_cast<uint32_t>(x[id[0]]);
+            if ((u & 0x7fffffffu) <= 0x7f800000u) u = (u + (0x7fffu + ((u >> 16) & 1u))) & 0xffff0000u;   // (NaN kept)
+            y[id[0]] = sycl::bit_cast<float>(u);
+        });
+    }
+    return 0;
+    NS_CATCH
+}
+
 // ---- the engram block
 
 int ns_q4_ple_gate(ns_gpu* g, const float* key, const float* hid, const float* nk, const float* nq, float* gate, int64_t T, int64_t S, int64_t N, float eps) {

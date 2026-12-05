@@ -11,6 +11,7 @@ pub type Gpu = *mut c_void;
 
 pub struct Api {
     // glm.h
+    pub dequant: unsafe extern "C" fn(Gpu, c_int, *const c_void, usize, *mut f32) -> c_int,
     pub dequant_f16: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, *mut u16) -> c_int,
     pub gemm: unsafe extern "C" fn(Gpu, i64, i64, i64, *const f32, i64, *const f32, *mut f32, i64, c_int) -> c_int,
     pub gemm_f16: unsafe extern "C" fn(Gpu, i64, i64, i64, *const u16, i64, *const u16, *mut f32, i64, c_int) -> c_int,
@@ -44,6 +45,7 @@ pub struct Api {
     pub dot_rows: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64) -> c_int,
     pub shared_add: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, i64, i64) -> c_int,
     pub add: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64) -> c_int,
+    pub round: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, c_int) -> c_int,
     pub ple_gate: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *const f32, *mut f32, i64, i64, i64, f32) -> c_int,
     pub ple_gated: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int,
     pub ple_conv: unsafe extern "C" fn(Gpu, *const f32, *mut f32, *mut f32, *const f32, *mut f32, i64, i64, i64, i64) -> c_int,
@@ -73,6 +75,7 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             }};
         }
         Ok(Api {
+            dequant: sym!("ns_dequant"),
             dequant_f16: sym!("ns_dequant_f16"),
             gemm: sym!("ns_gemm"),
             gemm_f16: sym!("ns_gemm_f16"),
@@ -104,6 +107,7 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             dot_rows: sym!("ns_q4_dot_rows"),
             shared_add: sym!("ns_q4_shared_add"),
             add: sym!("ns_q4_add"),
+            round: sym!("ns_q4_round"),
             ple_gate: sym!("ns_q4_ple_gate"),
             ple_gated: sym!("ns_q4_ple_gated"),
             ple_conv: sym!("ns_q4_ple_conv"),

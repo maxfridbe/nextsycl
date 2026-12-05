@@ -44,6 +44,9 @@ int ns_q4_shared_add(ns_gpu* g, float* y, const float* sh, const float* gl, int6
 /* y [rows, N] += x [rows, N] (a vector of n) */
 int ns_q4_add(ns_gpu* g, float* y, const float* x, int64_t n);
 
+/* y [n] = x rounded to half (mode 0) or bfloat16 (mode 1: round to nearest even, ggml's fp32 -> bf16), as float32 (y may be x) */
+int ns_q4_round(ns_gpu* g, const float* x, float* y, int64_t n, int mode);
+
 /* ---- the engram block (layer 1) ---- */
 /* gate [T, S]: key / hid [T, S, N] each RMS-normed per stream (weights nk, nq [S, N]), s = (key . query) / sqrt(N),
  * gate = sigmoid(sign(s) sqrt(max(|s|, 1e-6))) */

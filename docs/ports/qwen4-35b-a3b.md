@@ -89,9 +89,86 @@ Reference: llama.cpp (CPU, same GGUF), dumps from `reference/qwen4/q4-dump.sh`, 
 | needle at 50,116 tokens | found (`cobalt-heron-4471`) |
 | needle at 203,867 tokens, context allocated 1,048,576 | found |
 
-Open: the check's last-layer taps (`ffn_moe_out-39`, `l_last-39`) compare at ~0 in both runs while `hc_mixed-39` and the
-logits are 0.97: likely the reference's last-layer rows/taps differ (output-row pruning), not yet proved. `attn_output-N`
-tap semantics were changed to the block output after the first run and not re-run.
+(The first table above is the first worker's; the follow-up below supersedes its open points.)
+
+### Parity, round 2: a float32 reference (2026-12-04)
+
+**Two references.** llama.cpp on the UD-Q4_K_XL file quantizes its activations (Q8_0 / Q8_K blocks for the quantized
+matrices, bfloat16 for the BF16 indexer projections), so it is itself a noisy reference. A second one: the same weights
+expanded to float32 by `llama-quantize --allow-requantize --token-embedding-type iq4_nl <shard 1> out.gguf F32` (the
+embedding and engram tables kept as stored; the indexer projections stay BF16 - llama-quantize leaves them), run the same way
+(`NS_Q4_REF_MODEL=<that file> reference/qwen4/q4-dump.sh`). The engine was checked against both, in its default path and
+in `NS_Q4_EXACT=1` (every product in float32: the weights expanded to float32, float32 activations). `reference/qwen4/
+cmp-dumps.py` compares two dumps; `route-ties.py` compares the router's choices.
+
+| comparison (short prompt, 35 tokens) | layer 0 | layer 20 | layer 38 | logits |
+|---|---|---|---|---|
+| llama.cpp Q4 against llama.cpp F32 (the reference's own noise) | 0.99991 (hc_mixed rel 1.35e-2) | 0.9926 | 0.9871 | 0.956 |
+| engine default against llama.cpp F32 | 1.000000 | 0.9981 | 0.9956 | 0.9906 |
+| engine `NS_Q4_EXACT=1` against llama.cpp F32 | 1.000000 | 1.000000 | 1.000000 | 1.000000 (rel 4.7e-5) |
+
+(hc_mixed-N cosines.) The exact path equals the float32 reference at every tap of every layer on the short prompt: the
+engine's math is the reference's. The default path's drift is its half-precision prompt products (activations and expanded
+weights as half), smaller than the Q4 reference's own (its 8-bit activations); the engine against llama.cpp Q4 therefore
+shows the reference's noise (0.96 logits), not the engine's.
+
+**Long prompt (3,638 tokens: a 2,048-row pass, then 1,590 rows compared).** The first difference in the exact path was the
+indexer: llama.cpp's BF16 indexer product rounds its input to bfloat16 and its index cache holds the raw keys as half, so
+its pool scores differ from float32 ones by ~1e-3 and near-tied pools are picked differently (QSA layer 3 onward). The
+engine now rounds the same way (`NS_Q4_IDX_ROUND`, default on: indexer_k_raw-3 rel 1.2e-3 -> 1.2e-4). What remains is
+**routing ties**: with exact products the first layer that differs is 6, where ONE row of 1,590 picks a different 8th expert
+- the reference's own margin between its 8th and 9th logit there is 4.6e-5 - and the difference spreads (layer 10: 6 rows,
+20: 261, 35: 739 rows, each at a reference margin of 1e-6 .. 1e-1; `route-ties.py`).
+
+| long prompt | l_last-10 | l_last-20 | l_last-30 | l_last-38 | logits | next token |
+|---|---|---|---|---|---|---|
+| llama.cpp Q4 against F32 | | | | | 0.968 | 6458 "•" against F32's 8160 "Here" (F32's margin 2.03) |
+| engine exact against F32 | 0.999996 | 0.99917 | 0.99642 | 0.99565 | 0.99855 | 8160 "Here" = F32 |
+| engine default against F32 | 0.99985 | 0.99695 | 0.99165 | 0.98989 | 0.9885 | 6458 "•" (25.334 vs "Here" 25.316) |
+| engine default against llama.cpp Q4 (one 3,638-row pass) | 0.99883 | 0.99029 | 0.98035 | 0.97808 | 0.9757 | 6458 = Q4 |
+
+**Greedy runs, 32 tokens** (`llm generate --ids <prompt> --max 32 --ignore-eos --gen-out`, against the dump's gen.txt):
+
+| run | against | result |
+|---|---|---|
+| short, default and exact | both references | the whole answer (8 tokens to `<|im_end|>`) equal |
+| long, exact | llama.cpp F32 (ub 2048) | **32 of 32 equal** |
+| long, default | llama.cpp Q4 (ub 2048) | 31 of 32 equal: token 6 differs (ours 15787, the reference 15135) where the reference's own top-1 / top-2 gap is 0.34; every token after it equal again |
+
+So the default path follows llama.cpp on this file (its quantized-activation numerics pick the same "•"), and the exact path
+follows the float32 model; the two references themselves part at the first token. The ~0.98 cosines of the default path in
+the coda are half-precision noise multiplied by routing ties, the same size as the Q4 reference's distance from F32.
+
+**Last-layer taps (proved).** llama.cpp prunes its last layer to the rows it returns logits for (`inp_out_ids`) right after
+the attention: its index has `hc_mixed-39#2`, `ffn_moe_out-39`, `ffn_out-39`, `l_last-39` as ONE row ([2048, 1] / [2048, 4,
+1]) while `hc_mixed-39` and `attn_output-39` have all 35. The check compared that row with our first: cosine ~0. It now takes
+our last row for a reference tensor with fewer rows than the pass (cli `check`): ffn_moe_out-39 0.96 / l_last-39 0.96
+against Q4, in line with hc_mixed-39 and the logits.
+
+**attn_output in DeltaNet layers (re-run).** llama.cpp's `attn_output-N` of a DeltaNet layer is the delta rule's raw output
+[128, 32 heads, T]; the tap is now that (it was the block output): 0.9998-0.99997 in the early layers against Q4, 1.000000
+exact against F32. (llama.cpp's `Kcur` tap is its last write, the raw K projection; ours is too, `Kcur_roped` the rotated one.)
+
+The decode path (one row: Q8_1 activations into the shared mmvq products, as llama.cpp's) against the prompt path: logits
+cosine 0.97-0.99 on the short prompt, 1.0000000 with `NS_Q4_EXACT=1` - the same activation-rounding sensitivity.
+
+### Directives (B65, `nextsycl llm serve` on a private port in the build copy, 2026-12-04)
+
+- `/v1/chat/completions` plain and streamed (`reasoning_content` deltas, then `content`), `/internal_api/chat`, `/v1/models`,
+  `/health` answer; the control routes on the server's socket.
+- Thinking toggle: `reasoning_effort: low` renders `<think></think>` (answer only, empty `reasoning_content`); `high`
+  thinks first. The template (`nextsycl_tok::qwen4_chat`) was read against the file's `tokenizer.chat_template`: system turn
+  `Reasoning effort is set to <off|low|high|xhigh>.` (+ tools and the call format), turns as they come, assistant turns
+  `<think>R</think>C` + calls, tool turns, then `<|im_start|>assistant\n<think>` (closed for effort off); default high.
+- Prompt cache (Directive 1, `<|im_start|>user` in USER_TURNS): a conversation's second turn after two other conversations
+  reused 624 of 649 tokens from a checkpoint, a new conversation with the same system prompt 604 of 618 (the checkpoint at
+  its user-turn marker); a turn right after its first reused 34 of 53 from the live session.
+- Run statistics: every request is in the server's request log (`/internal_api/server/requests`: api, model,
+  prompt_tokens, reused, generated, read_seconds, generate_seconds, tok_s, finish), which the front door's recorder reads into
+  statistics.db (`glue/serve/src/home/stats.rs`, engine-independent). A private front door was not started (it would
+  manage the cards), so the db write itself was not exercised for this model.
+- `cli/nextsycl/tests/architecture.rs` passes (the qwen4 kind is in its engine list: the template's user-turn markers,
+  options, environment).
 
 ## Speed (B70, one card, UD-Q4_K_XL, plain engine, no graphs / no silo)
 
@@ -102,4 +179,47 @@ tap semantics were changed to the block output after the first run and not re-ru
 | 203,867 (ctx 1,048,576) | 339 pp (600.9 s) | ~15 tg (10 tokens) | KV 20 GiB pinned host |
 
 VRAM at the full 1,048,576 context: 23.96 GiB committed of 31.9 GiB (about 7.9 GiB free); host pinned 20 GiB, MemAvailable
-stayed above 17 GiB. The B65 and the 2K / 8K / 32K rows are not yet measured.
+stayed above 17 GiB.
+
+### Phase 1 speed rows at the full context (B65, 2026-12-04)
+
+`llm generate --prompt-file <needle-128k.txt cut to size> --ctx 1048576 --max 128 --ignore-eos --effort low` (speed.sh in the
+work dir): every row with a 1,048,576-cell session, so the K / V rows are in pinned host memory even for the short prompts.
+pp = prompt tokens/s, tg = generation tokens/s (128 generated).
+
+| prompt | pp | tg | VRAM free after (driver) | MemAvailable |
+|---|---|---|---|---|
+| 1,949 | 382.6 | 17.48 | 7.38 GiB | 35.8 GiB |
+| 7,929 | 396.1 | 17.53 | 7.38 GiB | 35.8 GiB |
+| 32,091 | 358.3 | 16.88 | 7.38 GiB | 33.7 GiB |
+| 203,867 | 276.6 (736.9 s) | 13.13 | 7.38 GiB | 35.4 GiB |
+
+The same 1,949-token prompt with a session of its own size (K / V in VRAM): pp 667.5, tg 18.18 - the host-resident cache
+costs the prompt passes ~40% (their attention reads every selected cell over PCIe), little at decode. The B70 rows were not
+run in this round (GPU 0 had production work; the first worker's B70 rows are the table above).
+
+**Profile (B65, `NS_Q4_PROFILE=1`, 1,949-token prompt + 64 tokens, K / V in VRAM; each part synced, so slower than real):**
+a prompt pass 2.8 s, of it QSA 63% (1.77 s: the attention over ~2 K selected cells a row, scalar float32 in the engine's
+own kernel), routed experts + router 23%, DeltaNet 10%, hyper-connection mixes 4%. A decode step (the 64 tokens' share):
+QSA ~26 ms (the plain kernel runs a work-group a key head: 2 work-groups for a decode row), routed experts ~5 ms, router +
+the ids' read-back ~11 ms (40 host syncs a token), DeltaNet ~5 ms, mixes ~3 ms. Unprofiled a decode step is ~55-57 ms:
+far above the ~6 ms its ~2.9 GB of weights take at the card's bandwidth, so launch- and latency-bound (about 3,200 launches
+and 40 host syncs a token) with one slow kernel (QSA).
+
+### Memory and admission
+
+- VRAM: 24.5 GiB used with a 1M session (7.4 free of 31.9 on the B65); the card's `vram_gib` 25.5 covers the 32K second
+  session's K / V in VRAM. The engine plans from what the device reports and keeps `NS_Q4_SPARE_GIB` (1.9) free.
+- Host: the 1M session's K / V are 20 GiB of pinned host memory (MemAvailable fell ~20 GiB); card `ram_gib` 22. The card's
+  `ctx` is now `1048576,32768`: with a single value every one of the server's `--parallel` 2 sessions was that long, i.e.
+  40 GiB pinned.
+- What protects host memory: the front door's host-memory rule (`glue/serve/src/home/life.rs` `ram_room` / `wait_ram`): a
+  model whose entry or card states `ram_gib` loads only when MemAvailable less the warm caches the loaded models declare
+  (`ram_cache_gib`) leaves its `ram_gib` + 4 GiB (RAM_MARGIN_MB); idle holders are evicted for it, else it waits or answers
+  no_room. Ling (`ram_gib: 46`) and this model (22) both state theirs, so whichever comes second waits for or evicts the
+  other: 44 + 20 GiB of pinned memory cannot be committed together through the door. The engine itself also refuses a
+  host-resident session that would leave less than 8 GiB of MemAvailable (`engine.rs` `session`).
+- What is missing: the door's margin (4 GiB) is below the box's 8 GiB floor; the rule is checked at load only (the
+  sessions are made at the server's start, so in practice at load); models without `ram_gib`, CPU-side jobs and test runs
+  outside the door are not counted; MemAvailable includes page cache that the engram table (11.5 GB, declared as
+  `ram_cache_gib`) and other models' files re-fill.

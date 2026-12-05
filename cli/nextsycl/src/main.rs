@@ -480,7 +480,12 @@ fn check(model: &Path, dump: &Path, gpus: &[usize]) -> Result<(), String> {
         let Some(&n) = index.get(name) else { return Ok(()) };
         let mine = b.to_f32()?;
         // NS_CHECK_SAVE=DIR: this engine's tensors too, as <name>.f32 (for a closer look than a cosine)
-        if let Ok(dir) = std::env::var("NS_CHECK_SAVE") {
+        // (NS_CHECK_SAVE_ONLY=a,b: only the names that contain one of these)
+        let wanted = match std::env::var("NS_CHECK_SAVE_ONLY") {
+            Ok(o) => o.split(',').any(|p| !p.is_empty() && name.contains(p)),
+            Err(_) => true,
+        };
+        if let (Ok(dir), true) = (std::env::var("NS_CHECK_SAVE"), wanted) {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.f32")), mine.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
         }
         let path = dump.join(format!("{name}.f32"));
@@ -491,13 +496,16 @@ fn check(model: &Path, dump: &Path, gpus: &[usize]) -> Result<(), String> {
             return Ok(());
         }
         // per-token tensors: the reference has `total` rows (or one: the head), mine the last chunk's
-        let (mine, theirs): (&[f32], &[f32]) = if n % total == 0 && total > tc && mine.len() >= n / total * tc {
+        let row_mine = if mine.len().is_multiple_of(tc) { mine.len() / tc } else { 0 };
+        let (mine, theirs): (&[f32], &[f32]) = if row_mine > 0 && n.is_multiple_of(row_mine) && n / row_mine < tc {
+            // the reference pruned the rest of its last layer to the rows it returns logits for (llama.cpp's
+            // inp_out_ids: the last row here), so its tensors there have fewer rows than the pass: my last rows
+            (&mine[mine.len() - n..], &theirs[..])
+        } else if n.is_multiple_of(total) && total > tc && mine.len() >= n / total * tc {
             let row = n / total;
             (&mine[..row * tc], &theirs[row * (total - tc)..])
         } else if mine.len() >= n {
-            // the reference pruned the last layer to its output rows (fewer rows than the prompt has): my last rows
-            let skip = if n % total != 0 && mine.len() % n == 0 { mine.len() - n } else { 0 };
-            (&mine[skip..skip + n], &theirs[..])
+            (&mine[..n], &theirs[..])
         } else {
             println!("{name:<26} sizes differ: mine {}, the reference {n}", mine.len());
             return Ok(());

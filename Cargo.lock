@@ -915,6 +915,7 @@ dependencies = [
  "nextsycl-llm-museglimmer",
  "nextsycl-llm-nemotronh",
  "nextsycl-llm-qwen35",
+ "nextsycl-llm-qwen4",
  "nextsycl-llm-qwen4exp",
  "nextsycl-llm-ricursive",
  "nextsycl-model3d",
@@ -1602,6 +1603,16 @@ dependencies = [
  "nextsycl-llm",
  "nextsycl-tok",
  "serde_json",
+]
+
+[[package]]
+name = "nextsycl-llm-qwen4"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-core",
+ "nextsycl-gguf",
+ "nextsycl-llm",
+ "nextsycl-tok",
 ]
 
 [[package]]
