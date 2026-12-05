@@ -949,6 +949,62 @@ impl Ops {
         };
         self.ok(rc, "ds41_fp8_mmv")
     }
+
+    // ---- the Looped adapter (loop.cpp)
+    /// mid [t][r] = x [t][inp] (rows ldx floats apart, from float x.1) . at^T (A transposed, [r][inp])
+    pub fn lr_down(&self, x: (&DevBuf, usize, usize), at: &DevBuf, mid: &DevBuf, t: usize, inp: usize, r: usize) -> Result<()> {
+        x.0.bounds(x.1 * 4, ((t - 1) * x.2 + inp) * 4)?;
+        need!(at, r * inp, "lr_down A");
+        need!(mid, t * r, "lr_down mid");
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_lr_down)(self.raw(), x.0.fp().add(x.1), x.2 as i64, at.fp(), mid.fp(), t as i64, inp as i64, r as i64) };
+        self.ok(rc, "ds41_lr_down")
+    }
+    /// y [t][out] (rows ldy floats apart, from float y.1) (+)= scale * mid [t][r] . b [r][out]
+    pub fn lr_up(&self, mid: &DevBuf, b: &DevBuf, y: (&DevBuf, usize, usize), t: usize, r: usize, out: usize, scale: f32, acc: bool) -> Result<()> {
+        y.0.bounds(y.1 * 4, ((t - 1) * y.2 + out) * 4)?;
+        need!(b, r * out, "lr_up B");
+        need!(mid, t * r, "lr_up mid");
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_lr_up)(self.raw(), mid.fp(), b.fp(), y.0.fp().add(y.1), y.2 as i64, t as i64, r as i64, out as i64, scale, acc as i32) };
+        self.ok(rc, "ds41_lr_up")
+    }
+    /// The workspace entry's first step over rows of d: pair [rows][2d], fac [2 rows]
+    pub fn loop_pair(&self, anchor: &DevBuf, s: &DevBuf, pair: &DevBuf, fac: &DevBuf, rows: usize, d: usize) -> Result<()> {
+        need!(anchor, rows * d, "loop_pair anchor");
+        need!(s, rows * d, "loop_pair s");
+        need!(pair, rows * 2 * d, "loop_pair pair");
+        need!(fac, rows * 2, "loop_pair fac");
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_loop_pair)(self.raw(), anchor.fp(), s.fp(), pair.fp(), fac.fp(), rows as i64, d as i64) };
+        self.ok(rc, "ds41_loop_pair")
+    }
+    /// The workspace entry's last step: out [rows][d]
+    pub fn loop_combine(&self, anchor: &DevBuf, pair: &DevBuf, fac: &DevBuf, delta: &DevBuf, tgs: &DevBuf, gm: &DevBuf, out: &DevBuf, rows: usize, d: usize, hc: usize,
+                        rms_match: bool) -> Result<()> {
+        need!(anchor, rows * d, "loop_combine anchor");
+        need!(pair, rows * 2 * d, "loop_combine pair");
+        need!(fac, rows * 2, "loop_combine fac");
+        need!(delta, rows * d, "loop_combine delta");
+        need!(tgs, hc * d, "loop_combine gs");
+        need!(gm, hc * d, "loop_combine gm");
+        need!(out, rows * d, "loop_combine out");
+        // SAFETY: sizes checked.
+        let rc = unsafe {
+            (self.k.ds41_loop_combine)(self.raw(), anchor.fp(), pair.fp(), fac.fp(), delta.fp(), tgs.fp(), gm.fp(), out.fp(), rows as i64, d as i64, hc as i64,
+                                       rms_match as i32)
+        };
+        self.ok(rc, "ds41_loop_combine")
+    }
+    /// LoopCD-Hidden over rows of d (out may be m)
+    pub fn loop_cd(&self, m: &DevBuf, r: &DevBuf, out: &DevBuf, rows: usize, d: usize, omega: f32) -> Result<()> {
+        need!(m, rows * d, "loop_cd m");
+        need!(r, rows * d, "loop_cd ref");
+        need!(out, rows * d, "loop_cd out");
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_loop_cd)(self.raw(), m.fp(), r.fp(), out.fp(), rows as i64, d as i64, omega) };
+        self.ok(rc, "ds41_loop_cd")
+    }
 }
 
 /// The VQ decode products' lookup-table variant (ns_ds41_vq_lut)

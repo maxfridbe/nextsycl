@@ -161,6 +161,21 @@ int ns_ds41_std_mmvq(ns_gpu* g, int type, const uint64_t* ptrs, const int32_t* m
 int ns_ds41_q4k_mv(ns_gpu* g, const void* w, int64_t rows, int64_t cols, const float* x, int64_t xcs, int64_t rpg, int64_t xgs, float* y, int64_t ycs,
                    int64_t t);
 
+/* ---- loop.cpp: the Looped adapter's steps (float32; each output summed in one order whatever T)
+ * LoRA's first product: mid [T][r] = x [T][in] (rows ldx apart) . at^T, `at` A transposed [r][in] */
+int ns_ds41_lr_down(ns_gpu* g, const float* x, int64_t ldx, const float* at, float* mid, int64_t T, int64_t in, int64_t r);
+/* its second: y [T][out] (rows ldy apart) (+)= scale * mid [T][r] . b [r][out] */
+int ns_ds41_lr_up(ns_gpu* g, const float* mid, const float* b, float* y, int64_t ldy, int64_t T, int64_t r, int64_t out, float scale, int acc);
+/* the workspace entry's first step on rows [rows][D] (a token's hc streams): pair [rows][2D] = [s / rms(s), anchor / rms(anchor)],
+ * fac [rows] = rms(anchor) / rms(s / rms(s)), fac [rows + row] = rms(anchor) (rms with eps 1e-6) */
+int ns_ds41_loop_pair(ns_gpu* g, const float* anchor, const float* s, float* pair, float* fac, int64_t rows, int64_t D);
+/* its last: out = anchor + tgs[row % hc] * (ns * fac - anchor) + gm[row % hc] * delta (delta scaled to rms(anchor) / rms(delta)
+ * with rms_match; tgs = tanh(gs), gm = tanh(gm) then) */
+int ns_ds41_loop_combine(ns_gpu* g, const float* anchor, const float* pair, const float* fac, const float* delta, const float* tgs, const float* gm,
+                         float* out, int64_t rows, int64_t D, int64_t hc, int rms_match);
+/* LoopCD-Hidden: out = p * rms(m) / rms(p), p = m + omega (m - r), per row of D (out may be m) */
+int ns_ds41_loop_cd(ns_gpu* g, const float* m, const float* r, float* out, int64_t rows, int64_t D, float omega);
+
 #ifdef __cplusplus
 }
 #endif

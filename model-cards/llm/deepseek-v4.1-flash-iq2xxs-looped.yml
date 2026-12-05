@@ -1,0 +1,76 @@
+# DeepSeek-V4.1-Flash-1017 UD-IQ2_XXS + sliderforthewin's Looped adapter (root v41-000060): T = 3 + LoopCD 0.3 - an option, not registered
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: deepseek-v4.1-flash-iq2xxs-looped
+kind: llm
+family: DeepSeek
+released: 2026-12-02             # Hugging Face createdAt of sliderforthewin/Looped-DeepSeek-V4.1-Flash (the adapter)
+arch: deepseek41
+license: mit
+commercial: true
+license_note: 'DeepSeek-V4.1-Flash-1017 (DeepSeek, MIT; unsloth''s GGUF inherits it) and the Looped DeepSeek-V4.1-Flash adapter (sliderforthewin, MIT).'
+title: Looped DeepSeek-V4.1-Flash UD-IQ2_XXS, T = 3 + LoopCD · 32K context (both GPUs, pinned memory and the NVMe)
+summary: 'The exact UD-IQ2_XXS V4.1 card with a looped-layer adapter: layers 24 to 35 run three times (a workspace entry and rank-16 LoRAs on the extra passes), LoopCD 0.3 before the last layers. Each token reads the core layers'' experts three times, so it is slower than the stock card; its authors measured fewer thinking tokens and more solved coding problems on the full-precision model.'
+about: 'deepseek-v4.1-flash-iq2xxs with sliderforthewin''s Looped DeepSeek-V4.1-Flash adapter (the repo root, checkpoint v41-000060, 121 MB float32): layers 0-23 once, the core 24-35 three times (extra passes entered through the workspace entry from the anchor after layer 23 and the last pass, the core LoRAs on attention and the shared expert, their own 128-token windows of raw keys, the indexer re-run), LoopCD-Hidden (omega 0.3, against the pass before) on the last pass, layers 36-39 once with the coda LoRAs on 36 and 37. The authors trained it on the MXFP4 model and report LiveCodeBench 53 problems 79.2 -> 84.9 % at 32K with ~20 % fewer thinking tokens (vLLM, full precision); not measured here on the 2-bit quant. NS_DS41_LOOP=1 (or unset) is the stock card bit for bit (docs/ports/looped-deepseek41.md).'
+gpus: all
+streams: true
+vram_gib: 30.0
+ctx: '32768'
+tools: false
+tasks: false
+env:
+  NS_DS41_FREE_GIB: '1.5'
+  NS_PREFILL_CHUNK: '4096'               # the loop keeps whole copies of a chunk's streams (the anchor, LoopCD's reference)
+  NS_EFFORT: high
+  NS_THINK_BUDGET: '8192'
+  NS_DS41_PIN_GIB: '34'
+  NS_DS41_LOOP: '3'                      # the core layers' passes in all (1: the stock model)
+  NS_DS41_LOOP_DIR: '{loop_json}'        # the adapter's folder (its loop.json; entry.safetensors, core/ and coda/ beside it)
+  NS_DS41_LOOP_OMEGA: '0.3'              # LoopCD-Hidden (the adapter's T = 3 recipe)
+  NS_DS41_LOOP_CD_REF: prev
+silo:
+  name: deepseek41
+  required: true        # the loop's steps (loop.cpp) and the expert kernels are the silo's
+files:
+  model: deepseek-v4.1-flash-1017-iq2xxs-1
+  shard-2: deepseek-v4.1-flash-1017-iq2xxs-2
+  shard-3: deepseek-v4.1-flash-1017-iq2xxs-3
+  shard-4: deepseek-v4.1-flash-1017-iq2xxs-4
+  shard-5: deepseek-v4.1-flash-1017-iq2xxs-5
+  shard-6: deepseek-v4.1-flash-1017-iq2xxs-6
+  loop_json:
+    key: looped-ds41-v41-000060-json
+    url: https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash/resolve/d5e365f06811171207f852a415678db3db4d2b28/loop.json
+    size: 1615
+    sha256: da3aa4ecf279c940e480c6846aea4a4f15980bb702979df7b128fc5cf6ea618e
+    path: looped-deepseek-v4.1-flash/loop.json
+  loop_entry:
+    key: looped-ds41-v41-000060-entry
+    url: https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash/resolve/d5e365f06811171207f852a415678db3db4d2b28/entry.safetensors
+    size: 16056988
+    sha256: 43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251
+    path: looped-deepseek-v4.1-flash/entry.safetensors
+  loop_core:
+    key: looped-ds41-v41-000060-core
+    url: https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash/resolve/d5e365f06811171207f852a415678db3db4d2b28/core/adapter.safetensors
+    size: 94214156
+    sha256: c9e819bbc5da53267afc221b971edd38e34d9fa1f6a49cbbb48f27ea54c1facd
+    path: looped-deepseek-v4.1-flash/core/adapter.safetensors
+  loop_core_config:
+    key: looped-ds41-v41-000060-core-config
+    url: https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash/resolve/d5e365f06811171207f852a415678db3db4d2b28/core/adapter_config.json
+    size: 995
+    sha256: 3f93602afe80b6b6f948a6e493ff34f04e9997b41062c69e5538ea2dfbe34359
+    path: looped-deepseek-v4.1-flash/core/adapter_config.json
+  loop_coda:
+    key: looped-ds41-v41-000060-coda
+    url: https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash/resolve/d5e365f06811171207f852a415678db3db4d2b28/coda/adapter.safetensors
+    size: 15702312
+    sha256: 83e16cf07321d0af1a066a51c054f05f4cdd4d52ac6a8dcf9422a08eb7227cd2
+    path: looped-deepseek-v4.1-flash/coda/adapter.safetensors
+  loop_coda_config:
+    key: looped-ds41-v41-000060-coda-config
+    url: https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash/resolve/d5e365f06811171207f852a415678db3db4d2b28/coda/adapter_config.json
+    size: 915
+    sha256: 6909c54587d3fbffa402dc0b08f12dedb1f48de34a2b7e2d7e7ac6b586275f5a
+    path: looped-deepseek-v4.1-flash/coda/adapter_config.json
+guide: guides/chat.md

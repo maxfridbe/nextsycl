@@ -1029,6 +1029,9 @@ impl Store {
     }
 }
 
+/// A layer's pass of the Looped adapter: (pass, the adapter) - (0, None) without it
+type LoopPass<'a> = (usize, Option<&'a crate::looped::Looped>);
+
 /// the next layer's file experts a prompt pass already started: (layer, expert -> pinned slot and its reads)
 type PreReads = Option<(u64, HashMap<u64, (usize, Arc<RDone>)>)>;
 
@@ -2210,6 +2213,8 @@ struct Att {
     /// a kv source whose readers continue on the next GPU (a split past it, at an index source): its compressed and
     /// indexer keys copied there each pass
     mirror: Option<Comp>,
+    /// the Looped adapter's extra passes' raw rings (a core layer's, pass 1.. at index pass - 1; empty otherwise)
+    loops: Vec<DevBuf>,
 }
 
 /// the compressor's ring of a ratio-2 source: the block being built, and a verify pass rolled back
@@ -2341,6 +2346,8 @@ pub struct Ds41<'g> {
     dry: Option<(crate::dry::Dry, crate::dry::Vocab)>,
     /// the margin gate's second set (NS_DS41_GATE), when on
     gate_set: Option<GateSet>,
+    /// the Looped adapter (NS_DS41_LOOP >= 2), when on
+    pub looped: Option<crate::looped::Looped>,
 }
 
 /// the decode products' kernel variants (ds41.h: ns_ds41_vq_mmv): 0 a sub-group a row (float32 codebook), 1 a lane a row
@@ -2951,6 +2958,15 @@ impl<'g> Ds41<'g> {
             }
         }
         let gate_span = gate_vq.iter().map(|(l, v)| g.experts(*l).1 as usize * v.span.next_multiple_of(256)).max().unwrap_or(0);
+        // the Looped adapter (NS_DS41_LOOP >= 2): its core layers' extra raw rings held per session too
+        let loop_set = crate::looped::settings()?;
+        let loop_core = match &loop_set {
+            Some(s) => {
+                let meta = crate::looped::Meta::parse(&std::fs::read_to_string(s.dir.join("loop.json")).map_err(|x| Error(format!("{}/loop.json: {x}", s.dir.display())))?)?;
+                Some((meta.core, s.passes))
+            }
+            None => None,
+        };
         let mut plans = Vec::new();
         for (i, gpu) in gpus.iter().enumerate() {
             let range = bounds[i]..bounds[i + 1];
@@ -2965,6 +2981,11 @@ impl<'g> Ds41<'g> {
                 if g.kv_sources.contains(&l) {
                     let r = g.ratio(l) as usize;
                     b += (kv.0 / r + 1) * (512 + g.idx_dim as usize) * 2;
+                }
+                if let Some(((c0, c1), t)) = loop_core {
+                    if (c0..c1).contains(&l) {
+                        b += (t - 1) * raw_ring() * 512 * 2;
+                    }
                 }
                 b
             }).sum::<usize>() * kv.1 + if last && mtp { kv.1 * 3 * MTP_WIN * 1024 } else { 0 }
@@ -3007,6 +3028,17 @@ impl<'g> Ds41<'g> {
             }
             p.xbuf = Some(DevBuf::new(&p.ops.gpu, gate_span)?);
         }
+        let looped = match loop_set {
+            Some(s) => {
+                let ((c0, c1), _) = loop_core.ok_or("the loop's core")?;
+                if c1 > n || owner[c0 as usize] != owner[c1 as usize - 1] {
+                    return Err(Error(format!("the Looped adapter's core layers {c0}..{c1} must be on one GPU (layers split at {:?}; NS_SPLIT moves the split)", &bounds[1..])));
+                }
+                let gpu_of = |l: u64| parts[owner[l as usize]].ops.gpu.clone();
+                Some(crate::looped::load(s, &gpu_of, g.n_embd as usize, log)?)
+            }
+            None => None,
+        };
         let engram = if g.engram_layers.is_empty() {
             None
         } else {
@@ -3041,7 +3073,7 @@ impl<'g> Ds41<'g> {
             log(format!("layers {}.. on the second GPU: kv source {sl}'s keys mirrored there", bounds[1]));
         }
         Ok(Ds41 { m, parts, owner, load_seconds: t0.elapsed().as_secs_f64(), load_bytes, engram, prof, mtp, mirror_src, cand_q: Mutex::new(Default::default()),
-                  pipelining: std::sync::atomic::AtomicBool::new(false), vision, dry, gate_set })
+                  pipelining: std::sync::atomic::AtomicBool::new(false), vision, dry, gate_set, looped })
     }
 
     pub fn gpu_info(&self) -> Vec<GpuInfo> {
@@ -3142,7 +3174,11 @@ impl<'g> Ds41<'g> {
             } else {
                 None
             };
-            layers.push(Att { raw, comp, mirror });
+            let loops = match &self.looped {
+                Some(lp) if (lp.meta.core.0..lp.meta.core.1).contains(&l) => (1..lp.set.passes).map(|_| DevBuf::new(gpu, raw_ring() * 512 * 2)).collect::<Result<Vec<_>>>()?,
+                _ => Vec::new(),
+            };
+            layers.push(Att { raw, comp, mirror, loops });
         }
         let mtp = if self.mtp {
             let gpu = &self.parts.last().unwrap().ops.gpu;
@@ -3187,9 +3223,11 @@ impl<'g> Ds41<'g> {
         };
         for a in &sess.layers {
             let runs = Self::window_runs(n);
-            for k in 0..2 {
-                let (at, len) = runs.get(k).copied().unwrap_or((0, 0));
-                take(&a.raw, at, len)?;
+            for raw in std::iter::once(&a.raw).chain(&a.loops) {
+                for k in 0..2 {
+                    let (at, len) = runs.get(k).copied().unwrap_or((0, 0));
+                    take(raw, at, len)?;
+                }
             }
             if let Some(c) = &a.comp {
                 take(&c.cache, 0, n / c.ratio * 512 * 2)?;
@@ -3216,10 +3254,12 @@ impl<'g> Ds41<'g> {
         let mut it = ck.bufs.iter();
         for a in &sess.layers {
             let runs = Self::window_runs(ck.pos);
-            for k in 0..2 {
-                let v = it.next().ok_or("restore: the checkpoint is short")?;
-                if !v.is_empty() {
-                    a.raw.write(runs.get(k).map_or(0, |r| r.0), v)?;
+            for raw in std::iter::once(&a.raw).chain(&a.loops) {
+                for k in 0..2 {
+                    let v = it.next().ok_or("restore: the checkpoint is short")?;
+                    if !v.is_empty() {
+                        raw.write(runs.get(k).map_or(0, |r| r.0), v)?;
+                    }
                 }
             }
             if let Some(c) = &a.comp {
@@ -3278,8 +3318,10 @@ impl<'g> Ds41<'g> {
         }
         let idx_d = self.m.g.idx_dim as usize;
         for (d, s) in dst.layers.iter().zip(&src.layers) {
-            for (at, len) in Self::window_runs(src.pos) {
-                d.raw.copy_within(at, &s.raw, at, len)?;
+            for (dr, sr) in std::iter::once((&d.raw, &s.raw)).chain(d.loops.iter().zip(&s.loops)) {
+                for (at, len) in Self::window_runs(src.pos) {
+                    dr.copy_within(at, sr, at, len)?;
+                }
             }
             if let (Some(dc), Some(sc)) = (&d.comp, &s.comp) {
                 let nb = src.pos / sc.ratio;
@@ -3774,7 +3816,7 @@ impl<'g> Ds41<'g> {
     /// The attention half of layer l on x [t, d] (normed) at pos0: the window's keys into the ring, a source's
     /// compressor, an index source's picks, then per block of query rows the attention and the grouped output
     #[allow(clippy::too_many_arguments)]
-    fn attention(&self, p: &Part, l: u64, x: &DevBuf, layers: &[Att], pos0: usize, t: usize, sh: &mut Shared, tap: Tap) -> Result<DevBuf> {
+    fn attention(&self, p: &Part, l: u64, x: &DevBuf, layers: &[Att], pos0: usize, t: usize, sh: &mut Shared, lpass: LoopPass, tap: Tap) -> Result<DevBuf> {
         let g = &self.m.g;
         let o = &p.ops;
         let eps = g.rms_eps as f32;
@@ -3783,18 +3825,29 @@ impl<'g> Ds41<'g> {
         let gw = nh * hd / ng;
         let rope = self.m.rope(l);
         let st = &layers[l as usize];
+        let d = g.n_embd as usize;
+        let (pass, lp) = lpass;
+        // a looped core layer's extra pass: its own window of raw keys, its LoRAs
+        let raw = if pass == 0 { &st.raw } else { st.loops.get(pass - 1).ok_or("a loop pass without its raw ring")? };
+        let lora = |site| lp.and_then(|lp| lp.lora(l, pass, site));
         let (qr, kv) = p.mm2((l, Role::QA), (l, Role::Kv), x, t)?;
+        if let Some(lr) = lora(crate::looped::Site::QA) {
+            self.lora_add(p, lr, (x, 0, d), (&qr, 0, ql), t)?;
+        }
+        if let Some(lr) = lora(crate::looped::Site::Kv) {
+            self.lora_add(p, lr, (x, 0, d), (&kv, 0, hd), t)?;
+        }
         o.rms_norm(&qr, Some(p.vec(l, Role::QANorm)?), &qr, t, ql, eps)?;
         let rr = raw_ring();
         if kv_fused() {
-            o.kv_post(&kv, p.vec(l, Role::KvNorm)?, t, hd, eps, rd, pos0, rope, &st.raw, rr)?;
+            o.kv_post(&kv, p.vec(l, Role::KvNorm)?, t, hd, eps, rd, pos0, rope, raw, rr)?;
             tap(&format!("kv-{l}"), &kv)?;
         } else {
             o.rms_norm(&kv, Some(p.vec(l, Role::KvNorm)?), &kv, t, hd, eps)?;
             o.rope(&kv, t, 1, hd, hd, hd - rd, rd, pos0, 1, rope, false)?;
             o.quant_sim(&kv, t, hd, 32, 0)?;
             tap(&format!("kv-{l}"), &kv)?;
-            o.ring_put(&kv, &st.raw, t, pos0, rr, hd)?;
+            o.ring_put(&kv, raw, t, pos0, rr, hd)?;
         }
         // the compressed keys this layer reads: its source's
         let src = g.kv_source(l);
@@ -3822,6 +3875,9 @@ impl<'g> Ds41<'g> {
         for r0 in (0..t).step_by(rb) {
             let tr = rb.min(t - r0);
             p.matmul(qb, tr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), false)?;
+            if let Some(lr) = lora(crate::looped::Site::QB) {
+                self.lora_add(p, lr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), tr)?;
+            }
             o.rope(&q, tr, nh, nh * hd, hd, hd - rd, rd, pos0 + r0, 1, rope, false)?;
             if r0 == 0 && tr == t {
                 tap(&format!("q-{l}"), &q)?;
@@ -3829,7 +3885,7 @@ impl<'g> Ds41<'g> {
             let compv = comp.map(|c| (&c.cache, c.ratio, c.cache.len / (512 * 2)));
             let sel = if comp.is_some() && sh.sel { Some((p.sel.view(r0 * kp * 4, tr * kp * 4)?, kp)) } else { None };
             self.timed(p, "attention: attend", || {
-                o.attend(&q, &st.raw, rr, compv, sel.as_ref().map(|(s, k)| (s, *k)), sinks, &att, tr, nh, pos0 + r0, g.window as usize, scale)
+                o.attend(&q, raw, rr, compv, sel.as_ref().map(|(s, k)| (s, *k)), sinks, &att, tr, nh, pos0 + r0, g.window as usize, scale)
             })?;
             if kv_fused() {
                 o.att_post(&att, tr, nh, hd, rd, pos0 + r0, rope)?;
@@ -3841,11 +3897,67 @@ impl<'g> Ds41<'g> {
                 o.quant_sim(&att, tr * nh, hd, 32, 0)?;
             }
             self.out_a(p, l, &att, &q, &og, &oa, r0, tr)?;
+            if let Some(lr) = lora(crate::looped::Site::OA) {
+                // each group's LoRA on its heads' de-rotated output (the plugin's grouped_wo_a_lora_add)
+                self.lora_add(p, lr, (&att, 0, nh * hd), (&oa, r0 * ng * ol, ng * ol), tr)?;
+            }
         }
         let out = p.mm(l, Role::OutB, &oa, t)?;
+        if let Some(lr) = lora(crate::looped::Site::OB) {
+            self.lora_add(p, lr, (&oa, 0, ng * ol), (&out, 0, g.n_embd as usize), t)?;
+        }
         let _ = gw;
         tap(&format!("attn_out-{l}"), &out)?;
         Ok(out)
+    }
+
+    /// y += a LoRA's product of x (both (buffer, first float, row stride in floats), t rows; a grouped LoRA's group g reads
+    /// x's columns from g inp and adds to y's from g out)
+    fn lora_add(&self, p: &Part, lr: &crate::looped::Lora, x: (&DevBuf, usize, usize), y: (&DevBuf, usize, usize), t: usize) -> Result<()> {
+        let o = &p.ops;
+        for gi in 0..lr.groups {
+            let mk = p.arena.mark();
+            let mid = p.arena.f32(t * lr.r)?;
+            let at = lr.at.view(gi * lr.r * lr.inp * 4, lr.r * lr.inp * 4)?;
+            let b = lr.b.view(gi * lr.r * lr.out * 4, lr.r * lr.out * 4)?;
+            o.lr_down((x.0, x.1 + gi * lr.inp, x.2), &at, &mid, t, lr.inp, lr.r)?;
+            o.lr_up(&mid, &b, (y.0, y.1 + gi * lr.out, y.2), t, lr.r, lr.out, lr.scale, true)?;
+            p.arena.rewind(mk);
+        }
+        Ok(())
+    }
+
+    /// The Looped adapter's workspace entry of extra pass `pass`: out's streams = entry(anchor, s) per (token, stream) row, its
+    /// mix the anchor's (the plugin's run_looped_layers: every pass enters with the anchor's pre_mix)
+    #[allow(clippy::too_many_arguments)]
+    fn loop_entry(&self, p: &Part, lp: &crate::looped::Looped, anchor: &DevBuf, s: &DevBuf, out: &DevBuf, t: usize, pass: usize) -> Result<()> {
+        let o = &p.ops;
+        let d = self.m.g.n_embd as usize;
+        let hc = lp.meta.hc;
+        let rows = t * hc;
+        let e = &lp.entries[crate::looped::entry_slot(pass, lp.meta.passes) - 1];
+        if e.zero {
+            o.kcopy(out, 0, anchor, 0, rows * d * 4)?;
+        } else {
+            // in blocks of rows (a long prompt chunk's pair and delta are 3 d floats a row)
+            let rb = 4096usize;
+            for r0 in (0..rows).step_by(rb) {
+                let n = rb.min(rows - r0);
+                let mk = p.arena.mark();
+                let pair = p.arena.f32(n * 2 * d)?;
+                let fac = p.arena.f32(2 * n)?;
+                let mid = p.arena.f32(n * e.r)?;
+                let delta = p.arena.f32(n * d)?;
+                let (av, sv, ov) = (anchor.view(r0 * d * 4, n * d * 4)?, s.view(r0 * d * 4, n * d * 4)?, out.view(r0 * d * 4, n * d * 4)?);
+                o.loop_pair(&av, &sv, &pair, &fac, n, d)?;
+                o.lr_down((&pair, 0, 2 * d), &e.at, &mid, n, 2 * d, e.r)?;
+                o.lr_up(&mid, &e.b, (&delta, 0, d), n, e.r, d, 1.0, false)?;
+                o.loop_combine(&av, &pair, &fac, &delta, &e.tgs, &e.gm, &ov, n, d, hc, lp.meta.delta_rms_match)?;
+                p.arena.rewind(mk);
+            }
+        }
+        o.kcopy(out, rows * d * 4, anchor, rows * d * 4, rows * 4)?;
+        Ok(())
     }
 
     /// The grouped o_a: att [tr][groups][gw] -> oa rows from r0 ([t][groups][o_lora]); `perm` / `og` scratch
@@ -3980,7 +4092,28 @@ impl<'g> Ds41<'g> {
             }
         }
         let keep = t.min(MTP_KEEP);
-        for l in run.1..run.2 {
+        // the Looped adapter: the core layers T times when this run holds them (the load put the core on one GPU)
+        let lp = self.looped.as_ref().filter(|lp| run.1 <= lp.meta.core.0 && lp.meta.core.1 <= run.2);
+        let steps = match lp {
+            Some(lp) => crate::looped::schedule(run.1, run.2, lp.meta.core, lp.set.passes),
+            None => (run.1..run.2).map(|l| (l, 0)).collect(),
+        };
+        // the anchor (the state entering the core) and LoopCD's reference pass output, kept whole (streams and mix)
+        let mut anchor: Option<DevBuf> = None;
+        let mut cd_ref: Option<DevBuf> = None;
+        for (l, pass) in steps {
+            if let Some(lp) = lp.filter(|lp| l == lp.meta.core.0) {
+                if pass == 0 {
+                    let a = DevBuf::f32(gpu, sz)?;
+                    o.kcopy(&a, 0, &ring[ix], 0, sz * 4)?;
+                    anchor = Some(a);
+                } else {
+                    // the workspace entry: anchor and the last pass's output into the next ring buffer, which this pass starts from
+                    let j = (ix + 1) % 3;
+                    self.timed(p, "loop: entry", || self.loop_entry(p, lp, anchor.as_ref().ok_or("the loop's anchor")?, &ring[ix], &ring[j], t, pass))?;
+                    ix = j;
+                }
+            }
             let lt0 = Instant::now();
             p.arena.reset();
             let xs = ring[ix].view(0, t * 4 * d * 4)?;
@@ -4009,7 +4142,7 @@ impl<'g> Ds41<'g> {
             let ws_f = [v(&ws[0])?, v(&ws[1])?, v(&ws[2])?, v(&ws[3])?, x2.view(t * 4 * d * 4, t * 16)?, v(&ws[5])?];
             self.timed(p, "hc", || self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws_a, t))?;
             tap(&format!("attn_norm-{l}"), normed)?;
-            let att = self.timed(p, "attention", || self.attention(p, l, normed, layers, pos0, t, &mut sh, &mut *tap))?;
+            let att = self.timed(p, "attention", || self.attention(p, l, normed, layers, pos0, t, &mut sh, (pass, lp), &mut *tap))?;
             if self.mirror_src == Some(l) {
                 self.timed(p, "mirror", || self.mirror_up(l, &layers[l as usize], pos0, t, sh.cand))?;
             }
@@ -4021,7 +4154,7 @@ impl<'g> Ds41<'g> {
                 gpu.sync()?;
                 Ok(Instant::now())
             }).transpose()?;
-            let ffn = self.moe(p, l, t, normed, tokens, &mut *tap)?;
+            let ffn = self.moe(p, l, t, normed, tokens, (pass, lp), &mut *tap)?;
             if let Some(t1) = split {
                 gpu.sync()?;
                 let (a, m) = (t1.duration_since(lt0).as_secs_f64(), t1.elapsed().as_secs_f64());
@@ -4031,6 +4164,21 @@ impl<'g> Ds41<'g> {
             o.hc_post(&ffn, x1, post, comb, x2, t, d)?;
             tap(&format!("l_out-{l}"), &x2.view(0, t * 4 * d * 4)?)?;
             ix = (ix + 2) % 3;
+            if let Some(lp) = lp.filter(|lp| l + 1 == lp.meta.core.1 && lp.set.omega != 0.0) {
+                let last = lp.set.passes - 1;
+                // LoopCD's reference: the pass before the last ("prev") or pass 0 ("first"); applied to the last pass's streams
+                let keep_ref = match lp.set.cd_ref { crate::looped::CdRef::Prev => pass + 1 == last, crate::looped::CdRef::First => pass == 0 };
+                if keep_ref {
+                    let r = DevBuf::f32(gpu, t * 4 * d)?;
+                    o.kcopy(&r, 0, &ring[ix], 0, t * 4 * d * 4)?;
+                    cd_ref = Some(r);
+                }
+                if pass == last {
+                    let r = cd_ref.as_ref().ok_or("LoopCD's reference pass")?;
+                    let m = ring[ix].view(0, t * 4 * d * 4)?;
+                    self.timed(p, "loop: LoopCD", || o.loop_cd(&m, r, &m, t * 4, d, lp.set.omega))?;
+                }
+            }
         }
         Ok(ring.swap_remove(ix))
     }
@@ -4400,7 +4548,7 @@ impl<'g> Ds41<'g> {
             self.lap(p, "draft: attention", ta)?;
             o.hc_post(&a, &xs, post, comb, &x1, b, d)?;
             self.hc_half(p, l, Role::HcFfnFn, Role::HcFfnBase, Role::HcFfnScale, Role::FfnNorm, &x1, &attn_pre, &ws, b)?;
-            let ffn = self.timed(p, "draft: moe", || self.moe(p, l, b, normed, &[], &mut *tap))?;
+            let ffn = self.timed(p, "draft: moe", || self.moe(p, l, b, normed, &[], (0, None), &mut *tap))?;
             o.hc_post(&ffn, &x1, post, comb, &x2, b, d)?;
             o.kcopy(&x2, b * 4 * d * 4, pre_out, 0, b * 16)?;
             o.kcopy(&x, 0, &x2, 0, sz)?;
@@ -4562,7 +4710,8 @@ impl<'g> Ds41<'g> {
     /// The MoE half of block l on x [t, d]: the router (on the host), the shared expert, the routed experts grouped by
     /// expert - from their indices at decode widths, expanded to fp16 for a prompt
     /// `tokens`: the pass's (an image position routes by the layer's image bias); empty: no image positions
-    fn moe(&self, p: &Part, l: u64, t: usize, x: &DevBuf, tokens: &[u32], tap: Tap) -> Result<DevBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn moe(&self, p: &Part, l: u64, t: usize, x: &DevBuf, tokens: &[u32], lpass: LoopPass, tap: Tap) -> Result<DevBuf> {
         let g = &self.m.g;
         let o = &p.ops;
         let d = g.n_embd as usize;
@@ -4631,9 +4780,21 @@ impl<'g> Ds41<'g> {
         };
         // the shared expert, queued while the host picks the routed ones
         let y = {
+            let lora = |site| lpass.1.and_then(|lp| lp.lora(l, lpass.0, site));
             let (sg, su) = p.mm2((l, Role::ShGate), (l, Role::ShUp), x, t)?;
+            let fs = f;
+            if let Some(lr) = lora(crate::looped::Site::ShGate) {
+                self.lora_add(p, lr, (x, 0, d), (&sg, 0, fs), t)?;
+            }
+            if let Some(lr) = lora(crate::looped::Site::ShUp) {
+                self.lora_add(p, lr, (x, 0, d), (&su, 0, fs), t)?;
+            }
             o.swiglu_clamp(&sg, &su, &sg, t * f, lim)?;
-            p.mm(l, Role::ShDown, &sg, t)?
+            let y = p.mm(l, Role::ShDown, &sg, t)?;
+            if let Some(lr) = lora(crate::looped::Site::ShDown) {
+                self.lora_add(p, lr, (&sg, 0, fs), (&y, 0, d), t)?;
+            }
+            y
         };
         let tw = Instant::now();
         let (lv, guess, farv) = match pending {

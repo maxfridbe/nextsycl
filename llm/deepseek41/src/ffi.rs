@@ -89,6 +89,12 @@ pub struct Api {
     pub ds41_markov_step: unsafe extern "C" fn(Gpu, *const f32, *const f32, i64, *mut i32) -> c_int,
     pub ds41_gather_rows: unsafe extern "C" fn(Gpu, *const f32, *const i32, i64, i64, *mut f32) -> c_int,
     pub ds41_fp8_mmv: unsafe extern "C" fn(Gpu, *const u8, i64, i64, *const f32, i64, i64, i64, *mut f32, i64, i64) -> c_int,
+    // loop.cpp (the Looped adapter)
+    pub ds41_lr_down: unsafe extern "C" fn(Gpu, *const f32, i64, *const f32, *mut f32, i64, i64, i64) -> c_int,
+    pub ds41_lr_up: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64, i64, f32, c_int) -> c_int,
+    pub ds41_loop_pair: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, *mut f32, i64, i64) -> c_int,
+    pub ds41_loop_combine: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, i64, i64, i64, c_int) -> c_int,
+    pub ds41_loop_cd: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, f32) -> c_int,
 }
 
 // SAFETY: function pointers into the libraries, which stay loaded for the process.
@@ -204,6 +210,11 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             ds41_markov_step: own!("ns_ds41_markov_step"),
             ds41_gather_rows: own!("ns_ds41_gather_rows"),
             ds41_q4k_mv: own!("ns_ds41_q4k_mv"),
+            ds41_lr_down: own!("ns_ds41_lr_down"),
+            ds41_lr_up: own!("ns_ds41_lr_up"),
+            ds41_loop_pair: own!("ns_ds41_loop_pair"),
+            ds41_loop_combine: own!("ns_ds41_loop_combine"),
+            ds41_loop_cd: own!("ns_ds41_loop_cd"),
         })
     })
     .as_ref()

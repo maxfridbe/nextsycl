@@ -11,6 +11,7 @@ pub const ARCH: &str = "deepseek41";
 pub mod dry;
 pub mod engine;
 pub mod engram;
+pub mod looped;
 pub mod requant;
 pub mod ffi;
 pub mod model;
@@ -171,7 +172,7 @@ impl Engine for engine::Ds41<'_> {
         if self.mtp { engine::mtp_drafts() + 1 } else { 1 }
     }
     fn cache_fingerprint(&self) -> String {
-        format!("deepseek41 raw-ring={} nsd41{}", engine::raw_ring(), if self.mtp { " mtp" } else { "" })
+        format!("deepseek41 raw-ring={} nsd41{}{}", engine::raw_ring(), if self.mtp { " mtp" } else { "" }, self.looped.as_ref().map_or(String::new(), |l| l.fingerprint()))
     }
 
     fn session(&self, max_ctx: usize) -> Result<Session> {
