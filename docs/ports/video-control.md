@@ -106,12 +106,24 @@ The platform's prompt and three references, its depth control video. Contact she
 | F | 1.0, 0-1 | **refs too, FL2VA curve** | **yes: the tower where the depth has it, the camera rising to the lantern, the wall in frame 0** | **yes: the reference lighthouse and keeper's house, sun on the horizon, the dry-stone wall** |
 | G | 2.0, 0-1 | refs kept off, FL2VA curve | yes, exactly | no: a dark silhouette tower, murky colour, blocky - over-driven |
 | A2 | 0.7, 0-0.55 | refs too, FL2VA curve | no - almost frame for frame A | as A |
+| H | 1.0, 0-1 | refs too, Ref2VA curve (nextcuda's exactly) | yes - almost frame for frame F | yes - as F |
+| I | 0.7, 0-1 | refs too, FL2VA curve | no - almost frame for frame A | as A |
+| J | 1.0, 0-0.8 | refs too, FL2VA curve | yes - as F | yes - as F, the sunrise a little warmer |
 
 What it says:
 - The residuals belong on the references' rows too. Kept off them (A, B, E, G), the references win the layout unless
   the strength is pushed until the look breaks (G). With them (F) both hold. ComfyUI's and nextcuda's placement is
   the right one; it is the default.
-- FL2VA's curve for the control blocks helps (B -> E: the same seed, the layout starts to come through).
-- **control_end is a fraction of the schedule in noise space** (ComfyUI's percent_to_sigma on H3's shift-12 video
-  schedule): 0.55 is noise level 0.907, the first ~11 of 20 steps - over before the layout settles. A and A2 (0.55)
-  follow nothing whatever the placement. Ends of 0.8 (noise 0.75, 17 of 20 steps) and up are where it steers.
+- FL2VA's curve for the control blocks is a small thing: with the references kept off it moved the clip a little
+  toward the control (B -> E), with the residuals on them it changes nearly nothing (F against H). It stays (the
+  curve the patch was trained on, as pi-H3 over Ref2VA), but the placement is what made it work.
+- **Strength 0.7 is under the threshold** on this shot: A, A2 and I come out nearly frame for frame the same whatever
+  the end (0.55 or 1) and the placement - the references take the layout in the first steps and the control never gets
+  it back. At 1.0 it holds (F, H, J). One seed: the change from 0.7 to 1.0 is a jump, not a slope, so 0.8-0.9 were not
+  tried and may go either way.
+- control_end is a fraction of the schedule in noise space (ComfyUI's percent_to_sigma on H3's shift-12 video
+  schedule): 0.55 is noise level 0.907, the first ~11 of 20 steps; 0.8 is 0.75, the first 17. At strength 1.0 an end
+  of 0.8 (J) is as good as 1.0 (F) and leaves the last steps' detail to the model.
+- **Ranges**: control_strength 1.0 (0.9-1.2; under ~0.8 the references win the layout, 2.0 with the references kept
+  off broke the look - G - and was not run with them on); control_start 0; control_end 0.8-1.0 (not much under 0.8: the
+  layout settles late on H3's schedule).

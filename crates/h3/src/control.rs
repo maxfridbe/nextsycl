@@ -15,9 +15,9 @@
 //! On Ref2VA (minimax-h3-ref2va, feature video.control.refs) the references are packed into the sequence between the
 //! keyframes and the targets (layout.rs); their rows get zero hints in the control stream, like a keyframe's, and the
 //! residuals like every row but the audio ones (ComfyUI's patch, nextcuda) - `on_refs`, default on. The blocks read
-//! FL2VA's timestep curve there (`curve`: the denoiser the patch was trained beside). Both measured on a platform shot
-//! (docs/ports/video-control.md): with the residuals kept off the references, or on Ref2VA's own curve, the clip took
-//! the references' look but lost the control's layout; with both, it follows the control and keeps the look.
+//! FL2VA's timestep curve there (`curve`: the denoiser the patch was trained beside). Measured on a platform shot
+//! (docs/ports/video-control.md): with the residuals kept off the references the clip took their look but lost the
+//! control's layout; with them on, it follows the control and keeps the look (the curve matters little beside that).
 //!
 //! Version 2.0 (`control_blocks_places` in the file's metadata): ten blocks, after layers 0, 5, 10 ... 45; the blocks
 //! are int8 ConvRot like the denoiser's and their tables come from the same timestep curve.
