@@ -98,16 +98,47 @@ acceptance is the evidence they compute what DeepSeek's reference does.
 
 ## Speed (B70 + B65)
 
-SPEED
+**Not measured yet.** The engine and the memory plan are the preview's, so the preview's rows are the expectation:
+tg 21.8 at 3.7K without a draft (25.6 with its MTP block), pp ~635 at 3.7K, ~870 at 128K, 943 at 256K. The runs
+for 0731 need both cards under the box's lock (`gpu_lock ""`), and production held the B70 all night of 2026-12-05:
+the ming3-tts audio server (2.55 GiB on GPU 0) is started again within a second of each idle exit, so the lock's
+"every card under 1.5 GB" never held. The script for them is ready on hardac1: `/var/mnt/4TBSSD/v4f-work/s1.sh`
+(greedy story / code with the drafter at 1-4 drafts and without, then `s2.sh`: pp / tg at the old Flash's 3.7K, 36K,
+128K and 256K prompts), run as `./run.sh s1 5400 script /var/mnt/4TBSSD/v4f-work/s1.sh` in that folder.
+
+What the drafter should buy there, from its acceptance: on code ~3.8 tokens a step with 3 drafts. On prose ~1.8. A step
+is a verify pass of 4 rows (more experts than one row - V4.1's lesson) plus the three stages over 5 rows on the B65.
+So code should gain clearly and prose may lose, as on V4.1. That is a guess until the rows are measured; if it holds,
+the drafter goes in a `-dspark` card beside the plain ones (docs/drafters.md), not in them.
 
 ## Memory
 
-MEMORY
+- The model as the preview's: 6.22 GiB of dense weights over the cards (B70 2.89 + B65 3.33 in the preview's split),
+  the routed experts (11,008 of them, ~7.2 MB a slot) in VRAM, then pinned host memory (the rest of what is available less 10 GiB; the
+  runs here passed `--mirror-gib 38`), then the file.
+- The DSpark drafter on the last card: 0.58 GiB of its dense weights (6.80 against 6.22 GiB loaded; the Markov
+  matrices are float32 on the card, 0.26 GiB) and 64 of each stage's 256 MXFP4 experts (0.80 GiB a stage, 2.4 GiB),
+  ~3.1 GiB that the main experts give up there (~440 of them move to pinned memory); its staging, 8 slots a stage
+  (0.32 GiB pinned).
+- A single-card run (B65 alone) with the default plan left under 1 GiB of the card free and its copy engine faulted
+  (`Engine memory CAT error ... -ENOMEM`, 2026-12-05 00:14) while its container was capped at 56 GiB with 46 GiB of
+  it pinned; recovered by the driver's engine reset. The runs after it (no container cap, `--expert-gib 14
+  --mirror-gib 36`) were clean. Two cards keep the plan's own reserve.
 
 ## Cards
 
-CARDS
+- `deepseek-v4-flash-0731-iq2m`: 128K, both cards and pinned memory, no draft.
+- `deepseek-v4-flash-0731-iq2m-256k`: a 256K session beside a 32K one.
+
+Both `arch: deepseek4.0731` (the 0731 prompt), the files from Unsloth's repo at fbbb5b93 (sizes and SHA-256 from
+the Hub's LFS records; the files on hardac1 have those sizes). No draft card yet: it waits for the two-card rows.
 
 ## Open
 
-OPEN
+- The speed rows on B70 + B65 and the drafter's pay-off (above); then a draft card if it pays, and the tuning pass
+  (docs/strategy.md: profile a decode step first).
+- The drafter's confidence head (`conf_proj`) is not loaded: every draft is verified; it could cut the drafts a step
+  checks on prose.
+- `forward_batch` (two sessions decoding together) does not feed the drafter's windows; a session that decoded in a
+  batch drafts from stale keys until its window refills (verification stays exact).
+- The other quants of the repo are not tried.
