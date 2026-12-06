@@ -474,3 +474,55 @@ not touch the prompt.)
   queueing a step) is the next MTP step; a device-side argmax for the draft (it reads 1 MB of logits back) is small.
 - The B65 decodes ~5% faster with parts of 128 (`NS_Q4_SATTN_PART=128`), but it reorders the merge and flips its long
   check's near tie: an option.
+
+## Round 5: MTP passes as graphs, prompt-expert blocking, 8-row attention blocks (2026-12-06)
+
+Build copies `/var/mnt/4TBSSD/nscopy-q4moe` and `nscopy-q4r4` (variants), work dir `q4moe-work` (`r5build.sh` the silo +
+binary in 12 GB containers, `r5test.sh` greedy ids per switch set and binary, `r5a.sh` / `r5b.sh` / `r5b2.sh` / `r5c.sh` /
+`r5d.sh` the runs below; `main-dist/` a copy of production's dist - its binary alone in the work dir loads no silo). All
+speeds B70 (GPU 0), 1M-cell session, 128 generated, `speed3.sh`'s prompts; pp = prompt tokens/s, tg = generation tokens/s.
+
+| change | file | switch | what | numerics |
+|---|---|---|---|---|
+| MTP draft + verify passes as graphs | engine (`draft_graphed`, `verify_graphed`, `replay`), `gdec.cpp` `ns_q4s_argmax` | `NS_Q4_MTP_GRAPHS` (on with `NS_Q4_MTP=1` and graphs) | the draft (the drafter's row, its head, the greedy token found on the card: 4 bytes read, not 1 MB of logits) and the two-row verify pass (main layers with the DeltaNet snapshots and the engram row kept, the drafter's row at p0 + 1, the head on both rows) recorded once a (session, 4,096 positions, kind) and replayed; positions [p0, p0 + 1] and their rotary triples read from the card, both rows' embeddings and engram rows written into fixed buffers; the eager draft uses the card's argmax too | **bit for bit**: B70 long + short greedy ids equal eager MTP's and no MTP's (13 of 18 drafts accepted on the long one) |
+| prompt experts 128 columns a work-group | `pmoe.cpp` | `NS_Q4_PMOE_NT=128` (default 64) | 8 sub-groups (4 row x 2 column groups) a work-group, a lane decoding one output column: the tile's activations read by half as many work-groups | the same numbers (every output the same sequence of 16-wide products): ids equal |
+| 8 rows a block in the row-blocked prompt attention | `xattn.cpp` (`Rb<RB>` templated) | `NS_Q4_XATTN_RB_ROWS=8` (default 4) | 32 sub-groups, the union of 8 rows' pools (three merge rounds; union entries pool << 8 \| 8 row bits), Q staged 4 rows at a time (8 rows' do not fit the words); 93 KB of local memory a work-group | the 4-row kernel's to float rounding; the long prompt's greedy ids part from 4 rows' at token 14 (a near tie, as 4 rows did from 1 at token 12) - an option |
+
+**MTP graphs (`r5a.sh`), MTP tg eager -> graphed:** 2K 75.87 -> 75.75 (13 drafts: drafting starts at 2,048), 8K 85.07 ->
+87.01 (+2.3%), 32K 88.98 -> 89.97 (+1.1%); pp unchanged (2,774 / 2,632-2,677 / 2,461-2,471). The step is GPU-bound, as round
+3 found for decode graphs: what the graphs remove is host queueing. (The MTP tg here is below round 4's 95 at 8K: the
+row-blocked attention, now the default, changes the generated text and the drafts accepted - 54 of 74 at 8K against 61 of 67.)
+
+**Prompt experts (`r5b.sh`, `r5b2.sh`, two repetitions, pp):**
+
+| variant | 8K | 32K | experts' part of a 32K pass (profile) |
+|---|---|---|---|
+| 64 columns (default) | 2,765 / 2,832 | 2,609 / 2,624 | 3.381 s of 12.31 (27.5%) |
+| 128 columns (4 x 2 sub-groups) | 2,823 / 2,849 | 2,632 / 2,632 | 3.356 s |
+| 128 columns (2 x 4 sub-groups) | 2,683 / 2,709 | 2,510 / 2,508 | - |
+| 64, steps of 256 inputs | 2,412 / 2,383 | 2,258 / 2,249 | 5.393 s (the 8 decoded sub-blocks in registers spill) |
+| 128, steps of 256 inputs | 2,245 / 2,240 | 2,106 / 2,096 | - |
+
+Larger N-blocks halve the activation re-reads and buy ~1%: the experts are not bound by them. They run at ~19 TFLOPS (6.5e13
+products over 3.38 s); each work-group's weight decoding (a lane a column, 4 sub-blocks a step, two barriers) is amortized
+over a tile's <= 64 rows, and at 2,048-row chunks an expert averages 64 rows (16,384 pairs / 256), so more rows a tile
+needs longer chunks. The 128-column kernel is kept as an option; the 2 x 4 and 256-input variants were removed.
+
+**8 rows a block (`r5c.sh`, two repetitions, pp):** 2K 2,890 / 2,764 -> 2,952 / 2,903 (+2-5%), 8K 2,736 / 2,826 -> 2,969 /
+3,030 (+7-8%), 32K 2,590 / 2,629 -> 2,778 / 2,808 (+7%); `llm check` long prompt against llama.cpp Q4: l_last-38 0.976859
+-> 0.977802, logits 0.971530 -> 0.973094 (closer). Not the default: the greedy ids differ from main's at a near tie.
+
+**Exactness (greedy ids, 32 generated, `r5test.sh`).** B70: the defaults, `NS_Q4_MTP=1` (graphed), `NS_Q4_MTP=1
+NS_Q4_MTP_GRAPHS=0` and `NS_Q4_PMOE_NT=128` all give `8160 369 264 2250 1402 21679 11782 25 271 12 2972 3480 82 5986 369
+264 15606 3040 ...` on the long prompt (the row-blocked attention's ids: round 4's B70 table predates that default) and
+the same short-prompt ids. B65 (`r5d.sh`, against production main's dist on the same card): main's defaults and `NS_Q4_MTP=1` give `8160 369 264 2250 1402 21679 11782 25 271 12 2972 3480 82 5986 332 369 264 32671 5792 12263 ...` (15 of 16 drafts accepted) and short `... 248044 2 220 96407 6115 ...`; the final build's defaults, MTP graphed, MTP eager and `NS_Q4_PMOE_NT=128` give exactly those, long and short.
+
+**What is left after round 5:**
+
+- MTP: a step is GPU-bound (~20 ms for ~1.7 tokens at 8K); the gains are in the kernels (decode's QSA split attention, DeltaNet,
+  the mixes), not the launches. Between the draft and the verify pass the host still embeds the draft and gathers its
+  engram rows (the card idles meanwhile): the first row's could be gathered before the draft.
+- The prompt experts (~27% of a 32K pass) are bound by the per-tile weight decoding and its barriers, not the activation
+  reads: tiles of 128 rows with 4,096-row chunks (the decoding amortized over twice the rows; needs a register plan for 16
+  accumulators a sub-group), or decoding into local memory once per expert for all its tiles.
+- 8 rows a block: +7% pp, an option until the user decides (it flips the long check's near tie, as 4 rows did).
