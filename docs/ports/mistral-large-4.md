@@ -8,8 +8,10 @@ Engine: `llm/mistrallarge4` (GGUF arch `mistral-large4`), its kernels `kernels/l
 change and redistribution free, but a business that runs the model as a service for third parties needs a commercial
 licence from Mistral (internal use and embedded end-user products exempt).
 
-**Status (2026-12-05): written, compiled, clippy-clean, unit-tested; never run on a GPU.** Everything about speed
-below is an estimate with its calculation; the first run's checklist is at the end.
+**Status (2026-12-05, evening): first GPU runs done on hardac1 (B65 + B70).** It loads, matches llama.cpp layer by layer
+(teacher-forced every layer >= 0.99997, logits 0.99994; the same 16 greedy tokens), the DSA selection past 2,048
+positions matches llama.cpp's, chat works (thinking split out by the server), and the speed rows are measured - see
+"First GPU runs" at the end. Not registered in production.
 
 ## The model (from the shards' headers and llama.cpp's src/models/mistral-large4.cpp)
 
@@ -63,7 +65,7 @@ arch. The HF config (`MistralLarge4ForConditionalGeneration`, FP8 block weights)
 | dequantization, half GEMMs, oneMKL batches, RMS / Layer norms, Q8_1 decode products (Q6_K, Q8_0, IQ2_XXS, IQ2_XS, IQ3_XXS) | `kernels/llm/glm5next` + `kernels/llm/common` (shared) |
 | IQ1_S: expansion to half and its decode product (split-Q8 activations) | `kernels/llm/deepseek2` (ds2.h) |
 | SwiGLU, the rank planes (`scatter_rank`) and their ordered sum | `kernels/llm/ling3` (l3.h: exact, shape-free) |
-| RoPE with factors under YaRN, the cache rows (with or without a rotated part), SSMax, MLA attention over a selection bitmask (decode), the selected softmax (prompt GEMM path), the indexer's scores, top-k as a bitmask (radix select), soft cap | new: `kernels/llm/mistrallarge4/ml4.cpp` (plain, float32) |
+| RoPE with factors under YaRN, the cache rows (with or without a rotated part), SSMax, the selected softmax (the attention's GEMM path, prompt and - since the first run - decode, a row at a time), the indexer's scores, top-k as a bitmask (radix select), soft cap; MLA attention over a selection bitmask in one kernel (`NS_ML4_ATTEND=direct` only: it re-reads the cache for each of 64 heads) | new: `kernels/llm/mistrallarge4/ml4.cpp` (plain, float32) |
 | silo: Q8_0 products sharing one quantized input in one launch (shared expert / layer 0 gate | up), SwiGLU + its Q8_1, the router a sub-group a row | the qwen4 silo's `fuse.cpp` / `gdec.cpp`, copied and renamed (`ns_ml4s_*`); bit for bit the plain launches per its notes |
 
 ## The latest advancements, and how they are in (or why not)
@@ -114,7 +116,7 @@ From docs/strategy.md (3.1-3.4a, 7), the V4-Flash-0731 speed round, ling3 and qw
   ~28 s, plus the dense compute -> **pp ~120-140 tok/s** at 4K chunks (excluded: the warm tier; the two-card pipeline's
   overlap).
 
-## The first GPU run should check (in this order)
+## The first GPU run's checklist (done 2026-12-05: the results are in "First GPU runs" below)
 
 1. Build the kernels (`./build.sh kernels` in a build copy: `ml4.cpp` and the silo compile into the llm library and
    `dist/silo/libnextsycl-mistrallarge4.so`) and `cargo test -p nextsycl-llm-mistrallarge4` with `NS_ML4_FILE` = shard 1
@@ -143,3 +145,167 @@ From docs/strategy.md (3.1-3.4a, 7), the V4-Flash-0731 speed round, ling3 and qw
    (expect "expert read wait" to dominate decode); the `[one-token uses ...]` shares; arena's most used (set
    `NS_ML4_ARENA_GIB` / fix `plan::arena_bytes` to it); then build the expert profile (`NS_EXPERT_PROFILE`, a few
    decode runs) and tune `NS_ML4_PIN_GIB` against MemAvailable's low.
+
+## First GPU runs (2026-12-05)
+
+hardac1, B65 (layers 0-27) + B70 (28-71), the build copy `/var/mnt/4TBSSD/nscopy-ml4`, runners and logs in
+`/var/mnt/4TBSSD/ml4-work` (`run.sh` takes both cards' locks, `g.sh` one `llm` command with MemAvailable's low and each
+card's VRAM peak from the process's DRM fdinfo). Reference: llama.cpp `~/src/llama.cpp-ling` (59b7165) on the CPU through
+`reference/ling3/l3-dump.sh` (`NS_L3_REF_MODEL` = shard 1, `taps=...`), capped at 20-24 GiB.
+
+**The load** (`--gpu 1,0`, `--ctx 4096`): `[layers 0-27 | 28-71]`, `[RoPE: base 10000, YaRN scale 1/2048 over 512 positions,
+corr dims 3-16, magnitude 1.0000, 32 learned factors]`, 5.7 GiB free on each card after the load, ~25-40 s (the pinned
+experts' reads are most of it). `cargo test` with `NS_ML4_FILE` passes (the file against the description).
+
+### Bugs found and fixed
+
+- **The absorbed query and the value products failed at once** (`gemm q~: ... gemm_batch_f16f16f32: invalid argument:
+  Illegal value supplied for parameter stride_c`): one oneMKL batch over the 64 heads with each head's output columns
+  inside the same rows (stride_c = 576 < ldc x rows) - oneMKL wants a batch's outputs apart. Now `per_head` (deepseek2's
+  split): decode widths a row at a time with the heads one batch (a verify pass's rows equal one-token passes), wider
+  passes a head at a time with its rows one product.
+- **Decode attention grew with the context**: the plain `mla_attend` kernel ran a work-group a head, each work-item one
+  position's 576-long dot (uncoalesced) and every head re-reading the whole cache - ~2.5 ms a layer at 2K positions; the
+  host's wait for the routers' read-back went 0.20 s a token (33 positions) -> 0.42 (2.3K) -> 0.72 (8.4K). Decode now takes
+  the prompt path's GEMMs a row at a time (64 heads x positions, each row over its own position count, so verify rows
+  stay exact): the wait is 0.23 s a token at 8.4K, **tg 0.84 -> 1.18 at 8.4K, 1.01 -> 1.10 at 2.3K**. The kernel stays
+  behind `NS_ML4_ATTEND=direct`.
+- **The prompt arena was planned 3.44 GiB at 4,096 rows; its most used was 2.21 GiB** (8,421-token prompt, the selection on).
+  At 8,192-row passes 4.31 GiB was not enough (21 / 33 requests past it): `plan::arena_bytes` is now 256 MiB + 576 KiB a
+  row (2.5 GiB at 4,096, 4.75 at 8,192) and `plan::CHUNKS` starts at 8,192 (below).
+- **Read-ahead took the drive's bandwidth**: `NS_ML4_AHEAD` default 4 -> 0 (below).
+- **The server did not split Mistral's thinking**: the answer opens with the `[THINK]` token (the prompt never does) and
+  closes it with `[/THINK]`; `glue/serve` now starts the thinking at a first piece `[THINK]` and ends it at `</think>` or
+  `[/THINK]` (`think_close`, tested). Checked through the copy's own server: `"content": "391"`, the working in
+  `reasoning_content`; streamed, 98 `reasoning_content` deltas then `"content": "391"`.
+- `llm check` gained `NS_CHECK_SAVE_DECODE=DIR` (the last token's own pass's tensors, against the whole prompt's last rows
+  saved by `NS_CHECK_SAVE`) - how the decode gap below was placed.
+
+### Parity against llama.cpp
+
+`short`: `[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]What is the capital of France? Answer in one
+sentence.[/INST]` (27 tokens, the same ids as the engine's template). `doc3k`: the first 9,500 characters of
+docs/strategy.md to summarize in five points (2,682 tokens: past the indexer's 2,048).
+
+| check | result |
+|---|---|
+| teacher-forced (`NS_ML4_FORCE`), short | every `l_out` >= 0.99997 (lowest l_out-24 0.999968), every `ffn_inp` / `ffn_moe_logits` / `ffn_shexp` >= 0.9999, result_norm 0.999982, **logits 0.999943** |
+| free-running, short | layers 0-30 >= 0.9999, l_out-60 0.9993, l_out-70 0.9944, l_out-71 0.947 (one row: llama.cpp prunes the last layer to the output row), **logits 0.981**, the same next token (`[THINK]` 26.73 against 12.44) |
+| greedy, short, 16 tokens (`generate --temp 0`) | **the same 16 tokens as llama.cpp's**, including its near tie at position 5 (top-1 / top-2 gap 1.57): `[THINK]The user is asking for the capital of France and wants the answer in one sentence. This is a straightforward factual question` |
+| doc3k teacher-forced, selection on (`NS_ML4_DSA=1`) / off (`=0`) | logits **0.999932** / 0.999854, l_out-71 0.999971 / 0.999894; rows past 2,048 (mean cosine to llama.cpp's): layer 3 1.000000 / 0.999943, layer 7 1.000000 / 0.999983, and on most layers above the dense run - the selection is llama.cpp's |
+| doc3k free-running | logits 0.979 (on) / 0.975 (off), the same next token; on / off against each other 0.984 |
+| a prompt's last token alone after the rest, against the whole prompt at once | logits **0.9892** (short), **0.9939** (doc3k). Layer by layer (short): every attention step >= 0.99999; the drops are in the MoE of layers whose router has a near tie that the decode path's Q8_1 products flip - layer 32's 4th / 5th logits 0.7309 / 0.7299 (expert 113 / 90), layer 59's 1.4274 / 1.4185 |
+| `spec-check` (2-row verify passes against one-token passes) | **0 difference** in 22 of 22 rows (short prompt), 14 of 14 at ~2K positions after the decode-attention change |
+| silo switches, 32 greedy tokens | defaults, `NS_ML4_FUSE=0`, `NS_ML4_SILO_ROUTE=0`, `NS_SILO=0`: the same text (md5 991428d2) |
+
+Note: the silo's router (`ns_ml4s_route`: exp(l - max) of the picks over their sum) and the host's (`engine::route`:
+llama.cpp's softmax over all 128, then the picks renormalized) are the same weights, not the same bits - over 256 tokens
+the text can part at a near tie. `NS_ML4_AHEAD` above 4 (the layer's `used`) sends routing to the host.
+
+### Chat (the copy's own `llm serve` on 127.0.0.1:18099)
+
+- effort low, "What is the capital of France? One sentence.": `[THINK]...[/THINK]The capital of France is Paris.` (56
+  tokens); turn 2 "And of Italy?" **reused 81 of 88 prompt tokens** (2 checkpoints), "The capital of Italy is Rome."
+- effort high, "How many r letters are in the word strawberry?": spells it out, "There are **3** r's" (224 tokens).
+- After the server change the thinking is in `reasoning_content` (above). Tools stay off on the card: the server still
+  does not hold back a streamed `[TOOL_CALLS]`.
+
+### Where a decode token goes
+
+`NS_PROFILE=1`, prose, 47 one-token passes (each lap synced, so the parts add up to more than a token takes): expert
+read wait 76%, expert products 14% (IQ1_S / IQ2_XS through the shared products, pinned experts over PCIe), attention and
+indexer 8%, the projections 2%. ~74 experts a token come from the drive (~1.9 GB) - the drive is the step. Short prompts
+are the drive's too: a 33-token pass touches ~65% of each layer's experts, ~15 s.
+
+**Read-ahead** (the next layer's routing guessed on the card, its file experts read early), prose 256 tokens, one build:
+
+| `NS_ML4_AHEAD` | tg | guessed reads / used | file read for the run |
+|---:|---:|---|---:|
+| 0 | **1.44** | - | 594 GiB |
+| 4 (was the default) | 1.35 | 18,765 / 11,669 | 765 GiB |
+| 8 | 0.71 | 52,180 / 15,295 | 1,502 GiB |
+
+The text is the same at 0 and 4 (md5 7bc0b09f). Default now 0.
+
+**Prompt rows a pass** (doc8k, 8,421 tokens, pinned 40 GiB): 4,096 rows pp 68.9 / tg 1.17; **8,192 rows pp 89.0** / tg 1.18
+(every pass streams the ~150 GiB of experts that are off the cards: half the passes, ~30% faster). Decode takes the bigger
+arena back as expert places, so tg does not move.
+
+**The expert profile** (`NS_EXPERT_PROFILE`, four 128-token decode runs - prose, code, essay, explanation - blended):
+tg 1.21-1.37 on those runs; 8,086 experts in it. It changes little here: 30% of the experts fit the cards and pinned
+memory, and the routing of a new text is mostly elsewhere.
+
+### Speed (the final build of this round)
+
+`llm generate --gpu 1,0 --effort low --temp 0 --ignore-eos`, a fresh process a rung (the load, ~40 s, not counted), the
+expert profile copied fresh for each, pinned 40 GiB (`NS_ML4_PIN_GIB`), the warm tier its default (~6 GiB), read-ahead
+off, 8,192-row prompt passes. Prompts from the repository's docs asked for a five-point summary (`doc2k` 7,000
+characters = 1,945 tokens, `doc8k` 28,000 = 8,421, `doc36k` 112,000 = 36,612), `code` an 8,000-character Rust excerpt
+(2,293 tokens) to explain and test, `prose` a one-line story request (33 tokens); 128 tokens generated (prose / code 256).
+
+| prompt | pp | tg | experts on the cards (decode, B65 / B70) |
+|---|---:|---:|---|
+| prose (33) | 2.1 tok/s | **1.44 tok/s** | 73% |
+| code (2,293) | 53.0 tok/s | 1.18 tok/s | 64% |
+| doc2k (1,945) | 46.3 tok/s | 1.27 tok/s | 63% |
+| doc8k (8,421) | 90.0 tok/s | 1.25 tok/s | 58% |
+| doc36k (36,612) | 115.1 tok/s | 1.22 tok/s | 64% / 76% |
+
+Before this round's fixes (pinned 40, 4,096-row passes, read-ahead 4, the per-head attention kernel): prose tg 1.40,
+code pp 53.6 / tg 1.01, doc2k pp 46.8 / tg 1.09, doc8k pp 67.8 / tg 0.84.
+
+Memory: each card's VRAM peak (the process's DRM fdinfo) 29.3-29.9 GiB of 31.9 up to 8K (>= 2.0 GiB free), **30.4 GiB at
+36.6K with a 40K context (1.5 GiB free: at the guard - the card's 32K context stays under it)**; the arena's most used
+4.38 of 4.75 GiB at 8,192 rows, nothing past it; MemAvailable's low 13-15 GiB (from 56 idle) - pinned 40 GiB, the
+staging, the warm tier. The card: `vram_gib` 30.5, `ram_gib` 42, `NS_ML4_PIN_GIB` 40, `NS_ML4_CACHE_GIB` 6.
+
+### More speed: the levers measured (2026-12-05, after the decode-attention fix)
+
+The same harness, pinned 40 GiB, the final build. Agreement: the exact path's own 512 greedy tokens on doc2k
+(`x512-ref.txt`) teacher-forced one row a pass (`generate --score ... --score-max 512`, `NS_SCORE_ROWS=1` - decode's path),
+the share of rows whose likeliest token is the text's. File reads a token: one-token passes' file-tier experts (the
+`[one-token uses ...]` lines) over the tokens.
+
+| lever | prompt | pp before / after | tg before / after | agreement | file reads a token |
+|---|---|---:|---:|---:|---:|
+| exact (baseline) | doc2k, 512 scored | | 1.21 (829 ms a pass) | 99.80% (the one miss: the last row, the text's re-tokenization) | 87.0 |
+| cold skip 0.1 (`NS_ML4_COLD_SKIP=0.1`) | doc2k, 512 scored | | 1.21 (828 ms) | 98.44% | 86.5 (0.5 skipped) |
+| cold skip 0.2 | doc2k, 512 scored | | **1.44** (693 ms) | 98.05% | 68.6 (19 skipped) |
+| cold skip 0.2, renormalized (`NS_ML4_COLD_RENORM=1`) | doc2k, 512 scored | | 1.43 (699 ms) | 96.68% | 69.4 |
+| cold skip 0.3 | doc2k, 512 scored | | **4.45** (225 ms) | 96.29% | 7.7 (85 skipped) |
+| cold skip 0.2 | doc8k, 128 | 90.0 / 90.0 | 1.25 / **1.54** | | 82.9 / 62.2 |
+| cold skip 0.3 | doc8k, 128 | 90.0 / 89.9 | 1.25 / **4.47** | (the text reads well: the summary's plan, in order) | 82.9 / 8.2 |
+| prompt passes 16,384 rows (`NS_ML4_CHUNK`) against 8,192 | doc8k | 90.0 / **125.9** | 1.25 / 1.21 | (exact; the text differs from the 8,192 run's: other pass edges) | |
+| prompt passes 16,384 rows | doc36k | 115.1 / 115.8 | 1.22 / 1.18 | | |
+| no expert profile against the four-run profile | doc2k (unseen by the profile) | 46.0 / 46.3 | 1.19 / 1.27 (+7%) | (exact) | 89.1 / 82.8 |
+| no expert profile against the profile | doc8k | 89.6 / 90.0 | 1.17 / 1.25 (+7%) | (exact) | 89.2 / 82.9 |
+
+- **Cold skip** (deepseek41's `NS_DS41_COLD_SKIP` on its -fast card, here `NS_ML4_COLD_SKIP=W`, APPROXIMATE, default 0):
+  a one-token pass leaves out a routed expert that is in neither VRAM nor pinned memory when its routing weight
+  (renormalized over the 4) is under W; its rank plane stays zero, never every expert of a layer. The weights are
+  steep (the top expert usually holds most of the 4's weight), so 0.1 leaves out almost nothing and 0.3 leaves out 30% of
+  all routed experts - nearly every file read. Renormalizing the kept weights is worse (96.68% against 98.05% at 0.2), as
+  deepseek41 found too. Not a default: a "-fast" card could take 0.2 (98% agreement, tg +19-23%); 0.3 is 3.7x faster at
+  96% agreement and perplexity 1.224 against 1.196 - an option to offer with its numbers, the user's call.
+- **Bigger prompt passes**: every pass streams the ~150 GiB of experts that are off the cards, so pp is passes; 16,384
+  rows read the 8.4K prompt in one pass. VRAM peak 29.2 GiB a card at 8K (arena 9.25 GiB, 4.50 used; decode lends it
+  back). At 36.6K the same pp as 8,192 rows (115.8 / 115.1: past ~16K the passes are no longer the drive's alone) and the VRAM peak 30.7 GiB a card - 1.2 GiB free, under the 1.5 GiB guard. **Kept 8,192 as the default**; 16,384 (`NS_ML4_CHUNK`) pays only for prompts of ~8-16K (+40% pp at 8.4K).
+- **The expert profile**: +7% tg on prompts it has not seen, ~6 fewer file reads a token. Keep it on the card
+  (`NS_EXPERT_PROFILE`, the server's blends in each run).
+- **A replica on the 2 TB SSD**: not built. 72 GB free there takes a partial replica only (<= 50 GB, ~20% of the
+  experts), and the store reads by (shard, offset) - a partial copy needs its own index of which experts it holds and a
+  second O_DIRECT file set in `store.rs` (deepseek41's `NS_DS41_REPLICA` copies whole shards). Its measured gain there was
+  +9% tg with 30% of the reads on the second drive; here ~20% would give less. Not cheap: skipped.
+
+### What is left
+
+- Register it (the card's numbers above); a `-fast` card with `NS_ML4_COLD_SKIP=0.2` (or 0.3 with its numbers) is the
+  user's call.
+- Tools: the server does not hold back a streamed `[TOOL_CALLS]` yet (the card keeps `tools: false`).
+- Short prompts cost ~15 s (a 33-token pass touches ~65% of the experts): a prompt pass could read only what VRAM /
+  pinned memory miss and skip near-zero-weight file experts the way decode's cold skip does (deepseek41's
+  `NS_DS41_COLD_SKIP_PROMPT`) - approximate, not built.
+- Decode is the drive's (~83 file experts a token, ~2 GB, ~0.6 s): the IQ1_S products (~14%) and the rest of the step
+  (~0.23 s a token of GPU work behind the routers' read-backs) come after that.
+- At 36.6K with a 40K context the VRAM peak leaves 1.5 GiB a card - longer contexts need the plan's floor checked.
+- The silo router and the host router give the same weights in different bits (above); harmless, noted.

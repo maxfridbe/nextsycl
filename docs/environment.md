@@ -1041,8 +1041,8 @@ docs/ports/mistral-large-4.md). Not run on a GPU yet: every default below is lin
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `NS_ML4_CHUNK` | the largest the cards hold, at most 4096 | The mistrallarge4 engine's prompt pass rows (4096, 2048, 1024 or 512: its arena and pass beside the layers and the floor) (--opt-chunk) | llm mistrallarge4 |
-| `NS_ML4_ARENA_GIB` | the plan's (0.44 GiB + 768 KiB a prompt row) | The mistrallarge4 prompt arena, GiB, in place of the plan's estimate (the run's profile lines give its most used) | llm mistrallarge4 |
+| `NS_ML4_CHUNK` | the largest the cards hold, at most 8192 | The mistrallarge4 engine's prompt pass rows (8192, 4096, 2048, 1024 or 512; any number taken, e.g. 16384 - +40% pp at 8K, none at 36K, 1.2 GiB VRAM left: its arena and pass beside the layers and the floor) (--opt-chunk) | llm mistrallarge4 |
+| `NS_ML4_ARENA_GIB` | the plan's (256 MiB + 576 KiB a prompt row, measured) | The mistrallarge4 prompt arena, GiB, in place of the plan's estimate (the run's profile lines give its most used) | llm mistrallarge4 |
 | `NS_ML4_SPLIT` | 40% of the layers | With two GPUs, the layers on the first (the one that computes less unless NS_ML4_ORDER=asis), moved down to a layer that owns its indexer and leaves no later layer's kv source (layer 35) on the other card (--opt-split) | llm mistrallarge4 |
 | `NS_ML4_ORDER` | by speed | `asis`: the mistrallarge4 engine's cards in the order given, not the slower first | llm mistrallarge4 |
 | `NS_ML4_VRAM_GIB` | what is free after the arena, the caches and the spare | VRAM a card may fill with kept experts (--opt-vram-gib) | llm mistrallarge4 |
@@ -1057,7 +1057,10 @@ docs/ports/mistral-large-4.md). Not run on a GPU yet: every default below is lin
 | `NS_ML4_FREE` | 2 | VRAM places a layer keeps empty for experts coming in (decode) | llm mistrallarge4 |
 | `NS_ML4_LANE` | 1 | The copy lane (0, 1, 2 = alternating) pinned and file-read experts are copied into VRAM on | llm mistrallarge4 |
 | `NS_ML4_EXTRA` | 1 | 0: the prompt arena stays while decoding (by default its VRAM becomes empty expert places between prompts) | llm mistrallarge4 |
-| `NS_ML4_AHEAD` | 4 | Decode: the next layer's routing guessed on the card (its norm and router on this layer's residual) and its best K guessed experts that are in the file read ahead; 0 = none, at most 12 (--opt-ahead) | llm mistrallarge4 |
+| `NS_ML4_ATTEND` | GEMMs | `direct`: mistrallarge4 decode attention in the plain one-kernel form (each head re-reads the cache: ~2.5 ms a layer at 2K positions); by default the prompt path's GEMMs a row at a time | llm mistrallarge4 |
+| `NS_ML4_COLD_SKIP` | 0 (never) | APPROXIMATE: mistrallarge4 decode leaves out a routed expert in neither VRAM nor pinned memory whose routing weight (over the 4) is under this - 0.2: tg +19-23%, 98.05% top-1 agreement; 0.3: tg 3.7x, 96.29% | llm mistrallarge4 |
+| `NS_ML4_COLD_RENORM` | 0 | 1: with NS_ML4_COLD_SKIP, the kept experts' weights scaled up by the left-out share (worse: 96.68% against 98.05% at 0.2) | llm mistrallarge4 |
+| `NS_ML4_AHEAD` | 0 | Decode (off by default: the drive is the limit, wrong guesses take its bandwidth - prose tg 1.44 at 0, 1.35 at 4, 0.71 at 8): the next layer's routing guessed on the card (its norm and router on this layer's residual) and its best K guessed experts that are in the file read ahead; 0 = none, at most 12 (--opt-ahead) | llm mistrallarge4 |
 | `NS_ML4_DSA` | 1 | 0: every row attends to all its positions (the indexer's keys are still kept); default: past the file's top_k (2048) positions the indexer's selection, as llama.cpp (--opt-dsa) | llm mistrallarge4 |
 | `NS_ML4_FUSE` | 1 | 0: decode's shared expert and layer 0's FFN as the plain launches; default with the silo: gate and up in one launch over one quantized input, SwiGLU with its own quantization (the plain launches' numbers bit for bit) (--opt-fuse) | llm mistrallarge4 |
 | `NS_ML4_SILO_ROUTE` | 1 | 0: the router's logits read back and routed on the host; default with the silo: routed on the card, a sub-group a row, the picks read back (--opt-silo-route) | llm mistrallarge4 |
@@ -1125,6 +1128,7 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_CHECK_PICTURE` | edit-pre check fails | edit-pre check: the original picture (PNG) resized and compared with the reference's | image qwenimage21 (check) |
 | `NS_CHECK_PROMPT` | no ids compared | edit-te check: an edit prompt whose token ids are compared with the reference's | image qwenimage21 (check) |
 | `NS_CHECK_SAVE` | off | llm check: DIR gets this engine's tensors too (<name>.f32), beside the reference's | cli (llm check) |
+| `NS_CHECK_SAVE_DECODE` | unset | llm check: DIR for the last token's own pass's tensors (against the whole prompt's last rows, NS_CHECK_SAVE) | cli (llm check) |
 | `NS_CHECK_SAVE_ONLY` | all | llm check with NS_CHECK_SAVE: only the tensors whose names contain one of these (comma list, e.g. `ffn_moe_logits`) | cli (llm check) |
 | `NS_TAP_SAVE` | off | llm generate: DIR gets every named step of the prompt's pass (<name>.f32, the last chunk's) - two runs' folders compared offline | cli (llm generate) |
 | `NS_DUMP_DIR` | ns-dump | Directory llama-ns-dump writes its float32 tensors and index.tsv to | reference/llama-dump (ns-dump.cpp, llama.cpp parity tool) |

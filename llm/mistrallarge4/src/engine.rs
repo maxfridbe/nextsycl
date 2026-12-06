@@ -119,6 +119,18 @@ fn attend_direct() -> bool {
     *N.get_or_init(|| std::env::var("NS_ML4_ATTEND").is_ok_and(|v| v == "direct"))
 }
 
+/// NS_ML4_COLD_SKIP=W (APPROXIMATE; default 0 = never): one-token passes leave out a routed expert that is in neither
+/// VRAM nor pinned memory when its routing weight (renormalized over the 4) is under W - deepseek41's -fast lever
+fn cold_skip() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_ML4_COLD_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
+}
+/// ... and the kept experts' weights scaled up by the left-out share (NS_ML4_COLD_RENORM=1; default 0)
+fn cold_renorm() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_ML4_COLD_RENORM").is_ok_and(|v| v == "1"))
+}
+
 /// Slots of a card's staging for experts read ahead of the layer that will use them
 const PF_SLOTS: usize = 24;
 
@@ -129,8 +141,11 @@ fn ahead() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| env_usize("NS_ML4_AHEAD", AHEAD_DEFAULT).min(PF_SLOTS / 2))
 }
-/// 4 experts a token here (ling3's 8 of 8): the guess reads as many as the layer uses
-const AHEAD_DEFAULT: usize = 4;
+/// Off by default: here the drive is the step's limit (~74 file experts a token), and a guess's misses take its bandwidth -
+/// hardac1 prose, 256 tokens, the same text: K 0 tg 1.44, K 4 1.35 (7,096 of 18,765 guessed reads unused), K 8 0.71
+/// (36,885 of 52,180; and past `used` the router goes back to the host). ling3 gained with K 8 because 90% of its
+/// experts were on the cards and the drive had room.
+const AHEAD_DEFAULT: usize = 0;
 
 /// Experts being read ahead on a card: (layer, expert) -> (slot, its reads); the free slots
 #[derive(Default)]
@@ -409,6 +424,8 @@ struct Counts {
     ahead: AtomicU64,
     ahead_used: AtomicU64,
     ahead_wanted: AtomicU64,
+    /// file-tier experts one-token passes left out (NS_ML4_COLD_SKIP)
+    cold_skipped: AtomicU64,
 }
 
 const NCAT: usize = 7;
@@ -1134,6 +1151,10 @@ impl<'g> MistralLarge4<'g> {
             v.push(format!("[read ahead (NS_ML4_AHEAD={}): {} experts guessed and read for the next layer; {} of the {} file experts one-token passes needed were among them]", ahead(),
                            c.ahead.load(Relaxed), c.ahead_used.load(Relaxed), c.ahead_wanted.load(Relaxed)));
         }
+        if cold_skip() > 0.0 {
+            v.push(format!("[cold experts left out (NS_ML4_COLD_SKIP={}{}, APPROXIMATE): {}]", cold_skip(), if cold_renorm() { ", renormalized" } else { "" },
+                           c.cold_skipped.load(Relaxed)));
+        }
         v.push(format!("[decode's file reads by the host's wait: {} under 1 ms, {} under 2 ms, {} longer]", c.read_wait[0].load(Relaxed), c.read_wait[1].load(Relaxed), c.read_wait[2].load(Relaxed)));
         let (a, b, d) = (c.vram.load(Relaxed), c.pinned.load(Relaxed), c.file.load(Relaxed));
         v.push(format!("[experts used: {a} from VRAM, {b} from pinned host memory, {d} read from the file ({:.1}% on the cards); {:.1} GiB read from the file in all; {} moved into VRAM by recency; \
@@ -1806,6 +1827,33 @@ impl<'g> MistralLarge4<'g> {
                 self.usage[l * ne + ex].fetch_add(1, Relaxed);
             } else if profile_prompts() {
                 self.usage[l * ne + ex].fetch_add(per[ex].len() as u64, Relaxed);
+            }
+        }
+        // NS_ML4_COLD_SKIP=W (APPROXIMATE, off by default): a one-token pass leaves out a file-tier expert whose routing
+        // weight is under W - its rank plane stays zero (NS_ML4_COLD_RENORM=1: the kept experts' weights scaled up by
+        // the left-out share); never every expert of a layer
+        let thr = cold_skip();
+        if t == 1 && thr > 0.0 && !miss.is_empty() {
+            let cold: Vec<usize> = miss.iter().copied().filter(|&ex| per[ex].iter().all(|p| p.1 < thr)).collect();
+            if !cold.is_empty() && cold.len() < need.len() {
+                miss.retain(|ex| !cold.contains(ex));
+                let zeros = vec![0u8; c * 4];
+                let mut gone = 0.0f32;
+                for &ex in &cold {
+                    for &(_, w, r) in &per[ex] {
+                        ys.write_async(r as usize * plane * 4, &zeros)?;
+                        gone += w;
+                    }
+                    per[ex].clear();
+                }
+                if cold_renorm() && gone < 1.0 {
+                    for ex in &need {
+                        for p in per[*ex].iter_mut() {
+                            p.1 /= 1.0 - gone;
+                        }
+                    }
+                }
+                self.counts.cold_skipped.fetch_add(cold.len() as u64, Relaxed);
             }
         }
         self.counts.file.fetch_add(miss.len() as u64, Relaxed);
