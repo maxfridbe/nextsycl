@@ -135,7 +135,7 @@ The motion must carry through the cuts, and the sound with it.
 | another person does what a clip did | `ref_images [him]` + `ref_videos [clip]`, and the prompt names who is who: "Using the movement of the figure in `<Video 1>` only, the old man from `<Picture 1>` ..." |
 | a voice over b-roll | `ref_audios [the voice]`, "in an off-screen voiceover ... while no one is on screen" |
 | the same motion in another style | `control_video` (canny edges of the clip) |
-| a laid-out shot in the references' look | `control_video` (depth of a blocked-out clip) + `ref_images` - Ref2VA follows the control's layout and motion, the pictures give the look; `control_strength` 1.0 (0.9-1.2: lower and the pictures take the layout), `control_start` 0, `control_end` 0.8-1.0 |
+| a laid-out shot in the references' look | `control_video` (depth of a blocked-out clip) + `ref_images` - Ref2VA follows the control's layout and motion, the pictures give the look; `control_strength` 1.25 (1.1-1.3: lower and the pictures keep their own framing, from ~1.5 the pictures fade), `control_start` 0, `control_end` 1.0 |
 | a fix | re-render the clip; `regen` only fills small gaps |
 
 The voice reference is one steady 3 s+ recording per person (a speech model's built-in voice, or a designed one),

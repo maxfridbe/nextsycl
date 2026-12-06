@@ -124,6 +124,12 @@ What it says:
 - control_end is a fraction of the schedule in noise space (ComfyUI's percent_to_sigma on H3's shift-12 video
   schedule): 0.55 is noise level 0.907, the first ~11 of 20 steps; 0.8 is 0.75, the first 17. At strength 1.0 an end
   of 0.8 (J) is as good as 1.0 (F) and leaves the last steps' detail to the model.
-- **Ranges**: control_strength 1.0 (0.9-1.2; under ~0.8 the references win the layout, 2.0 with the references kept
-  off broke the look - G - and was not run with them on); control_start 0; control_end 0.8-1.0 (not much under 0.8: the
-  layout settles late on H3's schedule).
+- **Production sweep (2026-12-06, the deployed build, end 1.0, same shot and seed; clips h3_20261206_063020 / _063021):**
+  at 1.0 (and end 0.8, h3_20261205_164326) the output follows the depth's placement and the camera's rise but keeps the
+  references' wider framing (the whole lighthouse and its keeper's house, where the depth is a close-up of the tower);
+  at 1.25 the tower is larger and centred as the depth has it and the lantern rises in at the end, with the references'
+  look kept (red band, keeper's house, dusk light); at 1.5 the framing matches the close-up but the references fade (the
+  house gone, the band faint, the wall a fence) and the tower's base shows ghosting seams.
+- **Ranges**: control_strength 1.25 (1.1-1.3; under ~0.8 the references win the layout, at 1.0 the framing stays the
+  references', from ~1.5 the control wins and the references and image quality suffer); control_start 0; control_end
+  1.0 (0.8 is close at 1.0; not much under 0.8: the layout settles late on H3's schedule).
