@@ -28,6 +28,8 @@ pub struct SiloFns {
     pub route: Option<unsafe extern "C" fn(Gpu, *const f32, *mut i32, *mut f32, i64, i64, i64) -> c_int>,
     /// the MTP block's input rows (gdec.cpp)
     pub cat_streams: Option<unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int>,
+    /// the drafter's greedy token on the card (gdec.cpp): the first index of a row's largest value
+    pub argmax: Option<unsafe extern "C" fn(Gpu, *const f32, i64, *mut i32) -> c_int>,
     /// the prompt pass's QSA attention on XMX a block of 4 rows over their pools' union (xattn.cpp; sattn_tiered's arguments)
     #[allow(clippy::type_complexity)]
     pub xattn_rb: Option<unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int>,
@@ -267,6 +269,10 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                         },
                         cat_streams: {
                             let p = s.symbol("ns_q4s_cat_streams");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        argmax: {
+                            let p = s.symbol("ns_q4s_argmax");
                             (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
                         },
                         gdec: {

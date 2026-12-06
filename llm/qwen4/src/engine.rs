@@ -477,14 +477,48 @@ impl Drop for GraphH {
 }
 
 /// The fixed buffers a graphed decode pass reads and writes (its recording holds their addresses): the token's embedding
-/// row, its engram rows, the first position (int64, and int32 x 3 for the rotary), the logits
+/// row, its engram rows, the first position (int64, and int32 x 3 for the rotary), the logits. With the drafter, room
+/// for a verify pass's two rows: pos [p0, p0 + 1], pos3 [p0 x 3, (p0 + 1) x 3] (a drafter row at p0 + 1 reads the second),
+/// and `draft` the drafter's greedy token
 struct GraphIo {
     emb: DevBuf,
     ple: DevBuf,
     pos: DevBuf,
     pos3: DevBuf,
     logits: DevBuf,
+    draft: DevBuf,
 }
+
+impl GraphIo {
+    /// The first and second rows' positions (p0, p0 + 1), each with its rotary triple
+    fn write_pos(&self, p0: usize) -> Result<()> {
+        let p: Vec<u8> = [p0 as i64, p0 as i64 + 1].iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.pos.write(0, &p)?;
+        let p3: Vec<u8> = [p0 as i32, p0 as i32, p0 as i32, p0 as i32 + 1, p0 as i32 + 1, p0 as i32 + 1].iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.pos3.write(0, &p3)
+    }
+    /// A recorded pass's positions: its first row's (`second`: the second row's, for a drafter row at p0 + 1)
+    fn gpass(&self, pools: usize, second: bool) -> GPass {
+        let k = usize::from(second);
+        // SAFETY: pos holds 2 int64, pos3 6 int32 (write_pos).
+        unsafe { GPass { pos: self.pos.ptr().cast::<i64>().cast_const().add(k), pos3: self.pos3.ptr().cast::<i32>().cast_const().add(3 * k), pools } }
+    }
+}
+
+/// What a drafter pass (mtp_rows) leaves: the cache rows only, the last row's logits read back, or its greedy token
+/// written to the card
+#[derive(Clone, Copy)]
+enum MtpOut {
+    Fill,
+    Logits,
+    Argmax(*mut i32),
+}
+
+/// The kinds of recorded passes (a graph is a (session, pools, kind)'s)
+type GraphKey = (u64, usize, u8);
+const G_DECODE: u8 = 0;
+const G_DRAFT: u8 = 1;
+const G_VERIFY: u8 = 2;
 
 /// A fused decode FFN's parts, summed into the residual by combine_norm
 struct Tail {
@@ -505,8 +539,8 @@ struct GPass {
 /// pools a graph's indexer scores cover: the pass's pools rounded up to this (4,096 positions), so one recording serves
 /// 4,096 positions before the next is made
 const GRAPH_POOLS: usize = 1024;
-/// recordings kept (a few sessions' current ones)
-const GRAPHS_KEPT: usize = 6;
+/// recordings kept (a few sessions' current ones: a decode, a draft and a verify pass each)
+const GRAPHS_KEPT: usize = 12;
 
 // ---- the engine
 
@@ -573,7 +607,10 @@ pub struct Qwen4<'g> {
     /// (drafts made, accepted)
     mtp_count: Mutex<(u64, u64)>,
     graph_io: Option<GraphIo>,
-    graph_map: Mutex<HashMap<(u64, usize), (GraphH, u64)>>,
+    /// the drafter's passes recorded too: the draft (its token found on the card) and the two-row verify pass
+    /// (NS_Q4_MTP_GRAPHS=0: both eager; the same numbers)
+    mtp_graphs: bool,
+    graph_map: Mutex<HashMap<GraphKey, (GraphH, u64)>>,
     /// a recording failed here: graphs off for the process
     graphs_off: AtomicBool,
     graph_tick: AtomicU64,
@@ -731,13 +768,22 @@ impl<'g> Qwen4<'g> {
                 mix && [&l.hc_attn, &l.hc_ffn].iter().all(|h| mm_ok(&h.down_inject) && mm_ok(&h.up) && h.inject) && [&l.moe.sh_gate, &l.moe.sh_up, &l.moe.sh_down].iter().all(|m| mm_ok(m))
             });
         let graphs = env_str("NS_Q4_GRAPHS").is_none_or(|v| v != "0") && silo_experts && mmvq_experts && split_part > 0 && k.silo.as_ref().is_some_and(|s| s.gdec.is_some());
+        let mtp_graphs = graphs && mtp.is_some() && env_str("NS_Q4_MTP_GRAPHS").is_none_or(|v| v != "0") && k.silo.as_ref().is_some_and(|s| s.argmax.is_some());
         let graph_io = if graphs {
             let heads = g.ple_heads() * g.ple_dim;
-            Some(GraphIo { emb: DevBuf::new(&gpu, n * 4)?, ple: DevBuf::new(&gpu, heads * 4)?, pos: DevBuf::new(&gpu, 8)?, pos3: DevBuf::new(&gpu, 16)?, logits: DevBuf::new(&gpu, g.n_vocab * 4)? })
+            let rows = if mtp.is_some() { 2 } else { 1 };
+            Some(GraphIo {
+                emb: DevBuf::new(&gpu, rows * n * 4)?,
+                ple: DevBuf::new(&gpu, rows * heads * 4)?,
+                pos: DevBuf::new(&gpu, 16)?,
+                pos3: DevBuf::new(&gpu, 32)?,
+                logits: DevBuf::new(&gpu, rows * g.n_vocab * 4)?,
+                draft: DevBuf::new(&gpu, 4)?,
+            })
         } else {
             None
         };
-        log(format!("silo: {}{}{}{}{}{}", if fuse { "decode kernels fused; " } else { "" }, if graphs { "decode passes as graphs; " } else { "" }, if xattn { "prompt attention on XMX; " } else { "" }, if gmoe { "prompt experts grouped (XMX); " } else { "" }, if silo_experts { "decode experts on the card's ids; " } else { "" }, match (&k.silo, split_part) {
+        log(format!("silo: {}{}{}{}{}{}{}", if fuse { "decode kernels fused; " } else { "" }, if graphs { "decode passes as graphs; " } else { "" }, if mtp_graphs { "MTP draft + verify passes as graphs; " } else { "" }, if xattn { "prompt attention on XMX; " } else { "" }, if gmoe { "prompt experts grouped (XMX); " } else { "" }, if silo_experts { "decode experts on the card's ids; " } else { "" }, match (&k.silo, split_part) {
             (None, _) => "none (the engine's own kernels)".to_string(),
             (Some(_), 0) => "loaded; split attention off".to_string(),
             (Some(_), p) => format!("loaded; decode attention split in parts of {p} cells"),
@@ -788,6 +834,7 @@ impl<'g> Qwen4<'g> {
             mtp,
             mtp_count: Mutex::new((0, 0)),
             graph_io,
+            mtp_graphs,
             graph_map: Mutex::new(HashMap::new()),
             graphs_off: AtomicBool::new(false),
             graph_tick: AtomicU64::new(0),
@@ -1979,7 +2026,7 @@ impl<'g> Qwen4<'g> {
             return Err(x);
         }
         if self.mtp.is_some() && s.mtp.is_some() {
-            if let Err(x) = self.mtp_follow(s, &r, t, p0, tokens) {
+            if let Err(x) = self.mtp_follow(s, &r, t, p0, tokens, None) {
                 self.gpu.sync().ok();
                 return Err(x);
             }
@@ -2105,9 +2152,14 @@ impl<'g> Qwen4<'g> {
 
     /// After a main pass of t rows at p0 (streams `r`): the drafter's cache rows it has not got yet - row q is (token q, the
     /// main model's streams at q - 1) - and the streams kept for the next draft (and a rollback)
-    fn mtp_follow(&self, s: &mut Session, r: &DevBuf, t: usize, p0: usize, tokens: &[u32]) -> Result<()> {
+    /// `dev`: a recorded verify pass's - the pass's embedding rows on the card and the positions of its second row (the
+    /// drafter's one row, at p0 + 1)
+    fn mtp_follow(&self, s: &mut Session, r: &DevBuf, t: usize, p0: usize, tokens: &[u32], dev: Option<(*const f32, GPass)>) -> Result<()> {
         let hb = self.g.hc * self.g.n_embd * 4;
         let q0 = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?.pos.max(p0);
+        if dev.is_some() && q0 != p0 + 1 {
+            return Err(e("a recorded verify pass needs the drafter one row behind"));
+        }
         if q0 < p0 + t {
             let ar = self.ar();
             let mk = ar.mark();
@@ -2123,7 +2175,9 @@ impl<'g> Qwen4<'g> {
             } else {
                 hin.copy_within(0, r, (q0 - 1 - p0) * hb, tm * hb)?;
             }
-            self.mtp_rows(s, &tokens[q0 - p0..], &hin, q0, false)?;
+            // SAFETY: the pass's embedding rows hold t rows of n floats; q0 - p0 < t.
+            let emb = dev.map(|(p, _)| unsafe { p.add((q0 - p0) * self.g.n_embd) });
+            self.mtp_rows(s, &tokens[q0 - p0..], emb, &hin, q0, dev.map(|x| x.1), MtpOut::Fill)?;
             ar.rewind(mk);
         }
         let m = s.mtp.as_mut().ok_or_else(|| e("no mtp state"))?;
@@ -2135,9 +2189,11 @@ impl<'g> Qwen4<'g> {
         Ok(())
     }
 
-    /// The drafter over rows q0.. (tokens, the main streams before each `hin` [rows, 4, n]): its cache filled, and with
-    /// `logits` the last row's logits
-    fn mtp_rows(&self, s: &mut Session, tokens: &[u32], hin: &DevBuf, q0: usize, logits: bool) -> Result<Option<Vec<f32>>> {
+    /// The drafter over rows q0.. (tokens, the main streams before each `hin` [rows, 4, n]): its cache filled, and per
+    /// `out` the last row's logits read back or its greedy token written to the card. `emb`: the rows' embeddings already
+    /// on the card, `gp`: the first row's position on the card (both: a recorded pass)
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_rows(&self, s: &mut Session, tokens: &[u32], emb: Option<*const f32>, hin: &DevBuf, q0: usize, gp: Option<GPass>, out: MtpOut) -> Result<Option<Vec<f32>>> {
         let g = &self.g;
         let w = self.mtp.as_ref().ok_or_else(|| e("no mtp"))?;
         let cat = self.k.silo.as_ref().and_then(|x| x.cat_streams).ok_or_else(|| e("no cat_streams"))?;
@@ -2145,17 +2201,23 @@ impl<'g> Qwen4<'g> {
         let raw = self.raw();
         let ar = self.ar();
         let mk = ar.mark();
-        let e_host = self.embed(tokens)?;
-        let eb = ar.f32(tm * n)?;
-        // SAFETY: plain floats as bytes.
-        eb.write_async(0, unsafe { std::slice::from_raw_parts(e_host.as_ptr().cast::<u8>(), e_host.len() * 4) })?;
+        let ebp = match emb {
+            Some(p) => p,
+            None => {
+                let e_host = self.embed(tokens)?;
+                let eb = ar.f32(tm * n)?;
+                // SAFETY: plain floats as bytes.
+                eb.write_async(0, unsafe { std::slice::from_raw_parts(e_host.as_ptr().cast::<u8>(), e_host.len() * 4) })?;
+                eb.fp().cast_const()
+            }
+        };
         let en = ar.f32(tm * n)?;
         let hn = ar.f32(tm * hcn * n)?;
         let xc = ar.f32(tm * hcn * 2 * n)?;
         let res = ar.f32(tm * hcn * n)?;
         // SAFETY: eb / en tm * n floats, hin / hn tm * 4 * n, xc tm * 4 * 2n; the norms n and 4 * n.
         unsafe {
-            ffi::check((self.k.hc_norm)(raw, eb.fp(), w.enorm.fp(), en.fp(), tm as i64, 1, n as i64, g.eps), "mtp enorm")?;
+            ffi::check((self.k.hc_norm)(raw, ebp, w.enorm.fp(), en.fp(), tm as i64, 1, n as i64, g.eps), "mtp enorm")?;
             ffi::check((self.k.hc_norm)(raw, hin.fp(), w.hnorm.fp(), hn.fp(), tm as i64, hcn as i64, n as i64, g.eps), "mtp hnorm")?;
             ffi::check(cat(raw, en.fp(), hn.fp(), xc.fp(), tm as i64, hcn as i64, n as i64), "mtp cat")?;
         }
@@ -2168,7 +2230,7 @@ impl<'g> Qwen4<'g> {
         let (mixed, inj) = self.hc_mix(&lw.hc_attn, res.fp(), tm, &mut *noop, "")?;
         let inj = inj.ok_or_else(|| e("hc inject"))?;
         let Mixer::Qsa(a) = &lw.mix else { return Err(e("the MTP block is not QSA")) };
-        let cur = self.qsa_layer(a, &s.qsa[nq], &mixed, tm, q0, l, &mut *noop, None, None)?;
+        let cur = self.qsa_layer(a, &s.qsa[nq], &mixed, tm, q0, l, &mut *noop, gp, None)?;
         self.hc_combine(&res, &cur, &inj, tm)?;
         ar.rewind(m1);
         let m2 = ar.mark();
@@ -2177,18 +2239,26 @@ impl<'g> Qwen4<'g> {
         let cur = self.ffn(&lw.moe, l, &mixed, tm, &mut *noop)?;
         self.hc_combine(&res, &cur, &inj, tm)?;
         ar.rewind(m2);
-        let out = if logits {
-            let lg = ar.f32(g.n_vocab)?;
-            // SAFETY: the last row's streams.
-            let last = unsafe { res.fp().add((tm - 1) * hcn * n) };
-            let (mixed, _) = self.hc_mix(&w.head, last, 1, &mut *noop, "")?;
-            self.prod(self.output.ty, self.output.ptr(), self.output.rows, self.output.cols, mixed.fp(), 1, lg.fp())?;
-            Some(lg.to_f32()?)
-        } else {
-            None
+        let res = match out {
+            MtpOut::Fill => None,
+            MtpOut::Logits | MtpOut::Argmax(_) => {
+                let lg = ar.f32(g.n_vocab)?;
+                // SAFETY: the last row's streams.
+                let last = unsafe { res.fp().add((tm - 1) * hcn * n) };
+                let (mixed, _) = self.hc_mix(&w.head, last, 1, &mut *noop, "")?;
+                self.prod(self.output.ty, self.output.ptr(), self.output.rows, self.output.cols, mixed.fp(), 1, lg.fp())?;
+                if let MtpOut::Argmax(dst) = out {
+                    let am = self.k.silo.as_ref().and_then(|x| x.argmax).ok_or_else(|| e("no argmax"))?;
+                    // SAFETY: lg vocab floats, dst one int on the card (the caller's).
+                    ffi::check(unsafe { am(raw, lg.fp(), g.n_vocab as i64, dst) }, "argmax")?;
+                    None
+                } else {
+                    Some(lg.to_f32()?)
+                }
+            }
         };
         ar.rewind(mk);
-        Ok(out)
+        Ok(res)
     }
 
     /// The drafter's guess at the token after `x` (the pending token at position s.pos): its row at s.pos, greedy
@@ -2203,17 +2273,152 @@ impl<'g> Qwen4<'g> {
             let m = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?;
             hin.copy_within(0, &m.h, 0, hb)?;
         }
-        let lg = self.mtp_rows(s, &[x], &hin, p, true)?.ok_or_else(|| e("mtp logits"))?;
+        let best = if self.k.silo.as_ref().is_some_and(|x| x.argmax.is_some()) {
+            // the token found on the card: 4 bytes read back, not the 1 MB of logits
+            let id = ar.bytes(4)?;
+            self.mtp_rows(s, &[x], None, &hin, p, None, MtpOut::Argmax(id.ptr().cast::<i32>()))?;
+            let mut b = [0u8; 4];
+            id.read(0, &mut b)?;
+            i32::from_le_bytes(b) as usize
+        } else {
+            let lg = self.mtp_rows(s, &[x], None, &hin, p, None, MtpOut::Logits)?.ok_or_else(|| e("mtp logits"))?;
+            let mut best = 0usize;
+            for (i, v) in lg.iter().enumerate() {
+                if *v > lg[best] {
+                    best = i;
+                }
+            }
+            best
+        };
         if let Some(m) = s.mtp.as_mut() {
             m.pos = p + 1;
         }
-        let mut best = 0usize;
-        for (i, v) in lg.iter().enumerate() {
-            if *v > lg[best] {
-                best = i;
-            }
-        }
         Ok(best as u32)
+    }
+
+    /// Whether the drafter's passes run as recorded graphs now (a drafting step, no profile, recording not failed)
+    fn mtp_graphed(&self) -> bool {
+        self.mtp_graphs && self.profile.is_none() && !self.graphs_off.load(Relaxed)
+    }
+
+    /// Replays the recording of (session, pools, kind), recording it first with `rec` when this session has none. A recording
+    /// that fails ran nothing: graphs go off for the process (the caller runs the pass eager)
+    fn replay(&self, sid: u64, pools: usize, kind: u8, rec: impl FnOnce() -> Result<()>) -> Result<()> {
+        let key = (sid, pools, kind);
+        let tick = self.graph_tick.fetch_add(1, Relaxed);
+        let mut map = self.graph_map.lock().unwrap();
+        if !map.contains_key(&key) {
+            let raw = self.raw();
+            let mut h = std::ptr::null_mut();
+            // SAFETY: the queue records from here; h receives the graph.
+            ffi::check(unsafe { (self.k.graph_begin)(raw, &mut h) }, "graph begin")?;
+            let gh = GraphH(h, self.k);
+            let r = rec();
+            // SAFETY: the recording ends (finalized when it succeeded; nothing it holds ran).
+            let end = ffi::check(unsafe { (self.k.graph_end)(raw, gh.0) }, "graph end");
+            if let Err(x) = r.and(end) {
+                self.graphs_off.store(true, Relaxed);
+                eprintln!("[qwen4: a pass (kind {kind}) could not be recorded as a graph ({}): passes run kernel by kernel]", x.0);
+                return Err(x);
+            }
+            if map.len() >= GRAPHS_KEPT {
+                if let Some(old) = map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
+                    map.remove(&old);
+                }
+            }
+            map.insert(key, (gh, tick));
+            self.graph_count.lock().unwrap().1 += 1;
+        }
+        let entry = map.get_mut(&key).ok_or_else(|| e("graph"))?;
+        entry.1 = tick;
+        // SAFETY: a finished graph of this GPU and this session's buffers.
+        ffi::check(unsafe { (self.k.graph_launch)(self.raw(), entry.0 .0) }, "graph launch")?;
+        drop(map);
+        self.graph_count.lock().unwrap().0 += 1;
+        Ok(())
+    }
+
+    /// mtp_draft as a recorded graph: x's embedding row (the verify pass's first) and the positions into the fixed buffers,
+    /// the drafter's row and its greedy token on the card, 4 bytes read. The same kernels as mtp_draft's: the same token
+    fn draft_graphed(&self, s: &mut Session, x: u32) -> Result<u32> {
+        let _w = self.work.lock().unwrap();
+        let g = &self.g;
+        let io = self.graph_io.as_ref().ok_or_else(|| e("no graph buffers"))?;
+        let hb = g.hc * g.n_embd * 4;
+        let p = s.pos;
+        let pools = ((p + 1) / g.kpool).div_ceil(GRAPH_POOLS) * GRAPH_POOLS;
+        let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        io.emb.write(0, &bytes(&self.embed(&[x])?))?;
+        io.write_pos(p)?;
+        let gp = io.gpass(pools, false);
+        self.replay(s.id, pools, G_DRAFT, || {
+            let ar = self.ar();
+            ar.reset();
+            let hin = ar.f32(hb / 4)?;
+            hin.copy_within(0, &s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?.h, 0, hb)?;
+            self.mtp_rows(s, &[x], Some(io.emb.fp().cast_const()), &hin, p, Some(gp), MtpOut::Argmax(io.draft.ptr().cast::<i32>()))?;
+            Ok(())
+        })?;
+        let mut b = [0u8; 4];
+        io.draft.read(0, &mut b)?;
+        if let Some(m) = s.mtp.as_mut() {
+            m.pos = p + 1;
+        }
+        Ok(i32::from_le_bytes(b) as u32)
+    }
+
+    /// The verify pass [x, dr] as a recorded graph: both rows' embeddings and engram rows into the fixed buffers, the main
+    /// layers (the DeltaNet snapshots after row 0, the engram row kept), the drafter's row at p0 + 1, the head on both rows;
+    /// the two rows' logits read. The same kernels as the eager verify pass (positions from the card): the same numbers
+    fn verify_graphed(&self, s: &mut Session, x: u32, dr: u32) -> Result<Vec<Vec<f32>>> {
+        let _w = self.work.lock().unwrap();
+        let g = &self.g;
+        let io = self.graph_io.as_ref().ok_or_else(|| e("no graph buffers"))?;
+        let (n, hcn, v) = (g.n_embd, g.hc, g.n_vocab);
+        let p0 = s.pos;
+        let toks = [x, dr];
+        let pools = ((p0 + 2) / g.kpool).div_ceil(GRAPH_POOLS) * GRAPH_POOLS;
+        let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        io.emb.write(0, &bytes(&self.embed(&toks)?))?;
+        let prev = s.prev;
+        let mut pv = prev;
+        let rows = self.table.rows(&toks, &mut pv);
+        // (after two tokens the two before the next are these two, as the eager pass shifts them)
+        pv = [x as i32, dr as i32];
+        io.ple.write(0, &bytes(&self.table.gather(&rows)?))?;
+        io.write_pos(p0)?;
+        let (gp, gp2) = (io.gpass(pools, false), io.gpass(pools, true));
+        let mpos = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?.pos;
+        if let Some(m) = s.mtp.as_mut() {
+            m.verify = true;
+        }
+        let res = self.replay(s.id, pools, G_VERIFY, || {
+            let raw = self.raw();
+            let ar = self.ar();
+            ar.reset();
+            let r = ar.f32(2 * hcn * n)?;
+            // SAFETY: emb 2 * n floats, r 2 * 4 * n.
+            ffi::check(unsafe { (self.k.bcast)(raw, io.emb.fp(), r.fp(), 2, hcn as i64, n as i64) }, "bcast")?;
+            self.layers_fwd(s, &r, 2, p0, &toks, &mut |_, _| Ok(()), Some(gp), Some(&io.ple))?;
+            let f = self.mtp_follow(s, &r, 2, p0, &toks, Some((io.emb.fp().cast_const(), gp2)));
+            // (mtp_follow moved the drafter's position on the host: the replay below is what fills its row)
+            if let Some(m) = s.mtp.as_mut() {
+                m.pos = mpos;
+            }
+            f?;
+            self.head_fwd(r.fp(), 2, io.logits.fp(), &mut |_, _| Ok(()))
+        });
+        // (an error: nothing ran, the eager pass follows - the verify flag stays for it)
+        res?;
+        let m = s.mtp.as_mut().ok_or_else(|| e("no mtp state"))?;
+        m.pos = p0 + 2;
+        m.before = Some((p0, prev));
+        m.verify = false;
+        s.pos += 2;
+        s.last_rows = 2;
+        s.prev = pv;
+        let all = self.read_floats(&io.logits, 2 * v)?;
+        Ok(all.chunks(v).map(<[f32]>::to_vec).collect())
     }
 
     /// A verify pass of two rows rolled back to its first: the DeltaNet states and convolution histories after row 0
@@ -2269,55 +2474,31 @@ impl<'g> Qwen4<'g> {
         let mut prev = s.prev;
         let rows = self.table.rows(&[tok], &mut prev);
         io.ple.write(0, &bytes(&self.table.gather(&rows)?))?;
-        io.pos.write(0, &(p0 as i64).to_le_bytes())?;
-        let p3: Vec<u8> = [p0 as i32; 4].iter().flat_map(|x| x.to_le_bytes()).collect();
-        io.pos3.write(0, &p3)?;
-        let key = (s.id, pools);
-        let tick = self.graph_tick.fetch_add(1, Relaxed);
-        let mut map = self.graph_map.lock().unwrap();
-        if !map.contains_key(&key) {
+        io.write_pos(p0)?;
+        let gp = io.gpass(pools, false);
+        self.replay(s.id, pools, G_DECODE, || {
             let raw = self.raw();
-            let mut h = std::ptr::null_mut();
-            // SAFETY: the queue records from here; h receives the graph.
-            ffi::check(unsafe { (self.k.graph_begin)(raw, &mut h) }, "graph begin")?;
-            let gh = GraphH(h, self.k);
-            let gp = GPass { pos: io.pos.ptr().cast::<i64>().cast_const(), pos3: io.pos3.ptr().cast::<i32>().cast_const(), pools };
-            let rec = (|| -> Result<()> {
-                let ar = self.ar();
-                ar.reset();
-                let (n, hcn) = (g.n_embd, g.hc);
-                let r = ar.f32(hcn * n)?;
-                // SAFETY: emb n floats, r 4 * n.
-                ffi::check(unsafe { (self.k.bcast)(raw, io.emb.fp(), r.fp(), 1, hcn as i64, n as i64) }, "bcast")?;
-                self.layers_fwd(s, &r, 1, p0, &[tok], &mut |_, _| Ok(()), Some(gp), Some(&io.ple))?;
-                self.head_fwd(r.fp(), 1, io.logits.fp(), &mut |_, _| Ok(()))
-            })();
-            // SAFETY: the recording ends (finalized when it succeeded; nothing it holds ran).
-            let end = ffi::check(unsafe { (self.k.graph_end)(raw, gh.0) }, "graph end");
-            if let Err(x) = rec.and(end) {
-                // nothing ran: the pass goes eager, and so does every later one
-                self.graphs_off.store(true, Relaxed);
-                eprintln!("[qwen4: a decode pass could not be recorded as a graph ({}): decode runs kernel by kernel]", x.0);
-                return Err(x);
-            }
-            if map.len() >= GRAPHS_KEPT {
-                if let Some(old) = map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
-                    map.remove(&old);
-                }
-            }
-            map.insert(key, (gh, tick));
-            self.graph_count.lock().unwrap().1 += 1;
-        }
-        let entry = map.get_mut(&key).ok_or_else(|| e("graph"))?;
-        entry.1 = tick;
-        // SAFETY: a finished graph of this GPU and this session's buffers.
-        ffi::check(unsafe { (self.k.graph_launch)(self.raw(), entry.0 .0) }, "graph launch")?;
-        drop(map);
-        self.graph_count.lock().unwrap().0 += 1;
+            let ar = self.ar();
+            ar.reset();
+            let (n, hcn) = (g.n_embd, g.hc);
+            let r = ar.f32(hcn * n)?;
+            // SAFETY: emb n floats, r 4 * n.
+            ffi::check(unsafe { (self.k.bcast)(raw, io.emb.fp(), r.fp(), 1, hcn as i64, n as i64) }, "bcast")?;
+            self.layers_fwd(s, &r, 1, p0, &[tok], &mut |_, _| Ok(()), Some(gp), Some(&io.ple))?;
+            self.head_fwd(r.fp(), 1, io.logits.fp(), &mut |_, _| Ok(()))
+        })?;
         s.pos += 1;
         s.last_rows = 1;
         s.prev = [s.prev[1], tok as i32];
-        Ok(vec![io.logits.to_f32()?])
+        // (the logits buffer's first row: with the drafter it holds a verify pass's two)
+        Ok(vec![self.read_floats(&io.logits, g.n_vocab)?])
+    }
+
+    /// The first n floats of a buffer, read back
+    fn read_floats(&self, b: &DevBuf, n: usize) -> Result<Vec<f32>> {
+        let mut v = vec![0u8; n * 4];
+        b.read(0, &mut v)?;
+        Ok(v.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
     pub fn feed_until(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> Result<(usize, Vec<f32>)> {
@@ -2371,11 +2552,28 @@ impl<'g> Qwen4<'g> {
             (None, Some(x)) if self.drafting(s) => {
                 // the drafter's guess, then x and it in one verify pass: the model's own token at x's row (sampled as without
                 // drafts) keeps the guess's row when they agree
-                let dr = self.mtp_draft(s, x)?;
-                if let Some(m) = s.mtp.as_mut() {
-                    m.verify = true;
-                }
-                let rows = self.pass(s, &[x, dr], 2, tap, false)?;
+                // (recorded graphs when they can be: a recording that fails ran nothing, and the pass runs eager)
+                let dr = match self.mtp_graphed().then(|| self.draft_graphed(s, x)) {
+                    Some(Ok(d)) => d,
+                    Some(Err(_)) if self.graphs_off.load(Relaxed) => self.mtp_draft(s, x)?,
+                    Some(Err(x)) => return Err(x),
+                    None => self.mtp_draft(s, x)?,
+                };
+                let graphed = match self.mtp_graphed().then(|| self.verify_graphed(s, x, dr)) {
+                    Some(Ok(rows)) => Some(rows),
+                    Some(Err(_)) if self.graphs_off.load(Relaxed) => None,
+                    Some(Err(x)) => return Err(x),
+                    None => None,
+                };
+                let rows = match graphed {
+                    Some(rows) => rows,
+                    None => {
+                        if let Some(m) = s.mtp.as_mut() {
+                            m.verify = true;
+                        }
+                        self.pass(s, &[x, dr], 2, tap, false)?
+                    }
+                };
                 let y0 = smp.sample(&rows[0]);
                 let mut c = self.mtp_count.lock().unwrap();
                 c.0 += 1;
