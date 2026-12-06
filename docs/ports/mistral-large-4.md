@@ -305,8 +305,8 @@ the share of rows whose likeliest token is the text's. File reads a token: one-t
 - Short prompts: done 2026-12-06 for the -fast card (`NS_ML4_COLD_SKIP_PROMPT`, below); the exact card still pays ~16 s.
 - Decode is the drive's (~83 file experts a token, ~2 GB, ~0.6 s): the IQ1_S products (~14%) and the rest of the step
   (~0.23 s a token of GPU work behind the routers' read-backs) come after that.
-- Long contexts: see 2026-12-06 below (the replaced selections' bitmaps were kept to the end of a pass; fixed, the 64K
-  re-measure pending).
+- Long contexts: see 2026-12-06 below (the replaced selections' bitmaps were kept to the end of a pass; fixed: 64K leaves
+  2.42 GiB a card).
 - The silo router and the host router give the same weights in different bits (above); harmless, noted.
 
 ## Follow-ups (2026-12-06)
@@ -329,4 +329,6 @@ the share of rows whose likeliest token is the text's. File reads a token: one-t
   **peak 30.56 GiB a card - 1.33 GiB free, under the guard**. Cause: `run_layers` kept every replaced selection bitmap
   (8,192 rows x positions / 8 bytes, ~62 MiB at 60K) in `grave` until the pass ended - ~25 full-indexer layers a card,
   ~1.5 GiB, growing with the position. Now freed after each layer's sync in wide passes; the plan also reserves the two
-  live bitmaps (`plan::sel_bytes`) and decode's small arena (0.25 GiB). Re-measure of the 64K run: `out/s20.log`.
+  live bitmaps (`plan::sel_bytes`) and decode's small arena (0.25 GiB). The same 64K run after the fix: peak **29.47 GiB a card
+  (2.42 GiB free)**, pp 96.5, the same output (md5 0f8a4ef1). 128K therefore fits too (the bitmaps there 2 x 128 MiB,
+  now in the plan), at fewer VRAM experts.
