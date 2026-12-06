@@ -473,14 +473,25 @@ fn typed_args(tools: &[Value], c: &ToolCall) -> Value {
     Value::Object(o)
 }
 
-/// The end of `text` that can go out now (from `sent`): up to a "<tool_call>", short of any tail that could be its
-/// start, and short of trailing whitespace (the blank line before a call is not the answer's)
+/// The marks that open a tool call in an answer: Qwen's / GLM's / Ripple's block, Mistral's token
+const CALL_MARKS: [&str; 2] = ["<tool_call>", "[TOOL_CALLS]"];
+
+/// Where the answer's first tool call starts (any template's mark), if it has one
+fn call_start(text: &str) -> Option<usize> {
+    CALL_MARKS.iter().filter_map(|m| text.find(m)).min()
+}
+
+/// The end of `text` that can go out now (from `sent`): up to a tool call's mark ("<tool_call>", Mistral's
+/// "[TOOL_CALLS]"), short of any tail that could be a mark's start, and short of trailing whitespace (the blank line
+/// before a call is not the answer's)
 fn safe_end(text: &str, sent: usize) -> usize {
-    const MARK: &str = "<tool_call>";
-    let mut end = text.find(MARK).unwrap_or(text.len());
+    let mut end = call_start(text).unwrap_or(text.len());
     if end == text.len() {
-        for k in (1..MARK.len()).rev() {
-            if text.len() >= k && text.is_char_boundary(text.len() - k) && MARK.starts_with(&text[text.len() - k..]) {
+        // the longest tail that some mark starts with
+        let longest = CALL_MARKS.iter().map(|m| m.len()).max().unwrap_or(0);
+        for k in (1..longest).rev() {
+            if text.len() >= k && text.is_char_boundary(text.len() - k)
+                && CALL_MARKS.iter().any(|m| m.len() > k && m.starts_with(&text[text.len() - k..])) {
                 end = text.len() - k;
                 break;
             }
@@ -1375,7 +1386,7 @@ impl Server {
         let t1 = Instant::now();
         let (mut lp_all, mut lp_pending): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
         let mut gone = false;
-        // with tools: the answer is streamed up to a tool call (and no part of "<tool_call>" before it is certain);
+        // with tools: the answer is streamed up to a tool call (and no part of "<tool_call>" / "[TOOL_CALLS]" before it is certain);
         // the calls go out at the end, parsed
         let tools_on = !ask.tools.is_empty();
         let mut sent = 0usize;
@@ -1489,7 +1500,7 @@ impl Server {
             self.remember(row);
         }
         let finish = if finish == "client gone" { "stop" } else { finish };
-        // the answer's tool calls (Qwen's or GLM's <tool_call> blocks), as OpenAI's tool_calls
+        // the answer's tool calls (Qwen's / GLM's / Ripple's <tool_call> blocks, Mistral's [TOOL_CALLS]), as OpenAI's tool_calls
         let (text, calls) = if tools_on { nextsycl_tok::tool_calls(content.trim()) } else { (content.trim().to_string(), Vec::new()) };
         let tool_calls: Vec<Value> = calls.iter().enumerate().map(|(i, c)| json!({
             "index": i, "id": format!("call_{rid}_{i}"), "type": "function",
@@ -1497,7 +1508,7 @@ impl Server {
         let finish = if tool_calls.is_empty() { finish } else { "tool_calls" };
         if tools_on && stream && api == Api::OpenAi {
             // what was held back of the text before the calls (or all of it, when there were none)
-            let rest_end = if tool_calls.is_empty() { content.len() } else { content.find("<tool_call>").unwrap_or(content.len()) };
+            let rest_end = if tool_calls.is_empty() { content.len() } else { call_start(&content).unwrap_or(content.len()) };
             let rest = if rest_end > sent { content[sent..rest_end].trim_end().to_string() } else { String::new() };
             if !rest.is_empty() {
                 emit(s, false, rest, std::mem::take(&mut lp_pending));
@@ -1577,7 +1588,7 @@ mod tests {
         assert_eq!(pick_slot(&free3, &ids, usize::MAX), Some(1));
     }
     use super::cors_headers;
-    use super::{calls_of, close_mm_thinking, close_thinking, content_of, py_json, safe_end, typed_args};
+    use super::{call_start, calls_of, close_mm_thinking, close_thinking, content_of, py_json, safe_end, typed_args};
     use serde_json::json;
 
     #[test]
@@ -1617,6 +1628,38 @@ mod tests {
         assert_eq!(safe_end("x<tool_call>", 5), 5);
         assert_eq!(safe_end("Line one.\n\n", 0), 9);
         assert_eq!(safe_end("Line one.\n\nTwo", 0), 14);
+        // Mistral's [TOOL_CALLS]name[ARGS]{json}: held back from its first character, a plain "[" too until it parts
+        assert_eq!(safe_end("Let me look.[TOOL_CALLS]weather[ARGS]{\"city\"", 0), 12);
+        assert_eq!(safe_end("Let me look. [TOOL", 0), 12);
+        assert_eq!(safe_end("a [b]", 0), 5);
+        assert_eq!(safe_end("[TOOL_CALLS]f[ARGS]{}", 0), 0);
+        assert_eq!(call_start("x<tool_call>y[TOOL_CALLS]"), Some(1));
+        assert_eq!(call_start("x [TOOL_CALLS]f"), Some(2));
+    }
+
+    #[test]
+    fn mistral_tool_calls_come_out_as_openai_calls() {
+        // what the server does with a Mistral answer at the end: the text before the calls, then each call
+        let content = "Checking both.[TOOL_CALLS]weather[ARGS]{\"city\": \"Paris\", \"days\": 3}[TOOL_CALLS]time[ARGS]{}";
+        let (text, calls) = nextsycl_tok::tool_calls(content);
+        assert_eq!(text, "Checking both.");
+        assert_eq!(calls.len(), 2);
+        let tools = [json!({"type": "function", "function": {"name": "weather", "parameters": {"properties": {
+            "city": {"type": "string"}, "days": {"type": "integer"}}}}})];
+        assert_eq!(typed_args(&tools, &calls[0]), json!({"city": "Paris", "days": 3}));
+        assert_eq!(calls[1].name, "time");
+        // streamed: what went out before the call is the text, nothing of the mark
+        let mut sent = 0;
+        let mut out = String::new();
+        let mut so_far = String::new();
+        for piece in ["Checking", " both.", "[TOOL_CALLS]", "weather", "[ARGS]", "{\"city\": \"Paris\", \"days\": 3}"] {
+            so_far.push_str(piece);
+            let safe = safe_end(&so_far, sent);
+            out.push_str(&so_far[sent..safe]);
+            sent = safe;
+        }
+        assert_eq!(out, "Checking both.");
+        assert_eq!(call_start(&so_far), Some("Checking both.".len()));
     }
 
     #[test]

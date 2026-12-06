@@ -301,11 +301,32 @@ the share of rows whose likeliest token is the text's. File reads a token: one-t
 
 - Register it (the card's numbers above); a `-fast` card with `NS_ML4_COLD_SKIP=0.2` (or 0.3 with its numbers) is the
   user's call.
-- Tools: the server does not hold back a streamed `[TOOL_CALLS]` yet (the card keeps `tools: false`).
-- Short prompts cost ~15 s (a 33-token pass touches ~65% of the experts): a prompt pass could read only what VRAM /
-  pinned memory miss and skip near-zero-weight file experts the way decode's cold skip does (deepseek41's
-  `NS_DS41_COLD_SKIP_PROMPT`) - approximate, not built.
+- Tools: done 2026-12-06 (below); both cards `tools: true`.
+- Short prompts: done 2026-12-06 for the -fast card (`NS_ML4_COLD_SKIP_PROMPT`, below); the exact card still pays ~16 s.
 - Decode is the drive's (~83 file experts a token, ~2 GB, ~0.6 s): the IQ1_S products (~14%) and the rest of the step
   (~0.23 s a token of GPU work behind the routers' read-backs) come after that.
-- At 36.6K with a 40K context the VRAM peak leaves 1.5 GiB a card - longer contexts need the plan's floor checked.
+- Long contexts: see 2026-12-06 below (the replaced selections' bitmaps were kept to the end of a pass; fixed, the 64K
+  re-measure pending).
 - The silo router and the host router give the same weights in different bits (above); harmless, noted.
+
+## Follow-ups (2026-12-06)
+
+- **Tool calls**: `glue/serve` holds a streamed answer back from the first character of a `[TOOL_CALLS]` (as it did for
+  `<tool_call>`: `CALL_MARKS`, `call_start`, `safe_end`), and the end parses it with `nextsycl_tok::tool_calls` (Mistral's
+  `[TOOL_CALLS]name[ARGS]{json}`) into OpenAI `tool_calls`. Unit tests in serve.rs. Live through the copy's server (the
+  -fast settings, `get_weather` tool): plain answer `finish_reason: "tool_calls"`, `{"city":"Paris","days":3}` (typed by
+  the schema), content null, thinking in `reasoning_content`; streamed: 45 `reasoning_content` deltas, no content leak, one
+  `tool_calls` delta, `finish_reason: "tool_calls"`; the tool-result turn (`[TOOL_RESULTS]`) answers with the forecast
+  table (107 of 148 prompt tokens reused). Both cards `tools: true`.
+- **Short prompts** (prose, 33 tokens, `NS_PROFILE=1`): exact 22.6 s, of which 5.9 s is layer 0's first-call warm-up (once
+  a process) and 15.5 s expert read wait (~65% of each layer's experts, ~2,000 from the file); ~16.7-17.3 s without the
+  warm-up. `NS_ML4_COLD_SKIP_PROMPT=W` (approximate, default 0; `_MAX` 8 tokens): a prompt pass leaves out a file-tier
+  expert that at most 8 tokens picked, each under W. 0.3: **3.2 s** (1,893 experts left out), 1.0: 1.6 s. The exact path's
+  next 128 tokens scored one row a pass after the prompt (decode exact): top-1 **95.31%** / perplexity 1.4320 against
+  99.22% / 1.4196 exact; the first 16 greedy tokens the same. On the -fast card (0.3); the exact card unchanged.
+- **Long contexts** (`--ctx`, generate, pinned 40): 128K loads (VRAM experts 12.3 + 7.3 GiB against 17.0 + 13.0 at 8K; peak
+  28.8 GiB a card on a short prompt, 3.1 GiB free; tg 1.19 on 16 tokens). A 60,786-token prompt in a 64K context: pp 97.8,
+  **peak 30.56 GiB a card - 1.33 GiB free, under the guard**. Cause: `run_layers` kept every replaced selection bitmap
+  (8,192 rows x positions / 8 bytes, ~62 MiB at 60K) in `grave` until the pass ended - ~25 full-indexer layers a card,
+  ~1.5 GiB, growing with the position. Now freed after each layer's sync in wide passes; the plan also reserves the two
+  live bitmaps (`plan::sel_bytes`) and decode's small arena (0.25 GiB). Re-measure of the 64K run: `out/s20.log`.

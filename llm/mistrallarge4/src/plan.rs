@@ -160,6 +160,13 @@ pub fn pass_extra(prefill_chunk: usize, n_embd: usize) -> usize {
     4 * prefill_chunk * n_embd * 4 + 256 * MIB
 }
 
+/// What a prompt pass holds on a card that grows with the context: the indexer's selection bits (a row's `ctx` bits,
+/// in words) of the pass's rows, two of them at once (a full-indexer layer's new selection is made before the one it
+/// replaces goes). 37 MiB a card at 8,192 rows and 36.6K positions, 128 MiB at 128K
+pub fn sel_bytes(prefill_chunk: usize, ctx: usize) -> usize {
+    2 * prefill_chunk * ctx.div_ceil(32) * 4
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +234,13 @@ mod tests {
                 assert!(c.free - (dense + r.arena + r.kv + room) >= FLOOR, "the floor kept on {c:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_selection_bits_grow_with_the_context() {
+        assert_eq!(sel_bytes(8192, 131_072), 256 * MIB);
+        assert_eq!(sel_bytes(8192, 32), 2 * 8192 * 4);
+        assert!(sel_bytes(8192, 65_536) < sel_bytes(8192, 131_072));
     }
 
     #[test]

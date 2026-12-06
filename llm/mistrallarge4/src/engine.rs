@@ -125,7 +125,19 @@ fn cold_skip() -> f32 {
     static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("NS_ML4_COLD_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
 }
-/// ... and the kept experts' weights scaled up by the left-out share (NS_ML4_COLD_RENORM=1; default 0)
+/// NS_ML4_COLD_SKIP_PROMPT=W (APPROXIMATE; default 0 = never): a prompt pass (more than one row) leaves out a routed expert
+/// that is in neither VRAM nor pinned memory when at most NS_ML4_COLD_SKIP_PROMPT_MAX (default 8) of the pass's tokens
+/// picked it, each with a routing weight under W - a few tokens' small shares against a ~25 MiB read (deepseek41's
+/// NS_DS41_COLD_SKIP_PROMPT). A short prompt otherwise reads ~65% of every layer's experts (~15 s at 33 tokens)
+fn cold_skip_prompt() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_ML4_COLD_SKIP_PROMPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
+}
+fn cold_skip_prompt_max() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_ML4_COLD_SKIP_PROMPT_MAX", 8))
+}
+/// ... and the kept experts' weights scaled up by the left-out share (NS_ML4_COLD_RENORM=1; default 0; one-token passes)
 fn cold_renorm() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("NS_ML4_COLD_RENORM").is_ok_and(|v| v == "1"))
@@ -426,6 +438,8 @@ struct Counts {
     ahead_wanted: AtomicU64,
     /// file-tier experts one-token passes left out (NS_ML4_COLD_SKIP)
     cold_skipped: AtomicU64,
+    /// ... and prompt passes (NS_ML4_COLD_SKIP_PROMPT)
+    cold_skipped_prompt: AtomicU64,
 }
 
 const NCAT: usize = 7;
@@ -718,8 +732,10 @@ impl<'g> MistralLarge4<'g> {
         let reserves_at = |chunk: usize| -> Vec<plan::Reserve> {
             (0..ncard)
                 .map(|c| plan::Reserve {
-                    // the arena, and what a prompt pass holds beside it
-                    arena: arena_for(chunk) + plan::pass_extra(chunk, g.n_embd as usize),
+                    // the arena, what a prompt pass holds beside it (the selection bits grow with the context), and decode's
+                    // small arena, which stays beside the big one (2026-12-06: at 36.6K positions of a 40K context the VRAM
+                    // peak left 1.5 GiB a card with neither in the plan)
+                    arena: arena_for(chunk) + plan::pass_extra(chunk, g.n_embd as usize) + plan::sel_bytes(chunk, kv_tokens) + DECODE_ARENA,
                     kv: sessions * kv_tokens * state_bytes(&g, ranges[c].clone()),
                     draft: 0,
                     // the room left besides the arena and the caches (NS_ML4_SPARE_GIB, default 1.9; never below the floor plus what the driver takes)
@@ -1154,6 +1170,10 @@ impl<'g> MistralLarge4<'g> {
         if cold_skip() > 0.0 {
             v.push(format!("[cold experts left out (NS_ML4_COLD_SKIP={}{}, APPROXIMATE): {}]", cold_skip(), if cold_renorm() { ", renormalized" } else { "" },
                            c.cold_skipped.load(Relaxed)));
+        }
+        if cold_skip_prompt() > 0.0 {
+            v.push(format!("[cold experts left out of prompt passes (NS_ML4_COLD_SKIP_PROMPT={}, <= {} tokens, APPROXIMATE): {}]", cold_skip_prompt(),
+                           cold_skip_prompt_max(), c.cold_skipped_prompt.load(Relaxed)));
         }
         v.push(format!("[decode's file reads by the host's wait: {} under 1 ms, {} under 2 ms, {} longer]", c.read_wait[0].load(Relaxed), c.read_wait[1].load(Relaxed), c.read_wait[2].load(Relaxed)));
         let (a, b, d) = (c.vram.load(Relaxed), c.pinned.load(Relaxed), c.file.load(Relaxed));
@@ -1832,28 +1852,30 @@ impl<'g> MistralLarge4<'g> {
         // NS_ML4_COLD_SKIP=W (APPROXIMATE, off by default): a one-token pass leaves out a file-tier expert whose routing
         // weight is under W - its rank plane stays zero (NS_ML4_COLD_RENORM=1: the kept experts' weights scaled up by
         // the left-out share); never every expert of a layer
-        let thr = cold_skip();
-        if t == 1 && thr > 0.0 && !miss.is_empty() {
-            let cold: Vec<usize> = miss.iter().copied().filter(|&ex| per[ex].iter().all(|p| p.1 < thr)).collect();
+        // (NS_ML4_COLD_SKIP_PROMPT: the same for prompt passes, an expert at most a few tokens picked, each under W)
+        let (thr, maxn) = if t == 1 { (cold_skip(), usize::MAX) } else { (cold_skip_prompt(), cold_skip_prompt_max()) };
+        if thr > 0.0 && !miss.is_empty() {
+            let cold: Vec<usize> = miss.iter().copied().filter(|&ex| per[ex].len() <= maxn && per[ex].iter().all(|p| p.1 < thr)).collect();
             if !cold.is_empty() && cold.len() < need.len() {
                 miss.retain(|ex| !cold.contains(ex));
                 let zeros = vec![0u8; c * 4];
                 let mut gone = 0.0f32;
                 for &ex in &cold {
-                    for &(_, w, r) in &per[ex] {
-                        ys.write_async(r as usize * plane * 4, &zeros)?;
+                    for &(tok, w, r) in &per[ex] {
+                        ys.write_async((r as usize * plane + tok as usize * c) * 4, &zeros)?;
                         gone += w;
                     }
                     per[ex].clear();
                 }
-                if cold_renorm() && gone < 1.0 {
+                if t == 1 && cold_renorm() && gone < 1.0 {
                     for ex in &need {
                         for p in per[*ex].iter_mut() {
                             p.1 /= 1.0 - gone;
                         }
                     }
                 }
-                self.counts.cold_skipped.fetch_add(cold.len() as u64, Relaxed);
+                let ctr = if t == 1 { &self.counts.cold_skipped } else { &self.counts.cold_skipped_prompt };
+                ctr.fetch_add(cold.len() as u64, Relaxed);
             }
         }
         self.counts.file.fetch_add(miss.len() as u64, Relaxed);
@@ -2355,6 +2377,10 @@ impl<'g> MistralLarge4<'g> {
             tap(&format!("l_out-{l}"), &nx)?;
             if t >= 8 || self.pf {
                 cd.gpu.sync()?;
+                // nothing queued reads the replaced selections now: freed here, not after the pass (a prompt pass's
+                // ~25 full-indexer layers a card each left a rows x positions / 8 bitmap: ~1.5 GiB a card at 60K
+                // positions in 8,192-row passes, past the plan - 2026-12-06)
+                grave.clear();
             }
             // the queue may still read the old hidden state (one-token passes run on without a sync): freed after the pass
             let old = std::mem::replace(&mut x, nx);

@@ -20,7 +20,7 @@ ram_gib: 42                      # measured: 40 GiB pinned experts + staging and
 ram_cache_gib: 6
 streams: true
 ctx: '32768'
-tools: false                      # the template writes [TOOL_CALLS] and nextsycl_tok parses them, but the server does not yet hold a streamed [TOOL_CALLS] back ([THINK] is split out since 2026-12-05)
+tools: true                       # [TOOL_CALLS]name[ARGS]{json}: held back when streamed, OpenAI tool_calls out (glue/serve, 2026-12-06; checked through the build copy's server)
 tasks: true
 env:
   NS_ML4_PIN_GIB: '40'     # measured: MemAvailable's low 13-15 GiB over the 2K-32K ladder (36: 16 GiB; not A/B-timed)
