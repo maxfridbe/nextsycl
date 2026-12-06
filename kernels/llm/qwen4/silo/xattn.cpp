@@ -558,8 +558,8 @@ int ns_q4s_sattn_xmx_rb(ns_gpu* g, const float* q, int64_t qs, const void* kd, c
     if (!ns_q4s_sattn_xmx_supported(Dd, Hq, Hkv)) return ns_fail("ns_q4s_sattn_xmx_rb: head dim 256, 8 query heads a key head");
     if (K < 1 || K > 512) return ns_fail("ns_q4s_sattn_xmx_rb: 1 to 512 pools a row");
     if (T <= 0) return 0;
-    // NS_Q4_XATTN_RB_ROWS=8: 8 rows a block (default 4)
-    static const int rows = std::getenv("NS_Q4_XATTN_RB_ROWS") ? std::atoi(std::getenv("NS_Q4_XATTN_RB_ROWS")) : 4;
+    // NS_Q4_XATTN_RB_ROWS: 8 rows a block (default since 2026-12-06), 4 = the older 4-row blocks
+    static const int rows = std::getenv("NS_Q4_XATTN_RB_ROWS") ? std::atoi(std::getenv("NS_Q4_XATTN_RB_ROWS")) : 8;
     const auto *k0 = static_cast<const half*>(kd), *v0 = static_cast<const half*>(vd), *k1 = static_cast<const half*>(kh), *v1 = static_cast<const half*>(vh);
     if (rows == 8) sattn_xmx_rb<8>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out);
     else sattn_xmx_rb<4>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out);
