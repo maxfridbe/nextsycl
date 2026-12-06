@@ -1,0 +1,74 @@
+# Mistral-Large-4-1T-A52B UD-IQ1_M (unsloth; text; both GPUs, the experts that do not fit read from the SSD)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
+# First GPU runs 2026-12-05 on hardac1 (docs/ports/mistral-large-4.md "First GPU runs"): matches llama.cpp, chat works;
+# vram_gib / ram_gib below are measured (VRAM peak 29.9-30.4 GiB a card, MemAvailable's low 13-15 GiB with pinned 40 GiB).
+# The -fast card: the same files with NS_ML4_COLD_SKIP 0.3 (approximate: a routed expert that is not in VRAM / pinned memory
+# and whose router weight is under 0.3 is skipped). Measured 2026-12-05: tg 4.45-4.47 against 1.21-1.25 exact, 96.3% top-token
+# agreement with the exact path over 512 positions, perplexity 1.224 vs 1.196. Registered at the user's word 2026-12-05.
+id: mistral-large-4-iq1m-fast
+kind: llm
+family: Mistral
+released: 2026-09-30             # Hugging Face createdAt of mistralai/Mistral-Large-4-1T-A52B (the original model)
+arch: mistral-large4
+license: other
+license_note: 'Mistral Ecosystem Open-Weight License (a modified MIT): free use, change and redistribution, but a business that runs the model as a service for third parties (an API or hosted endpoint) needs a separate commercial licence from Mistral; internal use and end-user products that embed it are exempt'
+commercial: true
+title: Mistral-Large-4 1T-A52B UD-IQ1_M · fast (~4.5 tok/s; skips rarely-used experts not in memory) (both GPUs)
+summary: 'Mistral''s Mistral-Large-4 (1.05T parameters, 52B active; MLA with sparse DSA attention, 128 experts) in unsloth''s 1-bit quant (260 GB) over both cards, the experts that do not fit read from the SSD; this fast card skips a low-weight expert that is not in memory (approximate, 96% top-token agreement with the exact path): tg ~4.5 tok/s, pp ~50-90 tok/s (a short prompt still takes ~15 s), the drive is the limit. Its licence asks a hosted-service business for a commercial licence.'
+about: 'unsloth''s UD-IQ1_M of mistralai''s Mistral-Large-4-1T-A52B (259.6 GB in 7 shards: ~224 GiB of routed experts in IQ1_S / IQ2_XXS gate and up and IQ2_XS / IQ3_XXS down, the rest Q6_K / Q8_0). 72 layers of MLA (a 512 latent; every fourth layer NoPE, nine of those sharing one cache), scalable-softmax query scaling, a DSA lightning indexer that keeps 2,048 positions a row on long contexts, 4 of 128 experts and a shared one, 1M context in the file. The experts do not fit the cards: VRAM and pinned host memory hold the hottest, a warm tier sits in the page cache, the rest stream from the drive (O_DIRECT). Text only (the vision tower is not in the GGUF)'
+gpus: all
+vram_gib: 30.5                   # measured: each card's peak (DRM fdinfo) 29.3-29.9 GiB to 8K, 30.4 GiB at 36.6K (the plan fills them with experts)
+ram_gib: 42                      # measured: 40 GiB pinned experts + staging and the process (MemAvailable 56 -> 13-15 GiB with the warm tier)
+ram_cache_gib: 6
+streams: true
+ctx: '32768'
+tools: false                      # the template writes [TOOL_CALLS] and nextsycl_tok parses them, but the server does not yet hold a streamed [TOOL_CALLS] back ([THINK] is split out since 2026-12-05)
+tasks: true
+env:
+  NS_ML4_PIN_GIB: '40'     # measured: MemAvailable's low 13-15 GiB over the 2K-32K ladder (36: 16 GiB; not A/B-timed)
+  NS_ML4_CACHE_GIB: '6'    # the warm tier (page cache, reclaimable): what the default took beside pinned 40
+  NS_ML4_COLD_SKIP: '0.3'  # approximate: skip a routed expert not in memory whose weight is under 0.3 (tg 1.2 -> 4.5; 96.3% agreement; 0.2: 1.5 at 98.1%)
+files:
+  model:
+    key: mistral-large-4-iq1m-1
+    url: https://huggingface.co/unsloth/Mistral-Large-4-1T-A52B-GGUF/resolve/1eb4373d37e76f6e7b4b8efa20e1b1ca40b3b964/UD-IQ1_M/Mistral-Large-4-1T-A52B-UD-IQ1_M-00001-of-00007.gguf
+    size: 14234626
+    sha256: 2e0600b84372f15cce6c5fca706acf263b0c8c1d4bf91e3da7a616488a0f5cb7
+    path: mistral-large-4-iq1m/Mistral-Large-4-1T-A52B-UD-IQ1_M-00001-of-00007.gguf
+  shard-2:
+    key: mistral-large-4-iq1m-2
+    url: https://huggingface.co/unsloth/Mistral-Large-4-1T-A52B-GGUF/resolve/1eb4373d37e76f6e7b4b8efa20e1b1ca40b3b964/UD-IQ1_M/Mistral-Large-4-1T-A52B-UD-IQ1_M-00002-of-00007.gguf
+    size: 49291169280
+    sha256: fdfbc285fabdbea900ba8334b763df445dbb56007b88cc11bc68f1d1202e333e
+    path: mistral-large-4-iq1m/Mistral-Large-4-1T-A52B-UD-IQ1_M-00002-of-00007.gguf
+  shard-3:
+    key: mistral-large-4-iq1m-3
+    url: https://huggingface.co/unsloth/Mistral-Large-4-1T-A52B-GGUF/resolve/1eb4373d37e76f6e7b4b8efa20e1b1ca40b3b964/UD-IQ1_M/Mistral-Large-4-1T-A52B-UD-IQ1_M-00003-of-00007.gguf
+    size: 49215842624
+    sha256: c5dcbe863575e07f7c8b8a2639fac1145181c169fd479db389f40bc39a604606
+    path: mistral-large-4-iq1m/Mistral-Large-4-1T-A52B-UD-IQ1_M-00003-of-00007.gguf
+  shard-4:
+    key: mistral-large-4-iq1m-4
+    url: https://huggingface.co/unsloth/Mistral-Large-4-1T-A52B-GGUF/resolve/1eb4373d37e76f6e7b4b8efa20e1b1ca40b3b964/UD-IQ1_M/Mistral-Large-4-1T-A52B-UD-IQ1_M-00004-of-00007.gguf
+    size: 49169674880
+    sha256: 2e2e32cae1eeaf49aa2ce5ed64792835a2c0830e0e4815a792b00ed9bf4f95b4
+    path: mistral-large-4-iq1m/Mistral-Large-4-1T-A52B-UD-IQ1_M-00004-of-00007.gguf
+  shard-5:
+    key: mistral-large-4-iq1m-5
+    url: https://huggingface.co/unsloth/Mistral-Large-4-1T-A52B-GGUF/resolve/1eb4373d37e76f6e7b4b8efa20e1b1ca40b3b964/UD-IQ1_M/Mistral-Large-4-1T-A52B-UD-IQ1_M-00005-of-00007.gguf
+    size: 49161175424
+    sha256: 1bfedbfd652f54c60b563d51544409c3c92b299b685c65f12857eaa837bd5117
+    path: mistral-large-4-iq1m/Mistral-Large-4-1T-A52B-UD-IQ1_M-00005-of-00007.gguf
+  shard-6:
+    key: mistral-large-4-iq1m-6
+    url: https://huggingface.co/unsloth/Mistral-Large-4-1T-A52B-GGUF/resolve/1eb4373d37e76f6e7b4b8efa20e1b1ca40b3b964/UD-IQ1_M/Mistral-Large-4-1T-A52B-UD-IQ1_M-00006-of-00007.gguf
+    size: 49159641344
+    sha256: 31c7880f376dc96885daad05d62d34244156e063ec4022ec96e9b90b0cbfc947
+    path: mistral-large-4-iq1m/Mistral-Large-4-1T-A52B-UD-IQ1_M-00006-of-00007.gguf
+  shard-7:
+    key: mistral-large-4-iq1m-7
+    url: https://huggingface.co/unsloth/Mistral-Large-4-1T-A52B-GGUF/resolve/1eb4373d37e76f6e7b4b8efa20e1b1ca40b3b964/UD-IQ1_M/Mistral-Large-4-1T-A52B-UD-IQ1_M-00007-of-00007.gguf
+    size: 13572936384
+    sha256: a9857d367c2e4d1546134a3640908b96c9655758e6690c8f4db7683b6d386c41
+    path: mistral-large-4-iq1m/Mistral-Large-4-1T-A52B-UD-IQ1_M-00007-of-00007.gguf
+guide: guides/chat.md
