@@ -112,6 +112,13 @@ fn silo_route_on() -> bool {
     *N.get_or_init(|| std::env::var("NS_ML4_SILO_ROUTE").map_or(true, |v| v != "0"))
 }
 
+/// NS_ML4_ATTEND=direct: decode's attention in the plain kernel (a work-group a head, each re-reading the whole cache:
+/// ~2.5 ms a layer at 2K positions); by default the prompt path's GEMMs, a row at a time (the 64 heads one product)
+fn attend_direct() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_ML4_ATTEND").is_ok_and(|v| v == "direct"))
+}
+
 /// Slots of a card's staging for experts read ahead of the layer that will use them
 const PF_SLOTS: usize = 24;
 
@@ -1488,6 +1495,31 @@ impl<'g> MistralLarge4<'g> {
         Ok(Some(Sel { bits, nw }))
     }
 
+    /// y_h [t, n] = x_h [t, k] . w_h^T (w_h [n][k] halves, the heads' tables back to back), for each of `nh` heads; x's rows
+    /// `ldx` apart (head h at column h * hx), y's `ldy` (head h at h * hy). oneMKL wants a batch's outputs apart, so decode
+    /// widths go a row at a time (the heads one batch: a verify pass's rows equal one-token passes), wider passes a head
+    /// at a time (its rows one product) - deepseek2's split.
+    ///
+    /// # Safety
+    /// x holds t rows of ldx halves, w nh tables of n * k halves, y t rows of ldy floats; hx * nh <= ldx, hy * nh <= ldy.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn per_head(&self, raw: *mut std::ffi::c_void, t: usize, nh: usize, n: usize, k: usize, x: *const u16, ldx: usize, hx: usize, w: *const u16, y: *mut f32,
+                       ldy: usize, hy: usize, what: &str) -> Result<()> {
+        if t <= 8 {
+            for r in 0..t {
+                // SAFETY: row r of x and y, every head's table (the caller's bounds).
+                ffi::check(unsafe { (self.k.gemm_batch_h)(raw, nh as i64, 1, 1, n as i64, k as i64, x.add(r * ldx), hx as i64, hx as i64, w, k as i64, (n * k) as i64,
+                                                          y.add(r * ldy), hy as i64, hy as i64, 0) }, what)?;
+            }
+        } else {
+            for h in 0..nh {
+                // SAFETY: head h's columns of x and y over t rows, its table (the caller's bounds).
+                ffi::check(unsafe { (self.k.gemm_f16)(raw, t as i64, n as i64, k as i64, x.add(h * hx), ldx as i64, w.add(h * n * k), y.add(h * hy), ldy as i64, 0) }, what)?;
+            }
+        }
+        Ok(())
+    }
+
     /// MLA over `t` rows at positions p0.. (the absorbed form: queries into the latent space by k_b, attention over the
     /// latent cache - this layer's or its kv source's -, values out by v_b), the indexer's selection `sel` applied
     #[allow(clippy::too_many_arguments)]
@@ -1535,14 +1567,13 @@ impl<'g> MistralLarge4<'g> {
         let q16 = a.bytes(t * nh * qh * 2)?;
         // SAFETY: t * nh * qh floats into halves.
         ffi::check(unsafe { (self.k.to_f16)(raw, q.fp(), q16.ptr().cast::<u16>(), (t * nh * qh) as i64) }, "to_f16 q")?;
-        // q~ [t, lat] = q_nope [t, nope] . k_b[h]^T ([lat][nope]), every head in one batch
+        // q~ [t, lat] = q_nope [t, nope] . k_b[h]^T ([lat][nope])
         // SAFETY: the heads' columns of q16 (rows nh * qh apart, heads qh), the k_b tables ([nh][lat][nope] halves), qf's latent columns (rows nh * d, heads d).
-        ffi::check(unsafe { (self.k.gemm_batch_h)(raw, nh as i64, 1, t as i64, lat as i64, nope as i64, q16.ptr().cast::<u16>().cast_const(), (nh * qh) as i64, qh as i64,
-                                                  w.kb.ptr().cast::<u16>().cast_const(), nope as i64, (lat * nope) as i64, qf.fp(), (nh * d) as i64, d as i64, 0) }, "gemm q~")?;
+        unsafe { self.per_head(raw, t, nh, lat, nope, q16.ptr().cast::<u16>().cast_const(), nh * qh, qh, w.kb.ptr().cast::<u16>().cast_const(), qf.fp(), nh * d, d, "gemm q~")? };
         self.lap(cd, l, 0, &mut tm);
         let (bp, nw) = sel.as_ref().map_or((std::ptr::null(), 0), |s| (s.bits.ptr().cast::<u32>().cast_const(), s.nw));
         let u = a.f32(t * nh * lat)?;
-        if t <= 8 {
+        if t <= 8 && attend_direct() {
             // SAFETY: qf [t, nh, d], the cache p0 + t rows of d halves, u t * nh * lat floats; the bits t rows of nw words when given.
             ffi::check(unsafe { (self.k.mla_attend)(raw, qf.fp().cast_const(), cache.ptr().cast::<u16>().cast_const(), u.fp(), t as i64, nh as i64, lat as i64, d as i64, p0 as i64,
                                                     scale, bp, nw as i64) }, "mla_attend")?;
@@ -1551,8 +1582,10 @@ impl<'g> MistralLarge4<'g> {
             // SAFETY: t * nh * d floats into halves.
             ffi::check(unsafe { (self.k.to_f16)(raw, qf.fp(), qhh.ptr().cast::<u16>(), (t * nh * d) as i64) }, "to_f16 qf")?;
             let n = p0 + t;
-            let nc = n.next_multiple_of(64).min(cache.len / (d * 2));
-            let rb = ((128usize << 20) / (nh * nc * 4)).clamp(1, t);
+            let cap = cache.len / (d * 2);
+            // decode widths a row at a time, each over its own positions (a verify pass's rows equal one-token passes)
+            let nc_of = |r0: usize| if t <= 8 { (p0 + r0 + 1).next_multiple_of(64).min(cap) } else { n.next_multiple_of(64).min(cap) };
+            let rb = if t <= 8 { 1 } else { ((128usize << 20) / (nh * nc_of(0) * 4)).clamp(1, t) };
             let cnt: Vec<u8> = (0..t).flat_map(|i| ((p0 + i + 1) as i32).to_le_bytes()).collect();
             let cb = a.bytes(cnt.len())?;
             cb.write_async(0, &cnt)?;
@@ -1560,6 +1593,7 @@ impl<'g> MistralLarge4<'g> {
             for r0 in (0..t).step_by(rb) {
                 a.rewind(mark);
                 let tr = rb.min(t - r0);
+                let nc = nc_of(r0);
                 let sc = a.f32(tr * nh * nc)?;
                 let ph = a.bytes(tr * nh * nc * 2)?;
                 let rbp = if bp.is_null() { bp } else { bp.wrapping_add(r0 * nw) };
@@ -1582,10 +1616,9 @@ impl<'g> MistralLarge4<'g> {
         // SAFETY: t * nh * lat floats into halves.
         ffi::check(unsafe { (self.k.to_f16)(raw, u.fp(), uh.ptr().cast::<u16>(), (t * nh * lat) as i64) }, "to_f16 u")?;
         let oh = a.f32(t * nh * vh)?;
-        // out [t, vh] = u_h [t, lat] . v_b[h]^T ([vh][lat]), every head in one batch
+        // out [t, vh] = u_h [t, lat] . v_b[h]^T ([vh][lat])
         // SAFETY: the heads' columns of uh (rows nh * lat apart), the v_b tables ([nh][vh][lat] halves), oh's columns (rows nh * vh apart).
-        ffi::check(unsafe { (self.k.gemm_batch_h)(raw, nh as i64, 1, t as i64, vh as i64, lat as i64, uh.ptr().cast::<u16>().cast_const(), (nh * lat) as i64, lat as i64,
-                                                  w.vb.ptr().cast::<u16>().cast_const(), lat as i64, (vh * lat) as i64, oh.fp(), (nh * vh) as i64, vh as i64, 0) }, "gemm v")?;
+        unsafe { self.per_head(raw, t, nh, vh, lat, uh.ptr().cast::<u16>().cast_const(), nh * lat, lat, w.vb.ptr().cast::<u16>().cast_const(), oh.fp(), nh * vh, vh, "gemm v")? };
         self.matmul(cd, &w.o, &oh, t, &o)?;
         self.lap(cd, l, 0, &mut tm);
         tap(&format!("attn_out-{l}"), &o)?;

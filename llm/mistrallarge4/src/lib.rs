@@ -36,7 +36,7 @@ impl std::error::Error for Error {}
 pub type ModelResult<T> = std::result::Result<T, Error>;
 
 pub const OPTIONS: &[EngineOption] = &[
-    EngineOption { name: "chunk", env: "NS_ML4_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default: the largest the cards hold, at most 4096 - every pass streams the experts that are off the cards about once)", at: At::Load },
+    EngineOption { name: "chunk", env: "NS_ML4_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default: the largest the cards hold, at most 8192 - every pass streams the experts that are off the cards about once)", at: At::Load },
     EngineOption { name: "vram-gib", env: "NS_ML4_VRAM_GIB", value: "GIB", help: "VRAM a card may fill with kept experts (default: what is free after the arena, the sessions' caches and a spare)", at: At::Load },
     EngineOption { name: "pin-gib", env: "NS_ML4_PIN_GIB", value: "GIB", help: "pinned host memory, in all, for more kept experts (default: what is available less 16, at most 40)", at: At::Load },
     EngineOption { name: "cache-gib", env: "NS_ML4_CACHE_GIB", value: "GIB", help: "the warm tier: experts read through the page cache at load, at most this (default: what is available less the margin)", at: At::Load },

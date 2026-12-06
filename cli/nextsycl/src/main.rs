@@ -533,7 +533,16 @@ fn check(model: &Path, dump: &Path, gpus: &[usize]) -> Result<(), String> {
         let mut none = |_: &str, _: &nextsycl_core::DevBuf| -> nextsycl_core::Result<()> { Ok(()) };
         let mut s2 = eng.session(tokens.len()).map_err(e)?;
         eng.forward(&mut s2, &tokens[..tokens.len() - 1], &mut none).map_err(e)?;
-        let inc = eng.forward(&mut s2, &tokens[tokens.len() - 1..], &mut none).map_err(e)?;
+        // NS_CHECK_SAVE_DECODE=DIR: the last token's own pass's tensors as <name>.f32 (against the whole prompt's last
+        // rows, NS_CHECK_SAVE, layer by layer)
+        let mut save = |name: &str, b: &nextsycl_core::DevBuf| -> nextsycl_core::Result<()> {
+            if let Ok(dir) = std::env::var("NS_CHECK_SAVE_DECODE") {
+                let v = b.to_f32()?;
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.f32")), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>());
+            }
+            Ok(())
+        };
+        let inc = eng.forward(&mut s2, &tokens[tokens.len() - 1..], &mut save).map_err(e)?;
         let (cos, rel, _) = compare(&inc, &logits);
         println!("decode   : the last token alone after the rest: logits cosine {cos:.7}, rel err {rel:.2e} against the whole prompt at once");
     }

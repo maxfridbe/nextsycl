@@ -131,14 +131,20 @@ pub fn expert_room(free_after: usize, reserve: &Reserve, cap: Option<usize>) -> 
 /// weights (~45 KiB) and the selection's bits; the dense layer 0 holds gate and up of 24,576 (192 KiB), the MoE its rank
 /// planes and shared expert (~150 KiB) - so 768 KiB a row. By count: the attention's score blocks (128 MiB and their
 /// half), the indexer's score blocks (128 MiB) and an expanded expert matrix (6,144 x 6,144 in half, 72 MiB) - 448 MiB.
-/// An estimate until the first run measures it (the run's profile lines give the arena's most used: NS_ML4_ARENA_GIB)
+/// Measured on hardac1 (2026-12-05, the arena's most used): 1.07 GiB at 1,945 rows, 1.26 at 2,293, 1.46 at 2,682 (the
+/// selection on), 2.21 GiB at 4,096-row passes of an 8,421-token prompt (score blocks at their caps, the selection on) -
+/// 8,192-row passes of the same prompt used all of a 4.31 GiB arena and 21 / 33 requests went past it: ~540 KiB a row.
+/// 256 MiB + 576 KiB a row (2.5 GiB at 4,096, 4.75 at 8,192) holds them with a margin (NS_ML4_ARENA_GIB overrides it for
+/// a measurement)
 pub fn arena_bytes(prefill_chunk: usize) -> usize {
-    448 * MIB + prefill_chunk * (768 << 10)
+    256 * MIB + prefill_chunk * (576 << 10)
 }
 
 /// The prompt chunks the plan tries, largest first (every pass reads the experts that are off the cards about once:
-/// a wider pass reads less a token, a narrower one keeps more experts on the cards; NS_ML4_CHUNK takes any)
-pub const CHUNKS: [usize; 4] = [4096, 2048, 1024, 512];
+/// a wider pass reads less a token, a narrower one keeps more experts on the cards; NS_ML4_CHUNK takes any). 8,192
+/// first: hardac1's 8,421-token prompt read at pp 89 against 69 in 4,096-row passes, the same tg (decode lends the arena
+/// back to the experts)
+pub const CHUNKS: [usize; 5] = [8192, 4096, 2048, 1024, 512];
 
 /// The largest of `CHUNKS` whose arena and pass (`reserve(chunk)`) every card holds beside its layers and the floor; the
 /// smallest when none does (check_fit then says why)
@@ -227,12 +233,12 @@ mod tests {
     fn the_chunk_is_the_largest_the_cards_hold() {
         let at = |kv: f64| move |c: usize| vec![Reserve { arena: arena_bytes(c) + pass_extra(c, 6144), kv: (kv * G as f64) as usize, draft: 0, spare: (1.9 * G as f64) as usize }; 2];
         let (a, b) = (card(160, 2800, 32, 31.5), card(256, 2800, 32, 31.5));
-        // two 32 GB cards with ~9.5 GiB of layers each and 2.6 GiB of caches: 4,096
-        assert_eq!(pick_chunk(&[a, b], &[9 * G, 10 * G], &at(2.6)), 4096);
+        // two 32 GB cards with ~9.5 GiB of layers each and 2.6 GiB of caches: 8,192
+        assert_eq!(pick_chunk(&[a, b], &[9 * G, 10 * G], &at(2.6)), 8192);
         // a card whose layers leave little: a smaller chunk, not a refusal
         let small = card(128, 2400, 16, 15.6);
         let c = pick_chunk(&[small, b], &[10 * G, 10 * G], &at(1.0));
-        assert!((512..4096).contains(&c), "{c}");
+        assert!((512..8192).contains(&c), "{c}");
         assert!(check_fit(&[small, b], &[10 * G, 10 * G], &at(1.0)(c), &["a".into(), "b".into()]).is_ok());
         // nothing fits: the smallest, and check_fit refuses with the figures
         assert_eq!(pick_chunk(&[small], &[15 * G], &|c| at(1.0)(c)[..1].to_vec()), 512);

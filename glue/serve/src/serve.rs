@@ -536,6 +536,15 @@ fn content_of(m: &Value, marker: Option<&str>) -> Result<(String, Vec<Vec<u8>>),
     Ok((text, images))
 }
 
+/// Mistral's thinking marks (one special token each): the answer opens with the first, the thinking ends at the second
+const MISTRAL_THINK: (&str, &str) = ("[THINK]", "[/THINK]");
+
+/// Where a thinking ends in `text`: the byte its closing mark starts at and the mark's length (`</think>`, or
+/// Mistral's `[/THINK]`), the earlier of the two
+fn think_close(text: &str) -> Option<(usize, usize)> {
+    ["</think>", MISTRAL_THINK.1].iter().filter_map(|m| text.find(m).map(|i| (i, m.len()))).min()
+}
+
 /// A prompt that ends in an opened `<think>` with the thinking closed: an empty thought, then the answer
 pub(crate) fn close_thinking(mut text: String) -> String {
     if !text.ends_with('\n') {
@@ -1415,12 +1424,15 @@ impl Server {
                 reasoning = r;
                 content = c;
                 thinking = !answering;
+            } else if !thinking && content.is_empty() && reasoning.is_empty() && piece == MISTRAL_THINK.0 {
+                // Mistral's thinking is the answer's own first token, `[THINK]` (its prompt never opens it)
+                thinking = true;
             } else if thinking {
-                // the thinking ends at </think> (one token or several pieces)
+                // the thinking ends at </think> (one token or several pieces), Mistral's at [/THINK]
                 let joined = format!("{reasoning}{piece}");
-                if let Some(i) = joined.find("</think>") {
+                if let Some((i, end)) = think_close(&joined) {
                     let before = joined[reasoning.len().min(i)..i].to_string();
-                    let after = joined[i + "</think>".len()..].trim_start().to_string();
+                    let after = joined[i + end..].trim_start().to_string();
                     reasoning = joined[..i].to_string();
                     thinking = false;
                     parts.push((true, before));
@@ -1532,6 +1544,15 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_thinking_ends_at_either_mark() {
+        use super::think_close;
+        assert_eq!(think_close("weigh it</think>\n\nParis"), Some((8, 8)));
+        assert_eq!(think_close("weigh it[/THINK]Paris"), Some((8, 8)));
+        assert_eq!(think_close("a [/THINK] b </think>"), Some((2, 8)));
+        assert_eq!(think_close("still thinking [/THI"), None);
+    }
 
     #[test]
     fn a_long_answer_moves_to_a_session_with_room_for_it() {
