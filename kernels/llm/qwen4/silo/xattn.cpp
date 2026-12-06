@@ -239,21 +239,32 @@ void sattn_xmx(sycl::queue& queue, const float* qp, int64_t qs, const half* kd, 
 // (row, quarter of the features). A row's cells are taken in the same order as the one-row kernel's (its pools
 // ascending, then its incomplete pool's cells), but the chunks of 32 are the union's, so the online softmax's steps
 // differ: the result equals the one-row kernel's to float rounding, not bit for bit.
-namespace rb {
-constexpr int RB = 4, CH = 32, CHP = CH + 8, NQ = D / QD, NSGB = RB * NQ, WGB = NSGB * SG, RM = RB * M;
-constexpr uint32_t SENT = (1u << 28) - 1;   // past every pool (a 1M-cell cache has 262,144)
+//
+// RB = 8 (NS_Q4_XATTN_RB_ROWS=8): 32 sub-groups, the union of 8 rows (32K: 1,341 pools for 8 x 512, against 963 for 4:
+// 1.4x fewer cell reads a row, 1.4x more masked products), three merge rounds, Q staged 4 rows at a time.
+template <int RB>
+struct Rb {
+static constexpr int CH = 32, CHP = CH + 8, NQ = D / QD, NSGB = RB * NQ, WGB = NSGB * SG, RM = RB * M;
+static constexpr int RBITS = RB == 8 ? 3 : 2;   // a list entry: pool << RBITS | row
+static constexpr uint32_t SENT = (1u << 28) - 1;   // past every pool (a 1M-cell cache has 262,144)
 // local memory in words: the chunk's K | V (also the merge scratch, then the staged Q), the partial scores [NQ][RM][CH],
-// P [2][RM][CHP] half, the union [RB * 512] (pool << 4 | rows), the chunk's cells and their rows [CH] each, the row stats
+// P [2][RM][CHP] half, the union [RB * 512] (pool << RB | rows), the chunk's cells and their rows [CH] each, the row stats
 // [3][RM], the union's size
-constexpr int KW = D / 2 * CH, VW = CH / 2 * D, SW = NQ * RM * CH, PW = 2 * RM * CHP / 2, UW = RB * 512, CW = CH, STW = 3 * RM;
-constexpr int WORDS = KW + VW + SW + PW + UW + 2 * CW + STW + 4;
-static_assert(2 * RM * D / 2 <= KW + VW, "the staged Q fits the K | V words");
+static constexpr int KW = D / 2 * CH, VW = CH / 2 * D, SW = NQ * RM * CH, PW = 2 * RM * CHP / 2, UW = RB * 512, CW = CH, STW = 3 * RM;
+static constexpr int WORDS = KW + VW + SW + PW + UW + 2 * CW + STW + 4;
+static constexpr int QR = RB < 4 ? RB : 4;   // rows of Q staged at a time
+static_assert(2 * QR * M * D / 2 <= KW + VW, "the staged Q fits the K | V words");
 static_assert(2 * RB * 512 <= KW + VW, "the merge scratch fits the K | V words");
-}  // namespace rb
+static_assert(RB == 4 || RB == 8, "4 or 8 rows a block");
+};
 
+template <int RB>
 void sattn_xmx_rb(sycl::queue& queue, const float* qp, int64_t qs, const half* kd, const half* vd, int64_t ndev, const half* kh, const half* vh, int64_t hcap,
                   const int32_t* sel, int64_t K, int64_t T, int64_t Hkv, int64_t p0, float* out) {
-    using namespace rb;
+    using C = Rb<RB>;
+    constexpr int CH = C::CH, CHP = C::CHP, NQ = C::NQ, WGB = C::WGB, RM = C::RM, RBITS = C::RBITS, KW = C::KW, VW = C::VW, SW = C::SW, PW = C::PW, UW = C::UW,
+                  CW = C::CW, WORDS = C::WORDS, QR = C::QR;
+    constexpr uint32_t SENT = C::SENT;
     const float scale = 1.0f / 16.0f;
     const int64_t nblk = (T + RB - 1) / RB;
     queue.submit([&](sycl::handler& h) {
@@ -293,7 +304,7 @@ void sattn_xmx_rb(sycl::queue& queue, const float* qp, int64_t qs, const half* k
                     const int64_t j = sel[(t0 + r) * K + i];
                     if (j >= 0 && j < nvr[r]) key = (uint32_t) j;
                 }
-                A[e] = key << 2 | (uint32_t) r;
+                A[e] = key << RBITS | (uint32_t) r;
             }
             sycl::group_barrier(it.get_group());
             // a value's place in the merge of its list and the other: its index + the other list's values below it (the
@@ -307,34 +318,34 @@ void sattn_xmx_rb(sycl::queue& queue, const float* qp, int64_t qs, const half* k
                 }
                 return lo;
             };
-            for (int e = tid; e < N4; e += WGB) {   // lists 0 | 1 and 2 | 3
-                const int li = e / L, i = e % L;
-                const uint32_t x = A[e];
-                B[(li / 2) * 2 * L + i + below(A + (li ^ 1) * L, L, x)] = x;
+            // merge rounds: lists of S into lists of 2S (RB = 4: 0 | 1 and 2 | 3, then the two halves; RB = 8: three rounds)
+            for (int S = L; S < N4; S *= 2) {
+                for (int e = tid; e < N4; e += WGB) {
+                    const int li = e / S, i = e % S;
+                    const uint32_t x = A[e];
+                    B[(li / 2) * 2 * S + i + below(A + (li ^ 1) * S, S, x)] = x;
+                }
+                sycl::group_barrier(it.get_group());
+                uint32_t* t = A;
+                A = B;
+                B = t;
             }
-            sycl::group_barrier(it.get_group());
-            for (int e = tid; e < N4; e += WGB) {   // the two halves
-                const int hf = e / (2 * L), i = e % (2 * L);
-                const uint32_t x = B[e];
-                A[i + below(B + (hf ^ 1) * 2 * L, 2 * L, x)] = x;
-            }
-            sycl::group_barrier(it.get_group());
             // equal pools folded (the first of a run carries the rows' bits), compacted in order
             {
                 const int per = (N4 + WGB - 1) / WGB, e0 = tid * per, e1 = sycl::min(N4, e0 + per);
                 uint32_t cnt = 0;
                 for (int e = e0; e < e1; ++e) {
-                    const uint32_t key = A[e] >> 2;
-                    cnt += key != SENT && (e == 0 || (A[e - 1] >> 2) != key);
+                    const uint32_t key = A[e] >> RBITS;
+                    cnt += key != SENT && (e == 0 || (A[e - 1] >> RBITS) != key);
                 }
                 uint32_t at = sycl::exclusive_scan_over_group(it.get_group(), cnt, sycl::plus<uint32_t>());
                 if (tid == WGB - 1) nun[0] = at + cnt;
                 for (int e = e0; e < e1; ++e) {
-                    const uint32_t key = A[e] >> 2;
-                    if (key == SENT || (e > 0 && (A[e - 1] >> 2) == key)) continue;
+                    const uint32_t key = A[e] >> RBITS;
+                    if (key == SENT || (e > 0 && (A[e - 1] >> RBITS) == key)) continue;
                     uint32_t m = 0;
-                    for (int d = 0; d < RB && e + d < N4 && (A[e + d] >> 2) == key; ++d) m |= 1u << (A[e + d] & 3u);
-                    un[at++] = key << 4 | m;
+                    for (int d = 0; d < RB && e + d < N4 && (A[e + d] >> RBITS) == key; ++d) m |= 1u << (A[e + d] & (uint32_t) (RB - 1));
+                    un[at++] = key << RB | m;
                 }
             }
             sycl::group_barrier(it.get_group());
@@ -343,25 +354,32 @@ void sattn_xmx_rb(sycl::queue& queue, const float* qp, int64_t qs, const half* k
             const int64_t tail0 = 4 * nvr[0], ntail = nrows > 0 ? pr[nrows - 1] - tail0 + 1 : 0;
             const int64_t n_items = 4 * nu + ntail;
             // ---- Q (scaled) as hi + lo halves [2][RM][D] in the K | V words; this sub-group's tiles into registers; the row stats
+            // (QR rows at a time: 8 rows' Q do not fit the words)
             half* qq = (half*) kp;
-            for (int i = tid; i < RM * D; i += WGB) {
-                const int rm = i / D, d = i % D, r = rm / M, hh = rm % M;
-                const float x = r < nrows ? qp[(t0 + r) * qs + (hk * M + hh) * D + d] * scale : 0.0f;
-                const half hi = (half) x;
-                qq[i] = hi;
-                qq[RM * D + i] = (half) (x - (float) hi);
-            }
+            constexpr int QRM = QR * M;
             if (tid < RM) {
                 mrow[tid] = NEG_INF;
                 lrow[tid] = 0.0f;
             }
-            sycl::group_barrier(it.get_group());
             const int f0 = qtr * QD;
             jm::joint_matrix<sycl::sub_group, half, jm::use::a, M, 16, jm::layout::row_major> qa[2][QD / 16];
+            for (int g0 = 0; g0 < RB; g0 += QR) {
+                for (int i = tid; i < QRM * D; i += WGB) {
+                    const int rm = i / D, d = i % D, r = g0 + rm / M, hh = rm % M;
+                    const float x = r < nrows ? qp[(t0 + r) * qs + (hk * M + hh) * D + d] * scale : 0.0f;
+                    const half hi = (half) x;
+                    qq[i] = hi;
+                    qq[QRM * D + i] = (half) (x - (float) hi);
+                }
+                sycl::group_barrier(it.get_group());
+                if (rr >= g0 && rr < g0 + QR) {
 #pragma unroll
-            for (int hl = 0; hl < 2; ++hl)
+                    for (int hl = 0; hl < 2; ++hl)
 #pragma unroll
-                for (int k = 0; k < QD / 16; ++k) jm::joint_matrix_load(sg, qa[hl][k], lp(qq + hl * RM * D + (rr * M) * D + f0 + k * 16), (size_t) D);
+                        for (int k = 0; k < QD / 16; ++k) jm::joint_matrix_load(sg, qa[hl][k], lp(qq + hl * QRM * D + ((rr - g0) * M) * D + f0 + k * 16), (size_t) D);
+                }
+                sycl::group_barrier(it.get_group());
+            }
             jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, M, 16> o[QD / 16];
 #pragma unroll
             for (int u = 0; u < QD / 16; ++u) jm::joint_matrix_fill(sg, o[u], 0.0f);
@@ -375,8 +393,8 @@ void sattn_xmx_rb(sycl::queue& queue, const float* qp, int64_t qs, const half* k
                     uint32_t m = 0;
                     if (idx < 4 * nu) {
                         const uint32_t u = un[idx / 4];
-                        cell = 4 * (int64_t) (u >> 4) + idx % 4;
-                        m = u & 15u;
+                        cell = 4 * (int64_t) (u >> RB) + idx % 4;
+                        m = u & ((1u << RB) - 1u);
                     } else if (idx < n_items) {
                         cell = tail0 + (idx - 4 * nu);
                         for (int r = 0; r < nrows; ++r)
@@ -540,8 +558,11 @@ int ns_q4s_sattn_xmx_rb(ns_gpu* g, const float* q, int64_t qs, const void* kd, c
     if (!ns_q4s_sattn_xmx_supported(Dd, Hq, Hkv)) return ns_fail("ns_q4s_sattn_xmx_rb: head dim 256, 8 query heads a key head");
     if (K < 1 || K > 512) return ns_fail("ns_q4s_sattn_xmx_rb: 1 to 512 pools a row");
     if (T <= 0) return 0;
-    sattn_xmx_rb(g->q, q, qs, static_cast<const half*>(kd), static_cast<const half*>(vd), ndev, static_cast<const half*>(kh), static_cast<const half*>(vh), hcap, sel,
-                 K, T, Hkv, p0, out);
+    // NS_Q4_XATTN_RB_ROWS=8: 8 rows a block (default 4)
+    static const int rows = std::getenv("NS_Q4_XATTN_RB_ROWS") ? std::atoi(std::getenv("NS_Q4_XATTN_RB_ROWS")) : 4;
+    const auto *k0 = static_cast<const half*>(kd), *v0 = static_cast<const half*>(vd), *k1 = static_cast<const half*>(kh), *v1 = static_cast<const half*>(vh);
+    if (rows == 8) sattn_xmx_rb<8>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out);
+    else sattn_xmx_rb<4>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out);
     return 0;
     NS_CATCH
 }

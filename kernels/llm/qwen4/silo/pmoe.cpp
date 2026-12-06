@@ -14,6 +14,8 @@
 #include "../../common/quants.hpp"
 #include "q4s.h"
 
+#include <cstdlib>
+#include <string>
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 
@@ -32,11 +34,16 @@ inline void emit(const W& w, uint32_t* out) {
     }
 }
 
-// each sub-group a quarter of the tile's rows (MA tiles of 8) against all 64 columns (4 B tiles), as the Nemotron silo's
-template <typename F>
+// NSG sub-groups of 16, a lane decoding one output column each (NT = 16 NSG columns a work-group); the sub-groups a grid of
+// SR row groups x SC column groups, each MA tiles of 8 rows against NB B tiles of 16 columns. <4, 4> is the Nemotron
+// silo's (a quarter of the rows each, all 64 columns); <8, 4>: 128 columns, a quarter of the rows and half the columns
+// each (the tile's activations read by half as many work-groups). Every output's sum is the same sequence of 16-wide
+// products whatever the blocking: the same numbers
+template <typename F, int NSG, int SR, int KSB = 4>
 void moe_gemm(sycl::queue& q, const uint8_t* base, int64_t stride, const int32_t* tiles, int ntiles, const sycl::half* x, int K, int N, float* yf,
               const int32_t* out_rows) {
-    constexpr int SGS = 16, NSG = 4, NT = 64, WG = NSG * SGS, KSB = 4, NB = 4, MA = MT / 8 / NSG;
+    constexpr int SGS = 16, NT = NSG * SGS, WG = NSG * SGS, SC = NSG / SR, NB = NT / 16 / SC, MA = MT / 8 / SR;
+    static_assert(SR * SC == NSG && MA * 8 * SR == MT && NB * 16 * SC == NT, "the sub-group grid covers the tile");
     constexpr int TILE = KSB * 16 * NT;
     static_assert(TILE >= MT * NT, "the output stage fits the tile");
     const int64_t rb = int64_t(K / QK) * int64_t(sizeof(typename F::Block));
@@ -45,7 +52,7 @@ void moe_gemm(sycl::queue& q, const uint8_t* base, int64_t stride, const int32_t
         const int nblk = (N + NT - 1) / NT;
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ntiles * nblk * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             auto sg = it.get_sub_group();
-            const int lid = (int) it.get_local_id(0), sgi = lid / SGS;
+            const int lid = (int) it.get_local_id(0), sgi = lid / SGS, sgr = sgi / SC, sgc = sgi % SC;
             uint32_t* tl = bt.get_multi_ptr<sycl::access::decorated::no>().get();
             float* sp = reinterpret_cast<float*>(tl);
             const int ti = (int) it.get_group(0) / nblk, nb = (int) it.get_group(0) % nblk;
@@ -85,11 +92,11 @@ void moe_gemm(sycl::queue& q, const uint8_t* base, int64_t stride, const int32_t
 #pragma unroll
                         for (int j = 0; j < NB; ++j)
                             jm::joint_matrix_load(sg, bm[j], sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
-                                                                 reinterpret_cast<sycl::half*>(tl + hk * 8 * NT + j * 16)), (size_t) (NT * 2));
+                                                                 reinterpret_cast<sycl::half*>(tl + hk * 8 * NT + (sgc * NB + j) * 16)), (size_t) (NT * 2));
 #pragma unroll
                         for (int i = 0; i < MA; ++i) {
                             jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::a, 8, 16, jm::layout::row_major> am;
-                            const int r8 = (sgi * MA + i) * 8;
+                            const int r8 = (sgr * MA + i) * 8;
                             jm::joint_matrix_load(sg, am, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
                                                               x + std::size_t(a + r8) * K + s0 * 32 + hk * 16), (size_t) K);
 #pragma unroll
@@ -103,7 +110,7 @@ void moe_gemm(sycl::queue& q, const uint8_t* base, int64_t stride, const int32_t
 #pragma unroll
                     for (int j = 0; j < NB; ++j)
                         jm::joint_matrix_store(sg, acc[i][j], sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
-                                                                  sp + ((sgi * MA + i) * 8) * NT + j * 16), (size_t) NT, jm::layout::row_major);
+                                                                  sp + ((sgr * MA + i) * 8) * NT + (sgc * NB + j) * 16), (size_t) NT, jm::layout::row_major);
                 sycl::group_barrier(it.get_group());
                 for (int idx = lid; idx < m * NT; idx += WG) {
                     const int r = idx / NT, c = idx % NT;
@@ -134,11 +141,20 @@ int ns_q4s_moe_gemm(ns_gpu* g, int type, const void* base, int64_t stride, const
     const auto* b = static_cast<const uint8_t*>(base);
     const auto* xh = static_cast<const sycl::half*>(x);
     const int K = (int) n_in, N = (int) n_out, T = (int) ntiles;
-    switch (type) {
-        case 12: moe_gemm<TQ4K>(g->q, b, stride, tiles, T, xh, K, N, y, out_rows); break;
-        case 13: moe_gemm<TQ5K>(g->q, b, stride, tiles, T, xh, K, N, y, out_rows); break;
-        default: moe_gemm<TQ6K>(g->q, b, stride, tiles, T, xh, K, N, y, out_rows); break;
-    }
+    // NS_Q4_PMOE_NT=128: 8 sub-groups as 4 row x 2 column groups (default 64: 4 sub-groups, a quarter of the rows each); the
+    // same numbers. B70 2026-12-06: pp +0-2% at 8K / 32K, the experts' part 3.38 -> 3.36 s of a 32K pass - the activations'
+    // re-reads are not the limit. Tried and dropped: 8 sub-groups as 2 x 4 (pp -3-4%), steps of 256 inputs (k8: pp -14%,
+    // the experts 3.38 -> 5.39 s: the 8 decoded sub-blocks in registers spill)
+    static const bool wide = std::getenv("NS_Q4_PMOE_NT") && std::string(std::getenv("NS_Q4_PMOE_NT")) == "128";
+    auto run = [&]<int NSG, int SR>() {
+        switch (type) {
+            case 12: moe_gemm<TQ4K, NSG, SR>(g->q, b, stride, tiles, T, xh, K, N, y, out_rows); break;
+            case 13: moe_gemm<TQ5K, NSG, SR>(g->q, b, stride, tiles, T, xh, K, N, y, out_rows); break;
+            default: moe_gemm<TQ6K, NSG, SR>(g->q, b, stride, tiles, T, xh, K, N, y, out_rows); break;
+        }
+    };
+    if (wide) run.template operator()<8, 4>();
+    else run.template operator()<4, 4>();
     return 0;
     NS_CATCH
 }
