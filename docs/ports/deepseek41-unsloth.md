@@ -297,6 +297,53 @@ the host-tier copies at 28 GB/s), the dense Q8_0 products (~350 us a B70 layer a
 shared 82, q_a + kv 22), the split attention (~83 us a layer at 3K - 640 cells for 64 heads; it should be a few us of
 math), the routers (gemv2 33 + route1 19 us). In the prompt at 104K: the drive, then the HCA layers' attend.
 
+## Speed round 4 (2026-12-06: the expert kernels' registers, the split attention's loads, the dense products' bound)
+
+Same harness (exact card settings = `ds41s-work/card3.env`, g3k 256 tokens, B70 layers 0-23 + B65 24-39). Baseline: round 3's
+build (`ds41s-work/dist-f5`, the deepseek41 code production runs). New measures: `NS_DS41_MMV_BENCH=1 nextsycl llm kernels`
+(a layer's six experts a launch per type, cycling 8 sets, B70 / B65; the split-Q8 time includes the quantization) and
+unitrace `-d` device time per kernel over a g3k run of 128 tokens (both cards, decode and its prompt).
+
+| change | where | measured | exact |
+|---|---|---|---|
+| the split attention (decode): a work-item's 8 cells loaded before any is stored, V packed from the same registers (the loops waited on a load at a time - a pick, then its cell - and read every cell twice), the ring's slot one 64-bit remainder a work-group (was one a cell, 32 a work-item a chunk), the kernel on 256 registers (it spilled 2.9 KB a thread; its occupancy is bound by 34 KB of local memory a work-group) | `attn.cpp` `attend_xmx<1, true>` | device time 92.0 -> **39.6 us** a call (5,080 calls: 468 -> 201 ms) | md5 986528b9 |
+| the expert products read a lane's activation blocks again each step of rows instead of holding all NB of them (10 values a block, NB = 5 for gate / up) for the run: 128 registers spilled 3-5 KB a thread (unitrace's kernel table); a sub-group works ~7 rows, the reloads hit the cache. IQ3_XXS's down (NB 3) keeps them (76 against 80 us) | `mmvq.cpp` `run` | B70 bench (us, 6 experts): IQ2_XXS gate 81.2 -> 68.8, down 78.1 -> 76.0; IQ2_S gate 82.4 -> 65.0, down 73.1 -> 72.5; IQ1_S 63.1 -> 52.5; Q2_K 66.0 -> 60.6; IQ2_XS 77.6 -> 77.8; IQ3_XXS 76.2 -> 76.0. B65: IQ2_XXS gate 123.4 -> 111.9, IQ2_S gate 120.7 -> 105.8, IQ1_S 93.5 -> 86.4, the rest equal. Decode device time (both cards): RunK IQ2_XXS 122.6 -> 95.0 us, IQ2_S 164.7 -> 144.2, IQ1_S 93.9 -> 70.9 | md5 986528b9 |
+
+End to end (same lock window, back to back):
+
+| exact, g3k 256 | pp | tg | decode's ms a token by 32 steps |
+|---|---|---|---|
+| round 3 (dist-f5) | 208.4 | 13.38 | 115.4 102.8 75.1 59.0 71.4 63.4 57.6 53.2 |
+| round 4 | 232.7 | **13.78** | 114.4 100.7 73.0 56.7 68.7 61.2 55.2 **50.6** |
+| round 4, again (next window) | 234.0 | 13.83 | 113.7 100.1 72.6 56.5 68.8 61.0 55.1 50.5 |
+
+Steady decode 53.2 -> 50.6 ms a token (-5%); the warm-up windows are the drive's and move less. pp moves with the
+page cache (208-243 for the same build across windows).
+
+**Measured and not kept:**
+
+- Sign masks from a table in local memory beside the grid (IQ2_XXS / IQ2_XS / IQ3_XXS: ksign's parity and the two
+  widening multiplies a group of 8 replaced by one lookup; IQ2_S / IQ3_S: 256 entries): exact, but slower - IQ2_S 73 ->
+  139 us, IQ3_XXS 76 -> 95, IQ2_XXS 78 -> 85 (B70 bench), g3k tg 13.37 -> 13.10. The kernels were register-bound (above),
+  and the bigger tables cost local memory and its loads.
+- `NS_DS41_MMVQ_GRF=1` (256 registers for the expert kernels): on round 3's kernels it helped IQ1_S / IQ2_XXS gate
+  (63 -> 55, 81 -> 73) and hurt IQ2_S / IQ3_XXS (73 -> 87, 76 -> 88); after the reload change it only hurts (half the
+  threads a core). Stays off.
+- `NS_DS41_MMVQ_ROWS=4`: worse everywhere (Q2_K 61 -> 153, IQ3_XXS 76 -> 187 us).
+- `NS_DS41_MMVQ_GROUPS`: 512 is 5-12% faster than 1,024 on the B70 bench (IQ2_XXS gate 68.8 -> 62.8, IQ1_S 52.5 -> 46.0),
+  but on the B65 1,024 stays best (512: IQ2_XXS gate 112 -> 135) and end to end with 512 on both cards g3k read the same
+  (tg 13.83, steady 50.8 against 50.5 ms). Left at 1,024.
+- **The dense Q8_0 products are at the memory bound** (target 3). The bench (one matrix repeated, B70): q_b [32768 x
+  1280] 44.6 MB 77-85 us = 520-580 GB/s, o_b 44.6 MB 86 us = 520 GB/s, o_a 35.7 MB 62 us = 570 GB/s - against the B70's
+  ~608 GB/s peak (the "350 us a layer" of round 3 is ~170 MB of Q8_0 weights a layer). A silo copy on matrices split at
+  load into their quants and scales (`ns_ds41_q80r_pack`, `q80r_multi`: one aligned 16-byte load a lane instead of two
+  and a funnel shift; the same lanes, sums and reduction - bit-exact against the shared kernel in the bench, md5 986528b9
+  in decode) was faster only on the small ones (q_a 9.3 -> 7.6 us, the shared expert's three 21 -> 16 us against the
+  shared kernel) and equal on q_b / o_a / o_b; in decode the Q8_0 products' device time was the same (1,277 -> 1,274 ms
+  over the trace) - the fused q80_multi already ran the small ones well - and g3k tg 13.02 without, 13.08 with it (same
+build). Removed. What is left
+  there is fewer bytes (the fast card's q4_K), not a better kernel.
+
 ## Open
 
 One MoE pass over a group of chunks per layer (each expert read once a prompt, not a chunk; the group's streams over
