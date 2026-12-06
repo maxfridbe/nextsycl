@@ -19,6 +19,7 @@
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -72,8 +73,8 @@ void attend_xmx(sycl::queue& queue, const float* qv, const half* raw, int64_t R,
     const float qscale = scale * LOG2E;
     queue.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint32_t, 1> slm(sycl::range<1>(L::words), h);
-        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (T * hgroups * (SPLIT ? ns : 1)) * WG), sycl::range<1>(WG)),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const sycl::nd_range<1> ndr(sycl::range<1>((size_t) (T * hgroups * (SPLIT ? ns : 1)) * WG), sycl::range<1>(WG));
+        auto kern = [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
             const int lane = (int) sg.get_local_linear_id(), sgi = (int) sg.get_group_linear_id(), tid = (int) it.get_local_id(0);
             const int hg = sgi / NQ, qd = sgi % NQ;   // this sub-group's head group in the work-group, its quarter
@@ -87,8 +88,15 @@ void attend_xmx(sycl::queue& queue, const float* qv, const half* raw, int64_t R,
             // this work-group's cells (decode: its split)
             const int64_t jbeg = SPLIT ? spl * kb : 0, jend = SPLIT ? sycl::min(n, (spl + 1) * kb) : n;
             if (jbeg >= jend) return;   // the whole work-group, before any barrier
+            // the ring's slot of raw cell 0, one 64-bit remainder a work-group (round 4: cell() took one a call, 32 calls a
+            // work-item a chunk, and a 64-bit remainder is a long software routine on these cards)
+            const int64_t rslot0 = n_raw > 0 ? (p - n_raw + 1) % R : 0;
             auto cell = [&](int64_t i) -> const half* {
-                if (i < n_raw) return raw + ((p - n_raw + 1 + i) % R) * D;
+                if (i < n_raw) {
+                    int64_t s = rslot0 + i;
+                    while (s >= R) s -= R;
+                    return raw + s * D;
+                }
                 const int64_t k = i - n_raw;
                 return comp + (pick ? (int64_t) sel[t * K + k] : k) * D;
             };
@@ -133,6 +141,40 @@ void attend_xmx(sycl::queue& queue, const float* qv, const half* raw, int64_t R,
 
             for (int64_t j0 = jbeg; j0 < jend; j0 += CHL) {
                 // ---- 1. the chunk's cells, packed as K and as V (cells past n are zeros: masked below)
+                if constexpr (WG == D / 8 && CHL % 8 == 0) {
+                    // decode's shape (a work-item a column of 8 features): 8 cells' loads issued before any is stored, and
+                    // V packed from the same registers (round 4: the loops below waited on one load at a time, a cell's
+                    // pick then its data, and read every cell twice - most of the kernel's ~70 us a layer). The same words.
+                    const int c = tid;
+#pragma unroll
+                    for (int h8 = 0; h8 < CHL; h8 += 8) {
+                        sycl::uint4 w[8];
+#pragma unroll
+                        for (int u = 0; u < 8; ++u) {
+                            w[u] = sycl::uint4(0, 0, 0, 0);
+                            if (j0 + h8 + u < jend) w[u] = *reinterpret_cast<const sycl::uint4*>(cell(j0 + h8 + u) + 8 * c);
+                        }
+#pragma unroll
+                        for (int u = 0; u < 8; ++u) {
+                            const int nn = h8 + u;
+                            kp[(4 * c + 0) * KSL + nn] = w[u].x();
+                            kp[(4 * c + 1) * KSL + nn] = w[u].y();
+                            kp[(4 * c + 2) * KSL + nn] = w[u].z();
+                            kp[(4 * c + 3) * KSL + nn] = w[u].w();
+                        }
+#pragma unroll
+                        for (int u = 0; u < 8; u += 2) {
+                            const sycl::uint4 a = w[u], b = w[u + 1];
+                            const uint32_t av[4] = {a.x(), a.y(), a.z(), a.w()}, bv[4] = {b.x(), b.y(), b.z(), b.w()};
+                            uint32_t* dst = vp + ((h8 + u) / 2) * D + 8 * c;
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                dst[2 * e] = (av[e] & 0xffffu) | (bv[e] << 16);
+                                dst[2 * e + 1] = (av[e] >> 16) | (bv[e] & 0xffff0000u);
+                            }
+                        }
+                    }
+                } else {
                 for (int i = tid; i < CHL * (D / 8); i += WG) {   // K: cell c_, features 8c .. 8c + 7 -> words [4c .. 4c + 3][c_]
                     const int nn = i / (D / 8), c = i % (D / 8);
                     sycl::uint4 w(0, 0, 0, 0);
@@ -154,6 +196,7 @@ void attend_xmx(sycl::queue& queue, const float* qv, const half* raw, int64_t R,
                         dst[2 * e] = (av[e] & 0xffffu) | (bv[e] << 16);
                         dst[2 * e + 1] = (av[e] >> 16) | (bv[e] & 0xffff0000u);
                     }
+                }
                 }
                 sycl::group_barrier(it.get_group());
                 // ---- 2. partial scores over this sub-group's quarter
@@ -254,7 +297,11 @@ void attend_xmx(sycl::queue& queue, const float* qv, const half* raw, int64_t R,
                 jm::joint_matrix_apply(sg, o[tt], [&](float& x) { x /= lr[e]; ++e; });
                 jm::joint_matrix_store(sg, o[tt], gp(ob + tt * 16), (size_t) D, jm::layout::row_major);
             }
-        });
+        };
+        // decode's split form on the large register file (round 4: it spilled ~2.9 KB a thread on 128 registers; its
+        // occupancy is bound by local memory, 34 KB a work-group, so half the threads a core costs nothing). The same code.
+        if constexpr (SPLIT) h.parallel_for(ndr, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>}, kern);
+        else h.parallel_for(ndr, kern);
     });
 }
 // decode's queries as fp16, scaled by scale log2(e): [T][H][D] (attend_xmx's SPLIT form loads its tiles from them)
@@ -356,16 +403,17 @@ void attend_q16_rope(sycl::queue& queue, float* q, half* qh, int64_t T, int64_t 
 void attend_merge_post(sycl::queue& queue, const float* part, const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window,
                        int64_t ratio, bool has_comp, bool has_sel, int64_t K, int64_t kb, int64_t ns, DecRope r) {
     queue.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (T * H) * D), sycl::range<1>(D)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-        const int64_t rh = it.get_group(0), t = rh / H, hh = rh % H, d = it.get_local_id(0);
+        // 32-bit index arithmetic (positions, heads and splits are small): 64-bit divisions are software routines here
+        const int rh = (int) it.get_group(0), t = rh / (int) H, hh = rh % (int) H, d = (int) it.get_local_id(0);
         const int64_t p = pos0 + t;
-        const int64_t vis = has_comp ? (p + 1) / ratio : 0;
-        const int64_t n = sycl::min<int64_t>(window, p + 1) + (has_sel && vis > K ? K : vis);
-        const int64_t nsr = (n + kb - 1) / kb;
-        const float* pp = part + rh * ns * PS;
+        const int vis = has_comp ? (int) (p + 1) / (int) ratio : 0;
+        const int n = (int) sycl::min<int64_t>(window, p + 1) + (has_sel && vis > K ? (int) K : vis);
+        const int nsr = (n + (int) kb - 1) / (int) kb;
+        const float* pp = part + (int64_t) rh * ns * PS;
         float mx = sinks[hh] * LOG2E;
-        for (int64_t k = 0; k < nsr; ++k) mx = sycl::fmax(mx, pp[k * PS + D]);
+        for (int k = 0; k < nsr; ++k) mx = sycl::fmax(mx, pp[k * PS + D]);
         float Ls = sycl::exp2(sinks[hh] * LOG2E - mx), A = 0.0f;
-        for (int64_t k = 0; k < nsr; ++k) {
+        for (int k = 0; k < nsr; ++k) {
             const float e = sycl::exp2(pp[k * PS + D] - mx);
             Ls += pp[k * PS + D + 1] * e;
             A += pp[k * PS + d] * e;

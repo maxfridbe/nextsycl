@@ -15,6 +15,7 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <dpct/dpct.hpp>
 #include <algorithm>
+#include <type_traits>
 #include <cstdlib>
 #include <cstring>
 
@@ -590,7 +591,14 @@ void run(sycl::queue& q, const uint64_t* ptrs, const int32_t* meta, int entries,
                            auto sg = it.get_sub_group();
                            const std::size_t r0 = (std::size_t(it.get_group(2)) * WARPS + warp) * chunk, r1 = std::min(rows, r0 + chunk);
                            int cur = -1;
-                           typename F::XT xv[NB];
+                           // the column's activations: the mixed form (and IQ3_XXS's down) keeps a lane's blocks in registers; the others read
+                           // them again for each step of rows (round 4: NB blocks of 10 values a lane held for the whole
+                           // run were most of the 128 registers and the kernels spilled ~3-5 KB a thread; a sub-group
+                           // works ~6 rows, the reloads hit the cache). The same values: the same sums.
+                           // (IQ3_XXS at NB <= 3, the down products, measured faster with its blocks kept: B70 76 against 80 us)
+                           constexpr bool XC = is_mixed<F> || (std::is_same_v<F, WideIQ3XXS> && NB <= 3);
+                           XA xa{};
+                           typename F::XT xv[XC ? NB : 1];
                            for (std::size_t r = r0; r < r1; r += R) {
                                const int e = int(r / n_out), row = int(r % n_out);
                                const int32_t* me = meta + 10 * e;
@@ -598,10 +606,12 @@ void run(sycl::queue& q, const uint64_t* ptrs, const int32_t* meta, int entries,
                                if ((me[0] & 255) == 0) continue;
                                const int col = me[2];
                                if (col != cur) {
-                                   const XA xa = xcol(x, n_in, ncols, col);
+                                   xa = xcol(x, n_in, ncols, col);
+                                   if constexpr (XC) {
 #pragma unroll
-                                   for (int u = 0; u < NB; ++u)
-                                       if (sub + 4 * u < bpr) xv[u] = F::xl(g, xa, (sub + 4 * u) * (QK / Q8K));
+                                       for (int u = 0; u < NB; ++u)
+                                           if (sub + 4 * u < bpr) xv[u] = F::xl(g, xa, (sub + 4 * u) * (QK / Q8K));
+                                   }
                                    cur = col;
                                }
                                float v[R] = {};
@@ -619,8 +629,11 @@ void run(sycl::queue& q, const uint64_t* ptrs, const int32_t* meta, int entries,
                                        typename F::W w[R];
 #pragma unroll
                                        for (int j = 0; j < R; ++j) w[j] = F::load(wr + std::size_t(j) * bpr + sub + 4 * u, g, t);
+                                       typename F::XT xu;
+                                       if constexpr (XC) xu = xv[u];
+                                       else xu = F::xl(g, xa, (sub + 4 * u) * (QK / Q8K));
 #pragma unroll
-                                       for (int j = 0; j < R; ++j) v[j] += F::dot(w[j], xv[u]);
+                                       for (int j = 0; j < R; ++j) v[j] += F::dot(w[j], xu);
                                    }
                                }
 #pragma unroll
