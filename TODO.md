@@ -136,6 +136,9 @@ stated on the post. Not started.
   - cost on the 3K document: pp 240 -> 145, tg 14.0 -> 10.35
 - [ ] T = 2 / 3 against the plugin's math on the CPU (a reference as reference/looped-qwen38's); verify rows with the drafter
 - [ ] Our cards are IQ2_XXS / IQ1_M / Q2_K_XL (it was trained on MXFP4): expect to need LoopCD; Q3_K_XL is closest but tg ~4.4
+- [x] a short eval first (2026-12-06, docs/ports/looped-deepseek41.md): 24 exact-answer math / code-trace problems, greedy,
+      effort medium, 4,096 tokens - stock 22/24, T = 3 + LoopCD 23/24 (one problem the stock arm ran out of tokens on), 15%
+      fewer tokens, tg 21.0 -> 12.4: does not pay on this set
 - [ ] Eval sampled as they did (temperature 1.0, 32K): 9-problem subset first (~5.5 h both arms), 33 problems ~20 h of both cards
 
 ## Port: Nemotron-Labs-Image-30B-A3B (user asked 2026-12-02)
@@ -246,6 +249,11 @@ lighthouse keeper on a drifting space station. Do not stop early."), unique-word
   - [x] speed round 2026-12-05 (docs/ports/deepseek41-unsloth.md "Speed round"): the pinned tier an LRU + O_DIRECT decode reads
         + 30% of reads from the 4 TB replica (cards): exact g3k pp 183 -> 221, tg 8.0 -> 12.3; code tg 8.7 -> 12.3; fast tg
         18.3 -> 21.1, pp 256 -> 324 (same exact text); prompt chunks 16384 -> 8192 (cards): 3K pp 236 / tg 13.1, 26K pp 559 -> 479
+  - [x] speed round 4 2026-12-06 (port doc "Speed round 4"): split attention 92 -> 40 us a call (its loads), the expert kernels'
+        register spills (IQ2_XXS gate B70 81 -> 69 us, IQ2_S 82 -> 65); exact g3k tg 13.38 -> 13.78, steady 53.2 -> 50.6 ms a
+        token; the dense Q8_0 products are at the memory bound (520-580 GB/s), a packed Q8_0 did not pay; not deployed
+  - [ ] the expert products are still ~250-340 GB/s on the B70 (IQ2_S's 2,048-entry grid filled by each of 1,024 work-groups;
+        groups 512 is faster on the B70 bench, slower on the B65, equal end to end)
   - [ ] tg after a prompt: the cache is cold to the text (tg ~11-13 `-fast` for the first ~1K tokens, ~23 sustained) - warm the
         tiers from the prompt's own routing (the prompt passes already read those experts from the file)
   - [ ] one MoE pass over a GROUP of chunks per layer (attention chunk by chunk, then all the group's tokens through the experts:

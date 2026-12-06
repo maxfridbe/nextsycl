@@ -82,6 +82,34 @@ x = layers 36..39 with the coda LoRAs (36, 37)
 - One difference from the plugin: `wo_a`'s LoRA reads the attention output after the engine's fp8 activation simulation
   (the plugin's input is the unquantized bf16), a small change to the LoRA's input only.
 
+## A short eval (2026-12-06): stock against T = 3 + LoopCD 0.3
+
+Not LiveCodeBench (its harness runs the answers' code against hidden tests; not set up here): 24 problems with one integer
+answer each, scored automatically - 12 easier (counting, divisibility, a recursion to trace, derangements) and 12 harder
+(divisor sums, tilings, a 49-step loop to trace, two-pair poker hands, x^2 + xy + y^2 = 91), every answer computed in
+Python. Prompts `ds41s-work/prompts/ev/ev01-24.txt` (+ `answers.txt`, `score.py`), runner `ev.sh` / `evdrive*.sh`. Both
+arms: the exact IQ2_XXS card's settings, chunks of 4,096, 32K context, **greedy**, effort medium (thinking, budget 50),
+at most 4,096 tokens (a problem not finished by then fails), a fresh process a problem, the round-3 build (`dist-f5`).
+The answer is the last `ANSWER: n` after `</think>`.
+
+| arm | solved | generated tokens | tg (all problems) | wall in decode |
+|---|---:|---:|---:|---:|
+| stock | 22 / 24 | 26,900 | 21.0 | 1,279 s |
+| T = 3, LoopCD 0.3 prev | **23 / 24** | 22,804 (-15%) | 12.4 (-41%) | 1,842 s (+44%) |
+
+- Both arms got every answer they finished right. Both ran past 4,096 tokens on the sum over k^2 + k + 41 being prime
+  (ev05, checking primes one by one); the stock arm also on ev23 (binary representations with more 1s than 0s, 4,096
+  tokens), which the loop finished right in 3,316. That one problem is the whole difference.
+- Tokens a problem otherwise were close (both thought briefly at effort medium: 184-3,684 tokens), the loop's lower on the
+  longer ones (ev14 1,858 against 3,684; ev21 1,278 against 1,766; ev16 912 against 1,246) and about equal on the rest
+  (ev19, the 49-step trace: 2,713 against 2,690; ev24 1,237 against 1,104) - the direction of the
+  authors' "fewer thinking tokens", on a tiny sample.
+- **Plainly: on this set the loop does not pay.** One problem in 24, one greedy sample each, is within what any change of
+  the sampled path would give; and the loop's fewer tokens do not make up for its speed (tg -41%: 64 layers a token
+  instead of 40 and the core's experts routed three times), so each answer took ~44% longer. A real test of the authors'
+  claim needs their setting - LiveCodeBench Med+Hard with its test harness, temperature 1.0, 32K tokens, several seeds -
+  ~20 h of both cards per arm at these speeds.
+
 ## How to turn it on
 
 The card `deepseek-v4.1-flash-iq2xxs-looped` (not registered) sets `NS_DS41_LOOP=3`, `NS_DS41_LOOP_DIR={loop_json}`,

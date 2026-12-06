@@ -305,6 +305,13 @@ at 128K (1,030).
   ALU-bound: 310 GB/s on the B70 and 150 GB/s on the B65, about a quarter of the step. Next come the Q8_0 attention
   products (~12 ms a token) and the swap waits (~4.7 ms a token).
 
+  "ALU-bound" was partly register-bound (deepseek41 round 4, 2026-12-06): unitrace's kernel table showed the expert
+  kernels spilling 3-5 KB a thread, from activation blocks held in registers for a whole run of rows. Reading them again
+  each step (cache hits) took IQ2_XXS / IQ2_S gate products 15-21% faster, bit for bit; cheaper sign handling through
+  local-memory tables made them slower. The split attention was 92 us of loads waited on one at a time (a pick, then its
+  cell, each cell read twice) and 64-bit remainders; issuing 8 loads before storing any took it to 40 us. Read the spill
+  column and the load chains before rewriting the arithmetic.
+
   The routing turnaround is hidden behind the shared expert, so routing on the card has little to win. The levers
   tried that did not pay are in the port record:
   - the layer split;
