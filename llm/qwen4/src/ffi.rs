@@ -40,6 +40,8 @@ pub struct SiloFns {
     pub topk: Option<unsafe extern "C" fn(Gpu, *const f32, *mut i32, i64, i64, i64, i64) -> c_int>,
     /// the fused decode kernels (fuse.cpp; None in a silo without them)
     pub fuse: Option<Fuse>,
+    /// the DFlash2 block drafter's kernels (dflash.cpp; None in a silo without them)
+    pub dflash: Option<DFlash>,
     /// the prompt pass's indexer scores, blocked (idx.cpp; ns_q4_idx_score's arguments and numbers): supported (heads, dim), the call
     #[allow(clippy::type_complexity)]
     pub idx_score: Option<(unsafe extern "C" fn(i64, i64) -> c_int, unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int)>,
@@ -49,6 +51,18 @@ pub struct SiloFns {
         unsafe extern "C" fn(i64, i64, i64) -> c_int,
         unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
     )>,
+}
+
+/// The silo's DFlash2 drafter kernels (q4s.h, dflash.cpp)
+#[allow(clippy::type_complexity)]
+pub struct DFlash {
+    pub tap: unsafe extern "C" fn(Gpu, *const f32, i64, i64, i64, *mut f32, i64, i64) -> c_int,
+    pub conv: unsafe extern "C" fn(Gpu, *const f32, *const f32, i64, *const f32, *mut f32, *mut f32, i64, i64, i64) -> c_int,
+    pub swiglu: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64) -> c_int,
+    pub ring: unsafe extern "C" fn(Gpu, *const f32, *const f32, i64, i64, i64, *mut f32, *mut f32, i64) -> c_int,
+    pub attn: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, i64, *const f32, *const f32, i64, i64, i64, i64, i64, c_int, *mut f32) -> c_int,
+    pub topk: unsafe extern "C" fn(Gpu, *const f32, i64, i64, *mut c_void, *mut f32, *mut i32) -> c_int,
+    pub select: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const i32, *const i32, *const c_void, *const c_void, i64, i32, *mut i32, *mut f32) -> c_int,
 }
 
 /// The silo's fused decode kernels (q4s.h, fuse.cpp): the plain launches' numbers bit for bit
@@ -257,6 +271,26 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                                 ffn_tail: std::mem::transmute::<*mut c_void, _>(p[7]),
                                 experts_pair: std::mem::transmute::<*mut c_void, _>(p[8]),
                                 gate_mul_q: std::mem::transmute::<*mut c_void, _>(p[9]),
+                            })
+                        },
+                        dflash: {
+                            let p = [
+                                s.symbol("ns_q4s_df_tap"),
+                                s.symbol("ns_q4s_df_conv"),
+                                s.symbol("ns_q4s_df_swiglu"),
+                                s.symbol("ns_q4s_df_ring"),
+                                s.symbol("ns_q4s_df_attn"),
+                                s.symbol("ns_q4s_df_topk"),
+                                s.symbol("ns_q4s_df_select"),
+                            ];
+                            p.iter().all(|x| !x.is_null()).then(|| DFlash {
+                                tap: std::mem::transmute::<*mut c_void, _>(p[0]),
+                                conv: std::mem::transmute::<*mut c_void, _>(p[1]),
+                                swiglu: std::mem::transmute::<*mut c_void, _>(p[2]),
+                                ring: std::mem::transmute::<*mut c_void, _>(p[3]),
+                                attn: std::mem::transmute::<*mut c_void, _>(p[4]),
+                                topk: std::mem::transmute::<*mut c_void, _>(p[5]),
+                                select: std::mem::transmute::<*mut c_void, _>(p[6]),
                             })
                         },
                         idx_score: {

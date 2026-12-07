@@ -120,6 +120,26 @@ int ns_q4s_gdn_out_q(ns_gpu* g, const float* o, const float* z, int64_t zs, cons
 int ns_q4s_gate_mul_q(ns_gpu* g, float* out, const float* q_full, int64_t gs, void* oq, int64_t T, int64_t H, int64_t D);
 int ns_q4s_gdn_prep(ns_gpu* g, const float* co, int64_t cs, float* q, float* k, float* v, int64_t T, int64_t Hk, int64_t Hv, int64_t d, float eps);
 
+/* ---- the DFlash2 block drafter (dflash.cpp, NS_Q4_DFLASH) ----
+ * ns_q4s_df_tap: taps [T][ntap][N] at `slot` = the mean of R [T][S][N]'s S streams
+ * ns_q4s_df_conv: the grouped dynamic two-tap convolution over a block's rows, acc[b][c] = sum_o (base[o][c] + dyn[b][o][c / group])
+ *   x[b - o][c]; h null: out = acc, else h += acc
+ * ns_q4s_df_swiglu: out = silu(gate) up
+ * ns_q4s_df_ring: K / V rows [T][Hkv][128] of positions pos0 + r into slot (pos0 + r) % slots of [Hkv][slots][128]
+ * ns_q4s_df_attn: query rows [R][Hq][128] at s + row over the ring's window (positions > s + row - window, below s) and the block's
+ *   own rows (causal: up to the row's) -> out [R][Hq][128]
+ * ns_q4s_df_topk: the top 16 of each logit row (val, index), scratch rows x 8 KiB
+ * ns_q4s_df_select: the candidate selector's walk from `anchor` (Q8_0 codebook rows of 256) -> out_tok (ids), out_prob */
+int ns_q4s_df_tap(ns_gpu* g, const float* R, int64_t T, int64_t S, int64_t N, float* taps, int64_t ntap, int64_t slot);
+int ns_q4s_df_conv(ns_gpu* g, const float* x, const float* dyn, int64_t dyn_stride, const float* base, float* h, float* out, int64_t rows, int64_t H, int64_t group);
+int ns_q4s_df_swiglu(ns_gpu* g, const float* gate, const float* up, float* out, int64_t n);
+int ns_q4s_df_ring(ns_gpu* g, const float* k, const float* v, int64_t T, int64_t Hkv, int64_t pos0, float* kring, float* vring, int64_t slots);
+int ns_q4s_df_attn(ns_gpu* g, const float* q, const float* kring, const float* vring, int64_t slots, const float* kblk, const float* vblk, int64_t R, int64_t Hq,
+                   int64_t Hkv, int64_t s, int64_t window, int causal, float* out);
+int ns_q4s_df_topk(ns_gpu* g, const float* logits, int64_t n, int64_t rows, void* scratch, float* val, int32_t* tok);
+int ns_q4s_df_select(ns_gpu* g, const float* hp, const float* val, const int32_t* tok, const int32_t* idmap, const void* pred_cb, const void* succ_cb, int64_t rows,
+                     int32_t anchor, int32_t* out_tok, float* out_prob);
+
 #ifdef __cplusplus
 }
 #endif
