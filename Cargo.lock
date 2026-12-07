@@ -865,6 +865,7 @@ dependencies = [
  "nextsycl-audio-breezetts2",
  "nextsycl-audio-example",
  "nextsycl-audio-fireredtts3",
+ "nextsycl-audio-gepard",
  "nextsycl-audio-haru",
  "nextsycl-audio-ming3",
  "nextsycl-audio-minimaxmusic3",
@@ -1005,6 +1006,18 @@ dependencies = [
  "nextsycl-diffusion",
  "nextsycl-gguf",
  "nextsycl-speakerenc",
+ "nextsycl-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextsycl-audio-gepard"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
  "nextsycl-tok",
  "serde_json",
 ]

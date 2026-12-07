@@ -514,24 +514,25 @@ fn read_at(file: &File, at: u64, n: usize, what: &str) -> Result<Vec<u8>> {
     Ok(v)
 }
 
-/// A ZIP's central directory: every entry's (name, local header offset, size, method)
-fn zip_entries(file: &File, len: u64, what: &str) -> Result<Vec<(String, u64, u64, u64)>> {
+/// A ZIP's central directory: every entry's (name, local header offset in the file, size, method); the ZIP is the
+/// file's `len` bytes from `base` (0, or a tar's member)
+fn zip_entries(file: &File, base: u64, len: u64, what: &str) -> Result<Vec<(String, u64, u64, u64)>> {
     let bad = |m: &str| Error(format!("{what}: not a PyTorch ZIP checkpoint: {m}"));
     let tail_len = len.min(65_557 + 20) as usize;
-    let tail_at = len - tail_len as u64;
+    let tail_at = base + len - tail_len as u64;
     let tail = read_at(file, tail_at, tail_len, what)?;
     let eocd = (0..tail.len().saturating_sub(21)).rev().find(|&i| u32le(&tail, i) == 0x0605_4b50).ok_or_else(|| bad("no end record"))?;
     let (mut n, mut cd_at, mut cd_len) = (u16le(&tail, eocd + 10), u32le(&tail, eocd + 16), u32le(&tail, eocd + 12));
     if eocd >= 20 && u32le(&tail, eocd - 20) == 0x0706_4b50 {
         let z = u64le(&tail, eocd - 12);
-        let rec = read_at(file, z, 56, what)?;
+        let rec = read_at(file, base + z, 56, what)?;
         if u32le(&rec, 0) == 0x0606_4b50 {
             n = u64le(&rec, 32);
             cd_len = u64le(&rec, 40);
             cd_at = u64le(&rec, 48);
         }
     }
-    let cd = read_at(file, cd_at, cd_len as usize, what)?;
+    let cd = read_at(file, base + cd_at, cd_len as usize, what)?;
     let mut out = Vec::with_capacity(n as usize);
     let mut i = 0usize;
     for _ in 0..n {
@@ -562,20 +563,48 @@ fn zip_entries(file: &File, len: u64, what: &str) -> Result<Vec<(String, u64, u6
             }
             e += 4 + l;
         }
-        out.push((name, off, size, method));
+        out.push((name, base + off, size, method));
         i += 46 + nl + el + cl;
     }
     Ok(out)
 }
 
+/// A tar's first member named `*.ckpt`, `*.pt` or `*.pth`, as (data offset, size); None when the file is not a tar
+/// (no "ustar" magic in its first header)
+fn tar_member(file: &File, len: u64, what: &str) -> Result<Option<(u64, u64)>> {
+    if len < 512 || read_at(file, 257, 5, what)? != b"ustar" {
+        return Ok(None);
+    }
+    let mut at = 0u64;
+    while at + 512 <= len {
+        let h = read_at(file, at, 512, what)?;
+        if h.iter().all(|b| *b == 0) {
+            break;
+        }
+        let name = String::from_utf8_lossy(&h[..100]).trim_end_matches('\0').to_string();
+        let field = String::from_utf8_lossy(&h[124..136]).trim_matches(|c: char| c == '\0' || c == ' ').to_string();
+        let size = u64::from_str_radix(&field, 8).map_err(|_| Error(format!("{what}: a tar header with size {field:?}")))?;
+        if (h[156] == b'0' || h[156] == 0) && [".ckpt", ".pt", ".pth"].iter().any(|e| name.ends_with(e)) {
+            if at + 512 + size > len {
+                return Err(Error(format!("{what}: {name} is cut short")));
+            }
+            return Ok(Some((at + 512, size)));
+        }
+        at += 512 + size.div_ceil(512) * 512;
+    }
+    Err(Error(format!("{what}: a tar without a checkpoint (.ckpt, .pt, .pth) in it")))
+}
+
 impl Pth {
+    /// A checkpoint, or a tar holding one (NeMo's .nemo: its config and model_weights.ckpt), read where it lies
     pub fn open(path: &Path) -> Result<Pth> {
         let what = path.display().to_string();
         let file = File::open(path).map_err(|e| Error(format!("{what}: {e}")))?;
         let len = file.metadata().map_err(|e| Error(format!("{what}: {e}")))?.len();
-        let head = read_at(&file, 0, len.min(4) as usize, &what)?;
+        let (base, len) = tar_member(&file, len, &what)?.unwrap_or((0, len));
+        let head = read_at(&file, base, len.min(4) as usize, &what)?;
         let (root, layout) = if head.starts_with(b"PK\x03\x04") {
-            let ents = zip_entries(&file, len, &what)?;
+            let ents = zip_entries(&file, base, len, &what)?;
             let (pkl, at, size, method) = ents.iter().find(|e| e.0.ends_with("/data.pkl") || e.0 == "data.pkl").cloned()
                 .ok_or_else(|| Error(format!("{what}: no data.pkl in the archive")))?;
             if method != 0 {
@@ -746,6 +775,29 @@ mod tests {
         collect(&v, "", &mut ts, 0);
         let t = &ts["a.weight"];
         assert_eq!((t.dtype, t.shape.clone(), t.stride.clone(), t.offset, t.storage.as_str()), (PtType::F32, vec![2, 2], vec![1, 2], 1, "0"));
+    }
+
+    #[test]
+    fn a_tar_member_is_found() {
+        // a tar of "./model_config.yaml" (3 bytes) then "./model_weights.ckpt" (5 bytes), as a .nemo holds them
+        let mut b = Vec::new();
+        for (name, data) in [("./model_config.yaml", &b"a: 1"[..3]), ("./model_weights.ckpt", &b"PK\x03\x04!"[..])] {
+            let mut h = vec![0u8; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            h[156] = b'0';
+            h[257..262].copy_from_slice(b"ustar");
+            b.extend(h);
+            b.extend(data);
+            b.resize(b.len().div_ceil(512) * 512, 0);
+        }
+        b.extend(vec![0u8; 1024]);
+        let path = std::env::temp_dir().join(format!("ns-pth-tar-{}", std::process::id()));
+        std::fs::write(&path, &b).unwrap();
+        let f = File::open(&path).unwrap();
+        assert_eq!(tar_member(&f, b.len() as u64, "t").unwrap(), Some((1536, 5)));
+        assert_eq!(tar_member(&f, 100, "t").unwrap(), None);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

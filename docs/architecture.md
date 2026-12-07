@@ -110,6 +110,9 @@ audio/                     AUDIO
   voiceisolator nextsycl-audio-voiceisolator  Inworld's Voice Isolator: a recording's voice and background at 48 kHz
                                  (band-split dual-path network: time attention + band attention, bidirectional Mamba),
                                  offline chunks or the realtime model's stream rendered lane by lane, stage checks
+  gepard     nextsycl-audio-gepard  Gepard 1.1: the Qwen3.5 backbone (gated attention of head 256) drawing a NanoCodec
+                                 frame (32 FSQ heads) a step, the Q-Former voice compressor, the NanoCodec decoder and
+                                 encoder from the .nemo, preset voices, a silo (the step as one recorded graph), stage checks
   example    nextsycl-audio-example  a template
 
 model3d/                   3D

@@ -567,6 +567,30 @@ nextsycl audio check <reference dump dir> --model fireredtts3 [--stages tokens,s
 - **Clone** (4 LibriSpeech speakers, 8 clips): likeness 0.953 (WavLM x-vector), WER 0.008; Qwen3-TTS Base 0.961 / 0.008.
 - Text normalization (numbers, dates) is not ported; write them as words. Details: [ports/fireredtts3.md](ports/fireredtts3.md).
 
+## Gepard
+
+Gepard 1.1 (`audio/gepard`, nineninesix.ai, Apache-2.0; its NanoCodec under the NVIDIA Open Model License): quick speech in
+English (US, UK), Spanish (Mexico), Portuguese (Brazil) and Dutch at 22.05 kHz - a 0.5B Qwen3.5 backbone that draws a whole
+NanoCodec frame (32 FSQ codes, 21.5 a second) a step, 8 speaker rows from a Q-Former over the voice's codes. 42 preset
+voices, or a voice cloned from a recording (no transcript; its first 15 s).
+
+```bash
+nextsycl models pull gepard
+nextsycl audio gen "Please remember to bring your notebook." --model gepard [--voice tara | --ref-audio r.wav] [--seed N] [--opt-temperature 0.3]
+nextsycl audio check <reference dump dir> --model gepard [--stages ids,codes,prefix,prefill,frames,codec | speed]
+```
+
+- **Checked** against gepard_inference and NeMo's codec modules (`reference/gepard/ref.py`, float32 on the CPU): prompt ids
+  identical; the codec encoder 4e-6 and its codes identical; the speaker rows 3e-4; the backbone and the heads' logits
+  4e-4 to 5e-4 (teacher-forced; 99.9% of the heads' likeliest codes agree); the codec decoder 3e-6.
+- **Speed** (2026-12-06, half, the silo: a frame's step as one recorded graph): tg B70 550 frames a second (21.5 is real
+  time; 25.6x), B65 495 (23x); 5.4 s of speech in 0.25 s / 0.29 s warm (21.8x / 18.5x), the first request of a process
+  about 1 s (oneDNN's primitives). NS_SILO=0: 236 / 214. 1.3 GiB on the card.
+- **Quality** (4 LibriSpeech speakers, 8 clips, cloned without transcripts): likeness 0.943 (WavLM x-vector), WER 0.000;
+  4 presets WER 0.008. FireRedTTS3 Base 0.953 / 0.008, Qwen3-TTS Base 0.961 / 0.008.
+- A long text is said a group of sentences (about 30 words) at a time; no text normalization (write numbers as words).
+  Details: [ports/gepard.md](ports/gepard.md).
+
 ## Ming-3.0-tts
 
 Ming-3.0-tts (`audio/ming3`, inclusionAI's 0.5B checkpoint, MIT): speech in Chinese, English, Japanese, Korean, German,

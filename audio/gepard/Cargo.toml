@@ -1,0 +1,14 @@
+[package]
+name = "nextsycl-audio-gepard"
+description = "Gepard (nineninesix.ai) on Intel Arc (SYCL): real-time speech in English, Spanish, Portuguese and Dutch, 42 preset voices or a voice cloned from a recording; a Qwen3.5 backbone drawing a whole NanoCodec frame (32 FSQ codes) a step"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-tok.workspace = true
+nextsycl-audio.workspace = true
+serde_json.workspace = true

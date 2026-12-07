@@ -17,7 +17,7 @@ Q2_K_XL 96.8, IQ3_XXS 104.2, IQ3_S 116.1, Q3_K_M/XL 128, IQ4_XS/NL 136.7, Q4_K_X
 The old V4-Flash (deepseek-v4-flash-iq2m and -256k cards) is disabled and its files moved to brainiac's HDD
 /var/mnt/24tb/nextsycl-models-archive (archive.json records them).
 
-## Speech models to port, newest first (user list 2026-12-04) - 1-3 done and deployed (Ming-3.0-tts, AuK, FireRedTTS3); 4 (Gepard) next
+## Speech models to port, newest first (user list 2026-12-04) - 1-3 done and deployed (Ming-3.0-tts, AuK, FireRedTTS3); 4 (Gepard) ported, not deployed
 Ordered by first release, newest at the top. The stars and ages are the user's figures as of 2026-12-04. Already in
 nextsycl: VoxCPM2 (`voxcpm2`), VibeVoice-1.5B (`vibevoice-1.5b`; the Realtime model is not), OmniVoice (`omnivoice`
 card) and Qwen3-TTS (`qwen3-tts-*`, `libra-tts`). Licences marked * carry extra terms; read them before porting. None
@@ -28,7 +28,7 @@ of these cards has been read yet.
 | 1 | Ming-3.0-tts-0.5B | Oct 2026 | ~1.5 months | 697 | MIT | inclusionAI/Ming-3.0-tts | no |
 | 2 | AuK | Sep 2026 | ~3 months | 1.6k | MIT | Tencent-Hunyuan/AuK | no |
 | 3 | FireRedTTS3 | Aug 2026 | ~4 months | 1.7k | Apache-2.0 | FireRedTeam/FireRedTTS3 | no |
-| 4 | Gepard | Jun 2026 | ~5.5 months | 24 (train) / 15 (infer) | Apache-2.0 | nineninesix-ai/gepard-train | no |
+| 4 | Gepard | Jun 2026 | ~5.5 months | 24 (train) / 15 (infer) | Apache-2.0 | nineninesix-ai/gepard-train | ported (`gepard`, 1.1; docs/ports/gepard.md), not deployed |
 | 5 | dots.tts | Jun 2026 | ~6 months | 1.4k | Apache-2.0 | studio-dots-ai/dots.tts | no |
 | 6 | OmniVoice | Apr 2026 | ~8 months | 17.7k | Apache-2.0 | k2-fsa/OmniVoice | yes (`omnivoice`) |
 | 7 | LongCat-AudioDiT | Mar 2026 | ~8 months | 596 | MIT | meituan-longcat/LongCat-AudioDiT | no |
