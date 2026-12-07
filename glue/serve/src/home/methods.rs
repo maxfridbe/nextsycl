@@ -113,7 +113,7 @@ pub fn infos() -> Vec<rpcgen::MethodInfo> {
 // ---- the options: a field of a fixed set of values is an enum (its word on the wire, as before) ----
 
 /// A file's kind (where it lives): image | audio | video | model3d | voice (a saved voice's sample: system.files.get
-/// and system.files.stat)
+/// and system.files.stat) | blob (name is the blob's id: system.files.stat, get and delete; a made file's blob removes the file)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
 pub enum FileKind {
     #[serde(rename = "image")]
@@ -126,6 +126,8 @@ pub enum FileKind {
     Model3d,
     #[serde(rename = "voice")]
     Voice,
+    #[serde(rename = "blob")]
+    Blob,
 }
 
 /// How long a prompt image.describe writes: short | medium | long
@@ -139,22 +141,27 @@ pub enum DescribeDetail {
     Long,
 }
 
-/// How a picture comes back: a URL, or the bytes as base64 (OpenAI's names): url | b64_json
+/// How a picture comes back: a URL, the bytes as base64 (OpenAI's names; deprecated here), or its blob id only: url | b64_json | blob
+/// (every answer's data[] items carry `id` whatever the format: GET /rpc/blob/<id> is the file's bytes)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
 pub enum ResponseFormat {
     #[serde(rename = "url")]
     Url,
     #[serde(rename = "b64_json")]
     B64Json,
+    #[serde(rename = "blob")]
+    Blob,
 }
 
-/// How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too)
+/// How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too, as base64: deprecated) | blob (each data[] item's `id`; GET /rpc/blob/<id>)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Rpc)]
 pub enum IsolateFormat {
     #[serde(rename = "url")]
     Url,
     #[serde(rename = "wav")]
     Wav,
+    #[serde(rename = "blob")]
+    Blob,
 }
 
 /// A repaint's balance: balanced | conservative | aggressive
@@ -812,7 +819,7 @@ pub struct ImageGenerateReq {
     #[serde(rename = "reentrant_id", default, skip_serializing_if = "Option::is_none")]
     #[schema(max_length = 200)]
     pub reentrant_id: Option<String>,
-    /// url (default) or b64_json
+    /// url (default), b64_json (deprecated: the file inline as base64) or blob (the files by id: data[].id, GET /rpc/blob/<id>); data[].id is there in every format
     #[serde(rename = "response_format", default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<String>,
     /// ComfyUI's names (euler, euler_ancestral, dpmpp_2m ...)
@@ -2117,7 +2124,7 @@ pub struct AudioEditReq {
     /// the engine's own (temperature ...)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<serde_json::Map<String, serde_json::Value>>,
-    /// wav (the file) or url (JSON with its link, the default)
+    /// url (JSON with its link, the default), blob (the same: data[].id, GET /rpc/blob/<id>) or wav (the file as base64: deprecated)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<String>,
     /// what else the caller sent: passed on as it came

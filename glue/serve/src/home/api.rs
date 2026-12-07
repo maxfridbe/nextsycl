@@ -183,7 +183,7 @@ pub(super) fn relay(t: &crate::http::Target, method: &str, path: &str, body: Opt
 }
 
 impl Home {
-    fn authorized(&self, req: &Request) -> bool {
+    pub(super) fn authorized(&self, req: &Request) -> bool {
         http::header(&req.head, "authorization").is_some_and(|h| h.trim().strip_prefix("Bearer ").is_some_and(|t| t.trim() == self.token))
             // a browser's WebSocket cannot set headers: the token as a sub-protocol (OpenAI Realtime's convention)
             || (http::is_upgrade(&req.head) && http::header(&req.head, "sec-websocket-protocol")
@@ -208,6 +208,10 @@ impl Home {
                 openai_error(s, st, &m);
             }
         };
+        // the one non-JSON /rpc route: raw bytes in and out, real HTTP statuses (blob.rs)
+        if rpc && (method == "blob" || method.starts_with("blob/")) {
+            return self.blob(&mut s, &req);
+        }
         if !self.authorized(&req) {
             return fail(&mut s, 401, "Authorization: Bearer <token> (the token is on the page's API tab)".into());
         }
@@ -720,8 +724,21 @@ impl Home {
         self.work(name, b)
     }
 
-    /// A method's work (a job's too)
+    /// A method's work (a job's too): the files its answer links registered as blobs (each `data[]` item gets its `id`).
+    /// response_format "blob" is asked of the kind's server as "url" (the files are kept there; the answer's `id` is
+    /// what it is for) - base64 is made only for "b64_json" (and isolate / styletransfer's "wav")
     pub(super) fn work(self: &Arc<Self>, name: &str, b: &Value) -> Result<Value, Fail> {
+        let r = if b["response_format"] == "blob" {
+            let mut c = b.clone();
+            c["response_format"] = json!("url");
+            self.work_inner(name, &c)
+        } else {
+            self.work_inner(name, b)
+        };
+        r.map(|v| self.with_blob_ids(v))
+    }
+
+    fn work_inner(self: &Arc<Self>, name: &str, b: &Value) -> Result<Value, Fail> {
         let all = self.models();
         let m = self.checked(name, b, &all)?;
         let model = || s(b, "model");
@@ -1444,41 +1461,21 @@ impl Home {
         }
     }
 
-    /// The request with every "upload:<name>" read in as base64 (none named: None); an upload not here is 404
+    /// The request with every "upload:<name>" and "blob:<id>" (or a bare blob id) read in as base64 (none named: None); an
+    /// upload or blob not here is 404. The internal hop to the kind's server still carries base64; the external API is binary
     fn uploads_in(&self, method: &str, b: &Value) -> Result<Option<Value>, Fail> {
+        use super::blob::{self, Ref};
         let (kind, fields) = Self::upload_fields(method);
-        // a picture of a list may be {image, side} (model3d.generate's views): its image named; a speaker {ref_audio, ref_text}
-        // its recording
-        let named = |v: &Value| v.as_str().or_else(|| v["image"].as_str()).or_else(|| v["ref_audio"].as_str()).and_then(|x| x.strip_prefix("upload:")).map(str::to_string);
-        if !fields.iter().any(|(f, list)| if *list { b[*f].as_array().is_some_and(|a| a.iter().any(|v| named(v).is_some())) } else { named(&b[*f]).is_some() }) {
-            return Ok(None);
-        }
         let dir = self.out_dir(kind).join("uploads");
-        let read = |what: String, n: &str| -> Result<Value, Fail> {
-            let plain = crate::files::plain(n).filter(|x| x.starts_with("up_")).ok_or_else(|| (400, format!("{what}: upload:{n} is not an upload's name ({kind}.upload answers it)")))?;
-            let bytes = std::fs::read(dir.join(plain)).map_err(|_| (404, format!("{what}: no upload {plain} here ({kind}.upload it, or it was deleted)")))?;
-            Ok(json!(http::base64(&bytes)))
-        };
-        let mut out = b.clone();
-        for (f, list) in fields {
-            if *list {
-                if let Some(a) = out[*f].as_array_mut() {
-                    for (i, v) in a.iter_mut().enumerate() {
-                        if let Some(n) = named(v) {
-                            if v.is_object() {
-                                let k = if v["image"].is_string() { "image" } else { "ref_audio" };
-                                v[k] = read(format!("{f}[{i}].{k}"), &n)?;
-                            } else {
-                                *v = read(format!("{f}[{i}]"), &n)?;
-                            }
-                        }
-                    }
-                }
-            } else if let Some(n) = named(&out[*f]) {
-                out[*f] = read(f.to_string(), &n)?;
+        let store = self.blobs();
+        blob::resolve(b, fields, &|what: String, field: &str, r: Ref| match r {
+            Ref::Blob(id) => blob::read_for(&store, &what, field, &id),
+            Ref::Upload(n) => {
+                let plain = crate::files::plain(&n).filter(|x| x.starts_with("up_")).ok_or_else(|| (400, format!("{what}: upload:{n} is not an upload's name ({kind}.upload answers it)")))?;
+                let bytes = std::fs::read(dir.join(plain)).map_err(|_| (404, format!("{what}: no upload {plain} here ({kind}.upload it, or it was deleted)")))?;
+                Ok(json!(http::base64(&bytes)))
             }
-        }
-        Ok(Some(out))
+        })
     }
 
     /// A saved voice that has an owner may be replaced or removed only by a request naming that owner
@@ -1513,6 +1510,23 @@ impl Home {
     /// a clip or upload
     fn file_op(&self, op: &str, b: &Value) -> Result<Value, Fail> {
         let kind = s(b, "kind");
+        // a blob: its id (system.files.delete removes it - a made file's blob removes the file)
+        if kind == "blob" {
+            let id = s(b, "name");
+            if op == "files.stat" {
+                let m = self.blob_meta(&id)?;
+                let mut r = crate::files::stat(&m.path).map_err(|e| (404, e))?;
+                r["name"] = json!(m.id);
+                r["id"] = json!(m.id);
+                r["type"] = json!(m.ctype);
+                r["ref"] = json!(format!("blob:{}", m.id));
+                return Ok(r);
+            }
+            return match self.blobs().delete(&id)? {
+                true => Ok(json!({"deleted": [id]})),
+                false => Err((404, format!("no blob {id}"))),
+            };
+        }
         let name = crate::files::plain(&s(b, "name")).map(str::to_string).ok_or_else(|| (400, "name: a plain file name (the last part of its URL)".to_string()))?;
         // a saved voice's sample: stat only (audio.voices.remove removes a voice)
         if kind == "voice" {
@@ -1572,6 +1586,10 @@ impl Home {
     /// studio's route for a clip's files (its mp4, stills, live film parts and thumbnail) - and its type
     fn file_source(&self, kind: &str, name: &str) -> Result<(FileSource, &'static str), Fail> {
         let missing = || (404, format!("no {kind} file {name}"));
+        if kind == "blob" {
+            let m = self.blob_meta(name)?;
+            return Ok((FileSource::Path(m.path), m.ctype));
+        }
         let plain = crate::files::plain(name).ok_or_else(|| (400, "name: a plain file name (the last part of its URL)".to_string()))?;
         let ext = plain.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
         let local = |dir: std::path::PathBuf, t: &'static str| {
@@ -1802,6 +1820,7 @@ impl Home {
             let mut ok = envelope.clone();
             if let Some(r) = spec::result(&op) {
                 ok["properties"]["result"] = serde_json::from_str(&r).unwrap_or_else(|e| panic!("{op} result: {e}"));
+                add_blob_ids(&mut ok["properties"]["result"]);
             }
             // every answer is HTTP 200 with the envelope; the errors it can carry are listed (x-errors, and in words)
             let mut errors = vec![json!({"status": 400, "code": "invalid_request", "when": "not POST, a query string, the body not a JSON object"}),
@@ -1833,6 +1852,9 @@ impl Home {
                 "x-errors": errors,
                 "x-curl": curl,
             }}));
+        }
+        for (route, item) in spec::blob_paths(tok, &host, req.scheme == "https") {
+            paths.insert(route, item);
         }
         // the OpenAI-compatible routes and the files (openai.rs's table), of the kinds enabled; an example names the kind's
         // first enabled model, as a caller would; the files are deprecated aliases (docs/api-standard.md, removal step R1)
@@ -1875,7 +1897,8 @@ impl Home {
             "info": {"title": "nextsycl", "version": crate::VERSION, "description": format!(
                 "The box's API (nextsycl serve). Rules: POST /rpc/<kind>.<method>, every variable in the JSON body - no path variables, no query \
                  strings; answers {{\"ok\": true, \"result\": ...}} or {{\"ok\": false, \"error\": {{\"code\", \"message\", ...}}}}, always HTTP 200. The \
-                 OpenAI-compatible /v1 routes and the files are the exception (HTTP statuses). Send Authorization: Bearer <token> with every /rpc and /v1 call (the token is on the page's API tab; \
+                 OpenAI-compatible /v1 routes and the files are an exception (HTTP statuses), and so is /rpc/blob: raw bytes in and out by id, \
+                 no base64 (POST /rpc/blob, GET /rpc/blob/<id>), with HTTP statuses. Send Authorization: Bearer <token> with every /rpc and /v1 call (the token is on the page's API tab; \
                  this document needs none). Kinds here: {}. Generated {:.0}.\n\n{}\n\n{}",
                 on.join(", "), now(), spec::CODES, spec::LABELS)},
             "servers": [{"url": format!("{}://{host}", req.scheme)}],
@@ -1885,6 +1908,24 @@ impl Home {
                            "schemas": schemas},
             "paths": paths,
         })
+    }
+}
+
+/// A result schema's file items (an object with a `url`) say they carry `id`: the file's blob (GET /rpc/blob/<id>)
+fn add_blob_ids(schema: &mut Value) {
+    match schema {
+        Value::Object(o) => {
+            if let Some(p) = o.get_mut("properties").and_then(|p| p.as_object_mut()) {
+                if p.contains_key("url") && !p.contains_key("id") {
+                    p.insert("id".into(), json!({"type": "string", "description": "the file's blob id (32 hex digits): GET /rpc/blob/<id> is its raw bytes; blob:<id> in a request field names it"}));
+                }
+            }
+            for v in o.values_mut() {
+                add_blob_ids(v);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(add_blob_ids),
+        _ => {}
     }
 }
 

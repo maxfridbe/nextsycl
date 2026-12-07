@@ -682,8 +682,8 @@ export interface Reading {
   wh?: number | null;
 }
 
-/** How a picture comes back: a URL, or the bytes as base64 (OpenAI's names): url | b64_json */
-export type ResponseFormat = "url" | "b64_json";
+/** How a picture comes back: a URL, the bytes as base64 (OpenAI's names; deprecated here), or its blob id only: url | b64_json | blob (every answer's data[] items carry `id` whatever the format: GET /rpc/blob/<id> is the file's bytes) */
+export type ResponseFormat = "url" | "b64_json" | "blob";
 
 /** The sizes an engine offers: aspect ratios ("W:H") and pixel budgets */
 export interface SizesInfo {

@@ -44,6 +44,7 @@ impl Store for Mem {
             "NS_API_TOKEN" => Some(TOKEN.to_string()),
             // the clips beside the test's own files (video.control reads its source there)
             "NS_VIDEO_OUT" => Some(self.dir.join("clips").to_string_lossy().into_owned()),
+            "NS_BLOB_OUT" => Some(self.dir.join("blobs").to_string_lossy().into_owned()),
             _ => None,
         }
     }
@@ -669,4 +670,86 @@ fn a_loaded_model_says_when_it_loaded_and_when_it_was_last_asked() {
     // pinned: no idle unload
     ok(&a, "system.pin", json!({"model": "pic"}));
     assert_eq!(row("pic")["unload_in_s"], Value::Null);
+}
+
+/// One request with a binary body: (status, the head, the body's bytes)
+fn raw(addr: &str, method: &str, path: &str, token: Option<&str>, headers: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{auth}{headers}Content-Length: {}\r\n\r\n", body.len()).unwrap();
+    s.write_all(body).unwrap();
+    let mut all = Vec::new();
+    let _ = s.read_to_end(&mut all);
+    let at = all.windows(4).position(|w| w == b"\r\n\r\n").map_or(all.len(), |p| p + 4);
+    let head = String::from_utf8_lossy(&all[..at]).into_owned();
+    let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, head, all[at..].to_vec())
+}
+
+fn header_of(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
+}
+
+/// /rpc/blob end to end: raw bytes in with a type, the id back in a header, the same bytes the same id, the bytes out whole and by
+/// range, real statuses for the errors, a reference in a method's body resolved (or refused by its field), delete
+#[test]
+fn a_blob_goes_in_as_bytes_and_out_by_id() {
+    let a = door("blob", vec![entry("img", "image", &["generate"], true)], vec![]);
+    let png = nextsycl_image::Picture { width: 4, height: 4, channels: 3, data: vec![99; 48] }.png_bytes(&[]).unwrap();
+    let wav = nextsycl_audio::Audio { rate: 24000, channels: 1, samples: vec![0.0; 4800] }.wav(&[]);
+    let ct = |t: &str| format!("Content-Type: {t}\r\nX-Blob-Name: hero.png\r\n");
+    // the token: a real 401
+    let (st, _, body) = raw(&a, "POST", "/rpc/blob", None, &ct("image/png"), &png);
+    assert_eq!(st, 401, "{}", String::from_utf8_lossy(&body));
+    // kept: 201, the id in headers, the answer small JSON
+    let (st, head, body) = raw(&a, "POST", "/rpc/blob", Some(TOKEN), &ct("image/png"), &png);
+    assert_eq!(st, 201, "{head}{}", String::from_utf8_lossy(&body));
+    let id = header_of(&head, "x-blob-id").expect("X-Blob-Id");
+    assert_eq!(id.len(), 32);
+    assert_eq!(header_of(&head, "location"), Some(format!("/rpc/blob/{id}")));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!((v["ok"].clone(), v["result"]["id"].clone(), v["result"]["type"].clone(), v["result"]["size"].clone(), v["result"]["name"].clone()),
+               (json!(true), json!(id), json!("image/png"), json!(png.len()), json!("hero.png")), "{v}");
+    // the same bytes: 200 and the same id; a PUT is the same
+    let (st, head, _) = raw(&a, "PUT", "/rpc/blob", Some(TOKEN), "Content-Type: application/octet-stream\r\n", &png);
+    assert_eq!((st, header_of(&head, "x-blob-id")), (200, Some(id.clone())), "{head}");
+    // HEAD says it is there; GET sends the bytes whole and by range
+    let (st, head, body) = raw(&a, "HEAD", &format!("/rpc/blob/{id}"), Some(TOKEN), "", b"");
+    assert_eq!((st, body.len()), (200, 0));
+    assert_eq!(header_of(&head, "content-length"), Some(png.len().to_string()));
+    let (st, head, body) = raw(&a, "GET", &format!("/rpc/blob/{id}"), Some(TOKEN), "", b"");
+    assert_eq!((st, body.as_slice()), (200, png.as_slice()));
+    assert_eq!(header_of(&head, "content-type").as_deref(), Some("image/png"));
+    let (st, head, body) = raw(&a, "GET", &format!("/rpc/blob/{id}"), Some(TOKEN), "Range: bytes=8-15\r\n", b"");
+    assert_eq!((st, body.as_slice()), (206, &png[8..16]));
+    assert_eq!(header_of(&head, "content-range"), Some(format!("bytes 8-15/{}", png.len())));
+    // the statuses of the errors
+    let unknown = "0".repeat(32);
+    assert_eq!(raw(&a, "GET", &format!("/rpc/blob/{unknown}"), Some(TOKEN), "", b"").0, 404);
+    assert_eq!(raw(&a, "GET", "/rpc/blob/not-an-id", Some(TOKEN), "", b"").0, 404);
+    assert_eq!(raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: image/png\r\n", b"").0, 400);
+    assert_eq!(raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: audio/wav\r\n", &png).0, 400);
+    assert_eq!(raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: text/plain\r\n", b"hi").0, 415);
+    assert_eq!(raw(&a, "PATCH", "/rpc/blob", Some(TOKEN), "", b"x").0, 405);
+    // a reference in a method's body: the unknown one is 404 naming the field, a recording where a picture goes 400, a good one passes
+    let (_, _, w) = raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: audio/wav\r\n", &wav);
+    let wid = serde_json::from_slice::<Value>(&w).unwrap()["result"]["id"].as_str().unwrap().to_string();
+    let e = err(&a, "image.generate", json!({"prompt": "x", "image": format!("blob:{unknown}")}));
+    assert_eq!((e["status"].clone(), e["field"].clone()), (json!(404), json!("image")), "{e}");
+    let e = err(&a, "image.generate", json!({"prompt": "x", "image": format!("blob:{wid}")}));
+    assert!(e["status"] == 400 && e["message"].as_str().unwrap().contains("audio/wav"), "{e}");
+    let v = rpc(&a, "image.generate", json!({"prompt": "x", "image": id, "wait": false}));
+    assert!(!v.to_string().contains("no blob"), "a good reference is read in, whatever comes next: {v}");
+    // system.files.stat / delete by id, then DELETE
+    let r = ok(&a, "system.files.stat", json!({"kind": "blob", "name": wid}));
+    assert_eq!(r["type"], "audio/wav", "{r}");
+    assert_eq!(ok(&a, "system.files.delete", json!({"kind": "blob", "name": wid}))["deleted"], json!([wid]));
+    assert_eq!(raw(&a, "GET", &format!("/rpc/blob/{wid}"), Some(TOKEN), "", b"").0, 404);
+    let (st, _, body) = raw(&a, "DELETE", &format!("/rpc/blob/{id}"), Some(TOKEN), "", b"");
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(raw(&a, "DELETE", &format!("/rpc/blob/{id}"), Some(TOKEN), "", b"").0, 404);
+    // the document describes the routes
+    let (_, text) = http(&a, "GET", "/openapi.yml", None, None);
+    assert!(text.contains("/rpc/blob/{id}") && text.contains("X-Blob-Id") && text.contains("blob.put"), "the document lists the blob routes");
 }

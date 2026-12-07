@@ -67,6 +67,7 @@ pub const SETTINGS: &[Setting] = &[
     st("NS_VRAM_GUARD_GIB", "chat", "", "VRAM the chat server leaves free", &["llm"]),
     st("NS_STUDIO_MODES", "chat", "", "the studio's chat modes file, kept in step with the registry", &["cli", "serve"]),
     st("NS_IMAGE_OUT", "images", "~/.local/share/nextsycl/images", "where pictures are saved", &["image"]),
+    st("NS_BLOB_OUT", "box", "~/.local/share/nextsycl/blobs", "where the front door keeps blobs sent to POST /rpc/blob (the files kept by id; made files are registered where they are)", &["serve"]),
     st("NS_AUDIO_OUT", "audio", "~/.local/share/nextsycl/audio", "where songs, speech and saved voices are kept", &["audio"]),
     st("NS_MODEL3D_OUT", "3d", "~/.local/share/nextsycl/model3d", "where meshes (GLB) are saved", &["model3d"]),
     st("NS_VIDEO_MODEL", "video", "", "the video daemon's default model (serve: the enabled video models decide)", &["video"]),

@@ -1,6 +1,8 @@
 //! What the OpenAPI document says beyond the method table: the answers' shapes (`result` of the envelope) and the
 //! errors each method can give, as JSON Schema text read once per document.
 
+use serde_json::{json, Value};
+
 /// A queue item: a video.generate body as the studio checked it (defaults filled in, files reduced to their names)
 const ITEM: &str = r#"{"type": "object", "description": "the request as checked: every video.generate key, defaults filled in (absent ones null)",
   "properties": {"prompt": {"type": "string"}, "label": {"type": "string"}, "title": {"type": "string", "nullable": true, "description": "the name for people; never matched on"}, "project": {"type": "string"}, "batch": {"type": "string"},
@@ -457,7 +459,7 @@ pub fn result(method: &str) -> Option<String> {
         "image.queue.move" | "audio.queue.move" | "model3d.queue.move" => r#"{"type": "object", "properties": {"label": {"type": "string"}, "position": {"type": "integer"}, "queue": {"type": "array", "items": {"type": "string"}, "description": "the waiting labels in run order"}}}"#.into(),
         "image.queue.pause" | "image.queue.resume" | "audio.queue.pause" | "audio.queue.resume" | "model3d.queue.pause" | "model3d.queue.resume" => r#"{"type": "object", "properties": {"paused": {"type": "string", "description": "pause: queue | project <p> | batch <b> | N job(s)"},
   "resumed": {"type": "string", "description": "resume: the same"}, "queued": {"type": "integer"}, "held": {"type": "integer"}, "paused_state": {"type": "object", "additionalProperties": true}}}"#.into(),
-        "image.upload" | "audio.upload" | "model3d.upload" => r#"{"type": "object", "properties": {"name": {"type": "string", "description": "up_<unix>_<name> (audio: .wav)"}, "ref": {"type": "string", "description": "upload:<name>: what image / images / ref_audio / sample take in place of base64"},
+        "image.upload" | "audio.upload" | "model3d.upload" => r#"{"type": "object", "properties": {"name": {"type": "string", "description": "up_<unix>_<name> (audio: .wav)"}, "ref": {"type": "string", "description": "upload:<name> (deprecated: POST /rpc/blob takes the raw bytes): what image / images / ref_audio / sample take in place of base64"},
   "bytes": {"type": "integer"}, "sha256": {"type": "string"}, "mtime": {"type": "number"}}}"#.into(),
         "system.cards" => r#"{"type": "object", "properties": {"cards": {"type": "array", "items": {"type": "object", "properties": {
   "gpu": {"type": "integer"}, "name": {"type": "string"}, "bus": {"type": "string", "description": "its PCI address"},
@@ -655,8 +657,8 @@ pub fn errors(method: &str) -> &'static [(u16, &'static str, &'static str)] {
         "model3d.tool" => &[(400, "invalid_params", "an op it does not know, faces missing for decimate, or a mesh that does not read"), (404, "not_found", "file: no GLB of that name here")],
         "image.upload" | "audio.upload" | "model3d.upload" => &[(400, "invalid_params", "a name of another type, data not base64, empty, or not a picture / recording / mesh that decodes (a picture over 40 MP)")],
         "image.cancel" | "audio.cancel" | "model3d.cancel" => &[(404, "not_found", "no job with that label or reentrant_id at all (the message names which); an ended one answers 200 already_ended")],
-        "system.files.stat" => &[(400, "invalid_params", "kind is not image, audio, video, model3d or voice, or name is not a plain file name"), (404, "not_found", "no such file")],
-        "system.files.get" => &[(400, "invalid_params", "kind is not image, audio, video, model3d or voice, name is not a plain file name, or offset is past the end"),
+        "system.files.stat" => &[(400, "invalid_params", "kind is not image, audio, video, model3d, voice or blob, or name is not a plain file name"), (404, "not_found", "no such file")],
+        "system.files.get" => &[(400, "invalid_params", "kind is not image, audio, video, model3d, voice or blob, name is not a plain file name, or offset is past the end"),
                                 (404, "not_found", "no such file (gone: a retry of the request that made it may bring it back)"), (409, "conflict", "a clip's file while no video model is enabled")],
         "system.files.delete" => &[(400, "invalid_params", "kind, or a name that is not a clip, upload, picture or sound"), (404, "not_found", "no such file"),
                                    (409, "busy", "video: the clip is being made (video.cancel first)")],
@@ -697,10 +699,61 @@ Jobs: image.generate, image.edit, image.upscale, image.vectorize, image.svg, ima
 label one (else its id is its label), read it with <kind>.status {label} (stage and waiting_for say what it waits for), list them with <kind>.jobs, \
 stop it with <kind>.cancel {label}; wait: false answers at once. A kind makes as many jobs at once as it has servers (one a card); the rest wait \
 in a queue as video's: priority, held, project and batch on submit, <kind>.queue.list / move / pause / resume. \
-Pictures and recordings used again (an init picture, edit references, a voice sample) can be sent once with <kind>.upload and named as \
-\"upload:<name>\" after. \
+Pictures, recordings and meshes used again (an init picture, edit references, a voice sample) are sent once as raw bytes (POST /rpc/blob, no base64) \
+and named as \"blob:<id>\" after (the id is the XXH3-128 hash of the bytes; <kind>.upload and \"upload:<name>\" still work, deprecated). Every file an \
+answer links also has its blob id, data[].id: GET /rpc/blob/<id> is its bytes. response_format \"blob\" asks for ids only (no base64); b64_json and wav are deprecated. \
 reentrant_id (every generate, video's too): a submit naming the id of a job queued, running or done gets that job back, nothing new is started, past any max_willing_to_wait_s \
 (a failed or cancelled one is made again).";
+
+/// The blob routes' paths for the document (blob.rs): the one non-JSON /rpc route - raw bytes in and out, real HTTP statuses
+pub fn blob_paths(token: &str, host: &str, https: bool) -> Vec<(String, Value)> {
+    let k = if https { "k" } else { "" };
+    let scheme = if https { "https" } else { "http" };
+    let err = |code: &str, when: &str| json!({"description": when, "content": {"application/json": {"schema": {"type": "object", "properties": {
+        "ok": {"type": "boolean"}, "error": {"type": "object", "properties": {"code": {"type": "string", "example": code}, "message": {"type": "string"},
+        "retryable": {"type": "boolean"}, "status": {"type": "integer"}, "method": {"type": "string"}}}}}}}});
+    let id = json!({"name": "id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                    "description": "the blob's id: the XXH3-128 hash of its bytes, 32 lowercase hex digits (a client may compute it and HEAD before uploading)"});
+    let hdr = |d: &str| json!({"description": d, "schema": {"type": "string"}});
+    let meta = json!({"type": "object", "properties": {"ok": {"type": "boolean"}, "result": {"type": "object", "properties": {
+        "id": {"type": "string"}, "type": {"type": "string", "description": "image/png, image/jpeg, image/webp, audio/wav, audio/mpeg, audio/flac, audio/ogg, audio/mp4, model/gltf-binary, model/obj, video/mp4"},
+        "size": {"type": "integer"}, "name": {"type": "string"}, "created": {"type": "number"}, "ref": {"type": "string", "description": "blob:<id>: what a request field takes"},
+        "new": {"type": "boolean", "description": "false: the store already had these bytes (HTTP 200)"}}}}});
+    let up = json!({"tags": ["blob"], "operationId": "blob.put", "summary": "Keep a file: its raw bytes in the body (no base64, no JSON), its id back",
+        "description": "Body: the file's bytes. Content-Type: its media type (application/octet-stream or none: sniffed from the bytes). X-Blob-Name: a file name for people (optional). \
+The bytes are checked as the type says (a picture decodes, a recording decodes, a mesh reads). The id is the XXH3-128 hash of the bytes: the same bytes are one blob - \
+a second upload answers 200 with the same id and writes nothing. Request fields that take a picture, recording or mesh take blob:<id> (or the bare id). Not JSON: the one /rpc route with raw bytes; \
+its errors keep the /rpc envelope in the body but carry real HTTP statuses (a deviation from 'every /rpc answer is HTTP 200').",
+        "requestBody": {"required": true, "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}},
+                                                      "image/png": {"schema": {"type": "string", "format": "binary"}}, "audio/wav": {"schema": {"type": "string", "format": "binary"}}}},
+        "parameters": [{"name": "X-Blob-Name", "in": "header", "required": false, "schema": {"type": "string"}, "description": "a file name for people (the last path part is kept, 120 characters)"}],
+        "responses": {"201": {"description": "kept (new)", "headers": {"X-Blob-Id": hdr("the id"), "Location": hdr("/rpc/blob/<id>")}, "content": {"application/json": {"schema": meta}}},
+                      "200": {"description": "the store already had these bytes: the same id", "headers": {"X-Blob-Id": hdr("the id")}, "content": {"application/json": {"schema": meta}}},
+                      "400": err("invalid_request", "empty body, bytes that are not what Content-Type says, or that do not decode"),
+                      "401": err("unauthorized", "no or a wrong token"), "415": err("unsupported_media_type", "a type a blob cannot be, or bytes of none"),
+                      "405": err("method_not_allowed", "not POST or PUT")},
+        "security": [{"bearer": []}],
+        "x-curl": format!("curl -s{k} -X POST {scheme}://{host}/rpc/blob -H 'Authorization: Bearer {token}' -H 'Content-Type: image/png' -H 'X-Blob-Name: hero.png' --data-binary @hero.png -i")});
+    let mut put = up.clone();
+    put["operationId"] = json!("blob.put.put");
+    put["summary"] = json!("The same as POST (PUT)");
+    let get = json!({"tags": ["blob"], "operationId": "blob.get", "summary": "A blob's raw bytes (Range: bytes=a-b for audio / video: 206)",
+        "description": "Content-Type is the blob's type, Content-Length its size (the part's with a Range), X-Blob-Id its id, X-Blob-Name its name when ASCII. HEAD answers the same headers without the bytes (a 200 says the store has it).",
+        "parameters": [id.clone(), {"name": "Range", "in": "header", "required": false, "schema": {"type": "string", "example": "bytes=0-1023"}}],
+        "responses": {"200": {"description": "the bytes", "headers": {"X-Blob-Id": hdr("the id"), "Accept-Ranges": hdr("bytes")}, "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+                      "206": {"description": "the byte range asked for (Content-Range)"}, "401": err("unauthorized", "no or a wrong token"),
+                      "404": err("not_found", "no such blob (never kept, deleted, or its file was)"), "416": {"description": "a range past the end (Content-Range: bytes */size)"}},
+        "security": [{"bearer": []}],
+        "x-curl": format!("curl -s{k} {scheme}://{host}/rpc/blob/<id> -H 'Authorization: Bearer {token}' -o out.wav")});
+    let mut head = get.clone();
+    head["operationId"] = json!("blob.head");
+    head["summary"] = json!("Whether the store has a blob, and its headers (no body)");
+    let del = json!({"tags": ["blob"], "operationId": "blob.delete", "summary": "Delete a blob (a made file's blob deletes the file; one id is every caller's copy)",
+        "parameters": [id.clone()],
+        "responses": {"200": {"description": "{\"ok\": true, \"result\": {\"deleted\": [id]}}"}, "401": err("unauthorized", "no or a wrong token"), "404": err("not_found", "no such blob")},
+        "security": [{"bearer": []}]});
+    vec![("/rpc/blob".into(), json!({"post": up, "put": put})), ("/rpc/blob/{id}".into(), json!({"get": get, "head": head, "delete": del}))]
+}
 
 #[cfg(test)]
 mod tests {

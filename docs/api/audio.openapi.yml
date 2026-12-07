@@ -467,7 +467,7 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: wav (the file) or url (JSON with its link, the default)
+          description: 'url (JSON with its link, the default), blob (the same: data[].id, GET /rpc/blob/<id>) or wav (the file as base64: deprecated)'
         rsvp_s:
           anyOf:
           - type: number
@@ -1006,10 +1006,11 @@ components:
       - status
       type: object
     IsolateFormat:
-      description: 'How an isolation comes back: url (JSON with the files'' links) | wav (the voice''s float WAV too)'
+      description: 'How an isolation comes back: url (JSON with the files'' links) | wav (the voice''s float WAV too, as base64: deprecated) | blob (each data[] item''s `id`; GET /rpc/blob/<id>)'
       enum:
       - url
       - wav
+      - blob
       type: string
     ModelEntry:
       description: A model in OpenAI's list

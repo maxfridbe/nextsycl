@@ -1139,3 +1139,50 @@ fn an_archived_model_is_shown_where_its_files_went() {
     assert!(page.contains("\"archived\"") && page.contains("archivedText(arch)") && page.contains("window.confirm(`${a.id} is archived"), "the page's archived tag, where and when, and its asking download");
     assert!(read("docs/environment.md").contains("| `NS_ARCHIVE` |") && read("docs/registry.md").contains("## Archived models"), "documented");
 }
+
+/// Binary transfers by id (docs/api/blob.md): no /rpc answer carries base64 unless `response_format` asked for it. The front
+/// door (glue/serve/src/home) makes base64 in exactly these places: the answers' `b64_json` (only under `if wav`, which is
+/// response_format "wav"), the internal hop to a kind's server (a blob or upload read in; a voice's recording for the
+/// recogniser), and the older system.files.get's `data_base64`. A new one fails here: answer with a blob id instead.
+#[test]
+fn no_rpc_answer_carries_base64_unless_asked() {
+    let dir = root().join("glue/serve/src/home");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
+    files.sort();
+    let mut bad = Vec::new();
+    let mut seen_b64 = 0;
+    for f in files {
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        if matches!(name.as_str(), "spec.rs" | "methods.rs" | "blob.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            let t = l.trim_start();
+            if t.starts_with("//") || !(l.contains("::base64(") || l.contains("[\"b64_json\"] =")) {
+                continue;
+            }
+            if l.contains("[\"b64_json\"] =") {
+                seen_b64 += 1;
+                // asked for: the branch of `wav` (response_format wav), a few lines up
+                let gated = lines[i.saturating_sub(6)..i].iter().any(|p| p.contains("if wav"));
+                if !gated {
+                    bad.push(format!("{name}:{}: b64_json outside `if wav`: {t}", i + 1));
+                }
+                continue;
+            }
+            let internal_hop = l.contains("Ok(json!(http::base64(&bytes)))") || l.contains("\"data_base64\"")
+                || (name == "transcribe.rs" && l.contains("\"audio\": crate::http::base64"));
+            if !internal_hop {
+                bad.push(format!("{name}:{}: base64 made here: {t}", i + 1));
+            }
+        }
+    }
+    assert!(seen_b64 >= 2, "the scan found {seen_b64} b64_json assignments: has the way an answer carries them changed?");
+    assert!(bad.is_empty(), "base64 in a front-door answer that response_format did not ask for (answer a blob id: docs/api/blob.md):\n{}", bad.join("\n"));
+    // and the format that asks for ids: `blob` is asked of the kind's server as `url`, and every answer's files get their ids
+    let api = std::fs::read_to_string(dir.join("api.rs")).unwrap();
+    assert!(api.contains("b[\"response_format\"] == \"blob\""), "work() maps response_format blob to url");
+    assert!(api.contains("self.with_blob_ids(v)"), "every answer's files get their blob ids in work()");
+}

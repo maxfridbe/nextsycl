@@ -3,20 +3,19 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
-## Binary transfers by id: one binary endpoint for downloads and uploads (user asked 2026-12-07) - not started
-Today /rpc carries every picture, recording, mesh and video as base64 inside JSON: answers in `data[].b64_json`, requests
-as base64 / data: URLs, and `<kind>.upload` itself takes base64 (`upload:<name>` then refers to it). That costs a third more
-bytes, holds whole files in memory twice (string + decoded), and makes clients unwrap JSON to get a WAV.
-Rewire all of it to raw bytes on a binary endpoint, addressed by id:
-- Downloads: methods answer an id (+ type, size, the run details now in the WAV INFO/ICMT comment) instead of `b64_json`;
-  `GET /rpc/blob/<id>` (or similar; not a new /v1 path, see the /v1 rule) streams the bytes with the right Content-Type,
-  Range support for audio/video, same token, expiry like the existing generated-file store.
-- Uploads: `POST` raw bytes (or multipart) to the same endpoint -> an id; every field that takes base64 / data: URL /
-  `upload:<name>` takes that id. Replace the base64 `<kind>.upload` methods (image, audio, model3d, video) with it.
-- Keep base64 working for a deprecation period (an opt-in `response_format: "b64_json"`); /v1 OpenAI shapes stay as the
-  standard defines them.
-- Move the wfe pages, studio, test scripts and peers (nextcuda parity: tell brainiac-nvidia-vibe) to ids; arch test that
-  no /rpc answer carries base64 unless asked; update docs/api.
+## Binary transfers by id: one binary endpoint for downloads and uploads (user asked 2026-12-07) - built on a worktree branch, not merged or deployed
+Spec: docs/api/blob.md (code glue/serve/src/home/blob.rs). Done: `POST|PUT /rpc/blob` (raw bytes, Content-Type or sniffed,
+X-Blob-Name; 201 + `X-Blob-Id`, 200 when the bytes were already there), `GET|HEAD|DELETE /rpc/blob/<id>` with Range (206/416),
+real HTTP statuses (the one non-JSON /rpc route). The id is the XXH3-128 hash of the exact bytes (user's decision: dedupe, a
+client can HEAD before uploading). Every field in `upload_fields` takes `blob:<id>` (or the bare id); every answer's `data[]`
+item that links a made file (image / audio / model3d) carries `id`; `response_format: "blob"`; `system.files.stat|get|delete`
+take `kind: blob`; OpenAPI paths + docs + env `NS_BLOB_OUT`; tests (store, sniff, range, resolution, answer ids,
+no base64 unless asked).
+Left: the internal hop to the kind servers still carries base64 (they take JSON); video (clips from the studio, video fields
+taking blobs, video answers' ids); model3d's settings JSON / preview beside a mesh have no id; the base64 `<kind>.upload`,
+`upload:<name>`, `data[].url` and `b64_json` / `wav` are deprecated but still there (remove them in a step, as the file
+links); move the wfe pages, studio, test scripts and peers (tell brainiac-nvidia-vibe: nextcuda parity) to ids; a
+sweep for old blobs if the store grows (none: kept until deleted, like uploads).
 
 ## Voice conversion / audio.styletransfer (user asked 2026-12-07) - ported on a worktree branch, not merged or deployed
 Fun-CosyVoice3-0.5B's conversion path (S3 speech tokens -> flow-matching DiT -> HiFT; no LLM) as `audio/cosyvoice` and

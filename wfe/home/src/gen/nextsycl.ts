@@ -93,7 +93,7 @@ export interface AudioEditReq {
   language?: string | null;
   /** the engine's own (temperature ...) */
   options?: Record<string, unknown> | null;
-  /** wav (the file) or url (JSON with its link, the default) */
+  /** url (JSON with its link, the default), blob (the same: data[].id, GET /rpc/blob/<id>) or wav (the file as base64: deprecated) */
   response_format?: string | null;
   /** other keys */
   [key: string]: unknown;
@@ -824,8 +824,8 @@ export type ControlKind = "canny" | "gray" | "depth" | "pose";
 /** How long a prompt image.describe writes: short | medium | long */
 export type DescribeDetail = "short" | "medium" | "long";
 
-/** A file's kind (where it lives): image | audio | video | model3d | voice (a saved voice's sample: system.files.get and system.files.stat) */
-export type FileKind = "image" | "audio" | "video" | "model3d" | "voice";
+/** A file's kind (where it lives): image | audio | video | model3d | voice (a saved voice's sample: system.files.get and system.files.stat) | blob (name is the blob's id: system.files.stat, get and delete; a made file's blob removes the file) */
+export type FileKind = "image" | "audio" | "video" | "model3d" | "voice" | "blob";
 
 /** H3's pace: standard (the options as named) | pika-flex (the model's six-step mode in one word) */
 export type H3Speed = "standard" | "pika-flex";
@@ -1148,7 +1148,7 @@ export interface ImageGenerateReq {
    * @maxLength 200
    */
   reentrant_id?: string | null;
-  /** url (default) or b64_json */
+  /** url (default), b64_json (deprecated: the file inline as base64) or blob (the files by id: data[].id, GET /rpc/blob/<id>); data[].id is there in every format */
   response_format?: string | null;
   /** ComfyUI's names (euler, euler_ancestral, dpmpp_2m ...) */
   sampler?: string | null;
@@ -1692,8 +1692,8 @@ export interface ImageVectorizeReq {
   [key: string]: unknown;
 }
 
-/** How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too) */
-export type IsolateFormat = "url" | "wav";
+/** How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too, as base64: deprecated) | blob (each data[] item's `id`; GET /rpc/blob/<id>) */
+export type IsolateFormat = "url" | "wav" | "blob";
 
 /** What llm.chat takes. */
 export interface LlmChatReq {
@@ -2179,8 +2179,8 @@ export type RegenSampler = "up3" | "up4" | "hf8";
 /** A repaint's balance: balanced | conservative | aggressive */
 export type RepaintMode = "balanced" | "conservative" | "aggressive";
 
-/** How a picture comes back: a URL, or the bytes as base64 (OpenAI's names): url | b64_json */
-export type ResponseFormat = "url" | "b64_json";
+/** How a picture comes back: a URL, the bytes as base64 (OpenAI's names; deprecated here), or its blob id only: url | b64_json | blob (every answer's data[] items carry `id` whatever the format: GET /rpc/blob/<id> is the file's bytes) */
+export type ResponseFormat = "url" | "b64_json" | "blob";
 
 /** YuE2's plan before the music: full (a melody and chords score) | melody (a melody alone) | off (none) */
 export type SongCot = "full" | "melody" | "off";
