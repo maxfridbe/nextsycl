@@ -1,0 +1,37 @@
+# dots.tts one step (dots-studio/dots.tts-mf-1step): flow matching in a single Euler step, no guidance
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: dots-tts-mf-1step
+kind: audio
+family: dots.tts
+released: 2026-08-10             # Hugging Face createdAt of dots-studio/dots.tts-mf-1step
+arch: dotstts
+license: apache-2.0
+commercial: true
+license_note: 'dots.tts (studio-dots-ai, Apache-2.0: the weights, the code and the CAM++ speaker encoder it carries); it clones voices: clone only your own or one you have permission to use.'
+title: dots.tts one-step (speech in a voice cloned from a recording, 1 flow step; 48 kHz)
+summary: 'dots.tts''s one-step checkpoint: each patch from a single flow evaluation without a guidance branch - the fastest dots.tts. The same 48 kHz cloning from a recording, with its transcript or without; likeness 0.957 / WER 0.000 on the clone set (SOAR 0.959 / 0.000), about 14x real time on a B65 (tg 85-94 patches a second), a 3.2 s sentence in 0.59 s.'
+about: 'dots.tts one-step: the same 2B model as SOAR (Qwen2.5-1.5B, the patch encoder, an 18-block flow head, CAM++, the 48 kHz AudioVAE) trained for a fixed single Euler step of flow matching with guidance 0 (its config.json''s sampling contract: euler, 1 step, guidance 0). Multi-step quality is not claimed by its authors.'
+gpus: '0,1'
+vram_gib: 5.5                   # SOAR's measured 8.2 GiB peak (60 s request) less 19 of its 20 conditions' flow caches (1 step x 1 branch)
+speech:
+- clone
+- transcript                    # the recording's transcript, when sent, is the start of the prompt (continuation)
+annotations_note: 'Plain text: no inline tags, no instructions. `language` adds the model''s language tag ([EN], [ZH] ...). Numbers as words. One generation for the whole text: up to 500 patches (80 s) with the recording''s.'
+annotations: []
+defaults:
+  seconds: 60.0
+  steps: 1                      # the checkpoint's fixed sampling: one Euler step
+  cfg: 0.0                      # no guidance (no unguided branch is run)
+env: {}
+files:
+  model:
+    key: dots-tts-mf-1step-model
+    url: https://huggingface.co/dots-studio/dots.tts-mf-1step/resolve/4e872aa8f47ee67887468e7494e36aad30908b1e/model.safetensors
+    size: 4396289204
+    sha256: 6776f62bbd5332c2f0dc1a51cbc9bf4ac2486f644e8521838c107b55023f5e37
+    path: dots-tts/mf-1step/model.safetensors
+  vocoder: dots-tts-soar-vocoder  # the same files as SOAR's (the same hashes)
+  speaker: dots-tts-soar-speaker
+  stats: dots-tts-soar-stats
+  tokenizer: dots-tts-soar-tokenizer
+guide: guides/dots-tts.md

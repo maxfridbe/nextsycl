@@ -8,7 +8,7 @@ use nextsycl_audio::{Error, Result};
 use nextsycl_core::DevBuf;
 use nextsycl_diffusion::kernels::Dt;
 
-use crate::ops::{fp, nul, Mat, Ops, Shards};
+use crate::ops::{nul, Mat, Ops, Pos, Shards, Split};
 
 const HEAD: usize = 128;
 const EPS: f32 = 1e-6;
@@ -46,6 +46,8 @@ pub struct Cache {
     act: DevBuf,
     pub out: DevBuf,
     rows: usize,
+    /// the silo's split products for a prompt of more than 8 rows (NS_DTS_SPLIT=0: the 8-row products)
+    split: Option<Split>,
 }
 
 impl Lm {
@@ -104,29 +106,45 @@ impl Lm {
             act: DevBuf::f32(g, r * self.ffn)?,
             out: DevBuf::f32(g, r * self.hidden)?,
             rows: r,
+            split: match ops.kern.is_some() && r > 8 && !std::env::var("NS_DTS_SPLIT").is_ok_and(|v| v == "0") {
+                true => Some(Split::new(ops, r, self.ffn.max(self.hidden), 2 * self.ffn)?),
+                false => None,
+            },
         })
     }
 
     /// `n` new positions (the rows in c.x) causally from position p0, cached; their normed last hidden rows in c.out
     pub fn pass(&self, ops: &Ops, c: &Cache, n: usize, p0: usize) -> Result<()> {
+        self.pass_at(ops, c, n, Pos::Host(p0))
+    }
+
+    /// `pass` from a position on the host or in device memory (the silo's: the caller keeps it inside the cache)
+    pub fn pass_at(&self, ops: &Ops, c: &Cache, n: usize, pos: Pos) -> Result<()> {
         if n > c.rows {
             return Err(Error(format!("{n} rows; the buffers take {}", c.rows)));
         }
-        if p0 + n > c.t {
-            return Err(Error(format!("the cache holds {} positions, not {}", c.t, p0 + n)));
+        if let Pos::Host(p0) = pos {
+            if p0 + n > c.t {
+                return Err(Error(format!("the cache holds {} positions, not {}", c.t, p0 + n)));
+            }
         }
-        let (h, w, q) = (self.hidden, self.qkv_width(), self.heads * HEAD);
+        let (h, w) = (self.hidden, self.qkv_width());
+        // a prompt's products: the silo's split half GEMMs (the matrix read once for all the rows), else 8 rows a pass
+        let prod = |m: &Mat, x: *const f32, bias: *const std::ffi::c_void, out: *mut f32, acc: bool| -> Result<()> {
+            match (&c.split, &ops.kern) {
+                (Some(sp), Some(k)) if n > 8 => k.product_split(x, n, m, bias, out, acc, sp),
+                _ => m.apply_f32(ops, x, n, bias, out, acc),
+            }
+        };
         for (li, l) in self.layers.iter().enumerate() {
             ops.rms(c.x.fp(), n, h, &l.in_norm, EPS, c.hb.fp())?;
-            l.qkv.apply_f32(ops, c.hb.fp(), n, l.qkv_b.ptr(), c.qkv.fp(), false)?;
-            ops.qk_rope(c.qkv.fp(), w, n, n, self.heads, self.kv, HEAD, None, None, 0.0, &self.rope, p0)?;
-            ops.kv_store(fp(&c.qkv, q), fp(&c.qkv, q + self.kv * HEAD), w, 1, n, self.kv, HEAD, c.t, p0, &c.k[li], &c.v[li])?;
-            ops.attn(c.qkv.fp(), w, &c.k[li], &c.v[li], 1, n, self.heads, self.kv, HEAD, c.t, p0, true, c.att.fp())?;
-            l.o.apply_f32(ops, c.att.fp(), n, nul(), c.x.fp(), true)?;
+            prod(&l.qkv, c.hb.fp(), l.qkv_b.ptr(), c.qkv.fp(), false)?;
+            ops.rope_attend(c.qkv.fp(), w, 1, n, self.heads, self.kv, HEAD, None, 0.0, &self.rope, pos, &c.k[li], &c.v[li], c.t, true, true, c.att.fp(), None)?;
+            prod(&l.o, c.att.fp(), nul(), c.x.fp(), true)?;
             ops.rms(c.x.fp(), n, h, &l.post_norm, EPS, c.hb.fp())?;
-            l.gu.apply_f32(ops, c.hb.fp(), n, nul(), c.gu.fp(), false)?;
+            prod(&l.gu, c.hb.fp(), nul(), c.gu.fp(), false)?;
             ops.nsd.swiglu(c.gu.ptr(), Dt::F32, n, self.ffn, c.act.ptr(), Dt::F32)?;
-            l.down.apply_f32(ops, c.act.fp(), n, nul(), c.x.fp(), true)?;
+            prod(&l.down, c.act.fp(), nul(), c.x.fp(), true)?;
         }
         ops.rms(c.x.fp(), n, h, &self.norm, EPS, c.out.fp())
     }

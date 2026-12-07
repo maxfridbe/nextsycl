@@ -63,7 +63,7 @@ What the port does differently from the reference, on purpose:
 - A long text is split into groups of sentences of about 30 words, each its own utterance, joined by 120 ms of silence (the
   reference has no splitter; the model was trained on utterances of a few seconds and its longest made clip is ~23 s).
   `split: 0` turns it off. No text normalization in either.
-- Streaming: `generate_streamed` hands out each group's sound as it is made (not frame by frame).
+- Streaming: `generate_streamed` hands out sound every 32 frames (the first after 8), each piece a window of the causal decoder with its context (tuning round 2).
 
 ## Check
 
@@ -130,6 +130,54 @@ plain kernels.
 Left: the host round trip a frame could go (the 32 draws on the card, the frame embedding's rows gathered there - a
 second graph per request would then run frames back to back); the attention's scores are a work-item a position.
 
+### Tuning round 2: latency (2026-12-07)
+
+The first request of a process cost about 1 s more than the next, and so did every request whose utterance had a length
+not seen before: the codec decoder's convolutions are oneDNN's, and oneDNN makes a primitive a shape (62 of them for the
+decoder's ~60 distinct convolutions, ~0.6 s on a B65). A stream handed out each group of sentences whole. Changes:
+
+| change | file | switch | what | numerics |
+|---|---|---|---|---|
+| the decoder in windows | `codec.rs` (`decode`, `decode_in`, `decode_window`, `context_frames`, `windows`) | none | every decode is a window of 64, 128 or 256 frames (64: the decoder's left context, 26 frames, rounded up with 32 more): an utterance in the shortest that holds it, a longer one in 256-frame windows stepping by 230 (each window's first 26 frames the context), zeros after the last frame; one set of work buffers (the largest window's, 140 MB) kept. Three shapes, so their primitives are made once (at load) | exact by causality: an output frame depends on at most `context_frames()` frames before it (the post / pre convolutions, each stage's longest residual chain, the transposed convolution's previous input, summed in output samples). The check decodes both ways: one pass 3.4e-6 / 3.0e-6, windows 3.2e-6 / 4.0e-6 against the reference (matt / clone121) |
+| streaming by frames | `lib.rs` (`speak`, `frames`' `on_frame`) | options `stream-first` (8), `stream-every` (32) | a streamed answer's first sound after 8 frames (0.37 s of speech), then every 32, each a 64-frame window ending at the newest frame | the same samples as the whole decode |
+| warm at load | `lib.rs` (`warm`) | `NS_GP_WARM=0` | the decoder's three windows decoded once, the guided branch's silo session made (its step recorded), prompts of 32 / 64 / 96 / 128 rows prefilled, every preset's speaker tokens computed (42 voices kept): 2.2-2.4 s at load on a B65 | none |
+| prompts in buckets | `lib.rs` (`Branch::start`, `bucket`) | none | a prompt's rows padded with zero rows to a multiple of 32 before the prefill (a few product shapes, made at load); the padded rows' cache positions are written by the steps before any step reads them, and the prompt's rows never see them (causal) | the prompt's rows through other GEMM shapes: float rounding |
+| first names in the server | `glue/serve/src/audio.rs`, `home/precheck.rs`, `audio/contract` (`builtin_voice`) | none | `voice: "tara"` is `tara_bay_area_f` (a unique first name of a built-in voice, when no saved voice has that name), as the command line already took it | - |
+
+Through `nextsycl audio serve` (B65, `response_format: pcm` at 22,050 Hz so no resampler sits in between; `ttfa.py` times
+the response head, the first audio bytes and the end; the server warm except as noted):
+
+| | before | after |
+|---|---|---|
+| first audio, a 4.6 s answer streamed, the first request of the process | 1.08 s | 0.058 s |
+| first audio, a new text (a length not seen before) | 0.86-0.88 s | 0.048 s |
+| first audio, three sentences (6.9 s) | 0.96 s (the first group whole) | 0.052 s |
+| the whole 4.6 s answer, its length seen before | 0.25 s | 0.31 s |
+| the whole three-sentence answer | 0.39 s | 0.49 s |
+| `voice: "tara"` | 400 | 200 (`tara_bay_area_f`) |
+
+A stream costs a little more in all (each 32-frame piece decodes a 64-frame window: about 2.5 windows of work for a 4.6 s
+answer instead of one pass of its own length) and gives its first sound 15-20x sooner; an answer of a new length no longer
+pays oneDNN's primitives. (The `pcm` format is always streamed by the server, so its "whole" row is a stream too; at
+pcm's default 24 kHz the answer passes ffmpeg's resampler, which holds the sound to the end - ask for `sample_rate`
+22050, or wav, for the first audio as above.)
+
+`nextsycl audio check --stages speed` (B65, the `matt` text, 5.43 s of speech; not streamed):
+
+| | before | after |
+|---|---|---|
+| the first request of the process | 1.19 s | 0.296 s (0.93 s with `NS_GP_WARM=0`) |
+| a request again (warm) | 0.294 s | 0.296 s |
+| prompt + decode | 0.058 s | 0.060 s |
+| tg (frames a second) | 495 | 496 |
+| load | 0.7 s | 2.2-2.4 s (the warm-up) |
+
+The card holds the largest window's decoder buffers between requests (about 0.14 GiB more than before; the silo's
+sessions were kept already). The front door's precheck takes a first name as the server does (`builtin_voice`); not
+tried through :8000.
+
+Tried and not kept: nothing measured slower; the cfg branch's session is still made on its first use (about 0.1 s).
+
 ## Clone and voice quality
 
 Four LibriSpeech speakers (121, 4970, 1089, 2300), each cloned from one clip (`ref`, no transcript: Gepard does not take
@@ -154,7 +202,7 @@ Through the audio server (`nextsycl audio serve --dir <model dir>` in the build 
 (`voice: tara_bay_area_f`, 3.0 s of speech, 0.87 s the first request), a clone (`ref_audio`, LibriSpeech 4970, 1.40 s with
 its encoding), a streamed answer (`stream: true`, three sentences, 6.9 s of speech in 0.95 s) and an unknown voice (400, the
 presets listed); Whisper writes each one's text word for word. The server checks `voice` against the keys before the
-engine sees it, so a preset is named by its key there (the engine's own first-name match serves the command line).
+engine sees it; since round 2 it takes a unique first name too (`tara`), as the command line does.
 Not deployed, not tried through the front door (:8000).
 
 ## Not verified / left
@@ -163,6 +211,6 @@ Not deployed, not tried through the front door (:8000).
 - CFG (`cfg` > 1) and `cfg-frames` run the second branch as the runner does (cfg 2 on the B70: 308 frames a second, the
   sentence transcribed word for word) but were not compared with a reference dump.
 - Long text: the splitter is unit-tested; a multi-group request was not listened to or scored.
-- Streaming is per group of sentences, not per frame (the decoder is causal: frame-level streaming with its state carried
-  is possible, not done).
+- Streaming carries no decoder state: each piece decodes its 64-frame window again (the context frames twice); a state
+  carried between pieces would save that work (about 2.5x the decoder work of one pass on a short answer).
 - No saved-voice enrolment path beyond cloning a saved voice's recording each time (cached by its samples' hash).

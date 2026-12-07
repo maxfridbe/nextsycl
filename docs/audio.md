@@ -584,8 +584,10 @@ nextsycl audio check <reference dump dir> --model gepard [--stages ids,codes,pre
   identical; the codec encoder 4e-6 and its codes identical; the speaker rows 3e-4; the backbone and the heads' logits
   4e-4 to 5e-4 (teacher-forced; 99.9% of the heads' likeliest codes agree); the codec decoder 3e-6.
 - **Speed** (2026-12-06, half, the silo: a frame's step as one recorded graph): tg B70 550 frames a second (21.5 is real
-  time; 25.6x), B65 495 (23x); 5.4 s of speech in 0.25 s / 0.29 s warm (21.8x / 18.5x), the first request of a process
-  about 1 s (oneDNN's primitives). NS_SILO=0: 236 / 214. 1.3 GiB on the card.
+  time; 25.6x), B65 495 (23x); 5.4 s of speech in 0.25 s / 0.29 s warm (21.8x / 18.5x); the first request costs the same
+  (its oneDNN primitives - the decoder in three fixed windows, prompts in buckets - are made at load, 2.2 s on a B65).
+  A stream (`stream: true`) gives its first sound 0.05 s after the request (B65; it was the whole first group of
+  sentences, 0.9 s), then a piece every 32 frames. NS_SILO=0: 236 / 214. 1.45 GiB on the card.
 - **Quality** (4 LibriSpeech speakers, 8 clips, cloned without transcripts): likeness 0.943 (WavLM x-vector), WER 0.000;
   4 presets WER 0.008. FireRedTTS3 Base 0.953 / 0.008, Qwen3-TTS Base 0.961 / 0.008.
 - A long text is said a group of sentences (about 30 words) at a time; no text normalization (write numbers as words).
@@ -608,13 +610,17 @@ nextsycl audio check <reference dump dir> --model dots-tts [--stages tokens,spea
 - **Checked** against the package's own code (`reference/dotstts/ref.py`, float32 on the CPU, its noise recorded):
   schedule ids identical; the front end (trim, resamplers, fbank) 1e-7 to 2e-6; the x-vector 3e-6; the AudioVAE encoder
   3e-5 and decoder 1e-6; patch encoder 4e-4, LLM 5e-4; each patch (teacher-forced) 3e-4 to 3e-2; stop probabilities 3e-6.
-- **Speed** (2026-12-07, half): tg B70 26 patches a second on a 27 s paragraph (6.25 is real time; 4.2x), B65 22 (3.5x);
-  a sentence warm 1.1 s / 1.4 s; prompt (pp) 0.8 s the first time, kept for the last 4 recordings. 4.6 GiB loaded, 8.2
-  GiB at a 60 s request's peak.
+- **Speed** (2026-12-07, half, the silo: a patch as two recorded graphs): tg B70 32 patches a second on a 27 s paragraph
+  (6.25 is real time; 5.1x), B65 28 (4.5x) - before the silo 27 / 22.6; a 3.2 s sentence warm (a server, the prompt
+  cached) 0.85 s / 1.09 s; prompt (pp) 0.8 s the first time, kept for the last 4 recordings. 4.6 GiB loaded, 8.2 GiB at
+  a 60 s request's peak.
+- **Faster checkpoints** (cards `dots-tts-mf` - MeanFlow, 4 steps -, `dots-tts-mf-1step`, `dots-tts-mf-2steps` - sCM):
+  likeness 0.959 / 0.957 / 0.952, WER 0.000 each (SOAR 0.959 / 0.000 on the same clips); tg B70 61 / 93 / 79 on the
+  paragraph, the paragraph whole in 4.1 / 3.1 / 3.3 s (SOAR 6.7 s), a sentence in 0.55 / 0.43 / 0.45 s.
 - **Clone** (4 LibriSpeech speakers, 8 clips): likeness 0.960 (WavLM x-vector), WER 0.000; the recording alone 0.950 /
   0.000; Qwen3-TTS Base 0.961 / 0.008, FireRedTTS3 0.953 / 0.008.
-- Text normalization (numbers, dates) is not ported; write them as words. Only the SOAR checkpoint (not MeanFlow / sCM /
-  streaming). Details: [ports/dots-tts.md](ports/dots-tts.md).
+- Text normalization (numbers, dates) is not ported; write them as words. Not the streaming checkpoint (decode at the
+  end). Details: [ports/dots-tts.md](ports/dots-tts.md).
 
 ## Ming-3.0-tts
 

@@ -13,7 +13,7 @@
 use nextsycl_audio::Result;
 use nextsycl_core::DevBuf;
 
-use crate::ops::{fp, nul, Mat, Ops, Proj, Shards};
+use crate::ops::{fp, nul, Mat, Ops, Pos, Proj, Shards};
 use crate::pe::EPS32;
 
 pub const HID: usize = 1024;
@@ -44,6 +44,9 @@ pub struct Dit {
     input: Proj,
     t1: Proj,
     t2: Proj,
+    /// MeanFlow's duration embedder (dots.tts-mf), the time embedder's twin over the step's length
+    d1: Option<Proj>,
+    d2: Option<Proj>,
     blocks: Vec<Block>,
     fin_ada: Proj,
     fin: Proj,
@@ -51,13 +54,97 @@ pub struct Dit {
     pub latent: usize,
 }
 
+/// How a checkpoint turns the flow head's velocities into a patch (the card's sampling contract)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Solver {
+    /// flow matching: Euler steps on torchdiffeq's grid, guided against the unguided branch (SOAR, base; with guidance
+    /// 0 the unguided branch is not run: the one-step checkpoint)
+    Euler,
+    /// MeanFlow (dots.tts-mf): one branch, the step's length embedded beside its time, z += dt v
+    MeanFlow,
+    /// sCM (dots.tts-mf-2steps): TrigFlow's denoise / re-noise at tau = pi / 2 then `tau_mid`, one branch
+    Scm { tau_mid: f32 },
+}
+
+/// A solver step: Euler's z += dt (vc + cfg (vc - vu)) (one branch: z += dt vc), or z = a z + b v + d noise
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Update {
+    Euler { cfg: f32, dt: f32 },
+    Affine { a: f32, b: f32, d: f32 },
+}
+
 /// A request's modulations: per block [conditions, 6 x 1,024], the final layer's [conditions, 2 x 1,024]; condition
-/// c = 2 step + branch (0 guided, 1 unguided)
+/// c = branches x step + branch (0 guided, 1 unguided)
 pub struct Mods {
     table: Vec<DevBuf>,
     fin: DevBuf,
-    /// the solver's times (steps + 1)
-    pub t: Vec<f32>,
+    /// 2: guided and unguided; 1: one branch
+    pub branches: usize,
+    /// a step's update less the guidance (Euler: dt; the others whole)
+    sched: Vec<Update>,
+    /// the starting noise's divisor (sCM: x_tau / scale at pi / 2; 1 otherwise)
+    pub scale0: f32,
+}
+
+impl Mods {
+    /// Step `s`'s update at guidance `cfg`
+    pub fn update(&self, s: usize, cfg: f32) -> Update {
+        match self.sched[s] {
+            Update::Euler { dt, .. } => Update::Euler { cfg: if self.branches == 2 { cfg } else { 0.0 }, dt },
+            u => u,
+        }
+    }
+
+    /// Whether step `s` draws fresh noise (sCM's re-noise)
+    pub fn renoise(&self, s: usize) -> bool {
+        matches!(self.sched[s], Update::Affine { d, .. } if d != 0.0)
+    }
+}
+
+/// TrigFlow's coefficients at tau (fm_sigma 0), float32 as the reference's: cos, sin, scale = sin + cos, its derivative
+fn trig(tau: f32) -> (f32, f32, f32, f32) {
+    let (c, s) = (tau.cos(), tau.sin());
+    (c, s, s + c, c - s)
+}
+
+/// The steps of a solver: the times embedded, the lengths embedded (MeanFlow), the schedule, the starting noise's divisor
+pub fn schedule(solver: Solver, steps: usize) -> (Vec<f32>, Option<Vec<f32>>, Vec<Update>, f32) {
+    match solver {
+        Solver::Euler => {
+            let t = t_grid(steps);
+            let sched = (0..steps).map(|s| Update::Euler { cfg: 0.0, dt: t[s + 1] - t[s] }).collect();
+            (t[..steps].to_vec(), None, sched, 1.0)
+        }
+        Solver::MeanFlow => {
+            // torch.linspace(0, 1, n + 1) in float32: the first half from 0 up, the second from 1 down
+            let n = steps;
+            let step = 1.0f32 / n as f32;
+            let grid: Vec<f32> = (0..=n).map(|i| if i < n.div_ceil(2) { i as f32 * step } else { 1.0 - (n - i) as f32 * step }).collect();
+            let dur: Vec<f32> = (0..n).map(|i| grid[i + 1] - grid[i]).collect();
+            let sched = dur.iter().map(|d| Update::Euler { cfg: 0.0, dt: *d }).collect();
+            (grid[..n].to_vec(), Some(dur), sched, 1.0)
+        }
+        Solver::Scm { tau_mid } => {
+            let taus = [std::f32::consts::FRAC_PI_2, tau_mid];
+            let times: Vec<f32> = taus.iter().map(|t| { let (c, _, sc, _) = trig(*t); c / sc }).collect();
+            let mut sched = Vec::new();
+            for (i, tau) in taus.iter().enumerate() {
+                let (c, s, sc, sd) = trig(*tau);
+                // denoised = cos (scale fs) - sin (sd fs - v / scale)
+                let (a, b) = (c * sc - s * sd, s / sc);
+                match taus.get(i + 1) {
+                    None => sched.push(Update::Affine { a, b, d: 0.0 }),
+                    // re-noised at the next tau, back to flow matching's state: (cos' den + sin' noise) / scale'
+                    Some(nt) => {
+                        let (c2, s2, sc2, _) = trig(*nt);
+                        sched.push(Update::Affine { a: c2 / sc2 * a, b: c2 / sc2 * b, d: s2 / sc2 });
+                    }
+                }
+            }
+            let (_, _, sc0, _) = trig(taus[0]);
+            (times, None, sched, sc0)
+        }
+    }
 }
 
 /// Work buffers for `rows` rows a pass
@@ -69,6 +156,9 @@ pub struct Work {
     f1: DevBuf,
     tmp: DevBuf,
     xh: DevBuf,
+    /// the silo's half inputs: the attention's result, the MLP's hidden rows
+    ah: DevBuf,
+    fh: DevBuf,
     pub v: DevBuf,
 }
 
@@ -76,6 +166,7 @@ impl Work {
     pub fn new(ops: &Ops, rows: usize, latent: usize) -> Result<Work> {
         let g = &ops.gpu;
         let r = rows.max(2);
+        let silo = ops.kern.is_some();
         Ok(Work {
             x: DevBuf::f32(g, r * HID)?,
             h: DevBuf::f32(g, r * HID)?,
@@ -84,6 +175,8 @@ impl Work {
             f1: DevBuf::f32(g, r * FFN)?,
             tmp: DevBuf::f32(g, r * HID)?,
             xh: DevBuf::new(g, r * FFN * 2)?,
+            ah: DevBuf::new(g, if silo { r * HID * 2 } else { 2 })?,
+            fh: DevBuf::new(g, if silo { r * FFN * 2 } else { 2 })?,
             v: DevBuf::f32(g, r * latent)?,
         })
     }
@@ -134,10 +227,13 @@ impl Dit {
         }
         let fin = Proj::load(ops, f, &format!("{p}output_layer.linear"))?;
         let inv: Vec<f32> = (0..HD / 2).map(|i| 1.0 / 10000f32.powf((2 * i) as f32 / HD as f32)).collect();
+        let mf = f.has(&format!("{p}duration_embedder.mlp.0.weight"));
         Ok(Dit {
             input: Proj::load(ops, f, &format!("{p}input_layer"))?,
             t1: Proj::load(ops, f, &format!("{p}time_embedder.mlp.0"))?,
             t2: Proj::load(ops, f, &format!("{p}time_embedder.mlp.2"))?,
+            d1: if mf { Some(Proj::load(ops, f, &format!("{p}duration_embedder.mlp.0"))?) } else { None },
+            d2: if mf { Some(Proj::load(ops, f, &format!("{p}duration_embedder.mlp.2"))?) } else { None },
             blocks,
             fin_ada: Proj::load(ops, f, &format!("{p}output_layer.adaLN_modulation.1"))?,
             latent: fin.m.n,
@@ -150,26 +246,44 @@ impl Dit {
         self.blocks.iter().map(|b| b.ada.m.bytes() + b.qkv.bytes() + b.o.m.bytes() + b.fc1.m.bytes() + b.fc2.m.bytes()).sum()
     }
 
-    /// The modulations of `steps` Euler steps, the guided branch conditioned on `g` (the speaker's [1,024], or None:
-    /// zeros) and the unguided on zeros
-    pub fn mods(&self, ops: &Ops, steps: usize, g: Option<&[f32]>) -> Result<Mods> {
+    /// Whether the checkpoint is a MeanFlow one (a duration embedder)
+    pub fn meanflow(&self) -> bool {
+        self.d1.is_some()
+    }
+
+    /// A time embedder (t1, t2: Linear, SiLU, Linear) over the sinusoids of `t` on the card: [t.len(), 1,024] on the host
+    fn embed(&self, ops: &Ops, l1: &Proj, l2: &Proj, t: &[f32]) -> Result<Vec<f32>> {
         let gpu = &ops.gpu;
-        let t = t_grid(steps);
-        let n = 2 * steps;
-        let sins: Vec<f32> = (0..steps).flat_map(|s| sinusoid(t[s])).collect();
+        let n = t.len();
+        let sins: Vec<f32> = t.iter().flat_map(|v| sinusoid(*v)).collect();
         let sin = DevBuf::from_f32(gpu, &sins)?;
-        let xh = DevBuf::new(gpu, n * HID * 2)?;
-        let (a, temb) = (DevBuf::f32(gpu, steps * HID)?, DevBuf::f32(gpu, steps * HID)?);
-        self.t1.apply(ops, sin.fp(), steps, &xh, a.fp())?;
-        ops.silu(a.fp(), steps * HID)?;
-        self.t2.apply(ops, a.fp(), steps, &xh, temb.fp())?;
-        let tv = temb.to_f32()?;
+        let xh = DevBuf::new(gpu, n.max(8) * HID * 2)?;
+        let (a, e) = (DevBuf::f32(gpu, n * HID)?, DevBuf::f32(gpu, n * HID)?);
+        l1.apply(ops, sin.fp(), n, &xh, a.fp())?;
+        ops.silu(a.fp(), n * HID)?;
+        l2.apply(ops, a.fp(), n, &xh, e.fp())?;
+        e.to_f32()
+    }
+
+    /// The modulations of `steps` steps of `solver` in `branches` branches (2: the guided one conditioned on `g` - the
+    /// speaker's [1,024], or None: zeros - and the unguided on zeros; 1: the guided alone)
+    pub fn mods(&self, ops: &Ops, solver: Solver, steps: usize, branches: usize, g: Option<&[f32]>) -> Result<Mods> {
+        let gpu = &ops.gpu;
+        let (emb_t, dur, sched, scale0) = schedule(solver, steps);
+        let n = branches * steps;
+        let mut tv = self.embed(ops, &self.t1, &self.t2, &emb_t)?;
+        if let (Some(d), Some(l1), Some(l2)) = (&dur, &self.d1, &self.d2) {
+            for (x, y) in tv.iter_mut().zip(self.embed(ops, l1, l2, d)?) {
+                *x += y;
+            }
+        }
+        let xh = DevBuf::new(gpu, n.max(8) * HID * 2)?;
         let zero = vec![0f32; HID];
         let g = g.unwrap_or(&zero);
-        // c = t_emb + g (guided) / t_emb (unguided), then SiLU
+        // c = t_emb (+ d_emb) + g (guided) / t_emb (unguided), then SiLU
         let mut c = Vec::with_capacity(n * HID);
         for s in 0..steps {
-            for b in 0..2 {
+            for b in 0..branches {
                 for j in 0..HID {
                     let v = tv[s * HID + j] + if b == 0 { g[j] } else { 0.0 };
                     c.push(v / (1.0 + (-v).exp()));
@@ -186,7 +300,7 @@ impl Dit {
         let fin = DevBuf::f32(gpu, n * 2 * HID)?;
         self.fin_ada.apply(ops, cb.fp(), n, &xh, fin.fp())?;
         gpu.sync()?;
-        Ok(Mods { table, fin, t })
+        Ok(Mods { table, fin, branches, sched, scale0 })
     }
 
     /// Caches for `conds` conditions of `t` positions
@@ -269,12 +383,114 @@ impl Dit {
         self.run(ops, m, kv, w, 0, kv.conds, s, p0, true, false)
     }
 
-    /// One evaluation of step `step`: `x0` holds [2, 5, 1,024] (each branch's conditioning row, then the 4 noisy rows
-    /// through `coordinate_proj`), the block at positions p0 .. p0 + 5; the velocities in w.v [2, 5, 128] (rows 1..5 of
-    /// each branch are the patch's)
+    /// One evaluation of step `step`: `x0` holds [branches, 5, 1,024] (each branch's conditioning row, then the 4 noisy
+    /// rows through `coordinate_proj`), the block at positions p0 .. p0 + 5; the velocities in w.v [branches, 5, 128]
+    /// (rows 1..5 of each branch are the patch's)
     #[allow(clippy::too_many_arguments)]
     pub fn eval(&self, ops: &Ops, m: &Mods, kv: &Kv, w: &Work, x0: &DevBuf, step: usize, p0: usize) -> Result<()> {
-        self.input.apply(ops, x0.fp(), 2 * BLOCK, &w.xh, w.x.fp())?;
-        self.run(ops, m, kv, w, 2 * step, 2, BLOCK, p0, false, true)
+        let b = m.branches;
+        self.input.apply(ops, x0.fp(), b * BLOCK, &w.xh, w.x.fp())?;
+        self.run(ops, m, kv, w, b * step, b, BLOCK, p0, false, true)
+    }
+
+    /// The silo's `cache_rows` of the 5 rows at the device position `pos` for every condition: `rowsh` holds them half,
+    /// [conds, 5, 1,024] (ns_dtss_stage)
+    pub fn cache_fast(&self, ops: &Ops, m: &Mods, kv: &Kv, w: &Work, rowsh: &DevBuf, pos: *const i32) -> Result<()> {
+        let k = ops.silo()?;
+        k.linear(rowsh.ptr(), kv.conds * BLOCK, &self.input.m, self.input.bias(), w.x.ptr(), false, false)?;
+        self.run_fast(ops, m, kv, w, 0, kv.conds, BLOCK, pos, true, false)
+    }
+
+    /// The silo's `cache_rows`: `rows` [conds, s, 1,024] float32 at the device position `pos`
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_rows_fast(&self, ops: &Ops, m: &Mods, kv: &Kv, w: &Work, rows: &DevBuf, s: usize, pos: *const i32) -> Result<()> {
+        let k = ops.silo()?;
+        let n = kv.conds * s;
+        ops.to_half(rows.fp(), w.fh.ptr(), n * HID)?;
+        k.linear(w.fh.ptr(), n, &self.input.m, self.input.bias(), w.x.ptr(), false, false)?;
+        self.run_fast(ops, m, kv, w, 0, kv.conds, s, pos, true, false)
+    }
+
+    /// The silo's `eval`: `x0h` the block half [branches, 5, 1,024] (ns_dtss_block_in), at the device position `pos`
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_fast(&self, ops: &Ops, m: &Mods, kv: &Kv, w: &Work, x0h: &DevBuf, step: usize, pos: *const i32) -> Result<()> {
+        let k = ops.silo()?;
+        let b = m.branches;
+        k.linear(x0h.ptr(), b * BLOCK, &self.input.m, self.input.bias(), w.x.ptr(), false, false)?;
+        self.run_fast(ops, m, kv, w, b * step, b, BLOCK, pos, false, true)
+    }
+
+    /// `run` on the silo's kernels (positions from *pos): a block is 8 launches - the adaptive norm writing the product's
+    /// half input, q k v, q / k norm + rotary + the cache's store, the attention writing half, the output product (f32),
+    /// the gated residual + norm, fc1 with its GELU (half), fc2 (f32)
+    #[allow(clippy::too_many_arguments)]
+    fn run_fast(&self, ops: &Ops, m: &Mods, kv: &Kv, w: &Work, c0: usize, g: usize, s: usize, pos: *const i32, causal: bool, last: bool) -> Result<()> {
+        let k = ops.silo()?;
+        let n = g * s;
+        let gstride = HEADS * kv.t * HD * 2;
+        let mut pend: Option<(*const f32, *const f32, usize)> = None;
+        for (li, b) in self.blocks.iter().enumerate() {
+            let md = fp(&m.table[li], c0 * MODS);
+            k.ln_mod(w.x.fp(), pend, n, HID, s, md, MODS, LN_EPS, &w.xh)?;
+            k.linear(w.xh.ptr(), n, &b.qkv, nul(), w.qkv.ptr(), false, false)?;
+            let (kc, vc) = (kv.k[li].view(c0 * gstride, g * gstride)?, kv.v[li].view(c0 * gstride, g * gstride)?);
+            let attend = last || li + 1 < self.blocks.len();
+            ops.rope_attend(w.qkv.fp(), 3 * HID, g, s, HEADS, HEADS, HD, Some((&b.q_norm, &b.k_norm)), EPS32, &self.rope, Pos::Dev(pos), &kc, &vc, kv.t, causal, attend,
+                            w.att.fp(), Some(&w.ah))?;
+            if !attend {
+                // the cached rows need only the last block's keys and values
+                return Ok(());
+            }
+            k.linear(w.ah.ptr(), n, &b.o.m, b.o.bias(), w.tmp.ptr(), false, false)?;
+            k.ln_mod(w.x.fp(), Some((w.tmp.fp(), fp(&m.table[li], c0 * MODS + 2 * HID), MODS)), n, HID, s, fp(&m.table[li], c0 * MODS + 3 * HID), MODS, LN_EPS, &w.xh)?;
+            k.linear(w.xh.ptr(), n, &b.fc1.m, b.fc1.bias(), w.fh.ptr(), true, true)?;
+            k.linear(w.fh.ptr(), n, &b.fc2.m, b.fc2.bias(), w.tmp.ptr(), false, false)?;
+            pend = Some((w.tmp.fp(), fp(&m.table[li], c0 * MODS + 5 * HID), MODS));
+        }
+        k.ln_mod(w.x.fp(), pend, n, HID, s, fp(&m.fin, c0 * 2 * HID), 2 * HID, 1e-5, &w.xh)?;
+        k.linear(w.xh.ptr(), n, &self.fin.m, self.fin.bias(), w.v.ptr(), false, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn euler_steps_on_torchdiffeqs_grid() {
+        let (t, dur, sched, s0) = schedule(Solver::Euler, 10);
+        assert_eq!(t.len(), 10);
+        assert!(dur.is_none() && s0 == 1.0);
+        assert_eq!(t[3], 3.0 * (0.1f64 as f32));
+        let total: f32 = sched.iter().map(|u| if let Update::Euler { dt, .. } = u { *dt } else { 0.0 }).sum();
+        assert!((total - 1.0).abs() < 1e-6, "{total}");
+    }
+
+    #[test]
+    fn meanflow_steps_are_torch_linspace() {
+        let (t, dur, sched, _) = schedule(Solver::MeanFlow, 4);
+        assert_eq!(t, vec![0.0, 0.25, 0.5, 0.75]);
+        assert_eq!(dur, Some(vec![0.25; 4]));
+        assert_eq!(sched[0], Update::Euler { cfg: 0.0, dt: 0.25 });
+        // three steps: torch's halves (0, 1/3 from below; 2/3, 1 from above)
+        let (t3, d3, _, _) = schedule(Solver::MeanFlow, 3);
+        assert_eq!(t3[2], 1.0 - 1.0f32 / 3.0);
+        assert!((d3.unwrap().iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scm_denoises_then_renoises_as_trigflow() {
+        let (t, _, sched, s0) = schedule(Solver::Scm { tau_mid: 1.3 }, 2);
+        // tau = pi / 2 is flow matching's time 0 (cos is float32's -4.4e-8 there) and its state the noise itself
+        assert!(t[0].abs() < 1e-7 && (s0 - 1.0).abs() < 1e-6);
+        assert!((t[1] - 1.3f32.cos() / (1.3f32.sin() + 1.3f32.cos())).abs() < 1e-7);
+        // at pi / 2 the denoised patch is fs + v (one Euler step from 0 to 1), then re-noised at 1.3
+        let (c2, s2) = (1.3f32.cos(), 1.3f32.sin());
+        let Update::Affine { a, b, d } = sched[0] else { panic!("{:?}", sched[0]) };
+        assert!((a - c2 / (s2 + c2)).abs() < 1e-6 && (b - c2 / (s2 + c2)).abs() < 1e-6 && (d - s2 / (s2 + c2)).abs() < 1e-6, "{a} {b} {d}");
+        // the last: denoised = cos (scale fs) - sin (sd fs - v / scale), no noise
+        let Update::Affine { a, b, d } = sched[1] else { panic!() };
+        let (sc, sd) = (s2 + c2, c2 - s2);
+        assert!((a - (c2 * sc - s2 * sd)).abs() < 1e-6 && (b - s2 / sc).abs() < 1e-6 && d == 0.0);
     }
 }

@@ -37,9 +37,9 @@ use nextsycl_core::{DevBuf, Gpu};
 use nextsycl_speakerenc::{Campp, Tensor};
 use nextsycl_tok::Tokenizer;
 
-use crate::dit::{Dit, Kv, Mods, Work, BLOCK, HID};
+use crate::dit::{Dit, Kv, Mods, Solver, Work, BLOCK, HID};
 use crate::lm::{Cache, Lm};
-use crate::ops::{bytes, fp, Ops, Proj, Shards};
+use crate::ops::{bytes, fp, Ops, Pos, Proj, Shards};
 use crate::pe::{PatchEnc, PeState};
 use crate::vae::{Vae, HOP, SAMPLE_RATE};
 
@@ -60,6 +60,11 @@ const XVEC_SECONDS: usize = 10;
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "eos", env: "NS_DTS_EOS", value: "0.8", help: "the stop head's threshold: the patch after a row whose stop probability passes it is the last", at: At::Request },
     EngineOption { name: "speaker-scale", env: "NS_DTS_SPEAKER_SCALE", value: "1.5", help: "the speaker vector's weight in the flow head's condition", at: At::Request },
+    EngineOption { name: "solver", env: "NS_DTS_SOLVER", value: "euler|scm",
+                   help: "the checkpoint's sampler: euler (flow matching: SOAR, base, the one-step checkpoint) or scm (the two-step sCM checkpoint, dots.tts-mf-2steps); a MeanFlow checkpoint (dots.tts-mf) is told by its duration embedder", at: At::Load },
+    EngineOption { name: "tau-mid", env: "NS_DTS_TAU_MID", value: "1.3", help: "sCM's second noise level (its checkpoint's config.json sampling.tau_mid)", at: At::Load },
+    EngineOption { name: "fast", env: "NS_DTS_FAST", value: "0|1", help: "1 (default): a patch on the silo's kernels as two recorded graphs; 0: the shared kernels a launch at a time", at: At::Load },
+    EngineOption { name: "graph", env: "NS_DTS_GRAPH", value: "0|1", help: "1 (default): the silo's patch recorded as graphs; 0: its kernels launched one at a time", at: At::Load },
 ];
 
 pub fn kind() -> AudioKind {
@@ -148,6 +153,10 @@ pub struct DotsTts {
     loaded: Instant,
     load_s: f64,
     mods: Mutex<Option<ModsKey>>,
+    /// the checkpoint's sampler
+    pub solver: Solver,
+    /// the silo's patch recorded as graphs (NS_DTS_GRAPH)
+    graph: bool,
     prompts: Mutex<Vec<(u64, Arc<Prompt>)>>,
 }
 
@@ -202,7 +211,7 @@ fn campp_tensors(path: &Path) -> Result<HashMap<String, Tensor>> {
 }
 
 impl DotsTts {
-    pub fn load(files: &ModelFiles, gpu: &Arc<Gpu>, _o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<DotsTts> {
+    pub fn load(files: &ModelFiles, gpu: &Arc<Gpu>, o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<DotsTts> {
         let t0 = Instant::now();
         nextsycl_core::use_kind("audio");
         let (mp, vp, sp, stp, tp) = (role(files, "model")?, role(files, "vocoder")?, role(files, "speaker")?, role(files, "stats")?, role(files, "tokenizer")?);
@@ -214,7 +223,10 @@ impl DotsTts {
         if need > free {
             return Err(Error(format!("{ARCH} needs about {:.1} GiB on {}; {:.1} GiB are free", need as f64 / (1u64 << 30) as f64, gpu.name, free as f64 / (1u64 << 30) as f64)));
         }
-        let ops = Ops::new(gpu)?;
+        let ops = Ops::new(gpu, !o.setting("NS_DTS_FAST").is_some_and(|v| v == "0"))?;
+        if ops.kern.is_some() {
+            log(format!("{ARCH}: the silo's patch ({})", if o.setting("NS_DTS_GRAPH").is_some_and(|v| v == "0") { "unrecorded" } else { "two recorded graphs" }));
+        }
         let tok = Tokenizer::from_hf_json(&tp).map_err(Error)?;
         let gen_start = tok.id("<|audio_gen_start|>").ok_or_else(|| Error(format!("{}: no <|audio_gen_start|> (not dots.tts's tokenizer)", tp.display())))?;
         let weights = Shards::open(&[&mp])?;
@@ -223,6 +235,21 @@ impl DotsTts {
         let pe = PatchEnc::load(&ops, &weights)?;
         let dit = Dit::load(&ops, &weights)?;
         log(format!("{ARCH}: patch encoder {:.2} GiB, flow head {:.2} GiB (half)", pe.bytes() as f64 / (1u64 << 30) as f64, dit.bytes() as f64 / (1u64 << 30) as f64));
+        let solver = match (dit.meanflow(), o.setting("NS_DTS_SOLVER").as_deref().map(str::trim)) {
+            (true, _) => Solver::MeanFlow,
+            (false, Some("scm")) => {
+                let tau_mid = o.setting("NS_DTS_TAU_MID").map(|v| v.trim().parse::<f32>().map_err(|_| Error(format!("NS_DTS_TAU_MID: {v}?")))).transpose()?.unwrap_or(1.3);
+                if !(tau_mid > 0.0 && tau_mid < std::f32::consts::FRAC_PI_2) {
+                    return Err(Error(format!("NS_DTS_TAU_MID {tau_mid}: strictly between 0 and pi / 2")));
+                }
+                Solver::Scm { tau_mid }
+            }
+            (false, None | Some("") | Some("euler")) => Solver::Euler,
+            (false, Some(s)) => return Err(Error(format!("NS_DTS_SOLVER {s}: euler or scm"))),
+        };
+        if solver != Solver::Euler {
+            log(format!("{ARCH}: sampler {solver:?}"));
+        }
         let vae = Vae::load(&ops, &Shards::open(&[&vp])?)?;
         let mut speaker = Campp::from_state_dict(&campp_tensors(&sp)?)?;
         // the reference calls CAM++ with lengths: its masked pooling floors the variance at 0.01
@@ -256,6 +283,8 @@ impl DotsTts {
             loaded: Instant::now(),
             load_s: 0.0,
             mods: Mutex::new(None),
+            solver,
+            graph: !o.setting("NS_DTS_GRAPH").is_some_and(|v| v == "0"),
             prompts: Mutex::new(Vec::new()),
         };
         gpu.sync()?;
@@ -325,18 +354,23 @@ impl DotsTts {
         Ok(p)
     }
 
-    /// The modulations of `steps` steps for the speaker condition `g`, kept while they stay the same
-    fn mods_for(&self, steps: usize, g: Option<&[f32]>) -> Result<Arc<Mods>> {
+    /// The modulations of `steps` steps in `branches` branches for the speaker condition `g`, kept while they stay the same
+    fn mods_for(&self, steps: usize, branches: usize, g: Option<&[f32]>) -> Result<Arc<Mods>> {
         let key = g.map(|v| v.to_vec()).unwrap_or_default();
         let mut m = self.mods.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((s, k, md)) = m.as_ref() {
-            if *s == steps && *k == key {
+            if *s == steps && md.branches == branches && *k == key {
                 return Ok(md.clone());
             }
         }
-        let md = Arc::new(self.dit.mods(&self.ops, steps, g)?);
+        let md = Arc::new(self.dit.mods(&self.ops, self.solver, steps, branches, g)?);
         *m = Some((steps, key, md.clone()));
         Ok(md)
+    }
+
+    /// The flow head's branches at guidance `cfg`: the unguided one only for flow matching with guidance
+    pub fn branches(&self, cfg: f32) -> usize {
+        if self.solver == Solver::Euler && cfg != 0.0 { 2 } else { 1 }
     }
 
     fn normalize(&self, x: &[f32]) -> Vec<f32> {
@@ -366,6 +400,7 @@ impl DotsTts {
                             noise: &mut dyn FnMut(usize) -> Vec<f32>, teacher: Option<&[Vec<f32>]>, mut trace: Option<&mut Trace>, t0: Instant,
                             progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Vec<Vec<f32>>> {
         let ops = &self.ops;
+        let t_in = Instant::now();
         let gpu = &ops.gpu;
         let p = lat.len() / (PATCH * LATENT);
         let max = max.min(SPANS - p).max(1);
@@ -388,6 +423,11 @@ impl DotsTts {
             }
         }
         self.lm.pass(ops, &lc, l0, 0)?;
+        let pprof = std::env::var("NS_DTS_PROFILE").is_ok_and(|v| v == "1" || v == "2");
+        if pprof {
+            gpu.sync()?;
+            eprintln!("{ARCH} profile: the prompt through the patch encoder and the LLM ({l0} rows) {:.1} ms", t_in.elapsed().as_secs_f64() * 1e3);
+        }
         if let Some(t) = trace.as_deref_mut() {
             t.prefill = Some(lc.out.to_f32()?[..l0 * self.lm.hidden].to_vec());
         }
@@ -420,8 +460,9 @@ impl DotsTts {
         if let Some(t) = trace.as_deref_mut() {
             t.fm0 = Some((fm_c.to_f32()?[..len * HID].to_vec(), fm_u.to_f32()?[..len * HID].to_vec()));
         }
-        let mods = self.mods_for(steps, g)?;
-        let conds = 2 * steps;
+        let branches = self.branches(cfg);
+        let mods = self.mods_for(steps, branches, g)?;
+        let conds = branches * steps;
         // the flow head's caches grow with the prompt and the length asked for: refuse what would crowd the card
         let need = self.dit.kv_bytes(conds, cap) as u64;
         let free = gpu.free_or_guess()?;
@@ -433,23 +474,169 @@ impl DotsTts {
         const CHUNK: usize = 40;
         let w = Work::new(ops, conds * CHUNK.max(BLOCK), self.dit.latent)?;
         let rows = DevBuf::f32(gpu, conds * CHUNK.max(BLOCK) * HID)?;
-        // every row before the conditioning one, cached for every condition
+        // every row before the conditioning one, cached for every condition (the silo's kernels: their position from device
+        // memory)
+        let ppos = DevBuf::new(gpu, 4)?;
         let cache = |from: usize, n: usize| -> Result<()> {
             let mut a = from;
             while a < from + n {
                 let s = (from + n - a).min(CHUNK);
                 for c in 0..conds {
-                    let src = if c % 2 == 0 { &fm_c } else { &fm_u };
+                    let src = if branches == 1 || c % 2 == 0 { &fm_c } else { &fm_u };
                     rows.copy_within(c * s * HID * 4, src, a * HID * 4, s * HID * 4)?;
                 }
-                self.dit.cache_rows(ops, &mods, &kv, &w, &rows, s, a)?;
+                if ops.kern.is_some() {
+                    ppos.write(0, &(a as i32).to_le_bytes())?;
+                    self.dit.cache_rows_fast(ops, &mods, &kv, &w, &rows, s, ppos.ptr() as *const i32)?;
+                } else {
+                    self.dit.cache_rows(ops, &mods, &kv, &w, &rows, s, a)?;
+                }
                 a += s;
             }
             Ok(())
         };
+        let tc = Instant::now();
         cache(0, len - 1)?;
+        if pprof {
+            gpu.sync()?;
+            eprintln!("{ARCH} profile: the prompt's {} flow rows cached for {conds} conditions {:.1} ms (caches for {cap} positions)", len - 1, tc.elapsed().as_secs_f64() * 1e3);
+        }
         progress(Step { phase: "prompt", at: 1, of: 1, seconds: t0.elapsed().as_secs_f64() })?;
-        let x0 = DevBuf::f32(gpu, 2 * BLOCK * HID)?;
+        let lv = self.dit.latent;
+        let renoise = (0..steps).any(|s| mods.renoise(s));
+        if let Some(k) = ops.kern.as_ref() {
+            // the silo's path: a patch is two recorded graphs (the flow; the patch fed back through the flow head's cache,
+            // the patch encoder, the LLM and the stop head), the three positions in device memory
+            let graph = self.graph;
+            let pos = DevBuf::new(gpu, 16)?;
+            let p3 = [(len - 1) as i32, pes.pos as i32, l0 as i32, 0];
+            pos.write(0, &p3.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            let pp = |i: usize| (pos.ptr() as *const i32).wrapping_add(i);
+            let cond_c = DevBuf::f32(gpu, HID)?;
+            cond_c.copy_within(0, &fm_c, (len - 1) * HID * 4, HID * 4)?;
+            let z = DevBuf::f32(gpu, PATCH * LATENT)?;
+            let n2 = DevBuf::f32(gpu, PATCH * LATENT)?;
+            let zh = DevBuf::new(gpu, PATCH * LATENT * 2)?;
+            let zp = DevBuf::f32(gpu, PATCH * HID)?;
+            let x0h = DevBuf::new(gpu, branches * BLOCK * HID * 2)?;
+            let lat4 = DevBuf::f32(gpu, PATCH * HID)?;
+            let rowsh = DevBuf::new(gpu, conds * BLOCK * HID * 2)?;
+            // the patch encoder's window: the latent before the patch (the prompt's last, raw), then the patch's 4
+            let win = DevBuf::f32(gpu, 5 * LATENT)?;
+            win.fill(0)?;
+            if p > 0 {
+                win.write(4 * LATENT * 4, &bytes(&lat[(4 * p - 1) * LATENT..4 * p * LATENT]))?;
+            }
+            let (mean, std) = (DevBuf::from_f32(gpu, &self.mean)?, DevBuf::from_f32(gpu, &self.std)?);
+            let eh = DevBuf::f32(gpu, self.lm.hidden)?;
+            let e2 = DevBuf::f32(gpu, 2)?;
+            let vu = if branches == 2 { fp(&w.v, (BLOCK + 1) * lv) as *const f32 } else { std::ptr::null() };
+            let n = PATCH * LATENT;
+            let flow = || -> Result<()> {
+                ops.to_half(z.fp(), zh.ptr(), n)?;
+                for s in 0..steps {
+                    k.linear(zh.ptr(), PATCH, &self.coord_proj.m, self.coord_proj.bias(), zp.ptr(), false, false)?;
+                    k.block_in(cond_c.fp(), hp0.fp(), zp.fp(), branches, BLOCK, HID, &x0h)?;
+                    self.dit.eval_fast(ops, &mods, &kv, &w, &x0h, s, pp(0))?;
+                    k.update(z.fp(), fp(&w.v, lv), vu, n, &mods.update(s, cfg), n2.fp(), &zh)?;
+                }
+                Ok(())
+            };
+            let adv = || -> Result<()> {
+                // the patch fed back (a check's written over the made one): its latent rows and the conditioning row cached
+                // for every condition, its raw latents through the patch encoder into the LLM, the next conditioning row,
+                // the stop head
+                ops.to_half(z.fp(), zh.ptr(), n)?;
+                k.linear(zh.ptr(), PATCH, &self.latent_proj.m, self.latent_proj.bias(), lat4.ptr(), false, false)?;
+                k.stage(cond_c.fp(), hp0.fp(), lat4.fp(), conds, branches, BLOCK, HID, &rowsh)?;
+                self.dit.cache_fast(ops, &mods, &kv, &w, &rowsh, pp(0))?;
+                k.pe_in(win.fp(), z.fp(), &mean, &std, LATENT)?;
+                self.pe.push_win(ops, &pes, &win, pp(1), lc.x.fp())?;
+                self.lm.pass_at(ops, &lc, 1, Pos::Dev(pp(2)))?;
+                self.hidden_proj.apply(ops, lc.out.fp(), 1, &xh, cond_c.fp())?;
+                self.eos1.apply(ops, lc.out.fp(), 1, &xh, eh.fp())?;
+                ops.silu(eh.fp(), self.lm.hidden)?;
+                self.eos2.apply(ops, eh.fp(), 1, &xh, e2.fp())?;
+                k.pos_add(&pos, [BLOCK as i32, 2, 1])
+            };
+            let prof = std::env::var("NS_DTS_PROFILE").is_ok_and(|v| v == "1" || v == "2");
+            let (mut tf, mut ta, mut trec) = (0f64, 0f64, 0f64);
+            let (mut g1, mut g2): (*mut std::ffi::c_void, *mut std::ffi::c_void) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let mut use_graph = graph;
+            let mut out: Vec<Vec<f32>> = Vec::new();
+            let run = (|| -> Result<()> {
+                for i in 0..max {
+                    if teacher.is_some_and(|t| i >= t.len()) {
+                        break;
+                    }
+                    let mut last = false;
+                    if !(i == 0 && p > 0) {
+                        if i == 0 {
+                            self.eos1.apply(ops, fp(&lc.out, (l0 - 1) * self.lm.hidden), 1, &xh, eh.fp())?;
+                            ops.silu(eh.fp(), self.lm.hidden)?;
+                            self.eos2.apply(ops, eh.fp(), 1, &xh, e2.fp())?;
+                        }
+                        let l = e2.to_f32()?;
+                        let pr = 1.0 / (1.0 + (l[0] - l[1]).exp());
+                        if let Some(t) = trace.as_deref_mut() {
+                            t.eos.push(pr);
+                        }
+                        last = pr > eos;
+                    }
+                    let nz: Vec<f32> = noise(i).iter().map(|v| v / mods.scale0).collect();
+                    z.write(0, &bytes(&nz))?;
+                    if renoise {
+                        n2.write(0, &bytes(&noise(i)))?;
+                    }
+                    // recorded once both parts have run unrecorded (oneDNN's primitives made)
+                    if use_graph && i == 1 && g1.is_null() {
+                        let r0 = Instant::now();
+                        match k.record(&mut || flow()).and_then(|a| k.record(&mut || adv()).map(|b| (a, b)).inspect_err(|_| k.free(a))) {
+                            Ok((a, b)) => (g1, g2) = (a, b),
+                            Err(e) => {
+                                eprintln!("{ARCH}: the patch's graphs did not record ({}); running them unrecorded", e.0);
+                                use_graph = false;
+                            }
+                        }
+                        trec += r0.elapsed().as_secs_f64();
+                    }
+                    let mark = Instant::now();
+                    if g1.is_null() { flow()? } else { k.launch(g1)? }
+                    let made = z.to_f32()?;
+                    tf += mark.elapsed().as_secs_f64();
+                    out.push(made);
+                    progress(Step { phase: "tokens", at: (i + 1) as u32, of: max as u32, seconds: t0.elapsed().as_secs_f64() })?;
+                    if last || i + 1 == max {
+                        break;
+                    }
+                    if let Some(t) = teacher {
+                        z.write(0, &bytes(&t[i]))?;
+                    }
+                    let mark = Instant::now();
+                    if g2.is_null() { adv()? } else { k.launch(g2)? }
+                    if prof {
+                        gpu.sync()?;
+                    }
+                    ta += mark.elapsed().as_secs_f64();
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.rows.push(lc.out.to_f32()?[..self.lm.hidden].to_vec());
+                    }
+                }
+                Ok(())
+            })();
+            let _ = gpu.sync();
+            k.free(g1);
+            k.free(g2);
+            run?;
+            if prof {
+                let n = out.len().max(1) as f64 * 1e-3;
+                eprintln!("{ARCH} profile (silo, graphs {}), ms a patch: flow {:.2}, the patch fed back (cache, patch encoder, LLM, stop) {:.2}; recording {:.0} ms ({} patches)",
+                          use_graph, tf / n, ta / n, trec * 1e3, out.len());
+            }
+            return Ok(out);
+        }
+        let x0 = DevBuf::f32(gpu, branches * BLOCK * HID)?;
+        let n2 = DevBuf::f32(gpu, PATCH * LATENT)?;
         let z = DevBuf::f32(gpu, PATCH * LATENT)?;
         let zp = DevBuf::f32(gpu, PATCH * HID)?;
         let zh = DevBuf::new(gpu, 8 * HID * 2)?;
@@ -491,15 +678,34 @@ impl DotsTts {
             }
             // the block: each branch's conditioning row, then the noisy patch's rows
             x0.copy_within(0, &fm_c, (len - 1) * HID * 4, HID * 4)?;
-            x0.copy_within(BLOCK * HID * 4, &fm_u, (len - 1) * HID * 4, HID * 4)?;
-            z.write(0, &bytes(&noise(i)))?;
+            if branches == 2 {
+                x0.copy_within(BLOCK * HID * 4, &fm_u, (len - 1) * HID * 4, HID * 4)?;
+            }
+            let nz: Vec<f32> = noise(i).iter().map(|v| v / mods.scale0).collect();
+            z.write(0, &bytes(&nz))?;
+            if renoise {
+                n2.write(0, &bytes(&noise(i)))?;
+            }
+            let n = PATCH * LATENT;
             for s in 0..steps {
                 self.coord_proj.apply(ops, z.fp(), PATCH, &zh, zp.fp())?;
                 x0.copy_within(HID * 4, &zp, 0, PATCH * HID * 4)?;
-                x0.copy_within((BLOCK + 1) * HID * 4, &zp, 0, PATCH * HID * 4)?;
+                if branches == 2 {
+                    x0.copy_within((BLOCK + 1) * HID * 4, &zp, 0, PATCH * HID * 4)?;
+                }
                 self.dit.eval(ops, &mods, &kv, &w, &x0, s, len - 1)?;
-                let lv = self.dit.latent;
-                ops.euler(z.fp(), fp(&w.v, lv), fp(&w.v, (BLOCK + 1) * lv), PATCH * LATENT, cfg, mods.t[s + 1] - mods.t[s])?;
+                let vc = fp(&w.v, lv);
+                match mods.update(s, cfg) {
+                    dit::Update::Euler { cfg, dt } if branches == 2 => ops.euler(z.fp(), vc, fp(&w.v, (BLOCK + 1) * lv), n, cfg, dt)?,
+                    dit::Update::Euler { dt, .. } => ops.euler(z.fp(), vc, vc, n, 0.0, dt)?,
+                    dit::Update::Affine { a, b, d } => {
+                        ops.axpy(z.fp(), z.fp(), n, a - 1.0)?;
+                        ops.axpy(z.fp(), vc, n, b)?;
+                        if d != 0.0 {
+                            ops.axpy(z.fp(), n2.fp(), n, d)?;
+                        }
+                    }
+                }
             }
             lap(0, &mut tm)?;
             let made = z.to_f32()?;
@@ -558,7 +764,14 @@ impl AudioEngine for DotsTts {
         ARCH
     }
     fn defaults(&self) -> Defaults {
-        Defaults { seconds: 60.0, max_seconds: SPANS as f32 / PPS, steps: 10, cfg: 1.2, rate: SAMPLE_RATE }
+        // the checkpoints' own: SOAR 10 steps guided 1.2, MeanFlow 4 (guidance fused into the student), sCM 2 (the one-step
+        // checkpoint is flow matching at 1 step, guidance 0: its card says so)
+        let (steps, cfg) = match self.solver {
+            Solver::Euler => (10, 1.2),
+            Solver::MeanFlow => (4, 0.0),
+            Solver::Scm { .. } => (2, 0.0),
+        };
+        Defaults { seconds: 60.0, max_seconds: SPANS as f32 / PPS, steps, cfg, rate: SAMPLE_RATE }
     }
     fn speech(&self) -> Option<Speech> {
         Some(Speech { voices: Vec::new(), languages: text::LANGUAGES.iter().map(|(n, _)| n.to_string()).collect(), instructions: false, design: false, clone: true,
@@ -602,6 +815,9 @@ impl AudioEngine for DotsTts {
         };
         let ids = self.ids(transcript, &req.prompt, code.as_deref());
         let steps = req.steps.unwrap_or(d.steps).clamp(1, 64) as usize;
+        if matches!(self.solver, Solver::Scm { .. }) && steps != 2 {
+            return Err(Error(format!("steps {steps}: this sCM checkpoint samples in 2 steps exactly")));
+        }
         let cfg = req.cfg.unwrap_or(d.cfg);
         let seconds = req.seconds.unwrap_or(d.seconds);
         let max = ((seconds * PPS).ceil() as usize).max(2) + usize::from(!lat.is_empty());

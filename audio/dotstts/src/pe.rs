@@ -14,7 +14,7 @@
 use nextsycl_audio::{Error, Result};
 use nextsycl_core::DevBuf;
 
-use crate::ops::{fp, nul, Mat, Ops, Proj, Shards};
+use crate::ops::{fp, nul, Mat, Ops, Pos, Proj, Shards};
 
 pub const HID: usize = 1024;
 const HEADS: usize = 16;
@@ -156,16 +156,29 @@ impl PatchEnc {
         let c = self.latent;
         // the latents after the zero row
         s.lat.copy_within((1 + s.lat_n) * c * 4, src, src_at * 4, n * c * 4)?;
-        let w = &s.w;
         // pairs (x(2j - 1), x(2j)) start at buffer row 2j: row j of a [*, 2c] view from the first new pair
-        self.ds.apply(ops, fp(&s.lat, s.lat_n * c), rows, &w.xh, w.tmp.fp())?;
+        self.encode(ops, s, fp(&s.lat, s.lat_n * c), rows, Pos::Host(s.pos), out)?;
+        s.lat_n += n;
+        s.pos += rows;
+        Ok(())
+    }
+
+    /// One patch from the silo's window [5, 128] (the latent before the patch, then its 4: pe_in) at the device position
+    /// `pos` (the caller advances it and keeps it inside the cache): its LLM row into out [1,536]
+    pub fn push_win(&self, ops: &Ops, s: &PeState, win: &DevBuf, pos: *const i32, out: *mut f32) -> Result<()> {
+        self.encode(ops, s, win.fp(), 2, Pos::Dev(pos), out)
+    }
+
+    /// The pairs at `pairs` ([rows, 2 x 128]) through the encoder at `pos`: their rows / 2 LLM rows into out
+    fn encode(&self, ops: &Ops, s: &PeState, pairs: *const f32, rows: usize, pos: Pos, out: *mut f32) -> Result<()> {
+        let w = &s.w;
+        self.ds.apply(ops, pairs, rows, &w.xh, w.tmp.fp())?;
         self.in_proj.apply(ops, w.tmp.fp(), rows, &w.xh, w.x.fp())?;
-        let p0 = s.pos;
         for (li, l) in self.layers.iter().enumerate() {
             ops.rms(w.x.fp(), rows, HID, &l.n1, EPS32, w.hb.fp())?;
             l.qkv.apply(ops, w.hb.fp(), rows, &w.xh, nul(), w.qkv.fp())?;
-            ops.kv_store(fp(&w.qkv, HID), fp(&w.qkv, 2 * HID), 3 * HID, 1, rows, HEADS, HD, s.t, p0, &s.k[li], &s.v[li])?;
-            ops.attn(w.qkv.fp(), 3 * HID, &s.k[li], &s.v[li], 1, rows, HEADS, HEADS, HD, s.t, p0, true, w.att.fp())?;
+            // no positions: the rotary step of a zero-frequency table is none (only the cache's store and the attention)
+            ops.store_attend(w.qkv.fp(), 3 * HID, rows, HEADS, HD, pos, &s.k[li], &s.v[li], s.t, w.att.fp())?;
             l.o.apply(ops, w.att.fp(), rows, &w.xh, w.tmp.fp())?;
             ops.add(w.x.fp(), w.tmp.fp(), rows * HID)?;
             ops.rms(w.x.fp(), rows, HID, &l.n2, EPS32, w.hb.fp())?;
@@ -175,9 +188,6 @@ impl PatchEnc {
             ops.add(w.x.fp(), w.tmp.fp(), rows * HID)?;
         }
         // two rows side by side: [rows / 2, 2,048]
-        self.out.apply(ops, w.x.fp(), rows / 2, &w.xh, out)?;
-        s.lat_n += n;
-        s.pos += rows;
-        Ok(())
+        self.out.apply(ops, w.x.fp(), rows / 2, &w.xh, out)
     }
 }

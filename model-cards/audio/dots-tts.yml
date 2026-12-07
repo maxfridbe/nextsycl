@@ -9,11 +9,11 @@ license: apache-2.0
 commercial: true
 license_note: 'dots.tts (studio-dots-ai, Apache-2.0: the weights, the code and the CAM++ speaker encoder it carries); it clones voices: clone only your own or one you have permission to use.'
 title: dots.tts SOAR (speech in a voice cloned from a recording, with its transcript or without; 48 kHz)
-summary: 'studio-dots-ai''s dots.tts (SOAR checkpoint) speaks at 48 kHz in a voice cloned from a short recording: with the recording''s transcript it continues the recording (closest likeness), without it the recording''s speaker vector carries the voice. Checked against the reference to float32 round-off; about 4x real time on a B70 (3.5x on a B65) in about 8 GiB.'
+summary: 'studio-dots-ai''s dots.tts (SOAR checkpoint) speaks at 48 kHz in a voice cloned from a short recording: with the recording''s transcript it continues the recording (closest likeness), without it the recording''s speaker vector carries the voice. Checked against the reference to float32 round-off; about 5x real time on a B70 (4.5x on a B65) in about 8 GiB; the dots-tts-mf / -mf-1step / -mf-2steps cards are 2-3x faster.'
 about: 'dots.tts SOAR: a 2B fully continuous autoregressive model - Qwen2.5-1.5B over the text and the recording''s patches, a 24-layer patch encoder feeding each made patch (4 AudioVAE latents, 0.16 s) back, an 18-block flow-matching head with a KV cache (10 Euler steps, guidance 1.2) and a CAM++ speaker vector, an EOS head; a BigVGAN-style AudioVAE at 48 kHz. No built-in voices, no instructions: the voice and its manner come from the recording.'
 gpus: '0,1'
 vram_gib: 8.5                   # its memory on the card when it runs: 4.6 GiB loaded, 8.2 GiB at the peak of a request sized for 60 s (measured on a B65 and a B70)
-# Speed (docs/ports/dots-tts.md): tg B70 26 patches/s on a 27 s paragraph (6.25 = real time; 4.2x), B65 22 (3.5x); a sentence warm in 1.1 s / 1.4 s.
+# Speed (docs/ports/dots-tts.md, the silo): tg B70 32 patches/s on a 27 s paragraph (6.25 = real time; 5.1x), B65 28 (4.5x); a 3.2 s sentence warm in 0.85 s / 1.09 s.
 speech:
 - clone
 - transcript                    # the recording's transcript, when sent, is the start of the prompt (continuation)
