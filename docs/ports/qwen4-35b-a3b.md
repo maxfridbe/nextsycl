@@ -526,3 +526,84 @@ the same short-prompt ids. B65 (`r5d.sh`, against production main's dist on the 
   reads: tiles of 128 rows with 4,096-row chunks (the decoding amortized over twice the rows; needs a register plan for 16
   accumulators a sub-group), or decoding into local memory once per expert for all its tiles.
 - 8 rows a block: +7% pp, an option until the user decides (it flips the long check's near tie, as 4 rows did).
+
+## Round 6: MTP from the first token, chained drafts, a part-vocabulary drafter head (2026-12-06)
+
+Build copy `/var/mnt/4TBSSD/nscopy-q4moe`, work dir `q4moe-work` (`r6test.sh` greedy ids per switch set - the long prompt,
+32 generated, and the short one, 200 generated with the ignored-EOS tail, both against `NS_Q4_MTP=0`; `r6speed.sh` the
+1M-session rows with every variant's generated ids compared against the first's; `chk6.sh` `llm check`). All of it in the
+engine and the silo (`attn.cpp`, `gdec.cpp`), each behind its switch.
+
+| change | file | switch | what | numerics |
+|---|---|---|---|---|
+| drafts from the first token | `attn.cpp` (split decode attention), engine `drafting` | `NS_Q4_MTP_FROM` (default 0; 2048 = round 5) | below the indexer's first 512 pools a verify pass's last row has one more complete pool than its first, so the pass's top-k size K was the last row's and the first row read its selection with the tail shifted by 4 items: the parts of 64 then split the cells differently from a one-row pass (another merge order). The split kernel now takes each row's own size, `Kr = min(K, (p0 + t + 1) / 4)`: under 512 pools a row's selection is all its pools in ascending order (the score kernel gives the rest -inf, the top-k lists them last), so its first Kr ids are the one-row pass's and the items, parts and sums are the same. Drafting starts at position 3 (row 0 needs a complete pool: with none a one-row pass runs the plain kernel); below 2,048 tokens the draft / verify passes run eager (their top-k size still grows, a recorded graph holds it fixed) | **bit for bit** a one-row pass at every position (a one-row pass has Kr = K, unchanged; few-row prompt passes in a short context now read what one-row passes read) |
+| a few-row pass writes every row's indexer key | engine `qsa_layer` | - | passes of 2-8 rows write the ring row by row (as one-row passes would) instead of the tail pool's cells only | none (the ring is read for the open pool's earlier cells only; the slots end the same) |
+| chained drafts | engine (`mtp_draft`, `draft_graphed`, `verify_graphed`, `mtp_rollback`, `step`) | `NS_Q4_MTP_DRAFTS` 1-3 (default 1) | draft i + 1 from draft i and the drafter's own output streams (llama.cpp `graph_mtp`: "the next draft step reads this residual as its h"); one verify pass of k + 1 rows; the DeltaNet states and convolution histories snapshotted after each row but the last (the shared kernels' `[T-1]` snapshots), the engram history kept whole, the main QSA rings kept (a later row's key can take the slot of a kept cell of the open pool); the model's tokens keep the guesses while they agree, then the pass rolls back to the rows kept; the drafter's chain rows are refilled from the main streams by the verify pass. Graphs a (session, 4,096 positions, chain step / row count) | **bit for bit**: the verify rows are one-row passes (B70 + B65: 2 and 3 drafts, graphed and eager, every rollback depth, ids equal) |
+| a gate on the chain | `gdec.cpp` `ns_q4s_argmax` (out[1] = the guess's softmax probability), engine | `NS_Q4_MTP_GATE` (default 0) | a chain goes on past a guess only when the drafter gave it at least this probability | none (only which guesses are made) |
+| a part-vocabulary drafter head | engine `mtp_rows` | `NS_Q4_MTP_VOCAB=N` (default 0 = the whole head) | the drafter's head on ids below N (the BPE merge ranks, most frequent first) and the 276 control tokens (from the file's token types): two products over the stored Q6_K head, no copy, the argmax over the part, the index mapped back on the host | none (the verify head is whole: only the drafts change) |
+
+**Exactness.** B70 (`r6test.sh`, tags a / b): `NS_Q4_MTP=1` graphed and eager, 2 and 3 drafts (gated and not), the 32K and
+64K heads - the long prompt's 32 ids and the short prompt's 200 (answer + ignored-EOS tail, drafted from position 36)
+**all equal** `NS_Q4_MTP=0`'s; every `r6speed.sh` row below (chat, Chinese chat, 2K, 8K, 32K, 128-200 generated, every
+variant) generated the drafter-off ids. B65 (tag c): `NS_Q4_MTP=0` gives round 5's B65 ids (`8160 369 264 2250 ...`, short
+`760 6511 ... 248046`), and round 5's MTP (`NS_Q4_MTP_FROM=2048`), the new MTP graphed and eager, the 32K head, 3 gated
+drafts graphed and eager all equal them, long and short. `llm check` (B70, `chk6.sh`): long against llama.cpp Q4
+l_last-38 0.977802, logits 0.973094; short against F32 logits 0.999934 - round 5's numbers to the last digit.
+
+**Speed (B70, GPU 0, 1M-cell session, `r6speed.sh` in two lock windows s1 / s2; chat = a 111-token travel question, 200
+generated, `--effort low`; zh = the same in Chinese (79 tokens); 2K / 8K / 32K = `speed3.sh`'s prompts, 128 generated; pp
+= prompt tokens/s, tg = generation tokens/s; "round 5" = `NS_Q4_MTP_FROM=2048`, today's production behaviour):**
+
+| prompt | pp | tg no drafts | tg round 5 MTP | tg round 6 MTP (default) | drafts accepted (round 6) |
+|---|---|---|---|---|---|
+| chat (111) | 550-690 | 74.2 / 75.9 | 73.8 (no drafts) | **97.2 / 94.9** (1.28x) | 82 of 117 |
+| zh chat (79) | - | 73.9 | - | **98.4** (1.33x) | 87 of 113 |
+| 2K (1,949) | 2,720-2,970 | 73.6 | 75.6 (13 of 15: from 2,048) | **93.5** (1.27x) | 58 of 69 |
+| 8K (7,929) | 2,840-2,930 | 71.3 / 70.1 | 90.0 | 91.1 / 90.5 | 56 of 72 |
+| 32K (32,091) | 2,660-2,750 | 69.6 / 69.5 | 89.5 | 92.8 / 91.1 | 57 of 70 |
+
+(Two numbers: windows s1 / s2. pp does not move: the prompt passes are unchanged; at 8K / 32K round 6's default is round 5's
+path - the same drafts accepted.)
+
+**Variants (tg, same windows; ids all equal):**
+
+| variant | chat | zh | 2K | 8K | 32K | drafts accepted (8K) |
+|---|---|---|---|---|---|---|
+| 1 draft, whole head (default) | 97.2 / 94.9 | 98.4 | 93.5 | 91.1 / 90.5 | 92.8 / 91.1 | 56 of 72 |
+| 1 draft, head on 32,768 + 276 | 97.3 | - | 95.8 | 95.0 | 92.2 | 56 of 72 (chat 78 of 121) |
+| 1 draft, head on 65,536 + 276 | 101.5 / 101.6 | **81.3** | 96.5 | 93.4 / 92.7 | 96.2 / 96.2 | 56 of 72 (zh 58 of 141) |
+| 2 drafts (whole head) | 91.4 | - | 90.5 | 86.3 | 85.1 | 70 of 116, 58 passes |
+| 3 drafts (whole head) | - | - | - | - | - | (long-prompt test only: 81 tg vs 92 at 1) |
+| 2 drafts, 32K head | 91.4 | - | 92.8 | 92.1 | 87.1 | 69 of 118 |
+| 2 drafts, 64K head, gate 0.5 | 95.8 | 79.1 | - | 92.4 | 88.8 | 68 of 106 |
+| 2 drafts, 64K head, gate 0.8 | 96.8 | 82.0 | - | 96.0 | 96.7 | 67 of 97 |
+| 2 drafts, 64K head, gate 0.95 | 98.0 | 83.1 | - | 96.0 | 96.2 | 64 of 89 |
+| 3 drafts, 64K head, gate 0.8 | 93.8 | 79.0 | - | 89.2 | 95.9 | 67 of 107 |
+
+What the numbers say:
+
+- **Drafting from the first token** is the win: short chats were never drafted before (most chats), now tg +27-33%.
+- **Chained drafts do not pay** as defaults. The step costs (8K, graphed): one plain decode ~14 ms; 2-row verify + 1 draft
+  ~19.4 ms; 3-row verify + 2 drafts ~25.6 ms. A chained second guess is accepted only ~25-35% of the time after an
+  accepted first (the MTP block is trained for one step ahead), so the extra ~6 ms buys ~0.2 tokens. The gate (0.8-0.95)
+  recovers it to even at 8-32K (+0-5% over 1 draft with the same 64K head) and loses on chat; kept as options.
+- **The part-vocabulary head** is +3-5% on English text (the head product 248,320 -> 65,812 rows, ~0.75 -> ~0.2 ms a draft,
+  the drafts accepted unchanged at 64K; 32K loses a few) but the BPE ranks put CJK tokens past ~95,000: a Chinese chat's
+  drafts fell from 87 of 113 to 58 of 141 accepted (tg 98 -> 81). Off by default; a measured multilingual token histogram
+  (or a per-session part: the 64K ranks + the prompt's own tokens) would make it safe.
+
+**DFlash 2 for Qwen4-35B-A3B (checked, not ported).** There are drafters: `RadixArk/Qwen4-35B-A3B-Dflash2` (base
+Qwen/Qwen4-35B-A3B, created 2026-12-03, 22.6K downloads; a 5-layer Qwen3-style block-diffusion drafter, hidden 2048,
+block size 8, sliding window 2048, conditioned on target layers 19 / 23 / 27 / 31 / 35, mask token 248077, full
+248,320-row vocabulary; safetensors) and many re-quantizations / GGUFs of it (e.g. `dzannotti/Qwen4-35B-A3B-DFlash2-GGUF`,
+`linsonkurian/Qwen4-35B-A3B-Dflash2-GGUF`), plus `petterice/qwen4-35b-a3b-strata-dflash2-kit`. A port would need the five
+target layers' hidden states kept per step and a block-of-8 verify (the silo's few-row kernels take 8 rows: a 9-row verify
+needs the prompt kernels or a 7-token block), and the rollback here already handles any kept depth.
+
+**What is left after round 6:**
+
+- The draft is ~3 ms of a ~19 ms step at 8K (graphed: the MTP block's QSA + MoE + head + the host's embed of the guess
+  between the draft and the verify replay); profiling it is the next MTP step.
+- A drafter head part that keeps CJK (measured histogram) would give the +3-5% safely.
+- Below 2,048 tokens the draft / verify passes run eager (the selection size is a kernel argument); a top-k size read from
+  the card would let them record too (MTP graphs gained 1-2% past 2,048).

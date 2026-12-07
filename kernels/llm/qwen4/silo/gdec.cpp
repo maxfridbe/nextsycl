@@ -216,7 +216,9 @@ extern "C" int ns_q4s_route(ns_gpu* g, const float* logits, int32_t* ids, float*
 
 // ---- the drafter's greedy token on the card (a draft read 1 MB of logits back for a host scan): the first index of the
 // largest value, as the host's scan (`v > best` from index 0) picks it. One work-group of 1,024: each item the first
-// maximum of its strided values, then a tree over the items keeping the larger value, the lower index on a tie
+// maximum of its strided values, then a tree over the items keeping the larger value, the lower index on a tie. out[1]:
+// the token's softmax probability over x (float bits; 1 / sum exp(x - max)) - the drafter's confidence, which decides
+// whether a draft chain goes on (NS_Q4_MTP_GATE)
 extern "C" int ns_q4s_argmax(ns_gpu* g, const float* x, int64_t n, int32_t* out) {
     NS_TRY
     constexpr int WG = 1024;
@@ -242,7 +244,16 @@ extern "C" int ns_q4s_argmax(ns_gpu* g, const float* x, int64_t n, int32_t* out)
                     if (i2 >= 0 && (bi[l] < 0 || v2 > bv[l] || (v2 == bv[l] && i2 < bi[l]))) { bv[l] = v2; bi[l] = i2; }
                 }
             }
-            if (l == 0) out[0] = bi[0];
+            sycl::group_barrier(it.get_group());
+            const float mx = bv[0];
+            const int32_t best = bi[0];
+            float s = 0.0f;
+            for (int64_t i = l; i < n; i += WG) s += sycl::exp(x[i] - mx);
+            s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
+            if (l == 0) {
+                out[0] = best;
+                out[1] = sycl::bit_cast<int32_t>(1.0f / s);
+            }
         });
     });
     return 0;

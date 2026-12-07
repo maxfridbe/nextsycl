@@ -38,7 +38,9 @@ pub type ModelResult<T> = std::result::Result<T, Error>;
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_Q4_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 2048: the activations of a pass are about 0.6 MB a row)", at: At::Load },
     EngineOption { name: "kv", env: "NS_Q4_KV", value: "auto|host|dev", help: "where the K / V rows live: dev (VRAM), host (pinned host memory, read in place by the kernels: QSA reads ~2 K cells a token), auto (VRAM when the session fits beside the weights, else host; the default)", at: At::Load },
-    EngineOption { name: "mtp", env: "NS_Q4_MTP", value: "0|1", help: "1: the file's MTP block drafts a token a step, a two-row verify pass keeps it when the model's own token agrees (the same tokens as without; +0.6 GiB of VRAM, a tenth more K / V); default 0", at: At::Load },
+    EngineOption { name: "mtp", env: "NS_Q4_MTP", value: "0|1", help: "1: the file's MTP block drafts every step from the first tokens, a verify pass keeps the drafts the model's own tokens agree with (the same tokens as without; +0.6 GiB of VRAM, a tenth more K / V); default 0", at: At::Load },
+    EngineOption { name: "mtp-drafts", env: "NS_Q4_MTP_DRAFTS", value: "1|2|3", help: "with mtp: drafts a step, chained (draft i + 1 from draft i), verified in one pass; default 1", at: At::Load },
+    EngineOption { name: "mtp-vocab", env: "NS_Q4_MTP_VOCAB", value: "N", help: "with mtp: the drafter's head on the N most frequent ids (BPE ranks) + the control tokens (0: the whole head; the tokens are the same either way)", at: At::Load },
     EngineOption { name: "graphs", env: "NS_Q4_GRAPHS", value: "0|1", help: "decode passes (past 2,048 tokens, without drafts) recorded once as SYCL graphs and replayed (bit for bit the eager pass); default 1", at: At::Load },
     EngineOption { name: "vram-gib", env: "NS_Q4_SPARE_GIB", value: "GIB", help: "VRAM kept free beside the weights, the arena and a device KV cache (default 1.9; never below 1.6: the driver's floor)", at: At::Load },
 ];

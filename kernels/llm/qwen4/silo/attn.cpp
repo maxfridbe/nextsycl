@@ -30,10 +30,11 @@ struct Tiers {
     inline const half* v(int64_t h, int64_t c) const { return c < ndev ? vd + (h * ndev + c) * D : vh + (h * hcap + c - ndev) * D; }
 };
 
-// one sub-group's running softmax over the cells [i0, i1) of row t's list (its selected pools' cells, then the tail),
-// every NSG-th cell from i0 + sgi; the work-group's sub-groups merged into m, l, acc of local memory
+// one sub-group's running softmax over the cells [i0, i1) of row t's list (its first Kr selected pools' cells - the row's
+// selection is K ids, K its stride - then the tail), every NSG-th cell from i0 + sgi; the work-group's sub-groups merged
+// into m, l, acc of local memory
 template <class It>
-inline void attend_cells(const It& it, const Tiers& tr, const float* qp, int64_t qs, const int32_t* sel, int64_t K, int64_t t, int64_t hk, int64_t p0,
+inline void attend_cells(const It& it, const Tiers& tr, const float* qp, int64_t qs, const int32_t* sel, int64_t K, int64_t Kr, int64_t t, int64_t hk, int64_t p0,
                          int64_t i0, int64_t i1, float* sm, float* sl, float* sacc) {
     auto sg = it.get_sub_group();
     const int lane = (int) sg.get_local_linear_id(), sgi = (int) sg.get_group_linear_id();
@@ -50,12 +51,12 @@ inline void attend_cells(const It& it, const Tiers& tr, const float* qp, int64_t
     }
     for (int64_t idx = i0 + sgi; idx < i1; idx += NSG) {
         int64_t cell;
-        if (idx < 4 * K) {
+        if (idx < 4 * Kr) {
             const int64_t j = sel[t * K + idx / 4];
             if (j < 0 || j >= nv) continue;
             cell = 4 * j + idx % 4;
         } else {
-            cell = 4 * nv + (idx - 4 * K);
+            cell = 4 * nv + (idx - 4 * Kr);
         }
         const half* kr = tr.k(hk, cell) + lane * DL;
         const half* vr = tr.v(hk, cell) + lane * DL;
@@ -132,12 +133,16 @@ static int sattn_split_impl(ns_gpu* g, const float* qp, int64_t qs, const void* 
         h.parallel_for(sycl::nd_range<1>((size_t) (T * Hkv * NP) * (NSG * SGZ), NSG * SGZ), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SGZ)]] {
             const int64_t gi = it.get_group(0), pi = gi % NP, hk = (gi / NP) % Hkv, t = gi / (NP * Hkv);
             const int64_t p0 = pp ? pp[0] : p0_;
-            const int64_t n_items = 4 * K + (p0 + t + 1) % 4;
+            // the row's own selection size: a row of a few-row pass below the indexer's first K pools has fewer complete
+            // pools than the pass's last row (its extra ids are past them), and reads exactly what a one-row pass at its
+            // position reads - the same items, so the same parts and sums (an MTP verify row = a decode row, bit for bit)
+            const int64_t Kr = sycl::min<int64_t>(K, (p0 + t + 1) / 4);
+            const int64_t n_items = 4 * Kr + (p0 + t + 1) % 4;
             const int64_t i0 = pi * part, i1 = sycl::min<int64_t>(n_items, i0 + part);
             float* lm = sm.get_multi_ptr<sycl::access::decorated::no>().get();
             float* ll = sl.get_multi_ptr<sycl::access::decorated::no>().get();
             float* la = sacc.get_multi_ptr<sycl::access::decorated::no>().get();
-            attend_cells(it, tr, qp, qs, sel, K, t, hk, p0, i0, i1, lm, ll, la);
+            attend_cells(it, tr, qp, qs, sel, K, Kr, t, hk, p0, i0, i1, lm, ll, la);
             // the part's state (an empty part: m -inf, l 0)
             float* ps = st + gi * STATE;
             for (int o = (int) it.get_local_linear_id(); o < GQ * D; o += NSG * SGZ) {
@@ -197,7 +202,7 @@ int ns_q4s_sattn_tiered(ns_gpu* g, const float* qp, int64_t qs, const void* kd, 
             float* lm = sm.get_multi_ptr<sycl::access::decorated::no>().get();
             float* ll = sl.get_multi_ptr<sycl::access::decorated::no>().get();
             float* la = sacc.get_multi_ptr<sycl::access::decorated::no>().get();
-            attend_cells(it, tr, qp, qs, sel, K, t, hk, p0, 0, n_items, lm, ll, la);
+            attend_cells(it, tr, qp, qs, sel, K, K, t, hk, p0, 0, n_items, lm, ll, la);
             for (int o = (int) it.get_local_linear_id(); o < GQ * D; o += NSG * SGZ) {
                 float M, L, A;
                 merge_sg(lm, ll, la, o, M, L, A);

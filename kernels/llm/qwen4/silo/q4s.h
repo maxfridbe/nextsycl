@@ -84,7 +84,7 @@ int ns_q4s_cat_streams(ns_gpu* g, const float* e, const float* h, float* x, int6
 /* ---- the router: ns_q4_route's ids [T][K] and weights [T][K] (q4.h) bit for bit, a sub-group a row (gdec.cpp) */
 int ns_q4s_route(ns_gpu* g, const float* logits, int32_t* ids, float* w, int64_t T, int64_t E, int64_t K);
 
-/* ---- the drafter's greedy token on the card: out[0] = the first index of the largest of x [n] (gdec.cpp) */
+/* ---- the drafter's greedy token on the card: out[0] = the first index of the largest of x [n], out[1] its softmax probability (float bits) (gdec.cpp) */
 int ns_q4s_argmax(ns_gpu* g, const float* x, int64_t n, int32_t* out);
 
 /* ---- the prompt pass's indexer scores, blocked (idx.cpp): ns_q4_idx_score's arguments and numbers bit for bit (q4.h), a
