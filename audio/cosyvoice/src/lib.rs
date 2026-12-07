@@ -200,8 +200,14 @@ impl CosyVoice {
         let spk = self.flow.speaker(&p.spk);
         let mut rng = Rng::new(seed);
         let z: Vec<f32> = (0..2 * all.len() * flow::MEL).map(|_| rng.normal()).collect();
+        let t0 = Instant::now();
         let (mel, rows) = self.flow.run(&self.ops, &self.nsd, &emb, &p.feat, &spk, &z, steps, None)?;
-        self.hift.run(&self.ops, &mel, rows, &|n, k| front_uniform(seed, n, k), None)
+        let t1 = t0.elapsed().as_secs_f64();
+        let wav = self.hift.run(&self.ops, &mel, rows, &|n, k| front_uniform(seed, n, k), None)?;
+        if std::env::var("NS_CV_TIMES").is_ok_and(|v| v == "1") {
+            eprintln!("{ARCH} times: flow {:.0} ms ({rows} frames, {steps} steps), vocoder {:.0} ms", t1 * 1e3, (t0.elapsed().as_secs_f64() - t1) * 1e3);
+        }
+        Ok(wav)
     }
 }
 

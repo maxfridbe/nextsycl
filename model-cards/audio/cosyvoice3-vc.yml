@@ -12,8 +12,8 @@ license: apache-2.0
 commercial: true
 license_note: 'weights and code Apache-2.0 (FunAudioLLM / Alibaba); CAM++ is from the same release'
 gpus: '0,1'                     # whole on one of them, the first with room
-vram_gib: 4.5                   # estimate until measured (docs/ports/cosyvoice3-vc.md)
-ram_gib: 4
+vram_gib: 2.5                   # measured on the B65: 2.4 GB peak for a 13 s source (docs/ports/cosyvoice3-vc.md)
+ram_gib: 3.5                    # measured: 3.0 GB peak RSS
 env: {}
 files:
   tokenizer:
