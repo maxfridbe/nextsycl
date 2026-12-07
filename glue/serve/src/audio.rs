@@ -37,6 +37,10 @@
 //!                                 offline model's), background? (default true), options?, response_format (url, the
 //!                                 default: JSON {created, data [{url, role: voice | background ...}], nextsycl {took,
 //!                                 seconds, rate, lookahead_ms}} | wav: the voice's float WAV)}
+//!   POST /internal_api/audio/styletransfer a recording re-spoken in another voice (a voice converter: cosyvoice3-vc): {source,
+//!                                 target (a recording of the voice) | voice (a saved voice), model?, seed?, rate?, options?,
+//!                                 response_format (url, the default: JSON {created, data [{url ...}], nextsycl {took,
+//!                                 seconds, rate, seed, voice}} | wav: the float WAV)}
 //!   GET  /internal_api/files/<f>  a song made here (saved in the output directory; byte ranges for seeking)
 //!   GET  /internal_api/v1/realtime a live conversation with a full-duplex speech model (Sophon-Realtime): the request
 //!                                 upgraded to a WebSocket of OpenAI Realtime's events (crate::realtime)
@@ -365,6 +369,7 @@ impl AudioServer {
             "report": e.report(),
             "saves": self.out_dir.is_some(),
             "streams": e.streams(),
+            "converter": e.converter().map(|c| json!({"max_source_seconds": c.max_source_seconds, "max_target_seconds": c.max_target_seconds, "rate": c.rate})),
             "isolator": e.isolator().map(|i| json!({"lookahead_ms": i.lookahead_ms, "default_lookahead_ms": i.default_lookahead_ms,
                                                    "chunk_seconds": i.chunk_seconds, "overlap_seconds": i.overlap_seconds})),
             "realtime": e.realtime().map(|r| json!({"input_rate": r.input_rate, "output_rate": r.output_rate, "frame_ms": r.frame_ms, "voices": r.voices,
@@ -623,6 +628,114 @@ impl AudioServer {
         }
         Ok((Some(json!({"created": created, "data": data,
                         "nextsycl": {"took": took, "seconds": seconds, "rate": iso.voice.rate, "lookahead_ms": iso.lookahead_ms,
+                                     "realtime_factor": if took > 0.0 { seconds / took } else { 0.0 }}})), Vec::new()))
+    }
+
+    /// A recording re-spoken in another voice (a voice converter): JSON linking the converted float WAV (response_format wav:
+    /// its bytes). The voice is `target` (a recording of it) or `voice` (a saved voice's name)
+    fn style_transfer(&self, b: &Value, base: &str) -> Result<(Option<Value>, Vec<u8>), (u16, String)> {
+        let bad = |m: String| (400u16, m);
+        if let Some(m) = b["model"].as_str().filter(|m| !m.is_empty() && *m != self.model) {
+            return Err((404, format!("model {m} is not served here (this server: {})", self.model)));
+        }
+        let text = |k: &str| b[k].as_str().map(str::trim).filter(|x| !x.is_empty());
+        let recording = |k: &str, what: &str| -> Result<nextsycl_audio::Reference, (u16, String)> {
+            let a = text(k).ok_or_else(|| bad(format!("{k} ({what}: base64 or a data URL): required")))?;
+            let bytes = http::unbase64(a).map_err(|e| bad(format!("{k}: {e}")))?;
+            let (samples, rate) = nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("{k}: {e}")))?;
+            if samples.is_empty() || rate == 0 {
+                return Err(bad(format!("{k}: the recording is empty")));
+            }
+            Ok(nextsycl_audio::Reference { samples, rate, text: None, words: Vec::new() })
+        };
+        let source = recording("source", "the recording to re-speak")?;
+        // the voice to speak it in: a recording of it, or a saved voice's
+        let (target, saved) = match (text("target"), text("voice")) {
+            (Some(_), _) => (recording("target", "a recording of the voice")?, None),
+            (None, Some(v)) => {
+                let lib = self.voices().ok_or_else(|| bad(format!("voice {v}: this server keeps no saved voices (target: a recording)")))?;
+                if lib.get(v).is_none() {
+                    return Err(bad(format!("voice {v}: no saved voice of that name")));
+                }
+                (lib.reference(v).map_err(bad)?, Some(v.to_string()))
+            }
+            (None, None) => return Err(bad("target (a recording of the voice) or voice (a saved voice's name): one is required".into())),
+        };
+        let out_rate = match &b["rate"] {
+            Value::Null => None,
+            v => Some(v.as_f64().filter(|r| r.fract() == 0.0 && (8000.0..=192_000.0).contains(r)).ok_or_else(|| bad(format!("rate {v}: whole Hz from 8000 to 192000")))? as u32),
+        };
+        if let Some(f) = b["response_format"].as_str().filter(|f| !["url", "wav"].contains(f)) {
+            return Err(bad(format!("response_format {f}: url (JSON with the file's link) or wav (the file)")));
+        }
+        let seed = match &b["seed"] {
+            Value::Null => 0u64,
+            v => v.as_i64().filter(|s| *s >= 0).ok_or_else(|| bad(format!("seed {v}: a whole number of at least 0")))? as u64,
+        };
+        let given: nextsycl_core::options::Given = b["options"].as_object().into_iter().flatten()
+            .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect();
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let engine = self.engine.read().unwrap_or_else(|p| p.into_inner());
+        let _slot = Slot::take(&self.slots, engine.batch());
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        let Some(_running) = self.cancel.begin(b["request_id"].as_str()) else {
+            return Err((499, "cancelled".into()));
+        };
+        let Some(conv) = engine.converter() else {
+            return Err(bad(format!("{} does not convert voices (audio.styletransfer needs a voice converter: cosyvoice3-vc)", self.model)));
+        };
+        let seconds = source.samples.len() as f64 / source.rate as f64;
+        if seconds > conv.max_source_seconds {
+            return Err(bad(format!("source: {seconds:.1} s; {:.0} s at most in one call (cut the recording)", conv.max_source_seconds)));
+        }
+        let mut req = nextsycl_audio::ConvertRequest { source, target, out_rate, seed, extra: Default::default() };
+        if !given.is_empty() {
+            nextsycl_core::options::resolve(&given, engine.options(), nextsycl_core::At::Request, &self.model).map_err(bad)?;
+            req.extra = nextsycl_core::options::by_name(&given, engine.options());
+        }
+        let t0 = Instant::now();
+        let p = &self.progress;
+        *p.lock().unwrap() = json!({"busy": true, "prompt": "styletransfer", "phase": "convert", "at": 0, "of": 1, "seconds": 0});
+        let out = engine.convert(&req, &mut |st| {
+            *p.lock().unwrap() = json!({"busy": true, "prompt": "styletransfer", "phase": st.phase, "at": st.at, "of": st.of, "seconds": st.seconds});
+            if self.cancel.stopping() {
+                return Err(nextsycl_core::Error("cancelled".into()));
+            }
+            Ok(())
+        });
+        *p.lock().unwrap() = json!({"busy": false});
+        drop(engine);
+        if let Err(e) = &out {
+            if gpu_failed(&e.0) {
+                eprintln!("nextsycl audio: a GPU error ({}) - ending after this answer", e.0);
+                self.retire.store(true, Ordering::Relaxed);
+            }
+        }
+        let audio = out.map_err(|e| crate::engine_status(e, 400))?;
+        let took = t0.elapsed().as_secs_f64();
+        let created = now();
+        let meta = json!({"model": self.model, "took": took, "created": created, "seed": seed, "voice": saved}).to_string();
+        let wav = audio.wav_f32(&[("INAM", "styletransfer"), ("ICMT", &meta)]);
+        if b["response_format"].as_str() == Some("wav") {
+            return Ok((None, wav));
+        }
+        let dir = self.out_dir.as_ref().ok_or_else(|| bad("response_format url: this server keeps no files (response_format wav)".into()))?;
+        let tag = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() % 1_000_000).unwrap_or(0);
+        let model = self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let name = format!("{created}-{model}-convert-{tag}.wav");
+        let path = dir.join(&name);
+        std::fs::write(&path, &wav).map_err(|x| (500u16, format!("{}: {x}", dir.display())))?;
+        let mut v = entry(&path, created).unwrap_or_default();
+        if let Some(e) = entry(&path, created) {
+            let mut h = self.history.lock().unwrap();
+            h.push_front(e);
+            h.truncate(200);
+        }
+        v["url"] = json!(format!("{base}/v1/audio/files/{name}"));
+        v["rate"] = json!(audio.rate);
+        v["format"] = json!("wav, 32-bit float, mono");
+        Ok((Some(json!({"created": created, "data": [v],
+                        "nextsycl": {"took": took, "seconds": seconds, "rate": audio.rate, "seed": seed, "voice": saved,
                                      "realtime_factor": if took > 0.0 { seconds / took } else { 0.0 }}})), Vec::new()))
     }
 

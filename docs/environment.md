@@ -439,6 +439,8 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_MING3_SPEED` | - | the per-request option speed's name: 慢速 / 中速 / 快速 (with pitch and volume); a request's options only (--opt-speed) | audio ming3 |
 | `NS_MING3_PITCH` | - | the per-request option pitch's name: 低 / 中 / 高; a request's options only (--opt-pitch) | audio ming3 |
 | `NS_MING3_VOLUME` | - | the per-request option volume's name: 低 / 中 / 高; a request's options only (--opt-volume) | audio ming3 |
+| `NS_CV_STEPS` | - | the per-request option steps: the flow's Euler steps (the checkpoint's 10); a request's options only (--opt-steps) | audio cosyvoice3 |
+| `NS_CV_CAMPP` | - | `host`: the speaker model (campplus.onnx) runs on the host instead of the card | audio cosyvoice3 |
 | `NS_MING3_DIALECT` | - | the per-request option dialect's name: cantonese or chuanyu dialect; a request's options only (--opt-dialect) | audio ming3 |
 | `NS_MING3_SPLIT` | 24 | the per-request option split's name: the text is cut into fragments of about this many words or characters, each made on its own; a request's options only (--opt-split) | audio ming3 |
 | `NS_MING3_TRIM` | 1 | the per-request option trim's name: 0 keeps the silence the model leaves after each fragment (1 cuts it to 0.3 s, as the reference); a request's options only (--opt-trim) | audio ming3 |

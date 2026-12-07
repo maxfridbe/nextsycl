@@ -27,8 +27,8 @@ use super::{now, Home};
 use crate::http::{call_for, Target};
 
 /// The methods that run as jobs
-pub const METHODS: [&str; 17] = ["image.generate", "image.edit", "image.upscale", "image.vectorize", "image.svg", "image.remove_background", "image.describe", "video.upscale", "audio.generate", "audio.speak", "audio.transcribe",
-    "audio.edit", "audio.isolate", "audio.voices.enroll", "model3d.generate", "model3d.rig", "model3d.refine"];
+pub const METHODS: [&str; 18] = ["image.generate", "image.edit", "image.upscale", "image.vectorize", "image.svg", "image.remove_background", "image.describe", "video.upscale", "audio.generate", "audio.speak", "audio.transcribe",
+    "audio.edit", "audio.isolate", "audio.styletransfer", "audio.voices.enroll", "model3d.generate", "model3d.rig", "model3d.refine"];
 
 /// The queue a method's jobs wait in: its prefix, but video.upscale runs on the image servers (an upscaler there) and
 /// so waits with the image jobs (image.status / image.cancel read it), as does video.control's depth (a depth model's)

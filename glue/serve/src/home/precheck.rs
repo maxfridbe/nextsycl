@@ -200,6 +200,25 @@ impl Home {
                 number(b, "chunk_seconds", 0.05, 60.0)?;
                 number(b, "overlap_seconds", 0.0, 30.0).map(|_| ())
             }
+            // a model that is not a voice converter, a missing source or voice, and the numbers, refused at submit (wait: false too)
+            "audio.styletransfer" => {
+                if let Some(id) = b["model"].as_str().filter(|id| !id.is_empty()) {
+                    if all.iter().any(|m| m["id"] == id) && !all.iter().any(|m| m["id"] == id && super::api::is_converter(m)) {
+                        return Err(bad(format!("{id} does not convert voices (cosyvoice3-vc does)")));
+                    }
+                }
+                if b["source"].as_str().is_none_or(|a| a.trim().is_empty()) {
+                    return Err(bad("source: the recording to re-speak (base64, a data: URL or upload:<name>)".into()));
+                }
+                let has = |k: &str| b[k].as_str().is_some_and(|a| !a.trim().is_empty());
+                if !has("target") && !has("voice") {
+                    return Err(bad("target (a recording of the voice: base64, a data: URL or upload:<name>) or voice (a saved voice's name): one is required".into()));
+                }
+                if has("voice") && !has("target") && self.voices().get(b["voice"].as_str().unwrap_or("")).is_none() {
+                    return Err(bad(format!("voice {}: no saved voice of that name (audio.voices.list)", b["voice"].as_str().unwrap_or(""))));
+                }
+                number(b, "rate", 8000.0, 192000.0).map(|_| ())
+            }
             "audio.generate" => {
                 number(b, "seconds", 1.0, 600.0)?;
                 whole(b, "steps", 1, 200)?;

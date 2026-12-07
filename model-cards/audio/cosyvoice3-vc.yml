@@ -1,0 +1,43 @@
+# Fun-CosyVoice3-0.5B voice conversion (a recording re-spoken in another voice, 24 kHz; Apache-2.0)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: cosyvoice3-vc
+kind: audio
+family: FunAudioLLM
+released: 2025-12-11             # Hugging Face createdAt of FunAudioLLM/Fun-CosyVoice3-0.5B-2512 (the original model)
+arch: cosyvoice3
+title: 'CosyVoice3 voice conversion (FunAudioLLM, 0.5B: a recording''s words and timing re-spoken in another voice, 24 kHz)'
+summary: 'FunAudioLLM''s Fun-CosyVoice3-0.5B used as a voice converter: give it a recording and a few seconds of the voice you want, and it says what the recording says, at the recording''s pace, in that voice. No text and no transcript needed.'
+about: 'The voice-conversion path of Fun-CosyVoice3-0.5B-2512 (inference_vc; its language model is not used): the S3 speech tokenizer (a 12-layer Whisper-style encoder with FSMN memory and finite scalar quantization) turns the source into 25 tokens a second of 6,561; a flow-matching transformer (22 blocks, 1,024 wide, adaLN, 10 Euler steps, guidance 0.7) turns [the target recording''s tokens, the source''s tokens] into a 24 kHz 80-band mel, conditioned on the target''s own mel and its CAM++ speaker embedding; the HiFT vocoder (F0 predictor, harmonic source, causal convolutions, inverse STFT) makes the sound. audio.styletransfer takes a source recording and a target voice (a recording as base64 or upload, or a saved voice) and answers a 24 kHz WAV. The words, the timing and the delivery are the source''s; the timbre follows the target. Up to 30 s of source in one call (the tokenizer''s window); a longer target recording is cut to its first 30 s'
+license: apache-2.0
+commercial: true
+license_note: 'weights and code Apache-2.0 (FunAudioLLM / Alibaba); CAM++ is from the same release'
+gpus: '0,1'                     # whole on one of them, the first with room
+vram_gib: 4.5                   # estimate until measured (docs/ports/cosyvoice3-vc.md)
+ram_gib: 4
+env: {}
+files:
+  tokenizer:
+    key: cosyvoice3-speech-tokenizer-v3
+    url: https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/resolve/29e01c4e8d000f4bcd70751be16fa94bf3d85a18/speech_tokenizer_v3.onnx
+    size: 969451503
+    sha256: 23236a74175dbdda47afc66dbadd5bcb41303c467a57c261cb8539ad9db9208d
+    path: cosyvoice3/speech_tokenizer_v3.onnx
+  campplus:
+    key: cosyvoice3-campplus
+    url: https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/resolve/29e01c4e8d000f4bcd70751be16fa94bf3d85a18/campplus.onnx
+    size: 28303423
+    sha256: a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73
+    path: cosyvoice3/campplus.onnx
+  flow:
+    key: cosyvoice3-flow
+    url: https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/resolve/29e01c4e8d000f4bcd70751be16fa94bf3d85a18/flow.pt
+    size: 1329116148
+    sha256: a6fab32a7825e5b0bc855ddd948f8db9370b0a786fbc249caa4595e95b608e4b
+    path: cosyvoice3/flow.pt
+  hift:
+    key: cosyvoice3-hift
+    url: https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/resolve/29e01c4e8d000f4bcd70751be16fa94bf3d85a18/hift.pt
+    size: 83202622
+    sha256: b279d7641eb97ae55b3b540cfba4f953c26492a2df758328a89a4d007ab87a65
+    path: cosyvoice3/hift.pt
+guide: guides/cosyvoice3-vc.md

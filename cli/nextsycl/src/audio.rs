@@ -41,12 +41,14 @@ nextsycl audio transcribe FILE [--model ID | --dir DIR] [--language L] [--transl
                    [--json] [--gpu N]   (speech to text: a recogniser, whisper-large-v3-turbo; any rate, WAV, MP3, FLAC, Ogg, M4A)
 nextsycl audio isolate FILE [--model ID | --dir DIR] [--lookahead-ms 0|20|40] [--chunk-seconds S] [--overlap-seconds S] [--out DIR]
                    [--repeat N] [--opt-NAME VALUE]... [--gpu N]   (a voice isolator: FILE-voice.wav and FILE-background.wav, float, at its rate)
+nextsycl audio convert SOURCE (--target FILE | --voice NAME) [--model ID | --dir DIR] [--seed N] [--out FILE] [--repeat N] [--opt-NAME VALUE]... [--gpu N]
+                   (a voice converter: SOURCE re-spoken in the target voice, SOURCE-converted.wav, float, 24 kHz)
 nextsycl audio check <dump dir> [--model ID | --dir DIR] [--stages ar,dit,voc,chunks | prompt,frames,codec,speed | mel,encoder,logits,transcribe | prompt,lm,head,codec,run | text,prompt,spk,venc,prefill,steps,decode | prompt,frames,flow,codec | tokens,speaker,redae,prefill,dit,patches,codec | tokens,speaker,frontend,vae,prefill,patches,free,codec,speed | ids,codes,prefix,prefill,frames,codec | mel,ear,lm,check,write | mel,tower,ids,text,vae,dit,sample | talker,speak | prompt,encode,pass,run,codec,post | codec,prompt,frames,speed | prompt,lm,forced,decoder,speaker,encoder,stream,align,edit | vaebench --source SONG [--against EARLIER-DIR]] [--gpu N | --gpus A,B]
 nextsycl audio engines | selftest [--gpu N]";
 
 /// The audio engines this program has (audio/<arch>)
 pub fn engines() -> Vec<nextsycl_audio::AudioKind> {
-    vec![nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_breezetts2::kind(),
+    vec![nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_cosyvoice::kind(), nextsycl_audio_breezetts2::kind(),
          nextsycl_audio_vibevoice::kind(), nextsycl_audio_s2pro::kind(), nextsycl_audio_omnivoice::kind(),
          nextsycl_audio_voxtraltts::kind(), nextsycl_audio_whisper::kind(), nextsycl_audio_acestep::kind(), nextsycl_audio_yue2::kind(), nextsycl_audio_sophon::kind(), nextsycl_audio_haru::kind(),
          nextsycl_audio_zonos3::kind(), nextsycl_audio_voiceisolator::kind(), nextsycl_audio_fireredtts3::kind(), nextsycl_audio_gepard::kind(), nextsycl_audio_dotstts::kind(), nextsycl_audio_example::kind()]
@@ -69,6 +71,7 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
         let libra = std::fs::read_to_string(dir.join("config.json")).is_ok_and(|c| c.contains("\"model_type\": \"libra-tts\""));
         let auk = dir.join("auk_base.safetensors").is_file();
         let ming3 = dir.join("campplus.onnx").is_file() && dir.join("model.safetensors").is_file();
+        let cosyvoice = dir.join("flow.pt").is_file() && dir.join("hift.pt").is_file() && dir.join("speech_tokenizer_v3.onnx").is_file();
         let gepard = dir.join("gepard_config.json").is_file();
         let dotstts = dir.join("latent_stats.pt").is_file() && dir.join("vocoder.safetensors").is_file();
         let (arch, files) = if gepard {
@@ -77,6 +80,8 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
             (nextsycl_audio_dotstts::ARCH, nextsycl_audio_dotstts::files_in(dir).map_err(|e| e.0)?)
         } else if auk {
             (nextsycl_audio_auk::ARCH, nextsycl_audio_auk::files_in(dir).map_err(|e| e.0)?)
+        } else if cosyvoice {
+            (nextsycl_audio_cosyvoice::ARCH, nextsycl_audio_cosyvoice::files_in(dir).map_err(|e| e.0)?)
         } else if ming3 {
             (nextsycl_audio_ming3::ARCH, nextsycl_audio_ming3::files_in(dir).map_err(|e| e.0)?)
         } else if libra {
@@ -426,6 +431,75 @@ fn transcribe(cfg: &Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `audio convert SOURCE (--target FILE | --voice NAME)`: the source recording re-spoken in another voice (a voice converter) as a float WAV
+fn convert(cfg: &Config, args: &[String]) -> Result<(), String> {
+    let file = args.first().filter(|p| !p.starts_with("--")).ok_or(USAGE)?.clone();
+    nextsycl_core::use_kind("audio");
+    let mut margs = args.to_vec();
+    // no model named: the first registered voice converter
+    if opt(args, "--model").is_none() && opt(args, "--dir").is_none() {
+        let all = models::all(cfg)?;
+        let m = all.iter().find(|m| m["arch"] == nextsycl_audio_cosyvoice::ARCH).ok_or("no voice converter registered (nextsycl models pull cosyvoice3-vc)")?;
+        margs.extend(["--model".to_string(), m["id"].as_str().unwrap_or("").to_string()]);
+    }
+    let (m, files) = model(cfg, &margs)?;
+    let ks = engines();
+    let k = nextsycl_audio::kind_for(&ks, m["arch"].as_str().unwrap_or(""))?;
+    let gs = gpus(args)?;
+    let mut log = |s: String| eprintln!("{s}");
+    let e = (k.load)(&files, &gs, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+    if e.converter().is_none() {
+        return Err(format!("{} does not convert voices (--model cosyvoice3-vc)", m["id"].as_str().unwrap_or("?")));
+    }
+    let read = |f: &str| -> Result<nextsycl_audio::Reference, String> {
+        let b = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+        let (samples, rate) = nextsycl_audio::decode_audio(&b).map_err(|e| format!("{f}: {e}"))?;
+        Ok(nextsycl_audio::Reference { samples, rate, text: None, words: Vec::new() })
+    };
+    let target = match (opt(args, "--target"), opt(args, "--voice")) {
+        (Some(t), _) => read(t)?,
+        (None, Some(v)) => {
+            let lib = nextsycl_serve::voices::Library::of(&out_dir(cfg, args));
+            lib.reference(v)?
+        }
+        (None, None) => return Err("audio convert needs the voice: --target FILE (a recording of it) or --voice NAME (a saved voice)".into()),
+    };
+    let source = read(&file)?;
+    let secs = source.samples.len() as f64 / source.rate.max(1) as f64;
+    let given: nextsycl_core::options::Given = nextsycl_core::options::given(args).into_iter()
+        .filter(|(n, _)| k.options.iter().any(|o| (o.name == n.as_str() || o.env == n.as_str()) && o.at != nextsycl_core::At::Load)).collect();
+    nextsycl_core::options::resolve(&given, k.options, nextsycl_core::At::Request, k.name)?;
+    let seed: u64 = opt(args, "--seed").map(|v| v.parse().map_err(|_| format!("--seed {v}: a whole number"))).transpose()?.unwrap_or(0);
+    let req = nextsycl_audio::ConvertRequest { source, target, out_rate: None, seed, extra: nextsycl_core::options::by_name(&given, k.options) };
+    // the passes timed: --repeat N runs it N times (the first pays the kernels' first use)
+    let repeat: usize = opt(args, "--repeat").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let mut out = None;
+    for i in 0..repeat {
+        let t0 = std::time::Instant::now();
+        let r = e.convert(&req, &mut |s| {
+            eprint!("\r{} {}/{}  {:.1} s   ", s.phase, s.at, s.of, s.seconds);
+            Ok(())
+        }).map_err(|e| e.0)?;
+        let took = t0.elapsed().as_secs_f64();
+        eprintln!("\rrun {}: {secs:.2} s of source in {took:.3} s: {:.1}x real time (RTF {:.3})", i + 1, secs / took, took / secs);
+        out = Some(r);
+    }
+    let r = out.expect("one run at least");
+    let stem = Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
+    let p = match opt(args, "--out") {
+        Some(o) if o.ends_with(".wav") => PathBuf::from(o),
+        Some(o) => PathBuf::from(o).join(format!("{stem}-converted.wav")),
+        None => PathBuf::from(format!("{stem}-converted.wav")),
+    };
+    if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let meta = serde_json::json!({"model": m["id"], "seed": seed}).to_string();
+    std::fs::write(&p, r.wav_f32(&[("ICMT", &meta)])).map_err(|e| format!("{}: {e}", p.display()))?;
+    eprintln!("converted: {}", p.display());
+    Ok(())
+}
+
 /// `audio isolate FILE`: the recording's voice and background (a voice isolator) as float WAVs beside each other
 fn isolate(cfg: &Config, args: &[String]) -> Result<(), String> {
     let file = args.first().filter(|p| !p.starts_with("--")).ok_or(USAGE)?.clone();
@@ -522,6 +596,10 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("mel,tower,ids,text,vae,dit,sample").split(',').collect();
         let e = nextsycl_audio_auk::Auk::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextsycl_audio_auk::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextsycl_audio_cosyvoice::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("mel,tok,spk,feat,flow,hift").split(',').collect();
+        let e = nextsycl_audio_cosyvoice::CosyVoice::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextsycl_audio_cosyvoice::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
     } else if m["arch"] == nextsycl_audio_ming3::ARCH {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("text,prompt,spk,venc,prefill,steps,decode").split(',').collect();
         let e = nextsycl_audio_ming3::Ming3::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
@@ -601,9 +679,9 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let e = nextsycl_audio_voiceisolator::VoiceIsolator::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextsycl_audio_voiceisolator::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
     } else {
-        return Err(format!("check knows {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} and {} only", nextsycl_audio_minimaxmusic3::ARCH, nextsycl_audio_qwen3tts::ARCH,
+        return Err(format!("check knows {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} and {} only", nextsycl_audio_minimaxmusic3::ARCH, nextsycl_audio_qwen3tts::ARCH,
                            nextsycl_audio_qwen3tts::libra::ARCH,
-                           nextsycl_audio_voxcpm2::ARCH, nextsycl_audio_ming3::ARCH, nextsycl_audio_breezetts2::ARCH, nextsycl_audio_vibevoice::ARCH, nextsycl_audio_s2pro::ARCH,
+                           nextsycl_audio_voxcpm2::ARCH, nextsycl_audio_ming3::ARCH, nextsycl_audio_cosyvoice::ARCH, nextsycl_audio_breezetts2::ARCH, nextsycl_audio_vibevoice::ARCH, nextsycl_audio_s2pro::ARCH,
                            nextsycl_audio_omnivoice::ARCH,
                            nextsycl_audio_voxtraltts::ARCH, nextsycl_audio_whisper::ARCH, nextsycl_audio_acestep::ARCH, nextsycl_audio_yue2::ARCH,
                            nextsycl_audio_sophon::ARCH, nextsycl_audio_haru::ARCH, nextsycl_audio_zonos3::ARCH, nextsycl_audio_voiceisolator::ARCH));
@@ -1195,6 +1273,7 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("gen") => gen(cfg, rest),
         Some("transcribe" | "stt") => transcribe(cfg, rest),
         Some("isolate") => isolate(cfg, rest),
+        Some("convert" | "styletransfer") => convert(cfg, rest),
         Some("libra-fit") => libra_fit(cfg, rest),
         Some("check") => check(cfg, rest),
         Some("voice" | "voices") => voice(cfg, rest),

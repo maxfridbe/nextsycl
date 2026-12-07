@@ -3,6 +3,12 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## Voice conversion / audio.styletransfer (user asked 2026-12-07) - ported on a worktree branch, not merged or deployed
+Fun-CosyVoice3-0.5B's conversion path (S3 speech tokens -> flow-matching DiT -> HiFT; no LLM) as `audio/cosyvoice` and
+`audio.styletransfer` (a source recording + a target recording or saved voice -> the source re-spoken, 24 kHz). Docs:
+docs/ports/cosyvoice3-vc.md. Left: sources over 30 s (chunking with a crossfade), a streaming form, a silo tuned for the DiT
+(fused attention), the CosyVoice2 / 300M cards if wanted, singing and cross-language checks.
+
 ## DeepSeek-V4-Flash-0731 (unsloth GGUF; user asked 2026-12-04) - ported, merged and deployed 2026-12-05 (speed round 8970126e)
 Source: https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF. Files on hardac1 in
 /var/mnt/4TBSSD/nextsycl-models/deepseek-v4-flash-0731/ (UD-IQ2_M, 3 shards, + the DSpark drafter beside them).

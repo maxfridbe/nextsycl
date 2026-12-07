@@ -458,6 +458,26 @@ nextsycl audio gen "Hello there." --model auk --instructions "A calm middle-aged
 Options: `--steps` (32), `--cfg` (2.0), `--seconds` (else guessed from the text, ~14 characters a second), `--opt-sway`, `--opt-speed`
 (`NS_AUK_SWAY`, `NS_AUK_SPEED`). The audio server's `/v1/audio/speech` takes `ref_audio` (and `ref_text`) or a saved `voice`, as for the other cloning models.
 
+## Voice conversion (audio.styletransfer)
+
+Fun-CosyVoice3-0.5B's conversion path (`audio/cosyvoice`, card `cosyvoice3-vc`; Apache-2.0): a source recording's words,
+timing and delivery re-spoken in another voice - a recording of that voice (`target`) or a saved voice (`voice`) - with no
+text and no transcript. `audio.styletransfer` on the front door (`/internal_api/audio/styletransfer` on the audio
+server), `nextsycl audio convert`. The source is up to 30 s (the speech tokenizer's window); a longer target is cut to its
+first 30 s; any rate and channel count in (resampled, mixed); the answer is a 24 kHz float WAV (`rate` resamples it).
+`seed` makes a request repeatable. 400 when the source or the voice is missing (or a saved voice is not there, or the
+source is longer than 30 s).
+
+```sh
+curl -s localhost:8000/rpc/audio.styletransfer -H "Authorization: Bearer $TOKEN" -d '{"source": "upload:up_1_take1.wav", "voice": "narrator"}'
+nextsycl audio convert take1.wav --target narrator.wav [--seed 7] [--out DIR]     # take1-converted.wav
+nextsycl audio convert take1.wav --voice narrator
+nextsycl audio check <reference dump dir> --model cosyvoice3-vc --stages mel,tok,spk,feat,flow,hift
+```
+
+The pipeline, the parity per stage, the quality against the reference and Seed-VC's table, speed and memory are in
+[docs/ports/cosyvoice3-vc.md](ports/cosyvoice3-vc.md).
+
 ## Voice Isolator
 
 Inworld's Voice Isolator (`audio/voiceisolator`, cards `voice-isolator` and `voice-isolator-realtime`; Apache-2.0): a

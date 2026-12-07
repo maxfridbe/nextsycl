@@ -69,6 +69,30 @@ paths:
       summary: 'A recording''s voice and background (a voice isolator): JSON with the files'' links (url, the default), or the voice''s float WAV (wav); rate resamples the answer; lookahead_ms 0, 20 or 40 (a streaming model''s)'
       tags:
       - internal
+  /internal_api/audio/styletransfer:
+    post:
+      operationId: styletransfer
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AudioStyletransferReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+            audio/wav:
+              schema:
+                format: binary
+                type: string
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A recording re-spoken in another voice (a voice converter: cosyvoice3-vc): JSON with the file''s link (url, the default), or the float WAV (wav); the voice is a recording (target) or a saved voice (voice); rate resamples the answer'
+      tags:
+      - internal
   /internal_api/cancel:
     post:
       operationId: cancel
@@ -744,6 +768,121 @@ components:
             type: array
           - type: 'null'
           description: speakers' older forms (saved voices' names; recordings), folded into speakers
+      type: object
+    AudioStyletransferReq:
+      additionalProperties: true
+      description: What audio.styletransfer takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id (a voice converter: cosyvoice3-vc); none: the loaded one, else the first enabled'
+        options:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: the engine's own (chunks, threads)
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        rate:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'samples a second of the answer (resampled to it); none: the model''s own (24000)'
+          maximum: 192000
+          minimum: 8000
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)'
+          maxLength: 200
+        response_format:
+          anyOf:
+          - $ref: '#/components/schemas/IsolateFormat'
+          - type: 'null'
+          description: 'url (the default: JSON with the file''s link) or wav (the same, and the float WAV inline as base64: data[0].b64_json)'
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: repeats the same sound for the same request (default 0)
+        source:
+          description: 'the recording to re-speak (its words, timing and delivery are kept): WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, channels mixed to mono; up to 30 s'
+          type: string
+        target:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the voice to speak it in, as a recording of that voice (same forms as source; a few seconds of clean speech; at most the first 30 s are used). One of target and voice is required
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        voice:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the voice to speak it in, as a saved voice's name (audio.voices.list). One of target and voice is required
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends (the job goes on if the call drops); false: answer at once with the job'
+      required:
+      - source
       type: object
     AudioTranscriptionsBody:
       additionalProperties: true

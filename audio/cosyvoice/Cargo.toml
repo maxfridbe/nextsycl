@@ -1,0 +1,12 @@
+[package]
+name = "nextsycl-audio-cosyvoice"
+description = "Fun-CosyVoice3-0.5B voice conversion on Intel Arc (SYCL): a recording's words and timing re-spoken in another voice (S3 speech tokenizer, flow-matching DiT, HiFT vocoder, CAM++ speaker embedding)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-speakerenc.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-audio.workspace = true

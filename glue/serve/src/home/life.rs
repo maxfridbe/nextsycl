@@ -465,6 +465,8 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
             }
             (c, vec!["audio.isolate"])
         }
+        // a voice converter (CosyVoice3): a recording re-spoken in another voice; it reads no text aloud
+        "audio" if arch == "cosyvoice3" => (vec!["voice_conversion", "convert", "24khz"], vec!["audio.styletransfer"]),
         // a live conversation only (Haru-4B): /v1/realtime, nothing read aloud - no audio.speak; `lockstep` a frame in, a frame out
         "audio" if speech("realtime") && m["speech"].as_array().is_some_and(|a| a.iter().all(|x| x == "realtime" || x == "lockstep")) => {
             let mut c = vec!["realtime"];
@@ -2168,6 +2170,12 @@ mod tests {
         assert!(caps.contains(&"speech_edit") && methods.contains(&"audio.edit") && methods.contains(&"audio.speak"));
         let (caps, methods) = capabilities(&json!({"id": "voxcpm2", "kind": "audio", "arch": "voxcpm2", "speech": ["clone"]}));
         assert!(!caps.contains(&"speech_edit") && !methods.contains(&"audio.edit"));
+    }
+
+    #[test]
+    fn a_voice_converter_converts_and_speaks_nothing() {
+        let (caps, methods) = capabilities(&json!({"id": "cosyvoice3-vc", "kind": "audio", "arch": "cosyvoice3"}));
+        assert!(caps.contains(&"voice_conversion") && !caps.contains(&"speech") && methods == ["audio.styletransfer"]);
     }
 
     #[test]

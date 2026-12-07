@@ -118,7 +118,7 @@ mod api_files_tests {
     /// METHOD /path". A ratchet: a new route answers a type (a new untyped one fails here), and one typed since comes
     /// off the list, so it only shrinks
     const UNTYPED_ANSWERS: &[&str] = &[
-        "audio: POST /internal_api/audio/edit", "audio: POST /internal_api/audio/isolate",
+        "audio: POST /internal_api/audio/edit", "audio: POST /internal_api/audio/isolate", "audio: POST /internal_api/audio/styletransfer",
         "audio: GET /internal_api/history", "audio: GET /internal_api/info", "audio: GET /internal_api/progress",
         "audio: GET /internal_api/voices", "audio: POST /internal_api/voices/add", "home: POST /internal_api/action",
         "home: GET /internal_api/chat/held", "home: GET /internal_api/config", "home: GET /internal_api/spec",

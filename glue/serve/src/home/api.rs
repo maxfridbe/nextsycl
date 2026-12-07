@@ -1055,6 +1055,38 @@ impl Home {
                 }
                 Ok(r)
             }
+            ("audio", "styletransfer") => {
+                // a voice converter: the one named, else the loaded one, else the first enabled
+                let converters: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "audio" && m["enabled"] != false && is_converter(m)).collect();
+                let id = match b["model"].as_str().filter(|x| !x.is_empty()) {
+                    Some(x) => {
+                        if !all.iter().any(|m| m["id"] == x && is_converter(m)) && all.iter().any(|m| m["id"] == x) {
+                            return Err((400, format!("{x} does not convert voices (cosyvoice3-vc does)")));
+                        }
+                        x.to_string()
+                    }
+                    None => self.loaded_of("audio").into_iter().find(|l| converters.iter().any(|m| m["id"] == l.as_str()))
+                        .or_else(|| converters.first().map(|m| s(m, "id")))
+                        .ok_or_else(|| (409u16, "audio.styletransfer: no voice converter is enabled (cosyvoice3-vc)".to_string()))?,
+                };
+                let job = b["request_id"].as_str();
+                let t = self.ensure_for(&id, job)?;
+                self.sent(job);
+                let mut body = b.clone();
+                body["model"] = json!(id);
+                // a saved voice is read by the audio server (its library is beside its output)
+                let wav = b["response_format"] == "wav";
+                body["response_format"] = json!("url");
+                let mut r = relay(&t, "POST", "/internal_api/audio/styletransfer", Some(&body), 3600)?;
+                if wav {
+                    let name = r["data"][0]["url"].as_str().and_then(|u| u.rsplit('/').next()).and_then(crate::files::plain).map(str::to_string);
+                    if let Some(n) = name {
+                        let bytes = std::fs::read(self.out_dir("audio").join(&n)).map_err(|e| (500, format!("{n}: {e}")))?;
+                        r["data"][0]["b64_json"] = json!(http::base64(&bytes));
+                    }
+                }
+                Ok(r)
+            }
             ("audio", "generate" | "speak") => {
                 let mut b = b.clone();
                 if m.name == "speak" {
@@ -1062,7 +1094,7 @@ impl Home {
                 } else if b["model"].as_str().is_none_or(|x| x.is_empty()) {
                     // a song: the loaded or first enabled audio model that makes songs (not a speech model, not a recogniser)
                     let songs: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "audio" && m["enabled"] != false && !m["speech"].is_array()
-                        && s(m, "arch") != "whisper" && !is_isolator(m)).collect();
+                        && s(m, "arch") != "whisper" && !is_isolator(m) && !is_converter(m)).collect();
                     if let Some(id) = self.loaded_of("audio").into_iter().find(|l| songs.iter().any(|m| m["id"] == l.as_str())).or_else(|| songs.first().map(|m| s(m, "id"))) {
                         b["model"] = json!(id);
                     }
@@ -1401,6 +1433,7 @@ impl Home {
             "audio.transcribe" => ("audio", &[("audio", false)]),
             "audio.edit" => ("audio", &[("audio", false)]),
             "audio.isolate" => ("audio", &[("audio", false)]),
+            "audio.styletransfer" => ("audio", &[("source", false), ("target", false)]),
             "audio.generate" => ("audio", &[("audio", false)]),
             "audio.voices.add" => ("audio", &[("sample", false)]),
             "model3d.generate" => ("model3d", &[("image", false), ("images", true)]),
@@ -1871,6 +1904,11 @@ pub(super) fn enrolled_for(lib: &crate::voices::Library, voice: &str, m: &Value)
 pub(super) fn speaks(m: &Value, voice: &str) -> bool {
     let (own, _) = super::precheck::speech_lists(m);
     own.is_empty() || own.contains(&voice.to_lowercase())
+}
+
+/// A voice converter (audio.styletransfer): it re-speaks a recording in another voice and reads no text aloud
+pub(crate) fn is_converter(m: &Value) -> bool {
+    registry::kind_of(m) == "audio" && s(m, "arch") == "cosyvoice3"
 }
 
 /// A voice isolator (audio.isolate): it takes a recording's voice from its background and makes no sound of its own

@@ -863,6 +863,7 @@ dependencies = [
  "nextsycl-audio-acestep",
  "nextsycl-audio-auk",
  "nextsycl-audio-breezetts2",
+ "nextsycl-audio-cosyvoice",
  "nextsycl-audio-dotstts",
  "nextsycl-audio-example",
  "nextsycl-audio-fireredtts3",
@@ -988,6 +989,16 @@ dependencies = [
  "nextsycl-gguf",
  "nextsycl-tok",
  "serde_json",
+]
+
+[[package]]
+name = "nextsycl-audio-cosyvoice"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-speakerenc",
 ]
 
 [[package]]

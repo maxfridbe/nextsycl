@@ -126,7 +126,7 @@ pub fn needs_runtime(args: &[String]) -> bool {
         || (cmd.first() == Some(&"serve") && cmd.get(1).is_some_and(|m| Path::new(m).exists()))
         || (matches!(a.first(), Some(&("image" | "video" | "audio" | "model3d" | "3d"))) && matches!(a.get(1), Some(&("selftest" | "check"))))
         // commands that make an answer from a file (a recording, a picture): they need no --here
-        || (a.first() == Some(&"audio") && matches!(a.get(1), Some(&("transcribe" | "stt" | "isolate" | "libra-fit"))))
+        || (a.first() == Some(&"audio") && matches!(a.get(1), Some(&("transcribe" | "stt" | "isolate" | "convert" | "styletransfer" | "libra-fit"))))
         || (a.first() == Some(&"image") && matches!(a.get(1), Some(&("upscale" | "upscale-check" | "vectorize" | "remove-background"))))
 }
 

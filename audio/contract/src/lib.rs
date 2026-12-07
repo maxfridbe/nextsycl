@@ -568,6 +568,31 @@ pub struct Isolated {
     pub lookahead_ms: Option<u32>,
 }
 
+/// A voice conversion (`AudioEngine::convert`, audio.styletransfer): a source recording's words and timing re-spoken in a target voice
+#[derive(Clone, Debug, Default)]
+pub struct ConvertRequest {
+    /// the recording to re-speak (mono, any rate: the engine resamples)
+    pub source: Reference,
+    /// the voice to speak it in: a recording of it (`text`, `words` unused) or a saved voice's
+    pub target: Reference,
+    /// samples a second of the answer (None: the model's own)
+    pub out_rate: Option<u32>,
+    pub seed: u64,
+    /// the engine's own options for this request, by name (as `AudioRequest::extra`)
+    pub extra: Given,
+}
+
+/// What a voice converter takes (`AudioEngine::converter`)
+#[derive(Clone, Debug, Default)]
+pub struct Converter {
+    /// the longest source it takes in one piece, in seconds
+    pub max_source_seconds: f64,
+    /// the longest target recording it uses (a longer one is cut), in seconds
+    pub max_target_seconds: f64,
+    /// the rate of what it returns
+    pub rate: u32,
+}
+
 /// What a full-duplex speech model offers a live conversation (`AudioEngine::realtime`): the front door's
 /// /v1/realtime WebSocket (OpenAI Realtime's events, docs/api/realtime.md) drives it through `Conversation`
 #[derive(Clone, Debug, Default)]
@@ -716,6 +741,14 @@ pub trait AudioEngine: Send + Sync {
     /// a voice isolator's look-ahead positions (None: it does not take voices from recordings; `isolate`: audio.isolate)
     fn isolator(&self) -> Option<Isolator> {
         None
+    }
+    /// a voice converter's limits (None: it does not re-speak recordings; `convert`: audio.styletransfer)
+    fn converter(&self) -> Option<Converter> {
+        None
+    }
+    /// the source recording's words and timing re-spoken in the target's voice (a voice converter)
+    fn convert(&self, _req: &ConvertRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Audio> {
+        Err(Error(format!("{} does not convert voices (audio.styletransfer needs a voice converter: cosyvoice3-vc)", self.arch())))
     }
     /// the voice of a recording and its background, aligned with it at its rate (a voice isolator)
     fn isolate(&self, _req: &IsolateRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Isolated> {

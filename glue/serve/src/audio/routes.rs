@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::{err, streamed, AudioServer, Out};
-use crate::home::methods::{AudioEditReq, AudioIsolateReq};
+use crate::home::methods::{AudioEditReq, AudioIsolateReq, AudioStyletransferReq};
 use crate::page::{CancelReq, Cancelled, Cx, Fail, FileName, Given, Gpu, Health, ModelList};
 
 /// What /internal_api/v1/audio/speech takes: a song (a song model: input the lyrics, instructions the music) or speech
@@ -396,6 +396,14 @@ fn isolate(s: &AudioServer, cx: &mut Cx, req: Given<AudioIsolateReq>) -> Result<
     json_or_wav(s, cx, r)
 }
 
+/// A recording re-spoken in another voice (a voice converter: cosyvoice3-vc): JSON with the file's link (url, the default), or the float WAV (wav); the voice is a recording (target) or a saved voice (voice); rate resamples the answer
+#[route(post = "/internal_api/audio/styletransfer", tags = "internal", produces = "application/json, audio/wav")]
+fn styletransfer(s: &AudioServer, cx: &mut Cx, req: Given<AudioStyletransferReq>) -> Result<Sent<Untyped>, Fail> {
+    let base = cx.base();
+    let r = s.style_transfer(&req.0, &base);
+    json_or_wav(s, cx, r)
+}
+
 /// A recording written down (a recogniser: whisper): the text, its language, timed segments and words (JSON only, no multipart form)
 #[route(post = "/internal_api/v1/audio/transcriptions", tags = "openai")]
 fn transcriptions(s: &AudioServer, cx: &mut Cx, req: Given<AudioTranscriptionsBody>) -> Result<Sent<Transcript>, Fail> {
@@ -454,7 +462,7 @@ fn speech(s: &AudioServer, cx: &mut Cx, req: Given<AudioSpeechBody>) -> Result<S
 }
 
 routes![sync AudioServer, Cx, Fail; gpu, health, models, info, realtime, progress, history, cancel, file, voices, voice_sample, voice_add, voice_remove,
-        edit, isolate, transcriptions, speech];
+        edit, isolate, styletransfer, transcriptions, speech];
 
 /// The table, made once
 pub fn table() -> &'static [rpcgen::SyncRoute<AudioServer, Cx, Fail>] {

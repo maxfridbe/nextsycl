@@ -2209,6 +2209,83 @@ pub struct AudioIsolateReq {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What audio.styletransfer takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct AudioStyletransferReq {
+    /// hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0)]
+    pub rsvp_s: Option<f64>,
+    /// the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0)]
+    pub max_willing_to_wait_s: Option<f64>,
+    /// a group inside the project
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 60)]
+    pub batch: Option<String>,
+    /// queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = false)]
+    pub held: Option<bool>,
+    /// names the job for <kind>.status and <kind>.cancel (default: its id)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 120)]
+    pub label: Option<String>,
+    /// a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 120)]
+    pub title: Option<String>,
+    /// a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = -9, max = 9, default = 0)]
+    pub priority: Option<i64>,
+    /// a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 60)]
+    pub project: Option<String>,
+    /// false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub queue: Option<bool>,
+    /// idempotent submit: a job of this id queued, running or done is answered instead of a new one (failed / cancelled: made again)
+    #[serde(rename = "reentrant_id", default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 200)]
+    pub reentrant_id: Option<String>,
+    /// true: answer when it ends (the job goes on if the call drops); false: answer at once with the job
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub wait: Option<bool>,
+    /// the recording to re-speak (its words, timing and delivery are kept): WAV, MP3, FLAC, Ogg or M4A as base64, a data: URL, or upload:<name> (audio.upload); any rate, channels mixed to mono; up to 30 s
+    pub source: String,
+    /// the voice to speak it in, as a recording of that voice (same forms as source; a few seconds of clean speech; at most the first 30 s are used). One of target and voice is required
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// the voice to speak it in, as a saved voice's name (audio.voices.list). One of target and voice is required
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    /// the model's id (a voice converter: cosyvoice3-vc); none: the loaded one, else the first enabled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// repeats the same sound for the same request (default 0)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    pub seed: Option<i64>,
+    /// samples a second of the answer (resampled to it); none: the model's own (24000)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 8000, max = 192000)]
+    pub rate: Option<i64>,
+    /// url (the default: JSON with the file's link) or wav (the same, and the float WAV inline as base64: data[0].b64_json)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<IsolateFormat>,
+    /// the engine's own (chunks, threads)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<serde_json::Map<String, serde_json::Value>>,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What audio.voices.list takes.
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
@@ -3918,6 +3995,12 @@ fn audio_isolate(h: &Arc<Home>, req: AudioIsolateReq) -> Answer {
     h.legacy("audio.isolate", req)
 }
 
+/// Voice conversion (a voice converter: cosyvoice3-vc, Fun-CosyVoice3-0.5B's conversion path): a source recording's words, timing and delivery re-spoken in another voice - the target, a recording of that voice, or a saved voice - as a 24 kHz float WAV (system.files.get {kind: audio}). No text and no transcript are needed; the source is at most 30 s. A job like audio.speak
+#[rpc(name = "audio.styletransfer", tags = "audio", example = r#"{"source": "upload:up_1792400000_take1.wav", "target": "upload:up_1792400001_narrator.wav"}"#)]
+fn audio_styletransfer(h: &Arc<Home>, req: AudioStyletransferReq) -> Answer {
+    h.legacy("audio.styletransfer", req)
+}
+
 /// The saved voices (cloned or designed): name, owner, what the sample says, its description, length, whether it can be spoken now (ready) and by which enabled models; sample: its WAV
 #[rpc(name = "audio.voices.list", tags = "audio", example = r#"{"owner": "film-app"}"#)]
 fn audio_voices_list(h: &Arc<Home>, req: AudioVoicesListReq) -> Answer {
@@ -4282,7 +4365,7 @@ rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     image_upscale, image_vectorize, image_svg, image_remove_background, video_upscale, image_ocr, image_describe, image_describers, image_info, image_status,
     image_jobs, image_queue_list, image_queue_move, image_queue_pause, image_queue_resume, image_upload,
     image_cancel, image_canvases_list, image_progress, image_history, image_describe_prompt_guide_md, audio_generate,
-    audio_speak, audio_transcribe, audio_edit, audio_isolate, audio_voices_list, audio_voices_add, audio_voices_design, audio_voices_enroll, audio_voices_remove,
+    audio_speak, audio_transcribe, audio_edit, audio_isolate, audio_styletransfer, audio_voices_list, audio_voices_add, audio_voices_design, audio_voices_enroll, audio_voices_remove,
     audio_info, audio_progress, audio_history, audio_status, audio_jobs, audio_queue_list,
     audio_queue_move, audio_queue_pause, audio_queue_resume, audio_upload, audio_cancel, audio_describe_prompt_guide_md,
     model3d_generate, model3d_refine, model3d_rig, model3d_tool, model3d_info, model3d_progress, model3d_history,
