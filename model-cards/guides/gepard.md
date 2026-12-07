@@ -6,16 +6,16 @@ voice or in a voice cloned from a recording.
 | what you send | what you get |
 |---|---|
 | `input` alone | the text in the default voice (`tara_bay_area_f`) |
-| `input` + `voice` | the text in a preset voice: its key (`matt_boston_m`) or its first name when only one voice has it (`matt`) |
+| `input` + `voice` | the text in a preset voice, by its key (`matt_boston_m`) |
 | `input` + `ref_audio` (or a saved voice) | the text in that recording's voice; no transcript needed, its first 15 s are used |
 
 The presets (gepard-inference's platform voices): en-US Boston, New York and Bay Area voices (`matt_boston_m`,
 `katie_boston_f`, `james_ny_m`, `jessica_ny_f`, `tara_bay_area_f`, `jason_bay_area_m` ...), en-GB London ones (`john_london_m`,
 `priya_london_f`, `emily_posh_london_f` ...), es-MX (`diego_mexico_city_m`, `ximena_mexico_city_f` ...), pt-BR
 (`theo_brazil_m`, `laura_brazil_f` ...), nl-NL (`sem_amsterdam_m`, `sophie_amsterdam_f` ...) and three demo clips
-(`nurisa_en`, `audio_en`, `ulan_emo`). The voice carries its accent: an English text in a Dutch voice is English with a
-Dutch accent. Cloning likeness is the model's weak point (its own report: a voice similarity well under the big cloning
-models'); the presets sound best.
+(`nurisa_en`, `audio_en`, `ulan_emo`). Pick a voice of the text's language: the model reads the text alone, the voice
+brings the accent. Its own report puts its cloning likeness under the big cloning models'; on clean read speech here a
+clone scored 0.94 (WavLM x-vector; FireRedTTS3 0.95), from the recording alone.
 
 ## The text
 Plain text, read as written: no tags, no instructions, no language tag (`language` is only checked against the four). Write

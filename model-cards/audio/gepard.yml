@@ -15,7 +15,7 @@ gpus: '0,1'
 vram_gib: 2.0                   # 1.3 GiB on the card after runs (B65, the silo; measured), a 15 s clone adds ~0.2 GiB while it encodes, a long unsplit utterance its decoder buffers
 ram_gib: 1.0                    # the process 0.64 GiB resident (measured)
 speech:
-- voices                        # 42 presets (gepard-inference's platform voices): tara_bay_area_f, matt_boston_m ... or a first name ("tara")
+- voices                        # 42 presets (gepard-inference's platform voices): tara_bay_area_f, matt_boston_m ... (the keys)
 - clone                         # a recording (or a saved voice), no transcript; its first 15 s are used
 annotations_note: 'Plain text: no inline tags, no instructions, no language tag (the model reads the text alone; `language` only checks the request). The text is not normalized: write numbers, dates and symbols as words. A long text is said a group of sentences (about 30 words) at a time, joined by 120 ms of silence.'
 annotations: []

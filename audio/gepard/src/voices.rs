@@ -1,7 +1,8 @@
 //! The preset voices: gepard-inference's ref_audio/platform_voices/ref_codes.pt (`torch.save` of {"meta": ...,
 //! "voices": {name: {"ref_codes": int64 [1, T, 32], ...}}}): 42 recordings' codec codes, at most 15 s each (39 of
 //! nineninesix's platform voices - en-US, en-GB, es-MX, pt-BR, nl-NL - and 3 demo clips). Named by their keys
-//! ("tara_bay_area_f"); a request may also give the first part alone ("tara") when only one voice has it.
+//! ("tara_bay_area_f"); the engine also takes the first part alone ("tara") when only one voice has it (the command line; the
+//! audio server checks a voice against the keys first).
 
 use std::collections::BTreeMap;
 use std::path::Path;

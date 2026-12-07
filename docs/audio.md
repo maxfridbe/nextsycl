@@ -576,7 +576,7 @@ voices, or a voice cloned from a recording (no transcript; its first 15 s).
 
 ```bash
 nextsycl models pull gepard
-nextsycl audio gen "Please remember to bring your notebook." --model gepard [--voice tara | --ref-audio r.wav] [--seed N] [--opt-temperature 0.3]
+nextsycl audio gen "Please remember to bring your notebook." --model gepard [--voice tara_bay_area_f | --ref-audio r.wav] [--seed N] [--opt-temperature 0.3]
 nextsycl audio check <reference dump dir> --model gepard [--stages ids,codes,prefix,prefill,frames,codec | speed]
 ```
 

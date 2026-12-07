@@ -148,10 +148,20 @@ Per speaker (sentence 1 / 2): 121 0.954 / 0.962, 4970 0.929 / 0.916, 1089 0.926 
 read-speech clips Gepard clones better than its own report suggests (its Seed-TTS-eval SIM 0.585 is a different scorer and
 set), a little below FireRedTTS3 and Qwen3-TTS Base, with no transcript.
 
+## Served
+
+Through the audio server (`nextsycl audio serve --dir <model dir>` in the build copy, B70, warm except the first): a preset
+(`voice: tara_bay_area_f`, 3.0 s of speech, 0.87 s the first request), a clone (`ref_audio`, LibriSpeech 4970, 1.40 s with
+its encoding), a streamed answer (`stream: true`, three sentences, 6.9 s of speech in 0.95 s) and an unknown voice (400, the
+presets listed); Whisper writes each one's text word for word. The server checks `voice` against the keys before the
+engine sees it, so a preset is named by its key there (the engine's own first-name match serves the command line).
+Not deployed, not tried through the front door (:8000).
+
 ## Not verified / left
 
 - Only English checked (the reference dumps and the scores); Spanish, Portuguese and Dutch untested here.
-- CFG (`cfg` > 1) and `cfg-frames` run the second branch as the runner does but were not compared with a reference dump.
+- CFG (`cfg` > 1) and `cfg-frames` run the second branch as the runner does (cfg 2 on the B70: 308 frames a second, the
+  sentence transcribed word for word) but were not compared with a reference dump.
 - Long text: the splitter is unit-tested; a multi-group request was not listened to or scored.
 - Streaming is per group of sentences, not per frame (the decoder is causal: frame-level streaming with its state carried
   is possible, not done).
