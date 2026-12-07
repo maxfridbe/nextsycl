@@ -467,6 +467,8 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
         }
         // a voice converter (CosyVoice3): a recording re-spoken in another voice; it reads no text aloud
         "audio" if arch == "cosyvoice3" => (vec!["voice_conversion", "convert", "24khz"], vec!["audio.styletransfer"]),
+        // a singing voice converter (Seed-VC): a recording re-sung in another voice, its melody kept (pitch_shift semitones on request)
+        "audio" if arch == "seedvc" => (vec!["voice_conversion", "convert", "singing", "44khz"], vec!["audio.styletransfer"]),
         // a live conversation only (Haru-4B): /v1/realtime, nothing read aloud - no audio.speak; `lockstep` a frame in, a frame out
         "audio" if speech("realtime") && m["speech"].as_array().is_some_and(|a| a.iter().all(|x| x == "realtime" || x == "lockstep")) => {
             let mut c = vec!["realtime"];

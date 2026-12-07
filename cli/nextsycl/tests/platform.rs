@@ -49,7 +49,7 @@ fn engines() -> Vec<(&'static str, Vec<&'static str>)> {
               nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(), nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_janus::kind(), nextsycl_image_jeveration::kind(), nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()] {
         v.push(("image", k.archs.to_vec()));
     }
-    for k in [nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_cosyvoice::kind(), nextsycl_audio_breezetts2::kind(),
+    for k in [nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_cosyvoice::kind(), nextsycl_audio_seedvc::kind(), nextsycl_audio_breezetts2::kind(),
               nextsycl_audio_vibevoice::kind(), nextsycl_audio_s2pro::kind(), nextsycl_audio_omnivoice::kind(), nextsycl_audio_voxtraltts::kind(), nextsycl_audio_whisper::kind(),
               nextsycl_audio_acestep::kind(), nextsycl_audio_yue2::kind(), nextsycl_audio_sophon::kind(), nextsycl_audio_haru::kind(), nextsycl_audio_zonos3::kind(), nextsycl_audio_voiceisolator::kind(), nextsycl_audio_fireredtts3::kind(), nextsycl_audio_gepard::kind(), nextsycl_audio_dotstts::kind(), nextsycl_audio_example::kind()] {
         v.push(("audio", k.archs.to_vec()));

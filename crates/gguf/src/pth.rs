@@ -657,6 +657,11 @@ impl Pth {
         self.tensors.get(name)
     }
 
+    /// Every tensor's dotted name
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.tensors.keys()
+    }
+
     pub fn need(&self, name: &str) -> Result<&PthTensor> {
         self.tensor(name).ok_or_else(|| Error(format!("{}: no tensor {name}", self.path.display())))
     }

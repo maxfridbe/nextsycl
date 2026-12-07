@@ -1,0 +1,13 @@
+[package]
+name = "nextsycl-audio-seedvc"
+description = "Seed-VC singing voice conversion on Intel Arc (SYCL): a recording's words, timing and melody re-sung in another voice (Whisper-small content, RMVPE pitch, an F0-conditioned diffusion transformer, BigVGAN 44.1 kHz, CAM++ style)"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-only"
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-speakerenc.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-audio.workspace = true

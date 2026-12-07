@@ -1,0 +1,50 @@
+# Seed-VC singing voice conversion (a recording re-sung in another voice, melody kept, 44.1 kHz; GPL-3.0)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+# An opt-in card: GPL-3.0 (see license_note), and the speech converter (cosyvoice3-vc) stays the default of audio.styletransfer.
+id: seed-vc-sing
+kind: audio
+family: Plachta
+released: 2024-09-03             # Hugging Face createdAt of Plachta/Seed-VC (the original model repository)
+arch: seedvc
+title: 'Seed-VC singing voice conversion (Plachta, F0-conditioned diffusion transformer: a recording''s words, timing and melody re-sung in another voice, 44.1 kHz)'
+summary: 'Plachta''s Seed-VC singing model used as a voice converter: give it a vocal recording and a few seconds of the voice you want, and it sings the same words and melody in that voice, up to two minutes in one call. Unlike the speech converter (cosyvoice3-vc) it follows the source''s pitch, so it can carry a tune; it is GPL-3.0 licensed.'
+about: 'Seed-VC''s f0-conditioned model (DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2) with its own inference path: Whisper-small''s encoder turns the source into content frames (50 a second), RMVPE reads its pitch (100 a second, 360 bins), a length regulator (content + 256 pitch bins, four convolutions with group norm and Mish) brings both to the mel''s 86.13 frames a second, and a 17-layer U-ViT diffusion transformer (768 wide, 12 heads, RMSNorm whose scale and shift come from the time embedding, SwiGLU, skip connections between the first and last layers) turns [the target recording''s mel as the prompt, the source''s regulated content] into the source''s 128-band mel in the target''s voice over 30 Euler steps with guidance 0.7, conditioned on the target''s CAM++ style embedding; BigVGAN v2 (44 kHz, 128 bands) makes the sound. audio.styletransfer takes a source recording and a target voice (a recording as base64 or upload, or a saved voice) and answers a 44.1 kHz WAV. Words, timing and melody are the source''s, the timbre follows the target; the source''s pitch is moved to the target''s register unless auto_f0_adjust is false, and pitch_shift moves it by semitones. Sources up to 120 s in one call (windows of 30 s with a 16-frame crossfade); a longer target is cut to its first 25 s'
+license: gpl-3.0
+commercial: true
+license_note: 'GPL-3.0: Seed-VC (Plachta) is released under the GNU General Public License v3, and audio/seedvc is a port of it (GPL-3.0-only). Running it on your own machine asks nothing; distributing a build of this program that includes it (dist/nextsycl, the container image) means offering the whole corresponding source under the GPL, and the converted audio is yours. The other parts keep their own licenses: BigVGAN v2 (NVIDIA) MIT, RMVPE (lj1995) MIT, CAM++ (funasr) Apache-2.0, Whisper-small (OpenAI) Apache-2.0'
+gpus: '0,1'                     # whole on one of them, the first with room
+vram_gib: 3.5                   # measured: see docs/ports/seedvc.md
+ram_gib: 1.0                    # measured: see docs/ports/seedvc.md
+env: {}
+files:
+  dit:
+    key: seed-vc-dit-f0-44k
+    url: https://huggingface.co/Plachta/Seed-VC/resolve/257283f9f41585055e8f858fba4fd044e5caed6e/DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2.pth
+    size: 820865494
+    sha256: 42aef93ffe65857c840d270252fa040f7ba04514945ec460f3ac1ac2a96de684
+    path: seed-vc/DiT_f0_44k.pth
+  rmvpe:
+    key: seed-vc-rmvpe
+    url: https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/e6d0c1a17da07c33557852f9dfa2bd44cc75737d/rmvpe.pt
+    size: 181184272
+    sha256: 6d62215f4306e3ca278246188607209f09af3dc77ed4232efdd069798c4ec193
+    path: seed-vc/rmvpe.pt
+  campplus:
+    key: seed-vc-campplus
+    url: https://huggingface.co/funasr/campplus/resolve/e4b6ede7ce16997aff4ae69fbca1f0175e2afede/campplus_cn_common.bin
+    size: 28036335
+    sha256: 3388cf5fd3493c9ac9c69851d8e7a8badcfb4f3dc631020c4961371646d5ada8
+    path: seed-vc/campplus_cn_common.bin
+  bigvgan:
+    key: seed-vc-bigvgan-44k
+    url: https://huggingface.co/nvidia/bigvgan_v2_44khz_128band_512x/resolve/95a9d1dcb12906c03edd938d77b9333d6ded7dfb/bigvgan_generator.pt
+    size: 489041291
+    sha256: d9fe7ec6bd0b44ed9d66973d5012d8181c1570b01e5c72df51973e241dccd357
+    path: seed-vc/bigvgan/bigvgan_generator.pt
+  whisper:
+    key: seed-vc-whisper-small
+    url: https://huggingface.co/openai/whisper-small/resolve/973afd24965f72e36ca33b3055d56a652f456b4d/model.safetensors
+    size: 966995080
+    sha256: 1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b
+    path: seed-vc/whisper-small/model.safetensors
+guide: guides/seed-vc-sing.md

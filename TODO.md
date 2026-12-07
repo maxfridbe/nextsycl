@@ -22,6 +22,9 @@ Fun-CosyVoice3-0.5B's conversion path (S3 speech tokens -> flow-matching DiT -> 
 `audio.styletransfer` (a source recording + a target recording or saved voice -> the source re-spoken, 24 kHz). Docs:
 docs/ports/cosyvoice3-vc.md. Left: sources over 30 s (chunking with a crossfade), a streaming form, a silo tuned for the DiT
 (fused attention), the CosyVoice2 / 300M cards if wanted, singing and cross-language checks.
+Seed-VC singing (f0 DiT, 44.1 kHz; GPL-3.0 approved, opt-in card `seed-vc-sing`) is the second converter: `audio/seedvc`,
+docs/ports/seedvc.md, ported on a worktree branch 2026-12-07, not merged or deployed. Left: a streaming form, a silo tuned for the DiT,
+the non-f0 speech models.
 
 ## DeepSeek-V4-Flash-0731 (unsloth GGUF; user asked 2026-12-04) - ported, merged and deployed 2026-12-05 (speed round 8970126e)
 Source: https://huggingface.co/unsloth/DeepSeek-V4-Flash-0731-GGUF. Files on hardac1 in

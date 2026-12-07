@@ -204,7 +204,7 @@ impl Home {
             "audio.styletransfer" => {
                 if let Some(id) = b["model"].as_str().filter(|id| !id.is_empty()) {
                     if all.iter().any(|m| m["id"] == id) && !all.iter().any(|m| m["id"] == id && super::api::is_converter(m)) {
-                        return Err(bad(format!("{id} does not convert voices (cosyvoice3-vc does)")));
+                        return Err(bad(format!("{id} does not convert voices (cosyvoice3-vc and seed-vc-sing do)")));
                     }
                 }
                 if b["source"].as_str().is_none_or(|a| a.trim().is_empty()) {

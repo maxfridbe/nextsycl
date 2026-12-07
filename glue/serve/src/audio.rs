@@ -682,7 +682,7 @@ impl AudioServer {
             return Err((499, "cancelled".into()));
         };
         let Some(conv) = engine.converter() else {
-            return Err(bad(format!("{} does not convert voices (audio.styletransfer needs a voice converter: cosyvoice3-vc)", self.model)));
+            return Err(bad(format!("{} does not convert voices (audio.styletransfer needs a voice converter: cosyvoice3-vc, or seed-vc-sing for singing)", self.model)));
         };
         let seconds = source.samples.len() as f64 / source.rate as f64;
         if seconds > conv.max_source_seconds {

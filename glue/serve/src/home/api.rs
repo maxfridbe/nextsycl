@@ -1078,13 +1078,13 @@ impl Home {
                 let id = match b["model"].as_str().filter(|x| !x.is_empty()) {
                     Some(x) => {
                         if !all.iter().any(|m| m["id"] == x && is_converter(m)) && all.iter().any(|m| m["id"] == x) {
-                            return Err((400, format!("{x} does not convert voices (cosyvoice3-vc does)")));
+                            return Err((400, format!("{x} does not convert voices (cosyvoice3-vc and seed-vc-sing do)")));
                         }
                         x.to_string()
                     }
                     None => self.loaded_of("audio").into_iter().find(|l| converters.iter().any(|m| m["id"] == l.as_str()))
-                        .or_else(|| converters.first().map(|m| s(m, "id")))
-                        .ok_or_else(|| (409u16, "audio.styletransfer: no voice converter is enabled (cosyvoice3-vc)".to_string()))?,
+                        .or_else(|| converters.iter().find(|m| s(m, "arch") == "cosyvoice3").or(converters.first()).map(|m| s(m, "id")))
+                        .ok_or_else(|| (409u16, "audio.styletransfer: no voice converter is enabled (cosyvoice3-vc, or seed-vc-sing for singing)".to_string()))?,
                 };
                 let job = b["request_id"].as_str();
                 let t = self.ensure_for(&id, job)?;
@@ -1949,7 +1949,7 @@ pub(super) fn speaks(m: &Value, voice: &str) -> bool {
 
 /// A voice converter (audio.styletransfer): it re-speaks a recording in another voice and reads no text aloud
 pub(crate) fn is_converter(m: &Value) -> bool {
-    registry::kind_of(m) == "audio" && s(m, "arch") == "cosyvoice3"
+    registry::kind_of(m) == "audio" && ["cosyvoice3", "seedvc"].contains(&s(m, "arch").as_str())
 }
 
 /// A voice isolator (audio.isolate): it takes a recording's voice from its background and makes no sound of its own

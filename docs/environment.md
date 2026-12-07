@@ -443,6 +443,11 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_CV_STEPS` | - | the per-request option steps: the flow's Euler steps (the checkpoint's 10); a request's options only (--opt-steps) | audio cosyvoice3 |
 | `NS_CV_CAMPP` | - | `host`: the speaker model (campplus.onnx) runs on the host instead of the card | audio cosyvoice3 |
 | `NS_CV_TIMES` | - | `1`: the voice conversion prints the flow's and the vocoder's times to stderr | audio cosyvoice3 |
+| `NS_SVC_STEPS` | 30 | the per-request option steps: the diffusion's Euler steps (Seed-VC's demo uses 30; 10 is its command line's default); a request's options only (--opt-steps) | audio seedvc |
+| `NS_SVC_CFG` | 0.7 | the per-request option cfg_rate's name: the guidance rate (inference_cfg_rate), 0 off; a request's options only (--opt-cfg_rate) | audio seedvc |
+| `NS_SVC_PITCH_SHIFT` | 0 | the per-request option pitch_shift's name: semitones to shift the melody by (-24 to 24), on top of the register match; a request's options only (--opt-pitch_shift) | audio seedvc |
+| `NS_SVC_AUTO_F0` | true | the per-request option auto_f0_adjust's name: move the source's voiced pitch to the target's median (true) or keep its register (false); a request's options only (--opt-auto_f0_adjust) | audio seedvc |
+| `NS_SVC_TIMES` | - | `1`: the singing conversion prints its stage times to stderr | audio seedvc |
 | `NS_MING3_DIALECT` | - | the per-request option dialect's name: cantonese or chuanyu dialect; a request's options only (--opt-dialect) | audio ming3 |
 | `NS_MING3_SPLIT` | 24 | the per-request option split's name: the text is cut into fragments of about this many words or characters, each made on its own; a request's options only (--opt-split) | audio ming3 |
 | `NS_MING3_TRIM` | 1 | the per-request option trim's name: 0 keeps the silence the model leaves after each fragment (1 cuts it to 0.3 s, as the reference); a request's options only (--opt-trim) | audio ming3 |

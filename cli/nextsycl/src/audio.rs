@@ -48,7 +48,7 @@ nextsycl audio engines | selftest [--gpu N]";
 
 /// The audio engines this program has (audio/<arch>)
 pub fn engines() -> Vec<nextsycl_audio::AudioKind> {
-    vec![nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_cosyvoice::kind(), nextsycl_audio_breezetts2::kind(),
+    vec![nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_cosyvoice::kind(), nextsycl_audio_seedvc::kind(), nextsycl_audio_breezetts2::kind(),
          nextsycl_audio_vibevoice::kind(), nextsycl_audio_s2pro::kind(), nextsycl_audio_omnivoice::kind(),
          nextsycl_audio_voxtraltts::kind(), nextsycl_audio_whisper::kind(), nextsycl_audio_acestep::kind(), nextsycl_audio_yue2::kind(), nextsycl_audio_sophon::kind(), nextsycl_audio_haru::kind(),
          nextsycl_audio_zonos3::kind(), nextsycl_audio_voiceisolator::kind(), nextsycl_audio_fireredtts3::kind(), nextsycl_audio_gepard::kind(), nextsycl_audio_dotstts::kind(), nextsycl_audio_example::kind()]
@@ -72,6 +72,7 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
         let auk = dir.join("auk_base.safetensors").is_file();
         let ming3 = dir.join("campplus.onnx").is_file() && dir.join("model.safetensors").is_file();
         let cosyvoice = dir.join("flow.pt").is_file() && dir.join("hift.pt").is_file() && dir.join("speech_tokenizer_v3.onnx").is_file();
+        let seedvc = dir.join("DiT_f0_44k.pth").is_file() && dir.join("rmvpe.pt").is_file();
         let gepard = dir.join("gepard_config.json").is_file();
         let dotstts = dir.join("latent_stats.pt").is_file() && dir.join("vocoder.safetensors").is_file();
         let (arch, files) = if gepard {
@@ -80,6 +81,8 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
             (nextsycl_audio_dotstts::ARCH, nextsycl_audio_dotstts::files_in(dir).map_err(|e| e.0)?)
         } else if auk {
             (nextsycl_audio_auk::ARCH, nextsycl_audio_auk::files_in(dir).map_err(|e| e.0)?)
+        } else if seedvc {
+            (nextsycl_audio_seedvc::ARCH, nextsycl_audio_seedvc::files_in(dir).map_err(|e| e.0)?)
         } else if cosyvoice {
             (nextsycl_audio_cosyvoice::ARCH, nextsycl_audio_cosyvoice::files_in(dir).map_err(|e| e.0)?)
         } else if ming3 {
@@ -439,7 +442,8 @@ fn convert(cfg: &Config, args: &[String]) -> Result<(), String> {
     // no model named: the first registered voice converter
     if opt(args, "--model").is_none() && opt(args, "--dir").is_none() {
         let all = models::all(cfg)?;
-        let m = all.iter().find(|m| m["arch"] == nextsycl_audio_cosyvoice::ARCH).ok_or("no voice converter registered (nextsycl models pull cosyvoice3-vc)")?;
+        let m = all.iter().find(|m| m["arch"] == nextsycl_audio_cosyvoice::ARCH).or_else(|| all.iter().find(|m| m["arch"] == nextsycl_audio_seedvc::ARCH))
+            .ok_or("no voice converter registered (nextsycl models pull cosyvoice3-vc, or seed-vc-sing for singing)")?;
         margs.extend(["--model".to_string(), m["id"].as_str().unwrap_or("").to_string()]);
     }
     let (m, files) = model(cfg, &margs)?;
@@ -449,7 +453,7 @@ fn convert(cfg: &Config, args: &[String]) -> Result<(), String> {
     let mut log = |s: String| eprintln!("{s}");
     let e = (k.load)(&files, &gs, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
     if e.converter().is_none() {
-        return Err(format!("{} does not convert voices (--model cosyvoice3-vc)", m["id"].as_str().unwrap_or("?")));
+        return Err(format!("{} does not convert voices (--model cosyvoice3-vc or seed-vc-sing)", m["id"].as_str().unwrap_or("?")));
     }
     let read = |f: &str| -> Result<nextsycl_audio::Reference, String> {
         let b = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
@@ -600,6 +604,10 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("mel,tok,spk,feat,flow,hift").split(',').collect();
         let e = nextsycl_audio_cosyvoice::CosyVoice::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextsycl_audio_cosyvoice::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextsycl_audio_seedvc::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("feat,whisper,mel,spk,rmvpe,shift,reg,dit,voc").split(',').collect();
+        let e = nextsycl_audio_seedvc::SeedVc::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextsycl_audio_seedvc::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
     } else if m["arch"] == nextsycl_audio_ming3::ARCH {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("text,prompt,spk,venc,prefill,steps,decode").split(',').collect();
         let e = nextsycl_audio_ming3::Ming3::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
@@ -679,9 +687,9 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let e = nextsycl_audio_voiceisolator::VoiceIsolator::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextsycl_audio_voiceisolator::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
     } else {
-        return Err(format!("check knows {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} and {} only", nextsycl_audio_minimaxmusic3::ARCH, nextsycl_audio_qwen3tts::ARCH,
+        return Err(format!("check knows {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} and {} only", nextsycl_audio_minimaxmusic3::ARCH, nextsycl_audio_qwen3tts::ARCH,
                            nextsycl_audio_qwen3tts::libra::ARCH,
-                           nextsycl_audio_voxcpm2::ARCH, nextsycl_audio_ming3::ARCH, nextsycl_audio_cosyvoice::ARCH, nextsycl_audio_breezetts2::ARCH, nextsycl_audio_vibevoice::ARCH, nextsycl_audio_s2pro::ARCH,
+                           nextsycl_audio_voxcpm2::ARCH, nextsycl_audio_ming3::ARCH, nextsycl_audio_cosyvoice::ARCH, nextsycl_audio_seedvc::ARCH, nextsycl_audio_breezetts2::ARCH, nextsycl_audio_vibevoice::ARCH, nextsycl_audio_s2pro::ARCH,
                            nextsycl_audio_omnivoice::ARCH,
                            nextsycl_audio_voxtraltts::ARCH, nextsycl_audio_whisper::ARCH, nextsycl_audio_acestep::ARCH, nextsycl_audio_yue2::ARCH,
                            nextsycl_audio_sophon::ARCH, nextsycl_audio_haru::ARCH, nextsycl_audio_zonos3::ARCH, nextsycl_audio_voiceisolator::ARCH));

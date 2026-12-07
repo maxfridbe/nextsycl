@@ -3624,7 +3624,7 @@ export interface Methods {
    */
   "audio.isolate": { req: AudioIsolateReq; resp: any };
   /**
-   * Voice conversion (a voice converter: cosyvoice3-vc, Fun-CosyVoice3-0.5B's conversion path): a source recording's words, timing and delivery re-spoken in another voice - the target, a recording of that voice, or a saved voice - as a 24 kHz float WAV (system.files.get {kind: audio}). No text and no transcript are needed; the source is at most 30 s. A job like audio.speak
+   * Voice conversion (a voice converter: cosyvoice3-vc, Fun-CosyVoice3-0.5B's conversion path, speech; or seed-vc-sing, Seed-VC's singing model, which keeps the melody): a source recording's words, timing and delivery re-spoken (or re-sung) in another voice - the target, a recording of that voice, or a saved voice - as a float WAV (24 kHz; 44.1 kHz from seed-vc-sing; system.files.get {kind: audio}). No text and no transcript are needed; the source is at most 30 s (cosyvoice3-vc) or 120 s (seed-vc-sing). seed-vc-sing takes options {steps, cfg_rate, pitch_shift (semitones), auto_f0_adjust}. A job like audio.speak
    * @tags audio
    * @example {"source":"upload:up_1792400000_take1.wav","target":"upload:up_1792400001_narrator.wav"}
    */
@@ -4340,7 +4340,7 @@ export function client(post: Post, raw?: PostRaw) {
      */
     "audio.isolate": (req: AudioIsolateReq): Promise<any> => post("audio.isolate", req),
     /**
-     * Voice conversion (a voice converter: cosyvoice3-vc, Fun-CosyVoice3-0.5B's conversion path): a source recording's words, timing and delivery re-spoken in another voice - the target, a recording of that voice, or a saved voice - as a 24 kHz float WAV (system.files.get {kind: audio}). No text and no transcript are needed; the source is at most 30 s. A job like audio.speak
+     * Voice conversion (a voice converter: cosyvoice3-vc, Fun-CosyVoice3-0.5B's conversion path, speech; or seed-vc-sing, Seed-VC's singing model, which keeps the melody): a source recording's words, timing and delivery re-spoken (or re-sung) in another voice - the target, a recording of that voice, or a saved voice - as a float WAV (24 kHz; 44.1 kHz from seed-vc-sing; system.files.get {kind: audio}). No text and no transcript are needed; the source is at most 30 s (cosyvoice3-vc) or 120 s (seed-vc-sing). seed-vc-sing takes options {steps, cfg_rate, pitch_shift (semitones), auto_f0_adjust}. A job like audio.speak
      * @tags audio
      * @example {"source":"upload:up_1792400000_take1.wav","target":"upload:up_1792400001_narrator.wav"}
      */

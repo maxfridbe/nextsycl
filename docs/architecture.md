@@ -113,6 +113,9 @@ audio/                     AUDIO
   gepard     nextsycl-audio-gepard  Gepard 1.1: the Qwen3.5 backbone (gated attention of head 256) drawing a NanoCodec
                                  frame (32 FSQ heads) a step, the Q-Former voice compressor, the NanoCodec decoder and
                                  encoder from the .nemo, preset voices, a silo (the step as one recorded graph), stage checks
+  seedvc     nextsycl-audio-seedvc  Seed-VC singing voice conversion (GPL-3.0): Whisper-small content, RMVPE pitch, the
+                                 F0-conditioned DiT (U-ViT skips, RMSNorm from the time embedding), BigVGAN 44.1 kHz,
+                                 CAM++ style, chunked long sources, stage checks
   example    nextsycl-audio-example  a template
 
 model3d/                   3D

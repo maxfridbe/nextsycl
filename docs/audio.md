@@ -478,6 +478,23 @@ nextsycl audio check <reference dump dir> --model cosyvoice3-vc --stages mel,tok
 The pipeline, the parity per stage, the quality against the reference and Seed-VC's table, speed and memory are in
 [docs/ports/cosyvoice3-vc.md](ports/cosyvoice3-vc.md).
 
+### Singing: Seed-VC (card `seed-vc-sing`)
+
+Plachta's Seed-VC singing model (`audio/seedvc`, GPL-3.0; opt-in: `cosyvoice3-vc` stays the default converter) keeps the source's
+melody: Whisper-small content, RMVPE pitch, an F0-conditioned diffusion transformer, BigVGAN, 44.1 kHz out. `model: "seed-vc-sing"` on
+`audio.styletransfer`; the source is up to 120 s (windows of about 30 s, crossfaded), a target is cut to its first 25 s. Options
+(`options` in the call, `--opt-NAME` on the command line): `steps` (30), `cfg_rate` (0.7), `pitch_shift` (semitones, -24 to 24, 0) and
+`auto_f0_adjust` (true: the source's voiced pitch is moved to the target's median first; false keeps its register).
+
+```sh
+curl -s localhost:8000/rpc/audio.styletransfer -H "Authorization: Bearer $TOKEN" -d '{"model": "seed-vc-sing", "source": "upload:up_1_vocals.wav", "voice": "narrator", "options": {"pitch_shift": -2}}'
+nextsycl audio convert vocals.wav --target singer.wav --model seed-vc-sing --opt-pitch_shift -2
+nextsycl audio check <reference dump dir> --model seed-vc-sing --stages feat,whisper,mel,spk,rmvpe,shift,reg,dit,voc
+```
+
+The pipeline, the parity per stage, the singing quality (melody kept, likeness to the target), speed and memory are in
+[docs/ports/seedvc.md](ports/seedvc.md).
+
 ## Voice Isolator
 
 Inworld's Voice Isolator (`audio/voiceisolator`, cards `voice-isolator` and `voice-isolator-realtime`; Apache-2.0): a
