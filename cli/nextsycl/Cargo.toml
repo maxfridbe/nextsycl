@@ -60,6 +60,7 @@ nextsycl-audio-qwen3tts.workspace = true
 nextsycl-audio-voxcpm2.workspace = true
 nextsycl-audio-fireredtts3.workspace = true
 nextsycl-audio-gepard.workspace = true
+nextsycl-audio-dotstts.workspace = true
 nextsycl-audio-ming3.workspace = true
 nextsycl-audio-breezetts2.workspace = true
 nextsycl-audio-vibevoice.workspace = true

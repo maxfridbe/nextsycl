@@ -1,0 +1,15 @@
+[package]
+name = "nextsycl-audio-dotstts"
+description = "dots.tts on Intel Arc (SYCL): 48 kHz voice cloning from a recording (with its transcript, or its speaker vector alone); a Qwen2.5 LLM over continuous AudioVAE latents, a KV-cached flow-matching head, CAM++ speaker embeddings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-speakerenc.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-tok.workspace = true
+nextsycl-audio.workspace = true
+serde_json.workspace = true

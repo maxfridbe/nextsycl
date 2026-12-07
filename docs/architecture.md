@@ -30,7 +30,7 @@ crates/                    THE FOUNDATION - every kind uses it, it knows no kind
                                  its decoder (codes to 24 kHz) and encoder (a recording to codes), the resampler; on the
                                  audio library's codec kernels (q3t.h, mm3.h's convolutions) and the diffusion kernels
   speakerenc nextsycl-speakerenc the speaker encoders the speech engines share, on the card or the host: CAM++ on Kaldi's
-                                 fbank (FireRedTTS3, Ming-3.0-tts) and ECAPA-TDNN on a 24 kHz mel (Qwen3-TTS, Libra's
+                                 fbank (FireRedTTS3, Ming-3.0-tts, dots.tts) and ECAPA-TDNN on a 24 kHz mel (Qwen3-TTS, Libra's
                                  x-vector path, Sophon); each engine builds a plan (plain weights) from its own format
                                  (PyTorch state dict, ONNX, safetensors); the card path runs the audio library's
                                  `ns_audio_spk_*` kernels (`kernels/audio/speakerenc/spk.{h,cpp}`: float32 convolutions

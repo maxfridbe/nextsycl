@@ -591,6 +591,31 @@ nextsycl audio check <reference dump dir> --model gepard [--stages ids,codes,pre
 - A long text is said a group of sentences (about 30 words) at a time; no text normalization (write numbers as words).
   Details: [ports/gepard.md](ports/gepard.md).
 
+## dots.tts
+
+dots.tts SOAR (`audio/dotstts`, studio-dots-ai, Apache-2.0): voice cloning at 48 kHz - a Qwen2.5-1.5B LLM over the text
+and the recording's patches, a patch encoder feeding each made patch (4 AudioVAE latents, 0.16 s) back, an 18-block
+flow-matching head with a KV cache a step and guidance branch (10 Euler steps, guidance 1.2), CAM++ (on the card), the
+AudioVAE (a BigVGAN-style decoder). With the recording's transcript it continues the recording; without it the
+recording's speaker vector alone carries the voice. No built-in voices, no instructions.
+
+```bash
+nextsycl models pull dots-tts
+nextsycl audio gen "Please remember to bring your notebook." --model dots-tts --ref-audio r.wav [--ref-text "what it says"] [--language English] [--seed N]
+nextsycl audio check <reference dump dir> --model dots-tts [--stages tokens,speaker,frontend,vae,prefill,patches,free,codec,speed]
+```
+
+- **Checked** against the package's own code (`reference/dotstts/ref.py`, float32 on the CPU, its noise recorded):
+  schedule ids identical; the front end (trim, resamplers, fbank) 1e-7 to 2e-6; the x-vector 3e-6; the AudioVAE encoder
+  3e-5 and decoder 1e-6; patch encoder 4e-4, LLM 5e-4; each patch (teacher-forced) 3e-4 to 3e-2; stop probabilities 3e-6.
+- **Speed** (2026-12-07, half): tg B70 26 patches a second on a 27 s paragraph (6.25 is real time; 4.2x), B65 22 (3.5x);
+  a sentence warm 1.1 s / 1.4 s; prompt (pp) 0.8 s the first time, kept for the last 4 recordings. 4.6 GiB loaded, 8.2
+  GiB at a 60 s request's peak.
+- **Clone** (4 LibriSpeech speakers, 8 clips): likeness 0.960 (WavLM x-vector), WER 0.000; the recording alone 0.950 /
+  0.000; Qwen3-TTS Base 0.961 / 0.008, FireRedTTS3 0.953 / 0.008.
+- Text normalization (numbers, dates) is not ported; write them as words. Only the SOAR checkpoint (not MeanFlow / sCM /
+  streaming). Details: [ports/dots-tts.md](ports/dots-tts.md).
+
 ## Ming-3.0-tts
 
 Ming-3.0-tts (`audio/ming3`, inclusionAI's 0.5B checkpoint, MIT): speech in Chinese, English, Japanese, Korean, German,
@@ -615,7 +640,7 @@ Details, parity and clone scores: [ports/ming3-tts.md](ports/ming3-tts.md).
 
 ## Speaker encoders on the card (`crates/speakerenc`)
 
-One shared component runs the TTS engines' speaker encoders: CAM++ (FireRedTTS3, Ming-3.0-tts) and ECAPA-TDNN (Qwen3-TTS
+One shared component runs the TTS engines' speaker encoders: CAM++ (FireRedTTS3, Ming-3.0-tts, dots.tts) and ECAPA-TDNN (Qwen3-TTS
 Base and Libra's x-vector path, Sophon). `crates/speakerenc` holds the plan (batch norms folded into the weights), the
 fbank / mel front ends stay on the host, and `kernels/audio/speakerenc/spk.cpp` the float32 kernels; each engine's
 `campplus.rs` / `speaker.rs` loads its own format into the plan. Each has a host switch (`NS_FRT_CAMPP`, `NS_MG3_CAMPP`,

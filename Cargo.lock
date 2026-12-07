@@ -863,6 +863,7 @@ dependencies = [
  "nextsycl-audio-acestep",
  "nextsycl-audio-auk",
  "nextsycl-audio-breezetts2",
+ "nextsycl-audio-dotstts",
  "nextsycl-audio-example",
  "nextsycl-audio-fireredtts3",
  "nextsycl-audio-gepard",
@@ -985,6 +986,19 @@ dependencies = [
  "nextsycl-core",
  "nextsycl-diffusion",
  "nextsycl-gguf",
+ "nextsycl-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextsycl-audio-dotstts"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
+ "nextsycl-speakerenc",
  "nextsycl-tok",
  "serde_json",
 ]

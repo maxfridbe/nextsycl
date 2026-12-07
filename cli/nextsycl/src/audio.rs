@@ -41,7 +41,7 @@ nextsycl audio transcribe FILE [--model ID | --dir DIR] [--language L] [--transl
                    [--json] [--gpu N]   (speech to text: a recogniser, whisper-large-v3-turbo; any rate, WAV, MP3, FLAC, Ogg, M4A)
 nextsycl audio isolate FILE [--model ID | --dir DIR] [--lookahead-ms 0|20|40] [--chunk-seconds S] [--overlap-seconds S] [--out DIR]
                    [--repeat N] [--opt-NAME VALUE]... [--gpu N]   (a voice isolator: FILE-voice.wav and FILE-background.wav, float, at its rate)
-nextsycl audio check <dump dir> [--model ID | --dir DIR] [--stages ar,dit,voc,chunks | prompt,frames,codec,speed | mel,encoder,logits,transcribe | prompt,lm,head,codec,run | text,prompt,spk,venc,prefill,steps,decode | prompt,frames,flow,codec | tokens,speaker,redae,prefill,dit,patches,codec | ids,codes,prefix,prefill,frames,codec | mel,ear,lm,check,write | mel,tower,ids,text,vae,dit,sample | talker,speak | prompt,encode,pass,run,codec,post | codec,prompt,frames,speed | prompt,lm,forced,decoder,speaker,encoder,stream,align,edit | vaebench --source SONG [--against EARLIER-DIR]] [--gpu N | --gpus A,B]
+nextsycl audio check <dump dir> [--model ID | --dir DIR] [--stages ar,dit,voc,chunks | prompt,frames,codec,speed | mel,encoder,logits,transcribe | prompt,lm,head,codec,run | text,prompt,spk,venc,prefill,steps,decode | prompt,frames,flow,codec | tokens,speaker,redae,prefill,dit,patches,codec | tokens,speaker,frontend,vae,prefill,patches,free,codec,speed | ids,codes,prefix,prefill,frames,codec | mel,ear,lm,check,write | mel,tower,ids,text,vae,dit,sample | talker,speak | prompt,encode,pass,run,codec,post | codec,prompt,frames,speed | prompt,lm,forced,decoder,speaker,encoder,stream,align,edit | vaebench --source SONG [--against EARLIER-DIR]] [--gpu N | --gpus A,B]
 nextsycl audio engines | selftest [--gpu N]";
 
 /// The audio engines this program has (audio/<arch>)
@@ -49,7 +49,7 @@ pub fn engines() -> Vec<nextsycl_audio::AudioKind> {
     vec![nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_breezetts2::kind(),
          nextsycl_audio_vibevoice::kind(), nextsycl_audio_s2pro::kind(), nextsycl_audio_omnivoice::kind(),
          nextsycl_audio_voxtraltts::kind(), nextsycl_audio_whisper::kind(), nextsycl_audio_acestep::kind(), nextsycl_audio_yue2::kind(), nextsycl_audio_sophon::kind(), nextsycl_audio_haru::kind(),
-         nextsycl_audio_zonos3::kind(), nextsycl_audio_voiceisolator::kind(), nextsycl_audio_fireredtts3::kind(), nextsycl_audio_gepard::kind(), nextsycl_audio_example::kind()]
+         nextsycl_audio_zonos3::kind(), nextsycl_audio_voiceisolator::kind(), nextsycl_audio_fireredtts3::kind(), nextsycl_audio_gepard::kind(), nextsycl_audio_dotstts::kind(), nextsycl_audio_example::kind()]
 }
 
 fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
@@ -70,8 +70,11 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
         let auk = dir.join("auk_base.safetensors").is_file();
         let ming3 = dir.join("campplus.onnx").is_file() && dir.join("model.safetensors").is_file();
         let gepard = dir.join("gepard_config.json").is_file();
+        let dotstts = dir.join("latent_stats.pt").is_file() && dir.join("vocoder.safetensors").is_file();
         let (arch, files) = if gepard {
             (nextsycl_audio_gepard::ARCH, nextsycl_audio_gepard::files_in(dir).map_err(|e| e.0)?)
+        } else if dotstts {
+            (nextsycl_audio_dotstts::ARCH, nextsycl_audio_dotstts::files_in(dir).map_err(|e| e.0)?)
         } else if auk {
             (nextsycl_audio_auk::ARCH, nextsycl_audio_auk::files_in(dir).map_err(|e| e.0)?)
         } else if ming3 {
@@ -285,6 +288,7 @@ fn gen(cfg: &Config, args: &[String]) -> Result<(), String> {
         "vibevoice" => 7.5,
         nextsycl_audio_fireredtts3::ARCH => nextsycl_audio_fireredtts3::PPS as f64,
         nextsycl_audio_gepard::ARCH => nextsycl_audio_gepard::FPS as f64,
+        nextsycl_audio_dotstts::ARCH => nextsycl_audio_dotstts::PPS as f64,
         nextsycl_audio_s2pro::ARCH => nextsycl_audio_s2pro::FPS as f64,
         nextsycl_audio_omnivoice::ARCH => nextsycl_audio_omnivoice::FPS as f64,
         nextsycl_audio_zonos3::ARCH => nextsycl_audio_zonos3::FPS as f64,
@@ -510,6 +514,10 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("ids,codes,prefix,prefill,frames,codec").split(',').collect();
         let e = nextsycl_audio_gepard::Gepard::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextsycl_audio_gepard::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextsycl_audio_dotstts::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("tokens,speaker,vae,prefill,patches,codec").split(',').collect();
+        let e = nextsycl_audio_dotstts::DotsTts::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextsycl_audio_dotstts::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
     } else if m["arch"] == nextsycl_audio_auk::ARCH {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("mel,tower,ids,text,vae,dit,sample").split(',').collect();
         let e = nextsycl_audio_auk::Auk::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;

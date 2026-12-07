@@ -184,6 +184,9 @@ pub struct Campp {
     /// the norm before the statistics (None: the ReLU alone)
     pub out_bn: Option<Bn>,
     pub dense: Conv1,
+    /// a floor under the pooled standard deviations (0: none). 3D-Speaker's masked pooling (dots.tts calls CAM++ with
+    /// lengths) takes sqrt(max(variance, 0.01)): 0.1
+    pub std_floor: f32,
     /// the network on the card, when it is there
     gpu: Option<CamppGpu>,
 }
@@ -268,7 +271,7 @@ impl Campp {
 
     /// A plan from its parts (an engine whose weights are not a PyTorch checkpoint fills them itself)
     pub fn new(conv1: Conv2, res: Vec<ResBlock>, conv2: Conv2, tdnn: Conv1, blocks: Vec<Block>, out_bn: Option<Bn>, dense: Conv1) -> Campp {
-        Campp { conv1, res, conv2, tdnn, blocks, out_bn, dense, gpu: None }
+        Campp { conv1, res, conv2, tdnn, blocks, out_bn, dense, std_floor: 0.0, gpu: None }
     }
 
     /// Run the network on `gpu` from now on (the audio library's `ns_audio_spk_*` kernels)
@@ -307,7 +310,7 @@ impl Campp {
             return Err(Error(format!("{} values are not {t} frames of 80 (at least 4)", fb.len())));
         }
         match &self.gpu {
-            Some(g) => g.embed(fb, t),
+            Some(g) => g.embed(fb, t, self.std_floor),
             None => self.embed_fbank_host(fb, t),
         }
     }
@@ -397,7 +400,7 @@ impl Campp {
             let m = row.iter().sum::<f32>() / l as f32;
             let v = row.iter().map(|a| (a - m) * (a - m)).sum::<f32>() / (l as f32 - 1.0).max(1.0);
             stats[ci] = m;
-            stats[c + ci] = v.sqrt();
+            stats[c + ci] = v.sqrt().max(self.std_floor);
         }
         let (e, _) = c1(&self.dense, &stats, 1, false);
         Ok(e)
@@ -536,7 +539,7 @@ impl CamppGpu {
         Ok((l + 2 * c.pad - c.dil * (c.k - 1) - 1) / c.stride + 1)
     }
 
-    fn embed(&self, fb: &[f32], t: usize) -> Result<Vec<f32>> {
+    fn embed(&self, fb: &[f32], t: usize, std_floor: f32) -> Result<Vec<f32>> {
         // [80, t]: frequency by time
         let x: Vec<f32> = (0..80).flat_map(|f| (0..t).map(move |i| fb[i * 80 + f])).collect();
         let xin = self.buf(80 * t)?;
@@ -579,6 +582,12 @@ impl CamppGpu {
         let stats = self.buf(2 * ch)?;
         // SAFETY: cur [ch, l], stats 2 x ch.
         ffi::check(unsafe { (self.k.stats)(self.gpu.raw(), cur.fp(), ch as i64, l as i64, self.wp(self.out_pre), stats.fp()) }, "campp statistics")?;
+        if std_floor > 0.0 {
+            // the floor on the host (2 x ch floats): the shared statistics kernel has none
+            let mut v = stats.to_f32()?;
+            v[ch..].iter_mut().for_each(|s| *s = s.max(std_floor));
+            stats.write(0, &crate::util::bytes(&v))?;
+        }
         let e = self.buf(self.dense.co)?;
         self.conv1d(stats.fp(), 1, &self.dense, None, false, e.fp())?;
         e.to_f32()

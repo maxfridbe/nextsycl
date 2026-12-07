@@ -29,7 +29,7 @@ of these cards has been read yet.
 | 2 | AuK | Sep 2026 | ~3 months | 1.6k | MIT | Tencent-Hunyuan/AuK | no |
 | 3 | FireRedTTS3 | Aug 2026 | ~4 months | 1.7k | Apache-2.0 | FireRedTeam/FireRedTTS3 | no |
 | 4 | Gepard | Jun 2026 | ~5.5 months | 24 (train) / 15 (infer) | Apache-2.0 | nineninesix-ai/gepard-train | ported (`gepard`, 1.1; docs/ports/gepard.md), not deployed |
-| 5 | dots.tts | Jun 2026 | ~6 months | 1.4k | Apache-2.0 | studio-dots-ai/dots.tts | no |
+| 5 | dots.tts | Jun 2026 | ~6 months | 1.4k | Apache-2.0 | studio-dots-ai/dots.tts | ported 2026-12-07 (`dots-tts`, SOAR; not deployed; docs/ports/dots-tts.md) |
 | 6 | OmniVoice | Apr 2026 | ~8 months | 17.7k | Apache-2.0 | k2-fsa/OmniVoice | yes (`omnivoice`) |
 | 7 | LongCat-AudioDiT | Mar 2026 | ~8 months | 596 | MIT | meituan-longcat/LongCat-AudioDiT | no |
 | 8 | MOSS-TTS | Feb 2026 (v1.5 May 2026) | ~10 months | 4.4k | Apache-2.0 | OpenMOSS/MOSS-TTS | no |

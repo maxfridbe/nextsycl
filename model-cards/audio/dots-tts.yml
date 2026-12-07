@@ -1,0 +1,58 @@
+# dots.tts SOAR (48 kHz voice cloning from a recording, with its transcript or without)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: dots-tts
+kind: audio
+family: dots.tts
+released: 2026-06-04             # Hugging Face createdAt of dots-studio/dots.tts-soar (the original model)
+arch: dotstts
+license: apache-2.0
+commercial: true
+license_note: 'dots.tts (studio-dots-ai, Apache-2.0: the weights, the code and the CAM++ speaker encoder it carries); it clones voices: clone only your own or one you have permission to use.'
+title: dots.tts SOAR (speech in a voice cloned from a recording, with its transcript or without; 48 kHz)
+summary: 'studio-dots-ai''s dots.tts (SOAR checkpoint) speaks at 48 kHz in a voice cloned from a short recording: with the recording''s transcript it continues the recording (closest likeness), without it the recording''s speaker vector carries the voice. Checked against the reference to float32 round-off; about 4x real time on a B70 (3.5x on a B65) in about 8 GiB.'
+about: 'dots.tts SOAR: a 2B fully continuous autoregressive model - Qwen2.5-1.5B over the text and the recording''s patches, a 24-layer patch encoder feeding each made patch (4 AudioVAE latents, 0.16 s) back, an 18-block flow-matching head with a KV cache (10 Euler steps, guidance 1.2) and a CAM++ speaker vector, an EOS head; a BigVGAN-style AudioVAE at 48 kHz. No built-in voices, no instructions: the voice and its manner come from the recording.'
+gpus: '0,1'
+vram_gib: 8.5                   # its memory on the card when it runs: 4.6 GiB loaded, 8.2 GiB at the peak of a request sized for 60 s (measured on a B65 and a B70)
+# Speed (docs/ports/dots-tts.md): tg B70 26 patches/s on a 27 s paragraph (6.25 = real time; 4.2x), B65 22 (3.5x); a sentence warm in 1.1 s / 1.4 s.
+speech:
+- clone
+- transcript                    # the recording's transcript, when sent, is the start of the prompt (continuation)
+annotations_note: 'Plain text: no inline tags, no instructions. `language` adds the model''s language tag ([EN], [ZH] ...); without it there is none (the reference''s default). The reference''s text normalization (numbers, dates) is not ported: write numbers as words. One generation for the whole text: up to 500 patches (80 s) with the recording''s.'
+annotations: []
+defaults:
+  seconds: 60.0
+  steps: 10
+  cfg: 1.2
+env: {}
+files:
+  model:
+    key: dots-tts-soar-model
+    url: https://huggingface.co/dots-studio/dots.tts-soar/resolve/2f9b3e18d70d670d4c701da2dc55ded5755815ce/model.safetensors
+    size: 4396289197
+    sha256: 2787e6d4fe0b27ac33d28072abcadef53802c841bff037f3ee1f6bb5e1d3a2ce
+    path: dots-tts/soar/model.safetensors
+  vocoder:
+    key: dots-tts-soar-vocoder
+    url: https://huggingface.co/dots-studio/dots.tts-soar/resolve/2f9b3e18d70d670d4c701da2dc55ded5755815ce/vocoder.safetensors
+    size: 723585584
+    sha256: c0e45c08f480df67ac4c354b465355fcc7e2f6c8765263b6dfeddd1f4671c93d
+    path: dots-tts/soar/vocoder.safetensors
+  speaker:
+    key: dots-tts-soar-speaker
+    url: https://huggingface.co/dots-studio/dots.tts-soar/resolve/2f9b3e18d70d670d4c701da2dc55ded5755815ce/speaker_encoder.safetensors
+    size: 29150484
+    sha256: 1cf3861c9dee79e4db34bd0b8a4155e68bed27a7c6274e168bb6ee4fed191c85
+    path: dots-tts/soar/speaker_encoder.safetensors
+  stats:
+    key: dots-tts-soar-stats
+    url: https://huggingface.co/dots-studio/dots.tts-soar/resolve/2f9b3e18d70d670d4c701da2dc55ded5755815ce/latent_stats.pt
+    size: 3197
+    sha256: 313b13af56d659ecf869d5f854508fcf823c8f957aefc6bc05244991abd6ffe1
+    path: dots-tts/soar/latent_stats.pt
+  tokenizer:
+    key: dots-tts-soar-tokenizer
+    url: https://huggingface.co/dots-studio/dots.tts-soar/resolve/2f9b3e18d70d670d4c701da2dc55ded5755815ce/tokenizer.json
+    size: 11423263
+    sha256: c16521f66774c7a4774e5303b7c8ec5c99830c0be5aef6c6edde3ca2a5e05dd0
+    path: dots-tts/soar/tokenizer.json
+guide: guides/dots-tts.md
