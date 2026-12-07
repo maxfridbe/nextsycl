@@ -607,3 +607,126 @@ needs the prompt kernels or a 7-token block), and the rollback here already hand
 - A drafter head part that keeps CJK (measured histogram) would give the +3-5% safely.
 - Below 2,048 tokens the draft / verify passes run eager (the selection size is a kernel argument); a top-k size read from
   the card would let them record too (MTP graphs gained 1-2% past 2,048).
+
+## Round 7: the step profiled, graphs from the first pool, a safe drafter head, DFlash 2 tried (2026-12-07)
+
+Build copy `/var/mnt/4TBSSD/nscopy-q4moe`, work dir `q4moe-work` (`r7build.sh` silo sources + binary in 12 GB containers,
+`r7test.sh` greedy ids per switch set against `NS_Q4_MTP=0` - the long prompt, 32 generated, and the short one, 200 with
+the ignored-EOS tail -, `r7speed.sh` the 1M-session rows, `dfsmoke.sh` / `dfdbg.sh` the DFlash 2 runs, `cover.py` the
+head-part coverage of generated text; `r6dist/` round 6's dist for the "before" rows). Everything is in the engine and the
+silo (`dflash.cpp`), each behind its switch.
+
+| change | file | switch | what | numerics |
+|---|---|---|---|---|
+| the step profile | engine `step`, `draft_graphed`, `verify_graphed` | `NS_Q4_MTP_PROF` | a drafting step's parts timed on the host, the GPU's by their read-backs | none |
+| graphs from the first pool | engine `graph_pos`, `graph_pools`, `qsa_layer` | `NS_Q4_GRAPHS_FROM` (default 0; 2048 = round 6) | decode, draft and verify passes record from position 3 on. A recorded pass's selection size is its pools: below the indexer's 512 rounded up to 64 (a recording serves 256 positions), then 512 as before. With more pools selected than a row has complete, the silo top-k lists the complete ones first in ascending order (the -inf scores last) and the split attention reads the row's own share `Kr` - a one-row eager pass's items, parts and sums. (A first build used 512 at every length: short chats lost 2-5%, the empty parts and the 1,024-pool scores cost more than the launches saved.) | **bit for bit**: `NS_Q4_MTP=0` ids = round 6's on both cards; graphed = eager = `NS_Q4_GRAPHS_FROM=2048` |
+| pipelined verify inputs | engine `io_write`, `draft_graphed`, `verify_graphed` | `NS_Q4_MTP_PIPE` (default 1) | positions written once a step (the draft's are the verify pass's), the pending token's engram rows gathered and queued while the draft runs, its embedding not written twice, the fixed buffers filled through the upload ring without a wait | none |
+| greedy picks on the card | engine `verify_graphed`, `Rows` | with `NS_Q4_MTP_PIPE` | a greedy sampler (`Sampler::greedy`): each verify row's token by the silo argmax, 8 bytes a row read instead of 1 MB of logits and the host's argmax | none (the first index of the largest, as the sampler's) |
+| the head part, safe | engine `whole_head`, `note_tokens`, `part_ranges`, `cjk_block` | `NS_Q4_MTP_VOCAB` (default **65536** now), `NS_Q4_MTP_VOCAB_FALLBACK` (0.1), `NS_Q4_MTP_VOCAB_CJK` | the drafter's head on ids below 65,536 + the control tokens, unless the session's committed tokens (prompt and generated) are more than 10% outside: then the whole head. Optionally the first L ids of the CJK block (found at load) as a third product | none (only the drafts change) |
+| DFlash 2 | `dflash.rs`, silo `dflash.cpp` | `NS_Q4_DFLASH` (a file), `NS_Q4_DFLASH_DRAFTS`, `NS_Q4_DFLASH_CAUSAL` | below | **bit for bit** (the verify pass decides) |
+
+**The profile (B65, `NS_Q4_MTP_PROF`, ms a drafting step):**
+
+| prompt | draft inputs (host) | draft (GPU, to its read) | verify inputs (host) | verify (GPU, to the logits' read) | sampling | rollback | the step |
+|---|---|---|---|---|---|---|---|
+| chat (111) | 0.02 | 1.87 | 0.31 | 21.28 | 0.46 | 0.11 | 24.07 |
+| 8K | 0.07 | 2.09 | 0.76 | 24.40 | 0.48 | 0.08 | 27.59 |
+
+The draft is ~2 ms of the step, not ~3 (round 6's estimate was the step's difference); the host parts are ~1 ms (4%), of
+which the logits' read and the host argmax were the largest (0.46 ms: now on the card for greedy samplers) - the
+verify pass is 88%. The draft's GPU part is the MTP block (one QSA layer + MoE) and its head (~0.75 ms whole, ~0.2 ms on
+the 64K part). A device gather of the guess's embedding row was not done: the verify pass needs the guess's engram rows
+too, 16 rows of an 11.5 GB table only the host reads, so the round trip stays; what it costs is in "verify inputs".
+
+**Speed (B70, GPU 0, 1M-cell session, `r7speed.sh` tag s3, one lock window, back to back; chat / zh / ru = a ~100-token
+travel question in English / Chinese / Russian, zh2 a Chinese tea-history question, code = a Rust CSV-to-JSON program
+(300 generated), 200 generated for the short ones, 2K / 8K / 32K = `speed3.sh`'s prompts with 128; `--effort low`;
+pp = prompt tokens/s, tg = generation tokens/s; "round 6" = `r6dist/` with `NS_Q4_MTP=1`; every row's ids equal the
+first variant's):**
+
+| prompt | pp round 6 / 7 | tg no drafts | tg round 6 MTP | tg round 7 MTP (default) | tg round 7, whole head | drafts accepted (round 7) |
+|---|---|---|---|---|---|---|
+| chat (111) | 532 / 498 | 78.0 | 93.9 | **103.2** (+9.9%) | 98.4 | 83 of 116 |
+| zh (79) | 344 / 431 | 79.0 | 98.1 | **104.9** (+6.9%) | 105.2 | 87 of 113 (whole head: fallback) |
+| ru | 275 / 371 | 78.5 | 93.1 | **101.8** (+9.4%) | 99.0 | 84 of 116 (whole head: fallback) |
+| code (133) | 637 / 667 | 79.0 | 110.4 | **118.8** (+7.6%) | 118.8 | 146 of 154 |
+| 2K (1,949) | 2,672 / 2,885 | 72.7 | 91.3 | **99.9** (+9.3%) | 94.9 | 58 of 69 |
+| 8K (7,929) | 2,813 / 2,872 | 73.7 | 87.7 | **96.8** (+10.4%) | 94.0 | 56 of 72 |
+| 32K (32,091) | 2,644 / 2,683 | 71.8 | 89.1 | **97.2** (+9.1%) | 94.5 | 57 of 70 |
+
+(pp is the prompt pass, unchanged; its short-prompt numbers move by load and are noise.) Against round 6 the default
+gains 7-10% everywhere; the whole-head column shows the part head's share (+0-5% where the text is in it, nothing where
+the fallback takes the whole head), the rest is graphs below 2,048 + the pipelined inputs + the greedy picks.
+
+**Which part of the gain is which (B70, tag s2, same window):**
+
+| prompt | round 6 (two runs) | graphs from 2,048, pipe + greedy | short graphs, no pipe | round 7 (whole head) | + 64K head | 64K + CJK 24K |
+|---|---|---|---|---|---|---|
+| chat | 94.5 / 97.5 | 95.8 | 98.1 | 102.7 | 105.1 | 105.6 |
+| zh | 97.8 / 100.9 | 100.9 | 102.6 | 105.2 | 106.0 (fallback) | 102.8 (83 of 117: 6% of its tokens outside) |
+| code | 110.8 / 110.9 | 112.4 | 114.9 | 118.7 | 119.6 | 120.4 |
+| 2K | 91.6 / 90.7 | 95.2 | 91.6 | 96.4 | 97.8 | 97.6 |
+| 8K | 87.7 / 88.2 | 91.2 | 86.7 | 91.4 | 94.1 | 93.6 |
+
+Below 2,048 tokens the graphs pay (+3-5% on short chats: an eager step there is host-bound); past it the pipelined
+inputs and greedy picks pay (+3-4% at 8K). 
+
+**The head part (task 3).** `cover.py` on the generated text: ids below 65,536 hold 97.5% of an English chat's tokens,
+97% of code, 98-100% of the long documents, 49% / 36% of the two Chinese chats and 56% of the Russian one; the CJK block's
+first 24,576 ids (from 95,726) add Chinese to 94%. A part with a CJK range (`NS_Q4_MTP_VOCAB_CJK`) still loses on Chinese
+- the 6% of tokens outside it are drafts that cannot hit (83 of 117 accepted against 87 of 113, tg 102.8 vs 105.2) - and
+49,152 + CJK loses on code (139 of 161: code wants ids 49-65K). What makes the 64K part safe is the per-session
+fallback: a session more than 10% outside drafts with the whole head (round 6's part without it: a Chinese chat tg 98 ->
+81). So the default is now 65,536 + the fallback; `NS_Q4_MTP_VOCAB_CJK` stays an option.
+
+**DFlash 2 (`NS_Q4_DFLASH`, time-boxed).** The drafter is `RadixArk/Qwen4-35B-A3B-Dflash2` as `dzannotti/Qwen4-35B-A3B-DFlash2-GGUF`'s
+Q8_0 (431 MB, sha256 7a6e254e...; at `/var/mnt/4TBSSD/nextsycl-models/qwen4-35b-a3b-dflash2/`; **no license declared
+upstream**). Its graph follows Strata's DFlash2 drafter (Niko1221/Strata `engine/src/core/dflash2.cpp`, read for the
+semantics, not copied): context = the mean of the 4 streams after layers 19 / 23 / 27 / 31 / 35 (the file's
+`target_layers` 20..36 count HF's hidden states) -> `fc` (10,240 -> 2,048) -> `hidden_norm` -> each layer's K (norm, rope
+1e7 on 128) and V into a ring of 2,064 slots (the 2,048-position window); the block = embed(pending token) + 7 x
+embed(`<|MASK|>` 248077) at positions s .. s + 7, 5 layers of rms -> grouped dynamic 2-tap conv (`attn_conv` / `ffn_conv`:
+`base_kernel` + a per-row kernel from `kernel_projection`, groups of 16, over the block's rows) -> GQA attention (16 / 2
+heads) over the ring and the block's 8 rows -> o -> conv + residual -> the same around a SwiGLU 6,144 MLP; the final norm,
+the target's head on rows 1..7, each row's top 16, then the selector's walk (score = logit + (pred[prev] . hp_i) .
+succ[cand], codebooks of 256 a token). Only committed rows enter the ring (the kept rows of a verify pass, after it).
+The verify pass is the MTP machinery's (8 rows, DeltaNet snapshots, rolled back to the rows kept; the silo's few-row
+kernels take 8, so the block's 7 guesses fit), graphed as the MTP verify pass. The drafter runs eager (~4.4 ms a block on
+the B65). Kernels in the silo's `dflash.cpp` (taps, conv, ring, block attention, top-16, selector); host in `dflash.rs`.
+
+Exact: every DFlash run's ids equal `NS_Q4_MTP=0`'s (chat, code, the r7test prompts, 7 and 3 guesses, both cards).
+
+**DFlash 2 against MTP (B70, `dfsmoke.sh` tag b70, one window; tg; drafts accepted of made, verify passes; AL = tokens a
+step):**
+
+| prompt | no drafts | MTP (round 7 default) | DFlash 7 guesses | DFlash 3 guesses |
+|---|---|---|---|---|
+| code (300) | 76.4 | **120.2** (146 of 154; AL 1.95) | 96.0 (212 of 616, 88 steps; AL 3.41) | 112.1 (187 of 336; AL 2.67) |
+| chat (200) | 76.0 | **104.2** (83 of 116; AL 1.72) | 51.4 (88 of 777, 111 steps; AL 1.79) | 77.2 (87 of 336; AL 1.78) |
+| 8K (128) | 71.0 | **94.1** (56 of 72; AL 1.78) | 52.2 (73 of 385, 55 steps; AL 2.33) | 73.3 (66 of 186; AL 2.06) |
+
+Step profile (B70, 7 guesses): the block 2.7-3.4 ms, the 8-row verify pass 30.7 ms (chat) / 39.6 ms (8K) against MTP's
+2-row pass and draft at ~17-19 ms; B65: 4.4 ms and 47.6-48.1 ms. The drafter works - on code it guesses 3.4 tokens a
+step (the card's own figures: AL 4.5-4.9 on HumanEval / MBPP with thinking, 3.0 on MT-Bench) - but an 8-row verify pass
+costs ~2.6 one-row steps here: each row routes its own 8 of 256 experts and the silo's few-row expert kernels read every
+(row, expert) pair's weights (~64 expert reads a layer for 8 rows), so the pass grows with its rows almost linearly. On
+chat the drafter's guesses after the first are rarely kept (AL 1.8, no better than MTP's one guess). It loses everywhere
+on these cards; kept as an option (`NS_Q4_DFLASH`, `NS_Q4_DFLASH_DRAFTS`), no card change. (Causal block attention
+`NS_Q4_DFLASH_CAUSAL=1` drafted as well as the full block on the code prompt's first 120 tokens, B65: 85 vs 84 kept.)
+
+**Exactness.** B70 (`r7test.sh` tag a2, final binary) and B65 (tag c2): `NS_Q4_MTP=0`, round 6's binary without drafts,
+graphs from 2,048 and from the first pool, MTP default (64K head + fallback), eager, no pipe, 2 and 3 drafts (gated),
+the whole head, the 64K head without fallback, 64K + CJK 24K, DFlash 7 and 3 guesses - the long prompt's 32 ids and the
+short prompt's 200 **all equal** `NS_Q4_MTP=0`'s, on both cards; every `r7speed.sh` / `dfsmoke.sh` row generated the
+no-draft ids. `llm check` (B70, `chk6.sh`): long against llama.cpp Q4 l_last-38 0.977802, logits 0.973094; short against
+F32 logits 0.999934 - round 6's numbers to the last digit.
+
+**What is left after round 7:**
+
+- The verify pass is ~88% of a drafting step (B65 chat: 21.3 of 24.1 ms). A two-row pass costs ~1.25 one-row passes and
+  an 8-row one ~2.6: the few-row routed experts read each (row, expert) pair's weights. A few-row expert kernel that
+  reads an expert once for every row that picked it (how many experts a pass's rows share is not measured yet) would cut both the
+  MTP verify pass and DFlash's; DFlash (AL 3.4 on code) would pay on code once an 8-row pass costs under ~1.7 steps.
+- DFlash itself: the drafter runs eager (~2.7 ms on the B70; a graph like the MTP draft's would save ~1 ms); its ring is
+  not in a checkpoint (a mounted conversation drafts poorly until its window refills); upstream has no license.
+- The MTP draft (~2 ms) is its QSA layer + MoE + head; the head is ~0.2 ms on the 64K part. Little left there.
