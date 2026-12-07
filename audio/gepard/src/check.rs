@@ -124,7 +124,7 @@ pub fn run(e: &Gepard, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String))
         let mut tr = Trace::default();
         let t = Instant::now();
         let s = Sampling { temperature: 0.0, ..Sampling::default() };
-        let got = e.frames(prefix.as_deref(), &want_ids, &s, &mut crate::Rng::new(0), t, &mut |_| Ok(()), Some(&teacher), Some(&mut tr))?;
+        let got = e.frames(prefix.as_deref(), &want_ids, &s, &mut crate::Rng::new(0), t, &mut |_| Ok(()), &mut |_| Ok(()), Some(&teacher), Some(&mut tr))?;
         let took = t.elapsed().as_secs_f64();
         let hid: Vec<f32> = tr.rows.concat();
         let lg: Vec<f32> = tr.logits.iter().flat_map(|l| l.iter().copied()).collect();
@@ -155,10 +155,14 @@ pub fn run(e: &Gepard, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String))
     if stages.contains(&"codec") {
         let fr = codes_of(&read_npy(&dir.join("frames.npy"))?.1);
         let frames: Vec<[u8; CHANNELS]> = fr.chunks_exact(CHANNELS).map(|c| c.try_into().expect("32 codes")).collect();
+        let whole = e.codec.decode_whole(&e.ops, &frames)?;
+        report(log, &mut worst, "codec decoder, one pass", &whole, &f32s("speech.npy")?);
+        // the windows' primitives made first (as the engine does at load), then timed
+        e.codec.warm(&e.ops)?;
         let t = Instant::now();
         let wav = e.codec.decode(&e.ops, &frames)?;
         let took = t.elapsed().as_secs_f64();
-        report(log, &mut worst, &format!("codec decoder ({:.2} s)", wav.len() as f64 / crate::codec::RATE as f64), &wav, &f32s("speech.npy")?);
+        report(log, &mut worst, &format!("codec decoder, windows {:?} ({:.2} s)", e.codec.windows(), wav.len() as f64 / crate::codec::RATE as f64), &wav, &f32s("speech.npy")?);
         log(format!("{:<28} {took:.3} s", "decode time"));
     }
     if stages.contains(&"speed") {

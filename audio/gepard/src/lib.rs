@@ -59,6 +59,9 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "cfg-frames", env: "NS_GP_CFG_FRAMES", value: "0", help: "with guidance (cfg > 1), guide only the first N frames (0: all of them)", at: At::Request },
     EngineOption { name: "split", env: "NS_GP_SPLIT", value: "0|1", help: "a long text said a group of sentences (about 30 words) at a time (the default 1; 0: one utterance)", at: At::Request },
     EngineOption { name: "gap-ms", env: "NS_GP_GAP_MS", value: "120", help: "the silence between the groups of sentences", at: At::Request },
+    EngineOption { name: "stream-first", env: "NS_GP_STREAM_FIRST", value: "8", help: "streamed: the first sound after this many frames (46 ms each)", at: At::Request },
+    EngineOption { name: "stream-every", env: "NS_GP_STREAM_EVERY", value: "32", help: "streamed: then a piece of sound every this many frames", at: At::Request },
+    EngineOption { name: "warm", env: "NS_GP_WARM", value: "0|1", help: "1 (default): the first request's costs paid at load (the decoder's and the prompt's oneDNN primitives, the silo's sessions, the presets' speaker tokens)", at: At::Load },
 ];
 
 pub fn kind() -> AudioKind {
@@ -274,17 +277,20 @@ impl Branch<'_> {
     fn start(&mut self, e: &Gepard, rows: &[f32]) -> Result<Vec<f32>> {
         let n = rows.len() / HIDDEN;
         self.last = n - 1;
-        match &mut self.side {
+        // zero rows after the prompt to a whole bucket: a few shapes of products for every prompt (oneDNN's primitives
+        // made at load). The prompt's rows never see them (causal); the steps write their cache positions before reading
+        let mut padded = rows.to_vec();
+        padded.resize(bucket(n) * HIDDEN, 0.0);
+        let s = match &mut self.side {
             Side::Fast(f) => {
-                e.lm.prefill(&e.ops, &e.nsd, &mut f.sess, rows)?;
                 f.pos.write(0, &(n as i32).to_le_bytes())?;
-                e.lm.logits(&e.ops, &f.sess, n - 1)
+                &mut f.sess
             }
-            Side::Plain(s) => {
-                e.lm.prefill(&e.ops, &e.nsd, s, rows)?;
-                e.lm.logits(&e.ops, s, n - 1)
-            }
-        }
+            Side::Plain(s) => &mut **s,
+        };
+        e.lm.prefill(&e.ops, &e.nsd, s, &padded)?;
+        s.len = n;
+        e.lm.logits(&e.ops, s, n - 1)
     }
 
     /// A frame fed back; the heads' logits of the new row
@@ -335,14 +341,23 @@ pub struct Gepard {
     kern: Option<Kern>,
     graph: bool,
     fast: Mutex<[Option<Fast>; 2]>,
+    /// every preset's speaker tokens, made at load (warm)
+    presets: Mutex<BTreeMap<String, Arc<Vec<f32>>>>,
 }
 
 /// The silo's sessions are made for at least this many prompt rows and positions (so one recording serves most requests)
 const FAST_ROWS: usize = 256;
 const FAST_POSITIONS: usize = MAX_FRAMES + 512;
+/// A prompt's rows are prefilled in multiples of this (zeros after it); the buckets up to `WARM_ROWS` warmed at load
+const BUCKET: usize = 32;
+const WARM_ROWS: usize = 128;
+
+fn bucket(rows: usize) -> usize {
+    rows.max(1).next_multiple_of(BUCKET)
+}
 
 impl Gepard {
-    pub fn load(files: &ModelFiles, gpu: &Arc<Gpu>, _o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Gepard> {
+    pub fn load(files: &ModelFiles, gpu: &Arc<Gpu>, o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Gepard> {
         let t0 = Instant::now();
         nextsycl_core::use_kind("audio");
         let (mp, tp, cp) = (role(files, "model")?, role(files, "tokenizer")?, role(files, "codec")?);
@@ -379,8 +394,36 @@ impl Gepard {
         if kern.is_some() {
             log(format!("{ARCH}: the silo's fused step{}", if graph { ", recorded as a graph" } else { " (eager: NS_GP_GRAPH=0)" }));
         }
-        Ok(Gepard { ops, nsd, tok, lm, compressor, codec, weights, voices, loaded: Instant::now(), load_s, prefixes: Mutex::new(Vec::new()), kern, graph,
-                    fast: Mutex::new([None, None]) })
+        let e = Gepard { ops, nsd, tok, lm, compressor, codec, weights, voices, loaded: Instant::now(), load_s, prefixes: Mutex::new(Vec::new()), kern, graph,
+                         fast: Mutex::new([None, None]), presets: Mutex::new(BTreeMap::new()) };
+        if o.setting("NS_GP_WARM").is_some_and(|v| v == "0") {
+            return Ok(e);
+        }
+        let t1 = Instant::now();
+        e.warm()?;
+        log(format!("{ARCH}: the first request's costs paid at load in {:.2} s (the decoder's windows of {:?} frames, prompts of up to {WARM_ROWS} rows, the silo's session, {} presets' speaker tokens)",
+                    t1.elapsed().as_secs_f64(), e.codec.windows(), e.presets.lock().map(|p| p.len()).unwrap_or(0)));
+        Ok(Gepard { load_s: t0.elapsed().as_secs_f64(), ..e })
+    }
+
+    /// What a first request would pay, paid now: the decoder's window (oneDNN's primitives for its one shape), the prompt
+    /// buckets' products, the silo's guided session (its step recorded), every preset's speaker tokens
+    fn warm(&self) -> Result<()> {
+        self.codec.warm(&self.ops)?;
+        {
+            let mut guard = self.fast.lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = self.branch(&mut guard[0], WARM_ROWS, 64)?;
+            for rows in (BUCKET..=WARM_ROWS).step_by(BUCKET) {
+                b.start(self, &vec![0f32; rows * HIDDEN])?;
+            }
+        }
+        let mut p = BTreeMap::new();
+        for (k, codes) in &self.voices {
+            p.insert(k.clone(), Arc::new(self.compressor.prefix(&self.ops, &self.nsd, codes)?));
+        }
+        *self.presets.lock().unwrap_or_else(|e| e.into_inner()) = p;
+        self.ops.gpu.sync()?;
+        Ok(())
     }
 
     /// A branch for a prompt of `rows` rows and `max` frames: the silo's persistent session (made, or made again larger,
@@ -436,11 +479,13 @@ impl Gepard {
     }
 
     /// The frames of one utterance: the prompt [speaker tokens, ids] prefilled, then a frame a step until the stop head
-    /// ends it (or `s.max_frames`). `teacher`: a check's frames fed back in place of the drawn ones (the utterance then
-    /// ends with them); `trace`: each row drawn from and its logits
+    /// ends it (or `s.max_frames`). `on_frame`: the frames so far, after each one (a stream's decoder takes them from
+    /// there); `teacher`: a check's frames fed back in place of the drawn ones (the utterance then ends with them);
+    /// `trace`: each row drawn from and its logits
     #[allow(clippy::too_many_arguments)]
     pub fn frames(&self, prefix: Option<&[f32]>, ids: &[u32], s: &Sampling, rng: &mut Rng, t0: Instant, progress: &mut dyn FnMut(Step) -> Result<()>,
-                  teacher: Option<&[[u8; CHANNELS]]>, mut trace: Option<&mut Trace>) -> Result<Vec<[u8; CHANNELS]>> {
+                  on_frame: &mut dyn FnMut(&[[u8; CHANNELS]]) -> Result<()>, teacher: Option<&[[u8; CHANNELS]]>, mut trace: Option<&mut Trace>)
+                  -> Result<Vec<[u8; CHANNELS]>> {
         let max = teacher.map_or(s.max_frames, |t| t.len());
         let rows = self.rows(prefix, ids)?;
         let guided = s.cfg != 1.0;
@@ -448,9 +493,9 @@ impl Gepard {
         // the silo's persistent sessions (their recorded steps), or sessions of this request's size on the shared kernels
         let mut guard = self.fast.lock().unwrap_or_else(|e| e.into_inner());
         let (fc, fu) = guard.split_at_mut(1);
-        let mut sess = self.branch(&mut fc[0], rows.len() / HIDDEN, max)?;
+        let mut sess = self.branch(&mut fc[0], bucket(rows.len() / HIDDEN), max)?;
         let mut unc = match &urows {
-            Some(r) => Some(self.branch(&mut fu[0], r.len() / HIDDEN, max)?),
+            Some(r) => Some(self.branch(&mut fu[0], bucket(r.len() / HIDDEN), max)?),
             None => None,
         };
         let mut logits = sess.start(self, &rows)?;
@@ -479,6 +524,7 @@ impl Gepard {
                 None => frame(&logits, if guide { ulogits.as_deref() } else { None }, &out, s, rng),
             };
             out.push(f);
+            on_frame(&out)?;
             let codes: Vec<usize> = f.iter().map(|c| *c as usize).collect();
             logits = sess.step(self, &codes)?;
             if let Some(t) = trace.as_deref_mut() {
@@ -511,6 +557,9 @@ impl Gepard {
         let Some((key, codes)) = voices::find(&self.voices, name) else {
             return Err(Error(format!("voice {name}: Gepard's presets are {} (or send a recording to clone)", self.voices.keys().cloned().collect::<Vec<_>>().join(", "))));
         };
+        if let Some(p) = self.presets.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
+            return Ok(p.clone());
+        }
         let codes = codes.to_vec();
         self.prefix(&format!("voice:{key}"), &|| Ok(codes.clone()))
     }
@@ -541,7 +590,7 @@ impl Gepard {
         Ok(text::split(text, 30))
     }
 
-    fn speak(&self, req: &AudioRequest, progress: &mut dyn FnMut(Step) -> Result<()>, chunk: &mut dyn FnMut(&[f32]) -> Result<()>) -> Result<Audio> {
+    fn speak(&self, req: &AudioRequest, progress: &mut dyn FnMut(Step) -> Result<()>, chunk: &mut dyn FnMut(&[f32]) -> Result<()>, stream: bool) -> Result<Audio> {
         let t0 = Instant::now();
         let d = self.defaults();
         if let Some(l) = req.language.as_deref().map(str::trim).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto")) {
@@ -557,22 +606,49 @@ impl Gepard {
         let seconds = req.seconds.unwrap_or(d.seconds).min(d.max_seconds);
         let mut budget = ((seconds * FPS).ceil() as usize).max(4);
         let mut rng = Rng::new(req.seed);
+        // a stream's sound as it is made: the first `first` frames decoded alone, then every `every` (the decoder is causal:
+        // each window of frames with its context before it gives the same sound as the whole)
+        let num = |k: &str, d: usize| -> Result<usize> { req.extra.get(k).map(|v| v.trim().parse::<usize>().map_err(|_| Error(format!("{k}: {v}?")))).transpose().map(|v| v.unwrap_or(d)) };
+        let most = self.codec.window() - self.codec.context_frames();
+        let (first, every) = (num("stream-first", 8)?.clamp(1, most), num("stream-every", 32)?.clamp(1, most));
         let mut wav: Vec<f32> = Vec::new();
         for (i, u) in utterances.iter().enumerate() {
             if budget == 0 {
                 break;
             }
             s.max_frames = budget.min(MAX_FRAMES);
-            let frames = self.frames(Some(&prefix), &self.ids(u), &s, &mut rng, t0, progress, None, None)?;
+            if i > 0 {
+                let gap = vec![0f32; (gap_ms / 1000.0 * RATE as f32) as usize];
+                chunk(&gap)?;
+                wav.extend(gap);
+            }
+            let mut done = 0;
+            let mut sent: Vec<f32> = Vec::new();
+            let frames = {
+                let (codec, ops) = (&self.codec, &self.ops);
+                let mut on_frame = |f: &[[u8; CHANNELS]]| -> Result<()> {
+                    if stream && f.len() - done >= if done == 0 { first } else { every } {
+                        let seg = codec.decode_window(ops, f, done, f.len())?;
+                        chunk(&seg)?;
+                        sent.extend(seg);
+                        done = f.len();
+                    }
+                    Ok(())
+                };
+                self.frames(Some(&prefix), &self.ids(u), &s, &mut rng, t0, progress, &mut on_frame, None, None)?
+            };
             budget = budget.saturating_sub(frames.len());
             progress(Step { phase: "decode", at: i as u32, of: utterances.len() as u32, seconds: t0.elapsed().as_secs_f64() })?;
-            let mut seg = Vec::new();
-            if i > 0 {
-                seg.resize((gap_ms / 1000.0 * RATE as f32) as usize, 0.0);
+            let rest = match stream {
+                true if done < frames.len() => self.codec.decode_window(&self.ops, &frames, done, frames.len())?,
+                true => Vec::new(),
+                false => self.codec.decode(&self.ops, &frames)?,
+            };
+            if !rest.is_empty() {
+                chunk(&rest)?;
             }
-            seg.extend(self.codec.decode(&self.ops, &frames)?);
-            chunk(&seg)?;
-            wav.extend(seg);
+            wav.extend(sent);
+            wav.extend(rest);
         }
         progress(Step { phase: "decode", at: utterances.len() as u32, of: utterances.len() as u32, seconds: t0.elapsed().as_secs_f64() })?;
         Ok(Audio { rate: RATE, channels: 1, samples: wav })
@@ -606,13 +682,13 @@ impl AudioEngine for Gepard {
         self.load_s
     }
     fn generate(&self, req: &AudioRequest, progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Audio> {
-        self.speak(req, progress, &mut |_| Ok(()))
+        self.speak(req, progress, &mut |_| Ok(()), false)
     }
     fn streams(&self) -> bool {
         true
     }
     fn generate_streamed(&self, req: &AudioRequest, progress: &mut dyn FnMut(Step) -> Result<()>, chunk: &mut dyn FnMut(&[f32]) -> Result<()>) -> Result<Audio> {
-        self.speak(req, progress, chunk)
+        self.speak(req, progress, chunk, true)
     }
     fn report(&self) -> Vec<String> {
         vec![format!("{ARCH} on {} (half, loaded {:.0} s ago)", self.ops.gpu.name, self.loaded.elapsed().as_secs_f64())]

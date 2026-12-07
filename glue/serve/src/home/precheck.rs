@@ -373,7 +373,7 @@ impl Home {
             let shown: Vec<&str> = own_langs.iter().map(String::as_str).filter(|l| !l.ends_with("_dialect")).collect();
             return Err(bad(format!("language {lang}: not one {id} speaks ({}, or auto)", shown.join(", "))));
         }
-        if !voice.is_empty() && carried.is_empty() && can("voices") && !saved(&voice) && !own_voices.is_empty() && !own_voices.contains(&voice.to_lowercase()) {
+        if !voice.is_empty() && carried.is_empty() && can("voices") && !saved(&voice) && !own_voices.is_empty() && nextsycl_audio::builtin_voice(&own_voices, &voice).is_none() {
             return Err(bad(format!("voice {voice}: not a built-in voice of {id} ({}) nor a saved one (audio.voices.list)", own_voices.join(", "))));
         }
         if !voice.is_empty() && carried.is_empty() && !can("voices") && !saved(&voice) {

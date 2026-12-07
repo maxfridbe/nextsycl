@@ -817,6 +817,14 @@ impl AudioServer {
         if carried.is_some() && req.voice.as_ref().is_some_and(|v| !self.voices().is_some_and(|l| l.get(v).is_some())) {
             req.voice = None;
         }
+        // a built-in voice by its first name (`tara` for `tara_bay_area_f`) when no saved voice has that name
+        if let (Some(sp), Some(v)) = (engine.speech(), req.voice.clone()) {
+            if !sp.voices.iter().any(|x| x.eq_ignore_ascii_case(&v)) && !self.voices().is_some_and(|l| l.get(&v).is_some()) {
+                if let Some(k) = nextsycl_audio::builtin_voice(&sp.voices, &v) {
+                    req.voice = Some(k);
+                }
+            }
+        }
         // a saved voice: its recording and transcript as the reference, for a model that clones
         if let (Some(sp), Some(v)) = (engine.speech(), req.voice.clone()) {
             if !sp.voices.iter().any(|x| x.eq_ignore_ascii_case(&v)) {

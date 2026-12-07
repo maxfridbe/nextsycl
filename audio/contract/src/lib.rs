@@ -279,6 +279,24 @@ impl Audio {
     }
 }
 
+/// A built-in voice named in a request: its key when the name is one (any case), else the one key whose first name (the
+/// part before the first `_`) it is - `tara` for `tara_bay_area_f`, as the engines' own command lines take it. None:
+/// no voice of that name, or a first name several voices share
+pub fn builtin_voice(voices: &[String], name: &str) -> Option<String> {
+    let n = name.trim().to_lowercase();
+    if n.is_empty() {
+        return None;
+    }
+    if let Some(v) = voices.iter().find(|v| v.to_lowercase() == n) {
+        return Some(v.clone());
+    }
+    let mut hits = voices.iter().filter(|v| v.contains('_') && v.split('_').next().is_some_and(|f| f.to_lowercase() == n));
+    match (hits.next(), hits.next()) {
+        (Some(v), None) => Some(v.clone()),
+        _ => None,
+    }
+}
+
 /// Samples in [-1, 1] as 16-bit little-endian PCM (a WAV's data, a streamed answer's bytes)
 pub fn pcm16(samples: &[f32]) -> Vec<u8> {
     samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()).collect()
@@ -776,6 +794,19 @@ pub fn shards(files: &ModelFiles, role: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_builtin_voice_is_named_by_its_key_or_first_name() {
+        let v: Vec<String> = ["tara_bay_area_f", "matt_boston_m", "mattheus_brazil_m", "Vivian", "leo_a", "leo_b"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(builtin_voice(&v, "tara").as_deref(), Some("tara_bay_area_f"));
+        assert_eq!(builtin_voice(&v, "TARA_bay_area_f").as_deref(), Some("tara_bay_area_f"));
+        assert_eq!(builtin_voice(&v, "Matt").as_deref(), Some("matt_boston_m"));
+        assert_eq!(builtin_voice(&v, "vivian").as_deref(), Some("Vivian"));
+        // shared first names and unknown names are no voice
+        assert_eq!(builtin_voice(&v, "leo"), None);
+        assert_eq!(builtin_voice(&v, "anna"), None);
+        assert_eq!(builtin_voice(&v, " "), None);
+    }
 
     #[test]
     fn a_wav_has_its_header_and_info() {
