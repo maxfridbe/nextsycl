@@ -157,6 +157,24 @@ pub(crate) fn runtime_here(cfg: &Config) -> bool {
 /// image (NS_IMAGE) with the GPUs - its directory, the settings file, the working directory and every path the
 /// arguments name mounted at the same paths (a file read-only, where a new one goes read-write), the settings in the
 /// environment passed on. None: run here.
+/// The settings a re-run in the image keeps
+fn passed_in(k: &str) -> bool {
+    ["NS_", "NSD_", "H3_", "STRATA_", "ONEAPI_", "SYCL_", "ZE_"].iter().any(|p| k.starts_with(p))
+}
+
+/// The folders of the existing absolute paths a setting names (`path`, `path:scale`, comma lists)
+fn env_dirs(val: &str) -> Vec<std::path::PathBuf> {
+    val.split(',')
+        .map(|part| match part.rsplit_once(':') {
+            Some((p, scale)) if scale.parse::<f64>().is_ok() => p,
+            _ => part,
+        })
+        .filter(|p| p.starts_with('/'))
+        .filter_map(|p| Path::new(p).canonicalize().ok())
+        .filter_map(|c| if c.is_dir() { Some(c) } else { c.parent().map(Path::to_path_buf) })
+        .collect()
+}
+
 pub fn rerun_in_image(cfg: &Config, args: &[String]) -> Option<Result<i32, String>> {
     if std::env::var_os("NS_IN_IMAGE").is_some() || !needs_runtime(args) || runtime_here(cfg) {
         return None;
@@ -200,6 +218,13 @@ pub fn rerun_in_image(cfg: &Config, args: &[String]) -> Option<Result<i32, Strin
                 }
             }
         }
+        // a file named by a setting passed in (NS_Q4_VISION=/path/mmproj.gguf, ...): its folder, read-only, or the
+        // process inside sees the setting but not the file
+        for (k, v) in std::env::vars() {
+            if passed_in(&k) {
+                mounts.extend(env_dirs(&v).into_iter().map(|d| (d, true)));
+            }
+        }
         let mut c = ce.cmd();
         c.args(["run", "--rm", "-i", "--network", "host"]);
         if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -224,7 +249,7 @@ pub fn rerun_in_image(cfg: &Config, args: &[String]) -> Option<Result<i32, Strin
             c.args(["-e", "ONEAPI_DEVICE_SELECTOR=level_zero:*"]);
         }
         for (k, _) in std::env::vars() {
-            if ["NS_", "NSD_", "H3_", "STRATA_", "ONEAPI_", "SYCL_", "ZE_"].iter().any(|p| k.starts_with(p)) {
+            if passed_in(&k) {
                 c.args(["-e", &k]);
             }
         }
@@ -240,6 +265,21 @@ mod tests {
 
     fn a(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_file_a_setting_names_has_its_folder_mounted() {
+        let d = std::env::temp_dir().join(format!("ns-env-dirs-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("mmproj-F16.gguf");
+        std::fs::write(&f, b"x").unwrap();
+        let c = d.canonicalize().unwrap();
+        assert_eq!(env_dirs(&f.to_string_lossy()), vec![c.clone()]);
+        assert_eq!(env_dirs(&format!("{}:0.8,relative,/no/such/file", f.display())), vec![c.clone()]);
+        assert_eq!(env_dirs(&d.to_string_lossy()), vec![c]);
+        assert!(env_dirs("1").is_empty() && env_dirs("level_zero:*").is_empty());
+        assert!(passed_in("NS_Q4_VISION") && !passed_in("HOME"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
