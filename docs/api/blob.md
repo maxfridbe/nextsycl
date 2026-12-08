@@ -202,3 +202,28 @@ alone (naming the file) for a made file.
 
 `image.upload` / `audio.upload` / `model3d.upload {name, data: <base64>}` and `upload:<name>` keep working for now. New
 callers use `POST /rpc/blob.upload` and `blob:<id>`.
+
+## Deprecated routes: `/rpc/blob` and `/rpc/blob/<id>`
+
+The first blob routes (41a5677d, live 2026-12-07) still answer, as a facade over the same store, so clients written
+against them keep working while they move to the methods. They are not in `/openapi.yml`; nothing new is added to them.
+
+| Old route | Use instead | Differences kept |
+|---|---|---|
+| `POST` or `PUT /rpc/blob` (raw bytes) | `POST /rpc/blob.upload` | 201 Created when new (200 when kept already), `Location: /rpc/blob/<id>` |
+| `GET /rpc/blob/<id>`, `HEAD` | `POST /rpc/blob.download {id, offset?, length?}` | HTTP `Range` (206 Partial Content, 416), `Accept-Ranges` |
+| `DELETE /rpc/blob/<id>` | `POST /rpc/blob.delete {id}` | - |
+
+They answer with real HTTP statuses (401, 404, 405, 415 ...; the error body is still the `/rpc` envelope), and every
+answer carries:
+
+```
+Deprecation: true
+Link: </rpc/blob.download>; rel="successor-version"
+Warning: 299 - "deprecated route: use POST /rpc/blob.download"
+```
+
+The id, the store, the checks on an upload and the answer body are those of the methods: a blob kept by one is read,
+stat'ed and deleted by the other. Code: `glue/serve/src/home/blob_legacy.rs` (the only file allowed to name these
+paths; `tests/architecture.rs`). **R2, the removal step**: when the platform calls only the methods, the file and its
+route in `api.rs` go, and these tests flip back to expecting 404.

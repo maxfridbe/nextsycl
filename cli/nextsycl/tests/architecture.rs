@@ -1225,7 +1225,8 @@ fn the_internal_hop_names_files_instead_of_carrying_them() {
 
 /// Every /rpc route is POST (docs/api/blob.md: the binary methods too): the front door's /rpc branch refuses any other verb,
 /// the blob methods are named blob.upload / blob.download / blob.stat / blob.delete, and no code names a blob route by a
-/// verb or by a path with an id (/rpc/blob, /rpc/blob/<id>)
+/// verb or by a path with an id (/rpc/blob, /rpc/blob/<id>) - except the deprecated facade of the first routes
+/// (blob_legacy.rs), which must mark every answer deprecated and name the method that replaces it
 #[test]
 fn every_rpc_route_is_post_the_blobs_included() {
     let home = root().join("glue/serve/src/home");
@@ -1237,7 +1238,11 @@ fn every_rpc_route_is_post_the_blobs_included() {
     for verb in ["\"GET\"", "\"PUT\"", "\"HEAD\"", "\"DELETE\"", "\"PATCH\"", "\"range\""] {
         assert!(!code[..tests_at].contains(verb), "blob.rs names {verb}: the blob methods are POST only (offset and length, not Range)");
     }
-    for f in std::fs::read_dir(&home).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")) {
+    let legacy = std::fs::read_to_string(home.join("blob_legacy.rs")).unwrap();
+    assert!(legacy.contains("Deprecation: true") && legacy.contains("rel=\\\"successor-version\\\"") && legacy.contains("Warning: 299"),
+            "blob_legacy.rs: every answer of the old routes says it is deprecated and what replaces it");
+    assert!(api.contains("blob_legacy::is_legacy(&req.path)"), "api.rs sends the old paths to the facade, nothing else");
+    for f in std::fs::read_dir(&home).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs") && !p.ends_with("blob_legacy.rs")) {
         let text = std::fs::read_to_string(&f).unwrap();
         for (i, l) in text.lines().enumerate() {
             for old in ["/rpc/blob\"", "/rpc/blob/", "/rpc/blob ", "/rpc/blob<", "/rpc/blob'"] {

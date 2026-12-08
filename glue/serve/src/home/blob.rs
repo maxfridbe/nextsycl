@@ -364,8 +364,13 @@ pub(crate) fn send(w: &mut impl Write, m: &Meta, from: u64, n: u64) {
     let ascii_name = if !m.name.is_empty() && m.name.is_ascii() && !m.name.contains('"') && !m.name.contains(['\r', '\n']) { format!("X-Blob-Name: {}\r\n", m.name) } else { String::new() };
     let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {n}\r\nX-Blob-Id: {}\r\nX-Blob-Size: {}\r\nX-Blob-Offset: {from}\r\n{ascii_name}Cache-Control: private, no-cache\r\nConnection: close\r\n\r\n",
                    m.ctype, m.id, m.size);
+    stream(w, &m.path, from, n);
+}
+
+/// `n` bytes of the file at `path` from `from`, written as they are read (256 KiB at a time); flushed at the end
+pub(super) fn stream(w: &mut impl Write, path: &Path, from: u64, n: u64) {
     if n > 0 {
-        if let Ok(mut f) = std::fs::File::open(&m.path) {
+        if let Ok(mut f) = std::fs::File::open(path) {
             if f.seek(SeekFrom::Start(from)).is_ok() {
                 let mut left = n;
                 let mut buf = vec![0u8; 256 << 10];

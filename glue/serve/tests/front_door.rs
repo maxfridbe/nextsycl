@@ -754,7 +754,7 @@ fn a_blob_goes_in_as_bytes_and_out_by_id() {
         assert_eq!((st, v["ok"].clone(), v["error"]["status"].clone()), (200, json!(false), json!(want)), "{headers}: {v}");
         assert!(header_of(&head, "x-blob-id").is_none(), "{head}");
     }
-    // POST only: no other verb answers a blob method, and the old paths are gone (an unknown method, like any)
+    // POST only: no other verb answers a blob method
     for (m, path) in [("GET", "/rpc/blob.download"), ("GET", "/rpc/blob.upload"), ("PUT", "/rpc/blob.upload"), ("DELETE", "/rpc/blob.delete"),
                       ("GET", "/rpc/blob.stat"), ("PATCH", "/rpc/blob.upload")] {
         let (st, _, body) = raw(&a, m, path, Some(TOKEN), "", b"{}");
@@ -762,13 +762,33 @@ fn a_blob_goes_in_as_bytes_and_out_by_id() {
         assert_eq!((st, v["ok"].clone()), (200, json!(false)), "{m} {path}: {v}");
         assert!(body.is_empty() || v["error"]["status"] == 400, "{m} {path}: not POST: {v}");
     }
-    for (m, path) in [("POST", "/rpc/blob".to_string()), ("PUT", "/rpc/blob".to_string()), ("GET", format!("/rpc/blob/{id}")), ("POST", format!("/rpc/blob/{id}")), ("DELETE", format!("/rpc/blob/{id}"))] {
-        let (st, _, body) = raw(&a, m, &path, Some(TOKEN), "Content-Type: image/png\r\n", &png);
-        let v = envelope(&body);
-        assert_eq!((st, v["ok"].clone()), (200, json!(false)), "{m} {path}: {v}");
-        assert!(v["error"]["status"] == 404 || v["error"]["status"] == 400, "{m} {path}: gone: {v}");
-    }
-    assert_eq!(ok(&a, "blob.stat", json!({"id": id}))["exists"], true, "the old routes kept nothing");
+    // the first routes still answer, a deprecated facade over the same store: real statuses, Deprecation + Link to the method
+    let dep = |head: &str, successor: &str| {
+        assert_eq!(header_of(head, "deprecation").as_deref(), Some("true"), "{head}");
+        assert!(header_of(head, "link").is_some_and(|l| l.contains(&format!("</rpc/{successor}>")) && l.contains("successor-version")), "{head}");
+    };
+    let (st, head, body) = raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: image/png\r\n", &png);
+    assert_eq!((st, header_of(&head, "x-blob-id")), (200, Some(id.clone())), "the same bytes, the same id (kept already): {head}");
+    assert_eq!(envelope(&body)["result"]["new"], false);
+    dep(&head, "blob.upload");
+    let (st, head, body) = raw(&a, "GET", &format!("/rpc/blob/{id}"), Some(TOKEN), "", b"");
+    assert_eq!((st, body.as_slice()), (200, png.as_slice()), "{head}");
+    dep(&head, "blob.download");
+    let (st, head, body) = raw(&a, "GET", &format!("/rpc/blob/{id}"), Some(TOKEN), "Range: bytes=8-15\r\n", b"");
+    assert_eq!((st, body.as_slice()), (206, &png[8..16]), "{head}");
+    assert_eq!(header_of(&head, "content-range"), Some(format!("bytes 8-15/{}", png.len())));
+    let (st, head, _) = raw(&a, "GET", &format!("/rpc/blob/{unknown}"), Some(TOKEN), "", b"");
+    assert_eq!(st, 404, "{head}");
+    dep(&head, "blob.download");
+    let (st, _, _) = raw(&a, "GET", &format!("/rpc/blob/{id}"), None, "", b"");
+    assert_eq!(st, 401, "the old routes need the token too");
+    let (_, _, w0) = raw(&a, "PUT", "/rpc/blob", Some(TOKEN), "Content-Type: audio/wav\r\n", &wav);
+    let w0 = envelope(&w0)["result"]["id"].as_str().unwrap().to_string();
+    let (st, head, _) = raw(&a, "DELETE", &format!("/rpc/blob/{w0}"), Some(TOKEN), "", b"");
+    assert_eq!(st, 200, "{head}");
+    dep(&head, "blob.delete");
+    assert_eq!(ok(&a, "blob.stat", json!({"id": w0}))["exists"], false, "one store: deleted by the old route, gone for the methods");
+    assert_eq!(ok(&a, "blob.stat", json!({"id": id}))["exists"], true, "the old routes read the same store");
     // the method names in any case
     assert_eq!(ok(&a, "BLOB.Stat", json!({"id": id}))["exists"], true);
     let (_, head, _) = raw(&a, "POST", "/rpc/Blob.Upload", Some(TOKEN), &ct("image/png"), &png);

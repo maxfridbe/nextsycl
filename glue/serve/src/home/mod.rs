@@ -26,6 +26,7 @@
 mod api;
 mod backplane;
 mod blob;
+mod blob_legacy;
 mod config;
 mod control;
 mod describe_page;

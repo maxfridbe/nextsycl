@@ -8,7 +8,7 @@ Spec: docs/api/blob.md (code glue/serve/src/home/blob.rs). Done: four POST-only 
 on binary. name it rpc post only"): `POST /rpc/blob.upload` (raw bytes, Content-Type or sniffed, X-Blob-Name; HTTP 200 +
 `X-Blob-Id` + the envelope, `new` false when the bytes were already there), `POST /rpc/blob.download {id, offset?, length?}`
 (raw bytes; X-Blob-Id / X-Blob-Size / X-Blob-Offset; a failure is the JSON envelope), `blob.stat {id}`, `blob.delete {id}` -
-errors are the usual HTTP-200 envelope; no GET/HEAD/PUT/DELETE, no Range, no /rpc/blob/<id>. The id is the XXH3-128 hash of the
+errors are the usual HTTP-200 envelope; no GET/HEAD/PUT/DELETE, no Range on the methods; the first routes (POST/PUT /rpc/blob, GET/HEAD/DELETE /rpc/blob/<id>) stay as a deprecated facade with Deprecation headers (blob_legacy.rs, user 2026-12-08) until removal step R2. The id is the XXH3-128 hash of the
 exact bytes (user's decision: dedupe, a client can blob.stat before uploading). Every field in `upload_fields` takes `blob:<id>` (or the bare id); every answer's `data[]`
 item that links a made file (image / audio / model3d) carries `id`; `response_format: "blob"`; `system.files.stat|get|delete`
 take `kind: blob`; OpenAPI paths + docs + env `NS_BLOB_OUT`; tests (store, sniff, offset and length, resolution, answer ids,

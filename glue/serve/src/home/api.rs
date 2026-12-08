@@ -208,6 +208,11 @@ impl Home {
                 openai_error(s, st, &m);
             }
         };
+        // the first blob routes (the bare blob path and blob/<id>, any verb): a deprecated facade over the same
+        // store with its own HTTP statuses and Deprecation headers (blob_legacy.rs); clients move to blob.upload / .download
+        if rpc && super::blob_legacy::is_legacy(&req.path) {
+            return self.blob_legacy(&mut s, &req);
+        }
         if !self.authorized(&req) {
             return fail(&mut s, 401, "Authorization: Bearer <token> (the token is on the page's API tab)".into());
         }
