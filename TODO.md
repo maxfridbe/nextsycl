@@ -11,8 +11,12 @@ client can HEAD before uploading). Every field in `upload_fields` takes `blob:<i
 item that links a made file (image / audio / model3d) carries `id`; `response_format: "blob"`; `system.files.stat|get|delete`
 take `kind: blob`; OpenAPI paths + docs + env `NS_BLOB_OUT`; tests (store, sniff, range, resolution, answer ids,
 no base64 unless asked).
-Left: the internal hop to the kind servers still carries base64 (they take JSON); video (clips from the studio, video fields
-taking blobs, video answers' ids); model3d's settings JSON / preview beside a mesh have no id; the base64 `<kind>.upload`,
+Second pass (same branch): the internal hop names files (`nsfile:<path>` under NS_MEDIA_ROOTS, glue/serve/src/media.rs; the
+front door refuses it from callers; inline base64 is spooled to a file) - no base64 between the front door and the audio /
+image / model3d servers; video fields take blobs (video.generate's first_frame ... ref_audios, video.roll first_frame,
+video.control file: put in the clips directory as ref_blob_<id>.<ext>), and finished clips carry `file_id` (Range GET).
+Deploy note: the kind servers' containers get new read-only mounts, so restart them with the front door.
+Left: video.upscale's file/video and `source` take no blob; video listings' clips have no ids; model3d's settings JSON / preview beside a mesh have no id; the base64 `<kind>.upload`,
 `upload:<name>`, `data[].url` and `b64_json` / `wav` are deprecated but still there (remove them in a step, as the file
 links); move the wfe pages, studio, test scripts and peers (tell brainiac-nvidia-vibe: nextcuda parity) to ids; a
 sweep for old blobs if the store grows (none: kept until deleted, like uploads).

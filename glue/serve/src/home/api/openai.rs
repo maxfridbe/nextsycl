@@ -83,8 +83,10 @@ fn chat(h: &Arc<Home>, cx: &mut Cx, req: Given<ChatBody>) -> Result<Sent<ChatCom
             for p in m["content"].as_array_mut().into_iter().flatten() {
                 let up = p["image_url"]["url"].as_str().and_then(|u| u.strip_prefix("upload:")).map(str::to_string);
                 if let Some(n) = up {
-                    let b64 = h.uploads_in("image.svg", &json!({"image": format!("upload:{n}")}))?.map(|v| v["image"].clone()).unwrap_or_default();
-                    p["image_url"]["url"] = json!(format!("data:application/octet-stream;base64,{}", b64.as_str().unwrap_or("")));
+                    // the file the upload is, read here (this one's server takes a data: URL in a chat message)
+                    let named = h.uploads_in("image.svg", &json!({"image": format!("upload:{n}")}))?.map(|v| v["image"].clone()).unwrap_or_default();
+                    let bytes = crate::media::bytes(named.as_str().unwrap_or("")).map_err(|e| (400u16, format!("image_url: {e}")))?;
+                    p["image_url"]["url"] = json!(format!("data:application/octet-stream;base64,{}", http::base64(&bytes)));
                 }
             }
         }

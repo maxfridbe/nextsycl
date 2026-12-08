@@ -428,6 +428,10 @@ fn new_token() -> String {
 
 impl Home {
     pub fn new(o: Options) -> Result<Arc<Home>, String> {
+        // the files a kind's server may be told to read from (crate::media): the blob store and the output directories
+        for d in crate::media::standard_roots(&|k| o.cfg.get(k)) {
+            crate::media::allow_root(d);
+        }
         let state_file = registry::registry(&o.cfg).with_file_name("serve.json");
         let mut st: Value = std::fs::read(&state_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}));
         let token = match o.cfg.get("NS_API_TOKEN").or_else(|| st["token"].as_str().map(str::to_string)) {

@@ -169,6 +169,7 @@ impl Model3dServer {
                -> Result<Model3dServer, String> {
         if let Some(d) = &out_dir {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            crate::media::allow_root(d);
         }
         if let Some(w) = &wfe {
             if !crate::wfe::exists(w, "model3d/index.html") {
@@ -309,7 +310,7 @@ impl Model3dServer {
                 Value::Object(_) => (v["image"].as_str().ok_or_else(|| format!("{at}: {{image, side}}"))?.to_string(), v["side"].as_str().map(str::to_string)),
                 _ => return Err(format!("{at}: a picture (base64 / a data: URL) or {{image, side}}")),
             };
-            let bytes = http::unbase64(&pic).map_err(|e| format!("{at}: {e}"))?;
+            let bytes = crate::media::bytes(&pic).map_err(|e| format!("{at}: {e}"))?;
             let image = nextsycl_model3d::read_picture(&bytes).map_err(|e| format!("{at}: {e}"))?;
             Ok((View { image, side }, bytes))
         };
@@ -350,7 +351,7 @@ impl Model3dServer {
         let paint_given = !rig && (b["mesh"].as_str().is_some_and(|m| !m.is_empty()) || b["file"].as_str().is_some_and(|m| !m.is_empty()));
         let mesh_in = if rig || paint_given {
             let bytes = match (b["mesh"].as_str().filter(|m| !m.is_empty()), b["file"].as_str().filter(|m| !m.is_empty())) {
-                (Some(m), _) => http::unbase64(m).map_err(|e| bad(format!("mesh: {e}")))?,
+                (Some(m), _) => crate::media::bytes(m).map_err(|e| bad(format!("mesh: {e}")))?,
                 (None, Some(f)) => {
                     let f = f.rsplit('/').next().unwrap_or(f);
                     let path = self.out_dir.as_ref().filter(|_| safe(f) && f.ends_with(".glb")).map(|d| d.join(f)).filter(|p| p.is_file())

@@ -94,11 +94,48 @@ curl -s $D/rpc/blob/7d20... -H "Authorization: Bearer $T" -o converted.wav
 ```
 
 A reference to an id the store does not have is `404 not_found` (`error.field` names the field, enveloped as every method
-error); one of the wrong family (a recording in `image`) is `400 invalid_params`. Video fields (video.generate's
-`ref_images`, `control_video` ...) do not take blobs yet; a video blob can be stored and fetched, nothing consumes it.
+error); one of the wrong family (a recording in `image`) is `400 invalid_params`.
 
-Internal note: the front door still passes the bytes to the per-kind server as base64 over the local hop (the servers'
-internal JSON API). The external API never does.
+### Video fields
+
+The video methods take `blob:<id>` (or the bare id) in every field that names a picture, clip or sound of the clips
+directory, with the family the field takes (a recording where pictures go is `400`, an unknown id `404`, `error.message`
+starting with the field, `ref_images[1]: ...`):
+
+| method | field | takes |
+|---|---|---|
+| video.generate | `first_frame`, `last_frame`, `exposure_ref`, `regen`, `control_mask` | picture or clip |
+| video.generate | `first_audio`, `soundtrack` | recording or clip |
+| video.generate | `guide_clip` (`"<id>[:frames[:at]]"`, several comma-separated, next to `prev:22:0`) | picture or clip |
+| video.generate | `ref_images[]` | picture |
+| video.generate | `ref_videos[]`, `control_video`, `control_source`, `regen2k` | clip (MP4) |
+| video.generate | `ref_audios[]` | recording |
+| video.roll | `first_frame` | picture or clip |
+| video.control | `file` | clip |
+
+The studio names its inputs by files of the clips directory (`NS_VIDEO_OUT`), as `video.upload` leaves them. A blob there is
+put in that directory once as `ref_blob_<id>.<ext>` (a hard link where the store and the clips share a disk, else a copy)
+and the field becomes that name: the same blob is the same file, and a clip made from it records the name. Not taken yet:
+`video.upscale`'s `file`/`video`, `source` (a clip's latents), `video.upload`'s `data`.
+
+## Inside: no bytes on the hop to a kind's server
+
+The front door and the audio / image / model3d servers run on one host. A field that names a blob, an upload
+(`upload:<name>`) or carries a picture / recording inline (a `data:` URL, or base64 over 255 characters) goes on to the
+server as `nsfile:<absolute path>` - the blob's own file, the upload's file, or (inline bytes) a file kept under
+`<NS_BLOB_OUT>/spool/<hash>.bin` (not a blob: no id, not listed; files over a week old are swept). The server reads the file
+itself; no copy of the bytes is held in the front door's JSON, the job record or the socket (a 10 MB WAV was 13 MB of base64
+made, copied, written, parsed and decoded again). The form is internal:
+
+- a caller who sends `nsfile:` anywhere in a body (also spelled with `\u` escapes) is refused `400 invalid_request`;
+- a server reads a path only inside its roots - the blob store and the kinds' output directories (`NS_MEDIA_ROOTS`, set by
+  the launcher, which mounts them read-only into the container beside the server's own output directory), checked after
+  resolving `..` and symlinks;
+- `crate::media::bytes` (glue/serve/src/media.rs) is the one reader: a file inside the roots, else base64 as before, so a
+  server's direct API keeps taking base64 and `data:` URLs.
+
+Servers started before this change have no such mounts: restart them with the front door (`nextsycl audio|image|model3d
+serve`).
 
 ## Answers: every made file has an id
 
@@ -111,8 +148,15 @@ styletransfer's `"wav"`) work as before but are **deprecated**: `data[].url` (th
 `data[].b64_json` stay for now and will go; `data[].id` is there in every format. No /rpc answer carries base64 unless
 `response_format` asks for `b64_json` or `wav` (tests/architecture.rs `no_rpc_answer_carries_base64_unless_asked`).
 
-Not yet carrying ids: video answers (the studio's clips), and a model3d item's settings JSON / preview picture beside the
-mesh (only the linked file has an id).
+Video answers (video.generate, video.status, video.wait, video.control ...) have no `data[]`: each finished clip's file link
+gets `file_id` beside it - in the answer's `file`, and in `running_clips[]` / `ended_clips[]`. `GET /rpc/blob/<id>` is the MP4,
+with byte ranges (206) for a player to seek. A clip is registered where it is (the clips directory, nothing copied) on the
+first answer that links it; the hash is streamed and remembered by (path, size, modified time), so polling video.status costs a
+stat per clip. Listings (`clips[]` of video.timeline / projects) stay links: asking them would hash every clip. Deleting the
+blob deletes the clip, as for every made file.
+
+Not yet carrying ids: a model3d item's settings JSON / preview picture beside the mesh (only the linked file has an id), and
+the clips of a listing.
 
 ## Retention
 

@@ -45,6 +45,8 @@ pub(crate) fn hash_id(bytes: &[u8]) -> String {
 pub(super) enum Ref {
     Upload(String),
     Blob(String),
+    /// the file's bytes sent inline (base64 or a data: URL): spooled to a file, so the hop on carries a name
+    Inline(String),
 }
 
 pub(super) fn reference(v: &str) -> Option<Ref> {
@@ -96,6 +98,35 @@ pub(crate) fn type_of_name(name: &str) -> Option<&'static str> {
         "ply" | "json" => "application/octet-stream",
         _ => return None,
     })
+}
+
+/// The id of a file's bytes, read in a stream (a clip is hundreds of MB), and remembered by (path, size, modified time): a
+/// file asked for again is a stat, not a read
+fn file_id(path: &Path, meta: &std::fs::Metadata) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Seen = HashMap<PathBuf, (u64, Option<std::time::SystemTime>, String)>;
+    static SEEN: OnceLock<Mutex<Seen>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let key = (meta.len(), meta.modified().ok());
+    if let Some((len, at, id)) = seen.lock().unwrap().get(path) {
+        if (*len, *at) == key {
+            return Some(id.clone());
+        }
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let id = format!("{:032x}", h.digest128());
+    seen.lock().unwrap().insert(path.to_path_buf(), (key.0, key.1, id.clone()));
+    Some(id)
 }
 
 /// The type the first bytes say (None: text or unknown)
@@ -212,7 +243,7 @@ impl Store {
         let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
         let name = path.file_name()?.to_string_lossy().into_owned();
         let ctype = ctype.or_else(|| type_of_name(&name))?;
-        let id = hash_id(&std::fs::read(path).ok()?);
+        let id = file_id(path, &meta)?;
         let created = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or_else(now, |d| d.as_secs_f64());
         if let Some(m) = self.get(&id) {
             return Some(m);
@@ -252,7 +283,35 @@ impl Store {
         Ok(true)
     }
 
+    /// Bytes sent inline, kept as a file for the hop to a kind's server (<store>/spool/<hash>.bin, not a blob: no id, no
+    /// listing); files over a week old go
+    pub fn spool(&self, bytes: &[u8]) -> Result<PathBuf, String> {
+        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = self.dir.join("spool");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let f = dir.join(format!("{}.bin", hash_id(bytes)));
+        if std::fs::metadata(&f).is_ok_and(|m| m.len() == bytes.len() as u64) {
+            // used again: young again
+            let _ = std::fs::File::options().write(true).open(&f).and_then(|h| h.set_modified(std::time::SystemTime::now()));
+        } else {
+            let tmp = dir.join(format!("{}.part", hash_id(bytes)));
+            std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &f)).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+        let t = now() as u64;
+        if t.saturating_sub(SWEPT.load(std::sync::atomic::Ordering::Relaxed)) > 3600 {
+            SWEPT.store(t, std::sync::atomic::Ordering::Relaxed);
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|a| a.as_secs() > 7 * 86400);
+                if old {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        Ok(f)
+    }
+
     /// An upload's bytes, whole
+    #[cfg(test)]
     pub fn read(&self, id: &str) -> Option<(Meta, Vec<u8>)> {
         let m = self.get(id)?;
         let b = std::fs::read(&m.path).ok()?;
@@ -347,11 +406,16 @@ pub(crate) fn send(w: &mut impl Write, m: &Meta, head: &[u8], only_head: bool) -
     st
 }
 
+/// A field's value that is a file sent inline: a data: URL, or text too long to be a voice's name or a reference
+fn inline(v: &str) -> Option<Ref> {
+    (v.starts_with("data:") || v.len() >= 256).then(|| Ref::Inline(v.to_string()))
+}
+
 /// The fields of a request that take a reference, each read in by `read(what, field, ref)`; the request with them replaced
 /// (None: it names none). `fields` are (field, is a list); an element of a list may be an object holding the reference
 /// as `image` (a view of model3d.generate) or `ref_audio` (a speaker)
 pub(super) fn resolve(b: &Value, fields: &[(&str, bool)], read: &dyn Fn(String, &str, Ref) -> Result<Value, Fail>) -> Result<Option<Value>, Fail> {
-    let named = |v: &Value| v.as_str().or_else(|| v["image"].as_str()).or_else(|| v["ref_audio"].as_str()).and_then(reference);
+    let named = |v: &Value| v.as_str().or_else(|| v["image"].as_str()).or_else(|| v["ref_audio"].as_str()).and_then(|s| reference(s).or_else(|| inline(s)));
     if !fields.iter().any(|(f, list)| if *list { b[*f].as_array().is_some_and(|a| a.iter().any(|v| named(v).is_some())) } else { named(&b[*f]).is_some() }) {
         return Ok(None);
     }
@@ -386,10 +450,10 @@ pub(super) fn field_family(field: &str) -> &'static str {
     }
 }
 
-/// A blob read in for a field: its bytes as the base64 the kind's server takes (the internal hop), when its type is what
-/// the field takes
+/// A blob named for a field: the file the kind's server reads (`nsfile:<path>`, crate::media), when its type is what the
+/// field takes
 pub(super) fn read_for(store: &Store, what: &str, field: &str, id: &str) -> Result<Value, Fail> {
-    let Some((m, bytes)) = store.read(id) else {
+    let Some(m) = store.get(id) else {
         return Err((404, format!("{what}: no blob {id} here (POST /rpc/blob it, or it was deleted)")));
     };
     let want = field_family(field);
@@ -402,7 +466,16 @@ pub(super) fn read_for(store: &Store, what: &str, field: &str, id: &str) -> Resu
         };
         return Err((400, format!("{what}: blob {id} is {}; this field takes {said}", m.ctype)));
     }
-    Ok(json!(http::base64(&bytes)))
+    Ok(json!(crate::media::reference(&m.path)))
+}
+
+/// Inline bytes (base64 or a data: URL) in a field: kept as a file under the store's spool, named by its hash, so the hop
+/// to the kind's server names a file; text that is not base64 stays as it is (the server says what is wrong with it)
+pub(super) fn spool_for(store: &Store, v: &str) -> Value {
+    match http::unbase64(v) {
+        Ok(bytes) if !bytes.is_empty() => store.spool(&bytes).map_or_else(|_| json!(v), |p| json!(crate::media::reference(&p))),
+        _ => json!(v),
+    }
 }
 
 impl Home {
@@ -468,6 +541,158 @@ impl Home {
     /// system.files.stat / delete / get with kind blob: the blob's file
     pub(super) fn blob_meta(&self, id: &str) -> Result<Meta, Fail> {
         self.blobs().get(id).ok_or_else(|| (404, format!("no blob {id}")))
+    }
+}
+
+/// A video method's request fields that name a file of the clips directory, and the media families each takes
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    One,
+    List,
+    /// "<anchor or file>[:frames[:at]]", comma-separated
+    Guides,
+}
+
+const PIC: &[&str] = &["image"];
+const PIC_OR_CLIP: &[&str] = &["image", "video"];
+const CLIP: &[&str] = &["video"];
+const SOUND: &[&str] = &["audio"];
+const SOUND_OR_CLIP: &[&str] = &["audio", "video"];
+
+fn video_fields(method: &str) -> &'static [(&'static str, Shape, &'static [&'static str])] {
+    use Shape::*;
+    match method {
+        "video.generate" => &[("first_frame", One, PIC_OR_CLIP), ("last_frame", One, PIC_OR_CLIP), ("exposure_ref", One, PIC_OR_CLIP), ("first_audio", One, SOUND_OR_CLIP),
+                              ("soundtrack", One, SOUND_OR_CLIP), ("guide_clip", Guides, PIC_OR_CLIP), ("regen", One, PIC_OR_CLIP), ("regen2k", One, CLIP),
+                              ("control_video", One, CLIP), ("control_mask", One, PIC_OR_CLIP), ("control_source", One, CLIP), ("ref_images", List, PIC),
+                              ("ref_videos", List, CLIP), ("ref_audios", List, SOUND)],
+        "video.roll" => &[("first_frame", One, PIC_OR_CLIP)],
+        "video.control" => &[("file", One, CLIP)],
+        _ => &[],
+    }
+}
+
+/// `blob:<id>` or the bare id at the start of a value: the id and what follows it (nothing, or - where a tail is allowed -
+/// `:frames[:at]`)
+fn named_blob(v: &str, tail_ok: bool) -> Option<(&str, &str)> {
+    let t = v.strip_prefix("blob:").unwrap_or(v);
+    if t.len() < 32 || !t.is_char_boundary(32) {
+        return None;
+    }
+    let (id, rest) = t.split_at(32);
+    (valid_id(id) && (rest.is_empty() || (tail_ok && rest.starts_with(':')))).then_some((id, rest))
+}
+
+/// The extension a clips-directory file of this type has (the studio tells a picture, clip and sound by it)
+fn clip_ext(ctype: &str) -> &'static str {
+    match ctype {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "audio/wav" => "wav",
+        "audio/mpeg" => "mp3",
+        "audio/flac" => "flac",
+        "audio/ogg" => "ogg",
+        "audio/mp4" => "m4a",
+        _ => "mp4",
+    }
+}
+
+impl Home {
+    /// A video method's request with each `blob:<id>` in a clips-directory field (first_frame, ref_images, control_video ...)
+    /// put in the clips directory as `ref_blob_<id>.<ext>` (a hard link where it can, else a copy; once) and replaced by
+    /// that name - what video.upload's name is to the studio. None: no blob named. 404 for a blob not here, 400 for one
+    /// of a family the field does not take
+    pub(super) fn video_inputs(&self, method: &str, b: &Value) -> Result<Option<Value>, Fail> {
+        let fields = video_fields(method);
+        let store = self.blobs();
+        let mut out: Option<Value> = None;
+        let one = |what: String, field: &str, v: &str, tail_ok: bool, takes: &[&str]| -> Result<Option<String>, Fail> {
+            let Some((id, rest)) = named_blob(v, tail_ok) else { return Ok(None) };
+            let Some(m) = store.get(id) else {
+                return Err((404, format!("{what}: no blob {id} here (POST /rpc/blob it, or it was deleted)")));
+            };
+            if !takes.contains(&family(m.ctype)) {
+                let said = takes.iter().map(|f| match *f { "image" => "a picture", "audio" => "a recording", _ => "a clip" }).collect::<Vec<_>>().join(" or ");
+                return Err((400, format!("{what}: blob {id} is {}; {field} takes {said}", m.ctype)));
+            }
+            let dir = self.out_dir("video");
+            let name = format!("ref_blob_{id}.{}", clip_ext(m.ctype));
+            let to = dir.join(&name);
+            if !to.is_file() {
+                std::fs::create_dir_all(&dir).map_err(|e| (500, format!("{}: {e}", dir.display())))?;
+                let tmp = dir.join(format!(".{name}.part"));
+                let _ = std::fs::remove_file(&tmp);
+                std::fs::hard_link(&m.path, &tmp).or_else(|_| std::fs::copy(&m.path, &tmp).map(|_| ())).and_then(|_| std::fs::rename(&tmp, &to))
+                    .map_err(|e| (500, format!("{what}: {}: {e}", to.display())))?;
+            }
+            Ok(Some(format!("{name}{rest}")))
+        };
+        for (field, shape, takes) in fields {
+            let mut set = |v: Value| out.get_or_insert_with(|| b.clone())[*field] = v;
+            match (shape, &b[*field]) {
+                (Shape::One, Value::String(v)) => {
+                    if let Some(n) = one(field.to_string(), field, v, false, takes)? {
+                        set(json!(n));
+                    }
+                }
+                (Shape::List, Value::Array(a)) => {
+                    let mut changed = false;
+                    let mut list = Vec::new();
+                    for (i, v) in a.iter().enumerate() {
+                        match v.as_str().map(|v| one(format!("{field}[{i}]"), field, v, false, takes)).transpose()?.flatten() {
+                            Some(n) => {
+                                changed = true;
+                                list.push(json!(n));
+                            }
+                            None => list.push(v.clone()),
+                        }
+                    }
+                    if changed {
+                        set(json!(list));
+                    }
+                }
+                (Shape::Guides, Value::String(v)) => {
+                    let mut changed = false;
+                    let mut parts = Vec::new();
+                    for (i, g) in v.split(',').enumerate() {
+                        match one(format!("{field}[{i}]"), field, g.trim(), true, takes)? {
+                            Some(n) => {
+                                changed = true;
+                                parts.push(n);
+                            }
+                            None => parts.push(g.to_string()),
+                        }
+                    }
+                    if changed {
+                        set(json!(parts.join(",")));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// A video answer's finished clips given the blob id of their file, `file_id` beside `file` (the registered clip, where
+    /// it is: GET /rpc/blob/<id> sends it, byte ranges and all); the clips of a listing are left as links (a listing
+    /// would hash every clip)
+    pub(super) fn video_ids(&self, r: &mut Value) {
+        let store = self.blobs();
+        let dir = self.out_dir("video");
+        let one = |c: &mut Value| {
+            let id = c["file"].as_str().and_then(|u| u.split_once("/v1/video/files/")).and_then(|(_, n)| crate::files::plain(n.split('?').next().unwrap_or("")))
+                .filter(|n| n.ends_with(".mp4")).and_then(|n| store.register(&dir.join(n), Some("video/mp4"))).map(|m| m.id);
+            if let Some(id) = id {
+                c["file_id"] = json!(id);
+            }
+        };
+        one(r);
+        for list in ["running_clips", "ended_clips"] {
+            for c in r.get_mut(list).and_then(Value::as_array_mut).into_iter().flatten() {
+                one(c);
+            }
+        }
     }
 }
 
@@ -680,17 +905,31 @@ mod tests {
         let read = |what: String, field: &str, r: Ref| match r {
             Ref::Blob(id) => read_for(&s, &what, field, &id),
             Ref::Upload(n) => Err((404, format!("{what}: no upload {n}"))),
+            Ref::Inline(v) => Ok(spool_for(&s, &v)),
         };
-        // nothing named: no change
+        // nothing named (a short string is no inline file): no change
         assert_eq!(resolve(&json!({"image": "AAAA", "prompt": "x"}), fields, &read).unwrap(), None);
         // by blob:<id>, by the bare id, in a list, as an element's image
         let b = json!({"prompt": "x", "image": format!("blob:{}", p.id), "images": [p.id, "AAAA", {"image": format!("blob:{}", p.id), "side": "left"}],
                        "ref_audio": a.id});
         let r = resolve(&b, fields, &read).unwrap().expect("read in");
-        let want_pic = json!(http::base64(&pic));
+        // a file's name, not its bytes: the blob's own file (the internal hop; nothing is copied)
+        let want_pic = json!(crate::media::reference(&s.get(&p.id).unwrap().path));
         assert_eq!((&r["image"], &r["images"][0], &r["images"][1], &r["images"][2]["image"]), (&want_pic, &want_pic, &json!("AAAA"), &want_pic));
-        assert_eq!((&r["ref_audio"], &r["prompt"], &r["images"][2]["side"]), (&json!(http::base64(&rec)), &json!("x"), &json!("left")));
+        assert_eq!((&r["ref_audio"], &r["prompt"], &r["images"][2]["side"]), (&json!(crate::media::reference(&s.get(&a.id).unwrap().path)), &json!("x"), &json!("left")));
+        assert!(!r.to_string().contains(&http::base64(&pic)));
         // no such blob: 404 naming the field; a recording where a picture goes: 400
+        // bytes sent inline (a data: URL, or long base64) are spooled to a file named by their hash
+        crate::media::allow_root(&s.dir);
+        let inline = format!("data:image/png;base64,{}", http::base64(&pic));
+        let r = resolve(&json!({"image": inline, "images": [http::base64(&vec![7u8; 400])]}), fields, &read).unwrap().expect("spooled");
+        let path = crate::media::path_of(r["image"].as_str().unwrap()).expect("a file").to_string();
+        assert!(path.starts_with(s.dir.join("spool").to_str().unwrap()), "{path}");
+        assert_eq!(crate::media::bytes(r["image"].as_str().unwrap()).unwrap(), pic);
+        assert_eq!(crate::media::bytes(r["images"][0].as_str().unwrap()).unwrap(), vec![7u8; 400]);
+        // text that is long and not base64 stays as it is (the server says what is wrong with it)
+        let junk = "not base64! ".repeat(40);
+        assert_eq!(resolve(&json!({"image": junk}), fields, &read).unwrap().unwrap()["image"], json!(junk));
         let e = resolve(&json!({"image": "blob:00000000000000000000000000000000"}), fields, &read).unwrap_err();
         assert!(e.0 == 404 && e.1.starts_with("image:"), "{e:?}");
         let e = resolve(&json!({"image": format!("blob:{}", a.id)}), fields, &read).unwrap_err();

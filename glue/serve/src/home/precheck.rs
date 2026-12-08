@@ -176,7 +176,7 @@ impl Home {
                 let (family, target_model) = super::api::describe_target(b["target"].as_str().unwrap_or(""), all)?;
                 crate::describe::Ask::from_body(b, family, target_model).map_err(bad)?;
                 self.describer(b, all)?;
-                let bytes = crate::http::unbase64(b["image"].as_str().unwrap_or("")).map_err(|e| bad(format!("image: {e}")))?;
+                let bytes = crate::media::bytes(b["image"].as_str().unwrap_or("")).map_err(|e| bad(format!("image: {e}")))?;
                 crate::image::picture(&bytes, "image").map(|_| ()).map_err(bad)
             }
             "audio.speak" => self.precheck_speak(b, all),
@@ -351,7 +351,7 @@ impl Home {
             return Err(bad("reference false (a plain img2img) needs strength below 1".into()));
         }
         for (what, data) in pics {
-            let bytes = crate::http::unbase64(data).map_err(|e| bad(format!("{what}: {e}")))?;
+            let bytes = crate::media::bytes(data).map_err(|e| bad(format!("{what}: {e}")))?;
             crate::image::picture(&bytes, &what).map_err(bad)?;
         }
         Ok(())
@@ -438,7 +438,7 @@ impl Home {
                 if as_voice {
                     return Err(bad(format!("speakers[{i}]: {x:?} is not a saved voice (audio.voices.list)")));
                 }
-                let bytes = crate::http::unbase64(x).map_err(|e| bad(format!("speakers[{i}]: not a saved voice (audio.voices.list), nor a recording ({e})")))?;
+                let bytes = crate::media::bytes(x).map_err(|e| bad(format!("speakers[{i}]: not a saved voice (audio.voices.list), nor a recording ({e})")))?;
                 nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("speakers[{i}]: {e}")))?;
             }
         }
@@ -446,7 +446,7 @@ impl Home {
             if !can("clone") {
                 return Err(bad(format!("ref_audio: {id} does not clone a voice")));
             }
-            let wav = crate::http::unbase64(a).map_err(|e| bad(format!("ref_audio: {e}")))?;
+            let wav = crate::media::bytes(a).map_err(|e| bad(format!("ref_audio: {e}")))?;
             nextsycl_audio::decode_wav(&wav).map_err(|e| bad(format!("ref_audio: {e} (a WAV)")))?;
         }
         Ok(())

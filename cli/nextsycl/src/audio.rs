@@ -761,6 +761,7 @@ fn serve(cfg: &Config, args: &[String], detach: bool) -> Result<(), String> {
         }
     }
     a.extend(mount(&out, &out.to_string_lossy(), false));
+    a.extend(crate::container::media_args(cfg, &out));
     a.extend(["-e".into(), format!("NS_REGISTRY={}", reg.display()), "-e".into(), "ONEAPI_DEVICE_SELECTOR=level_zero:*".into()]);
     // the engines' own settings from the configuration (NS_MM3_INT8=1 ...)
     for (k, v) in cfg.with_prefix("NS_MM3_").into_iter().chain(cfg.with_prefix("NS_Q3T_")).chain(cfg.with_prefix("NS_LIBRA_")).chain(cfg.with_prefix("NS_VCP_")).chain(cfg.with_prefix("NS_BZ2_")).chain(cfg.with_prefix("NS_WH_")).chain(cfg.with_prefix("NS_VI_")).chain(cfg.with_prefix("NS_SOPHON_")).chain(cfg.with_prefix("NS_HARU_"))

@@ -16,6 +16,7 @@ pub mod hold;
 pub mod home;
 pub mod idle;
 pub mod maintenance;
+pub mod media;
 pub mod model3d;
 pub mod page;
 pub mod realtime;

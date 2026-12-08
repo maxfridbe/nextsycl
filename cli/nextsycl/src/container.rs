@@ -117,6 +117,22 @@ pub fn mount(host: &Path, inside: &str, ro: bool) -> Vec<String> {
     vec!["-v".into(), format!("{}:{inside}{}", host.display(), if ro { ":ro" } else { "" })]
 }
 
+/// The files the front door names to a kind's server (nextsycl_serve::media, the `nsfile:` form): the blob store and the
+/// kinds' output directories, read-only beside the server's own (`own`, mounted by the caller), and NS_MEDIA_ROOTS
+/// saying where it may read
+pub fn media_args(cfg: &Config, own: &Path) -> Vec<String> {
+    let roots = nextsycl_serve::media::standard_roots(&|k| cfg.get(k));
+    let mut a = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for d in roots.iter().filter(|d| d.as_path() != own) {
+        if std::fs::create_dir_all(d).is_ok() && seen.insert(d.clone()) {
+            a.extend(mount(d, &d.to_string_lossy(), true));
+        }
+    }
+    a.extend(["-e".into(), format!("NS_MEDIA_ROOTS={}", nextsycl_serve::media::roots_env(&roots))]);
+    a
+}
+
 /// Whether a command runs the kernels in this process (the GPU runtime: oneAPI's libraries)
 pub fn needs_runtime(args: &[String]) -> bool {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();

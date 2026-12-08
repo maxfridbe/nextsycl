@@ -85,8 +85,8 @@ impl Home {
             // a recogniser enabled (none: nothing to do until one is)
             let all = self.models();
             let Ok(id) = self.recogniser(&json!({}), &all) else { return kept };
-            let Some(bytes) = lib.sample_path(&name).and_then(|p| std::fs::read(p).ok()) else { continue };
-            let mut b = json!({"audio": crate::http::base64(&bytes), "words": true, "model": id, "label": format!("voice transcript: {name}"),
+            let Some(sample) = lib.sample_path(&name).filter(|p| p.is_file()) else { continue };
+            let mut b = json!({"audio": crate::media::reference(&sample), "words": true, "model": id, "label": format!("voice transcript: {name}"),
                                "priority": -5});
             if let Some(l) = v["language"].as_str().filter(|l| !l.trim().is_empty()) {
                 b["language"] = json!(l);

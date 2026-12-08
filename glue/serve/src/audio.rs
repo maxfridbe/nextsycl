@@ -224,6 +224,7 @@ impl AudioServer {
                -> Result<AudioServer, String> {
         if let Some(d) = &out_dir {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            crate::media::allow_root(d);
         }
         if let Some(w) = &wfe {
             if !crate::wfe::exists(w, "audio/index.html") {
@@ -427,7 +428,7 @@ impl AudioServer {
         }
         let s = |k: &str| b[k].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string);
         let (bytes, from, made) = match (s("sample"), s("file")) {
-            (Some(a), _) => (http::unbase64(&a).map_err(|e| format!("sample: {e}"))?, "a recording", Value::Null),
+            (Some(a), _) => (crate::media::bytes(&a).map_err(|e| format!("sample: {e}"))?, "a recording", Value::Null),
             (None, Some(f)) => {
                 // a file made here: what it says, the voice's description (a designed one's instructions), its language
                 let f = f.rsplit('/').next().unwrap_or(&f).to_string();
@@ -461,7 +462,7 @@ impl AudioServer {
         }
         let text = |k: &str| b[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
         let a = text("audio").ok_or_else(|| bad("audio (the recording: base64 or a data URL): required".into()))?;
-        let bytes = http::unbase64(&a).map_err(|e| bad(format!("audio: {e}")))?;
+        let bytes = crate::media::bytes(&a).map_err(|e| bad(format!("audio: {e}")))?;
         let (samples, rate) = nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("audio: {e}")))?;
         let original = text("original_text").ok_or_else(|| bad("original_text (what the recording says): required - audio.transcribe makes one".into()))?;
         let target = text("target_text").ok_or_else(|| bad("target_text (what it should say): required".into()))?;
@@ -539,7 +540,7 @@ impl AudioServer {
         }
         let a = b["audio"].as_str().map(str::trim).filter(|x| !x.is_empty())
             .ok_or_else(|| bad("audio (the recording: base64 or a data URL): required".into()))?;
-        let bytes = http::unbase64(a).map_err(|e| bad(format!("audio: {e}")))?;
+        let bytes = crate::media::bytes(a).map_err(|e| bad(format!("audio: {e}")))?;
         let (samples, rate) = nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("audio: {e}")))?;
         let num = |k: &str| -> Result<Option<f64>, (u16, String)> {
             match &b[k] {
@@ -641,7 +642,7 @@ impl AudioServer {
         let text = |k: &str| b[k].as_str().map(str::trim).filter(|x| !x.is_empty());
         let recording = |k: &str, what: &str| -> Result<nextsycl_audio::Reference, (u16, String)> {
             let a = text(k).ok_or_else(|| bad(format!("{k} ({what}: base64 or a data URL): required")))?;
-            let bytes = http::unbase64(a).map_err(|e| bad(format!("{k}: {e}")))?;
+            let bytes = crate::media::bytes(a).map_err(|e| bad(format!("{k}: {e}")))?;
             let (samples, rate) = nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("{k}: {e}")))?;
             if samples.is_empty() || rate == 0 {
                 return Err(bad(format!("{k}: the recording is empty")));
@@ -747,7 +748,7 @@ impl AudioServer {
         }
         let a = b["audio"].as_str().or_else(|| b["file"].as_str()).filter(|x| !x.trim().is_empty())
             .ok_or_else(|| bad("audio (the recording: base64 or a data URL): required".into()))?;
-        let bytes = http::unbase64(a).map_err(|e| bad(format!("audio: {e}")))?;
+        let bytes = crate::media::bytes(a).map_err(|e| bad(format!("audio: {e}")))?;
         let (samples, rate) = nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("audio: {e}")))?;
         let text = |k: &str| b[k].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string);
         // OpenAI's timestamp_granularities ["word"] asks for the words too
@@ -847,7 +848,7 @@ impl AudioServer {
         // a recording to clone: base64 WAV or a data URL
         let reference = match text(&["ref_audio", "reference_audio"]) {
             Some(a) => {
-                let wav = http::unbase64(&a).map_err(|e| bad(format!("ref_audio: {e}")))?;
+                let wav = crate::media::bytes(&a).map_err(|e| bad(format!("ref_audio: {e}")))?;
                 let (samples, rate) = nextsycl_audio::decode_wav(&wav).map_err(|e| bad(format!("ref_audio: {e}")))?;
                 Some(nextsycl_audio::Reference { samples, rate, text: text(&["ref_text", "reference_text"]), words: Vec::new() })
             }
@@ -857,7 +858,7 @@ impl AudioServer {
         // URL, its channels kept
         let source = match text(&["audio", "src_audio", "source_audio"]) {
             Some(a) => {
-                let bytes = http::unbase64(&a).map_err(|e| bad(format!("audio: {e}")))?;
+                let bytes = crate::media::bytes(&a).map_err(|e| bad(format!("audio: {e}")))?;
                 Some(nextsycl_audio::read_audio(&bytes).map_err(|e| bad(format!("audio: {e}")))?)
             }
             None => None,
@@ -997,7 +998,7 @@ impl AudioServer {
                     }
                     None if as_voice => return Err(bad(format!("speakers[{i}]: {s} - no saved voice of that name"))),
                     None => {
-                        let bytes = http::unbase64(s).map_err(|e| bad(format!("speakers[{i}]: not a saved voice, nor a recording ({e})")))?;
+                        let bytes = crate::media::bytes(s).map_err(|e| bad(format!("speakers[{i}]: not a saved voice, nor a recording ({e})")))?;
                         let (samples, rate) = nextsycl_audio::decode_audio(&bytes).map_err(|e| bad(format!("speakers[{i}]: {e}")))?;
                         refs.push(nextsycl_audio::Reference { samples, rate, text: said.map(str::to_string), words: Vec::new() });
                     }

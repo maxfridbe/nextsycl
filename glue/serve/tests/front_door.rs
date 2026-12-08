@@ -741,6 +741,13 @@ fn a_blob_goes_in_as_bytes_and_out_by_id() {
     assert!(e["status"] == 400 && e["message"].as_str().unwrap().contains("audio/wav"), "{e}");
     let v = rpc(&a, "image.generate", json!({"prompt": "x", "image": id, "wait": false}));
     assert!(!v.to_string().contains("no blob"), "a good reference is read in, whatever comes next: {v}");
+    // the servers' own file form is refused from a caller, plain or spelled with an escape (nothing reads a path by naming it)
+    let e = err(&a, "image.generate", json!({"prompt": "x", "image": "nsfile:/etc/passwd"}));
+    assert!(e["message"].as_str().unwrap().contains("nsfile"), "{e}");
+    let escaped = br#"{"prompt": "x", "image": "nsfile:/etc/passwd"}"#;
+    let (_, _, body) = raw(&a, "POST", "/rpc/image.generate", Some(TOKEN), "Content-Type: application/json\r\n", escaped);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["ok"] == false && v["error"]["message"].as_str().unwrap().contains("nsfile"), "{v}");
     // system.files.stat / delete by id, then DELETE
     let r = ok(&a, "system.files.stat", json!({"kind": "blob", "name": wid}));
     assert_eq!(r["type"], "audio/wav", "{r}");
@@ -752,4 +759,109 @@ fn a_blob_goes_in_as_bytes_and_out_by_id() {
     // the document describes the routes
     let (_, text) = http(&a, "GET", "/openapi.yml", None, None);
     assert!(text.contains("/rpc/blob/{id}") && text.contains("X-Blob-Id") && text.contains("blob.put"), "the document lists the blob routes");
+}
+
+/// A video method takes blobs in its clips-directory fields: each is put in the clips directory under a name of its own
+/// (once), the wrong family and an unknown blob are refused by field - before the studio is asked
+#[test]
+fn a_video_method_takes_blobs_for_its_pictures_clips_and_sounds() {
+    let a = door("video-blob", vec![entry("h3", "video", &[], true)], vec![]);
+    let clips = std::env::temp_dir().join(format!("nextsycl-front-door-{}-video-blob", std::process::id())).join("clips");
+    let png = nextsycl_image::Picture { width: 4, height: 4, channels: 3, data: vec![7; 48] }.png_bytes(&[]).unwrap();
+    let wav = nextsycl_audio::Audio { rate: 24000, channels: 1, samples: vec![0.0; 4800] }.wav(&[]);
+    let put = |t: &str, b: &[u8]| {
+        let (st, head, body) = raw(&a, "POST", "/rpc/blob", Some(TOKEN), &format!("Content-Type: {t}\r\n"), b);
+        assert!(st == 200 || st == 201, "{}", String::from_utf8_lossy(&body));
+        header_of(&head, "x-blob-id").unwrap()
+    };
+    let (p, w) = (put("image/png", &png), put("audio/wav", &wav));
+    // unknown: 404 on the field; a recording where pictures go: 400
+    let e = err(&a, "video.generate", json!({"prompt": "x", "first_frame": "blob:00000000000000000000000000000000"}));
+    assert_eq!((e["status"].clone(), e["message"].as_str().unwrap().starts_with("first_frame:")), (json!(404), true), "{e}");
+    let e = err(&a, "video.generate", json!({"prompt": "x", "ref_images": [format!("blob:{p}"), format!("blob:{w}")]}));
+    assert!(e["status"] == 400 && e["message"].as_str().unwrap().starts_with("ref_images[1]:") && e["message"].as_str().unwrap().contains("a picture"), "{e}");
+    // good ones: the studio is not up in this test (its answer is an error), but the files are where it looks, once
+    let v = rpc(&a, "video.generate", json!({"prompt": "x", "first_frame": format!("blob:{p}"), "ref_images": [p.clone()], "ref_audios": [format!("blob:{w}")],
+                                              "guide_clip": format!("blob:{p}:1:5,prev:22:0")}));
+    assert!(!v.to_string().contains("no blob"), "{v}");
+    assert_eq!(std::fs::read(clips.join(format!("ref_blob_{p}.png"))).unwrap(), png);
+    assert_eq!(std::fs::read(clips.join(format!("ref_blob_{w}.wav"))).unwrap(), wav);
+}
+
+/// A stand-in audio server for the bench: its info, and an isolate that drains its body and records its size and what it
+/// starts with
+#[allow(clippy::type_complexity)]
+fn bench_audio_server(model: &'static str) -> (u16, Arc<Mutex<Vec<(usize, String)>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let seen = got.clone();
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let _ = c.set_read_timeout(Some(Duration::from_secs(20)));
+            let mut raw = Vec::new();
+            let mut buf = vec![0u8; 1 << 16];
+            let mut at = None;
+            while at.is_none() {
+                match c.read(&mut buf) {
+                    Ok(n) if n > 0 => {
+                        raw.extend_from_slice(&buf[..n]);
+                        at = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                    }
+                    _ => break,
+                }
+            }
+            let Some(at) = at else { continue };
+            let head = String::from_utf8_lossy(&raw[..at]).into_owned();
+            let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+            while raw.len() < at + len {
+                match c.read(&mut buf) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+            let body = if path == "/internal_api/info" {
+                json!({"model": model, "loaded_at": 1.0, "idle_exit_s": 600, "idle_since": 1.0}).to_string()
+            } else if path == "/internal_api/progress" {
+                json!({"busy": false, "waiting": 0}).to_string()
+            } else if path.contains("isolate") {
+                seen.lock().unwrap().push((len, String::from_utf8_lossy(&raw[at..(at + 400).min(raw.len())]).into_owned()));
+                json!({"data": [{"role": "voice", "url": "http://nextsycl/v1/audio/files/none.wav"}]}).to_string()
+            } else {
+                "{}".to_string()
+            };
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (port, got)
+}
+
+/// What the front door adds to an audio.isolate of a 10 MB WAV (kept as a blob): the call's time and the process's peak
+/// memory, and what the kind's server was sent. Run: cargo test --release --test front_door bench_ -- --ignored --nocapture
+#[test]
+#[ignore]
+fn bench_a_ten_megabyte_wav_through_audio_isolate() {
+    let (port, got) = bench_audio_server("voice-isolator");
+    let ports = Ports { llm: 0, switch: 0, image: 0, audio: port, model3d: 0, image2: 0, audio2: 0, model3d2: 0, video: 0, chat_ui: 0 };
+    let mut m = entry("voice-isolator", "audio", &[], true);
+    m["arch"] = json!("voice-isolator");
+    let a = door_with("bench", vec![m], vec![], ports);
+    // a 10 MB WAV (5 s of 16-bit stereo at 1 MHz would do; 2.6 M float samples as 32-bit: 10.5 MB)
+    let wav = nextsycl_audio::Audio { rate: 24000, channels: 1, samples: (0..5_200_000).map(|i| ((i as f32) * 0.01).sin() * 0.3).collect() }.wav(&[]);
+    let (st, head, body) = raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: audio/wav\r\n", &wav);
+    assert!(st == 200 || st == 201, "{}", String::from_utf8_lossy(&body));
+    let id = header_of(&head, "x-blob-id").unwrap();
+    let hwm = || std::fs::read_to_string("/proc/self/status").unwrap().lines().find_map(|l| l.strip_prefix("VmHWM:").map(|v| v.trim().to_string())).unwrap_or_default();
+    let before = hwm();
+    let mut times = Vec::new();
+    for i in 0..5 {
+        let t = std::time::Instant::now();
+        let v = rpc(&a, "audio.isolate", json!({"audio": format!("blob:{id}"), "label": format!("bench-{i}"), "wait": true}));
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(v["ok"], true, "{v}");
+    }
+    let seen = got.lock().unwrap();
+    println!("BENCH wav {} bytes; the server was sent {:?} bytes (first body: {}...)", wav.len(), seen.iter().map(|s| s.0).collect::<Vec<_>>(), seen.first().map(|s| s.1.chars().take(120).collect::<String>()).unwrap_or_default());
+    println!("BENCH call ms {:?}; peak RSS before {before}, after {}", times.iter().map(|t| t.round()).collect::<Vec<_>>(), hwm());
 }

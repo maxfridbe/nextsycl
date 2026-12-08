@@ -1172,9 +1172,8 @@ fn no_rpc_answer_carries_base64_unless_asked() {
                 }
                 continue;
             }
-            let internal_hop = l.contains("Ok(json!(http::base64(&bytes)))") || l.contains("\"data_base64\"")
-                || (name == "transcribe.rs" && l.contains("\"audio\": crate::http::base64"));
-            if !internal_hop {
+            // only the older system.files.get's chunk: the internal hop to a kind's server names a file (crate::media)
+            if !l.contains("\"data_base64\"") {
                 bad.push(format!("{name}:{}: base64 made here: {t}", i + 1));
             }
         }
@@ -1185,4 +1184,41 @@ fn no_rpc_answer_carries_base64_unless_asked() {
     let api = std::fs::read_to_string(dir.join("api.rs")).unwrap();
     assert!(api.contains("b[\"response_format\"] == \"blob\""), "work() maps response_format blob to url");
     assert!(api.contains("self.with_blob_ids(v)"), "every answer's files get their blob ids in work()");
+}
+
+/// The internal hop (the front door to a kind's server) carries no base64 for what a blob, an upload or an inline file
+/// is: the field becomes `nsfile:<path>` (glue/serve/src/media.rs), which the server reads from the shared files inside
+/// its roots - and a caller cannot send that form.
+#[test]
+fn the_internal_hop_names_files_instead_of_carrying_them() {
+    let home = root().join("glue/serve/src/home");
+    let blob = std::fs::read_to_string(home.join("blob.rs")).unwrap();
+    let api = std::fs::read_to_string(home.join("api.rs")).unwrap();
+    // read_for / spool_for / uploads_in make a file's name, never its base64
+    for (what, start, end) in [("read_for", "pub(super) fn read_for", "pub(super) fn spool_for"), ("spool_for", "pub(super) fn spool_for", "impl Home {")] {
+        let a = blob.find(start).unwrap_or_else(|| panic!("{what} moved"));
+        let body = &blob[a..a + blob[a..].find(end).unwrap_or(blob.len() - a)];
+        assert!(body.contains("media::reference"), "{what} must answer the file's name");
+        assert!(!body.contains("http::base64("), "{what} carries base64 on the internal hop");
+    }
+    let a = api.find("fn uploads_in").expect("uploads_in moved");
+    let body = &api[a..a + api[a..].find("fn owned").unwrap()];
+    assert!(body.contains("media::reference") && body.contains("Ref::Inline") && !body.contains("base64("), "uploads_in: names files, no base64");
+    // every server decodes a media field through media::bytes (file or base64), never http::unbase64 directly
+    for f in ["audio.rs", "image.rs", "model3d.rs", "home/precheck.rs", "home/api.rs"] {
+        let text = std::fs::read_to_string(root().join("glue/serve/src").join(f)).unwrap();
+        for (i, l) in text.lines().enumerate() {
+            let t = l.trim_start();
+            if !t.starts_with("//") && l.contains("http::unbase64(") && !(f == "home/api.rs" && l.contains("s(b, \"data\")")) {
+                panic!("{f}:{}: a media field decoded without media::bytes: {t}", i + 1);
+            }
+        }
+    }
+    // the guard: a caller's body is refused when it holds the internal form
+    assert!(api.contains("crate::media::body_smuggles(&req.body)"), "the front door must refuse nsfile: from callers");
+    // the servers' containers can see the files: the store and the output directories, and the roots they may read
+    for k in ["audio.rs", "image.rs", "model3d.rs"] {
+        let text = std::fs::read_to_string(root().join("cli/nextsycl/src").join(k)).unwrap();
+        assert!(text.contains("container::media_args(cfg, &out)"), "{k}: the server's container must mount the shared files");
+    }
 }

@@ -488,6 +488,7 @@ fn serve(cfg: &Config, args: &[String], detach: bool) -> Result<(), String> {
         }
     }
     a.extend(mount(&out, &out.to_string_lossy(), false));
+    a.extend(crate::container::media_args(cfg, &out));
     a.extend(["-e".into(), format!("NS_REGISTRY={}", reg.display()), "-e".into(), "ONEAPI_DEVICE_SELECTOR=level_zero:*".into()]);
     // the engines' own settings from the configuration
     for (k, v) in cfg.with_prefix("NS_M3D_").into_iter().chain(cfg.with_prefix("NSD_")) {

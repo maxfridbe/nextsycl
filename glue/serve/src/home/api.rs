@@ -215,6 +215,10 @@ impl Home {
         if !self.authorized(&req) {
             return fail(&mut s, 401, "Authorization: Bearer <token> (the token is on the page's API tab)".into());
         }
+        // the internal file form (crate::media) is the front door's own: a caller names files by blob id
+        if crate::media::body_smuggles(&req.body) {
+            return fail_as(&mut s, 400, Some("invalid_request"), "nsfile: is the servers' own form; send the file's blob id (POST /rpc/blob) or its bytes as base64".into());
+        }
         // maintenance: what would start work refused with the notice (maint.rs)
         if self.maintenance_refused(&mut s, &req) {
             return;
@@ -232,6 +236,12 @@ impl Home {
             // a method's name in any case: the one the table declares (image.generate for IMAGE.Generate)
             let asked = &req.path["/rpc/".len()..];
             let name = table::find(asked).map(|m| m.full()).unwrap_or(asked);
+            // a video method's pictures, clips and sounds sent as blobs: put in the clips directory under a name
+            let resolved = match self.video_inputs(name, &body) {
+                Ok(r) => r,
+                Err((st, m)) => return fail(&mut s, st, m),
+            };
+            let body = resolved.unwrap_or(body);
             if let Some((_, v)) = self.studio_rpc(name, &body, &format!("{}://{}", req.scheme, req.host.as_deref().unwrap_or("localhost:8000"))) {
                 return http::respond(&mut s, 200, &v);
             }
@@ -552,6 +562,7 @@ impl Home {
                 }
             }
         }
+        self.video_ids(r);
         for c in r.get_mut("clips").and_then(Value::as_array_mut).into_iter().flatten() {
             if c["state"] == "done" {
                 if let Some(n) = c["name"].as_str().map(str::to_string) {
@@ -871,7 +882,7 @@ impl Home {
                 let c = self.describer(b, &all)?;
                 let (family, target_model) = describe_target(&s(b, "target"), &all)?;
                 let ask = crate::describe::Ask::from_body(b, family, target_model).map_err(|e| (400, e))?;
-                let picture = http::unbase64(&s(b, "image")).map_err(|e| (400, format!("image: {e}")))?;
+                let picture = crate::media::bytes(&s(b, "image")).map_err(|e| (400, format!("image: {e}")))?;
                 let job = b["request_id"].as_str().map(str::to_string);
                 let mut r = if c.native {
                     // an image model's text encoder: served by an image server as any image model (room made first)
@@ -1291,7 +1302,7 @@ impl Home {
                 self.voices().remove(&s(b, "name")).map(|_| json!({"removed": s(b, "name")})).map_err(|e| (404, e))
             }
             ("audio", "voices.add") => {
-                let bytes = http::unbase64(&s(b, "sample")).map_err(|e| (400, format!("sample: {e}")))?;
+                let bytes = crate::media::bytes(&s(b, "sample")).map_err(|e| (400, format!("sample: {e}")))?;
                 let o = |k: &str| b[k].as_str().filter(|x| !x.trim().is_empty());
                 if b["replace"] == true {
                     self.owned(&s(b, "name"), b)?;
@@ -1328,7 +1339,7 @@ impl Home {
         use nextsycl_model3d::mesh::tools;
         let dir = self.out_dir("model3d");
         let bytes = match (b["mesh"].as_str().filter(|x| !x.is_empty()), b["file"].as_str().filter(|x| !x.is_empty())) {
-            (Some(m), _) => http::unbase64(m).map_err(|e| (400, format!("mesh: {e}")))?,
+            (Some(m), _) => crate::media::bytes(m).map_err(|e| (400, format!("mesh: {e}")))?,
             (None, Some(f)) => {
                 let f = f.rsplit('/').next().unwrap_or(f);
                 let plain = crate::files::plain(f).filter(|x| x.ends_with(".glb")).ok_or_else(|| (400, format!("file {f}: a GLB's name")))?;
@@ -1390,6 +1401,7 @@ impl Home {
         let (key, def) = match kind {
             "image" => ("NS_IMAGE_OUT", "images"),
             "model3d" => ("NS_MODEL3D_OUT", "model3d"),
+            "video" => ("NS_VIDEO_OUT", "video"),
             _ => ("NS_AUDIO_OUT", "audio"),
         };
         std::path::PathBuf::from(self.o.cfg.get(key).unwrap_or_else(|| format!("{}/.local/share/nextsycl/{def}", std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))))
@@ -1461,8 +1473,9 @@ impl Home {
         }
     }
 
-    /// The request with every "upload:<name>" and "blob:<id>" (or a bare blob id) read in as base64 (none named: None); an
-    /// upload or blob not here is 404. The internal hop to the kind's server still carries base64; the external API is binary
+    /// The request with every "upload:<name>" and "blob:<id>" (or a bare blob id), and every picture / recording sent inline,
+    /// as the file the kind's server reads (`nsfile:<path>`: crate::media; none named: None); an upload or blob not here is
+    /// 404. No bytes go on the internal hop: the front door and the server share the files
     fn uploads_in(&self, method: &str, b: &Value) -> Result<Option<Value>, Fail> {
         use super::blob::{self, Ref};
         let (kind, fields) = Self::upload_fields(method);
@@ -1472,9 +1485,13 @@ impl Home {
             Ref::Blob(id) => blob::read_for(&store, &what, field, &id),
             Ref::Upload(n) => {
                 let plain = crate::files::plain(&n).filter(|x| x.starts_with("up_")).ok_or_else(|| (400, format!("{what}: upload:{n} is not an upload's name ({kind}.upload answers it)")))?;
-                let bytes = std::fs::read(dir.join(plain)).map_err(|_| (404, format!("{what}: no upload {plain} here ({kind}.upload it, or it was deleted)")))?;
-                Ok(json!(http::base64(&bytes)))
+                let path = dir.join(plain);
+                if !path.is_file() {
+                    return Err((404, format!("{what}: no upload {plain} here ({kind}.upload it, or it was deleted)")));
+                }
+                Ok(json!(crate::media::reference(&path)))
             }
+            Ref::Inline(v) => Ok(blob::spool_for(&store, &v)),
         })
     }
 

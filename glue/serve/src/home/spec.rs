@@ -281,6 +281,7 @@ fn status() -> String {
     "steps_done": {{"type": "integer"}}, "steps_total": {{"type": "integer"}}, "frames": {{"type": "integer"}},
     "times": {{"type": "object", "additionalProperties": {{"type": "number"}}, "description": "seconds by stage"}},
     "file": {{"type": "string", "nullable": true, "description": "done: the clip's URL (/v1/video/files/<name>.mp4)"}},
+    "file_id": {{"type": "string", "description": "done: the clip's blob id (GET /rpc/blob/<id> is the MP4, with byte ranges); also in running_clips[] and ended_clips[]"}},
     "preview": {{"type": "string", "nullable": true, "description": "while it samples: a picture of the shot so far (/v1/video/files/<name>.preview.png?t=<when>, PNG, 4x the latent grid: 320x176 for 1280x704) - the denoised estimate's middle frame after each step, its colours from a fitted latent-to-RGB map (close, not the decoder's). The URL changes with each step; null when idle or before the first step"}},
     "engine_log": {{"type": "array", "items": {{"type": "string"}}}},
     "running_clips": {{"type": "array", "description": "every clip being made, oldest first: its own stage, pct, eta, elapsed, gpu, energy_wh, waiting_for, preview, label, title, name, project, reentrant_id", "items": {{"type": "object", "additionalProperties": true}}}},
@@ -702,6 +703,7 @@ in a queue as video's: priority, held, project and batch on submit, <kind>.queue
 Pictures, recordings and meshes used again (an init picture, edit references, a voice sample) are sent once as raw bytes (POST /rpc/blob, no base64) \
 and named as \"blob:<id>\" after (the id is the XXH3-128 hash of the bytes; <kind>.upload and \"upload:<name>\" still work, deprecated). Every file an \
 answer links also has its blob id, data[].id: GET /rpc/blob/<id> is its bytes. response_format \"blob\" asks for ids only (no base64); b64_json and wav are deprecated. \
+A video method's pictures, clips and sounds (first_frame, ref_images, control_video, ref_audios ...) take \"blob:<id>\" too, and a finished clip's answer has file_id (GET /rpc/blob/<id> with Range). \
 reentrant_id (every generate, video's too): a submit naming the id of a job queued, running or done gets that job back, nothing new is started, past any max_willing_to_wait_s \
 (a failed or cancelled one is made again).";
 

@@ -956,6 +956,7 @@ fn run(cfg: &Config, args: &[String], detach: bool) -> Result<(), String> {
         }
     }
     a.extend(mount(&out, &out.to_string_lossy(), false));
+    a.extend(crate::container::media_args(cfg, &out));
     // video.upscale's `file`: a clip made here, read where the studio keeps it (the front door hands the server its
     // path) - the clips' directory read-only, unless it is the output's own
     let clips = crate::video::service::out_dir(cfg);
