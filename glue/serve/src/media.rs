@@ -117,7 +117,7 @@ mod tests {
         assert!(body_smuggles(br#"{"image": "nsfile:/etc/passwd"}"#));
         assert!(body_smuggles(br#"{"speakers": [{"ref_audio": "nsfile:/x"}]}"#));
         // an escape that spells it
-        assert!(body_smuggles(br#"{"image": "nsfile:/etc/passwd"}"#));
+        assert!(body_smuggles(br#"{"image": "ns\u0066ile:/etc/passwd"}"#));
         assert!(!body_smuggles(br#"{"prompt": "a cat\nsitting"}"#));
         assert!(!body_smuggles(br#"{"prompt": "say nsfile: aloud"}"#));
     }

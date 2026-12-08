@@ -744,7 +744,7 @@ fn a_blob_goes_in_as_bytes_and_out_by_id() {
     // the servers' own file form is refused from a caller, plain or spelled with an escape (nothing reads a path by naming it)
     let e = err(&a, "image.generate", json!({"prompt": "x", "image": "nsfile:/etc/passwd"}));
     assert!(e["message"].as_str().unwrap().contains("nsfile"), "{e}");
-    let escaped = br#"{"prompt": "x", "image": "nsfile:/etc/passwd"}"#;
+    let escaped = br#"{"prompt": "x", "image": "ns\u0066ile:/etc/passwd"}"#;
     let (_, _, body) = raw(&a, "POST", "/rpc/image.generate", Some(TOKEN), "Content-Type: application/json\r\n", escaped);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!(v["ok"] == false && v["error"]["message"].as_str().unwrap().contains("nsfile"), "{v}");
