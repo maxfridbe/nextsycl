@@ -124,6 +124,16 @@ pub struct Api {
     pub expand: unsafe extern "C" fn(Gpu, *const f32, i64, *mut f32, i64, i64, i64, i64) -> c_int,
     #[allow(clippy::type_complexity)]
     pub qk_norm_rope_pos: unsafe extern "C" fn(Gpu, *const f32, i64, i64, *mut f32, i64, i64, i64, i64, *const f32, f32, i64, f32, *const i32, i64, i64, i64) -> c_int,
+    // the vision tower's (q35.h, glm.h): the layer norm, bias + activation, 2D rotary, head gather; the batched products, the softmax
+    pub vit_ln: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *mut f32, i64, i64, f32) -> c_int,
+    pub vit_bias_act: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64, i64, c_int) -> c_int,
+    pub vit_rope: unsafe extern "C" fn(Gpu, *mut f32, i64, i64, i64, *const f32, *mut f32) -> c_int,
+    pub vit_heads: unsafe extern "C" fn(Gpu, *const f32, i64, i64, i64, *mut f32) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub gemm_batch: unsafe extern "C" fn(Gpu, i64, i64, i64, i64, *const f32, i64, i64, *const f32, i64, *mut f32, i64, i64, c_int) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub gemm_batch_nn: unsafe extern "C" fn(Gpu, i64, i64, i64, i64, *const f32, i64, i64, *const f32, i64, i64, *mut f32, i64, i64, c_int) -> c_int,
+    pub softmax_rows: unsafe extern "C" fn(Gpu, *mut f32, i64, i64, f32) -> c_int,
     pub graph_begin: unsafe extern "C" fn(Gpu, *mut *mut c_void) -> c_int,
     pub graph_end: unsafe extern "C" fn(Gpu, *mut c_void) -> c_int,
     pub graph_launch: unsafe extern "C" fn(Gpu, *mut c_void) -> c_int,
@@ -147,6 +157,8 @@ pub struct Api {
     pub ple_conv: unsafe extern "C" fn(Gpu, *const f32, *mut f32, *mut f32, *const f32, *mut f32, i64, i64, i64, i64) -> c_int,
     pub ple_add: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, i64) -> c_int,
     pub idx_pool: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *mut c_void, i64, i64, i64, f32, i64, f32) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub idx_pool_rows: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *mut c_void, i64, i64, i64, f32, i64, f32, *const i32, i64, i64, i64) -> c_int,
     pub idx_ring: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, i64, i64) -> c_int,
     pub idx_score: unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int,
     pub sattn: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, *const i32, i64, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
@@ -193,6 +205,13 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             gdn_gates: sym!("ns_q35_gdn_gates"),
             expand: sym!("ns_q35_expand"),
             qk_norm_rope_pos: sym!("ns_q35_qk_norm_rope_pos"),
+            vit_ln: sym!("ns_q35_vit_ln"),
+            vit_bias_act: sym!("ns_q35_vit_bias_act"),
+            vit_rope: sym!("ns_q35_vit_rope"),
+            vit_heads: sym!("ns_q35_vit_heads"),
+            gemm_batch: sym!("ns_gemm_batch"),
+            gemm_batch_nn: sym!("ns_gemm_batch_nn"),
+            softmax_rows: sym!("ns_q35_softmax_rows"),
             graph_begin: sym!("ns_q35_graph_begin"),
             graph_end: sym!("ns_q35_graph_end"),
             graph_launch: sym!("ns_q35_graph_launch"),
@@ -215,6 +234,7 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             ple_conv: sym!("ns_q4_ple_conv"),
             ple_add: sym!("ns_q4_ple_add"),
             idx_pool: sym!("ns_q4_idx_pool"),
+            idx_pool_rows: sym!("ns_q4_idx_pool_rows"),
             idx_ring: sym!("ns_q4_idx_ring"),
             idx_score: sym!("ns_q4_idx_score"),
             sattn: sym!("ns_q4_sattn"),

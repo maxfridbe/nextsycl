@@ -9,6 +9,7 @@ pub mod engine;
 mod ffi;
 pub mod model;
 mod ple;
+pub mod vision;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -42,6 +43,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "mtp-drafts", env: "NS_Q4_MTP_DRAFTS", value: "1|2|3", help: "with mtp: drafts a step, chained (draft i + 1 from draft i), verified in one pass; default 1", at: At::Load },
     EngineOption { name: "mtp-vocab", env: "NS_Q4_MTP_VOCAB", value: "N", help: "with mtp: the drafter's head on the N most frequent ids (BPE ranks) + the control tokens (default 65536; a session mostly outside them drafts with the whole head; 0: always the whole head; the tokens are the same either way)", at: At::Load },
     EngineOption { name: "mtp-vocab-cjk", env: "NS_Q4_MTP_VOCAB_CJK", value: "N", help: "with mtp-vocab: the drafter's head part also takes the first N ids of the vocabulary's CJK block (a session mostly outside the part drafts with the whole head)", at: At::Load },
+    EngineOption { name: "vision", env: "NS_Q4_VISION", value: "FILE|0", help: "the vision tower's mmproj GGUF (default: an mmproj*.gguf beside the model or in its folder's parent; 0: no pictures); not with dflash", at: At::Load },
+    EngineOption { name: "image-tokens", env: "NS_Q4_IMAGE_TOKENS", value: "N", help: "the most positions (merged 2 x 2 units of 16-pixel patches: 1,024 pixels each) a picture takes (default 4,096; larger pictures are scaled down to fit)", at: At::Load },
     EngineOption { name: "dflash", env: "NS_Q4_DFLASH", value: "FILE", help: "a DFlash2 drafter file (RadixArk/Qwen4-35B-A3B-Dflash2 as GGUF): 7 guesses a step verified in one pass (the same tokens), instead of the MTP drafts", at: At::Load },
     EngineOption { name: "dflash-drafts", env: "NS_Q4_DFLASH_DRAFTS", value: "1..7", help: "with dflash: guesses verified a step (default 7)", at: At::Load },
     EngineOption { name: "graphs", env: "NS_Q4_GRAPHS", value: "0|1", help: "decode, draft and verify passes (from the first complete pool, NS_Q4_GRAPHS_FROM) recorded once as SYCL graphs and replayed (bit for bit the eager pass); default 1", at: At::Load },
@@ -191,6 +194,13 @@ impl Engine for engine::Qwen4<'_> {
         Ok(Checkpoint::new(engine::Checkpoint::read_from(&mut r)?))
     }
 
+    fn image_marker(&self) -> Option<&str> {
+        self.vision.as_ref().map(|v| v.marker.as_str())
+    }
+    fn image_tokens(&self, bytes: &[u8]) -> Result<Vec<u32>> {
+        let v = self.vision.as_ref().ok_or_else(|| nextsycl_core::Error("no vision tower (NS_Q4_VISION: the model's mmproj file)".into()))?;
+        v.tokens(bytes)
+    }
     fn gpu_info(&self) -> Vec<GpuInfo> {
         engine::Qwen4::gpu_info(self)
     }

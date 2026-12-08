@@ -436,6 +436,70 @@ int ns_q4_idx_pool(ns_gpu* g, const float* kraw, const float* ring, const float*
     NS_CATCH
 }
 
+int ns_q4_idx_pool_rows(ns_gpu* g, const float* kraw, const float* ring, const float* kw, void* pooled, int64_t T, int64_t p0, int64_t D, float eps, int64_t n_rot, float theta,
+                        const int32_t* ppos, int64_t s0, int64_t s1, int64_t s2) {
+    NS_TRY
+    const int64_t b0 = p0 / 4, b1 = (p0 + T) / 4 - 1;   // blocks completed by these cells: [b0, b1]
+    if (b1 < b0) return 0;
+    if (s0 + s1 + s2 <= 0) return ns_fail("ns_q4_idx_pool_rows: sections");
+    if (D > 256) return ns_fail("ns_q4_idx_pool_rows: key dim at most 256");
+    half* out = static_cast<half*>(pooled);
+    const int64_t nb = b1 - b0 + 1;
+    g->q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> xs(sycl::range<1>(256), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) nb * 128, 128), [=](sycl::nd_item<1> it) {
+            const int64_t b = b0 + (int64_t) it.get_group(0);
+            const int lid = it.get_local_id(0);
+            float m[2];
+            float ss = 0.0f;
+            for (int u = 0; u < 2; ++u) {
+                const int64_t i = lid + 128 * u;
+                m[u] = 0.0f;
+                if (i < D) {
+                    for (int c = 0; c < 4; ++c) {
+                        const int64_t cell = 4 * b + c;
+                        m[u] += cell >= p0 ? kraw[(cell - p0) * D + i] : ring[(cell & 3) * D + i];
+                    }
+                    m[u] *= 0.25f;
+                    ss += m[u] * m[u];
+                }
+            }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float sc = 1.0f / sycl::sqrt(ss / (float) D + eps);
+            for (int u = 0; u < 2; ++u) {
+                const int64_t i = lid + 128 * u;
+                if (i < D) xs[i] = m[u] * sc * kw[i];
+            }
+            sycl::group_barrier(it.get_group());
+            const int64_t half_rot = n_rot / 2, sect = s0 + s1 + s2;
+            // block b's rotary positions (t, h, w: its first cell's), pair k turning by one of them as the interleaved sections choose
+            const int32_t* bp = ppos + (b - b0) * 3;
+            auto at = [&](int64_t k) {
+                const int64_t sec = k % sect;
+                const int c = (sec % 3 == 1 && sec < 3 * s1) ? 1 : (sec % 3 == 2 && sec < 3 * s2) ? 2 : 0;
+                return (float) bp[c];
+            };
+            for (int u = 0; u < 2; ++u) {
+                const int64_t i = lid + 128 * u;
+                if (i >= D) continue;
+                float v = xs[i];
+                if (i < half_rot) {
+                    float c, s;
+                    rope_pair(at(i), i, n_rot, theta, c, s);
+                    v = xs[i] * c - xs[i + half_rot] * s;
+                } else if (i < n_rot) {
+                    float c, s;
+                    rope_pair(at(i - half_rot), i - half_rot, n_rot, theta, c, s);
+                    v = xs[i] * c + xs[i - half_rot] * s;
+                }
+                out[b * D + i] = (half) v;
+            }
+        });
+    });
+    return 0;
+    NS_CATCH
+}
+
 int ns_q4_idx_ring(ns_gpu* g, const float* kraw, float* ring, int64_t T, int64_t p0, int64_t D) {
     NS_TRY
     const int64_t first = sycl::max<int64_t>(p0, (p0 + T) / 4 * 4);

@@ -64,6 +64,11 @@ int ns_q4_ple_add(ns_gpu* g, float* hid, const float* gated, const float* conv, 
  * from p0, ring [4, D] before them), their mean, RMS-normed (kw [D]) and rotated (rotate-half on the first n_rot of D, at
  * position 4b, base theta), as half into pooled [b, D] */
 int ns_q4_idx_pool(ns_gpu* g, const float* kraw, const float* ring, const float* kw, void* pooled, int64_t T, int64_t p0, int64_t D, float eps, int64_t n_rot, float theta);
+/* As ns_q4_idx_pool, each block rotated at its own positions: ppos [nb][3] (t, h, w of the block's first cell, a row for each
+ * block b0 .. b1 the pass completes), pair k turning by one of them as the interleaved sections (s0, s1, s2) choose (a picture's
+ * cells have row and column positions; text after it, all three equal, comes out as ns_q4_idx_pool at that position) */
+int ns_q4_idx_pool_rows(ns_gpu* g, const float* kraw, const float* ring, const float* kw, void* pooled, int64_t T, int64_t p0, int64_t D, float eps, int64_t n_rot, float theta,
+                        const int32_t* ppos, int64_t s0, int64_t s1, int64_t s2);
 /* ring [4, D] <- the raw keys of the incomplete block's cells after cells [p0, p0 + T) (run after ns_q4_idx_pool) */
 int ns_q4_idx_ring(ns_gpu* g, const float* kraw, float* ring, int64_t T, int64_t p0, int64_t D);
 /* score [T, ld]: row t (position p0 + t) over pools j < (p0 + t + 1) / 4: scale * sum over the H heads of

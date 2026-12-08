@@ -19,6 +19,10 @@ pub struct Geometry {
     pub head_dim: usize,
     pub n_rot: usize,
     pub rope_base: f32,
+    /// the rotary pairs' sections by position (t, row, column: interleaved M-RoPE; text turns all by one)
+    pub sections: (i64, i64, i64),
+    /// the token the engram hashes at a picture's cells (`<|image_pad|>`)
+    pub image_token: i64,
     pub n_expert: usize,
     pub n_used: usize,
     pub ff_exp: usize,
@@ -88,6 +92,11 @@ impl Geometry {
             head_dim: meta_u(f, "attention.key_length")? as usize,
             n_rot: meta_u(f, "rope.dimension_count")? as usize,
             rope_base: meta_f(f, "rope.freq_base")? as f32,
+            sections: {
+                let v = meta_list(f, "rope.dimension_sections").unwrap_or_default();
+                if v.len() >= 3 { (v[0] as i64, v[1] as i64, v[2] as i64) } else { (1, 1, 1) }
+            },
+            image_token: meta_u(f, "ple.image_token_id").unwrap_or(0) as i64,
             n_expert: meta_u(f, "expert_count")? as usize,
             n_used: meta_u(f, "expert_used_count")? as usize,
             ff_exp: meta_u(f, "expert_feed_forward_length")? as usize,

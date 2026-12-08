@@ -730,3 +730,160 @@ F32 logits 0.999934 - round 6's numbers to the last digit.
 - DFlash itself: the drafter runs eager (~2.7 ms on the B70; a graph like the MTP draft's would save ~1 ms); its ring is
   not in a checkpoint (a mounted conversation drafts poorly until its window refills); upstream has no license.
 - The MTP draft (~2 ms) is its QSA layer + MoE + head; the head is ~0.2 ms on the 64K part. Little left there.
+
+## Vision: pictures in (2026-12-07)
+
+Unsloth's `mmproj-F16.gguf` (0.84 GiB of tensors, 899,283,200 bytes, sha256 in the card's `vision` file entry) beside the
+model: `clip.projector_type qwen3vl_merger`, **Qwen3-VL's tower**, the same as `llm/qwen35`'s. 27 blocks of 1152 (16 heads
+of 72, MLP 4304, GELU-tanh, layer norm 1e-6), 16-pixel patches with two temporal kernels summed (`v.patch_embd.weight` and
+`.1`: a still picture is the same frame twice), a learned 48 x 48 position table mixed bilinearly to the picture's grid,
+2-D rotary attention (a head's first quarter of frequencies turns by the patch row, the second by its column), full
+attention over every patch, then the merger: `v.post_ln`, a 2 x 2 unit's four patches as one row of 4608, `mm.0` with GELU
+(erf), `mm.2` to 2048 (the trunk's width). No deepstack layers (334 tensors = 27 x 12 + 10). Pictures are scaled (bicubic,
+as PIL) to a multiple of 32 pixels, at most `NS_Q4_IMAGE_TOKENS` positions (default 4,096, one per 1,024 pixels; at least 64),
+mean and std 0.5.
+
+**Code.** `llm/qwen4/src/vision.rs` (the host side: file, plan, patches, positions, rotary table, the pictures' rows held
+by hash, the prompt-span ids) and `llm/qwen4/src/vit.rs` (the card's side: the tower's passes with the engine's own
+kernels - the shared `ns_q35_vit_*` and `ns_gemm_batch*` ops, oneMKL half products). Same design as qwen35's, with its
+own copy of the host code (the crates do not depend on each other).
+
+**How the picture enters the trunk.**
+
+- The chat template's `<|vision_start|><|image_pad|><|vision_end|>`: serve replaces the pad with `image_tokens()`: start,
+  a span of cells, end. A cell's engine id is `0x8000_0000 | key << 13 | position` (key: 18 bits of the picture's hash),
+  so the prompt cache, keyed by ids, tells two pictures apart and a repeated picture is a hit.
+- `embed()` (the host row of a token) takes a picture cell's row from the tower's rows; the 4 hyper-connection streams
+  start from it as for text. The tower runs when the pass that reaches the span runs (`image_rows_for`), a picture once:
+  its rows (a few MB) stay on the host with the picture (8 pictures), so a follow-up turn whose prompt the cache holds
+  never runs the tower, and a miss on a picture still held does not run it again.
+- **M-RoPE.** `qwen4exp.rope.dimension_sections [11, 11, 10, 0]`, interleaved: a cell's position is three numbers. Text:
+  all three the same, `cell - sum(len - advance)` of the pictures before it. A picture's cell: `(base, base + row, base +
+  col)`, the next text from `base + max(rows, cols)` on. The sessions keep a list of spans (`Span {start, len, rows, cols,
+  advance}`: cleared by a reset, copied by `copy_session`, in a checkpoint after the parts: text-only checkpoints keep the
+  old format, so the live disk cache stays valid). `ns_q35_qk_norm_rope_pos` (the shared kernel, `pos [T][3]`) rotates
+  the attention layers' q and k.
+- **The QSA indexer** (the 3 + ... layers with pooled keys): llama.cpp rotates a pooled key (the norm of the mean of 4
+  raw indexer keys) at the M-RoPE position of the block's **first** cell and the indexer q at its row's; new kernel
+  `ns_q4_idx_pool_rows` (the `idx_pool` with a rotation position per block, `ppos[block][3]`, from the interleaved
+  sections). Attention and top-k stay on cells.
+- **Engram (the n-gram hashed rows).** A picture cell hashes as the model's `ple.image_token_id` (248056, `<|image_pad|>`),
+  as llama.cpp does; `s.prev` (the n-gram state) holds mapped ids, so a text token after a picture hashes alike.
+- **MTP** drafts and verifies with the same rows: `mtp_rows` takes the same `rope_rows` (the draft's embedding of a cell
+  past the span is a text token, the MTP block's own attention rotates at the M-RoPE positions). Greedy answers with
+  `NS_Q4_MTP=1` and `0` are the same bytes on all four test pictures.
+- The graph passes (decode, MTP) assume position = cell, so **a session that holds a picture runs eager** (a cell and
+  its rope position differ by a constant: the graph kernels read one). Measured cost: small at these contexts (tg below);
+  a session without pictures is untouched (`spans` empty = the old code path, kernels and checkpoints bit for bit).
+  Making the graph kernels take a position offset is the next step if pictures chat a lot.
+- DFlash and pictures exclude each other (the drafter's context rows know no spans): `NS_Q4_DFLASH` turns vision off.
+
+### Memory: the tower's weights come and go
+
+The tower needs scratch (activations of up to 4,096 positions x 4 patches, the attention scores, the MLP's 4304-wide
+rows) and its weights (0.82 GiB: half matrices and float32 vectors). The **scratch is the prompt arena** the engine already
+has for the prompt passes (1.02 GiB at 2,048-row chunks; 0.98 GiB used by a 4 MP picture): no VRAM of its own. The weights:
+
+- loaded on the first picture, **kept on the card while pictures come** (`NS_Q4_VISION_IDLE_S`, default 300 s: no picture
+  for that long and they are freed; 0: never kept, each picture reads the file and uploads a layer at a time through the
+  arena); freed at once when a session is created (the room first) and when the card falls under its **1.5 GiB floor** (a
+  watcher thread, every 2 s); not loaded when the card would be left under the floor (the layer-at-a-time path runs
+  then). The picture's rows are activations: they stay valid whatever happens to the weights.
+- Measured (B65, UD-Q4_K_XL, free VRAM from the driver):
+
+| | 32K session | 1M session (184K cells' K / V on the card) |
+|---|---|---|
+| free before the first picture | 6.72 GiB | 2.89 GiB |
+| tower loaded (0.82 GiB) | 5.88 GiB free | 2.05 GiB free (above the 1.5 floor) |
+| after the idle time (`IDLE_S=1`, 500 tokens generated) | 6.64 GiB free (= a text-only run's 6.64) | |
+| load | 0.25 s (file in the page cache: read, convert, upload) | 0.25 s |
+
+  A picture then: **0.12 s of tower** (30 x 40 patches) once resident; a reload costs the 0.25 s on top; with
+  `IDLE_S=0` (nothing resident) a picture costs 0.23 s and 0.34 s (30 x 40, 40 x 64 patches): the file read each time
+  (page cache) instead of 0.25 s once.
+- With pictures the 1M session still fits: a 4 MP picture (4,096 positions) in a 1,048,576-cell session ran with 2.05 GiB
+  free at its peak.
+
+### Parity
+
+References (neither in the repo's code: run outside, built in a copy): **llama.cpp mtmd + the qwen4exp graph, CPU**,
+`reference/qwen4/q4-vis-ref.cpp` (written against mtmd's public API; `q4-vis-ref.sh` builds it beside a llama.cpp
+checkout and runs it in a memory-capped container: the picture's rows, the last prompt position's logits, 80 greedy
+tokens with their gaps), and **an independent numpy (float64) forward of the tower**, `reference/qwen4/vit-ref.py` (reads
+the GGUF itself; written from the published architecture, shares nothing with the engine).
+
+Tower, one picture (photo 640 x 480, 30 x 40 patches, 300 positions), the engine against the float64 numpy tower from the
+same patches (`NS_Q4_VISION_DUMP=P` writes the stages):
+
+| stage | relative L2 | cosine | max abs |
+|---|---|---|---|
+| after the patch embedding + positions | 1.1e-4 | 1.0000000 | 9.5e-4 |
+| block 0 | 2.1e-4 | 1.0000000 | 1.7e-3 |
+| block 13 | 8.8e-4 | 0.9999996 | 6.4e-2 |
+| block 26 | 5.0e-3 | 0.9999873 | 3.4e+2 (the stream's outlier channels, norm in the thousands) |
+| rows (merger out) | 1.5e-2 | 0.9998819 | 1.0e-1 |
+
+The rows against llama.cpp's mtmd (the same file, F16 weights; preprocessing included: both resize bicubic, mine PIL's
+filter, llama.cpp's own):
+
+| picture | positions | rows cosine | relative L2 | worst row's cosine |
+|---|---|---|---|---|
+| photo 640 x 480 | 300 | 0.999956 | 0.0094 | 0.99675 |
+| chart 1024 x 640 | 640 | 0.999947 | 0.0103 | 0.99956 |
+| page 1088 x 1408 | 1,224 | 0.999892 | 0.0148 | 0.99952 |
+| screenshot 1184 x 1376 | 1,359 | 0.999909 | 0.0135 | 0.99917 |
+
+The first token's logits after the picture (prompt = the chat turn with the picture and "Describe this image in detail."),
+the engine's default (silo, MTP) against llama.cpp Q4 on CPU, same file: **the top token is the same in all four**
+("This"), KL(llama.cpp || engine) 0.0004 (photo), 0.014 (chart), 0.036 (page), 0.0002 (screenshot); the page's with
+`NS_Q4_EXACT=1` 0.007 (the 0.036 is the default's Q4 products at 1,500 rows, as in the text-only table above: the
+docs' "engine default against llama.cpp Q4" cosine 0.976 on a long prompt). The greedy 80 tokens differ from
+llama.cpp's where its own margin is small (photo: position 12, `*,` against `*` with a 0.88 gap; the answers agree on
+what the picture shows).
+
+### Answers (B65, greedy, `--effort low` = thinking off, 140 tokens, "Describe this image in detail.")
+
+MTP on and off give the same text for all four. The images are in `reference/qwen4/` only as the method (made with PIL: a
+chart, a text page, a screenshot of the studio; the photo is a newspaper front page).
+
+- **Photo** (640 x 480, a front page): "This image shows the front page of *The New York Times* from Monday, July 21, 1969 -
+  the historic day when humans first landed on the Moon. ... **Headline:** ... > MEN WALK ON MOON / ASTRONAUTS LAND ON
+  PALE, COLLECT ROCKS, PLANT FLAG ..." (llama.cpp's answer is the same up to a comma at one near-tie).
+- **Chart** (quarterly revenue bars 12 / 18 / 25 / 31 and a margin line): "a combined bar and line chart titled
+  "Quarterly revenue and margin, 2026" ... four quarters ... Legend: upper left. Blue square -> Revenue. Red line with
+  circular markers -> Operating margin. Y-Axis ..."
+- **Text page** (a harbour notice): "a formal document titled "Harbour Maintenance Notice No. 47", issued by the Port
+  Authority on 14 March 2026 ... due to repairs on the northern quay, berths 4 to 7 will be closed to commercial traffic from
+  Monday, 23 March until Friday, 3 April 2026 ... must report to the harbour office on channel 12 at least six hours before
+  arrival ... assigned to berths 1 ..." (every number and name in the page read right).
+- **Screenshot** (the nextsycl studio, dark): "a screenshot of a dark-themed software interface, likely a dashboard or
+  control panel for a system named "NEXT SYCL" ... a circular logo ... the title "NEXT SYCL" in large, bold, white
+  sans-serif font. "NEXT" is white, and "SYCL" is purple ..."
+
+Not compared with qwen35 / Inkling vision (another model's load on the same card; not done).
+
+### Speed (B65, GPU 1, silo + `NS_Q4_MTP=1`, 32K session, `--ignore-eos`; pp = prompt tokens / s, tg = generated / s)
+
+"Tower" is the encode's wall time (a first picture's includes the 0.25 s weight load; with the weights resident it is the
+time less that).
+
+| picture | patches -> positions | tower | prompt (all, with the tower) | tg (128 tokens) |
+|---|---|---|---|---|
+| 640 x 480 | 1,200 -> 300 | 0.37 s (0.12 resident) | 331 tokens, 0.7 s: pp 490 | 79.8 tg |
+| 1024 x 1024 (1 MP) | 4,096 -> 1,024 | 0.81 s | 1,055 tokens, 1.5 s: pp 725 | 76.1 tg |
+| 2048 x 2048 (4 MP) | 16,384 -> 4,096 | 9.15 s | 4,127 tokens, 11.5 s: pp 359 | 65.0 tg |
+| text only (30 tokens) | | | | 80.3 tg (graphs) |
+
+Without the tower's time the 1 MP prompt reads at pp 1,530 and the 4 MP prompt at pp 1,756 (the text passes' own rate at
+those lengths). The tower's cost grows with the square of the patches (full attention over every patch of a picture: 16,384
+x 16,384 scores per head at 4 MP): a flash-style attention pass is the next step for 4 MP pictures. tg with a picture
+(76-80 tg at 1K, MTP on) is the text-only run's, within 5%; MTP off: 59-60 tg.
+
+**B70 (GPU 0, the same runs):**
+
+| picture | tower | prompt (all, with the tower) | tg (128 tokens) |
+|---|---|---|---|
+| 640 x 480 | 0.31 s (0.07 resident) | 331 tokens, 0.5 s: pp 623 | 103.1 tg |
+| 1024 x 1024 (1 MP) | 0.63 s | 1,055 tokens, 1.0 s: pp 1,009 | 103.2 tg (MTP: 60 of 67 drafts accepted) |
+| 2048 x 2048 (4 MP) | 7.41 s | 4,127 tokens, 8.9 s: pp 464 | 92.4 tg |
+| text only (33 tokens) | | | 101.0 tg |

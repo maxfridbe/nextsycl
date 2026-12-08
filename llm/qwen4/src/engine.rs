@@ -21,9 +21,12 @@ use nextsycl_llm::{GpuInfo, LoadOptions, Sampler, Tap};
 use crate::ffi;
 use crate::model::Geometry;
 use crate::ple;
+use crate::vision;
 
 #[path = "dflash.rs"]
 mod dflash;
+#[path = "vit.rs"]
+mod vit;
 use dflash::{DfState, Dflash, DF_ROWS};
 
 const GIB: usize = 1 << 30;
@@ -336,6 +339,13 @@ struct GdnState {
     conv: DevBuf,
 }
 
+/// The rotary positions of a pass's cells on the card (`Qwen4::rope_rows`): [t][3] int32 (t, row, column), and the same for
+/// the first cell of each block of 4 the pass completes
+struct RopeRows {
+    rows: DevBuf,
+    pools: Option<DevBuf>,
+}
+
 /// A conversation
 pub struct Session {
     /// the engine's number for it (a decode graph records its buffers: the graphs are a session's own)
@@ -357,6 +367,9 @@ pub struct Session {
     seen: [u64; 2],
     /// the DFlash2 drafter's ring (NS_Q4_DFLASH)
     df: Option<DfState>,
+    /// the pictures' spans of cells (ascending): the rotary positions of every cell follow from them (empty: text only,
+    /// every cell at its own place)
+    spans: Vec<vision::Span>,
 }
 
 /// A session's MTP state: the main model's last streams (the drafter's next h), the streams of a few-row pass's rows (a
@@ -381,6 +394,12 @@ struct MtpState {
     before: Option<(usize, [i32; 2], Vec<u32>)>,
 }
 
+impl Drop for Qwen4<'_> {
+    fn drop(&mut self) {
+        self.vit_res.stop.store(true, Relaxed);
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.committed.fetch_sub(self.dev_bytes, Relaxed);
@@ -392,13 +411,17 @@ pub struct Checkpoint {
     pub bytes: usize,
     prev: [i32; 2],
     parts: Vec<Vec<u8>>,
+    /// the session's pictures' spans (a checkpoint of text only is written as before, magic CK1; one with spans is CK2: the
+    /// spans follow the parts)
+    spans: Vec<vision::Span>,
 }
 
 const CK_MAGIC: &[u8; 8] = b"QWEN4CK1";
+const CK_MAGIC_SPANS: &[u8; 8] = b"QWEN4CK2";
 
 impl Checkpoint {
     pub fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
-        w.write_all(CK_MAGIC)?;
+        w.write_all(if self.spans.is_empty() { CK_MAGIC } else { CK_MAGIC_SPANS })?;
         w.write_all(&(self.pos as u64).to_le_bytes())?;
         for p in self.prev {
             w.write_all(&p.to_le_bytes())?;
@@ -408,13 +431,18 @@ impl Checkpoint {
             w.write_all(&(p.len() as u64).to_le_bytes())?;
             w.write_all(p)?;
         }
+        if !self.spans.is_empty() {
+            let b = vision::spans_to_bytes(&self.spans);
+            w.write_all(&(b.len() as u64).to_le_bytes())?;
+            w.write_all(&b)?;
+        }
         Ok(())
     }
     pub fn read_from(r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != CK_MAGIC {
+        if &magic != CK_MAGIC && &magic != CK_MAGIC_SPANS {
             return Err(bad("not a qwen4 checkpoint"));
         }
         let mut b8 = [0u8; 8];
@@ -444,7 +472,18 @@ impl Checkpoint {
             bytes += len;
             parts.push(p);
         }
-        Ok(Checkpoint { pos, bytes, prev, parts })
+        let mut spans = Vec::new();
+        if &magic == CK_MAGIC_SPANS {
+            r.read_exact(&mut b8)?;
+            let len = u64::from_le_bytes(b8) as usize;
+            if len > 1 << 20 {
+                return Err(bad("too many spans"));
+            }
+            let mut b = vec![0u8; len];
+            r.read_exact(&mut b)?;
+            spans = vision::spans_from_bytes(&b);
+        }
+        Ok(Checkpoint { pos, bytes, prev, parts, spans })
     }
 }
 
@@ -653,6 +692,10 @@ pub struct Qwen4<'g> {
     tiers: bool,
     /// decode passes recorded as SYCL graphs and replayed (NS_Q4_GRAPHS=0 off; needs the silo's position-free kernels)
     graphs: bool,
+    /// the vision tower (the model's mmproj file: NS_Q4_VISION), when there is one
+    pub vision: Option<vision::Vision>,
+    /// the tower's weights on the card between pictures (vit.rs)
+    vit_res: Arc<vit::VitRes>,
     /// the MTP drafter (NS_Q4_MTP=1 at load): drafts a token, a two-row verify pass keeps it when the model agrees
     mtp: Option<Mtp>,
     /// the DFlash2 block drafter (NS_Q4_DFLASH=its file): guesses 7 tokens a pass, verified as the MTP drafter's are
@@ -865,7 +908,31 @@ impl<'g> Qwen4<'g> {
             Some(_) => return Err(e("NS_Q4_DFLASH: the silo has no DFlash2 kernels")),
             None => None,
         };
+        // the vision tower: its file's settings and learned positions here, its weights read a layer at a time when a picture
+        // comes (into the prompt arena, which bounds a picture's patches); not beside the DFlash2 drafter (its context rows
+        // take no pictures)
+        let vision = match vision::sidecar(&f.paths[0]).filter(|_| dflash.is_none()) {
+            Some(path) => {
+                let room = arena_n.saturating_sub(vit::VIT_FIXED) / vit::VIT_PER_PATCH / 4;
+                let most = vision::max_tokens().min(room);
+                match vision::Vision::open(&path, f, g.n_embd, most) {
+                    Ok(v) => {
+                        log(format!("the vision tower {} ({} blocks of {}; pictures of up to {most} positions)", path.display(), v.cfg.layers, v.cfg.dim));
+                        Some(v)
+                    }
+                    Err(x) => {
+                        log(format!("the vision file {} is not read ({}): no pictures", path.display(), x.0));
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let committed = Arc::new(AtomicUsize::new(bytes as usize + arena_n));
+        let vit_res = Arc::new(vit::VitRes::default());
+        if vision.is_some() {
+            Self::vit_watch(vit_res.clone(), gpu.clone(), committed.clone());
+        }
         let load_seconds = t0.elapsed().as_secs_f64();
         let kv_mode = env_str("NS_Q4_KV").unwrap_or_else(|| "auto".to_string());
         let exact = env_str("NS_Q4_EXACT").is_some_and(|v| v != "0");
@@ -997,6 +1064,8 @@ impl<'g> Qwen4<'g> {
             silo_topk: env_str("NS_Q4_TOPK").is_none_or(|v| v != "0"),
             xattn,
             graphs,
+            vision,
+            vit_res,
             mtp,
             dflash,
             mtp_count: Mutex::new((0, 0, 0)),
@@ -1104,6 +1173,8 @@ impl<'g> Qwen4<'g> {
     // ---- sessions
 
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
+        // a session needs the room before the vision tower does: its weights leave the card
+        self.vit_unload("a session needs the room");
         let g = &self.g;
         let cap = max_ctx.max(16);
         let nc = g.n_qsa() + usize::from(self.mtp.is_some());
@@ -1187,7 +1258,7 @@ impl<'g> Qwen4<'g> {
         };
         let df = self.dflash.as_ref().map(|d| d.state(&self.gpu)).transpose()?;
         self.gpu.sync()?;
-        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp, seen: [0, 0], df })
+        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp, seen: [0, 0], df, spans: Vec::new() })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -1208,6 +1279,7 @@ impl<'g> Qwen4<'g> {
         self.gpu.sync()?;
         s.pos = 0;
         s.prev = [-1, -1];
+        s.spans.clear();
         s.last_rows = 0;
         s.seen = [0, 0];
         if let Some(d) = s.df.as_mut() {
@@ -1261,6 +1333,7 @@ impl<'g> Qwen4<'g> {
         self.gpu.sync()?;
         dst.pos = src.pos;
         dst.prev = src.prev;
+        dst.spans = src.spans.clone();
         dst.last_rows = 0;
         dst.seen = src.seen;
         Ok(())
@@ -1522,7 +1595,7 @@ impl<'g> Qwen4<'g> {
         let emb = match pre {
             Some(b) => b,
             None => {
-                let rows = self.table.rows(tokens, &mut s.prev);
+                let rows = self.table.rows(&self.ple_ids(tokens), &mut s.prev);
                 let emb_host = self.table.gather(&rows)?;
                 own = ar.f32(t * heads)?;
                 // SAFETY: plain floats as bytes.
@@ -1627,7 +1700,7 @@ impl<'g> Qwen4<'g> {
 
     /// A QSA layer on h [t, n] at positions p0..: its output [t, n]
     #[allow(clippy::too_many_arguments)]
-    fn qsa_layer(&self, a: &Qsa, c: &Cache, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap, gp: Option<GPass>, mq: Option<(&ffi::Fuse, &DevBuf)>) -> Result<DevBuf> {
+    fn qsa_layer(&self, a: &Qsa, c: &Cache, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap, gp: Option<GPass>, mq: Option<(&ffi::Fuse, &DevBuf)>, rp: Option<&RopeRows>) -> Result<DevBuf> {
         let g = &self.g;
         let (hq, hkv, d, n) = (g.n_head, g.n_head_kv, g.head_dim, g.n_embd);
         let (id, ih) = (g.idx_dim, g.idx_heads);
@@ -1651,6 +1724,18 @@ impl<'g> Qwen4<'g> {
         let kn = ar.f32(t * hkv * d)?;
         let raw = self.raw();
         let (theta, n_rot, eps) = (g.rope_base, g.n_rot as i64, g.eps);
+        // the rotary + norm of a row's heads: at cells' own places (p0 + row), or - a session with pictures - at the positions
+        // `rp` has for each row (Qwen3-VL's interleaved sections; the text's all alike: the plain kernel's numbers)
+        let (s0, s1, s2) = g.sections;
+        let rope = |src: *const f32, ss: i64, hs: i64, dst: *mut f32, ds: i64, heads: i64, w: *const f32, what: &str| -> Result<()> {
+            // SAFETY: the buffers as at the calls below: rows of `ss` floats, `heads` heads of d, the weight d floats; rp's rows [t][3] int32.
+            unsafe {
+                match rp {
+                    Some(rp) => ffi::check((self.k.qk_norm_rope_pos)(raw, src, ss, hs, dst, ds, t as i64, heads, d as i64, w, eps, n_rot, theta, rp.rows.ptr().cast(), s0, s1, s2), what),
+                    None => ffi::check((self.k.qk_norm_rope)(raw, src, ss, hs, dst, ds, t as i64, heads, d as i64, w, eps, n_rot, theta, p0 as i64), what),
+                }
+            }
+        };
         // SAFETY: the buffers as named in q35.h: qf rows of H x 2D (q | gate per head), kr / vr rows of Hkv x D; the caches [Hkv][cap][D] half.
         let gd = gp.and_then(|_| self.k.silo.as_ref().and_then(|x| x.gdec.as_ref()));
         // SAFETY: as above; a recorded pass's position buffers (pos 1 int64, pos3 3 int32) on the card.
@@ -1668,8 +1753,8 @@ impl<'g> Qwen4<'g> {
                 ffi::check((gd.kv_store_pos)(raw, kn.fp(), (hkv * d) as i64, vr.fp(), (hkv * d) as i64, t as i64, hkv as i64, d as i64, gp.pos, kd, vd, ndev as i64, kh, vh, hcap as i64), "kv_store_pos")?;
             }
         } else { unsafe {
-            ffi::check((self.k.qk_norm_rope)(raw, qf.fp(), (hq * d * 2) as i64, (2 * d) as i64, qn.fp(), (hq * d) as i64, t as i64, hq as i64, d as i64, a.qn.fp(), eps, n_rot, theta, p0 as i64), "q norm rope")?;
-            ffi::check((self.k.qk_norm_rope)(raw, kr.fp(), (hkv * d) as i64, d as i64, kn.fp(), (hkv * d) as i64, t as i64, hkv as i64, d as i64, a.kn.fp(), eps, n_rot, theta, p0 as i64), "k norm rope")?;
+            rope(qf.fp(), (hq * d * 2) as i64, (2 * d) as i64, qn.fp(), (hq * d) as i64, hq as i64, a.qn.fp(), "q norm rope")?;
+            rope(kr.fp(), (hkv * d) as i64, d as i64, kn.fp(), (hkv * d) as i64, hkv as i64, a.kn.fp(), "k norm rope")?;
             for (tk, tv, first, len) in c.tiers() {
                 let (a, b) = (p0.max(first), (p0 + t).min(first + len));
                 if a < b {
@@ -1730,7 +1815,11 @@ impl<'g> Qwen4<'g> {
                 }
                 ffi::check((self.k.qk_norm_rope_pos)(raw, iqp.fp(), (ih * id) as i64, id as i64, qi.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64, a.iqn.fp(), eps, n_rot, theta, gp.pos3, 1, 1, 1), "indexer q")?;
             } else {
-                ffi::check((self.k.idx_pool)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, p0 as i64, id as i64, eps, n_rot, theta), "idx_pool")?;
+                match rp.and_then(|r| r.pools.as_ref()) {
+                    // (a picture in the session: each block rotated at its first cell's positions)
+                    Some(pp) => ffi::check((self.k.idx_pool_rows)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, p0 as i64, id as i64, eps, n_rot, theta, pp.ptr().cast(), s0, s1, s2), "idx_pool rows")?,
+                    None => ffi::check((self.k.idx_pool)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, p0 as i64, id as i64, eps, n_rot, theta), "idx_pool")?,
+                }
                 if (2..=8).contains(&t) {
                     for r in 0..t {
                         ffi::check((self.k.idx_ring)(raw, kraw.fp().add(r * id), c.ring.fp(), 1, (p0 + r) as i64, id as i64), "idx_ring")?;
@@ -1738,7 +1827,11 @@ impl<'g> Qwen4<'g> {
                 } else {
                     ffi::check((self.k.idx_ring)(raw, kraw.fp(), c.ring.fp(), t as i64, p0 as i64, id as i64), "idx_ring")?;
                 }
-                ffi::check((self.k.qk_norm_rope)(raw, iqp.fp(), (ih * id) as i64, id as i64, qi.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64, a.iqn.fp(), eps, n_rot, theta, p0 as i64), "indexer q")?;
+                // (the indexer's heads are of `id`, not the attention's d)
+                match rp {
+                    Some(rp) => ffi::check((self.k.qk_norm_rope_pos)(raw, iqp.fp(), (ih * id) as i64, id as i64, qi.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64, a.iqn.fp(), eps, n_rot, theta, rp.rows.ptr().cast(), s0, s1, s2), "indexer q")?,
+                    None => ffi::check((self.k.qk_norm_rope)(raw, iqp.fp(), (ih * id) as i64, id as i64, qi.fp(), (ih * id) as i64, t as i64, ih as i64, id as i64, a.iqn.fp(), eps, n_rot, theta, p0 as i64), "indexer q")?,
+                }
             }
         }
         self.lap(12, &mut t1)?;
@@ -2183,13 +2276,98 @@ impl<'g> Qwen4<'g> {
         let mut out = vec![0f32; tokens.len() * n];
         let mut buf = vec![0u8; row];
         for (i, &t) in tokens.iter().enumerate() {
+            // (a picture's cell: its row written below)
+            if vision::is_image(t) {
+                continue;
+            }
             if t as usize >= self.g.n_vocab {
                 return Err(e(format!("token {t} is past the vocabulary of {}", self.g.n_vocab)));
             }
             self.f.read_into(&self.embd, t as u64 * row as u64, &mut buf).map_err(|x| e(x.0))?;
             ple::decode_row(&self.embd_levels, &buf, &mut out[i * n..(i + 1) * n]);
         }
+        if tokens.iter().any(|t| vision::is_image(*t)) {
+            self.put_images(tokens, &mut out)?;
+        }
         Ok(out)
+    }
+
+    /// The pictures' rows written over `out` ([t][n_embd]) at their cells among `tokens` (made already: `image_rows`)
+    fn put_images(&self, tokens: &[u32], out: &mut [f32]) -> Result<()> {
+        let vis = self.vision.as_ref().ok_or_else(|| e("a picture's span, and no vision tower (NS_Q4_VISION)"))?;
+        let ne = self.g.n_embd;
+        let mut i = 0;
+        while i < tokens.len() {
+            if !vision::is_image(tokens[i]) {
+                i += 1;
+                continue;
+            }
+            // a run of one picture's cells, one after another in its span
+            let (key, k0) = (vision::key_of(tokens[i]), vision::pos_of(tokens[i]));
+            let mut j = i + 1;
+            while j < tokens.len() && vision::is_image(tokens[j]) && vision::key_of(tokens[j]) == key && vision::pos_of(tokens[j]) == k0 + (j - i) {
+                j += 1;
+            }
+            let img = vis.image(tokens[i])?;
+            let rows = img.rows.lock().unwrap().clone().ok_or_else(|| e("a picture's rows not made"))?;
+            let (a, b) = (k0 * ne, (k0 + j - i) * ne);
+            if b > rows.len() {
+                return Err(e(format!("an image position {} past its span of {}", k0 + j - i - 1, rows.len() / ne)));
+            }
+            out[i * ne..j * ne].copy_from_slice(&rows[a..b]);
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// The ids the engram hashes: a picture's cells are `<|image_pad|>` (what the model's processor leaves in their place)
+    fn ple_ids<'a>(&self, tokens: &'a [u32]) -> std::borrow::Cow<'a, [u32]> {
+        if !tokens.iter().any(|t| vision::is_image(*t)) {
+            return std::borrow::Cow::Borrowed(tokens);
+        }
+        let pad = (if self.g.image_token != 0 { self.g.image_token } else { self.g.ple_eos }) as u32;
+        std::borrow::Cow::Owned(tokens.iter().map(|t| if vision::is_image(*t) { pad } else { *t }).collect())
+    }
+
+    /// The rotary positions of cells p0 .. p0 + t (and of the blocks of 4 cells those complete) from the session's pictures'
+    /// spans, on the card; None for a session of text only (its cells at their own places: the plain kernels)
+    fn rope_rows(&self, s: &Session, p0: usize, t: usize) -> Result<Option<RopeRows>> {
+        if s.spans.is_empty() {
+            return Ok(None);
+        }
+        let ar = self.ar();
+        let put = |cells: &mut dyn Iterator<Item = usize>| -> Result<DevBuf> {
+            let v: Vec<u8> = cells.flat_map(|c| vision::rope_of(&s.spans, c)).flat_map(|x| x.to_le_bytes()).collect();
+            let b = ar.bytes(v.len().max(4))?;
+            b.write(0, &v)?;
+            Ok(b)
+        };
+        let rows = put(&mut (p0..p0 + t))?;
+        let (b0, b1) = (p0 / self.g.kpool, (p0 + t) / self.g.kpool);
+        let pools = if b1 > b0 { Some(put(&mut (b0..b1).map(|b| b * self.g.kpool))?) } else { None };
+        Ok(Some(RopeRows { rows, pools }))
+    }
+
+    /// The pictures' spans of the cells `tokens` take from p0 on: each picture's first cell opens its span (a pass that
+    /// begins inside one finds it among the session's)
+    fn add_spans(&self, s: &mut Session, p0: usize, tokens: &[u32]) -> Result<()> {
+        let vis = self.vision.as_ref().ok_or_else(|| e("a picture's span, and no vision tower (NS_Q4_VISION)"))?;
+        for (i, &t) in tokens.iter().enumerate() {
+            if !vision::is_image(t) {
+                continue;
+            }
+            let k = vision::pos_of(t);
+            if k == 0 {
+                let sp = vision::Span::of(p0 + i, &vis.image(t)?.plan);
+                if !s.spans.contains(&sp) {
+                    s.spans.retain(|x| x.start < sp.start);
+                    s.spans.push(sp);
+                }
+            } else if !s.spans.iter().any(|x| x.start + k == p0 + i && k < x.len) {
+                return Err(e(format!("a picture's cell {k} at {} without its first cell before it", p0 + i)));
+            }
+        }
+        Ok(())
     }
 
     /// One forward pass of at most a chunk: the last `n_out` rows' logits
@@ -2207,7 +2385,14 @@ impl<'g> Qwen4<'g> {
             return Err(e(format!("context full: {} + {t} past {}", s.pos, s.max_ctx)));
         }
         let n_out = n_out.min(t);
-        if graph_ok && self.graphed(s, t, n_out) {
+        // the pictures' rows (the tower in the arena) and spans first
+        let pictures = tokens.iter().any(|x| vision::is_image(*x));
+        if pictures {
+            self.image_rows_for(tokens)?;
+            let p0 = s.pos;
+            self.add_spans(s, p0, tokens)?;
+        }
+        if graph_ok && !pictures && self.graphed(s, t, n_out) {
             match self.pass_graphed(s, tokens[0]) {
                 Ok(v) => return Ok(v),
                 // a recording that failed ran nothing: the pass runs eager below
@@ -2222,6 +2407,7 @@ impl<'g> Qwen4<'g> {
         ar.reset();
         let prev = s.prev;
         let emb_host = self.embed(tokens)?;
+        let rp = self.rope_rows(s, p0, t)?;
         let r = ar.f32(t * hcn * n)?;
         let emb = ar.f32(t * n)?;
         // SAFETY: plain floats as bytes.
@@ -2230,7 +2416,7 @@ impl<'g> Qwen4<'g> {
         // SAFETY: emb t * n floats, r t * 4 * n.
         ffi::check(unsafe { (self.k.bcast)(self.raw(), emb.fp(), r.fp(), t as i64, hcn as i64, n as i64) }, "bcast")?;
         tap("hc_init", &r)?;
-        let res = self.layers_fwd(s, &r, t, p0, tokens, &mut *tap, None, None);
+        let res = self.layers_fwd(s, &r, t, p0, tokens, &mut *tap, None, None, rp.as_ref());
         if let Err(x) = res {
             // the state of the layers run so far is not the conversation's any more: make the failure visible, not silent
             self.gpu.sync().ok();
@@ -2258,7 +2444,7 @@ impl<'g> Qwen4<'g> {
         s.last_rows = t;
         s.prev = {
             let mut p = prev;
-            for tk in tokens {
+            for tk in self.ple_ids(tokens).iter() {
                 p = [p[1], *tk as i32];
             }
             p
@@ -2286,7 +2472,7 @@ impl<'g> Qwen4<'g> {
     /// The layers of a pass on the streams `r` [t, 4, n] at positions p0..; `gp`: a recorded pass's (positions on the card),
     /// `ple_in`: its engram rows, already on the card
     #[allow(clippy::too_many_arguments)]
-    fn layers_fwd(&self, s: &mut Session, r: &DevBuf, t: usize, p0: usize, tokens: &[u32], tap: Tap, gp: Option<GPass>, ple_in: Option<&DevBuf>) -> Result<()> {
+    fn layers_fwd(&self, s: &mut Session, r: &DevBuf, t: usize, p0: usize, tokens: &[u32], tap: Tap, gp: Option<GPass>, ple_in: Option<&DevBuf>, rp: Option<&RopeRows>) -> Result<()> {
         let g = &self.g;
         let ar = self.ar();
         let (mut gi, mut qi) = (0, 0);
@@ -2325,7 +2511,7 @@ impl<'g> Qwen4<'g> {
                     o
                 }
                 Mixer::Qsa(a) => {
-                    let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], &mixed, t, p0, l, &mut *tap, gp, mq))?;
+                    let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], &mixed, t, p0, l, &mut *tap, gp, mq, rp))?;
                     qi += 1;
                     tap(&format!("attn_output-{l}"), &o)?;
                     o
@@ -2433,6 +2619,7 @@ impl<'g> Qwen4<'g> {
                 eb.fp().cast_const()
             }
         };
+        let rp = self.rope_rows(s, q0, tm)?;
         let en = ar.f32(tm * n)?;
         let hn = ar.f32(tm * hcn * n)?;
         let xc = ar.f32(tm * hcn * 2 * n)?;
@@ -2452,7 +2639,7 @@ impl<'g> Qwen4<'g> {
         let (mixed, inj) = self.hc_mix(&lw.hc_attn, res.fp(), tm, &mut *noop, "")?;
         let inj = inj.ok_or_else(|| e("hc inject"))?;
         let Mixer::Qsa(a) = &lw.mix else { return Err(e("the MTP block is not QSA")) };
-        let cur = self.qsa_layer(a, &s.qsa[nq], &mixed, tm, q0, l, &mut *noop, gp, None)?;
+        let cur = self.qsa_layer(a, &s.qsa[nq], &mixed, tm, q0, l, &mut *noop, gp, None, rp.as_ref())?;
         self.hc_combine(&res, &cur, &inj, tm)?;
         ar.rewind(m1);
         let m2 = ar.mark();
@@ -2522,8 +2709,9 @@ impl<'g> Qwen4<'g> {
     /// Counts committed tokens against the drafter's part (`whole_head`)
     fn note_tokens(&self, s: &mut Session, toks: &[u32]) {
         if let Some(rs) = self.mtp_vocab.as_deref() {
-            s.seen[0] += toks.len() as u64;
-            s.seen[1] += toks.iter().filter(|t| !in_part(rs, **t)).count() as u64;
+            // (a picture's cells are neither: the drafter's part is of text)
+            s.seen[0] += toks.iter().filter(|t| !vision::is_image(**t)).count() as u64;
+            s.seen[1] += toks.iter().filter(|t| !vision::is_image(**t) && !in_part(rs, **t)).count() as u64;
         }
     }
 
@@ -2597,7 +2785,8 @@ impl<'g> Qwen4<'g> {
     /// size is the indexer's 512 pools, each row reading its own share of them: the eager numbers below 2,048 tokens too)
     /// and NS_Q4_GRAPHS_FROM
     fn graph_pos(&self, s: &Session) -> bool {
-        s.pos + 1 >= self.graphs_from.max(self.g.kpool)
+        // (a session with pictures: its rotary positions are not its cells' places: eager passes)
+        s.pos + 1 >= self.graphs_from.max(self.g.kpool) && s.spans.is_empty()
     }
 
     /// Whether the drafter's passes run as recorded graphs now (a drafting step from the first complete pool on, no
@@ -2776,7 +2965,7 @@ impl<'g> Qwen4<'g> {
             let r = ar.f32(t * hcn * n)?;
             // SAFETY: emb t * n floats, r t * 4 * n.
             ffi::check(unsafe { (self.k.bcast)(raw, io.emb.fp(), r.fp(), t as i64, hcn as i64, n as i64) }, "bcast")?;
-            self.layers_fwd(s, &r, t, p0, toks, &mut |_, _| Ok(()), Some(gp), Some(&io.ple))?;
+            self.layers_fwd(s, &r, t, p0, toks, &mut |_, _| Ok(()), Some(gp), Some(&io.ple), None)?;
             let f = if self.mtp.is_some() { self.mtp_follow(s, &r, t, p0, toks, Some((io.emb.fp().cast_const(), gp2))) } else { Ok(()) };
             // (mtp_follow moved the drafter's position on the host: the replay below is what fills its rows)
             if let Some(m) = s.mtp.as_mut() {
@@ -2908,7 +3097,7 @@ impl<'g> Qwen4<'g> {
             let r = ar.f32(hcn * n)?;
             // SAFETY: emb n floats, r 4 * n.
             ffi::check(unsafe { (self.k.bcast)(raw, io.emb.fp(), r.fp(), 1, hcn as i64, n as i64) }, "bcast")?;
-            self.layers_fwd(s, &r, 1, p0, &[tok], &mut |_, _| Ok(()), Some(gp), Some(&io.ple))?;
+            self.layers_fwd(s, &r, 1, p0, &[tok], &mut |_, _| Ok(()), Some(gp), Some(&io.ple), None)?;
             self.head_fwd(r.fp(), 1, io.logits.fp(), &mut |_, _| Ok(()))
         })?;
         s.pos += 1;
@@ -3136,7 +3325,7 @@ impl<'g> Qwen4<'g> {
         if let Some(m) = &s.mtp {
             push(rd(&m.h, m.h.len)?);
         }
-        Ok(Checkpoint { pos: s.pos, bytes, prev: s.prev, parts })
+        Ok(Checkpoint { pos: s.pos, bytes, prev: s.prev, parts, spans: s.spans.clone() })
     }
 
     pub fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()> {
@@ -3183,6 +3372,7 @@ impl<'g> Qwen4<'g> {
         self.gpu.sync()?;
         s.pos = ck.pos;
         s.prev = ck.prev;
+        s.spans = ck.spans.clone();
         s.last_rows = 0;
         // (the prompt after the checkpoint is counted as it is fed; the DFlash2 ring is not in a checkpoint: its window refills
         // as the conversation goes on - poorer guesses meanwhile, never other tokens)
