@@ -887,3 +887,24 @@ x 16,384 scores per head at 4 MP): a flash-style attention pass is the next step
 | 1024 x 1024 (1 MP) | 0.63 s | 1,055 tokens, 1.0 s: pp 1,009 | 103.2 tg (MTP: 60 of 67 drafts accepted) |
 | 2048 x 2048 (4 MP) | 7.41 s | 4,127 tokens, 8.9 s: pp 464 | 92.4 tg |
 | text only (33 tokens) | | | 101.0 tg |
+
+## Qwen's MTP update (2026-12-07) and two drafts
+
+Qwen updated the MTP module ("to improve generation speed; main weights unchanged"); Unsloth re-uploaded UD-Q4_K_XL shard
+00001 at 252c8a4e (same size, sha256 df7f699d...). Old and new shard: the same 911 tensors, types and metadata; exactly the
+30 tensors of `blk.40` (the MTP block) differ, the other 881 byte-identical; shard 00002 unchanged.
+
+B70, 1M-cell session, `r7speed.sh` prompts, silo + graphs, one run a cell (+-3% is noise); tg, drafts accepted / made:
+
+| prompt | old, 1 draft | new, 1 draft | new, 2 drafts | new, 3 drafts | new, no MTP |
+|---|---|---|---|---|---|
+| chat | 99.3 (83/116) | 100.2 (80/119) | 100.5 (104/190) | 88.3 (109/270) | 77.0 |
+| zh | 100.0 (87/113) | 94.7 (81/118) | 101.5 (112/174) | 92.8 (119/240) | 74.1 |
+| code | 115.3 (146/154) | 112.1 (143/157) | 131.2 (189/220) | 132.7 (212/264) | 74.2 |
+| 8K | 92.4 (56/72) | 89.7 (54/74) | 90.1 (70/118) | 81.8 (78/156) | 69.4 |
+| 32K | 92.9 (57/70) | 96.6 (59/68) | 91.7 (71/112) | 83.3 (77/150) | 69.3 |
+
+pp unchanged (~2,900 at 8K, 2,690-2,700 at 32K). Every greedy output with MTP on equals MTP off (B70; new weights at 1, 2
+and 3 drafts, old at 1). At one draft old and new are a wash; two drafts win on code (+17%) and lose at 32K (-5%). The card
+takes the new shard and `NS_Q4_MTP_DRAFTS=2` (the user's choice, 2026-12-08). Not measured: the old weights at 2 or 3 drafts,
+the B65.

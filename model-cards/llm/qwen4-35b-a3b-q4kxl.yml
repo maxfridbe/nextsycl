@@ -20,16 +20,16 @@ streams: true                   # the engram rows are read from the file as deco
 ctx: '1048576,32768'          # two sessions (--parallel 2): ONE of the full context (its K / V 22 GiB pinned host with the drafter's), one of 32K (in VRAM); never 2 x 1M (40 GiB pinned)
 tools: true
 tasks: true
-env: {NS_Q4_MTP: "1", NS_Q4_VISION: '{vision}'}   # the MTP drafter (--opt-mtp): exact, B70 +30-34% tg at 8-32K and +11% at 200K for 5-14% of pp (docs/ports/qwen4-35b-a3b.md round 4)
+env: {NS_Q4_MTP: "1", NS_Q4_MTP_DRAFTS: "2", NS_Q4_VISION: '{vision}'}   # the MTP drafter (--opt-mtp): exact; 2 drafts a step with the 2026-12-07 MTP weights (B70 code tg 112 -> 131, chat / zh / 8K within noise, 32K 97 -> 92; user's choice 2026-12-08), B70 +30-34% tg at 8-32K and +11% at 200K for 5-14% of pp (docs/ports/qwen4-35b-a3b.md round 4)
 silo:                   # its tuned kernels: kernels/llm/qwen4/silo (dist/silo/libnextsycl-qwen4.so)
   name: qwen4
   required: false       # its own kernels run it too (slower)
 files:
   model:
     key: qwen4-35b-a3b-q4kxl-1
-    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf   # Qwen's MTP update of 2026-12-07 (only blk.40 differs from 85a51187's)
     size: 24719106144
-    sha256: c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8
+    sha256: df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
     path: qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
   shard-2:
     key: qwen4-35b-a3b-q4kxl-2
