@@ -93,7 +93,7 @@ export interface AudioEditReq {
   language?: string | null;
   /** the engine's own (temperature ...) */
   options?: Record<string, unknown> | null;
-  /** url (JSON with its link, the default), blob (the same: data[].id, GET /rpc/blob/<id>) or wav (the file as base64: deprecated) */
+  /** url (JSON with its link, the default), blob (the same: data[].id, POST /rpc/blob.download {id}) or wav (the file as base64: deprecated) */
   response_format?: string | null;
   /** other keys */
   [key: string]: unknown;
@@ -815,6 +815,22 @@ export interface AudioVoicesRemoveReq {
   [key: string]: unknown;
 }
 
+/** What blob.delete takes. */
+export interface BlobDeleteReq {
+  /** the blob's id: 32 lowercase hex digits */
+  id: string;
+  /** other keys */
+  [key: string]: unknown;
+}
+
+/** What blob.stat takes. */
+export interface BlobStatReq {
+  /** the blob's id: the XXH3-128 hash of its bytes, 32 lowercase hex digits (a client may hash its file and ask before uploading) */
+  id: string;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** How a clip carries on from the last: video | png | latent | none */
 export type ChainMode = "video" | "png" | "latent" | "none";
 
@@ -1148,7 +1164,7 @@ export interface ImageGenerateReq {
    * @maxLength 200
    */
   reentrant_id?: string | null;
-  /** url (default), b64_json (deprecated: the file inline as base64) or blob (the files by id: data[].id, GET /rpc/blob/<id>); data[].id is there in every format */
+  /** url (default), b64_json (deprecated: the file inline as base64) or blob (the files by id: data[].id, POST /rpc/blob.download {id}); data[].id is there in every format */
   response_format?: string | null;
   /** ComfyUI's names (euler, euler_ancestral, dpmpp_2m ...) */
   sampler?: string | null;
@@ -1692,7 +1708,7 @@ export interface ImageVectorizeReq {
   [key: string]: unknown;
 }
 
-/** How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too, as base64: deprecated) | blob (each data[] item's `id`; GET /rpc/blob/<id>) */
+/** How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too, as base64: deprecated) | blob (each data[] item's `id`; POST /rpc/blob.download {id}) */
 export type IsolateFormat = "url" | "wav" | "blob";
 
 /** What llm.chat takes. */
@@ -2179,7 +2195,7 @@ export type RegenSampler = "up3" | "up4" | "hf8";
 /** A repaint's balance: balanced | conservative | aggressive */
 export type RepaintMode = "balanced" | "conservative" | "aggressive";
 
-/** How a picture comes back: a URL, the bytes as base64 (OpenAI's names; deprecated here), or its blob id only: url | b64_json | blob (every answer's data[] items carry `id` whatever the format: GET /rpc/blob/<id> is the file's bytes) */
+/** How a picture comes back: a URL, the bytes as base64 (OpenAI's names; deprecated here), or its blob id only: url | b64_json | blob (every answer's data[] items carry `id` whatever the format: POST /rpc/blob.download {id} is the file's bytes) */
 export type ResponseFormat = "url" | "b64_json" | "blob";
 
 /** YuE2's plan before the music: full (a melody and chords score) | melody (a melody alone) | off (none) */
@@ -3312,6 +3328,18 @@ export interface Methods {
    */
   "system.files.delete": { req: SystemFilesDeleteReq; resp: any };
   /**
+   * Whether the store has a blob, and what it is: exists, type, size, name, created. A client hashes its file (XXH3-128, 32 hex digits), asks here and skips blob.upload when exists is true. The bytes go in with blob.upload and out with blob.download (both POST, not JSON: docs/api/blob.md)
+   * @tags blob
+   * @example {"id":"0123456789abcdef0123456789abcdef"}
+   */
+  "blob.stat": { req: BlobStatReq; resp: any };
+  /**
+   * Delete a blob (a made file's blob deletes the file; one id is every caller's copy)
+   * @tags blob
+   * @example {"id":"0123456789abcdef0123456789abcdef"}
+   */
+  "blob.delete": { req: BlobDeleteReq; resp: any };
+  /**
    * Every registered model: kind, enabled, its GPUs, its state (disabled, unloaded, loading, loaded, busy, ready), what it can do (capabilities, methods); downloaded: true. Then every model a card offers that is not downloaded: downloaded: false, state not_downloaded, enabled false, bytes, the drive and folder it would go to, fits, its download under way (pull) - system.models.pull fetches one
    * @tags system
    */
@@ -4027,6 +4055,18 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"kind":"video","name":"h3_20261011_220723"}
      */
     "system.files.delete": (req: SystemFilesDeleteReq): Promise<any> => post("system.files.delete", req),
+    /**
+     * Whether the store has a blob, and what it is: exists, type, size, name, created. A client hashes its file (XXH3-128, 32 hex digits), asks here and skips blob.upload when exists is true. The bytes go in with blob.upload and out with blob.download (both POST, not JSON: docs/api/blob.md)
+     * @tags blob
+     * @example {"id":"0123456789abcdef0123456789abcdef"}
+     */
+    "blob.stat": (req: BlobStatReq): Promise<any> => post("blob.stat", req),
+    /**
+     * Delete a blob (a made file's blob deletes the file; one id is every caller's copy)
+     * @tags blob
+     * @example {"id":"0123456789abcdef0123456789abcdef"}
+     */
+    "blob.delete": (req: BlobDeleteReq): Promise<any> => post("blob.delete", req),
     /**
      * Every registered model: kind, enabled, its GPUs, its state (disabled, unloaded, loading, loaded, busy, ready), what it can do (capabilities, methods); downloaded: true. Then every model a card offers that is not downloaded: downloaded: false, state not_downloaded, enabled false, bytes, the drive and folder it would go to, fits, its download under way (pull) - system.models.pull fetches one
      * @tags system

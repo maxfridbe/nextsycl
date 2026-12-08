@@ -200,11 +200,13 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
       Headers: `{"X-Keep-Up-S": "300"}`); the switcher's `GET /keep` lists what is kept.
     - **`llm.chat` answers 503 `no_room`** (retryable) like the other kinds when a chat model must load and its
       cards stay held, instead of a 15-minute timeout or a spill.
-    - **Blobs, 2026-12-07 (docs/api/blob.md)**: `POST /rpc/blob` takes a file's raw bytes (`Content-Type` its type,
-      `X-Blob-Name` optional) and answers its id in `X-Blob-Id` (201; 200 when the store had the bytes: the id is the
-      XXH3-128 hash of them); `GET|HEAD|DELETE /rpc/blob/<id>` (Range supported). Every request field that took base64,
+    - **Blobs, 2026-12-07 (docs/api/blob.md)**: four methods, all POST (no other verb under /rpc): `blob.upload` takes a file's raw
+      bytes (`Content-Type` its type, `X-Blob-Name` optional) and answers HTTP 200 with its id in `X-Blob-Id` and the envelope (the id
+      is the XXH3-128 hash of the bytes; `new: false` when the store had them); `blob.download {id, offset?, length?}` answers the
+      raw bytes (`X-Blob-Id`, `X-Blob-Size`, `X-Blob-Offset`; a failure is the envelope as JSON, no `X-Blob-Id`); `blob.stat {id}`
+      says `exists`; `blob.delete {id}`. Every request field that took base64,
       a data: URL or `upload:<name>` takes `blob:<id>` (or the bare id); every answer's `data[]` item that links a made file
-      carries `id`; `response_format: "blob"` asks for ids only. The one non-JSON /rpc route, with real HTTP statuses.
+      carries `id`; `response_format: "blob"` asks for ids only. Errors are the usual envelope (HTTP 200).
       `url` / `b64_json` / `wav` answers and the base64 `<kind>.upload` are deprecated.
     - **Uploads** (deprecated for blobs): `image.upload` / `audio.upload {name, data}` keep a picture or recording once (audio as WAV);
       `image`, `images`, `ref_audio` and voices.add's `sample` then take `upload:<name>`. `system.files.stat|delete`

@@ -208,16 +208,27 @@ impl Home {
                 openai_error(s, st, &m);
             }
         };
-        // the one non-JSON /rpc route: raw bytes in and out, real HTTP statuses (blob.rs)
-        if rpc && (method == "blob" || method.starts_with("blob/")) {
-            return self.blob(&mut s, &req);
-        }
         if !self.authorized(&req) {
             return fail(&mut s, 401, "Authorization: Bearer <token> (the token is on the page's API tab)".into());
         }
+        // the two non-JSON methods: raw bytes in (blob.upload) or out (blob.download), POST like every method, errors the envelope (blob.rs)
+        if rpc && req.method == "POST" && !req.target.contains('?') {
+            let done = if method.eq_ignore_ascii_case("blob.upload") {
+                Some(self.blob_upload(&mut s, &req))
+            } else if method.eq_ignore_ascii_case("blob.download") {
+                Some(self.blob_download(&mut s, &req))
+            } else {
+                None
+            };
+            match done {
+                Some(Ok(())) => return,
+                Some(Err((st, code, m))) => return fail_as(&mut s, st, Some(code), m),
+                None => {}
+            }
+        }
         // the internal file form (crate::media) is the front door's own: a caller names files by blob id
         if crate::media::body_smuggles(&req.body) {
-            return fail_as(&mut s, 400, Some("invalid_request"), "nsfile: is the servers' own form; send the file's blob id (POST /rpc/blob) or its bytes as base64".into());
+            return fail_as(&mut s, 400, Some("invalid_request"), "nsfile: is the servers' own form; send the file's blob id (POST /rpc/blob.upload) or its bytes as base64".into());
         }
         // maintenance: what would start work refused with the notice (maint.rs)
         if self.maintenance_refused(&mut s, &req) {
@@ -265,7 +276,7 @@ impl Home {
 
     /// The kinds with an enabled model (system always)
     pub(super) fn kinds_on(&self, all: &[Value]) -> Vec<&'static str> {
-        let mut v = vec!["system"];
+        let mut v = vec!["system", "blob"];
         for k in ["llm", "image", "audio", "video", "model3d"] {
             if all.iter().any(|m| registry::kind_of(m) == k && m["enabled"] != false) {
                 v.push(k);
@@ -477,7 +488,7 @@ impl Home {
         (m.check)(b).map_err(|e| (400, format!("{name}: {}", e.0)))?;
         // a model named that a card offers and is not downloaded: refused now (409 model_not_downloaded), or with
         // NS_AUTO_PULL its download started and the request let through (its kind is on once it lands; pick waits)
-        if m.kind != "system" {
+        if !matches!(m.kind, "system" | "blob") {
             if let Some(id) = b["model"].as_str().filter(|id| !all.iter().any(|x| x["id"] == *id) && self.not_downloaded(id).is_some()) {
                 self.need_downloaded(id, None, false)?;
                 return Ok(m);
@@ -772,6 +783,8 @@ impl Home {
                           "maintenance": self.maintenance().map(|n| super::maint::public(&n))}))
             }
             ("system", "files.stat" | "files.delete") => self.file_op(m.name, b),
+            ("blob", "stat") => self.blob_stat(&s(b, "id")),
+            ("blob", "delete") => self.blob_delete(&s(b, "id")),
             ("system", "files.get") => self.file_get(b).map(|f| f.as_value()),
             ("system", "models") => {
                 let cards = self.named_cards(&all);
@@ -1810,7 +1823,7 @@ impl Home {
                 if !fd.doc.is_empty() {
                     p["description"] = json!(fd.doc);
                 }
-                if *f == "model" && m.kind != "system" {
+                if *f == "model" && !matches!(m.kind, "system" | "blob") {
                     p["enum"] = Value::Array(ids(m.kind));
                 }
                 // the names the studio takes now: the daemon's denoisers, ComfyUI's samplers and schedules
@@ -1851,7 +1864,7 @@ impl Home {
             for (st, code, when) in spec::errors(&op) {
                 add(*st, code, when.to_string());
             }
-            if m.kind != "system" {
+            if !matches!(m.kind, "system" | "blob") {
                 add(409, "conflict", format!("no {} model is enabled", m.kind));
             }
             if super::maint::starts_work(&op) {
@@ -1914,8 +1927,8 @@ impl Home {
             "info": {"title": "nextsycl", "version": crate::VERSION, "description": format!(
                 "The box's API (nextsycl serve). Rules: POST /rpc/<kind>.<method>, every variable in the JSON body - no path variables, no query \
                  strings; answers {{\"ok\": true, \"result\": ...}} or {{\"ok\": false, \"error\": {{\"code\", \"message\", ...}}}}, always HTTP 200. The \
-                 OpenAI-compatible /v1 routes and the files are an exception (HTTP statuses), and so is /rpc/blob: raw bytes in and out by id, \
-                 no base64 (POST /rpc/blob, GET /rpc/blob/<id>), with HTTP statuses. Send Authorization: Bearer <token> with every /rpc and /v1 call (the token is on the page's API tab; \
+                 OpenAI-compatible /v1 routes and the files are an exception (HTTP statuses), and so are /rpc/blob.upload and /rpc/blob.download (still POST, still the envelope for errors): raw bytes in and out by id, \
+                 no base64 (POST /rpc/blob.upload and /rpc/blob.download; blob.stat and blob.delete are ordinary methods). Send Authorization: Bearer <token> with every /rpc and /v1 call (the token is on the page's API tab; \
                  this document needs none). Kinds here: {}. Generated {:.0}.\n\n{}\n\n{}",
                 on.join(", "), now(), spec::CODES, spec::LABELS)},
             "servers": [{"url": format!("{}://{host}", req.scheme)}],
@@ -1928,13 +1941,13 @@ impl Home {
     }
 }
 
-/// A result schema's file items (an object with a `url`) say they carry `id`: the file's blob (GET /rpc/blob/<id>)
+/// A result schema's file items (an object with a `url`) say they carry `id`: the file's blob (POST /rpc/blob.download)
 fn add_blob_ids(schema: &mut Value) {
     match schema {
         Value::Object(o) => {
             if let Some(p) = o.get_mut("properties").and_then(|p| p.as_object_mut()) {
                 if p.contains_key("url") && !p.contains_key("id") {
-                    p.insert("id".into(), json!({"type": "string", "description": "the file's blob id (32 hex digits): GET /rpc/blob/<id> is its raw bytes; blob:<id> in a request field names it"}));
+                    p.insert("id".into(), json!({"type": "string", "description": "the file's blob id (32 hex digits): POST /rpc/blob.download {id} is its raw bytes; blob:<id> in a request field names it"}));
                 }
             }
             for v in o.values_mut() {

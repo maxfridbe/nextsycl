@@ -1222,3 +1222,32 @@ fn the_internal_hop_names_files_instead_of_carrying_them() {
         assert!(text.contains("container::media_args(cfg, &out)"), "{k}: the server's container must mount the shared files");
     }
 }
+
+/// Every /rpc route is POST (docs/api/blob.md: the binary methods too): the front door's /rpc branch refuses any other verb,
+/// the blob methods are named blob.upload / blob.download / blob.stat / blob.delete, and no code names a blob route by a
+/// verb or by a path with an id (/rpc/blob, /rpc/blob/<id>)
+#[test]
+fn every_rpc_route_is_post_the_blobs_included() {
+    let home = root().join("glue/serve/src/home");
+    let api = std::fs::read_to_string(home.join("api.rs")).unwrap();
+    assert!(api.contains("if req.method != \"POST\" || req.target.contains('?')"), "the /rpc branch must refuse a verb other than POST");
+    let blob = std::fs::read_to_string(home.join("blob.rs")).unwrap();
+    let code: String = blob.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let tests_at = code.find("#[cfg(test)]").unwrap_or(code.len());
+    for verb in ["\"GET\"", "\"PUT\"", "\"HEAD\"", "\"DELETE\"", "\"PATCH\"", "\"range\""] {
+        assert!(!code[..tests_at].contains(verb), "blob.rs names {verb}: the blob methods are POST only (offset and length, not Range)");
+    }
+    for f in std::fs::read_dir(&home).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")) {
+        let text = std::fs::read_to_string(&f).unwrap();
+        for (i, l) in text.lines().enumerate() {
+            for old in ["/rpc/blob\"", "/rpc/blob/", "/rpc/blob ", "/rpc/blob<", "/rpc/blob'"] {
+                assert!(!l.contains(old), "{}:{}: the old blob route {old:?} (the methods are /rpc/blob.upload, .download, .stat, .delete)", f.display(), i + 1);
+            }
+        }
+    }
+    let methods = std::fs::read_to_string(home.join("methods.rs")).unwrap();
+    for m in ["blob.stat", "blob.delete"] {
+        assert!(methods.contains(&format!("#[rpc(name = \"{m}\"")), "{m} is declared like every JSON method");
+    }
+    assert!(api.contains("\"blob.upload\"") && api.contains("\"blob.download\""), "api.rs routes the two raw methods");
+}

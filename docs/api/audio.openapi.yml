@@ -467,7 +467,7 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'url (JSON with its link, the default), blob (the same: data[].id, GET /rpc/blob/<id>) or wav (the file as base64: deprecated)'
+          description: 'url (JSON with its link, the default), blob (the same: data[].id, POST /rpc/blob.download {id}) or wav (the file as base64: deprecated)'
         rsvp_s:
           anyOf:
           - type: number
@@ -1006,7 +1006,7 @@ components:
       - status
       type: object
     IsolateFormat:
-      description: 'How an isolation comes back: url (JSON with the files'' links) | wav (the voice''s float WAV too, as base64: deprecated) | blob (each data[] item''s `id`; GET /rpc/blob/<id>)'
+      description: 'How an isolation comes back: url (JSON with the files'' links) | wav (the voice''s float WAV too, as base64: deprecated) | blob (each data[] item''s `id`; POST /rpc/blob.download {id})'
       enum:
       - url
       - wav

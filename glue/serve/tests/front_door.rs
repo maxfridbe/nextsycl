@@ -691,49 +691,90 @@ fn header_of(head: &str, name: &str) -> Option<String> {
     head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
 }
 
-/// /rpc/blob end to end: raw bytes in with a type, the id back in a header, the same bytes the same id, the bytes out whole and by
-/// range, real statuses for the errors, a reference in a method's body resolved (or refused by its field), delete
+/// The blob methods end to end: raw bytes in with a type (blob.upload), the id back in a header, the same bytes the same id,
+/// blob.stat, the bytes out whole and by offset and length (blob.download), every error the /rpc envelope, only POST,
+/// a reference in a method's body resolved (or refused by its field), delete
 #[test]
 fn a_blob_goes_in_as_bytes_and_out_by_id() {
     let a = door("blob", vec![entry("img", "image", &["generate"], true)], vec![]);
     let png = nextsycl_image::Picture { width: 4, height: 4, channels: 3, data: vec![99; 48] }.png_bytes(&[]).unwrap();
     let wav = nextsycl_audio::Audio { rate: 24000, channels: 1, samples: vec![0.0; 4800] }.wav(&[]);
     let ct = |t: &str| format!("Content-Type: {t}\r\nX-Blob-Name: hero.png\r\n");
-    // the token: a real 401
-    let (st, _, body) = raw(&a, "POST", "/rpc/blob", None, &ct("image/png"), &png);
-    assert_eq!(st, 401, "{}", String::from_utf8_lossy(&body));
-    // kept: 201, the id in headers, the answer small JSON
-    let (st, head, body) = raw(&a, "POST", "/rpc/blob", Some(TOKEN), &ct("image/png"), &png);
-    assert_eq!(st, 201, "{head}{}", String::from_utf8_lossy(&body));
+    let envelope = |body: &[u8]| -> Value { serde_json::from_slice(body).unwrap_or_else(|e| panic!("not an envelope ({e}): {}", String::from_utf8_lossy(body))) };
+    let download = |body: Value| raw(&a, "POST", "/rpc/blob.download", Some(TOKEN), "Content-Type: application/json\r\n", body.to_string().as_bytes());
+    // the token: the envelope's 401, HTTP 200 like every /rpc error
+    let (st, _, body) = raw(&a, "POST", "/rpc/blob.upload", None, &ct("image/png"), &png);
+    let v = envelope(&body);
+    assert_eq!((st, v["ok"].clone(), v["error"]["status"].clone()), (200, json!(false), json!(401)), "{v}");
+    // kept: HTTP 200, the id in X-Blob-Id and in the envelope, new true
+    let (st, head, body) = raw(&a, "POST", "/rpc/blob.upload", Some(TOKEN), &ct("image/png"), &png);
+    assert_eq!(st, 200, "{head}{}", String::from_utf8_lossy(&body));
     let id = header_of(&head, "x-blob-id").expect("X-Blob-Id");
     assert_eq!(id.len(), 32);
-    assert_eq!(header_of(&head, "location"), Some(format!("/rpc/blob/{id}")));
-    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(header_of(&head, "location").is_none(), "{head}");
+    let v = envelope(&body);
     assert_eq!((v["ok"].clone(), v["result"]["id"].clone(), v["result"]["type"].clone(), v["result"]["size"].clone(), v["result"]["name"].clone()),
                (json!(true), json!(id), json!("image/png"), json!(png.len()), json!("hero.png")), "{v}");
-    // the same bytes: 200 and the same id; a PUT is the same
-    let (st, head, _) = raw(&a, "PUT", "/rpc/blob", Some(TOKEN), "Content-Type: application/octet-stream\r\n", &png);
+    assert_eq!((v["result"]["new"].clone(), v["result"]["ref"].clone()), (json!(true), json!(format!("blob:{id}"))), "{v}");
+    // the same bytes: the same id, new false
+    let (st, head, body) = raw(&a, "POST", "/rpc/blob.upload", Some(TOKEN), "Content-Type: application/octet-stream\r\n", &png);
     assert_eq!((st, header_of(&head, "x-blob-id")), (200, Some(id.clone())), "{head}");
-    // HEAD says it is there; GET sends the bytes whole and by range
-    let (st, head, body) = raw(&a, "HEAD", &format!("/rpc/blob/{id}"), Some(TOKEN), "", b"");
-    assert_eq!((st, body.len()), (200, 0));
-    assert_eq!(header_of(&head, "content-length"), Some(png.len().to_string()));
-    let (st, head, body) = raw(&a, "GET", &format!("/rpc/blob/{id}"), Some(TOKEN), "", b"");
+    assert_eq!(envelope(&body)["result"]["new"], json!(false));
+    // blob.stat: there, and not there
+    let r = ok(&a, "blob.stat", json!({"id": id}));
+    assert_eq!((r["exists"].clone(), r["type"].clone(), r["size"].clone(), r["name"].clone()), (json!(true), json!("image/png"), json!(png.len()), json!("hero.png")), "{r}");
+    let unknown = "0".repeat(32);
+    let r = ok(&a, "blob.stat", json!({"id": unknown}));
+    assert_eq!((r["exists"].clone(), r["type"].clone()), (json!(false), Value::Null), "{r}");
+    assert_eq!(err(&a, "blob.stat", json!({"id": "not-an-id"}))["status"], 400);
+    // blob.download: the whole file, then a part by offset and length
+    let (st, head, body) = download(json!({"id": id}));
     assert_eq!((st, body.as_slice()), (200, png.as_slice()));
     assert_eq!(header_of(&head, "content-type").as_deref(), Some("image/png"));
-    let (st, head, body) = raw(&a, "GET", &format!("/rpc/blob/{id}"), Some(TOKEN), "Range: bytes=8-15\r\n", b"");
-    assert_eq!((st, body.as_slice()), (206, &png[8..16]));
-    assert_eq!(header_of(&head, "content-range"), Some(format!("bytes 8-15/{}", png.len())));
-    // the statuses of the errors
-    let unknown = "0".repeat(32);
-    assert_eq!(raw(&a, "GET", &format!("/rpc/blob/{unknown}"), Some(TOKEN), "", b"").0, 404);
-    assert_eq!(raw(&a, "GET", "/rpc/blob/not-an-id", Some(TOKEN), "", b"").0, 404);
-    assert_eq!(raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: image/png\r\n", b"").0, 400);
-    assert_eq!(raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: audio/wav\r\n", &png).0, 400);
-    assert_eq!(raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: text/plain\r\n", b"hi").0, 415);
-    assert_eq!(raw(&a, "PATCH", "/rpc/blob", Some(TOKEN), "", b"x").0, 405);
+    assert_eq!(header_of(&head, "x-blob-id").as_deref(), Some(id.as_str()));
+    assert_eq!((header_of(&head, "x-blob-size"), header_of(&head, "x-blob-offset"), header_of(&head, "content-length")),
+               (Some(png.len().to_string()), Some("0".into()), Some(png.len().to_string())), "{head}");
+    assert_eq!(header_of(&head, "x-blob-name").as_deref(), Some("hero.png"));
+    let (st, head, body) = download(json!({"id": id, "offset": 8, "length": 8}));
+    assert_eq!((st, body.as_slice()), (200, &png[8..16]));
+    assert_eq!((header_of(&head, "x-blob-offset"), header_of(&head, "content-length"), header_of(&head, "x-blob-size")), (Some("8".into()), Some("8".into()), Some(png.len().to_string())), "{head}");
+    let (_, _, body) = download(json!({"id": id, "offset": 40}));
+    assert_eq!(body.as_slice(), &png[40..], "no length: to the end");
+    // the errors of a download are the envelope as JSON, no X-Blob-Id: an unknown id, a bad one, an offset past the end
+    for (b, want) in [(json!({"id": unknown}), 404), (json!({"id": "not-an-id"}), 400), (json!({}), 400), (json!({"id": id, "offset": png.len()}), 400), (json!({"id": id, "length": 0}), 400)] {
+        let (st, head, body) = download(b.clone());
+        let v = envelope(&body);
+        assert_eq!((st, v["ok"].clone(), v["error"]["status"].clone()), (200, json!(false), json!(want)), "{b}: {v}");
+        assert!(header_of(&head, "x-blob-id").is_none() && header_of(&head, "content-type").as_deref() == Some("application/json"), "{head}");
+    }
+    // the errors of an upload: the envelope (HTTP 200), error.status 400 / 415
+    for (headers, body, want) in [("Content-Type: image/png\r\n", &b""[..], 400), ("Content-Type: audio/wav\r\n", &png[..], 400), ("Content-Type: text/plain\r\n", &b"hi"[..], 415)] {
+        let (st, head, out) = raw(&a, "POST", "/rpc/blob.upload", Some(TOKEN), headers, body);
+        let v = envelope(&out);
+        assert_eq!((st, v["ok"].clone(), v["error"]["status"].clone()), (200, json!(false), json!(want)), "{headers}: {v}");
+        assert!(header_of(&head, "x-blob-id").is_none(), "{head}");
+    }
+    // POST only: no other verb answers a blob method, and the old paths are gone (an unknown method, like any)
+    for (m, path) in [("GET", "/rpc/blob.download"), ("GET", "/rpc/blob.upload"), ("PUT", "/rpc/blob.upload"), ("DELETE", "/rpc/blob.delete"),
+                      ("GET", "/rpc/blob.stat"), ("PATCH", "/rpc/blob.upload")] {
+        let (st, _, body) = raw(&a, m, path, Some(TOKEN), "", b"{}");
+        let v: Value = if m == "HEAD" { json!({"ok": false}) } else { envelope(&body) };
+        assert_eq!((st, v["ok"].clone()), (200, json!(false)), "{m} {path}: {v}");
+        assert!(body.is_empty() || v["error"]["status"] == 400, "{m} {path}: not POST: {v}");
+    }
+    for (m, path) in [("POST", "/rpc/blob".to_string()), ("PUT", "/rpc/blob".to_string()), ("GET", format!("/rpc/blob/{id}")), ("POST", format!("/rpc/blob/{id}")), ("DELETE", format!("/rpc/blob/{id}"))] {
+        let (st, _, body) = raw(&a, m, &path, Some(TOKEN), "Content-Type: image/png\r\n", &png);
+        let v = envelope(&body);
+        assert_eq!((st, v["ok"].clone()), (200, json!(false)), "{m} {path}: {v}");
+        assert!(v["error"]["status"] == 404 || v["error"]["status"] == 400, "{m} {path}: gone: {v}");
+    }
+    assert_eq!(ok(&a, "blob.stat", json!({"id": id}))["exists"], true, "the old routes kept nothing");
+    // the method names in any case
+    assert_eq!(ok(&a, "BLOB.Stat", json!({"id": id}))["exists"], true);
+    let (_, head, _) = raw(&a, "POST", "/rpc/Blob.Upload", Some(TOKEN), &ct("image/png"), &png);
+    assert_eq!(header_of(&head, "x-blob-id").as_deref(), Some(id.as_str()));
     // a reference in a method's body: the unknown one is 404 naming the field, a recording where a picture goes 400, a good one passes
-    let (_, _, w) = raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: audio/wav\r\n", &wav);
+    let (_, _, w) = raw(&a, "POST", "/rpc/blob.upload", Some(TOKEN), "Content-Type: audio/wav\r\n", &wav);
     let wid = serde_json::from_slice::<Value>(&w).unwrap()["result"]["id"].as_str().unwrap().to_string();
     let e = err(&a, "image.generate", json!({"prompt": "x", "image": format!("blob:{unknown}")}));
     assert_eq!((e["status"].clone(), e["field"].clone()), (json!(404), json!("image")), "{e}");
@@ -752,13 +793,15 @@ fn a_blob_goes_in_as_bytes_and_out_by_id() {
     let r = ok(&a, "system.files.stat", json!({"kind": "blob", "name": wid}));
     assert_eq!(r["type"], "audio/wav", "{r}");
     assert_eq!(ok(&a, "system.files.delete", json!({"kind": "blob", "name": wid}))["deleted"], json!([wid]));
-    assert_eq!(raw(&a, "GET", &format!("/rpc/blob/{wid}"), Some(TOKEN), "", b"").0, 404);
-    let (st, _, body) = raw(&a, "DELETE", &format!("/rpc/blob/{id}"), Some(TOKEN), "", b"");
-    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(raw(&a, "DELETE", &format!("/rpc/blob/{id}"), Some(TOKEN), "", b"").0, 404);
-    // the document describes the routes
+    assert_eq!(ok(&a, "blob.stat", json!({"id": wid}))["exists"], false);
+    assert_eq!(ok(&a, "blob.delete", json!({"id": id}))["deleted"], json!([id]));
+    assert_eq!(err(&a, "blob.delete", json!({"id": id}))["status"], 404);
+    assert_eq!(download(json!({"id": id})).2.first(), Some(&b'{'), "gone: the envelope");
+    // the document describes the methods: upload and download by hand, stat and delete from the table, no old route
     let (_, text) = http(&a, "GET", "/openapi.yml", None, None);
-    assert!(text.contains("/rpc/blob/{id}") && text.contains("X-Blob-Id") && text.contains("blob.put"), "the document lists the blob routes");
+    assert!(text.contains("/rpc/blob.upload") && text.contains("/rpc/blob.download") && text.contains("/rpc/blob.stat") && text.contains("/rpc/blob.delete") && text.contains("X-Blob-Id"),
+            "the document lists the blob methods");
+    assert!(!text.contains("/rpc/blob/{id}") && !text.contains("blob.put") && !text.contains("/rpc/blob:"), "and no old route");
 }
 
 /// A video method takes blobs in its clips-directory fields: each is put in the clips directory under a name of its own
@@ -770,8 +813,8 @@ fn a_video_method_takes_blobs_for_its_pictures_clips_and_sounds() {
     let png = nextsycl_image::Picture { width: 4, height: 4, channels: 3, data: vec![7; 48] }.png_bytes(&[]).unwrap();
     let wav = nextsycl_audio::Audio { rate: 24000, channels: 1, samples: vec![0.0; 4800] }.wav(&[]);
     let put = |t: &str, b: &[u8]| {
-        let (st, head, body) = raw(&a, "POST", "/rpc/blob", Some(TOKEN), &format!("Content-Type: {t}\r\n"), b);
-        assert!(st == 200 || st == 201, "{}", String::from_utf8_lossy(&body));
+        let (st, head, body) = raw(&a, "POST", "/rpc/blob.upload", Some(TOKEN), &format!("Content-Type: {t}\r\n"), b);
+        assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
         header_of(&head, "x-blob-id").unwrap()
     };
     let (p, w) = (put("image/png", &png), put("audio/wav", &wav));
@@ -849,8 +892,8 @@ fn bench_a_ten_megabyte_wav_through_audio_isolate() {
     let a = door_with("bench", vec![m], vec![], ports);
     // a 10 MB WAV (5 s of 16-bit stereo at 1 MHz would do; 2.6 M float samples as 32-bit: 10.5 MB)
     let wav = nextsycl_audio::Audio { rate: 24000, channels: 1, samples: (0..5_200_000).map(|i| ((i as f32) * 0.01).sin() * 0.3).collect() }.wav(&[]);
-    let (st, head, body) = raw(&a, "POST", "/rpc/blob", Some(TOKEN), "Content-Type: audio/wav\r\n", &wav);
-    assert!(st == 200 || st == 201, "{}", String::from_utf8_lossy(&body));
+    let (st, head, body) = raw(&a, "POST", "/rpc/blob.upload", Some(TOKEN), "Content-Type: audio/wav\r\n", &wav);
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
     let id = header_of(&head, "x-blob-id").unwrap();
     let hwm = || std::fs::read_to_string("/proc/self/status").unwrap().lines().find_map(|l| l.strip_prefix("VmHWM:").map(|v| v.trim().to_string())).unwrap_or_default();
     let before = hwm();

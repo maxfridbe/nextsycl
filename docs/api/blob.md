@@ -1,35 +1,41 @@
-# Blobs: raw binary transfers by id (`/rpc/blob`)
+# Blobs: raw binary transfers by id (`/rpc/blob.*`)
 
 Pictures, recordings, meshes and the files methods make travel as raw bytes, addressed by an id. No base64, no JSON
-wrapper. This is the one non-JSON route under `/rpc` (the only other standard the door speaks beyond the envelope is
-OpenAI's `/v1`); it keeps real HTTP statuses, because a file is not an envelope. Every call needs
-`Authorization: Bearer <token>`. Code: glue/serve/src/home/blob.rs. The document at `GET /openapi.yml` lists the routes
-under the tag `blob`.
+wrapper. Four methods, named like every other `/rpc` method and **all `POST`** (no GET, HEAD, PUT or DELETE anywhere under
+`/rpc`; no path variable, no Range header, no query string). Two of them are not JSON, because a file is not an envelope:
+`blob.upload` takes raw bytes, `blob.download` answers raw bytes. Every call needs `Authorization: Bearer <token>`.
+Code: glue/serve/src/home/blob.rs (the two raw ones) and methods.rs (`blob.stat`, `blob.delete`, declared like the rest, so
+they are in `/openapi.yml` and the generated clients). The document at `GET /openapi.yml` lists all four under the tag `blob`.
 
 ## The id
 
 The id is the **XXH3-128 hash of the file's exact bytes**, 32 lowercase hex digits (`3a0e...`), as stored: nothing is
 converted before hashing (a WAV stays the WAV that was sent; an MP3 stays an MP3).
 
-- The same bytes are one blob. A second upload answers **200** with the same id and writes nothing (the first is **201**).
-- A client can hash its file itself and `HEAD /rpc/blob/<id>`: 200 means the store has it, skip the upload.
+- The same bytes are one blob. A second upload writes nothing and answers the same id with `new: false`.
+- A client can hash its file itself and call `blob.stat`: `exists: true` means the store has it, skip the upload.
 - It is not a secret and not a cryptographic digest (every route is behind the token). `xxhash` libraries exist for every
   language (`xxh128sum`, Python `xxhash.xxh3_128_hexdigest`, Rust `xxhash-rust`, ...).
-- Because one id is every caller's copy, `DELETE` removes it for all callers.
+- Because one id is every caller's copy, `blob.delete` removes it for all callers.
 
-## Routes
+## Methods
 
-| Route | What |
-|---|---|
-| `POST /rpc/blob` (also `PUT`) | keep the body's bytes |
-| `GET /rpc/blob/<id>` | the bytes |
-| `HEAD /rpc/blob/<id>` | the headers only (200: the store has it) |
-| `DELETE /rpc/blob/<id>` | delete it |
+| Method | Body in | Answer |
+|---|---|---|
+| `POST /rpc/blob.upload` | the file's raw bytes | HTTP 200, header `X-Blob-Id`, the envelope with the blob's record |
+| `POST /rpc/blob.download` | JSON `{"id", "offset"?, "length"?}` | HTTP 200, the raw bytes, headers say what they are |
+| `POST /rpc/blob.stat` | JSON `{"id"}` | the envelope: `exists`, `type`, `size`, `name`, `created` |
+| `POST /rpc/blob.delete` | JSON `{"id"}` | the envelope: `{"deleted": ["<id>"]}` |
 
-### Upload
+Method names are case-insensitive like every method. Any other verb on these paths, and the old paths `/rpc/blob` and
+`/rpc/blob/<id>`, answer as any non-POST or unknown `/rpc` call does (the envelope: `invalid_request` 400 for a verb other
+than POST, `not_found` 404 for an unknown method). Errors of all four are **the usual `/rpc` envelope**, HTTP 200,
+`{"ok": false, "error": {code, message, retryable, status, method}}` with `error.status` the number (400, 401, 404, 415).
+
+### blob.upload
 
 ```
-POST /rpc/blob
+POST /rpc/blob.upload
 Authorization: Bearer <token>
 Content-Type: image/png                (the media type; application/octet-stream or none: sniffed from the bytes)
 X-Blob-Name: hero.png                  (optional: a file name for people; the last path part, 120 characters)
@@ -37,42 +43,68 @@ X-Blob-Name: hero.png                  (optional: a file name for people; the la
 <the raw bytes>
 ```
 
-Answer `201 Created` (`200 OK` when the store already had the bytes), headers `X-Blob-Id: <id>` and
-`Location: /rpc/blob/<id>`, and a small JSON body for convenience:
+Answer HTTP 200, header `X-Blob-Id: <id>`, and the envelope:
 
 ```json
 {"ok": true, "result": {"id": "3a0e...", "type": "image/png", "size": 1048576, "name": "hero.png", "created": 1796000000,
                         "ref": "blob:3a0e...", "new": true}}
 ```
 
-Types: `image/png`, `image/jpeg`, `image/webp`, `audio/wav`, `audio/mpeg`, `audio/flac`, `audio/ogg`, `audio/mp4`,
-`model/gltf-binary` (GLB), `model/obj`, `video/mp4` (aliases like `image/jpg`, `audio/x-wav`, `audio/mp3` are folded).
-The bytes are checked as the type says: a picture must decode (at most 40 MP), a recording must decode, a mesh must
-read, an MP4 must have its `ftyp` box. A `Content-Type` that disagrees with the bytes' signature is refused. The body is
-at most 256 MiB.
+`new` is false when the store already had the bytes. Types: `image/png`, `image/jpeg`, `image/webp`, `audio/wav`,
+`audio/mpeg`, `audio/flac`, `audio/ogg`, `audio/mp4`, `model/gltf-binary` (GLB), `model/obj`, `video/mp4` (aliases like
+`image/jpg`, `audio/x-wav`, `audio/mp3` are folded). The bytes are checked as the type says: a picture must decode (at most
+40 MP), a recording must decode, a mesh must read, an MP4 must have its `ftyp` box. A `Content-Type` that disagrees with
+the bytes' signature is refused. The body is at most 256 MiB.
 
-Errors (HTTP status, and the `/rpc` envelope `{"ok": false, "error": {code, message, retryable, status, method}}` as the body):
+Errors (the envelope, no `X-Blob-Id` header):
 
-| Status | `error.code` | When |
+| `error.status` | `error.code` | When |
 |---|---|---|
 | 400 | `invalid_request` | empty body; bytes that are not what `Content-Type` says or do not decode |
-| 401 | `unauthorized` | no or a wrong token (`WWW-Authenticate: Bearer`) |
-| 404 | `not_found` | GET / HEAD / DELETE of an id the store does not have |
-| 405 | `method_not_allowed` | another verb (`Allow:` says which) |
+| 401 | `unauthorized` | no or a wrong token |
 | 415 | `unsupported_media_type` | a type a blob cannot be, or no type and bytes that are none |
 
-A body over 256 MiB is refused before the route is reached, in the usual envelope (`request_too_large`, HTTP 200).
+A body over 256 MiB is refused before the method is reached, in the same envelope (`request_too_large`).
 
-### Download
+### blob.download
 
-`GET /rpc/blob/<id>` answers the bytes: `Content-Type` (the blob's type), `Content-Length`, `X-Blob-Id`, `X-Blob-Name`
-(when the name is ASCII), `Accept-Ranges: bytes`. `Range: bytes=a-b` (`a-`, `-n`) answers `206` with `Content-Range`
-(one range; a range past the end is `416` with `Content-Range: bytes */<size>`). The file is streamed from disk, not
-read whole. A file registered from a method's answer can be fetched as soon as the answer says it is made.
+```
+POST /rpc/blob.download
+Authorization: Bearer <token>
+Content-Type: application/json
 
-### Delete
+{"id": "3a0e...", "offset": 0, "length": 1048576}
+```
 
-`DELETE /rpc/blob/<id>` answers `{"ok": true, "result": {"deleted": ["<id>"]}}` (200), 404 when there is none. A blob that is a
+`offset` (default 0) and `length` (default: to the end of the file) replace the HTTP Range header; a `length` past the end
+is cut to the end; an `offset` at or past the end of the file, a `length` under 1, or an id that is not 32 hex digits is
+`invalid_params` 400. Success is HTTP 200 and the raw bytes, with headers:
+
+| Header | Value |
+|---|---|
+| `Content-Type` | the file's type (`audio/wav`, `video/mp4`, ...) |
+| `Content-Length` | the bytes sent (the part's, with offset / length) |
+| `X-Blob-Id` | the id |
+| `X-Blob-Size` | the whole file's size |
+| `X-Blob-Offset` | the offset of the first byte sent |
+| `X-Blob-Name` | the name, when it is ASCII |
+
+To read a file in parts, ask again from `offset + Content-Length` until it reaches `X-Blob-Size`. The file is streamed from
+disk, not read whole. A file registered from a method's answer can be fetched as soon as the answer says it is made.
+
+A failure is the envelope as JSON: `Content-Type: application/json`, **no `X-Blob-Id` header**, HTTP 200 (`not_found` 404 for
+an id the store does not have, `unauthorized` 401, `invalid_params` 400). A client tells success by the `X-Blob-Id` header
+(or any non-JSON `Content-Type`: a blob is never a JSON type).
+
+### blob.stat
+
+`{"id"}` answers `{"ok": true, "result": {"id", "exists": true, "type", "size", "name", "created"}}`, or with
+`exists: false` and `type`, `size`, `name`, `created` null when the store has no such blob (not an error: this is the
+question a client asks before uploading). An id that is not 32 hex digits is `invalid_params` 400.
+
+### blob.delete
+
+`{"id"}` answers `{"ok": true, "result": {"deleted": ["<id>"]}}`, `not_found` 404 when there is none. A blob that is a
 made file (below) deletes that file. `system.files.delete {"kind": "blob", "name": "<id>"}` does the same
 (`system.files.stat` and `system.files.get` take `kind: blob` too).
 
@@ -88,9 +120,9 @@ audio.styletransfer, audio.generate, audio.voices.add); `mesh` (model3d.rig, mod
 glue/serve/src/home/api.rs: one table for uploads and blobs.)
 
 ```
-curl -s $D/rpc/blob -H "Authorization: Bearer $T" -H 'Content-Type: audio/wav' --data-binary @take1.wav -i   # -> X-Blob-Id: 91c4...
+curl -s $D/rpc/blob.upload -H "Authorization: Bearer $T" -H 'Content-Type: audio/wav' --data-binary @take1.wav -i   # -> X-Blob-Id: 91c4...
 curl -s $D/rpc/audio.styletransfer -H "Authorization: Bearer $T" -d '{"source": "blob:91c4...", "voice": "narrator", "response_format": "blob"}'
-curl -s $D/rpc/blob/7d20... -H "Authorization: Bearer $T" -o converted.wav
+curl -s $D/rpc/blob.download -H "Authorization: Bearer $T" -d '{"id": "7d20..."}' -o converted.wav
 ```
 
 A reference to an id the store does not have is `404 not_found` (`error.field` names the field, enveloped as every method
@@ -140,7 +172,7 @@ serve`).
 ## Answers: every made file has an id
 
 Every method that makes a file (image.*, audio.*, model3d.* answers' `data[]`) puts the file's blob id in each item that
-links one: `data[].id`. `GET /rpc/blob/<id>` is the file. The file is registered where it is (nothing copied) under the hash
+links one: `data[].id`. `POST /rpc/blob.download {id}` is the file. The file is registered where it is (nothing copied) under the hash
 of its bytes, so the same output is always the same id.
 
 `response_format`: `"blob"` asks for ids and no inline bytes. `"url"` (the default) and `"b64_json"` (and isolate's /
@@ -149,8 +181,8 @@ styletransfer's `"wav"`) work as before but are **deprecated**: `data[].url` (th
 `response_format` asks for `b64_json` or `wav` (tests/architecture.rs `no_rpc_answer_carries_base64_unless_asked`).
 
 Video answers (video.generate, video.status, video.wait, video.control ...) have no `data[]`: each finished clip's file link
-gets `file_id` beside it - in the answer's `file`, and in `running_clips[]` / `ended_clips[]`. `GET /rpc/blob/<id>` is the MP4,
-with byte ranges (206) for a player to seek. A clip is registered where it is (the clips directory, nothing copied) on the
+gets `file_id` beside it - in the answer's `file`, and in `running_clips[]` / `ended_clips[]`. `POST /rpc/blob.download {id, offset, length}` is the MP4,
+read in parts (offset and length) for a player to seek. A clip is registered where it is (the clips directory, nothing copied) on the
 first answer that links it; the hash is streamed and remembered by (path, size, modified time), so polling video.status costs a
 stat per clip. Listings (`clips[]` of video.timeline / projects) stay links: asking them would hash every clip. Deleting the
 blob deletes the clip, as for every made file.
@@ -160,7 +192,7 @@ the clips of a listing.
 
 ## Retention
 
-No new garbage collector. An uploaded blob is kept until it is deleted (`DELETE /rpc/blob/<id>` or `system.files.delete`),
+No new garbage collector. An uploaded blob is kept until it is deleted (`blob.delete` or `system.files.delete`),
 as `<kind>.upload` files were. A made file's blob lives as long as the file: the output directories' own cleanup (or
 `system.files.delete`) removes the file, and the blob then answers 404 (its record goes at the next lookup). The store is
 the directory `NS_BLOB_OUT` (default `~/.local/share/nextsycl/blobs`): `<id>.bin` and `<id>.json` for an upload, `<id>.json`
@@ -169,4 +201,4 @@ alone (naming the file) for a made file.
 ## `<kind>.upload` and `upload:<name>` (deprecated)
 
 `image.upload` / `audio.upload` / `model3d.upload {name, data: <base64>}` and `upload:<name>` keep working for now. New
-callers use `POST /rpc/blob` and `blob:<id>`.
+callers use `POST /rpc/blob.upload` and `blob:<id>`.

@@ -75,7 +75,7 @@ export interface AudioEditReq {
   language?: string | null;
   /** the engine's own (temperature ...) */
   options?: Record<string, unknown> | null;
-  /** url (JSON with its link, the default), blob (the same: data[].id, GET /rpc/blob/<id>) or wav (the file as base64: deprecated) */
+  /** url (JSON with its link, the default), blob (the same: data[].id, POST /rpc/blob.download {id}) or wav (the file as base64: deprecated) */
   response_format?: string | null;
   /** other keys */
   [key: string]: unknown;
@@ -400,7 +400,7 @@ export interface Health {
   status: string;
 }
 
-/** How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too, as base64: deprecated) | blob (each data[] item's `id`; GET /rpc/blob/<id>) */
+/** How an isolation comes back: url (JSON with the files' links) | wav (the voice's float WAV too, as base64: deprecated) | blob (each data[] item's `id`; POST /rpc/blob.download {id}) */
 export type IsolateFormat = "url" | "wav" | "blob";
 
 /** A model in OpenAI's list */

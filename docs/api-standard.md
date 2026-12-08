@@ -5,8 +5,10 @@ The user's rule (docs/host-services.md "The API"; settled 2026-12-01):
 - **Public**: `POST /rpc/<kind>.<method>` - dotted names, POST only, fixed routes, every variable in the JSON body (no
   path variables, no query strings), answers `{"ok": true, "result": ...}` / `{"ok": false, "error": {code, message,
   retryable, status, method, field}}`, every /rpc answer HTTP 200 (errors too), `Authorization: Bearer <token>`.
-- **One exception under /rpc**: `/rpc/blob` and `/rpc/blob/<id>` move a file's raw bytes (POST/PUT, GET/HEAD/DELETE) with real HTTP
-  statuses and an id path variable, because a file is not a JSON body (docs/api/blob.md). Everything else under /rpc follows the rules above.
+- **No exception under /rpc**: the binary methods are named and POSTed like the rest. `/rpc/blob.upload` takes a file's raw
+  bytes as the body and `/rpc/blob.download` answers raw bytes (headers `X-Blob-Id`, `X-Blob-Size`, `X-Blob-Offset`), each
+  with its variables in headers or the JSON body (no path variable, no Range), and errors in the usual envelope; `blob.stat`
+  and `blob.delete` are plain JSON methods (docs/api/blob.md). No verb other than POST is served under /rpc.
 - **Established standards** are the only other public routes: the real OpenAI paths we serve and `GET /openapi.yml`.
 - `/health` and `/cert.pem` stay as they are, everywhere (the user's word).
 - Pages - what a browser navigates to (`/`, `/index.html`, `/roll`, `/open/<id>/...`) - and their static files

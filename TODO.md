@@ -4,12 +4,14 @@ Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as t
 by default (`--no-mtp` turns it off).
 
 ## Binary transfers by id: one binary endpoint for downloads and uploads (user asked 2026-12-07) - built on a worktree branch, not merged or deployed
-Spec: docs/api/blob.md (code glue/serve/src/home/blob.rs). Done: `POST|PUT /rpc/blob` (raw bytes, Content-Type or sniffed,
-X-Blob-Name; 201 + `X-Blob-Id`, 200 when the bytes were already there), `GET|HEAD|DELETE /rpc/blob/<id>` with Range (206/416),
-real HTTP statuses (the one non-JSON /rpc route). The id is the XXH3-128 hash of the exact bytes (user's decision: dedupe, a
-client can HEAD before uploading). Every field in `upload_fields` takes `blob:<id>` (or the bare id); every answer's `data[]`
+Spec: docs/api/blob.md (code glue/serve/src/home/blob.rs). Done: four POST-only methods (user, 2026-12-07: "no http methods
+on binary. name it rpc post only"): `POST /rpc/blob.upload` (raw bytes, Content-Type or sniffed, X-Blob-Name; HTTP 200 +
+`X-Blob-Id` + the envelope, `new` false when the bytes were already there), `POST /rpc/blob.download {id, offset?, length?}`
+(raw bytes; X-Blob-Id / X-Blob-Size / X-Blob-Offset; a failure is the JSON envelope), `blob.stat {id}`, `blob.delete {id}` -
+errors are the usual HTTP-200 envelope; no GET/HEAD/PUT/DELETE, no Range, no /rpc/blob/<id>. The id is the XXH3-128 hash of the
+exact bytes (user's decision: dedupe, a client can blob.stat before uploading). Every field in `upload_fields` takes `blob:<id>` (or the bare id); every answer's `data[]`
 item that links a made file (image / audio / model3d) carries `id`; `response_format: "blob"`; `system.files.stat|get|delete`
-take `kind: blob`; OpenAPI paths + docs + env `NS_BLOB_OUT`; tests (store, sniff, range, resolution, answer ids,
+take `kind: blob`; OpenAPI paths + docs + env `NS_BLOB_OUT`; tests (store, sniff, offset and length, resolution, answer ids,
 no base64 unless asked).
 Second pass (same branch): the internal hop names files (`nsfile:<path>` under NS_MEDIA_ROOTS, glue/serve/src/media.rs; the
 front door refuses it from callers; inline base64 is spooled to a file) - no base64 between the front door and the audio /

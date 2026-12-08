@@ -1,21 +1,23 @@
 //! Binary transfers by id (docs/api/blob.md): the one non-JSON route under /rpc.
 //!
-//! - `POST /rpc/blob` (or PUT): the body is the file's raw bytes, `Content-Type` its media type (sniffed when it is
-//!   application/octet-stream or missing), `X-Blob-Name` a file name for people. Answer 201 with `X-Blob-Id` (200 and the
-//!   same id when the store already has those bytes).
-//! - `GET /rpc/blob/<id>` (and HEAD): the bytes, with Content-Type, Content-Length and byte ranges (206).
-//! - `DELETE /rpc/blob/<id>`.
+//! - `POST /rpc/blob.upload`: the body is the file's raw bytes, `Content-Type` its media type (sniffed when it is
+//!   application/octet-stream or missing), `X-Blob-Name` a file name for people. Answer HTTP 200 with `X-Blob-Id` and the
+//!   /rpc envelope (`new: false` when the store already had those bytes).
+//! - `POST /rpc/blob.download` {id, offset?, length?}: the bytes, with Content-Type, Content-Length, X-Blob-Id,
+//!   X-Blob-Size and X-Blob-Offset.
+//! - `POST /rpc/blob.stat` {id} and `POST /rpc/blob.delete` {id}: ordinary JSON methods (methods.rs).
+//! - No other verb and no other path: every /rpc route is POST.
 //! - A request field that takes a picture, recording or mesh takes `blob:<id>` (or the bare id) as it takes
 //!   `upload:<name>`; a method that makes a file puts the file's blob id in each `data[]` item (`id`).
 //!
 //! The store: NS_BLOB_OUT (default ~/.local/share/nextsycl/blobs). The id is the XXH3-128 hash of the file's exact bytes
 //! as 32 lowercase hex digits (the user's decision, 2026-12-07): the same bytes are one blob (a second upload is
-//! answered 200 with the same id and writes nothing), and a client may hash its file itself and HEAD /rpc/blob/<id>
+//! answered new: false with the same id and writes nothing), and a client may hash its file itself and call blob.stat
 //! to skip an upload the store has. It is not a secret (every route needs the token) and not a cryptographic digest.
 //! An uploaded blob is `<id>.bin` and `<id>.json` (type, name, size, created); the sidecar is written last, so a blob
 //! exists once it is whole. A made file is registered where it is (`<id>.json` names its path, nothing is copied), under
-//! the hash of its bytes. Because one id is every caller's copy, a DELETE removes it for all. Nothing expires by
-//! itself: the store follows the output directories' retention (kept until deleted - DELETE /rpc/blob/<id>, or
+//! the hash of its bytes. Because one id is every caller's copy, a delete removes it for all. Nothing expires by
+//! itself: the store follows the output directories' retention (kept until deleted - blob.delete, or
 //! system.files.delete {kind: "blob", name: <id>}).
 
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -343,67 +345,46 @@ pub(crate) fn ingest(store: &Store, ctype_header: Option<&str>, name: Option<&st
     store.put(body, ctype, &name).map_err(|(st, m)| (st, "internal", m))
 }
 
-/// A Range header against a length: no header (or one that is not a byte range: ignored), the span, or unsatisfiable
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Span {
-    Whole,
-    Part(u64, u64),
-    Unsatisfiable,
-}
-
-pub(crate) fn span(head: &[u8], len: u64) -> Span {
-    let Some(v) = http::header(head, "range") else { return Span::Whole };
-    let Some(spec) = v.strip_prefix("bytes=").and_then(|s| s.split(',').next()) else { return Span::Whole };
-    let Some((a, b)) = spec.trim().split_once('-') else { return Span::Whole };
-    let (a, b) = (a.trim(), b.trim());
-    let (start, end) = match (a.parse::<u64>().ok(), b.parse::<u64>().ok()) {
-        (Some(a), Some(b)) if b >= a => (a, b.min(len.saturating_sub(1))),
-        (Some(a), None) if b.is_empty() => (a, len.saturating_sub(1)),
-        // the last n bytes
-        (None, Some(n)) if a.is_empty() && n > 0 => (len.saturating_sub(n), len.saturating_sub(1)),
-        _ => return Span::Whole,
-    };
-    if len == 0 || start >= len { Span::Unsatisfiable } else { Span::Part(start, end) }
-}
-
-/// Sends a blob (or its head) as the request asked: the whole or one byte range, streamed from the file; the status sent
-pub(crate) fn send(w: &mut impl Write, m: &Meta, head: &[u8], only_head: bool) -> u16 {
-    let ascii_name = if !m.name.is_empty() && m.name.is_ascii() && !m.name.contains('"') { format!("X-Blob-Name: {}\r\n", m.name) } else { String::new() };
-    let common = format!("Content-Type: {}\r\nAccept-Ranges: bytes\r\nX-Blob-Id: {}\r\n{ascii_name}Cache-Control: private, no-cache\r\nConnection: close\r\n", m.ctype, m.id);
-    let (st, from, to, extra) = match span(head, m.size) {
-        Span::Whole => (200, 0, m.size.saturating_sub(1), String::new()),
-        Span::Part(a, z) => (206, a, z, format!("Content-Range: bytes {a}-{z}/{}\r\n", m.size)),
-        Span::Unsatisfiable => {
-            let _ = write!(w, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\n{common}\r\n", m.size);
-            return 416;
-        }
-    };
-    let n = if m.size == 0 { 0 } else { to - from + 1 };
-    let _ = write!(w, "HTTP/1.1 {st} {}\r\n{common}{extra}Content-Length: {n}\r\n\r\n", http::reason(st));
-    if only_head || n == 0 {
-        let _ = w.flush();
-        return st;
+/// What a download asks for: from `offset`, `length` bytes (to the end when none). Err: the words (400)
+pub(crate) fn window(size: u64, offset: Option<u64>, length: Option<u64>) -> Result<(u64, u64), String> {
+    let from = offset.unwrap_or(0);
+    if from > size || (from == size && size > 0) {
+        return Err(format!("offset {from} is past the end (the blob is {size} bytes)"));
     }
-    if let Ok(mut f) = std::fs::File::open(&m.path) {
-        if f.seek(SeekFrom::Start(from)).is_ok() {
-            let mut left = n;
-            let mut buf = vec![0u8; 256 << 10];
-            while left > 0 {
-                let want = left.min(buf.len() as u64) as usize;
-                match f.read(&mut buf[..want]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(k) => {
-                        if w.write_all(&buf[..k]).is_err() {
-                            break;
+    if length == Some(0) {
+        return Err("length: at least 1".into());
+    }
+    let left = size - from;
+    Ok((from, length.map_or(left, |n| n.min(left))))
+}
+
+/// Sends a blob's bytes as blob.download asked: `n` bytes from `from`, streamed from the file (the caller checked them with
+/// `window`). The headers say what the file is and which part this is
+pub(crate) fn send(w: &mut impl Write, m: &Meta, from: u64, n: u64) {
+    let ascii_name = if !m.name.is_empty() && m.name.is_ascii() && !m.name.contains('"') && !m.name.contains(['\r', '\n']) { format!("X-Blob-Name: {}\r\n", m.name) } else { String::new() };
+    let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {n}\r\nX-Blob-Id: {}\r\nX-Blob-Size: {}\r\nX-Blob-Offset: {from}\r\n{ascii_name}Cache-Control: private, no-cache\r\nConnection: close\r\n\r\n",
+                   m.ctype, m.id, m.size);
+    if n > 0 {
+        if let Ok(mut f) = std::fs::File::open(&m.path) {
+            if f.seek(SeekFrom::Start(from)).is_ok() {
+                let mut left = n;
+                let mut buf = vec![0u8; 256 << 10];
+                while left > 0 {
+                    let want = left.min(buf.len() as u64) as usize;
+                    match f.read(&mut buf[..want]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => {
+                            if w.write_all(&buf[..k]).is_err() {
+                                break;
+                            }
+                            left -= k as u64;
                         }
-                        left -= k as u64;
                     }
                 }
             }
         }
     }
     let _ = w.flush();
-    st
 }
 
 /// A field's value that is a file sent inline: a data: URL, or text too long to be a voice's name or a reference
@@ -454,7 +435,7 @@ pub(super) fn field_family(field: &str) -> &'static str {
 /// field takes
 pub(super) fn read_for(store: &Store, what: &str, field: &str, id: &str) -> Result<Value, Fail> {
     let Some(m) = store.get(id) else {
-        return Err((404, format!("{what}: no blob {id} here (POST /rpc/blob it, or it was deleted)")));
+        return Err((404, format!("{what}: no blob {id} here (POST /rpc/blob.upload it, or it was deleted)")));
     };
     let want = field_family(field);
     // a 3D method's picture field also takes a picture; a mesh field takes a mesh only
@@ -492,49 +473,65 @@ impl Home {
         add_ids(&self.blobs(), v, &|k| self.out_dir(k))
     }
 
-    /// POST/PUT /rpc/blob, GET/HEAD/DELETE /rpc/blob/<id>: real HTTP statuses, the error bodies the /rpc envelope
-    pub(super) fn blob(self: &Arc<Self>, s: &mut Conn, req: &Request) {
-        let fail = |s: &mut Conn, st: u16, code: &str, m: String, extra: &str| {
-            let body = json!({"ok": false, "error": super::api::rpc_error("blob", st, Some(code), &m)}).to_string();
-            let _ = write!(s, "HTTP/1.1 {st} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}", http::reason(st), body.len());
-            let _ = s.flush();
-        };
-        if !self.authorized(req) {
-            return fail(s, 401, "unauthorized", "Authorization: Bearer <token> (the token is on the page's API tab)".into(), "WWW-Authenticate: Bearer\r\n");
-        }
-        let id = req.path.strip_prefix("/rpc/blob").unwrap_or("").trim_matches('/');
-        let store = self.blobs();
-        match (req.method.as_str(), id) {
-            ("POST" | "PUT", "") => {
-                let ctype = http::header(&req.head, "content-type");
-                let name = http::header(&req.head, "x-blob-name");
-                match ingest(&store, ctype.as_deref(), name.as_deref(), &req.body) {
-                    Ok((m, new)) => {
-                        let mut r = m.to_value();
-                        r["new"] = json!(new);
-                        r["ref"] = json!(format!("blob:{}", m.id));
-                        let body = json!({"ok": true, "result": r}).to_string();
-                        let (st, why) = if new { (201, "Created") } else { (200, "OK") };
-                        let _ = write!(s, "HTTP/1.1 {st} {why}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Blob-Id: {}\r\nLocation: /rpc/blob/{}\r\nConnection: close\r\n\r\n{body}",
-                                       body.len(), m.id, m.id);
-                        let _ = s.flush();
-                    }
-                    Err((st, code, m)) => fail(s, st, code, m, ""),
-                }
+    /// POST /rpc/blob.upload: the raw bytes kept; HTTP 200, X-Blob-Id and the /rpc envelope (an error is the envelope too)
+    pub(super) fn blob_upload(self: &Arc<Self>, s: &mut Conn, req: &Request) -> Result<(), (u16, &'static str, String)> {
+        let ctype = http::header(&req.head, "content-type");
+        let name = http::header(&req.head, "x-blob-name");
+        let (m, new) = ingest(&self.blobs(), ctype.as_deref(), name.as_deref(), &req.body)?;
+        let mut r = m.to_value();
+        r["new"] = json!(new);
+        r["ref"] = json!(format!("blob:{}", m.id));
+        let body = json!({"ok": true, "result": r}).to_string();
+        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Blob-Id: {}\r\nConnection: close\r\n\r\n{body}", body.len(), m.id);
+        let _ = s.flush();
+        Ok(())
+    }
+
+    /// POST /rpc/blob.download {id, offset?, length?}: the bytes (raw; a part with offset and length), or the /rpc envelope
+    pub(super) fn blob_download(self: &Arc<Self>, s: &mut Conn, req: &Request) -> Result<(), (u16, &'static str, String)> {
+        let b: Value = if req.body.is_empty() { json!({}) } else {
+            match serde_json::from_slice(&req.body) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => return Err((400, "invalid_request", "the body must be a JSON object".into())),
             }
-            (_, "") => fail(s, 405, "method_not_allowed", "POST or PUT the file's raw bytes".into(), "Allow: POST, PUT\r\n"),
-            ("GET" | "HEAD", id) => match store.get(id) {
-                Some(m) => {
-                    send(s, &m, &req.head, req.method == "HEAD");
-                }
-                None => fail(s, 404, "not_found", format!("no blob {id}"), ""),
-            },
-            ("DELETE", id) => match store.delete(id) {
-                Ok(true) => http::respond(s, 200, &json!({"ok": true, "result": {"deleted": [id]}})),
-                Ok(false) => fail(s, 404, "not_found", format!("no blob {id}"), ""),
-                Err((st, m)) => fail(s, st, "internal", m, ""),
-            },
-            _ => fail(s, 405, "method_not_allowed", "GET, HEAD or DELETE a blob".into(), "Allow: GET, HEAD, DELETE\r\n"),
+        };
+        let id = b["id"].as_str().filter(|i| valid_id(i)).ok_or((400, "invalid_params", "blob.download needs \"id\": 32 lowercase hex digits".to_string()))?;
+        let num = |k: &str| -> Result<Option<u64>, (u16, &'static str, String)> {
+            match &b[k] {
+                Value::Null => Ok(None),
+                v => v.as_u64().map(Some).ok_or((400, "invalid_params", format!("{k}: a whole number of bytes, 0 or more"))),
+            }
+        };
+        let (offset, length) = (num("offset")?, num("length")?);
+        let m = self.blobs().get(id).ok_or_else(|| (404, "not_found", format!("no blob {id}")))?;
+        let (from, n) = window(m.size, offset, length).map_err(|e| (400, "invalid_params", e))?;
+        send(s, &m, from, n);
+        Ok(())
+    }
+
+    /// blob.stat: whether the store has the blob, and what it is
+    pub(super) fn blob_stat(&self, id: &str) -> Result<Value, Fail> {
+        if !valid_id(id) {
+            return Err((400, "id: 32 lowercase hex digits (the XXH3-128 hash of the bytes)".into()));
+        }
+        Ok(match self.blobs().get(id) {
+            Some(m) => {
+                let mut v = m.to_value();
+                v["exists"] = json!(true);
+                v
+            }
+            None => json!({"id": id, "exists": false, "type": null, "size": null, "name": null, "created": null}),
+        })
+    }
+
+    /// blob.delete: the blob removed (a made file's blob removes the file); 404 when there is none
+    pub(super) fn blob_delete(&self, id: &str) -> Result<Value, Fail> {
+        if !valid_id(id) {
+            return Err((400, "id: 32 lowercase hex digits (the XXH3-128 hash of the bytes)".into()));
+        }
+        match self.blobs().delete(id)? {
+            true => Ok(json!({"deleted": [id]})),
+            false => Err((404, format!("no blob {id}"))),
         }
     }
 
@@ -610,7 +607,7 @@ impl Home {
         let one = |what: String, field: &str, v: &str, tail_ok: bool, takes: &[&str]| -> Result<Option<String>, Fail> {
             let Some((id, rest)) = named_blob(v, tail_ok) else { return Ok(None) };
             let Some(m) = store.get(id) else {
-                return Err((404, format!("{what}: no blob {id} here (POST /rpc/blob it, or it was deleted)")));
+                return Err((404, format!("{what}: no blob {id} here (POST /rpc/blob.upload it, or it was deleted)")));
             };
             if !takes.contains(&family(m.ctype)) {
                 let said = takes.iter().map(|f| match *f { "image" => "a picture", "audio" => "a recording", _ => "a clip" }).collect::<Vec<_>>().join(" or ");
@@ -675,7 +672,7 @@ impl Home {
     }
 
     /// A video answer's finished clips given the blob id of their file, `file_id` beside `file` (the registered clip, where
-    /// it is: GET /rpc/blob/<id> sends it, byte ranges and all); the clips of a listing are left as links (a listing
+    /// it is: POST /rpc/blob.download sends it, by offset and length); the clips of a listing are left as links (a listing
     /// would hash every clip)
     pub(super) fn video_ids(&self, r: &mut Value) {
         let store = self.blobs();
@@ -795,45 +792,39 @@ mod tests {
     }
 
     #[test]
-    fn ranges_are_read_as_http_reads_them() {
-        let h = |r: &str| format!("GET /x HTTP/1.1\r\nRange: {r}\r\n\r\n").into_bytes();
-        assert_eq!(span(b"GET /x HTTP/1.1\r\n\r\n", 100), Span::Whole);
-        assert_eq!(span(&h("bytes=10-19"), 100), Span::Part(10, 19));
-        assert_eq!(span(&h("bytes=90-"), 100), Span::Part(90, 99));
-        assert_eq!(span(&h("bytes=-10"), 100), Span::Part(90, 99));
-        assert_eq!(span(&h("bytes=90-500"), 100), Span::Part(90, 99));
-        assert_eq!(span(&h("bytes=100-"), 100), Span::Unsatisfiable);
-        assert_eq!(span(&h("items=1-2"), 100), Span::Whole);
-        assert_eq!(span(&h("bytes=5-2"), 100), Span::Whole);
+    fn a_window_is_an_offset_and_a_length() {
+        assert_eq!(window(100, None, None), Ok((0, 100)));
+        assert_eq!(window(100, Some(10), Some(10)), Ok((10, 10)));
+        assert_eq!(window(100, Some(90), None), Ok((90, 10)));
+        assert_eq!(window(100, Some(90), Some(500)), Ok((90, 10)));
+        assert!(window(100, Some(100), None).is_err() && window(100, Some(101), Some(1)).is_err());
+        assert!(window(100, Some(0), Some(0)).is_err());
     }
 
-    /// The response a request gets: (status, headers, body)
-    fn get(m: &Meta, range: Option<&str>, head: bool) -> (u16, String, Vec<u8>) {
-        let req = format!("GET /rpc/blob/{} HTTP/1.1\r\n{}\r\n", m.id, range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default());
+    /// What blob.download sends: (headers, body)
+    fn get(m: &Meta, offset: Option<u64>, length: Option<u64>) -> (String, Vec<u8>) {
+        let (from, n) = window(m.size, offset, length).unwrap();
         let mut out = Vec::new();
-        let st = send(&mut out, m, req.as_bytes(), head);
+        send(&mut out, m, from, n);
         let at = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-        (st, String::from_utf8_lossy(&out[..at]).into_owned(), out[at..].to_vec())
+        (String::from_utf8_lossy(&out[..at]).into_owned(), out[at..].to_vec())
     }
 
     #[test]
-    fn a_get_streams_the_bytes_whole_or_by_range_and_a_head_sends_none() {
+    fn a_download_streams_the_bytes_whole_or_by_offset_and_length() {
         let s = store("get");
         let bytes = wav();
         let m = up(&s, Some("audio/wav"), Some("take 1.wav"), &bytes).unwrap();
-        let (st, h, body) = get(&m, None, false);
-        assert_eq!((st, body.as_slice()), (200, bytes.as_slice()));
-        assert!(h.contains("Content-Type: audio/wav") && h.contains(&format!("Content-Length: {}", bytes.len())), "{h}");
-        assert!(h.contains(&format!("X-Blob-Id: {}", m.id)) && h.contains("Accept-Ranges: bytes") && h.contains("X-Blob-Name: take 1.wav"), "{h}");
-        let (st, h, body) = get(&m, Some("bytes=44-99"), false);
-        assert_eq!((st, body.as_slice()), (206, &bytes[44..100]));
-        assert!(h.contains(&format!("Content-Range: bytes 44-99/{}", bytes.len())) && h.contains("Content-Length: 56"), "{h}");
-        let (st, h, body) = get(&m, Some(&format!("bytes={}-", bytes.len())), false);
-        assert_eq!((st, body.len()), (416, 0));
-        assert!(h.contains(&format!("Content-Range: bytes */{}", bytes.len())));
-        let (st, h, body) = get(&m, None, true);
-        assert_eq!((st, body.len()), (200, 0));
-        assert!(h.contains(&format!("Content-Length: {}", bytes.len())));
+        let (h, body) = get(&m, None, None);
+        assert_eq!(body.as_slice(), bytes.as_slice());
+        assert!(h.starts_with("HTTP/1.1 200") && h.contains("Content-Type: audio/wav") && h.contains(&format!("Content-Length: {}", bytes.len())), "{h}");
+        assert!(h.contains(&format!("X-Blob-Id: {}", m.id)) && h.contains(&format!("X-Blob-Size: {}", bytes.len())) && h.contains("X-Blob-Offset: 0") && h.contains("X-Blob-Name: take 1.wav"), "{h}");
+        assert!(!h.contains("Range"), "{h}");
+        let (h, body) = get(&m, Some(44), Some(56));
+        assert_eq!(body.as_slice(), &bytes[44..100]);
+        assert!(h.contains("X-Blob-Offset: 44") && h.contains("Content-Length: 56") && h.contains(&format!("X-Blob-Size: {}", bytes.len())), "{h}");
+        let (_, body) = get(&m, Some(60), None);
+        assert_eq!(body.as_slice(), &bytes[60..]);
         let _ = std::fs::remove_dir_all(&s.dir);
     }
 
