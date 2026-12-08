@@ -228,7 +228,7 @@ impl Home {
         }
         // the internal file form (crate::media) is the front door's own: a caller names files by blob id
         if crate::media::body_smuggles(&req.body) {
-            return fail_as(&mut s, 400, Some("invalid_request"), "nsfile: is the servers' own form; send the file's blob id (POST /rpc/blob.upload) or its bytes as base64".into());
+            return fail_as(&mut s, 400, Some("invalid_request"), "nsfile: is the servers' own form; send the file's blob id (POST /rpc/blob.upload)".into());
         }
         // maintenance: what would start work refused with the notice (maint.rs)
         if self.maintenance_refused(&mut s, &req) {
