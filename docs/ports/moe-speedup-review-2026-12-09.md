@@ -39,3 +39,53 @@ Qwen4-35B-A3B has its own section at the end of docs/ports/qwen4-35b-a3b.md.
 - **inkling2:** backoff, router fused into gate|up, line splits, depth-mix fusion, a smaller drafter.
 - **museglimmer:** smaller drafters, placing the drafter on two cards.
 - **ricursive:** a Q8_0 silo product, K other than 3, the Q6_K silo as default (not exact).
+
+## Plans for items 2, 5 and 7 (2026-12-09, read-only; nothing built)
+
+### 2. mistrallarge4: drive efficiency and overlap. Target tg ~1.3-1.4 -> ~1.5-1.6
+Corrections from reading the code:
+- ~83 file experts a token over 71 layers is only ~1.2 misses a layer, so the "waves of 8" (WAVE, engine.rs:65) almost never split a layer.
+- The cost is serial: router readback, then a 5-10 ms read, then GPU work.
+- Queue depth per layer is small: NS_ML4_SPLITREAD=4 parts x 3 matrices, on 32 pool threads (store.rs ~204/240).
+- O_DIRECT reads go through a bounce buffer plus a memcpy (store.rs ~83-125).
+- The read-ahead guess uses this layer's residual before the layer's output exists, which explains the 62% hit rate.
+
+Steps, cheapest first (all exact; only the read schedule changes):
+- **A0:** fio on /var/mnt/4TBSSD at the engine's read sizes and depths, plus per-layer achieved GB/s in the read-ahead stats line. Below ~60% of fio's ceiling, do A1-A3; at 85% or more, go to B.
+- **A1:** a deeper queue: SPLITREAD 8/16 and NS_ML4_READERS.
+- **A2:** 4 KiB / erase-size piece alignment.
+- **A5:** re-check NS_ML4_DIRECT=0 (one run).
+- **B1:** confidence-gated read-ahead at K=1-2: NS_ML4_AHEAD_CONF / _MARGIN, only experts not in VRAM or pinned, a per-layer byte cap, and auto-off below 75% hits.
+- **A3:** read straight into pinned slots, with no bounce copy (NS_ML4_DIRECT_ZC).
+- **B2:** a better guess, made after attention or taken from the previous token (NS_ML4_AHEAD_SRC).
+- **A6:** NS_ML4_WAVE, only if layers with more than 8 misses are common.
+- **A4:** io_uring, only if fio shows more than 15%.
+
+Tests: greedy-id md5 matches on the doc's prompts (prose 7bc0b09f), 3 runs each, against K=0 at 1.44 tg.
+
+### 5. glm5next: KDA fusion and expert tail. Target tg 19.2 -> ~21 (+8-10%) without MTP
+Corrections:
+- The 165 GB/s expert figure is mostly the card mix: B65 halves at 144 and B70 at 273 average to ~188. The real expert headroom is ~2-3 ms, not 7.
+- f_b/g_b at 56 GB/s is launch latency on tiny matrices.
+- Any new IQ4_NL kernel must keep the shared kernel's q8_1 activations and lane order. Float activations change perplexity, so no.
+
+Steps:
+- **0:** a per-card NS_PROFILE by label, plus ROUTER_WAIT_NS / ROUTE_HOST_NS.
+- **1:** a fused silo IQ4_NL f_b+g_b with one quantize (NS_KDA_FB_FUSE): ~0.5-0.7 ms.
+- **2:** one silo launch for the six KDA input matrices from a descriptor table (NS_KDA_MULTI), with the same lane order: ~2-2.5 ms.
+- **3:** fuse the q8 quantize tail into gate|up (NS_GLM_MOE_FUSEQ), plus a down-kernel tiling sweep (NS_GLM_MOE_KU / RPG3) with a cold microbenchmark: 1-2 ms.
+- **4:** router on the card. Probably drop: the host still needs the ids for swaps, so the sync stays. Build only if step 0 shows at least 1.5 ms of router wait.
+- **5:** ping-pong KDA state banks instead of the 136 MB rollback copy: ~0.2-0.3 ms.
+
+Each kernel is first proved bitwise against the current one in the kernels harness. Then greedy ids with MTP on and off, and spec-check.
+
+### 7. deepseek41: launch overhead. Target tg 13.8 -> ~14.3 (+3-5%), lower than the review's ~10%
+About 32 launches a layer per card at ~8.6 us a gap. Only the attention half is decision-free; the expert half (~55% of the launches) stays eager, behind the router readback.
+
+Steps:
+- **1, gate for the rest:** count launches by part and measure device time against wall time (NS_PROFILE=gpu, unitrace or a counter in the ops.rs launch wrapper). Go on only if the graph-coverable gap is at least 2 ms a token.
+- **4:** GPU argmax for plain greedy, first index on ties (NS_DS41_GPU_ARGMAX): ~0.2-0.4 ms.
+- **3:** silo fusions, each taken only if it owns at least 20 launches a token per card (NS_DS41_FUSE2): ~0.7 ms. Candidates: the o_a quantize into attend_dec, the compress rope+quant+rows triplet, swiglu into the down quantize, hc_post with the next hc_pre_in.
+- **2:** graphs per layer for hc -> attention -> hc -> router, guess and shared expert (NS_DS41_GRAPHS). Copy qwen4's GraphH / GPass / replay with GRAPHS_KEPT, plus `_pos` kernels that read the position from device memory. Key on (session, card, layer, compress phase, pool bucket). Cap the cache, free it on session change, and run eager on any failure. Leave candidate-selection layers eager unless the padded top-k is proven exact. Measure record time.
+
+Tests: greedy-id parity including 128K and window wrap, MTP/DSpark off, and steady ms/token after a 3-window warm-up.
