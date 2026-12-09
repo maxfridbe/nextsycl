@@ -3,6 +3,12 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## Decode speed-ups for the ported MoE/LLM engines (user asked 2026-12-09) - reviewed, not started
+
+docs/ports/moe-speedup-review-2026-12-09.md ranks 12 changes from a read-only review of 13 engines against nextcuda's playbook.
+The top three are: nemotronh's expert decode kernel at ~150 GB/s; mistrallarge4's drive overlap and gated read-ahead; and weights-once
+multi-row expert kernels (inkling2's moe_union as the template) for minimaxm3 / qwen4 / deepseek4 / nemotronh, then more drafts with PIPESTOP.
+
 ## Review the 12 leftover worktrees with work not on main (user asked 2026-12-08) - not started
 
 On 2026-12-08 the cleanup removed every worktree under .claude/worktrees whose commits were all on main, 94 of them. These 12
