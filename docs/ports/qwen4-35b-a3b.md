@@ -908,3 +908,32 @@ pp unchanged (~2,900 at 8K, 2,690-2,700 at 32K). Every greedy output with MTP on
 and 3 drafts, old at 1). At one draft old and new are a wash; two drafts win on code (+17%) and lose at 32K (-5%). The card
 takes the new shard and `NS_Q4_MTP_DRAFTS=2` (the user's choice, 2026-12-08). Not measured: the old weights at 2 or 3 drafts,
 the B65.
+
+## Review against nextcuda's MoE decode playbook (2026-12-09)
+
+The playbook is in docs/ports/moe-decode-playbook-nextcuda.md. This is a read-only review of engine.rs and the silo; nothing was built.
+
+**Already done:**
+- per-part profiling and MTP draft/verify splits;
+- chained MTP with draft and verify graphs;
+- argmax on the card, returning its probability;
+- the 64K shortlist draft head with a fallback (Q6_K);
+- 8-row weight reads for dense matvecs and fused paths;
+- flash-decode split (parts of 64);
+- graph replay with positions read on the card;
+- radix top-k.
+
+**N/A:** expert-cache upkeep (fully resident); an un-interleave kernel (outputs are per matrix).
+
+**Not worth it here:**
+- DPAS for decode matvecs: weight-bound, and it breaks MTP bit-exactness. Revisit only if verify widths reach 8 or more (DFlash).
+- A second queue for the shared expert: other engines measured that the card runs two queues in turns.
+
+**Next, ranked:**
+1. Count how many routed experts a verify pass's rows share. Then build a sort-by-expert kernel for moe.cpp that reads each weight block once for every column that picked it, keeping each column's lane order so results stay bit-exact. Today it runs one work-group per (row, expert), so 2-row and 8-row passes cost 1.25x and 2.6x a one-row pass. This is why 3 drafts lose and why DFlash does not pay.
+2. Default-on PIPESTOP: stop drafting when q < 0.88 or prod(0.25 + 0.75 q) < 0.70 (NS_Q4_MTP_GATE exists, fixed threshold, default off), plus adaptive depth 1-3 per session.
+3. Time a pass by part at t = 1, 2, 4, 8 before doing 1. This doc blames experts for the whole increase but has no by-part table.
+4. Ring rollback: mtp_rollback copies 2 MB x 30 layers and syncs on each reject (~30-45% of steps). Move an index into a ring of states instead.
+5. Log at load which fast path each layer takes (mmvq_experts falls back silently). Copy-first drafts for code and quoting.
+
+Unknown: expert overlap between consecutive rows; whether the graph cache is bounded; the ~1 ms host round trip between draft and verify.
