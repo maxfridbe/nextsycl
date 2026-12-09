@@ -3,6 +3,20 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## Review the 12 leftover worktrees with work not on main (user asked 2026-12-08) - not started
+
+On 2026-12-08 the cleanup removed every worktree under .claude/worktrees whose commits were all on main, 94 of them. These 12
+are left, about 38 GB. For each one, decide whether to merge, port the useful part or drop it; then remove the worktree and its branch.
+- `h3image-deblock` (10 commits, 2026-11-11): deblock with nextcuda's names (deblock boolean or 0..1, deblock_strength).
+- `nsport` / agent-a812c260f2b66372f (6 commits + uncommitted changes, 2026-10-20): Ming-Image-0.1-Design on SYCL
+  (image/mingimage, from nextcuda 5e710bc).
+- `video-control` (5 commits + uncommitted changes, 2026-11-11): a control clip named without .mp4; control_video docs.
+- `deepseek41-lanes` / promethevs-review (4 commits, 2026-11-03): the review's four levels a block and five lanes.
+- 8 unnamed agent branches (1-2 commits each): agent-aaf0b95e0fbb9cdd5, agent-a6710f7a3d93bd3be (2026-10-16),
+  agent-a06a988c0ab197f8d, agent-a200c476f7ac49f3c, agent-a8e1f5091b438e52b (2026-12-02), agent-af59038262d8a0bcf,
+  agent-a3640ee30f99d357c, agent-ae2172b98666378b4 (2026-12-04). For each: `git cherry main <branch>`, then read its commits.
+Also the separate checkout ../nextsycl-mpeg (branch mpeg-diffusion).
+
 ## Binary transfers by id: one binary endpoint for downloads and uploads (user asked 2026-12-07) - built on a worktree branch, not merged or deployed
 Spec: docs/api/blob.md (code glue/serve/src/home/blob.rs). Done: four POST-only methods (user, 2026-12-07: "no http methods
 on binary. name it rpc post only"): `POST /rpc/blob.upload` (raw bytes, Content-Type or sniffed, X-Blob-Name; HTTP 200 +
