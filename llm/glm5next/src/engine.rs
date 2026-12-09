@@ -1313,6 +1313,48 @@ impl Part {
         roles.iter().map(|r| self.mm(l, *r, x, t)).collect()
     }
 
+    /// A KDA layer's six input products on x [t, cols] (q, k, v, f_a, g_a, beta): at decode widths with NS_KDA_MULTI=1
+    /// and the matrices the silo's table launch takes (IQ3_S through its float-activation product, Q4_K through the
+    /// shared q8_1 one), one launch of them all (and one quantization of x for the Q4_K one) - the same values as
+    /// `mm_many`'s, which every other case takes.
+    fn kda_inproj(&self, l: u64, x: &DevBuf, t: usize) -> Result<Vec<DevBuf>> {
+        const ROLES: [Role; 6] = [Role::KdaQ, Role::KdaK, Role::KdaV, Role::KdaFA, Role::KdaGA, Role::KdaBeta];
+        if self.ops.kda_multi() && t <= MMVQ_COLS {
+            let ws: Vec<&Mat> = ROLES.iter().map(|r| self.mat(l, *r)).collect::<Result<_>>()?;
+            let cols = ws[0].cols;
+            let mats: Vec<(u32, usize)> = ws.iter().map(|w| (w.ty.code(), w.rows)).collect();
+            // IQ3_S as the silo's float-activation product (NS_SILO_MMV=0 leaves it to the shared mmvq: mm_many)
+            let ok = ws.iter().all(|w| !w.f32 && w.cols == cols && (w.ty.code() != 21 || self.ops.silo_mmv(21)))
+                && cols <= MAX_COLS && self.ops.kda_inproj_ok(&mats, cols, t);
+            if ok {
+                let q4 = ws.iter().any(|w| w.ty.code() == 12);
+                if q4 {
+                    self.ops.quantize_q8_1((x, 0), &self.q8, cols, t)?;
+                }
+                let ys: Vec<DevBuf> = ws.iter().map(|w| self.arena.f32(t * w.rows)).collect::<Result<_>>()?;
+                let table: Vec<(u32, &DevBuf, &DevBuf, usize)> = ws.iter().zip(&ys).map(|(w, y)| (w.ty.code(), &w.buf, y, w.rows)).collect();
+                self.ops.kda_inproj(&table, x, q4.then_some(&self.q8), cols, t)?;
+                return Ok(ys);
+            }
+        }
+        self.mm_many(l, &ROLES, x, t)
+    }
+
+    /// A KDA layer's f_b (on fa) and g_b (on ga) in one launch (NS_KDA_FB_FUSE=1; IQ4_NL at decode widths, the silo's
+    /// kernel quantizing both inputs itself): Some((gate, g2)), the same values as the two `mm` calls', else None
+    fn kda_fbgb(&self, l: u64, fa: &DevBuf, ga: &DevBuf, t: usize) -> Result<Option<(DevBuf, DevBuf)>> {
+        if !self.ops.kda_fb_fuse() || t > MMVQ_COLS {
+            return Ok(None);
+        }
+        let (fb, gb) = (self.mat(l, Role::KdaFB)?, self.mat(l, Role::KdaGB)?);
+        if fb.f32 || gb.f32 || fb.ty != gb.ty || fb.cols != gb.cols || fb.rows != gb.rows || !self.ops.kda_fbgb_ok(fb.ty.code(), fb.cols, fb.rows, t) {
+            return Ok(None);
+        }
+        let (gate, g2) = (self.arena.f32(t * fb.rows)?, self.arena.f32(t * gb.rows)?);
+        self.ops.kda_fbgb(&fb.buf, &gb.buf, fa, ga, &gate, &g2, fb.cols, fb.rows, t)?;
+        Ok(Some((gate, g2)))
+    }
+
     /// One part of a resident expert (its VRAM chunk `buf`, slot offset `at`) on x rows [n, cols] from float
     /// `x.1` into y rows [n, rows] from float `y.1`. `quantize`: x into Q8_1 first (false: the previous call's
     /// quantization of the same rows serves - gate and up share it).
@@ -2149,7 +2191,7 @@ impl<'g> Glm<'g> {
                     let snap = snap.as_ref().filter(|_| snapping);
                     // every product of the layer's input at once (one quantization of it)
                     let k0 = self.mark(p);
-                    let mut pj = p.mm_many(l, &[Role::KdaQ, Role::KdaK, Role::KdaV, Role::KdaFA, Role::KdaGA, Role::KdaBeta], normed, t)?.into_iter();
+                    let mut pj = p.kda_inproj(l, normed, t)?.into_iter();
                     let k1 = self.lap(p, "KDA: input projections", k0);
                     let (pq, pk, pv, fa, ga, beta) = (pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap());
                     let conv = |pr: &DevBuf, w: Role, state: &DevBuf, sn: Option<&DevBuf>| -> Result<DevBuf> {
@@ -2165,7 +2207,11 @@ impl<'g> Glm<'g> {
                     tap(&format!("kda_v_conv-{l}"), &v)?;
                     o.l2_norm(&q, t * kh, kd, 1e-6)?;
                     o.l2_norm(&k, t * kh, kd, 1e-6)?;
-                    let gate = p.mm(l, Role::KdaFB, &fa, t)?;
+                    let fbgb = p.kda_fbgb(l, &fa, &ga, t)?;
+                    let (gate, g2pre) = match fbgb {
+                        Some((a, b)) => (a, Some(b)),
+                        None => (p.mm(l, Role::KdaFB, &fa, t)?, None),
+                    };
                     o.kda_gate(&gate, p.vec(l, Role::KdaDtBias)?, p.vec(l, Role::KdaA)?, t, kh, kd, g.kda_gate_low as f32)?;
                     tap(&format!("kda_g1-{l}"), &gate)?;
                     o.exp(&gate, t * kh * kd)?; // the scan takes the decay factors themselves
@@ -2176,7 +2222,10 @@ impl<'g> Glm<'g> {
                     o.kda_scan(&q, &k, &v, &gate, &beta, kstate, &scan, t, kh, kd, snap.map(|s| &s.0))?;
                     let k3 = self.lap(p, "KDA: scan", k2);
                     tap(&format!("kda_scan_out-{l}"), &scan)?;
-                    let g2 = p.mm(l, Role::KdaGB, &ga, t)?;
+                    let g2 = match g2pre {
+                    Some(b) => b,
+                    None => p.mm(l, Role::KdaGB, &ga, t)?,
+                };
                     tap(&format!("kda_g2-{l}"), &g2)?;
                     let y = p.arena.f32(t * kw)?;
                     o.kda_out(&scan, &g2, p.vec(l, Role::KdaONorm)?, &y, t, kh, kd, eps)?;
@@ -2491,7 +2540,7 @@ impl<'g> Glm<'g> {
                     }
                     return self.mla_batch(p, l, normed, &per, &mut *tap);
                 }
-                let mut pj = p.mm_many(l, &[Role::KdaQ, Role::KdaK, Role::KdaV, Role::KdaFA, Role::KdaGA, Role::KdaBeta], normed, t)?.into_iter();
+                let mut pj = p.kda_inproj(l, normed, t)?.into_iter();
                 let (pq, pk, pv, fa, ga, beta) = (pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap());
                 let (q, k, v) = (p.arena.f32(t * kw)?, p.arena.f32(t * kw)?, p.arena.f32(t * kw)?);
                 // the short convolutions: each session's row against its own last inputs
@@ -2503,7 +2552,11 @@ impl<'g> Glm<'g> {
                 }
                 o.l2_norm(&q, t * kh, kd, 1e-6)?;
                 o.l2_norm(&k, t * kh, kd, 1e-6)?;
-                let gate = p.mm(l, Role::KdaFB, &fa, t)?;
+                let fbgb = p.kda_fbgb(l, &fa, &ga, t)?;
+                    let (gate, g2pre) = match fbgb {
+                        Some((a, b)) => (a, Some(b)),
+                        None => (p.mm(l, Role::KdaFB, &fa, t)?, None),
+                    };
                 o.kda_gate(&gate, p.vec(l, Role::KdaDtBias)?, p.vec(l, Role::KdaA)?, t, kh, kd, g.kda_gate_low as f32)?;
                 o.exp(&gate, t * kh * kd)?;
                 o.sigmoid(&beta, t * kh)?;
@@ -2514,7 +2567,10 @@ impl<'g> Glm<'g> {
                     o.kda_scan(&row(&q, b, kw)?, &row(&k, b, kw)?, &row(&v, b, kw)?, &row(&gate, b, kw)?, &row(&beta, b, kh)?, kstate,
                                &row(&scan, b, kw)?, 1, kh, kd, None)?;
                 }
-                let g2 = p.mm(l, Role::KdaGB, &ga, t)?;
+                let g2 = match g2pre {
+                    Some(b) => b,
+                    None => p.mm(l, Role::KdaGB, &ga, t)?,
+                };
                 let y = p.arena.f32(t * kw)?;
                 o.kda_out(&scan, &g2, p.vec(l, Role::KdaONorm)?, &y, t, kh, kd, eps)?;
                 p.mm(l, Role::KdaOut, &y, t)
@@ -3129,23 +3185,23 @@ impl<'g> Glm<'g> {
                         // (NS_SPLIT_COPY=0: both once all is in)
                         Some((gu, all)) if split_copy() => {
                             o.await_ticket(gu)?;
-                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 1)?;
+                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 1, t <= MMVQ_COLS)?;
                             o.await_ticket(all)?;
-                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 2)?;
+                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 2, t <= MMVQ_COLS)?;
                         }
                         Some((_, all)) => {
                             o.await_ticket(all)?;
-                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 0)?;
+                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 0, t <= MMVQ_COLS)?;
                         }
                         // profiling: the two halves timed apart (the same launches as phase 0)
                         None if self.prof.is_some() => {
                             let h0 = self.mark(p);
-                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 1)?;
+                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 1, t <= MMVQ_COLS)?;
                             let h1 = self.lap(p, "routed experts: gate | up", h0);
-                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 2)?;
+                            o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 2, t <= MMVQ_COLS)?;
                             self.lap(p, "routed experts: down", h1);
                         }
-                        None => o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 0)?,
+                        None => o.moe_grouped(parts.gate.2.code(), parts.down.2.code(), d, f, &tb, groups, n, &xq, &scratch, &dn, lim, lanes, 0, t <= MMVQ_COLS)?,
                     }
                 }
                 let r2 = self.lap(p, "routed experts: grouped kernels", r1);

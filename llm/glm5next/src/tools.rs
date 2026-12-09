@@ -194,6 +194,206 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
             println!("{:<34} {:<8} {:>12} {:>10} {:>10.2e} {:>8.0} GB/s hot, {scold:.0} cold  (silo; 1 col = 4 col row 0: {same})", "", "", "", "", rel, srate);
         }
     }
+    fusion_proofs(&f, &m, &g, &o, &mut rng)
+}
+
+fn bits_equal(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// The silo's launch fusions (kda.cpp) against the launches they replace, bit for bit, on the file's real matrices
+/// (a KDA layer's, an MoE layer's expert) at 1..8 columns; and their time hot (what a token's launches cost apart or fused)
+fn fusion_proofs(f: &Gguf, m: &Model, g: &std::sync::Arc<nextsycl_core::Gpu>, o: &crate::ops::Ops, rng: &mut Rng) -> Result<(), String> {
+    use nextsycl_core::DevBuf;
+    let e = |x: nextsycl_core::Error| x.0;
+    let load = |l: u64, r: Role| -> Result<Option<(nextsycl_gguf::GType, usize, usize, DevBuf, usize)>, String> {
+        let Some(t) = m.tensor(l, r) else { return Ok(None) };
+        let (rows, cols) = (t.shape[t.shape.len() - 2] as usize, t.shape[t.shape.len() - 1] as usize);
+        let bytes = t.ty.bytes((rows * cols) as u64).unwrap_or(0) as usize;
+        let mut b = vec![0u8; bytes];
+        f.read_into(t, 0, &mut b).map_err(|x| x.0)?;
+        let d = DevBuf::new(g, bytes).map_err(e)?;
+        d.write(0, &b).map_err(e)?;
+        Ok(Some((t.ty, rows, cols, d, bytes)))
+    };
+    let timeit = |n: usize, mut run: Box<dyn FnMut() -> Result<(), String> + '_>| -> Result<f64, String> {
+        g.sync().map_err(e)?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            run()?;
+        }
+        g.sync().map_err(e)?;
+        Ok(t0.elapsed().as_secs_f64() / n as f64 * 1e6)
+    };
+    let rand = |rng: &mut Rng, n: usize| -> Vec<f32> { (0..n).map(|_| (rng.next_f32() * 2.0 - 1.0) * 3.0).collect() };
+    let Some(kl) = (0..m.g.n_layer).find(|l| !m.g.is_mla(*l)) else { return Ok(()) };
+    println!("fusion proofs (silo kda.cpp), KDA layer {kl}:");
+    // ---- f_b + g_b
+    if let (Some(fb), Some(gb)) = (load(kl, Role::KdaFB)?, load(kl, Role::KdaGB)?) {
+        let (ty, rows, cols) = (fb.0.code(), fb.1, fb.2);
+        if o.kda_fbgb_ok(ty, cols, rows, 1) && gb.0 == fb.0 {
+            let mut ok = true;
+            for nc in 1..=8usize {
+                let (xf, xg) = (DevBuf::from_f32(g, &rand(rng, nc * cols)).map_err(e)?, DevBuf::from_f32(g, &rand(rng, nc * cols)).map_err(e)?);
+                let q = DevBuf::new(g, o.q8_1_bytes(cols, nc)).map_err(e)?;
+                let (rf, rg) = (DevBuf::f32(g, nc * rows).map_err(e)?, DevBuf::f32(g, nc * rows).map_err(e)?);
+                o.quantize_q8_1((&xf, 0), &q, cols, nc).map_err(e)?;
+                o.mmvq(ty, (&fb.3, 0), fb.4, &q, (&rf, 0), cols, rows, nc).map_err(e)?;
+                o.quantize_q8_1((&xg, 0), &q, cols, nc).map_err(e)?;
+                o.mmvq(ty, (&gb.3, 0), gb.4, &q, (&rg, 0), cols, rows, nc).map_err(e)?;
+                let (yf, yg) = (DevBuf::f32(g, nc * rows).map_err(e)?, DevBuf::f32(g, nc * rows).map_err(e)?);
+                o.kda_fbgb(&fb.3, &gb.3, &xf, &xg, &yf, &yg, cols, rows, nc).map_err(e)?;
+                let same = bits_equal(&yf.to_f32().map_err(e)?, &rf.to_f32().map_err(e)?) && bits_equal(&yg.to_f32().map_err(e)?, &rg.to_f32().map_err(e)?);
+                ok &= same;
+                if !same {
+                    println!("  f_b + g_b {rows}x{cols}, {nc} columns: DIFFERENT");
+                }
+            }
+            let (xf, xg) = (DevBuf::from_f32(g, &rand(rng, cols)).map_err(e)?, DevBuf::from_f32(g, &rand(rng, cols)).map_err(e)?);
+            let q = DevBuf::new(g, o.q8_1_bytes(cols, 1)).map_err(e)?;
+            let (yf, yg) = (DevBuf::f32(g, rows).map_err(e)?, DevBuf::f32(g, rows).map_err(e)?);
+            let sep = timeit(200, Box::new(|| {
+                o.quantize_q8_1((&xf, 0), &q, cols, 1).map_err(e)?;
+                o.mmvq(ty, (&fb.3, 0), fb.4, &q, (&yf, 0), cols, rows, 1).map_err(e)?;
+                o.quantize_q8_1((&xg, 0), &q, cols, 1).map_err(e)?;
+                o.mmvq(ty, (&gb.3, 0), gb.4, &q, (&yg, 0), cols, rows, 1).map_err(e)
+            }))?;
+            let fused = timeit(200, Box::new(|| o.kda_fbgb(&fb.3, &gb.3, &xf, &xg, &yf, &yg, cols, rows, 1).map_err(e)))?;
+            println!("  f_b + g_b {rows}x{cols} IQ4_NL, 1..8 columns: {}   hot, 1 column: {sep:.1} us apart (4 launches), {fused:.1} us fused (1)", if ok { "bit-identical" } else { "DIFFERENT" });
+        } else {
+            println!("  f_b + g_b: not supported on this file's shape / type");
+        }
+    }
+    // ---- the six input products
+    let roles = [Role::KdaQ, Role::KdaK, Role::KdaV, Role::KdaFA, Role::KdaGA, Role::KdaBeta];
+    let ws: Vec<_> = roles.iter().map(|r| load(kl, *r)).collect::<Result<Vec<_>, String>>()?;
+    if ws.iter().all(|w| w.is_some()) {
+        let ws: Vec<_> = ws.into_iter().map(|w| w.unwrap()).collect();
+        let cols = ws[0].2;
+        let types: Vec<(u32, usize)> = ws.iter().map(|w| (w.0.code(), w.1)).collect();
+        if o.kda_inproj_ok(&types, cols, 1) && ws.iter().all(|w| w.2 == cols) {
+            let q4 = ws.iter().any(|w| w.0.code() == 12);
+            let mut ok = true;
+            // the separate path as the engine runs it (matmul: the silo's float product for IQ3_S, quantize + mmvq else)
+            let separate = |x: &DevBuf, nc: usize, q: &DevBuf, ys: &[DevBuf]| -> Result<(), String> {
+                for (w, y) in ws.iter().zip(ys) {
+                    if w.0.code() == 21 && o.silo_mmv(21) {
+                        o.mmv_silo(21, (&w.3, 0), w.4, (x, 0), (y, 0), cols, w.1, nc).map_err(e)?;
+                    } else {
+                        o.quantize_q8_1((x, 0), q, cols, nc).map_err(e)?;
+                        o.mmvq(w.0.code(), (&w.3, 0), w.4, q, (y, 0), cols, w.1, nc).map_err(e)?;
+                    }
+                }
+                Ok(())
+            };
+            for nc in 1..=8usize {
+                let x = DevBuf::from_f32(g, &rand(rng, nc * cols)).map_err(e)?;
+                let q = DevBuf::new(g, o.q8_1_bytes(cols, nc)).map_err(e)?;
+                let refs: Vec<DevBuf> = ws.iter().map(|w| DevBuf::f32(g, nc * w.1)).collect::<Result<_, _>>().map_err(e)?;
+                separate(&x, nc, &q, &refs)?;
+                let ys: Vec<DevBuf> = ws.iter().map(|w| DevBuf::f32(g, nc * w.1)).collect::<Result<_, _>>().map_err(e)?;
+                if q4 {
+                    o.quantize_q8_1((&x, 0), &q, cols, nc).map_err(e)?;
+                }
+                let table: Vec<(u32, &DevBuf, &DevBuf, usize)> = ws.iter().zip(&ys).map(|(w, y)| (w.0.code(), &w.3, y, w.1)).collect();
+                o.kda_inproj(&table, &x, q4.then_some(&q), cols, nc).map_err(e)?;
+                for (i, (a, b)) in ys.iter().zip(&refs).enumerate() {
+                    if !bits_equal(&a.to_f32().map_err(e)?, &b.to_f32().map_err(e)?) {
+                        ok = false;
+                        println!("  input product {} ({} {}x{}), {nc} columns: DIFFERENT", i, ws[i].0.name(), ws[i].1, cols);
+                    }
+                }
+            }
+            let x = DevBuf::from_f32(g, &rand(rng, cols)).map_err(e)?;
+            let q = DevBuf::new(g, o.q8_1_bytes(cols, 1)).map_err(e)?;
+            let ys: Vec<DevBuf> = ws.iter().map(|w| DevBuf::f32(g, w.1)).collect::<Result<_, _>>().map_err(e)?;
+            let sep = timeit(100, Box::new(|| separate(&x, 1, &q, &ys)))?;
+            let table: Vec<(u32, &DevBuf, &DevBuf, usize)> = ws.iter().zip(&ys).map(|(w, y)| (w.0.code(), &w.3, y, w.1)).collect();
+            let fused = timeit(100, Box::new(|| {
+                if q4 {
+                    o.quantize_q8_1((&x, 0), &q, cols, 1).map_err(e)?;
+                }
+                o.kda_inproj(&table, &x, q4.then_some(&q), cols, 1).map_err(e)
+            }))?;
+            let names: Vec<String> = ws.iter().map(|w| format!("{} {}", w.0.name(), w.1)).collect();
+            println!("  six input products ({}): {}   hot, 1 column: {sep:.1} us apart, {fused:.1} us fused", names.join(", "), if ok { "bit-identical" } else { "DIFFERENT" });
+        } else {
+            println!("  six input products: not supported on this file's types");
+        }
+    }
+    // ---- routed experts: gate | up + SwiGLU + q8_1
+    let Some(el) = (m.g.n_dense..m.g.n_layer).next() else { return Ok(()) };
+    if let (Some(gt), Some(up), Some(dn)) = (load(el, Role::ExpGate)?, load(el, Role::ExpUp)?, load(el, Role::ExpDown)?) {
+        let (n_ff, n_embd) = (gt.1, gt.2);
+        let (gu, dty) = (gt.0.code(), dn.0.code());
+        if gt.0 == up.0 && o.moe_guq_ok(gu, n_embd, n_ff) && o.moe_grouped_supported(gu, dty, n_embd, n_ff) {
+            // one expert's blob [gate | up | down] shared by every group of the table
+            let mut blob = vec![0u8; gt.4 + up.4 + dn.4];
+            let bufs = [(&gt.3, gt.4), (&up.3, up.4), (&dn.3, dn.4)];
+            let mut at = 0;
+            let mut host = vec![0u8; 0];
+            for (b, n) in bufs {
+                host.resize(n, 0);
+                b.read(0, &mut host).map_err(e)?;
+                blob[at..at + n].copy_from_slice(&host);
+                at += n;
+            }
+            let bd = DevBuf::new(g, blob.len()).map_err(e)?;
+            bd.write(0, &blob).map_err(e)?;
+            let mut ok = true;
+            // groups of 1, 2, 3 and 8 entries (a decode pass of up to 8 tokens), tokens 0..8
+            let counts = [1usize, 2, 3, 8];
+            let entries: usize = counts.iter().sum();
+            let groups = counts.len();
+            let mut tb: Vec<u8> = Vec::new();
+            for _ in 0..groups {
+                tb.extend((bd.ptr() as u64).to_le_bytes());
+            }
+            let mut start = 0i32;
+            tb.extend(start.to_le_bytes());
+            for c in counts {
+                start += c as i32;
+                tb.extend(start.to_le_bytes());
+            }
+            tb.extend((groups as i32).to_le_bytes());
+            for i in 0..entries as i32 {
+                tb.extend(i.to_le_bytes());
+            }
+            for i in 0..entries {
+                tb.extend(((i * 3) as i32 % 8).to_le_bytes());
+            }
+            let table = DevBuf::new(g, tb.len()).map_err(e)?;
+            table.write(0, &tb).map_err(e)?;
+            let x = DevBuf::from_f32(g, &rand(rng, 8 * n_embd)).map_err(e)?;
+            let xq = DevBuf::new(g, o.q8_1_bytes(n_embd, 8)).map_err(e)?;
+            o.quantize_q8_1((&x, 0), &xq, n_embd, 8).map_err(e)?;
+            let sb = o.moe_scratch_bytes(entries, n_ff);
+            let (s_ref, s_new) = (DevBuf::new(g, sb).map_err(e)?, DevBuf::new(g, sb).map_err(e)?);
+            let out = DevBuf::f32(g, entries * n_embd).map_err(e)?;
+            let al = |b: usize| (b + 255) & !255;
+            for limit in [0.0f32, 10.0] {
+                o.moe_grouped(gu, dty, n_embd, n_ff, &table, groups, entries, &xq, &s_ref, &out, limit, 4, 1, false).map_err(e)?;
+                o.moe_guq(gu, n_embd, n_ff, &table, groups, entries, &xq, &s_new, limit).map_err(e)?;
+                let (mut a, mut b) = (vec![0u8; sb], vec![0u8; sb]);
+                s_ref.read(0, &mut a).map_err(e)?;
+                s_new.read(0, &mut b).map_err(e)?;
+                let f1 = al(entries * n_ff * 4);
+                let hq = o.q8_1_bytes(n_ff, entries);
+                let hf = entries * n_ff * 4;
+                let same = a[2 * f1..2 * f1 + hf] == b[2 * f1..2 * f1 + hf] && a[3 * f1..3 * f1 + hq] == b[3 * f1..3 * f1 + hq];
+                ok &= same;
+                if !same {
+                    println!("  experts gate | up + SwiGLU + q8_1, limit {limit}: DIFFERENT");
+                }
+            }
+            let t_sep = timeit(100, Box::new(|| o.moe_grouped(gu, dty, n_embd, n_ff, &table, groups, entries, &xq, &s_ref, &out, 10.0, 4, 1, false).map_err(e)))?;
+            let t_new = timeit(100, Box::new(|| o.moe_guq(gu, n_embd, n_ff, &table, groups, entries, &xq, &s_new, 10.0).map_err(e)))?;
+            println!("  experts gate | up + SwiGLU + q8_1 ({} {n_ff}x{n_embd}, groups of 1, 2, 3, 8 entries): {}   hot: {t_sep:.1} us apart (2 launches), {t_new:.1} us fused (1)",
+                     gt.0.name(), if ok { "bit-identical" } else { "DIFFERENT" });
+        } else {
+            println!("  experts gate | up + q8_1: not supported on this file's types");
+        }
+    }
     Ok(())
 }
 

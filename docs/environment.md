@@ -137,6 +137,9 @@ GLM-5.3 (`llm/glm5next`, `kernels/llm/glm5next`; docs/glm5next.md).
 | `NS_FIXED_LAYERS` | 1 | 0: no layer kept whole in VRAM - by default a part's few layers whose experts are larger than the rest (the REAP-50 IQ3_M file's Q4_K-down layers 3-4) stay whole in VRAM of their own, so the expert slots fit the usual size | llm glm5next |
 | `NS_MTP_HID` | mean | normed: the MTP draft block reads the final hidden state after output_norm (llama.cpp's glm5-next fork and vLLM) instead of the 4 streams' mean before it (ds4's form) - an acceptance A/B | llm glm5next |
 | `NS_HC_FUSED` | 1 | Experiment: 0 = the hyper-connection pre-mix as separate steps, not the fused two-launch kernel | llm glm5next |
+| `NS_KDA_FB_FUSE` | 0 | 1: a KDA layer's ssm_f_b and ssm_g_b (IQ4_NL) at decode widths in one silo launch that also quantizes their inputs (kda.cpp; bit for bit the two quantize + mmvq pairs) (--opt-kda-fb-fuse) | llm glm5next |
+| `NS_KDA_MULTI` | 0 | 1: a KDA layer's six input products (IQ3_S q, k, f_a, g_a, beta; Q4_K v) at decode widths in one silo launch from a table (kda.cpp; bit for bit the six launches) (--opt-kda-multi) | llm glm5next |
+| `NS_GLM_MOE_FUSEQ` | 0 | 1: decode's routed-expert gate \| up with the clamped SwiGLU and its q8_1 quantization in one silo launch (kda.cpp; bit for bit the shared phase 1 = gate \| up launch + quantize launch; IQ3_S / Q4_K gate \| up) (--opt-glm-moe-fuseq) | llm glm5next |
 | `NS_KDA_COLS` | by GPU size (4 at 200+ compute units, else 8) | Experiment: columns a sub-group in the KDA scan kernel: 1, 2, 4 or 8 | kernels:llm glm5next |
 | `NS_KV` | q8 | The MLA latent cache's form: q8 (544 bytes a token and layer) or f16 (1,024) (--opt-kv) | llm glm5next; cli (passes it to the container) |
 | `NS_LEND` | 1 | 0 = the prompt arena does not hold experts while no chunk needs it (--opt-lend) | llm glm5next |

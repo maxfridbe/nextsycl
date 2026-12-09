@@ -47,6 +47,38 @@ int ns_llm_glm5next_moe_down(ns_gpu* g, int gu_type, int d_type, int64_t n_embd,
 int ns_llm_glm5next_mmv_supported(int type);
 int ns_llm_glm5next_mmv(ns_gpu* g, int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
 
+
+/* KDA decode fusions (kda.cpp), each bit-for-bit the products it replaces (the kernels harness proves it):
+ *
+ * kda_fbgb: ssm_f_b and ssm_g_b (IQ4_NL [n_out, 128]) on their own inputs x_f / x_g [ncols, 128] float32 in ONE launch,
+ * the activations quantized to q8_1 inside (the same arithmetic as ns_quantize_q8_1) and the rows read as the shared
+ * mmvq reads them (4 lanes a row for a 128-value row), so y_f / y_g [ncols, n_out] equal quantize + ns_mmvq for each.
+ * Supported: IQ4_NL (20), n_in 128, n_out a multiple of 8, ncols 1..8. */
+int ns_llm_glm5next_kda_fbgb_supported(int type, int64_t n_in, int64_t n_out, int64_t ncols);
+int ns_llm_glm5next_kda_fbgb(ns_gpu* g, const void* w_f, const void* w_g, const float* x_f, const float* x_g, float* y_f, float* y_g, int64_t n_in,
+                             int64_t n_out, int64_t ncols);
+
+/* kda_inproj: up to 8 matrices on the same input in ONE launch, each as its own product runs: IQ3_S (21) as mmv.cpp's
+ * (float activations x [ncols, n_in]), Q4_K (12) as the shared mmvq's (q8_1 activations x_q8_1, the quantization of
+ * the same x by ns_quantize_q8_1). y [ncols, rows] each. n_in a multiple of 256, rows a multiple of 4, ncols 1..8 */
+typedef struct {
+    int type;
+    const void* w;
+    float* y;
+    int64_t rows;
+} ns_llm_glm5next_mat;
+int ns_llm_glm5next_kda_inproj_supported(const int* types, const int64_t* rows, int n, int64_t n_in, int64_t ncols);
+int ns_llm_glm5next_kda_inproj(ns_gpu* g, const ns_llm_glm5next_mat* mats, int n, const float* x, const void* x_q8_1, int64_t n_in, int64_t ncols);
+
+/* gate | up of a layer's routed experts at decode widths with the SwiGLU and its q8_1 quantization in the same launch
+ * (the shared ns_moe_grouped phase 1 is gate | up, then a quantize launch): the same table / contract as ns_moe_grouped
+ * and the same scratch (gate, up, h float32 [entries][n_ff] 256-byte aligned, then h as q8_1), bit for bit what phase 1
+ * leaves in h and its q8_1 rows. Supported: IQ3_S (21) or Q4_K (12) gate | up, n_embd a multiple of 256, n_ff a multiple
+ * of 32, at most 8 entries a group (a decode pass) */
+int ns_llm_glm5next_moe_guq_supported(int gu_type, int64_t n_embd, int64_t n_ff);
+int ns_llm_glm5next_moe_guq(ns_gpu* g, int gu_type, int64_t n_embd, int64_t n_ff, const uint64_t* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_tok, int64_t groups, int64_t entries, const void* x_q8_1, void* scratch, float limit);
+
 #ifdef __cplusplus
 }
 #endif
