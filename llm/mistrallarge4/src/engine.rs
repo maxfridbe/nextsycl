@@ -153,11 +153,12 @@ fn ahead() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| env_usize("NS_ML4_AHEAD", AHEAD_DEFAULT).min(PF_SLOTS / 2))
 }
-/// Off by default: here the drive is the step's limit (~74 file experts a token), and a guess's misses take its bandwidth -
-/// hardac1 prose, 256 tokens, the same text: K 0 tg 1.44, K 4 1.35 (7,096 of 18,765 guessed reads unused), K 8 0.71
-/// (36,885 of 52,180; and past `used` the router goes back to the host). ling3 gained with K 8 because 90% of its
-/// experts were on the cards and the drive had room.
-const AHEAD_DEFAULT: usize = 0;
+/// 2 by default since 2026-12-09: the guesses go in the reader pool's second queue, a few pieces deep, once the layer's
+/// own reads are in (the drive's idle time: ~240 ms a token while the GPU finishes the layer and the next attention), and
+/// the next layer drops what it does not want before it is read. hardac1 prose, 128 tokens, exact (the same text): with
+/// NS_ML4_PIECE_COPY tg 1.46-1.47 at K 0, 1.60-1.61 at K 2 (83% of the guessed reads used). The old way (read at once,
+/// beside the layer's own reads, no limit): K 0 tg 1.44, K 4 1.35, K 8 0.71
+const AHEAD_DEFAULT: usize = 2;
 
 /// NS_ML4_AHEAD_CONF=W: a guessed expert is read ahead only when its guessed routing weight (over the layer's `used` picks)
 /// is at least W (default 0: every one of the best K); NS_ML4_AHEAD_MARGIN=M: and it leads the next guessed pick by at
@@ -179,11 +180,12 @@ fn ahead_src_sh() -> bool {
     static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("NS_ML4_AHEAD_SRC").is_ok_and(|v| v == "sh"))
 }
-/// NS_ML4_PIECE_COPY=1: a file-read expert's pieces are copied into VRAM each as it lands, not the whole expert after
-/// its last piece (the copy then runs beside the drive, and the products wait only for the last piece's copy)
+/// NS_ML4_PIECE_COPY (default 1): a file-read expert's pieces are copied into VRAM each as it lands, not the whole expert
+/// after its last piece (the copy then runs beside the drive, and the products wait only for the last piece's copy);
+/// hardac1 prose tg 1.36-1.37 -> 1.45-1.47, exact. 0: the whole expert at once
 fn piece_copy() -> bool {
     static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("NS_ML4_PIECE_COPY").is_ok_and(|v| v == "1"))
+    *N.get_or_init(|| std::env::var("NS_ML4_PIECE_COPY").map_or(true, |v| v != "0"))
 }
 /// NS_ML4_AHEAD_DEFER=0: a layer's guesses for the next one are read at once (behind its own reads); by default once its
 /// own reads are in, when the drive would go idle
