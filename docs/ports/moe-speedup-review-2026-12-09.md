@@ -3,6 +3,11 @@
 Read-only review of 13 LLM engines against nextcuda's playbook (docs/ports/moe-decode-playbook-nextcuda.md); nothing was built or measured. Numbers come from each port doc. "Exact" means the change keeps every row's sum order, so greedy text and the MTP checks stay identical.
 Qwen4-35B-A3B has its own section at the end of docs/ports/qwen4-35b-a3b.md.
 
+> **Corrected 2026-12-09 (opus re-check; claims spot-checked against the code).** The first pass below overrated two things.
+> - **Weights-once multi-row expert kernels.** Verify growth comes from MORE DISTINCT experts per pass, not repeated reads: duplicate (row, expert) pairs at 2 rows are 13-21% (inkling2 12.6 of 16, ling3 910 of 2x573, ds2 831 of 956). inkling2 ships these kernels and its doc says they are "little faster in practice". Ceiling: ~13-21% of verify routed-expert time.
+> - **Launch-gap estimates from per-operation-synced profiles** (ricursive sums 112 ms against a 96 ms wall; nemotronh NS_NH_PROFILE syncs every op).
+> It also missed per-layer host-sync bubbles. See "Corrected ranking" at the end, which replaces the table below.
+
 ## Shared findings
 - **Routed experts are read once per (row, expert), not once per expert across verify rows,** in qwen4, minimaxm3, deepseek41, deepseek4, deepseek2 and nemotronh. glm5next uses the shared grouped kernels; the cost grows with the experts the rows pick. This is why extra drafts or DSpark lose in several engines. **inkling2 already has it** (mv.cpp:607/657/743 `moe_union` / `moe_gu_union` / `moe_down_union`, up to 4 rows, bit-exact): use it as the template. Count how many experts the rows share first (inkling2's NS_INK2_UNION does this). Measured: 2 rows touch 1.59x the experts in ling3, 1.74x in ds2 (478 -> 831).
 - **Draft policy** is a fixed depth everywhere. No engine uses the product-of-probabilities stop (PIPESTOP) or adaptive depth: qwen4 (gate exists, off), qwen4exp (p >= 0.5, depth 4), nemotronh (2, 3-4 never swept), minimaxm3 (1), glm5next (1-2), museglimmer (always 15). This is host-side and exact.
@@ -89,3 +94,30 @@ Steps:
 - **2:** graphs per layer for hc -> attention -> hc -> router, guess and shared expert (NS_DS41_GRAPHS). Copy qwen4's GraphH / GPass / replay with GRAPHS_KEPT, plus `_pos` kernels that read the position from device memory. Key on (session, card, layer, compress phase, pool bucket). Cap the cache, free it on session change, and run eager on any failure. Leave candidate-selection layers eager unless the padded top-k is proven exact. Measure record time.
 
 Tests: greedy-id parity including 128K and window wrap, MTP/DSpark off, and steady ms/token after a 3-window warm-up.
+
+## Corrected ranking (opus re-check, 2026-12-09)
+glm5next, mistrallarge4 and deepseek41 are being redone separately.
+1. **ling3 and deepseek2: queue the shared expert (and other routing-independent work) before the router readback.**
+   - Today the readback comes first: ling3 engine.rs:1624 then the shared expert at 1728; ds2 engine.rs:1305 then 1333. The ds2 route counter times only the host pick.
+   - Precedent: minimaxm3's doorbell took 99.3 -> 95.1 ms.
+   - Expect +2-4% each, exact. Confirm first with a per-layer GPU-stamp gap (router end -> next kernel start), then 3 interleaved A/B runs.
+2. **nemotronh -b70 one-card card (20.9 tg vs 46 on two cards):** each step copies t x 22 experts per host-memory layer from pinned memory, duplicates included, with no VRAM cache (engine.rs:1197-1202). Gather each distinct expert once and add a VRAM cache of hot experts. Confirm by timing the gathers at t=1 vs t=3.
+3. **deepseek4: more VRAM expert slots on the B70.** The 4.7 ms swap wait is measured; up to ~10%.
+4. **museglimmer: cut verify rows using drafter confidence.** A 16-row verify is ~62 ms vs ~53 for one row; up to ~12% on prose. Confirm with the distribution of accepted length per step.
+5. **deepseek4: GPU routing ported from deepseek41.** Never A/B-tested; ds41 measured +2-6%; at most ~2.4 ms here.
+6. **nemotronh expert up kernel:** a few percent at most (other engines' IQ kernels reach 270-310 GB/s). Measure its share of a token with unsynced GPU stamps first.
+7. **qwen4 / inkling2: time a pass by part at t=1/2/4/8** before any expert-kernel work.
+   - The qwen4 corrections: decode is GPU-bound (~14 ms vs ~6 ms of weights), so DPAS is not ruled out by bandwidth.
+   - museglimmer shows int8 DPAS keeps each column's arithmetic at any width; it would change today's text, not verify exactness.
+   - The graph cache is bounded at 16.
+8. **Weights-once expert kernels** (minimaxm3, deepseek4, nemotronh): at most 13-21% of verify routed-expert time. Count distinct experts first.
+9. **ricursive fusions/graphs:** 2-5%, not ~10 of 96 ms. Measure host queueing vs device time first.
+10. **deepseek2 cold skip:** approximate, opt-in only.
+11. **Argmax on the card:** under 1% everywhere.
+
+Other corrections:
+- minimaxm3: its ~24 attention launches a layer were measured not to be a limit; the drafter already has a GPU argmax.
+- ling3: MTP/DSpark were never built (only a paper bound of +3-13%), not "rejected".
+- deepseek4: GPU routing was never measured, so "rejected" was wrong.
+- inkling2: the union kernels go to 16 rows for gate/up.
+- qwen4exp and inkling2 already stop drafts on confidence.
