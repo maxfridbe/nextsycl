@@ -95,3 +95,44 @@ KDA 15 (input products 8.6), MLA 5.3, shared expert 2.9. What is left:
 - KDA's input products are six launches a layer; three are 64-128 rows (about 3 ms a token of launch cost)
 - ssm_f_b / ssm_g_b are IQ4_NL at 56 GB/s (B70) through the shared kernel (about 0.7 ms a token)
 - MTP gains little (+8% at 73% acceptance): a two-token verify pass reads up to 16 experts a layer, not 8
+
+## Decode speed-up round (2026-12-09, plan: moe-speedup-review-2026-12-09.md section 5)
+
+All new kernels are in the silo (`silo/kda.cpp`, a copy of the shared kernels' building blocks) and each is proved bit for
+bit against the launches it replaces by `nextsycl llm kernels` (the "fusion proofs" block: real matrices of layer 0 / the
+first MoE layer, random activations, 1..8 columns, both cards: all "bit-identical"). Greedy output of the prose and code
+prompts (256 tokens, `--ignore-eos`, MTP on and off) and the 2K-token prompt (MTP) has the same md5 as the build before,
+`spec-check` worst difference 0. Numbers are tg, `--gpu 1,0`, prose prompt, no MTP, 3 runs a row, B65 layers 0-21 +
+B70 22-44.
+
+**Step 0, measurement (kept as is: no code).** `NS_PROFILE=gpu NS_PROFILE_PART=i`, ms a token on each card:
+
+| | B65 (22 layers) | B70 (23 layers) |
+|---|---:|---:|
+| routed experts (gate \| up / down) | 14.3 (6.5 / 5.4) | 23.4 (14.2 / 4.0) |
+| KDA (input products / output / conv, norms, gates / scan) | 8.1 (5.4 / 1.8 / 0.55 / 0.40) | 5.4 (3.4 / 1.1 / 0.5 / -) |
+| MLA | 2.5 | 2.6 |
+| shared expert | 1.8 | 1.4 |
+| hc pre | 1.1 | 1.0 |
+
+The B65's KDA input products are 317 us a layer for 48 MB: bandwidth, not launch cost (a launch is ~10 us). The host
+chooses a layer's experts in 0.08 ms a token (`ROUTE_HOST_NS` 0.01 s for 128 tokens); the "router wait" (6.2 s for 128
+tokens) is the GPU still finishing the layer, not idle time. **Step 4 (router on the card): dropped**, the gap it could
+save is under 0.1 ms a token, far from the plan's 1.5 ms bar.
+
+Baseline tg (this build before the round): 20.52 / 20.51 / 20.60 (first batch), 20.80 / 21.00 / 20.51 (the batch beside
+the A/B below); the box's other jobs move a run by about 0.25.
+
+| step | kernel, hot (B70 / B65, one column) | tg, 3 runs | kept |
+|---|---|---|---|
+| 1 `NS_KDA_FB_FUSE` f_b + g_b in one launch with both quantizations (4 launches -> 1) | 10.2 -> 4.9 us / 13.5 -> 9.9 us | 20.95 / 21.02 / 21.04 | yes, default on |
+| 2 `NS_KDA_MULTI` six input products in one launch from a table (+ one quantize for the Q4_K v) | 154 -> 146 us / 253 -> 248 us | 21.05 / 21.08 / 21.14 | yes, default on |
+| 3 `NS_GLM_MOE_FUSEQ` gate \| up + SwiGLU + q8_1 in one launch (a work-group takes 32 rows of an expert, the entries' results in local memory) | 108 -> 127 us / 200 -> 204 us (slower hot) | 20.75 / 20.68 / 20.80 | no, default off (no gain over the baseline) |
+| all three | | 20.92 / 21.01 / 21.04 (first batch), 20.97 / 21.14 / 21.06 (A/B) | |
+| 3 down kernel `NS_GLM_MOE_KU` 1 / 4 (a sweep) | | 21.10, 20.82 / 21.01, 20.80 (default 2: 20.77) | no change (noise) |
+| 3 down kernel `NS_GLM_MOE_RPG` 2 / 8 rows a work-group (new knob) | | 20.90, 20.87 / 20.89, 20.80 | no change (noise) |
+
+Steps 1 and 2 together: about +1.5% (tg 20.8 -> 21.05), a third of the plan's ~2.5-3 ms: the launches are cheaper than
+estimated and the products are bandwidth-bound. Step 3's fusion is exact but not a win (its work-group tile of 32 rows
+loses the persistent kernel's table reuse); kept as a switch. The plan's ~21 target is met only at its low end.
+Step 5 (ping-pong KDA banks, ~0.2-0.3 ms and only on a rejected draft) was not started.

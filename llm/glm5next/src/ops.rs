@@ -94,10 +94,10 @@ impl Ops {
         };
         self.ok(rc, "mmv (silo)")
     }
-    /// NS_KDA_FB_FUSE=1: a KDA layer's f_b and g_b (IQ4_NL) in one launch with their quantization (kda.cpp)
+    /// NS_KDA_FB_FUSE (default on; 0 off): a KDA layer's f_b and g_b (IQ4_NL) in one launch with their quantization (kda.cpp)
     pub fn kda_fb_fuse(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("NS_KDA_FB_FUSE").is_ok_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var("NS_KDA_FB_FUSE").map_or(true, |v| v != "0"))
     }
     /// whether the silo's fused f_b + g_b takes this shape (the switch is checked by the caller: the harness runs it too)
     pub fn kda_fbgb_ok(&self, ty: u32, n_in: usize, n_out: usize, ncols: usize) -> bool {
@@ -119,10 +119,10 @@ impl Ops {
         let rc = unsafe { (s.kda_fbgb)(self.raw(), wf.ptr(), wg.ptr(), xf.fp(), xg.fp(), yf.fp(), yg.fp(), n_in as i64, n_out as i64, ncols as i64) };
         self.ok(rc, "kda_fbgb (silo)")
     }
-    /// NS_KDA_MULTI=1: a KDA layer's six input products in one launch (kda.cpp)
+    /// NS_KDA_MULTI (default on; 0 off): a KDA layer's six input products in one launch (kda.cpp)
     pub fn kda_multi(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("NS_KDA_MULTI").is_ok_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var("NS_KDA_MULTI").map_or(true, |v| v != "0"))
     }
     /// whether the silo's table launch takes these matrices (type, rows)
     pub fn kda_inproj_ok(&self, mats: &[(u32, usize)], n_in: usize, ncols: usize) -> bool {

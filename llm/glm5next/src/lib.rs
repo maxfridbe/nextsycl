@@ -58,8 +58,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "lend", env: "NS_LEND", value: "0|1", help: "the prompt arena holds experts while no chunk needs it (default 1)", at: At::Load },
     EngineOption { name: "expert-profile", env: "NS_EXPERT_PROFILE", value: "FILE", help: "which experts fill VRAM first", at: At::Load },
     EngineOption { name: "arena-mib", env: "NS_ARENA_MIB", value: "MIB", help: "the prompt path's temporaries", at: At::Load },
-    EngineOption { name: "kda-fb-fuse", env: "NS_KDA_FB_FUSE", value: "0|1", help: "a KDA layer's f_b and g_b products (IQ4_NL) in one launch, quantization included (default 0)", at: At::Load },
-    EngineOption { name: "kda-multi", env: "NS_KDA_MULTI", value: "0|1", help: "a KDA layer's six input products in one launch (default 0)", at: At::Load },
+    EngineOption { name: "kda-fb-fuse", env: "NS_KDA_FB_FUSE", value: "0|1", help: "a KDA layer's f_b and g_b products (IQ4_NL) in one launch, quantization included (default 1)", at: At::Load },
+    EngineOption { name: "kda-multi", env: "NS_KDA_MULTI", value: "0|1", help: "a KDA layer's six input products in one launch (default 1)", at: At::Load },
     EngineOption { name: "glm-moe-fuseq", env: "NS_GLM_MOE_FUSEQ", value: "0|1", help: "decode's expert gate | up with the SwiGLU's q8_1 quantization in one launch (default 0)", at: At::Load },
 ];
 
