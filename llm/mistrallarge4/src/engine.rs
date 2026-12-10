@@ -1948,28 +1948,37 @@ impl<'g> MistralLarge4<'g> {
         }
         let tw0 = Instant::now();
         // each row's picks, and the next layer's guessed ones: routed on the card (the silo) or the logits read back
-        let rows = t + gin.is_some() as usize;
         // SAFETY: plain query.
+        // (the guessed row takes its best max(used, K) on the card too, so K above `used` keeps the routing on the card)
+        let kg = used.max(ahead());
         let on_card = self.k.silo.as_ref().filter(|f| {
-            silo_route_on() && g.expert_norm && g.expert_scale == 1.0 && (guess.is_none() || ahead() <= used) && unsafe { (f.route_supported)(ne as i64, used as i64) } != 0
+            silo_route_on() && g.expert_norm && g.expert_scale == 1.0 && unsafe { (f.route_supported)(ne as i64, used as i64) } != 0
+                && (gin.is_none() || unsafe { (f.route_supported)(ne as i64, kg as i64) } != 0)
         });
         let routes: Vec<Vec<(usize, f32)>> = match on_card {
             Some(sf) => {
-                // the picks and their weights side by side: one read-back, not two
-                let n = rows * used;
-                let both = a.bytes(n * 8)?;
+                // the picks and their weights side by side, the guessed row's after this layer's: one read-back
+                let n = t * used;
+                let ng = if gin.is_some() { kg } else { 0 };
+                let both = a.bytes((n + ng) * 8)?;
                 let (ids, ws) = (both.view(0, n * 4)?, both.view(n * 4, n * 4)?);
-                // SAFETY: logits holds rows rows of ne floats; ids and ws rows * used entries.
-                ffi::check(unsafe { (sf.route)(raw, logits.fp().cast_const(), ids.ptr().cast::<i32>(), ws.fp(), rows as i64, ne as i64, used as i64) }, "route")?;
-                let mut ib = vec![0u8; n * 8];
+                // SAFETY: logits holds t (+1) rows of ne floats; ids and ws t * used entries.
+                ffi::check(unsafe { (sf.route)(raw, logits.fp().cast_const(), ids.ptr().cast::<i32>(), ws.fp(), t as i64, ne as i64, used as i64) }, "route")?;
+                if ng > 0 {
+                    let (gi, gw) = (both.view(n * 8, ng * 4)?, both.view(n * 8 + ng * 4, ng * 4)?);
+                    // SAFETY: the guessed row is logits' row t; gi and gw ng entries.
+                    ffi::check(unsafe { (sf.route)(raw, logits.view(t * ne * 4, ne * 4)?.fp().cast_const(), gi.ptr().cast::<i32>(), gw.fp(), 1, ne as i64, ng as i64) }, "route")?;
+                }
+                let mut ib = vec![0u8; (n + ng) * 8];
                 both.read(0, &mut ib)?;
                 let word = |i: usize| [ib[4 * i], ib[4 * i + 1], ib[4 * i + 2], ib[4 * i + 3]];
-                (0..rows)
-                    .map(|r| (0..used).map(|k| {
-                        let i = r * used + k;
-                        (i32::from_le_bytes(word(i)).clamp(0, ne as i32 - 1) as usize, f32::from_le_bytes(word(n + i)))
-                    }).collect())
-                    .collect()
+                let id = |i: usize| i32::from_le_bytes(word(i)).clamp(0, ne as i32 - 1) as usize;
+                let mut v: Vec<Vec<(usize, f32)>> = (0..t).map(|r| (0..used).map(|k| (id(r * used + k), f32::from_le_bytes(word(n + r * used + k)))).collect()).collect();
+                if ng > 0 {
+                    let g0 = 2 * n;
+                    v.push((0..ng).map(|k| (id(g0 + k), f32::from_le_bytes(word(g0 + ng + k)))).collect());
+                }
+                v
             }
             None => {
                 let lg_all = logits.to_f32()?;
