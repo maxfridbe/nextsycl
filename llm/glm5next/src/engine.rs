@@ -175,6 +175,40 @@ fn fused_rows(n: usize) -> usize {
 }
 
 /// Whether an arriving expert's gate | up runs before its down is in (NS_SPLIT_COPY=0: no)
+/// NS_MOE_SHARED_FIRST: how a decode layer reads its router back. 0: the router's logits, then the guess's, each a
+/// blocking read, the shared expert queued after the pick (the order before 2026-12-09); 2: both logits in one buffer, one
+/// blocking read; 1 (default): one buffer copied in queue order to pinned host memory, the shared expert (routing-free)
+/// queued behind the copy, the host waiting only for the copy - the card computes while the host picks
+fn shared_first() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("NS_MOE_SHARED_FIRST").ok().and_then(|v| v.parse().ok()).filter(|m| *m <= 2).unwrap_or(1))
+}
+
+/// Waits (spinning) until none of the first `words` words of `hb` holds the sentinel (all ones) any more: a copy queued
+/// into it has landed. Past a second the GPU's queue is synced (the copy is on it), and what is there is taken (an
+/// all-ones word then is a real NaN-pattern value).
+fn land(hb: &HostBuf, words: usize, gpu: &Gpu) -> Result<Vec<f32>> {
+    let ptr = hb.as_slice().as_ptr().cast::<u32>();
+    // SAFETY: `words` words of the pinned buffer (checked by the caller), written by the GPU's copy; read volatile.
+    let at = |i: usize| unsafe { std::ptr::read_volatile(ptr.add(i)) };
+    let t0 = Instant::now();
+    let mut done = 0usize;
+    loop {
+        while done < words && at(done) != u32::MAX {
+            done += 1;
+        }
+        if done == words {
+            break;
+        }
+        if t0.elapsed().as_secs_f64() > 1.0 {
+            gpu.sync()?;
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    Ok((0..words).map(|i| f32::from_bits(at(i))).collect())
+}
+
 fn split_copy() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("NS_SPLIT_COPY").map_or(true, |v| v != "0"))
@@ -232,11 +266,41 @@ pub fn max_drafts() -> usize {
     drafts().max(ngram_k())
 }
 
-/// Drafts a verify pass checks (NS_DRAFTS: 1, or 2 - the draft block chained on its own output)
+/// Drafts a verify pass checks at most (NS_DRAFTS: 1, 2 or 3 - the draft block chained on its own output)
 fn drafts() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("NS_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 2))
+    *V.get_or_init(|| std::env::var("NS_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 3))
 }
+
+/// NS_MTP_STOP="P,Q" (greedy drafts): a draft is kept only while the draft block's top-1 probability is at least P and the
+/// running product of (0.25 + 0.75 p) over the step's drafts at least Q; past it no further draft (none at all: a plain
+/// one-token pass). Default "0,0": every draft kept. The committed tokens do not depend on it
+fn mtp_stop() -> (f32, f32) {
+    static V: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("NS_MTP_STOP").unwrap_or_default();
+        let mut it = v.split(',').map(|x| x.trim().parse::<f32>().unwrap_or(0.0));
+        (it.next().unwrap_or(0.0), it.next().unwrap_or(0.0))
+    })
+}
+
+/// The argmax (the last index on ties, as `argmax`) and its softmax probability, of logits that may hold -inf
+fn top_p(v: &[f32]) -> (u32, f32) {
+    let a = argmax(v);
+    let mx = v[a as usize];
+    let sum: f64 = v.iter().filter(|x| x.is_finite()).map(|x| ((x - mx) as f64).exp()).sum();
+    (a, (1.0 / sum.max(1.0)) as f32)
+}
+
+/// The draft block's head on part of the vocabulary (NS_MTP_VOCAB=N; 0: the whole head): ids [0, N) - GLM's BPE ranks,
+/// most frequent first - and the control tokens at the vocabulary's end. A session with more than 10% of its committed
+/// tokens outside the part drafts with the whole head. The verify pass's head is always whole: the committed tokens are
+/// the same either way, only drafts outside the part are lost
+fn mtp_vocab() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_MTP_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(MTP_VOCAB))
+}
+const MTP_VOCAB: usize = 65536;
 
 /// Whether the dense matrices take the fp16 path too (NS_DENSE_F16=0: only the experts)
 fn dense_f16() -> bool {
@@ -433,6 +497,9 @@ pub struct Part {
     x16: Option<DevBuf>,
     /// Q8_1 of up to MMVQ_COLS rows of MAX_COLS
     q8: DevBuf,
+    /// pinned landing area of a decode layer's router and guess logits (NS_MOE_SHARED_FIRST=1: copied in queue order, the
+    /// host spinning on it while the card computes the shared expert)
+    rlog: Mutex<HostBuf>,
     experts: Mutex<Store>,
     /// the most tokens of an expert the ESIMD gate | up takes on this GPU (`Ops::moe_esimd_gu_max`)
     esimd_gu: usize,
@@ -590,8 +657,10 @@ pub struct Decoder {
     draft: Option<u32>,
     /// the distribution the draft was sampled from (speculative sampling; None: the draft block's argmax)
     draft_q: Option<Vec<(u32, f32)>>,
-    /// a second draft, the draft block chained on its own output (NS_DRAFTS=2)
-    draft2: Option<u32>,
+    /// further drafts, the draft block chained on its own output (NS_DRAFTS=2|3)
+    more: Vec<u32>,
+    /// committed tokens counted against the draft head's part (NS_MTP_VOCAB): all, outside it
+    seen: [u64; 2],
     mtp: bool,
     /// drafts verified, and accepted
     pub drafted: u64,
@@ -658,7 +727,7 @@ impl Decoder {
     pub fn pending(&mut self) -> Option<u32> {
         self.draft = None;
         self.draft_q = None;
-        self.draft2 = None;
+        self.more.clear();
         self.next.take()
     }
 }
@@ -684,6 +753,8 @@ pub struct Glm<'g> {
     capture: Mutex<Option<(Vec<f32>, usize)>>,
     /// NS_PROFILE=gpu: (section, its GPU, start stamp, end stamp) not yet read
     stamps: Mutex<Vec<Stamp>>,
+    /// the draft head's part (NS_MTP_VOCAB): (ids [0, n), the control tokens from `sp`)
+    mtp_part: Option<(usize, usize)>,
 }
 
 const VECTORS: [Role; 21] = [Role::MtpENorm, Role::MtpHNorm, Role::MtpHeadNorm, Role::OutputNorm, Role::AttnNorm, Role::FfnNorm, Role::HcAttnBase, Role::HcAttnScale, Role::HcFfnBase, Role::HcFfnScale, Role::KdaQConv,
@@ -967,7 +1038,7 @@ impl Part {
         store.lent = lend > 0;
         let arena = Arena::on(if lend > 0 { small.view(0, small.len)? } else { big.view(0, big.len)? });
         let esimd_gu = ops.moe_esimd_gu_max();
-        Ok(Part { ops, arena, big, small, biases: Mutex::new(HashMap::new()), layers, mats, vecs, scratch, x16, q8, esimd_gu, experts: Mutex::new(store), hold: std::sync::atomic::AtomicBool::new(false), eh, expert_slots: nv + lend, host_slots: nr, weight_bytes: bytes })
+        Ok(Part { ops, arena, big, small, biases: Mutex::new(HashMap::new()), layers, mats, vecs, scratch, x16, q8, rlog: Mutex::new(HostBuf::new(gpu, 64 << 10)?), esimd_gu, experts: Mutex::new(store), hold: std::sync::atomic::AtomicBool::new(false), eh, expert_slots: nv + lend, host_slots: nr, weight_bytes: bytes })
     }
 
     /// The arena a pass of `t` tokens needs: the small one, or the big one - its memory then out of the expert store
@@ -1456,7 +1527,20 @@ impl<'g> Glm<'g> {
         let gpu_prof = std::env::var("NS_PROFILE").is_ok_and(|v| v == "gpu");
         let prof = std::env::var("NS_PROFILE").is_ok_and(|v| v == "1" || v == "gpu").then(|| Mutex::new(BTreeMap::new()));
         let mtp = (mtp && m.g.n_mtp > 0).then_some(n);
-        Ok(Glm { m, parts, owner, load_seconds: t0.elapsed().as_secs_f64(), load_bytes, mtp, prof, gpu_prof, stamps: Mutex::new(Vec::new()), capture: Mutex::new(None) })
+        let vocab = m.g.n_vocab as usize;
+        let mtp_part = match mtp_vocab() {
+            nl if nl == 0 || mtp.is_none() => None,
+            nl => {
+                // the control tokens: the vocabulary's tail past its last normal token (type 1)
+                let types: Vec<u64> = file.meta("tokenizer.ggml.token_type").and_then(|v| v.as_array()).map(|a| a.iter().map(|x| x.as_u64().unwrap_or(1)).collect()).unwrap_or_default();
+                let sp = if types.len() == vocab { types.iter().rposition(|t| *t == 1).map_or(vocab, |i| i + 1) } else { vocab };
+                (nl < sp).then(|| {
+                    log(format!("NS_MTP_VOCAB: the draft head on {} of {vocab} rows (ids below {nl}, the {} control tokens)", nl + vocab - sp, vocab - sp));
+                    (nl, sp)
+                })
+            }
+        };
+        Ok(Glm { m, parts, owner, load_seconds: t0.elapsed().as_secs_f64(), load_bytes, mtp, prof, gpu_prof, stamps: Mutex::new(Vec::new()), capture: Mutex::new(None), mtp_part })
     }
 
     /// Per GPU: its number and name, memory (total, free when the driver says), its layers, its expert slots in
@@ -1691,7 +1775,7 @@ impl<'g> Glm<'g> {
                     let v = v?;
                     let t1 = std::time::Instant::now();
                     if mtp.as_ref().is_some_and(|m| m.rows > 0) {
-                        self.mtp_run(mtp, c[0], false, &mut *tap)?;
+                        self.mtp_run(mtp, c[0], false, false, &mut *tap)?;
                     }
                     let t2 = std::time::Instant::now();
                     let x = self.timed(p1, "GPU to GPU", || {
@@ -2075,7 +2159,7 @@ impl<'g> Glm<'g> {
             p.arena_for(rows)?;
         }
         if sess.mtp.as_ref().is_some_and(|m| m.rows > 0) {
-            self.mtp_run(&mut sess.mtp, tokens[0], false, &mut *tap)?;
+            self.mtp_run(&mut sess.mtp, tokens[0], false, false, &mut *tap)?;
         }
         let pos0 = sess.pos;
         if pos0 + t > sess.max_ctx {
@@ -2158,6 +2242,8 @@ impl<'g> Glm<'g> {
         // flat, h, normed, post, comb, pre
         let ws = [DevBuf::f32(gpu, t * 4 * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * 4)?, DevBuf::f32(gpu, t * 16)?,
                   DevBuf::f32(gpu, t * 4)?];
+        // NS_PROFILE=gpu: the device span of the part's layers (its sections' sum against it: the card's idle gaps)
+        let span = self.mark(p);
         for l in run.1..run.2 {
             p.arena.reset();
             let x = &ring[ix];
@@ -2238,7 +2324,7 @@ impl<'g> Glm<'g> {
                     self.mla(p, l, normed, cache, idx, pos0, t, &mut *tap)
                 }
             })?;
-            o.hc_post(&att, x, post, comb, x1, t, d)?;
+            self.timed(p, "hc post", || o.hc_post(&att, x, post, comb, x1, t, d))?;
             tap(&format!("hc_attn_post-{l}"), x1)?;
 
             // ---- feed-forward half
@@ -2256,10 +2342,11 @@ impl<'g> Glm<'g> {
                 self.moe(p, l, t, normed, &mut *tap)?
             };
             tap(&format!("ffn_out-{l}"), &ffn)?;
-            o.hc_post(&ffn, x1, post, comb, x2, t, d)?;
+            self.timed(p, "hc post", || o.hc_post(&ffn, x1, post, comb, x2, t, d))?;
             tap(&format!("l_out-{l}"), x2)?;
             ix = (ix + 2) % 3;
         }
+        self.lap(p, "= layers' device span (not a section)", span);
         Ok(ring.swap_remove(ix))
     }
 
@@ -2293,8 +2380,16 @@ impl<'g> Glm<'g> {
         tap("result_norm", &out)?;
         let logits = p.mm(0, Role::Output, &out, n_out)?;
         tap("result_output", &logits)?;
-        let v = logits.to_f32()?;
         self.lap(p, "head", m_head);
+        // profiling: the logits' read-back alone, on the host (the GPU synced first) - what an argmax on the card would save
+        let th = self.prof.as_ref().and_then(|_| o.gpu.sync().ok()).map(|_| Instant::now());
+        let v = logits.to_f32()?;
+        if let (Some(th), Some(pr)) = (th, self.prof.as_ref()) {
+            let mut m = pr.lock().unwrap();
+            let x = m.entry("~ head logits read-back (host, synced)").or_insert((0.0, 0));
+            x.0 += th.elapsed().as_secs_f64();
+            x.1 += 1;
+        }
         let vocab = g.n_vocab as usize;
         Ok(v.chunks(vocab).map(|c| c.to_vec()).collect())
     }
@@ -2645,9 +2740,36 @@ impl<'g> Glm<'g> {
         Ok(())
     }
 
+    /// The draft block's logits from its head-normed row `hn` (1 row): the whole head, or (`part`) its rows of the
+    /// part with -inf elsewhere
+    fn draft_head(&self, p: &Part, hn: &DevBuf, part: bool) -> Result<Vec<f32>> {
+        let w = p.mat(0, Role::Output)?;
+        let Some((nl, sp)) = self.mtp_part.filter(|_| part) else { return p.mm(0, Role::Output, hn, 1)?.to_f32() };
+        let rb = w.row_bytes();
+        let n2 = w.rows - sp;
+        let y = p.arena.f32(nl + n2)?;
+        let sub = |r0: usize, n: usize| -> Result<Mat> { Ok(Mat { buf: w.buf.view(r0 * rb, n * rb)?, ty: w.ty, rows: n, cols: w.cols, f32: w.f32 }) };
+        p.matmul(&sub(0, nl)?, 1, (hn, 0, w.cols), (&y, 0, nl), false)?;
+        if n2 > 0 {
+            let y2 = p.arena.f32(n2)?;
+            p.matmul(&sub(sp, n2)?, 1, (hn, 0, w.cols), (&y2, 0, n2), false)?;
+            y.copy_within(nl * 4, &y2, 0, n2 * 4)?;
+        }
+        let v = y.to_f32()?;
+        let mut out = vec![f32::NEG_INFINITY; w.rows];
+        out[..nl].copy_from_slice(&v[..nl]);
+        out[sp..].copy_from_slice(&v[nl..]);
+        Ok(out)
+    }
+
+    /// Whether this decoder's drafts take the head's part: it is set, and at most 10% of the committed tokens are outside it
+    fn use_part(&self, dec: &Decoder) -> bool {
+        self.mtp_part.is_some() && dec.seen[1] as f64 <= 0.1 * dec.seen[0] as f64
+    }
+
     /// The draft block over the rows the last forward pass left it, each with the token that follows it (`next`
     /// for the last row): their slots of its cache written; with `head`, the draft logits after the last row.
-    fn mtp_run(&self, mtp: &mut Option<MtpState>, next: u32, head: bool, tap: Tap) -> Result<Option<Vec<f32>>> {
+    fn mtp_run(&self, mtp: &mut Option<MtpState>, next: u32, head: bool, part: bool, tap: Tap) -> Result<Option<Vec<f32>>> {
         let (Some(ml), Some(ms)) = (self.mtp, mtp.as_mut()) else { return Ok(None) };
         if ms.rows == 0 {
             return Ok(None);
@@ -2690,20 +2812,20 @@ impl<'g> Glm<'g> {
             ms.chain_pos = Some(slot0 + rows);
             let hn2 = p.arena.f32(d)?;
             o.rms_norm(&last, Some(p.vec(ml, Role::MtpHeadNorm)?), &hn2, 1, d, eps)?;
-            Ok(Some(p.mm(0, Role::Output, &hn2, 1)?.to_f32()?))
+            Ok(Some(self.draft_head(p, &hn2, part)?))
         })?;
         Ok(r)
     }
 
     /// Generation from a prompt `feed` returned `logits` for; `mtp`: draft with the MTP block (when loaded).
     pub fn decoder(&self, logits: Vec<f32>, mtp: bool) -> Decoder {
-        Decoder { logits, next: None, look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft_q: None, draft2: None, mtp: mtp && self.mtp.is_some(), drafted: 0, accepted: 0 }
+        Decoder { logits, next: None, look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft_q: None, more: Vec::new(), seen: [0; 2], mtp: mtp && self.mtp.is_some(), drafted: 0, accepted: 0 }
     }
 
     /// A decoder whose last committed token `next` is not fed yet (one handed over by `Decoder::pending`, or a batch
     /// step's): its first step feeds it
     pub fn decoder_after(&self, next: u32, mtp: bool) -> Decoder {
-        Decoder { logits: Vec::new(), next: Some(next), look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft_q: None, draft2: None, mtp: mtp && self.mtp.is_some(), drafted: 0, accepted: 0 }
+        Decoder { logits: Vec::new(), next: Some(next), look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft_q: None, more: Vec::new(), seen: [0; 2], mtp: mtp && self.mtp.is_some(), drafted: 0, accepted: 0 }
     }
 
     /// The next committed token(s): one, or two when a draft is accepted. `sample` draws a token from logits. With
@@ -2745,28 +2867,30 @@ impl<'g> Glm<'g> {
             let tail = *out.last().unwrap();
             (out, tail)
         } else {
-        match (dec.next, dec.draft, dec.draft2) {
-            (Some(x), Some(d), Some(d2)) if dec.mtp && fits(3) => {
-                // two drafts: [token, draft, draft2] verified in one pass, each accepted exactly
-                let rows = self.forward_rows(sess, &[x, d, d2], 3, &mut *tap)?;
-                let y0 = smp.sample(&rows[0]);
-                dec.drafted += 1;
-                if y0 != d {
-                    self.rollback(sess, 1)?;
-                    (vec![y0], y0)
-                } else {
-                    dec.accepted += 1;
-                    let y1 = smp.sample(&rows[1]);
-                    dec.drafted += 1;
-                    if y1 != d2 {
-                        self.rollback(sess, 2)?;
-                        (vec![d, y1], y1)
-                    } else {
-                        dec.accepted += 1;
-                        let y2 = smp.sample(&rows[2]);
-                        (vec![d, d2, y2], y2)
+        match (dec.next, dec.draft, dec.more.is_empty()) {
+            (Some(x), Some(d), false) if dec.mtp && fits(2 + dec.more.len()) => {
+                // [token, draft, more...] verified in one pass: the longest prefix the sampled tokens match is committed
+                let mut toks = vec![x, d];
+                toks.extend_from_slice(&dec.more);
+                let rows = self.forward_rows(sess, &toks, toks.len(), &mut *tap)?;
+                let mut out = Vec::with_capacity(toks.len());
+                for (i, r) in rows.iter().enumerate() {
+                    let y = smp.sample(r);
+                    out.push(y);
+                    if i + 1 < toks.len() {
+                        dec.drafted += 1;
+                        if y == toks[i + 1] {
+                            dec.accepted += 1;
+                            continue;
+                        }
                     }
+                    break;
                 }
+                if out.len() < toks.len() {
+                    self.rollback(sess, out.len())?;
+                }
+                let tail = *out.last().unwrap();
+                (out, tail)
             }
             (Some(x), Some(d), _) if dec.mtp && fits(2) && dec.draft_q.is_some() => {
                 // speculative sampling: the draft d ~ q kept with min(1, p(d) / q(d)), else a token from max(0, p - q)
@@ -2817,11 +2941,23 @@ impl<'g> Glm<'g> {
                 l.push(t);
             }
         }
+        if let Some((nl, sp)) = self.mtp_part {
+            dec.seen[0] += out.len() as u64;
+            dec.seen[1] += out.iter().filter(|&&t| (t as usize) >= nl && (t as usize) < sp).count() as u64;
+        }
+        let part = self.use_part(dec);
+        let (pmin, qmin) = mtp_stop();
+        let mut prod = 1f32;
+        let mut keep = |pr: f32| -> bool {
+            prod *= 0.25 + 0.75 * pr;
+            pr >= pmin && prod >= qmin
+        };
+        let stop = pmin > 0.0 || qmin > 0.0;
         // the next draft: sampled from the draft block's distribution when the sampler gives one (and one draft a
         // pass), else its argmax
         dec.draft_q = None;
         dec.draft = if dec.mtp {
-            match self.mtp_run(&mut sess.mtp, tail, true, &mut *tap)? {
+            match self.mtp_run(&mut sess.mtp, tail, true, part, &mut *tap)? {
                 Some(l) => match (drafts() == 1 && spec_sampling()).then(|| {
                     // the draft block's distribution sharpened (its logits over NS_SPEC_DRAFT_TEMP): any q keeps what
                     // is committed exact; a q nearer p accepts more
@@ -2833,6 +2969,10 @@ impl<'g> Glm<'g> {
                         dec.draft_q = Some(q);
                         Some(d)
                     }
+                    _ if stop => {
+                        let (a, pr) = top_p(&l);
+                        keep(pr).then_some(a)
+                    }
                     _ => Some(argmax(&l)),
                 },
                 None => None,
@@ -2840,17 +2980,31 @@ impl<'g> Glm<'g> {
         } else {
             None
         };
-        dec.draft2 = match dec.draft {
-            Some(d) if dec.mtp && drafts() >= 2 => self.mtp_chain(sess, d, &mut *tap)?.map(|l| argmax(&l)),
-            _ => None,
-        };
+        dec.more.clear();
+        if let Some(d) = dec.draft.filter(|_| dec.mtp && dec.draft_q.is_none()) {
+            let mut last = d;
+            while dec.more.len() + 1 < drafts() {
+                let Some(l) = self.mtp_chain(sess, last, part, &mut *tap)? else { break };
+                let a = if stop {
+                    let (a, pr) = top_p(&l);
+                    if !keep(pr) {
+                        break;
+                    }
+                    a
+                } else {
+                    argmax(&l)
+                };
+                dec.more.push(a);
+                last = a;
+            }
+        }
         dec.next = Some(tail);
         Ok(out)
     }
 
     /// The draft block once more, on its own last output and the draft it made (one position further): the logits
     /// of a second draft
-    fn mtp_chain(&self, sess: &mut Session, draft: u32, tap: Tap) -> Result<Option<Vec<f32>>> {
+    fn mtp_chain(&self, sess: &mut Session, draft: u32, part: bool, tap: Tap) -> Result<Option<Vec<f32>>> {
         let (Some(ml), Some(ms)) = (self.mtp, sess.mtp.as_mut()) else { return Ok(None) };
         let Some(pos) = ms.chain_pos.take() else { return Ok(None) };
         if pos + 1 > sess.max_ctx {
@@ -2880,9 +3034,12 @@ impl<'g> Glm<'g> {
             o.rms_norm(&cur, Some(p.vec(ml, Role::FfnNorm)?), &fnm, 1, d, eps)?;
             let y = self.moe(p, ml, 1, &fnm, &mut *tap)?;
             o.add(&y, &cur, d)?;
+            // a further chain goes on from this output, one position on
+            ms.chain.copy_within(0, &y, 0, d * 4)?;
+            ms.chain_pos = Some(pos + 1);
             let hn2 = p.arena.f32(d)?;
             o.rms_norm(&y, Some(p.vec(ml, Role::MtpHeadNorm)?), &hn2, 1, d, eps)?;
-            Ok(Some(p.mm(0, Role::Output, &hn2, 1)?.to_f32()?))
+            Ok(Some(self.draft_head(p, &hn2, part)?))
         })
     }
     /// The MoE half of layer `l` on x [t, d]: the router (on the host), the shared expert, the routed experts
@@ -2892,25 +3049,72 @@ impl<'g> Glm<'g> {
         let o = &p.ops;
         let (d, ne, used) = (g.n_embd as usize, g.n_expert as usize, g.n_expert_used as usize);
         let lim = g.swiglu_limit as f32;
-        let logits = self.timed(p, "router", || p.mm(l, Role::Router, x, t))?;
+        let decode = t <= MMVQ_COLS;
+        let mode = if decode { shared_first() } else { 0 };
         // decode: the next layer's router on this layer's input - a guess at its experts, so the missing ones can be
         // on their way while its attention runs (NS_PREFETCH: at most that many a layer; 0 = off)
         let pf = prefetch_limit();
-        let guess = if t <= MMVQ_COLS && pf > 0 && p.mat(l + 1, Role::Router).is_ok() {
-            Some(p.mm(l + 1, Role::Router, x, t)?)
-        } else {
-            None
+        let has_guess = decode && pf > 0 && p.mat(l + 1, Role::Router).is_ok();
+        // the shared expert does not depend on the routing
+        let shared_expert = || {
+            self.timed(p, "shared expert", || {
+                let mut pj = p.mm_many(l, &[Role::ShGate, Role::ShUp], x, t)?.into_iter();
+                let (sg, su) = (pj.next().unwrap(), pj.next().unwrap());
+                o.swiglu_clamp(&sg, &su, &sg, t * g.ffn_expert as usize * g.n_expert_shared as usize, lim)?;
+                p.mm(l, Role::ShDown, &sg, t)
+            })
         };
-        tap(&format!("ffn_moe_logits-{l}"), &logits)?;
+        let mut y_early = None;
+        let b0;
         let tw = Instant::now();
-        let lv = logits.to_f32()?;
-        ROUTER_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        // the guess's logits now, at the same wait (read after this layer's expert work was queued, the read would
-        // wait for that work, and the GPU would idle until the host queued the next layer)
-        let guess = match guess {
-            Some(gl) => Some(gl.to_f32()?),
-            None => None,
+        let (lv, guess): (Vec<f32>, Option<Vec<f32>>) = if mode == 0 {
+            let logits = self.timed(p, "router", || p.mm(l, Role::Router, x, t))?;
+            let guess = if has_guess { Some(p.mm(l + 1, Role::Router, x, t)?) } else { None };
+            tap(&format!("ffn_moe_logits-{l}"), &logits)?;
+            b0 = self.mark(p);
+            let lv = logits.to_f32()?;
+            // the guess's logits now, at the same wait (read after this layer's expert work was queued, the read would
+            // wait for that work, and the GPU would idle until the host queued the next layer)
+            (lv, match guess {
+                Some(gl) => Some(gl.to_f32()?),
+                None => None,
+            })
+        } else {
+            // both routers' logits in one buffer (the guess's from a 256-byte boundary), one read
+            let n1 = t * ne;
+            let at2 = n1.next_multiple_of(64);
+            let words = if has_guess { at2 + n1 } else { n1 };
+            let rl = p.arena.f32(words)?;
+            self.timed(p, "router", || {
+                let w = p.mat(l, Role::Router)?;
+                p.matmul(w, t, (x, 0, w.cols), (&rl, 0, ne), false)?;
+                if has_guess {
+                    let wg = p.mat(l + 1, Role::Router)?;
+                    p.matmul(wg, t, (x, 0, wg.cols), (&rl, at2, ne), false)?;
+                }
+                Ok(())
+            })?;
+            tap(&format!("ffn_moe_logits-{l}"), &rl.view(0, n1 * 4)?)?;
+            let all = if mode == 1 {
+                let mut hb = p.rlog.lock().unwrap();
+                if words * 4 > hb.as_slice().len() {
+                    return Err(Error("moe: the router landing area is short".into()));
+                }
+                hb.as_mut_slice()[..words * 4].fill(0xff);
+                hb.device_view(0, words * 4)?.copy_within(0, &rl, 0, words * 4)?;
+                y_early = Some(shared_expert()?);
+                b0 = self.mark(p);
+                land(&hb, words, &o.gpu)?
+            } else {
+                b0 = self.mark(p);
+                rl.to_f32()?
+            };
+            let guess = has_guess.then(|| all[at2..at2 + n1].to_vec());
+            let mut lv = all;
+            lv.truncate(n1);
+            (lv, guess)
         };
+        ROUTER_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let bias = p.router_bias(l)?;
         // expert -> (token, weight)
         let th = Instant::now();
@@ -2943,13 +3147,13 @@ impl<'g> Glm<'g> {
             }
         }
         ROUTE_HOST_NS.fetch_add(th.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        // NS_PROFILE=gpu: the card's idle time from the last work queued before the read-back to the next queued
+        self.lap(p, "MoE bubble (read-back, pick)", b0);
         // the shared expert first, then each routed expert added into it
-        let y = self.timed(p, "shared expert", || {
-            let mut pj = p.mm_many(l, &[Role::ShGate, Role::ShUp], x, t)?.into_iter();
-            let (sg, su) = (pj.next().unwrap(), pj.next().unwrap());
-            o.swiglu_clamp(&sg, &su, &sg, t * g.ffn_expert as usize * g.n_expert_shared as usize, lim)?;
-            p.mm(l, Role::ShDown, &sg, t)
-        })?;
+        let y = match y_early {
+            Some(y) => y,
+            None => shared_expert()?,
+        };
         let need: Vec<u64> = by.keys().map(|e| *e as u64).collect();
         if t <= MMVQ_COLS {
             if let Ok(fpath) = std::env::var("NS_TRACE_GUESS") {

@@ -141,9 +141,45 @@ inline void iq3s_group(const uint8_t* b, int g, float* w, const uint32_t* grid) 
         w[j + 4] = db * g2[j] * sgn(signs, j + 4);
     }
 }
-// one row of an IQ3_S matrix against nc columns of float activations: mmv.cpp's mmv_iq3s with RPS 1 and KU 2
-template <int NC>
-inline void iq3s_row(sycl::sub_group sg, const uint8_t* wrow, int64_t nb, const float* x, int64_t cols, int nc, int lane, const uint32_t* grid, float* y,
+// mmv.cpp's iq3s_group_f: the float grid, the sign as a sign-bit flip (the same weights bit for bit)
+inline float flip(float v, uint32_t signs, int j) { return sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v) ^ (((signs >> j) & 1u) << 31)); }
+inline void iq3s_group_f(const uint8_t* b, int g, float* w, const sycl::float4* gridf) {
+    const int ib32 = g >> 2, l = g & 3;
+    const uint8_t* qs = b + 2 + 8 * ib32;
+    const uint32_t qh = b[66 + ib32];
+    const float db = hb2f(b) * (1 + 2 * ((b[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0xf));
+    const uint32_t signs = b[74 + 4 * ib32 + l];
+    const sycl::float4 g1 = gridf[qs[2 * l] | ((qh << (8 - 2 * l)) & 256)];
+    const sycl::float4 g2 = gridf[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)];
+    w[0] = flip(db * g1.x(), signs, 0);
+    w[1] = flip(db * g1.y(), signs, 1);
+    w[2] = flip(db * g1.z(), signs, 2);
+    w[3] = flip(db * g1.w(), signs, 3);
+    w[4] = flip(db * g2.x(), signs, 4);
+    w[5] = flip(db * g2.y(), signs, 5);
+    w[6] = flip(db * g2.z(), signs, 6);
+    w[7] = flip(db * g2.w(), signs, 7);
+}
+// the byte grid with the sign put on as a sign-bit flip (variant 2): the same weights bit for bit
+inline void iq3s_group_s(const uint8_t* b, int g, float* w, const uint32_t* grid) {
+    const int ib32 = g >> 2, l = g & 3;
+    const uint8_t* qs = b + 2 + 8 * ib32;
+    const uint32_t qh = b[66 + ib32];
+    const float db = hb2f(b) * (1 + 2 * ((b[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0xf));
+    const uint32_t signs = b[74 + 4 * ib32 + l];
+    const uint8_t* g1 = (const uint8_t*) (grid + (qs[2 * l] | ((qh << (8 - 2 * l)) & 256)));
+    const uint8_t* g2 = (const uint8_t*) (grid + (qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        w[j] = flip(db * g1[j], signs, j);
+        w[j + 4] = flip(db * g2[j], signs, j + 4);
+    }
+}
+inline sycl::float4 grid_f(uint32_t v) { return sycl::float4(float(v & 0xff), float((v >> 8) & 0xff), float((v >> 16) & 0xff), float(v >> 24)); }
+// one row of an IQ3_S matrix against nc columns of float activations: mmv.cpp's mmv_iq3s with RPS 1 and KU 2 (FG: the
+// float grid, `grid` then float4 entries)
+template <int NC, int FG>
+inline void iq3s_row(sycl::sub_group sg, const uint8_t* wrow, int64_t nb, const float* x, int64_t cols, int nc, int lane, const void* grid, float* y,
                      int64_t rows, int64_t row) {
 #pragma clang fp contract(off)
     constexpr int KU = 2;
@@ -153,7 +189,9 @@ inline void iq3s_row(sycl::sub_group sg, const uint8_t* wrow, int64_t nb, const 
 #pragma unroll
         for (int u = 0; u < KU; ++u) {
             const int64_t k = k0 + u < nb ? k0 + u : nb - 1;
-            iq3s_group(wrow + k * SB, lane, wv[u], grid);
+            if constexpr (FG == 1) iq3s_group_f(wrow + k * SB, lane, wv[u], (const sycl::float4*) grid);
+            else if constexpr (FG == 2) iq3s_group_s(wrow + k * SB, lane, wv[u], (const uint32_t*) grid);
+            else iq3s_group(wrow + k * SB, lane, wv[u], (const uint32_t*) grid);
         }
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
@@ -216,11 +254,12 @@ struct Tab {
     int n;
 };
 
-template <int NC>
+template <int NC, int FG>
 void inproj_launch(sycl::queue& q, const Tab tab, const float* x, const block_q8_1* xq, int64_t cols, int nc, int groups) {
     const int64_t nb = cols / 256;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint32_t, 1> lut(sycl::range<1>(512), h);
+        sycl::local_accessor<uint32_t, 1> lut(sycl::range<1>(FG == 1 ? 1 : 512), h);
+        sycl::local_accessor<sycl::float4, 1> lutf(sycl::range<1>(FG == 1 ? 512 : 1), h);
         h.parallel_for(sycl::nd_range<1>(std::size_t(groups) * WARPS * WARP, WARPS * WARP), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
             const int grp = int(it.get_group(0));
             int m = 0;
@@ -230,11 +269,15 @@ void inproj_launch(sycl::queue& q, const Tab tab, const float* x, const block_q8
             const int lane = int(sg.get_local_id()[0]);
             const int64_t row = (int64_t) (grp - e.g0) * WARPS + sg.get_group_id()[0];
             if (e.type == T_IQ3_S) {
-                for (int i = (int) it.get_local_linear_id(); i < 512; i += WARPS * WARP) lut[i] = iq3s_grid[i];
+                for (int i = (int) it.get_local_linear_id(); i < 512; i += WARPS * WARP) {
+                    if constexpr (FG == 1) lutf[i] = grid_f(iq3s_grid[i]);
+                    else lut[i] = iq3s_grid[i];
+                }
                 sycl::group_barrier(it.get_group());
-                const uint32_t* grid = lut.template get_multi_ptr<sycl::access::decorated::no>().get();
+                const void* grid = FG == 1 ? (const void*) lutf.template get_multi_ptr<sycl::access::decorated::no>().get()
+                                      : (const void*) lut.template get_multi_ptr<sycl::access::decorated::no>().get();
                 if (row >= e.rows) return;
-                iq3s_row<NC>(sg, e.w + row * nb * SB, nb, x, cols, nc, lane, grid, e.y, e.rows, row);
+                iq3s_row<NC, FG>(sg, e.w + row * nb * SB, nb, x, cols, nc, lane, grid, e.y, e.rows, row);
             } else {
                 if (row >= e.rows) return;
                 q4k_row<NC>(sg, reinterpret_cast<const block_q4_K*>(e.w) + row * nb, (int) nb, xq, cols, nc, lane, e.y, e.rows, row);
@@ -363,10 +406,13 @@ int ns_llm_glm5next_kda_inproj(ns_gpu* g, const ns_llm_glm5next_mat* mats, int n
     if (q4k && !x_q8_1) return ns_fail("ns_llm_glm5next_kda_inproj: a Q4_K matrix needs the q8_1 activations");
     const auto* xq = static_cast<const block_q8_1*>(x_q8_1);
     const int nc = (int) ncols;
-    if (nc == 1) inproj_launch<1>(g->q, t, x, xq, n_in, nc, groups);
-    else if (nc == 2) inproj_launch<2>(g->q, t, x, xq, n_in, nc, groups);
-    else if (nc <= 4) inproj_launch<4>(g->q, t, x, xq, n_in, nc, groups);
-    else inproj_launch<8>(g->q, t, x, xq, n_in, nc, groups);
+    const int fg = ns_llm_glm5next_iq3s_fgrid(-1);
+#define NS_IP(FG) { if (nc == 1) inproj_launch<1, FG>(g->q, t, x, xq, n_in, nc, groups); \
+                    else if (nc == 2) inproj_launch<2, FG>(g->q, t, x, xq, n_in, nc, groups); \
+                    else if (nc <= 4) inproj_launch<4, FG>(g->q, t, x, xq, n_in, nc, groups); \
+                    else inproj_launch<8, FG>(g->q, t, x, xq, n_in, nc, groups); }
+    if (fg == 1) NS_IP(1) else if (fg == 2) NS_IP(2) else NS_IP(0)
+#undef NS_IP
     return 0;
     NS_CATCH
 }

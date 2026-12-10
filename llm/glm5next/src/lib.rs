@@ -50,7 +50,9 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "kv", env: "NS_KV", value: "q8|f16", help: "the latent cache's type (default q8)", at: At::Load },
     EngineOption { name: "prefill-chunk", env: "NS_PREFILL_CHUNK", value: "TOKENS", help: "a prompt chunk's tokens", at: At::Load },
     EngineOption { name: "pipeline", env: "NS_PIPELINE", value: "0|1", help: "a long prompt's chunks pipelined over two GPUs (default 1)", at: At::Load },
-    EngineOption { name: "drafts", env: "NS_DRAFTS", value: "1|2", help: "drafts a verify pass checks", at: At::Load },
+    EngineOption { name: "drafts", env: "NS_DRAFTS", value: "1|2|3", help: "drafts a verify pass checks at most", at: At::Load },
+    EngineOption { name: "mtp-stop", env: "NS_MTP_STOP", value: "P,Q", help: "greedy drafts kept while the draft block's top-1 p >= P and the running product of (0.25 + 0.75 p) >= Q (default 0,0: all)", at: At::Load },
+    EngineOption { name: "mtp-vocab", env: "NS_MTP_VOCAB", value: "N", help: "the draft head on ids below N + the control tokens (0: the whole head; a session past 10% outside drafts with the whole head)", at: At::Load },
     EngineOption { name: "ngram", env: "NS_NGRAM", value: "K", help: "up to K tokens drafted from the context's repeats (0: the draft block)", at: At::Load },
     EngineOption { name: "spec-sampling", env: "NS_SPEC_SAMPLING", value: "0|1", help: "speculative sampling at a temperature (0: argmax drafts)", at: At::Load },
     EngineOption { name: "spec-draft-temp", env: "NS_SPEC_DRAFT_TEMP", value: "X", help: "the draft distribution's temperature relative to the request's", at: At::Load },
@@ -60,6 +62,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "arena-mib", env: "NS_ARENA_MIB", value: "MIB", help: "the prompt path's temporaries", at: At::Load },
     EngineOption { name: "kda-fb-fuse", env: "NS_KDA_FB_FUSE", value: "0|1", help: "a KDA layer's f_b and g_b products (IQ4_NL) in one launch, quantization included (default 1)", at: At::Load },
     EngineOption { name: "kda-multi", env: "NS_KDA_MULTI", value: "0|1", help: "a KDA layer's six input products in one launch (default 1)", at: At::Load },
+    EngineOption { name: "iq3s-fgrid", env: "NS_GLM_IQ3S_FGRID", value: "0|1|2", help: "the IQ3_S decode products' weight decode: 0 byte grid x sign (default), 1 float grid + sign flip, 2 byte grid + sign flip (the same weights bit for bit)", at: At::Load },
+    EngineOption { name: "moe-shared-first", env: "NS_MOE_SHARED_FIRST", value: "0|1|2", help: "decode's router read-back: 1 one copy to pinned memory with the shared expert queued behind it (default), 2 one blocking read, 0 two blocking reads and the shared expert after the pick", at: At::Load },
     EngineOption { name: "glm-moe-fuseq", env: "NS_GLM_MOE_FUSEQ", value: "0|1", help: "decode's expert gate | up with the SwiGLU's q8_1 quantization in one launch (default 0)", at: At::Load },
 ];
 
