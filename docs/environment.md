@@ -1087,7 +1087,9 @@ docs/ports/mistral-large-4.md). Not run on a GPU yet: every default below is lin
 | `NS_ML4_CACHE_MARGIN_GIB` | 8 | MemAvailable the warm tier leaves | llm mistrallarge4 |
 | `NS_ML4_CACHE_DROP` | 1 | 0: the model files' pages earlier runs left in the page cache stay at load (by default dropped first) | llm mistrallarge4 |
 | `NS_ML4_DIRECT` | by the expert | 1: every expert read O_DIRECT; 0: all through the page cache; default the warm tier cached, the rest O_DIRECT (--opt-direct) | llm mistrallarge4 |
-| `NS_ML4_SPLITREAD` | 4 | Pieces an expert matrix is read in at once, each its own request to the drive | llm mistrallarge4 |
+| `NS_ML4_SPLITREAD` | 4 | Pieces an expert matrix is read in at once, each its own request to the drive (--opt-splitread) | llm mistrallarge4 |
+| `NS_ML4_READERS` | 32 | Threads of the mistrallarge4 reader pool that read expert pieces from the file (--opt-readers) | llm mistrallarge4 |
+| `NS_ML4_PIECE_ALIGN` | 0 | Bytes: cut an expert matrix's read pieces at multiples of this in the file (the first starts at the matrix, the last ends at it); 0: equal pieces from the matrix's start (--opt-piece-align) | llm mistrallarge4 |
 | `NS_ML4_DYNAMIC` | 1 | 0: the experts stay where the load put them; by default decode keeps each layer's most recently used in VRAM, the next in pinned memory (--opt-dynamic) | llm mistrallarge4 |
 | `NS_ML4_FREE` | 2 | VRAM places a layer keeps empty for experts coming in (decode) | llm mistrallarge4 |
 | `NS_ML4_LANE` | 1 | The copy lane (0, 1, 2 = alternating) pinned and file-read experts are copied into VRAM on | llm mistrallarge4 |
@@ -1098,6 +1100,10 @@ docs/ports/mistral-large-4.md). Not run on a GPU yet: every default below is lin
 | `NS_ML4_COLD_SKIP_PROMPT` | 0 (never) | APPROXIMATE: mistrallarge4 prompt passes leave out a routed expert in neither VRAM nor pinned memory that at most NS_ML4_COLD_SKIP_PROMPT_MAX of the pass's tokens picked, each with a routing weight under this (a short prompt otherwise reads ~65% of every layer's experts) | llm mistrallarge4 |
 | `NS_ML4_COLD_SKIP_PROMPT_MAX` | 8 | with NS_ML4_COLD_SKIP_PROMPT: the most tokens of a pass an expert left out may have | llm mistrallarge4 |
 | `NS_ML4_AHEAD` | 0 | Decode (off by default: the drive is the limit, wrong guesses take its bandwidth - prose tg 1.44 at 0, 1.35 at 4, 0.71 at 8): the next layer's routing guessed on the card (its norm and router on this layer's residual) and its best K guessed experts that are in the file read ahead; 0 = none, at most 12 (--opt-ahead) | llm mistrallarge4 |
+| `NS_ML4_AHEAD_CONF` | 0 | With NS_ML4_AHEAD: read ahead only guessed experts whose guessed routing weight (over the layer's 4 picks) is at least this (--opt-ahead-conf) | llm mistrallarge4 |
+| `NS_ML4_AHEAD_MARGIN` | 0 | With NS_ML4_AHEAD: read ahead only a guessed expert whose weight leads the next guessed pick's by at least this (--opt-ahead-margin) | llm mistrallarge4 |
+| `NS_ML4_AHEAD_AUTO` | 75 | With NS_ML4_AHEAD: read-ahead pauses for 16 tokens when under this percent of a window of 128 guessed experts was used by its layer; 0: never (--opt-ahead-auto) | llm mistrallarge4 |
+| `NS_ML4_AHEAD_SRC` | res | With NS_ML4_AHEAD: `sh`: the guess from this layer's residual plus its shared expert's output (a second router round trip after the shared expert), not the residual alone (--opt-ahead-src) | llm mistrallarge4 |
 | `NS_ML4_DSA` | 1 | 0: every row attends to all its positions (the indexer's keys are still kept); default: past the file's top_k (2048) positions the indexer's selection, as llama.cpp (--opt-dsa) | llm mistrallarge4 |
 | `NS_ML4_FUSE` | 1 | 0: decode's shared expert and layer 0's FFN as the plain launches; default with the silo: gate and up in one launch over one quantized input, SwiGLU with its own quantization (the plain launches' numbers bit for bit) (--opt-fuse) | llm mistrallarge4 |
 | `NS_ML4_SILO_ROUTE` | 1 | 0: the router's logits read back and routed on the host; default with the silo: routed on the card, a sub-group a row, the picks read back (--opt-silo-route) | llm mistrallarge4 |
