@@ -51,7 +51,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "prefill-chunk", env: "NS_PREFILL_CHUNK", value: "TOKENS", help: "a prompt chunk's tokens", at: At::Load },
     EngineOption { name: "pipeline", env: "NS_PIPELINE", value: "0|1", help: "a long prompt's chunks pipelined over two GPUs (default 1)", at: At::Load },
     EngineOption { name: "drafts", env: "NS_DRAFTS", value: "1|2|3", help: "drafts a verify pass checks at most", at: At::Load },
-    EngineOption { name: "mtp-stop", env: "NS_MTP_STOP", value: "P,Q", help: "greedy drafts kept while the draft block's top-1 p >= P and the running product of (0.25 + 0.75 p) >= Q (default 0,0: all)", at: At::Load },
+    EngineOption { name: "mtp-stop", env: "NS_MTP_STOP", value: "P,Q", help: "greedy drafts kept while the draft block's top-1 p >= P and the running product of (0.25 + 0.75 p) >= Q (default 0.88,0.70; 0,0: all)", at: At::Load },
     EngineOption { name: "mtp-gate", env: "NS_MTP_GATE", value: "G", help: "greedy: a draft only after a token the main model gave top-1 p >= G (else the draft block writes its cache alone; default 0: always)", at: At::Load },
     EngineOption { name: "mtp-vocab", env: "NS_MTP_VOCAB", value: "N", help: "the draft head on ids below N + the control tokens (0: the whole head; a session past 10% outside drafts with the whole head)", at: At::Load },
     EngineOption { name: "ngram", env: "NS_NGRAM", value: "K", help: "up to K tokens drafted from the context's repeats (0: the draft block)", at: At::Load },
