@@ -153,12 +153,12 @@ fn ahead() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| env_usize("NS_ML4_AHEAD", AHEAD_DEFAULT).min(PF_SLOTS / 2))
 }
-/// 2 by default since 2026-12-09: the guesses go in the reader pool's second queue, a few pieces deep, once the layer's
-/// own reads are in (the drive's idle time: ~240 ms a token while the GPU finishes the layer and the next attention), and
-/// the next layer drops what it does not want before it is read. hardac1 prose, 128 tokens, exact (the same text): with
-/// NS_ML4_PIECE_COPY tg 1.46-1.47 at K 0, 1.60-1.61 at K 2 (83% of the guessed reads used). The old way (read at once,
-/// beside the layer's own reads, no limit): K 0 tg 1.44, K 4 1.35, K 8 0.71
-const AHEAD_DEFAULT: usize = 2;
+/// 4 by default since 2026-12-10: the guesses go in the reader pool's second queue, at most NS_ML4_AHEAD_QD pieces in
+/// flight, the wanted reads always first; the next layer moves the guesses it wants to the front and drops the rest
+/// before they are read. hardac1 prose, 128 tokens, exact (the same text), with NS_ML4_PIECE_COPY: tg 1.47 at K 0, 1.63
+/// at K 2, 1.66-1.67 at K 4 (63% of the guessed reads used), 1.64 at K 6, 1.61 at K 8. The old way (read at once beside
+/// the layer's own reads, no depth limit): K 0 tg 1.44, K 4 1.35, K 8 0.71
+const AHEAD_DEFAULT: usize = 4;
 
 /// NS_ML4_AHEAD_CONF=W: a guessed expert is read ahead only when its guessed routing weight (over the layer's `used` picks)
 /// is at least W (default 0: every one of the best K); NS_ML4_AHEAD_MARGIN=M: and it leads the next guessed pick by at
@@ -172,7 +172,7 @@ fn ahead_gate() -> (f32, f32) {
 /// guessed experts, fewer than P percent were used by their layer (default 75; 0: never)
 fn ahead_auto() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| env_usize("NS_ML4_AHEAD_AUTO", 75))
+    *N.get_or_init(|| env_usize("NS_ML4_AHEAD_AUTO", 0))
 }
 /// NS_ML4_AHEAD_SRC=sh: the guess made from this layer's residual plus its shared expert's output (read back after the
 /// shared expert ran, a second round trip) instead of the residual alone (default `res`)
@@ -187,11 +187,12 @@ fn piece_copy() -> bool {
     static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("NS_ML4_PIECE_COPY").map_or(true, |v| v != "0"))
 }
-/// NS_ML4_AHEAD_DEFER=0: a layer's guesses for the next one are read at once (behind its own reads); by default once its
-/// own reads are in, when the drive would go idle
+/// NS_ML4_AHEAD_DEFER=1: a layer's guesses for the next one wait until its own reads are in; by default (0) they are
+/// queued at once - the guessed queue's depth (NS_ML4_AHEAD_QD) already keeps them from crowding the wanted reads, and
+/// starting early wins (hardac1 prose: K 2 tg 1.60 deferred, 1.63 at once; K 4 1.66 / 1.67)
 fn ahead_defer() -> bool {
     static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("NS_ML4_AHEAD_DEFER").map_or(true, |v| v != "0"))
+    *N.get_or_init(|| std::env::var("NS_ML4_AHEAD_DEFER").is_ok_and(|v| v == "1"))
 }
 /// NS_ML4_AHEAD_DRY=1 (measurement): the guesses are made (and logged with NS_ML4_AHEAD_LOG) but nothing is read
 fn ahead_dry() -> bool {
