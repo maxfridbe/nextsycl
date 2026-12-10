@@ -274,12 +274,12 @@ fn drafts() -> usize {
 
 /// NS_MTP_STOP="P,Q" (greedy drafts): a draft is kept only while the draft block's top-1 probability is at least P and the
 /// running product of (0.25 + 0.75 p) over the step's drafts at least Q; past it no further draft (none at all: a plain
-/// one-token pass). Default "0.88,0.70" (glm53-reap50.md: prose tg +10%, code +6% over keeping every draft); "0,0" keeps
+/// one-token pass). Default "0.7,0.6" (glm53-reap50.md: prose tg +12%, code +7%, a 2K document -1% against keeping every draft); "0,0" keeps
 /// every draft. The committed tokens do not depend on it
 fn mtp_stop() -> (f32, f32) {
     static V: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        let v = std::env::var("NS_MTP_STOP").unwrap_or_else(|_| "0.88,0.70".into());
+        let v = std::env::var("NS_MTP_STOP").unwrap_or_else(|_| "0.7,0.6".into());
         let mut it = v.split(',').map(|x| x.trim().parse::<f32>().unwrap_or(0.0));
         (it.next().unwrap_or(0.0), it.next().unwrap_or(0.0))
     })

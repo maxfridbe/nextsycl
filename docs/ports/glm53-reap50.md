@@ -115,10 +115,16 @@ B70 22-44.
 | shared expert | 1.8 | 1.4 |
 | hc pre | 1.1 | 1.0 |
 
-The B65's KDA input products are 317 us a layer for 48 MB: bandwidth, not launch cost (a launch is ~10 us). The host
-chooses a layer's experts in 0.08 ms a token (`ROUTE_HOST_NS` 0.01 s for 128 tokens); the "router wait" (6.2 s for 128
-tokens) is the GPU still finishing the layer, not idle time. **Step 4 (router on the card): dropped**, the gap it could
-save is under 0.1 ms a token, far from the plan's 1.5 ms bar.
+**Corrected (second pass, below):** these per-card numbers include the 41-token prompt pass (one of the 129 rows
+divided by) - about 10% too high for decode alone. Two conclusions drawn from them were wrong:
+- *"The B65's KDA input products are bandwidth-bound."* 48 MB in ~300 us is ~160 GB/s, but the B65 reads a Q4_K
+  matrix at 279 GB/s cold, and its IQ3_S kernel runs 197 GB/s with the matrix in L2 against 179 cold: the IQ3_S
+  products are bound by the kernel's decode work (the B65/B70 rate ratio, 0.56, follows the cards' core counts, not
+  their memory), not by DRAM.
+- *"Router on the card saves under 0.1 ms."* `ROUTE_HOST_NS` timed only the host's pick. The card idles from the end of
+  the router products through two blocking read-backs, the pick, `ensure` and the next submits: measured from device
+  stamps (`MoE bubble`), 0.63 ms a token on the B65 and 1.72 on the B70 (decode alone) - 2.3 ms, 5% of a token. The
+  second pass removes it by reordering, not by moving the router.
 
 Baseline tg (this build before the round): 20.52 / 20.51 / 20.60 (first batch), 20.80 / 21.00 / 20.51 (the batch beside
 the A/B below); the box's other jobs move a run by about 0.25.
@@ -132,7 +138,138 @@ the A/B below); the box's other jobs move a run by about 0.25.
 | 3 down kernel `NS_GLM_MOE_KU` 1 / 4 (a sweep) | | 21.10, 20.82 / 21.01, 20.80 (default 2: 20.77) | no change (noise) |
 | 3 down kernel `NS_GLM_MOE_RPG` 2 / 8 rows a work-group (new knob) | | 20.90, 20.87 / 20.89, 20.80 | no change (noise) |
 
-Steps 1 and 2 together: about +1.5% (tg 20.8 -> 21.05), a third of the plan's ~2.5-3 ms: the launches are cheaper than
-estimated and the products are bandwidth-bound. Step 3's fusion is exact but not a win (its work-group tile of 32 rows
+Steps 1 and 2 together: about +1.5% (tg 20.8 -> 21.05) in this pass; re-measured on/off in the second pass (3 runs
+each, interleaved): **+0.9%** (21.25 -> 21.44); either one alone is within noise. The launches are cheaper than
+estimated (the products' cost is decode work, see the correction above). Step 3's fusion is exact but not a win (its work-group tile of 32 rows
 loses the persistent kernel's table reuse); kept as a switch. The plan's ~21 target is met only at its low end.
 Step 5 (ping-pong KDA banks, ~0.2-0.3 ms and only on a rejected draft) was not started.
+
+## Second pass (2026-12-09 evening): the router bubble, MTP drafting
+
+Everything below is exact: greedy ids of the prose and code prompts (256 tokens, MTP on and off) and the 2K-token
+prompt (MTP) have the same md5 as main's build (6244ad6d, its own silo: prose 602da042, code 713f5797, pp2k
+fb28732b), `spec-check` worst difference 0 (46 rows). New kernels: none kept. tg is `--gpu 1,0`, 256 tokens,
+3 runs a row, the variants interleaved in one batch (the box ran other agents' builds and a llama.cpp dump beside some
+batches: a row with an outlier says so).
+
+**Measuring decode alone.** `NS_PROFILE=gpu` sections divided by tokens include the prompt pass, so each profile is
+now two runs (32 and 160 tokens) and the difference / 128. New sections: `MoE bubble (read-back, pick)` (device time
+from the last work queued before the read-back to the next work queued after the pick: the card idle), `hc post`, and
+`= layers' device span` (a part's whole layer loop on the device).
+
+| ms a token, decode | B65 before | B65 after | B70 before | B70 after |
+|---|---:|---:|---:|---:|
+| MoE bubble | 0.63 | 0.00 | 1.72 | 0.08 |
+| layers' device span | 27.6 | 27.0 | 25.0 | 25.0 |
+| routed experts | 11.2 | 11.4 | 10.9 | 11.3 |
+| KDA (input products) | 7.5 (4.3) | 7.7 | 4.7 | 4.8 |
+| MLA / shared expert / hc pre | 2.3 / 1.6 / 0.9 | 2.3 / 1.5 / 0.9 | 2.5 / 1.2 / 0.9 | 2.6 / 1.2 / 0.9 |
+
+(0.08 ms is the profile's resolution here: 0.01 s / 128.)
+
+**Step 2a, `NS_MOE_SHARED_FIRST` (kept, default 1).** Decode puts the router's and the guess's logits in one buffer
+(the guess from a 256-byte boundary), copies it in queue order into pinned host memory, queues the routing-free shared
+expert behind the copy, and spins on the landing area (a sentinel; past 1 s it syncs the queue, which holds the copy).
+The card computes the shared expert while the host waits and picks. Mode 2 (one blocking read, the old order) and 0
+(main's two reads) stay for comparison. tg: main 20.92 / 20.71 / 20.93; mode 0 21.00 / 21.05 / 21.16; mode 2 21.08 /
+21.32 / 21.30; **mode 1 21.54 / 21.52 / 21.51** (+2.2% over mode 0, +3.1% over main with the KDA fusions).
+
+**Step 2b, router top-k on the card and device-side expert dispatch: dropped.** With the bubble at 0.00 / 0.08 ms a token
+there is nothing left for them to hide, and a card top-k is not exact for free: the host's sigmoid uses libm's
+`exp`, the card's differs in the last bit, so near-ties could pick other experts. A dispatch without any read-back
+would only work for layers whose experts are all resident at queue time, which only the host knows (two B65 layers are
+whole in VRAM; ~7 experts a token are swapped in).
+
+**Graphs (the earlier rejection re-checked): not built.** The device work of both cards (sections, bubble excluded) is
+~48 ms a token against a wall of ~46.5 ms at tg 21.5 (the profile's own stamps cost ~1-2 ms a card): the cards are
+busy nearly the whole token now that the bubble is gone, and a span's unattributed time (span minus its sections, ~1.9
+ms a card) is mostly the ~300 profiling stamps themselves. Graph replay could save at most ~1 ms a token.
+
+**Argmax on the card: not built.** The head's logits read-back (620 KB, the GPU synced first) is 0.08 ms a token (host,
+`~ head logits read-back`), plus a host argmax of ~0.05 ms: ~0.3% at most.
+
+**IQ3_S decode-work variants (dropped, code removed).** Since the IQ3_S products are bound by decode work, two
+exact variants of the weight decode (mmv.cpp, kda.cpp) were proved bit-identical in the harness (1..8 columns, attn_q,
+an expert, the shared down, the six input products) and timed hot, one column, B65 / B70:
+
+| decode | attn_q 8192x4096 | expert 2048x4096 | six input products |
+|---|---:|---:|---:|
+| byte grid x sign (current) | 73.0 / 38.0 us | 22.4 / 11.2 | 242 / 143 |
+| float grid in local memory + sign-bit flip | 83.0 / 43.9 | 25.5 / 12.5 | 262 / 151 |
+| byte grid + sign-bit flip | 72.7 / 38.1 | 22.4 / 11.3 | 242 / 143 |
+
+The float grid's 16-byte local loads cost more than the conversions they save; the flip alone is what the compiler
+already emits. tg with the float grid (mode 1): 21.27 / 21.17 / 21.13 against 21.54 / 21.52 / 21.51.
+
+**Expert time without swaps.** `NS_FREE_MISSES=1` (wrong output: misses read resident slots; prefetches still copy):
+tg 23.25 / 23.18 against ~21.5, so swap-ins still cost ~4 ms a token. Per card, decode, the expert kernels read gate | up
+at ~195 GB/s and down at ~170 on the B70 (single-matrix rate 258 cold) and ~168 / ~116 on the B65 (144): the B70's
+experts are well below its own one-matrix rate, so "the expert gap is mostly the card mix" holds only for the B65.
+
+**Earlier fusions re-verified** (mode 1, 3 runs each, interleaved): both on 21.47 / 21.35 / 21.50; f_b+g_b off 21.54 /
+21.24 / 21.35; six-input off 21.39 / 21.41 / 21.41; both off 21.18 / 21.26 / 21.31; `NS_GLM_MOE_FUSEQ=1` 21.42 / 21.20 /
+21.46. Kept as they are (both on, FUSEQ off).
+
+### MTP
+
+MTP was slower than no MTP on prose: main 18.06 (MTP) against 20.88 (none). The draft block's drafts are accepted 74
+of 182 on the prose prompt (41%), 96 of 159 on code (60%), 61 of 66 on the 2K prompt; a rejected draft costs a two-row
+verify pass (up to 16 experts a layer: the B70's routed experts ~16.5 ms a token with MTP against ~11.3 without, profile) plus the
+draft (~3 ms a step). `NS_MTP_HID=normed` does not change it (76 of 180, 99 of 156).
+
+**Draft head part, `NS_MTP_VOCAB` (kept, default 65536).** The draft block's head on ids [0, 65536) (GLM's BPE ranks)
+plus the 60 control tokens (65,596 of 154,880 rows); a session with more than 10% of its committed tokens outside it
+drafts with the whole head (qwen4's rule). A draft call 3.44 -> 3.02 ms (-12%, device), acceptance 74 of 182 -> 75 of
+181 (prose), ids identical. tg (prose MTP; the box was busy for runs 2): 18.43 / 14.13* / 18.67 -> 18.92 / 15.95* / 18.83.
+
+**Draft policy, `NS_MTP_STOP=P,Q` (greedy) and `NS_DRAFTS` up to 3.** A draft is kept while the draft block's top-1
+p >= P and the running product of (0.25 + 0.75 p) >= Q; else no further draft (none: a plain one-token pass). First
+with the suggested 0.88,0.70:
+
+| prose, tg (drafts accepted) | run 1 | run 2 | run 3 |
+|---|---:|---:|---:|
+| MTP, 1 draft, no stop (head part) | 18.92 (75/181) | 15.95* | 18.83 |
+| `NS_DRAFTS=2`, no stop | 14.98 (84/245) | 14.96 | 14.94 |
+| 1 draft + stop | 20.57 (21/25) | 20.39 | 20.51 |
+| `NS_DRAFTS=2` + stop | 20.25 (21/26) | 20.39 | 20.39 |
+| `NS_DRAFTS=3` + stop | 20.25 (21/26) | 20.46 | 20.30 |
+
+Code: no stop ~21.8 (97/158), 1 draft + stop **22.69** (66 of 69), `NS_DRAFTS=2` no stop 18.48 (115/219).
+The stop takes most of the verify cost away, but on prose each step still runs the draft block (3 ms) to learn its p:
+no-MTP (~21.5) stays ahead there. **`NS_MTP_GATE=G`** skips the draft when the main model's own top-1 p on the token just
+committed is below G, and then the draft block only writes its cache: `NS_MTP_CACHE_ONLY` (default 1) makes every
+head-less draft-block pass (prompt passes included) stop after its attention - nothing reads its FFN half.
+
+The final build (all of the above; head part on, gate off), 3 runs, interleaved with main's build (same batch):
+
+| tg (drafts accepted) | prose | code |
+|---|---|---|
+| main, no MTP | 20.83 / 20.85 / 20.77 | 20.98 / 21.04 / 21.15 |
+| this branch, no MTP | 21.39 / 21.53 / 21.34 | 21.77 / 21.80 / 21.74 |
+| MTP, every draft kept | 18.59 / 18.79 / 18.84 (75/181) | 21.85 / 21.01 / 21.79 (97/158) |
+| MTP + stop 0.88,0.70 | 20.59 / 20.56 / 20.66 (21/25) | 22.85 / 22.74 / 22.89 (66/69) |
+| + `NS_MTP_GATE=0.5` | 20.61 / 20.44 / 20.55 (18/22) | 22.70 / 22.55 / 22.78 (65/67) |
+| + `NS_MTP_GATE=0.8` | 20.76 / 20.67 / 20.80 (13/15) | 22.48 / 22.51 / 22.39 (52/54) |
+| `NS_DRAFTS=2` + gate 0.5 + stop | 20.49 / 19.98 / 20.48 (18/23) | 23.00 / 22.84 / 22.77 (72/74) |
+
+The gate is within noise (prose +0.7% at 0.8, code -1.6%): kept as a switch, default off. Two drafts with the stop do not
+beat one. The 2K document (128 tokens, MTP) then showed the stop's cost where drafts are good: main 19.85 / 20.00 /
+20.02 (61/66), no stop 19.72 / 11.95* / 19.69 (58/69), stop 0.88,0.70 18.92 / 14.89* / 18.87 (32/32; * the box busy),
+whole head + stop 19.01 / 18.85 / 18.95 (35/35). A sweep of the thresholds (2 runs each):
+
+| `NS_MTP_STOP` | prose | code | 2K document |
+|---|---|---|---|
+| 0,0 (every draft) | 18.45 / 18.52 (75/181) | 21.57 / 21.51 (97/158) | 19.77 / 19.65 (58/69) |
+| 0.5,0.5 | 20.32 / 20.61 (56/90) | 22.38 / 22.41 (87/121) | 19.63 / 19.65 (49/54) |
+| **0.7,0.6 (default)** | **20.70 / 20.65 (41/59)** | **23.16 / 23.09 (80/90)** | **19.53 / 19.50 (44/46)** |
+| 0.88,0.70 | 20.47 / 20.58 (21/25) | 22.70 / 22.88 (66/69) | 18.88 / 18.88 (32/32) |
+
+**Kept: `NS_MTP_STOP=0.7,0.6` by default** - with MTP, prose +12% and code +7% against keeping every draft, the 2K
+document -1%. On prose, MTP with the stop (20.7) is still below no MTP (21.4): the draft block's ~3 ms a step to learn
+p is not repaid at 41-69% acceptance. The 2K document loses 3 accepted drafts to the head part (61/66 whole head on
+main against 58/69); its tg with the stop is the same either way (19.01 / 18.85 / 18.95 whole, 18.92 / 18.87 part).
+
+**Rollback banks (plan step 5): not built.** A rejected draft copies the KDA states back (~4 MB a layer, 17 layers a
+card). The B70's copies overlap the B65's next layers; the B65's ~0.3 ms runs per rejection, ~0.05 ms a token at the
+measured rates. **Expert down tiling:** the earlier KU / RPG sweeps were noise and the down kernel is decode-work-bound
+like the dense ones; not pursued.
