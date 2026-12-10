@@ -11,7 +11,7 @@ licence from Mistral (internal use and embedded end-user products exempt).
 **Status (2026-12-05, evening): first GPU runs done on hardac1 (B65 + B70).** It loads, matches llama.cpp layer by layer
 (teacher-forced every layer >= 0.99997, logits 0.99994; the same 16 greedy tokens), the DSA selection past 2,048
 positions matches llama.cpp's, chat works (thinking split out by the server), and the speed rows are measured - see
-"First GPU runs" at the end. Not registered in production.
+"First GPU runs" at the end. Not registered in production. **2026-12-10: decode tg 1.37 -> 1.66 on prose, 1.18 -> 1.45 on code, exact** (piece copies + guesses in a second read queue: "Read schedule round" at the end).
 
 ## The model (from the shards' headers and llama.cpp's src/models/mistral-large4.cpp)
 
@@ -225,7 +225,7 @@ are the drive's too: a 33-token pass touches ~65% of each layer's experts, ~15 s
 | 4 (was the default) | 1.35 | 18,765 / 11,669 | 765 GiB |
 | 8 | 0.71 | 52,180 / 15,295 | 1,502 GiB |
 
-The text is the same at 0 and 4 (md5 7bc0b09f). Default now 0.
+The text is the same at 0 and 4 (md5 7bc0b09f). Default now 0 - since 2026-12-10 4 again, read in a second queue behind the wanted reads (tg 1.47 -> 1.66): "Read schedule round" at the end.
 
 **Prompt rows a pass** (doc8k, 8,421 tokens, pinned 40 GiB): 4,096 rows pp 68.9 / tg 1.17; **8,192 rows pp 89.0** / tg 1.18
 (every pass streams the ~150 GiB of experts that are off the cards: half the passes, ~30% faster). Decode takes the bigger
@@ -332,3 +332,114 @@ the share of rows whose likeliest token is the text's. File reads a token: one-t
   live bitmaps (`plan::sel_bytes`) and decode's small arena (0.25 GiB). The same 64K run after the fix: peak **29.47 GiB a card
   (2.42 GiB free)**, pp 96.5, the same output (md5 0f8a4ef1). 128K therefore fits too (the bitmaps there 2 x 128 MiB,
   now in the plan), at fewer VRAM experts.
+
+## Read schedule round (2026-12-09/10): piece copies, and guesses read in a second queue
+
+The review's item 2 (docs/ports/moe-speedup-review-2026-12-09.md) on hardac1, exact throughout: only the read schedule
+changes, and every run below printed the same greedy text as main's build (md5 `2b64fd67`: prose, 128 tokens, with the
+silo; the doc's `7bc0b09f` was 256 tokens). Harness `/var/mnt/4TBSSD/ml4w2`: `b2.sh` waits for idle, takes both cards'
+locks and runs every config once per lock hold in a fresh process, three holds; `llm generate --gpu 1,0 --ctx 4096 --temp
+0 --ignore-eos`, the 33-token prose prompt, 128 tokens, pinned 40 GiB, no expert profile, MemAvailable >= 52 GB before
+each run. `ref` is main (6244ad6d); the other builds are this branch with switches.
+
+**Result: prose tg 1.37 -> 1.66 (+21%; runs 1.61-1.67), exact, by two defaults: `NS_ML4_PIECE_COPY=1` and `NS_ML4_AHEAD=4` in the
+new guessed-read queue.**
+
+### What a token's time is (measured)
+
+- **The drive's ceiling** (fio 3.40 on the shards, read-only O_DIRECT, under both GPU locks): random 2 MiB reads 3.3
+  GB/s with 12-16 psync jobs, 3.9 with libaio QD16-32, 8 MiB x 4 jobs 4.2, sequential 4.5; 128 KiB QD64 1.4. The P310's
+  "~6 GB/s" does not exist for this pattern. One fio pair (1 MiB x 16, 4 MiB x 8) gave 1.1 GB/s - the drive is noisy -
+  and io_uring is refused in the container.
+- **The engine reads at that ceiling**: a layer's own reads, first issue to last piece's end, average **3.3-4.05 GB/s**
+  (the new `[achieved file read bandwidth ...]` line; 3.32 and 4.05 for the same build and text in two runs). So A1-A4
+  have no room. The earlier agent's runs (two each): SPLITREAD 8 / 16 and READERS 64 with SPLITREAD 8 1.37-1.38 against
+  1.37-1.38; PIECE_ALIGN 64 KiB 1.31 / 1.19, 1 MiB 1.38 / 1.34. **Refuted**: "the drive gives ~3.3 against ~6" - ~3.9
+  GB/s is this drive's random-read ceiling.
+- **Misses a layer** (127 tokens): 0 file misses 3,163 layers, 1-2 5,016, 3-4 838, 5 or more 0. **Verified**: waves of 8
+  never split (A6 has nothing to do).
+- **GPU idle per layer** (`NS_PROFILE=gpu`: device stamps on the compute queue around every host wait; per-layer table in
+  the report). One token: attention 96 ms + MoE half 633 ms on the cards' clocks, of which the GPU idles **457 ms waiting
+  for file reads**, 1.6 ms in the routers' read-backs and 1.9 ms in the host's turn (routing, places, issuing reads);
+  wall 738 ms. The read-back and host turn are not worth shortening (the silo router's picks and weights are now one
+  read-back instead of two anyway). The reads take ~500 ms a token (~2.0 GB at ~4 GB/s), so **the drive idled ~240 ms a
+  token** while the GPU copied each read expert into VRAM (~1.2 ms each), ran it, and ran the next layer's attention.
+  That idle time was the headroom, not the drive's speed. With the new defaults: attention 99.9 + MoE 494.9 ms, the GPU idle 350.7 ms on file reads (1.7 read-back, 2.1 host turn), wall 604 ms.
+- **The guess** (`NS_ML4_AHEAD_LOG`, guesses made but not read with `NS_ML4_AHEAD_DRY=1`): the next layer's routing from
+  this layer's residual is better than the old 62% said. For file-tier experts: rank 1 90.6%, rank 2 77.8%, rank 3 61.7%,
+  rank 4 40.0% (prose; code 92.0 / 76.3 / 58.3 / 40.5); by weight, >= 0.3 is 98-100% right. K 2 is 83.5% precise and
+  covers 35% of the file misses, K 4 63% and 65%. **Partly refuted**: the "stale residual" costs only the lower ranks;
+  62% was K 4 unfiltered. The previous token's picks as the guess: 15% (rank 1), 9.5% (K 4) - dropped.
+- **Bounce copy (A3)**: reading O_DIRECT straight into the pinned staging fails - Level Zero host allocations answer
+  O_DIRECT with EFAULT. Built (slots laid out page by page as the file), 0 reads landed in place, removed.
+- **Page cache instead of O_DIRECT (A5)**, `NS_ML4_DIRECT=0` with the new defaults: tg 1.45 against 1.60 (one run) -
+  stays O_DIRECT.
+
+### Changes (prose tg, three lock holds each, all exact)
+
+| config | tg per hold | |
+|---|---|---|
+| main (`ref`) | 1.34 / 1.29 / 1.37, 1.37 / 1.34 / 1.37, 1.36, 1.35 | **1.37** |
+| this branch, every new switch off | 1.37 / 1.36 / 1.37 | 1.37 (the measurements cost nothing) |
+| `NS_ML4_PIECE_COPY=1` | 1.47 / 1.46 / 1.47 (+1.45, 1.47) | **1.47 (+7%)**, kept, default 1 |
+| + AHEAD 2, deferred | 1.61 / 1.60 / 1.60, 1.60 x 3 | 1.60 |
+| + AHEAD 2, queued at once | 1.63 x 3 | 1.63 |
+| + AHEAD 2, deferred, QD 8 | 1.60 x 3 | 1.60 (QD 4 is enough) |
+| + AHEAD 3, CONF 0.2, auto-off 75% | 1.52 / 1.52 / 1.51 | 1.52 (paused 6,090 layer passes) |
+| + AHEAD 4, CONF 0.2 (auto-off 55% / off) | 1.61 x 3 / 1.63 x 3 | 1.63 |
+| + AHEAD 4, deferred, auto-off off | 1.67 / 1.66 / 1.66, 1.61 / 1.66 / 1.61 | 1.65 |
+| + **AHEAD 4, queued at once** (the new defaults) | 1.67 / 1.61 / 1.67, 1.67, 1.67 | **1.66 (+13% over piece copies, +21% over main)**, kept, default |
+| + AHEAD 6, deferred | 1.64 x 3 | 1.64 |
+| + AHEAD 8, at once | 1.61 / 1.61 / 1.62 | 1.61 |
+| + `NS_ML4_EXTRA_GIB=2` (decode places in spare VRAM) | 1.63 (one hold; only the B65 took extra) | +2%: below the bar, off |
+
+- **Piece copies (`NS_ML4_PIECE_COPY`, default 1)**: a read expert's ~12 pieces go to VRAM on the copy lane each as it
+  lands, so the copy runs beside the drive and the products wait only for the last piece's copy (guesses too).
+- **Guesses in a second queue (`NS_ML4_AHEAD`, default 4; `_QD` 4, `_DEFER` 0, `_AUTO` 0)**: the old read-ahead started
+  its guesses beside the layer's own reads with no limit, so wrong guesses delayed the wanted reads (old: K 4 1.35, K 8
+  0.71). Now guesses wait in the reader pool's second queue, which a worker takes only with no wanted read waiting and
+  fewer than 4 guessed pieces in flight. At the next layer's routing a guess it wants moves its unread pieces to the
+  front (`store::promote`), one it does not want is cancelled before it is read and its slot comes back once nothing of
+  it is in flight. Because wrong guesses are now nearly free, the confidence gate and the auto-off (both kept as
+  switches, off) only cost hits. The guessed row is routed on the card for any K up to the silo's 16 (K above 4 used to
+  send the routing to the host, which changes the bits).
+- **More decode places (`NS_ML4_EXTRA_GIB`)**: decode turned the 4.75 GiB prompt arena into empty places but left
+  3.3-3.6 GiB free on each card; 2 GiB more (keeping 1.75 GiB free) cut file reads 5% and gave +2% tg - below the 5% bar,
+  so off. (A first build counted the cap wrong and left 1.03 GiB free on each card for one hold: fixed.) On the B70 the
+  free-memory query left no room for more places; not chased.
+- **The earlier agent's batch** (`/var/mnt/4TBSSD/ml4w`): the method was sound (one prompt, md5 per run, fresh processes,
+  MemAvailable gate) but it ran **without the silo** (its binaries were copied away from `dist/silo`: "no silo"), one or
+  two runs a config, and its read-ahead variants read at once beside the wanted reads. Its numbers against 1.37-1.38:
+  K 1 1.39, K 1 conf 0.5 1.40, K 2 1.08, K 3 conf 0.1 1.20, K 2 from residual + shared expert (`NS_ML4_AHEAD_SRC=sh`)
+  1.44, K 4 sh conf 0.15 1.28, K 2 conf 0.3 1.33 - the schedule, not the guess, was the problem. Its gate, auto-off,
+  `sh` source, READERS and PIECE_ALIGN stay as switches (off).
+
+**Other prompt** (code: an 8,000-character Rust excerpt to explain and test, 2,236 tokens): main tg 1.18 / 1.18, the
+new defaults **1.45 / 1.45 (+23%)**, the same text (md5 `a2ac74d9`), pp 52 unchanged (prompt passes also take the piece
+copies; they take no guesses).
+
+### Also asked (2026-12-10)
+
+- **Drafts without a draft model (prompt lookup)**: not built. A verify pass of r rows reads the union of the rows'
+  experts; from the logged picks (consecutive tokens' rows) a 2-row pass reads **1.96x** the file experts of one row (88 ->
+  174 a pass on code), 3 rows 2.91x, 4 rows 3.84x - near linear: few experts are shared by neighbouring tokens (ling3
+  measured 1.59x at 2 rows). With the reads ~70% of a pass, a 2-row pass costs ~1.67 one-row passes, so a draft must be
+  accepted >= ~67% of the time to pay. Acceptance simulated exactly on the greedy outputs (the last 1-4 tokens looked up
+  in prompt + output, verify keeps the matching prefix): code explanation 16 of 72 drafts (22%); a quoting request
+  ("rewrite this file adding doc comments", 192 tokens, still thinking) 47 of 104 (45%); only drafts after a 4-token
+  match reach 71% (17 of 24), on 2% of the passes - a gain under 0.5%. Pays only on long verbatim copies (~90%
+  acceptance: +14% on those passes).
+- **Resident-expert placement / profile**: a static placement of the top 38 experts a layer (~30%, what VRAM + pinned hold)
+  chosen from one text's decode counts holds 57% of another text's picks (code -> quote 57.0%, quote -> code 56.3%);
+  ranking the layers' room by count concentration instead of evenly adds 0.2-0.3 points (no gain from per-layer
+  weighting); the test text's own counts (an oracle) would hold 77%. The live engine already reaches 70% on the cards with
+  recency places on top. Using freed VRAM: `NS_ML4_EXTRA_GIB` above (+2%). A broader profile was not re-run (the doc's
+  four-run profile gave +7%); the gap to the oracle is the texts' difference, not the weighting.
+- **Argmax on the card**: not built - the head's read-back is 0.8 MB (~0.1 ms over PCIe) plus a host scan of 204,800
+  floats (~0.1-0.2 ms) in a ~600 ms token: < 0.05%, under the run-to-run noise.
+
+### Left
+
+- With the defaults the drive is busy nearly the whole token: what is left is its ceiling (~3.9 GB/s random) and the
+  bytes (~2 GB a token). A second drive (the replica idea above), fewer file experts (VRAM, pinned, profile) or the
+  approximate cold skip are the levers.
