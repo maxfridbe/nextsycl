@@ -429,13 +429,22 @@ impl Ops {
     /// Up to 8 Q8_0 products in one launch (ns_ds41_q80_multi): y_i [ncols][rows_i] = W_i [rows_i][n_in] . x_i, x_i Q8_1
     /// blocks (ncols columns of n_in) at byte x_i.1 of x_i.0 - the same numbers as one `mmvq` each
     pub fn q80_multi(&self, w: &[&DevBuf], x: &[(&DevBuf, usize)], y: &[(&DevBuf, usize)], rows: &[usize], n_in: usize, ncols: usize) -> Result<()> {
+        self.dense_multi(false, w, x, y, rows, n_in, ncols)
+    }
+    /// The same for Q6_K matrices (ns_ds41_q6k_multi: n_in a multiple of 256) - the same numbers as one `mmvq` each
+    pub fn q6k_multi(&self, w: &[&DevBuf], x: &[(&DevBuf, usize)], y: &[(&DevBuf, usize)], rows: &[usize], n_in: usize, ncols: usize) -> Result<()> {
+        self.dense_multi(true, w, x, y, rows, n_in, ncols)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn dense_multi(&self, q6k: bool, w: &[&DevBuf], x: &[(&DevBuf, usize)], y: &[(&DevBuf, usize)], rows: &[usize], n_in: usize, ncols: usize) -> Result<()> {
         let nm = w.len();
-        if nm == 0 || nm > 8 || x.len() != nm || y.len() != nm || rows.len() != nm || !n_in.is_multiple_of(32) || n_in < 1024 || !(1..=8).contains(&ncols) {
-            return Err(Error(format!("q80_multi: {nm} matrices of {n_in} inputs, {ncols} columns")));
+        let shape = if q6k { n_in.is_multiple_of(256) && n_in >= 256 } else { n_in.is_multiple_of(32) && n_in >= 1024 };
+        if nm == 0 || nm > 8 || x.len() != nm || y.len() != nm || rows.len() != nm || !shape || !(1..=8).contains(&ncols) {
+            return Err(Error(format!("dense_multi: {nm} matrices of {n_in} inputs, {ncols} columns")));
         }
         let xb = self.q8_1_bytes(n_in, ncols);
         for i in 0..nm {
-            w[i].bounds(0, rows[i] * n_in / 32 * 34)?;
+            w[i].bounds(0, if q6k { rows[i] * n_in / 256 * 210 } else { rows[i] * n_in / 32 * 34 })?;
             x[i].0.bounds(x[i].1, xb)?;
             need!(y[i].0, y[i].1 + ncols * rows[i], "q80_multi y");
         }
@@ -446,8 +455,9 @@ impl Ops {
         let yp: Vec<*mut f32> = y.iter().map(|(b, at)| unsafe { b.fp().add(*at) }).collect();
         let rs: Vec<i64> = rows.iter().map(|r| *r as i64).collect();
         // SAFETY: the arrays hold nm entries; every range checked.
-        let rc = unsafe { (self.k.ds41_q80_multi)(self.raw(), nm as i32, wp.as_ptr(), xp.as_ptr(), yp.as_ptr(), rs.as_ptr(), n_in as i64, ncols as i64) };
-        self.ok(rc, "ds41_q80_multi")
+        let f = if q6k { self.k.ds41_q6k_multi } else { self.k.ds41_q80_multi };
+        let rc = unsafe { f(self.raw(), nm as i32, wp.as_ptr(), xp.as_ptr(), yp.as_ptr(), rs.as_ptr(), n_in as i64, ncols as i64) };
+        self.ok(rc, if q6k { "ds41_q6k_multi" } else { "ds41_q80_multi" })
     }
     /// `attend` at decode (t <= 8, the split form) with q's rotation before it (q rotated in place at pos0.., as `rope`
     /// leaves it) and `att_post` after it, in three launches instead of five (ns_ds41_attend_dec): the same numbers
@@ -500,6 +510,14 @@ impl Ops {
         let rc = unsafe { (self.k.ds41_kcopy)(self.raw(), dst.ptr().cast::<u8>().add(at).cast(), src.ptr().cast::<u8>().add(src_at).cast(), n, &mut t) };
         self.ok(rc, "ds41_kcopy")?;
         Ok(t)
+    }
+    /// A stamp's device times in ns: submitted, started, ended (NS_PROFILE=gpu queues; waits for it)
+    pub fn stamp_times(&self, t: i64) -> Result<(u64, u64, u64)> {
+        let (mut a, mut b, mut c) = (0u64, 0u64, 0u64);
+        // SAFETY: valid out pointers.
+        let rc = unsafe { (self.k.ds41_stamp_times)(self.raw(), t, &mut a, &mut b, &mut c) };
+        self.ok(rc, "ds41_stamp_times")?;
+        Ok((a, b, c))
     }
     /// The host waits for ticket t (the queue goes on)
     pub fn ticket_wait(&self, t: i64) -> Result<()> {
@@ -990,12 +1008,16 @@ impl Ops {
         self.ok(rc, "ds41_vq_gemm")
     }
     /// *tok (an i32 at byte `at` of `toks`) = argmax(logits + bias) over n
-    pub fn markov_step(&self, logits: (&DevBuf, usize), bias: &DevBuf, n: usize, toks: &DevBuf, at: usize) -> Result<()> {
+    pub fn markov_step(&self, logits: (&DevBuf, usize), bias: &DevBuf, n: usize, toks: &DevBuf, at: usize, prob: Option<(&DevBuf, usize)>) -> Result<()> {
+        if let Some((b, pa)) = prob {
+            b.bounds(pa, 4)?;
+        }
         need!(logits.0, logits.1 + n, "markov_step logits");
         need!(bias, n, "markov_step bias");
         toks.bounds(at, 4)?;
         // SAFETY: sizes checked.
-        let rc = unsafe { (self.k.ds41_markov_step)(self.raw(), logits.0.fp().add(logits.1), bias.fp(), n as i64, toks.ptr().cast::<u8>().add(at).cast()) };
+        let rc = unsafe { (self.k.ds41_markov_step)(self.raw(), logits.0.fp().add(logits.1), bias.fp(), n as i64, toks.ptr().cast::<u8>().add(at).cast(),
+                                                         prob.map_or(std::ptr::null_mut(), |(b, pa)| b.ptr().cast::<u8>().add(pa).cast())) };
         self.ok(rc, "ds41_markov_step")
     }
     /// out = swiglu_clamp(gate, up) over n values and its Q8_1 blocks into `q` (a decode row; the same numbers as `swiglu_clamp`

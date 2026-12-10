@@ -435,7 +435,7 @@ int ns_ds41_cand_mask(ns_gpu* g, float* score, const int32_t* cand, uint8_t* mar
     NS_CATCH
 }
 
-int ns_ds41_markov_step(ns_gpu* g, const float* logits, const float* bias, int64_t n, int32_t* tok) {
+int ns_ds41_markov_step(ns_gpu* g, const float* logits, const float* bias, int64_t n, int32_t* tok, float* prob) {
     NS_TRY
     constexpr int WG = 1024;
     g->q.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) {
@@ -453,6 +453,13 @@ int ns_ds41_markov_step(ns_gpu* g, const float* logits, const float* bias, int64
         // the lowest index of the best (the host's argmax keeps the first)
         const int32_t w = sycl::reduce_over_group(it.get_group(), best == m ? bi : INT32_MAX, sycl::minimum<int32_t>());
         if (lid == 0) *tok = w;
+        if (prob) {
+            // the pick's softmax probability (the draft policy's confidence): 1 / sum exp(v - max)
+            float s = 0.f;
+            for (int64_t i = lid; i < n; i += WG) s += sycl::exp(logits[i] + bias[i] - m);
+            const float tot = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
+            if (lid == 0) *prob = 1.f / tot;
+        }
     });
     return 0;
     NS_CATCH
