@@ -99,12 +99,6 @@ impl Ops {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("NS_KDA_FB_FUSE").map_or(true, |v| v != "0"))
     }
-    /// The silo's IQ3_S float-activation products with the float grid (`on` 1) or the byte grid (0); -1 reads the setting
-    /// (NS_GLM_IQ3S_FGRID at first use, default 1). The same weights either way (the kernels harness proves it)
-    pub fn iq3s_fgrid(&self, on: i32) -> i32 {
-        // SAFETY: plain call.
-        self.s.map_or(0, |s| unsafe { (s.iq3s_fgrid)(on) })
-    }
     /// whether the silo's fused f_b + g_b takes this shape (the switch is checked by the caller: the harness runs it too)
     pub fn kda_fbgb_ok(&self, ty: u32, n_in: usize, n_out: usize, ncols: usize) -> bool {
         // SAFETY: a capability query.

@@ -46,11 +46,6 @@ int ns_llm_glm5next_moe_down(ns_gpu* g, int gu_type, int d_type, int64_t n_embd,
  * order fixed by the kernel alone, so rows do not depend on ncols */
 int ns_llm_glm5next_mmv_supported(int type);
 int ns_llm_glm5next_mmv(ns_gpu* g, int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
-/* the IQ3_S float-activation products' (mmv, kda_inproj) weight decode: 0 the byte grid times the sign (iq3s_group), 1
- * the grid as floats in local memory with the sign put on by a sign-bit flip (iq3s_group_f), 2 the byte grid with the
- * flip (iq3s_group_s) - the same weights bit for bit. on 0..2 sets it for the process, -1 only reads it (at first use
- * NS_GLM_IQ3S_FGRID, default 0); returns the setting */
-int ns_llm_glm5next_iq3s_fgrid(int on);
 
 
 /* KDA decode fusions (kda.cpp), each bit-for-bit the products it replaces (the kernels harness proves it):

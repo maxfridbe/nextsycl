@@ -165,7 +165,6 @@ pub struct Silo {
     pub moe_down: unsafe extern "C" fn(Gpu, c_int, c_int, i64, i64, *const u64, *const i32, *const i32, *const i32, i64, i64, *const c_void, *mut f32) -> c_int,
     pub mmv_supported: unsafe extern "C" fn(c_int) -> c_int,
     pub mmv: unsafe extern "C" fn(Gpu, c_int, *const c_void, *const f32, *mut f32, i64, i64, i64) -> c_int,
-    pub iq3s_fgrid: unsafe extern "C" fn(c_int) -> c_int,
     pub kda_fbgb_supported: unsafe extern "C" fn(c_int, i64, i64, i64) -> c_int,
     #[allow(clippy::type_complexity)]
     pub kda_fbgb: unsafe extern "C" fn(Gpu, *const c_void, *const c_void, *const f32, *const f32, *mut f32, *mut f32, i64, i64, i64) -> c_int,
@@ -219,7 +218,6 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             moe_down: sym!("ns_llm_glm5next_moe_down"),
             mmv_supported: sym!("ns_llm_glm5next_mmv_supported"),
             mmv: sym!("ns_llm_glm5next_mmv"),
-            iq3s_fgrid: sym!("ns_llm_glm5next_iq3s_fgrid"),
             kda_fbgb_supported: sym!("ns_llm_glm5next_kda_fbgb_supported"),
             kda_fbgb: sym!("ns_llm_glm5next_kda_fbgb"),
             kda_inproj_supported: sym!("ns_llm_glm5next_kda_inproj_supported"),

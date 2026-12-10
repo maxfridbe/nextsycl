@@ -302,6 +302,18 @@ fn mtp_vocab() -> usize {
 }
 const MTP_VOCAB: usize = 65536;
 
+/// NS_MTP_GATE=G (greedy): the draft block makes a draft only when the main model gave the token just committed a top-1
+/// probability of at least G; else it only writes its cache (no experts, no head). Default 0: always a draft
+fn mtp_cache_only() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_MTP_CACHE_ONLY").map_or(true, |v| v != "0"))
+}
+
+fn mtp_gate() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_MTP_GATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
+}
+
 /// Whether the dense matrices take the fp16 path too (NS_DENSE_F16=0: only the experts)
 fn dense_f16() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2798,6 +2810,11 @@ impl<'g> Glm<'g> {
             let an = p.arena.f32(n * d)?;
             o.rms_norm(&cur, Some(p.vec(ml, Role::AttnNorm)?), &an, n, d, eps)?;
             let att = self.mla(p, ml, &an, &ms.cache, &ms.idx, slot0, rows, &mut *tap)?;
+            // no head: the cache rows (written by the attention) are all a later draft reads - the FFN half is not
+            // needed (NS_MTP_CACHE_ONLY=0 runs it anyway)
+            if !head && mtp_cache_only() {
+                return Ok(None);
+            }
             o.add(&cur, &att, n * d)?;
             let fnm = p.arena.f32(n * d)?;
             o.rms_norm(&cur, Some(p.vec(ml, Role::FfnNorm)?), &fnm, n, d, eps)?;
@@ -2843,6 +2860,9 @@ impl<'g> Glm<'g> {
             }
             _ => Vec::new(),
         };
+        // NS_MTP_GATE: the main model's top-1 probability on the row that gave the last committed token (1: not known)
+        let gate = mtp_gate();
+        let mut pl = 1f32;
         let (out, tail) = if let (Some(x), true) = (dec.next, ng.len() >= 2) {
             // [token, drafts...] verified in one pass: the longest prefix the sampled tokens match is committed
             let mut toks = vec![x];
@@ -2889,6 +2909,9 @@ impl<'g> Glm<'g> {
                 if out.len() < toks.len() {
                     self.rollback(sess, out.len())?;
                 }
+                if gate > 0.0 {
+                    pl = top_p(&rows[out.len() - 1]).1;
+                }
                 let tail = *out.last().unwrap();
                 (out, tail)
             }
@@ -2921,9 +2944,15 @@ impl<'g> Glm<'g> {
                 if y0 == d {
                     dec.accepted += 1;
                     let y1 = smp.sample(&rows[1]);
+                    if gate > 0.0 {
+                        pl = top_p(&rows[1]).1;
+                    }
                     (vec![d, y1], y1)
                 } else {
                     self.rollback(sess, 1)?;
+                    if gate > 0.0 {
+                        pl = top_p(&rows[0]).1;
+                    }
                     (vec![y0], y0)
                 }
             }
@@ -2932,6 +2961,9 @@ impl<'g> Glm<'g> {
                     dec.logits = self.forward(sess, &[x], &mut *tap)?;
                 }
                 let y = smp.sample(&dec.logits);
+                if gate > 0.0 && dec.mtp {
+                    pl = top_p(&dec.logits).1;
+                }
                 (vec![y], y)
             }
         }
@@ -2957,7 +2989,7 @@ impl<'g> Glm<'g> {
         // pass), else its argmax
         dec.draft_q = None;
         dec.draft = if dec.mtp {
-            match self.mtp_run(&mut sess.mtp, tail, true, part, &mut *tap)? {
+            match self.mtp_run(&mut sess.mtp, tail, pl >= gate, part, &mut *tap)? {
                 Some(l) => match (drafts() == 1 && spec_sampling()).then(|| {
                     // the draft block's distribution sharpened (its logits over NS_SPEC_DRAFT_TEMP): any q keeps what
                     // is committed exact; a q nearer p accepts more

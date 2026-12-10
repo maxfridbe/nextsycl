@@ -44,63 +44,19 @@ inline void iq3s_group(const uint8_t* b, int g, float* w, const uint32_t* grid) 
     }
 }
 
-// The same group from a float grid (each entry's 4 bytes as 4 floats, staged in local memory) with the sign put on by
-// flipping the sign bit: db * g is the same product, and a product times -1 is its negation, so every weight is the
-// float iq3s_group gives, bit for bit - without the byte extracts, conversions and second multiply (the kernel is
-// ALU-bound: its L2-resident rate is within 10-20% of the cold one)
-inline float flip(float v, uint32_t signs, int j) { return sycl::bit_cast<float>(sycl::bit_cast<uint32_t>(v) ^ (((signs >> j) & 1u) << 31)); }
-inline void iq3s_group_f(const uint8_t* b, int g, float* w, const sycl::float4* gridf) {
-    const int ib32 = g >> 2, l = g & 3;
-    const uint8_t* qs = b + 2 + 8 * ib32;
-    const uint32_t qh = b[66 + ib32];
-    const float db = h2f(b) * (1 + 2 * ((b[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0xf));
-    const uint32_t signs = b[74 + 4 * ib32 + l];
-    const sycl::float4 g1 = gridf[qs[2 * l] | ((qh << (8 - 2 * l)) & 256)];
-    const sycl::float4 g2 = gridf[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)];
-    w[0] = flip(db * g1.x(), signs, 0);
-    w[1] = flip(db * g1.y(), signs, 1);
-    w[2] = flip(db * g1.z(), signs, 2);
-    w[3] = flip(db * g1.w(), signs, 3);
-    w[4] = flip(db * g2.x(), signs, 4);
-    w[5] = flip(db * g2.y(), signs, 5);
-    w[6] = flip(db * g2.z(), signs, 6);
-    w[7] = flip(db * g2.w(), signs, 7);
-}
-// the byte grid with the sign put on as a sign-bit flip (variant 2): the same weights bit for bit
-inline void iq3s_group_s(const uint8_t* b, int g, float* w, const uint32_t* grid) {
-    const int ib32 = g >> 2, l = g & 3;
-    const uint8_t* qs = b + 2 + 8 * ib32;
-    const uint32_t qh = b[66 + ib32];
-    const float db = h2f(b) * (1 + 2 * ((b[106 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0xf));
-    const uint32_t signs = b[74 + 4 * ib32 + l];
-    const uint8_t* g1 = (const uint8_t*) (grid + (qs[2 * l] | ((qh << (8 - 2 * l)) & 256)));
-    const uint8_t* g2 = (const uint8_t*) (grid + (qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256)));
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        w[j] = flip(db * g1[j], signs, j);
-        w[j + 4] = flip(db * g2[j], signs, j + 4);
-    }
-}
-inline sycl::float4 grid_f(uint32_t v) { return sycl::float4(float(v & 0xff), float((v >> 8) & 0xff), float((v >> 16) & 0xff), float(v >> 24)); }
-
-// y[c * rows + r] = W[r, :] . x[c * cols ..] for c < nc (nc <= NC); W rows * (cols / 256) blocks. FG: the float grid
-template <int RPS, int KU, int NC, int FG>
+// y[c * rows + r] = W[r, :] . x[c * cols ..] for c < nc (nc <= NC); W rows * (cols / 256) blocks
+template <int RPS, int KU, int NC>
 void mmv_iq3s(sycl::queue& q, const uint8_t* w, const float* x, float* y, int64_t rows, int64_t cols, int nc) {
     constexpr int SG = 32, RPG = 4;
     const int64_t rgs = (rows + RPG * RPS - 1) / (RPG * RPS), nb = cols / 256, rowb = nb * SB;
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint32_t, 1> lut(sycl::range<1>(FG == 1 ? 1 : 512), h);
-        sycl::local_accessor<sycl::float4, 1> lutf(sycl::range<1>(FG == 1 ? 512 : 1), h);
+        sycl::local_accessor<uint32_t, 1> lut(sycl::range<1>(512), h);
         h.parallel_for(sycl::nd_range<1>(rgs * RPG * SG, RPG * SG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
 #pragma clang fp contract(off)
             const auto sg = it.get_sub_group();
-            for (int i = (int) it.get_local_linear_id(); i < 512; i += RPG * SG) {
-                if constexpr (FG == 1) lutf[i] = grid_f(iq3s_grid[i]);
-                else lut[i] = iq3s_grid[i];
-            }
+            for (int i = (int) it.get_local_linear_id(); i < 512; i += RPG * SG) lut[i] = iq3s_grid[i];
             sycl::group_barrier(it.get_group());
             const uint32_t* grid = lut.template get_multi_ptr<sycl::access::decorated::no>().get();
-            const sycl::float4* gridf = lutf.template get_multi_ptr<sycl::access::decorated::no>().get();
             const int64_t r0 = ((int64_t) it.get_group(0) * RPG + sg.get_group_id()[0]) * RPS;
             const int lane = (int) sg.get_local_id()[0];
             if (r0 >= rows) return;
@@ -114,9 +70,7 @@ void mmv_iq3s(sycl::queue& q, const uint8_t* w, const float* x, float* y, int64_
 #pragma unroll
                     for (int j = 0; j < RPS; ++j) {
                         const int64_t r = r0 + j < rows ? r0 + j : rows - 1;
-                        if constexpr (FG == 1) iq3s_group_f(w + r * rowb + k * SB, lane, wv[u][j], gridf);
-                        else if constexpr (FG == 2) iq3s_group_s(w + r * rowb + k * SB, lane, wv[u][j], grid);
-                        else iq3s_group(w + r * rowb + k * SB, lane, wv[u][j], grid);
+                        iq3s_group(w + r * rowb + k * SB, lane, wv[u][j], grid);
                     }
                 }
 #pragma unroll
@@ -167,10 +121,7 @@ int knob(const char* name, int def) {
 template <int NC>
 void dispatch(sycl::queue& q, const uint8_t* w, const float* x, float* y, int64_t rows, int64_t cols, int nc) {
     static const int rps = knob("NS_GLM_MMV_RPS", 1), ku = knob("NS_GLM_MMV_KU", 2);   // 1 / 2: 371 GB/s on a B70 (2 / 2: 301, 2 / 4: 363, 4 / 4: 317; the shared kernel 101-150)
-    const int fg = ns_llm_glm5next_iq3s_fgrid(-1);
-    if (fg == 1 && rps == 1 && ku == 2) return mmv_iq3s<1, 2, NC, 1>(q, w, x, y, rows, cols, nc);
-    if (fg == 2 && rps == 1 && ku == 2) return mmv_iq3s<1, 2, NC, 2>(q, w, x, y, rows, cols, nc);
-#define NS_MMV(R, K) if (rps == R && ku == K) return mmv_iq3s<R, K, NC, 0>(q, w, x, y, rows, cols, nc);
+#define NS_MMV(R, K) if (rps == R && ku == K) return mmv_iq3s<R, K, NC>(q, w, x, y, rows, cols, nc);
     NS_MMV(1, 1) NS_MMV(1, 2) NS_MMV(1, 4) NS_MMV(2, 1) NS_MMV(2, 2) NS_MMV(2, 4) NS_MMV(4, 1) NS_MMV(4, 2) NS_MMV(4, 4)
 #undef NS_MMV
 }
@@ -180,16 +131,6 @@ void dispatch(sycl::queue& q, const uint8_t* w, const float* x, float* y, int64_
 extern "C" {
 
 int ns_llm_glm5next_mmv_supported(int type) { return type == T_IQ3_S ? 1 : 0; }
-int ns_llm_glm5next_iq3s_fgrid(int on) {
-    static int set = -1;
-    if (on >= 0) set = on <= 2 ? on : 0;
-    else if (set < 0) {
-        const char* v = std::getenv("NS_GLM_IQ3S_FGRID");
-        const int n = v ? std::atoi(v) : 0;
-        set = n == 1 || n == 2 ? n : 0;
-    }
-    return set;
-}
 
 int ns_llm_glm5next_mmv(ns_gpu* g, int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
     NS_TRY
