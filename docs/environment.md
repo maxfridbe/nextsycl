@@ -881,6 +881,8 @@ engine's settings (NS_PREFETCH, NS_NGRAM, NS_PREFILL_CHUNK, NS_PROFILE, ...).
 | `NS_DS4_MULTI` | on | 0: decode runs each expert on its own instead of a layer's experts in two launches | llm deepseek4 |
 | `NS_DS4_STORES` | on | 0: a GPU's routed experts in one store, every slot the size of its largest layer's expert (V4-Flash-0731's B65 part: 9.4 MiB slots for 7.2 MiB experts in 16 of its 18 layers) instead of a store a slot size | llm deepseek4 |
 | `NS_DS4_STAGE` | on | 0: a prompt pass swaps an expert only the file holds into VRAM (the GPU waiting for each read, a VRAM expert given up to the file and read again the next chunk) instead of reading it with threads into a pinned staging slot and using it from there as a host-memory one | llm deepseek4 |
+| `NS_DS4_CLEAN` | 16 | decode: VRAM slots of each expert store kept empty - after a layer's swaps, the least recently used experts past K empty slots are copied down to pinned memory while the GPU computes, so a later swap is one copy up instead of a copy down with the copy up behind it (each store gets K more pinned slots); 0: off | llm deepseek4 |
+| `NS_DS4_MEMLOG` | off | 1: each GPU's free memory after load and in the run's report | llm deepseek4 |
 | `NS_PROFILE_SPLIT` | off | 1: with NS_PROFILE, decode passes' sections counted apart from the prompt's ("decode: ...") | llm deepseek4 |
 | `NS_SPLIT` | by speed | layers a GPU, all but the last (default: by the square root of each card's units x clock - B70 + B65: 25 / 18) | llm deepseek4 |
 | `NS_DS4_ATT_ROWS` | 2048 | a prompt pass's query rows the attention block takes at a time (q_b, attention, o_a; 64..8192) | llm deepseek4 |
