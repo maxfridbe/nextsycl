@@ -930,6 +930,7 @@ engine's settings (NS_PREFETCH, NS_NGRAM, NS_PREFILL_CHUNK, NS_PROFILE, ...).
 | `NS_DS41_DRAFT_P` | 0.88 | NS_DS41_DRAFT_STOP's top-1 probability bar | llm deepseek41 |
 | `NS_DS41_DRAFT_PROD` | 0.70 | NS_DS41_DRAFT_STOP's running product bar | llm deepseek41 |
 | `NS_DS41_DRAFT_DEPTH0` | 2 | NS_DS41_DRAFT_STOP's starting depth | llm deepseek41 |
+| `NS_DS41_MTP_NODRAFT` | 0 | debug: with NS_DS41_MTP=1 the towers load (and decode routes on the host, as verify passes do) but nothing is drafted - the reference a drafting run's text is compared with | llm deepseek41 |
 | `NS_DS41_COUNT_FROM` | 32 | the decode step the launch count starts at | llm deepseek41 |
 | `NS_DS41_STD_RPS` | 2 | rows a sub-group's decode product of an Unsloth-form expert works at once (1, 2 or 4; their loads issued together) | llm deepseek41 |
 | `NS_DS41_ODIRECT` | 0 | 1: the experts are read from the model's files with O_DIRECT (an aligned span into a thread's own buffer, the wanted bytes copied out) - one cold read is faster, but decode loses the page cache's hits (13.6 -> 12.7 tok/s) | llm deepseek41 |

@@ -271,15 +271,54 @@ the next layer's attention half starts from this layer's mHC post of the FFN out
 two schedules that move work into those waits - the next layer's guess work before the combine, the gate + up products before
 the downs land - are measured above (no gain end to end).
 
+**The round's defaults against main's settings** (same build, `NS_DS41_Q6K_MULTI=0 NS_DS41_SPLIT_READ=0` for "off"; doc3k
+512, one lock window, interleaved, three runs each; every text main's):
+
+| | steady 256-511 (ms a token) | 384-511 | tg |
+|---|---|---|---|
+| off (main's behaviour) | 58.91 / 59.38 / 58.86 (median 58.91) | 56.38 / 57.02 / 56.62 | 14.35 / 14.15 / 14.26 |
+| **defaults: split reads 0.4 + Q6_K multi** | 54.85 / 55.81 / 55.71 (**55.71, -3.2 ms, -5.4%**) | 53.05 / 53.62 / 53.85 (-3.0) | 15.62 / 14.39 / 14.60 |
+| + `NS_DS41_FUSE2=1` (all four bits) | 55.51 / 55.55 / 55.26 (55.51) | 53.30 / 53.62 / 53.45 | 14.58 / 15.39 / 15.46 |
+| + `NS_DS41_GPU_ARGMAX=1` | 57.51 / 55.42 / 55.27 (55.42) | 53.23 / 53.62 / 53.35 | 15.07 / 15.40 / 15.42 |
+
+FUSE2 and the GPU argmax, now with three runs each on top of the defaults: -0.2 and -0.3 ms, inside the 0.5 ms spread -
+the earlier round's "no gain" stands; both stay off. pp of the 3,902-token prompt is unchanged by the defaults (251-272 both).
+Graphs were not re-evaluated: the gaps a graph could cover are inside the compute segments, where the host is 3-5x ahead of
+the device (the attention half's 3.1 / 1.5 ms of host submission against 11.3 / 8.1 ms of device time).
+
+**DSpark draft policy (`NS_DS41_DRAFT_STOP`, new; the user's follow-up).** The drafter's top-1 probability comes from the
+Markov step's kernel (`ns_ds41_markov_step` now also writes the pick's softmax probability); drafts after the first stop at the
+first with p < 0.88 or where the running product of 0.25 + 0.75 p falls under 0.70 (nextcuda's PIPESTOP); the depth adapts
+(up after 2/4/6/5.. full accepts in a row, down after max(5 depth, 20) rejected drafts) from 2 up to NS_DS41_DRAFTS. The drafter
+file (`dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`, Unsloth's, 8.0 GB) is no longer on the box; fetched for this into
+`/var/mnt/2TBSSD/ds41bd-dspark/` (NS_DS41_DRAFTER). 256 tokens, the round's defaults, one run each (repeats in brackets):
+
+| | code (1,634-token prompt): tg, drafts kept, text | prose (the lighthouse story): tg, drafts kept, text |
+|---|---|---|
+| no towers, GPU routing (served) | 14.04, -, = main | 16.69, -, = main |
+| no towers, host routing (`NS_DS41_GPU_ROUTE=0`: what drafting runs use) | 13.79, -, ref A | -, -, ref B (a near tie from GPU routing at char 47) |
+| towers loaded, no drafts (`NS_DS41_MTP_NODRAFT=1`, new, debug) | 12.87, -, = ref A | 15.56, -, = ref B |
+| 2 drafts fixed | 14.45 (14.58), 163 / 181 (90%), = ref A | 14.18, 115 / 226 (51%), **differs from ref B at the 6th token** |
+| stop + adaptive, up to 4 | 14.88, 159 / 170, differs from ref A at char 212 | 15.08, 95 / 169, differs |
+| stop + adaptive, up to 2 | 15.22 (14.98), 159 / 165 (96%), differs (the same text as up to 4) | 15.05, 95 / 169, differs |
+
+The stop does what it should - on code +6-8% against the plain served decode (fixed 2 drafts +3%), on prose the loss cut
+from -15% to -10% - but **drafting is not exact here**: with the towers loaded and nothing drafted the text is the reference's,
+with drafts it is not (prose with 2 fixed drafts from the 6th token; code once the stop changes which rows a verify pass
+holds), the same text on repeats. So a verify pass's rows (2-3 of them) are not bit-identical to one-token rows on the
+Unsloth form (the VQ file's 46 rows were; spec-check was not re-run on this form). Not a default candidate: inexact, and it
+loses on prose. Left off; the cause (which kernel's sums change with the row count) is the next step if drafting comes back.
+
 **Exactness.** Every run's text is main's (6244ad6d, `~/src/ds41fx-out/b-*.txt`, built as dist-base): doc3k 512 tokens is
 main's 384 plus more (every setting, every run), and with split + Q6_K multi + copy split on: short (20-token prompt, 256)
 md5 748b3418, code (1,634, 256) 434910e3, long32k (28,742-token prompt: compress-ratio boundaries and the window wrap, 256)
-375077ae - each main's md5. MTP and DSpark off.
+375077ae - each main's md5; with the defaults alone (copy split off) short and code again main's md5s. MTP and DSpark off.
 
 **Earlier claims checked.** The launch-overhead round's "card compute ~35 ms of 50-57, the rest drive/host waits launch cuts
 don't touch" holds in kind: compute segments 36.6 ms (attention half 19.4 incl. its gaps), but the rest is now split - the
 drive 12.3 ms, copies 7.0 ms, the router round trip nothing, outside the cards 3.9 ms. Its "Q6_K multi-product: the expected
-gain is the same nothing" was wrong: -0.8 ms a token, three runs. FUSE2 and GPU argmax, three runs each: below.
+gain is the same nothing" was wrong: -0.8 ms a token, three runs. Its FUSE2 / GPU argmax "no gain" from single runs holds
+with three (above).
 
 ## Open
 

@@ -412,6 +412,11 @@ pub fn mtp_on() -> bool {
     std::env::var("NS_DS41_MTP").is_ok_and(|v| v == "1")
 }
 
+/// Debug: the towers loaded (and the host's routing their verify passes need) but no drafts (NS_DS41_MTP_NODRAFT=1): the
+/// reference a drafting run's text must equal
+fn mtp_nodraft() -> bool {
+    std::env::var("NS_DS41_MTP_NODRAFT").is_ok_and(|v| v != "0")
+}
 /// The draft policy (NS_DS41_DRAFT_STOP=1): drafts stop at the drafter's first unsure one (draft_thresholds) and the depth
 /// adapts to the acceptance (up to NS_DS41_DRAFTS, from NS_DS41_DRAFT_DEPTH0, default 2)
 fn draft_stop() -> bool {
@@ -5039,11 +5044,11 @@ impl<'g> Ds41<'g> {
     }
 
     pub fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder { logits, next: None, drafts: Vec::new(), mtp: draft && self.mtp, drafted: 0, accepted: 0, depth: draft_depth0(), full_run: 0, rejected: 0 }
+        Decoder { logits, next: None, drafts: Vec::new(), mtp: draft && self.mtp && !mtp_nodraft(), drafted: 0, accepted: 0, depth: draft_depth0(), full_run: 0, rejected: 0 }
     }
 
     pub fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
-        Decoder { logits: Vec::new(), next: Some(next), drafts: Vec::new(), mtp: draft && self.mtp, drafted: 0, accepted: 0, depth: draft_depth0(), full_run: 0, rejected: 0 }
+        Decoder { logits: Vec::new(), next: Some(next), drafts: Vec::new(), mtp: draft && self.mtp && !mtp_nodraft(), drafted: 0, accepted: 0, depth: draft_depth0(), full_run: 0, rejected: 0 }
     }
 
     /// The next committed token(s): the pending token with the towers' drafts in one pass, each draft kept exactly when
