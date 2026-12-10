@@ -767,9 +767,10 @@ fn read_expert(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8]) -> Result<()> 
     m.file.read_into(&vq.blob, vq.starts[ex as usize], &mut host[..vq.span]).map_err(e)
 }
 
-/// `read_expert`, a ggml-typed expert's three slabs on threads of their own (a synchronous read of one expert is the wait of
+/// `read_expert`, a ggml-typed expert's three slabs on threads of their own (`split`: decode's, each slab's parts by NS_DS41_SPLIT_READ - a
+/// prompt's reads are the drives' throughput, the copy collapses under their queue) (a synchronous read of one expert is the wait of
 /// a decode layer: 3 reads in flight keep the drive busier than 1 does)
-fn read_expert_par(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8], force: bool) -> Result<()> {
+fn read_expert_par(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8], force: bool, split: bool) -> Result<()> {
     if vq.std.is_none() {
         return read_expert(m, vq, ex, host);
     }
@@ -778,7 +779,7 @@ fn read_expert_par(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8], force: boo
         if host.len() < vq.lay(ex).3 {
             return Err(Error("read_expert_par: a slot short of the expert's span".into()));
         }
-        let mut segs = expert_segs(vq, ex, host.as_mut_ptr() as usize, true);
+        let mut segs = expert_segs(vq, ex, host.as_mut_ptr() as usize, split);
         if crit_main() {
             // a layer waits on these: the main drive alone (the copy, a QLC drive, falls to ~1.5 GB/s and tens of ms a read
             // with the reads ahead queued on it)
@@ -2068,7 +2069,7 @@ impl Part {
         let base = buf.lock().unwrap().as_mut_slice().as_mut_ptr() as usize;
         let mut out = HashMap::with_capacity(n);
         for (i, ex) in files.iter().take(n).enumerate() {
-            let segs = expert_segs(vq, *ex, base + (base_slot + i) * sb, prompt_odirect() || dio_decode());
+            let segs = expert_segs(vq, *ex, base + (base_slot + i) * sb, false);
             let done = Arc::new(RDone::new(segs.len()));
             for seg in segs {
                 if rd.tx.lock().unwrap().send(RJob { seg, done: done.clone(), direct: true }).is_err() {
@@ -2410,7 +2411,7 @@ impl Part {
             for (x, buf) in jobs {
                 let failed = &failed;
                 sc.spawn(move || {
-                    if let Err(e) = read_expert_par(m, vq, x, buf, prompt && prompt_odirect()) {
+                    if let Err(e) = read_expert_par(m, vq, x, buf, prompt && prompt_odirect(), !prompt) {
                         *failed.lock().unwrap() = Some(e.0);
                     }
                 });
