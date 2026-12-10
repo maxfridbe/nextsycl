@@ -2657,11 +2657,13 @@ impl<'g> MistralLarge4<'g> {
                     let per_layer: Vec<usize> = cd.layers.clone().map(|l| if let Ffn::Moe(m) = &self.layers[l].ffn { m.layout().2.next_multiple_of(256) } else { 0 }).collect();
                     let moe = per_layer.iter().filter(|b| **b > 0).count().max(1);
                     // NS_ML4_EXTRA_GIB: more VRAM than the arena's for these places, as long as the card keeps EXTRA_FLOOR free
+                    // (the free memory read here still counts the arena's bytes the even split below takes back)
+                    let base_bytes = cd.arena_bytes.saturating_sub(DECODE_ARENA);
                     let more = env_f64("NS_ML4_EXTRA_GIB").map_or(0, |g| {
                         let free = cd.gpu.memory().ok().and_then(|m| m.1).unwrap_or(0) as usize;
-                        ((g * GIB as f64) as usize).min(free.saturating_sub(EXTRA_FLOOR))
+                        ((g * GIB as f64) as usize).min(free.saturating_sub(base_bytes + EXTRA_FLOOR))
                     });
-                    let bytes = cd.arena_bytes.saturating_sub(DECODE_ARENA) + more;
+                    let bytes = base_bytes + more;
                     let mut used = 0usize;
                     let mut base = Vec::with_capacity(per_layer.len());
                     let mut each = vec![0usize; per_layer.len()];
