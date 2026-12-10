@@ -266,3 +266,64 @@ VRAM expert slot is worth more there than any kernel change measured.
 
 A first prompt in a process is noisy: 3K cold 418-616 tok/s over six identical runs. Warm, the same prompt reads at
 663 (`--warm`). That points to first-use costs in oneMKL's GEMM plans.
+
+## VRAM slots and swaps (2026-12-10, B70 layers 0-24 + B65 25-42, `--mirror-gib 38`, no draft)
+
+The goal was more VRAM expert slots (the 2026-12-09 review's item 3: "4.7 ms of a ~41 ms token waits for swaps"). The
+slots are not there to take; the swaps' own cost was. Runs: `generate --temp 0 --ignore-eos --no-mtp`, both cards
+under the box's per-card locks, a fresh process a run, configurations interleaved a round each; scripts and logs in
+`/var/mnt/4TBSSD/ds4w` on hardac1 (`run.sh`, `out/summary.txt`).
+
+**Where VRAM goes** (`NS_DS4_MEMLOG=1`; both cards report 31.89 GiB): the B70 3.45 GiB of weights and 3,265 experts
+(22.9 GiB) plus 378 more in the lent big arena at decode; the B65 2.77 GiB and 3,283 experts plus 378. After load
+2.08 / 2.05 GiB are free, at decode 1.87 / 1.87 GiB. With the 1.5 GiB floor this box keeps, ~0.37 GiB a card (~50
+slots) could still be taken. The DSpark towers are not loaded with the drafter off (no draft card), the arena is
+already lent to the store between prompt chunks, and the attention reserve at the bench's contexts is 0.1-0.6 GiB.
+An offline LRU replay of a decode trace (`NS_DS4_ROUTE_LOG`, 255 tokens at 3K) puts the value of a slot at
+~0.0019 swaps a token on the B70 (+140 slots: 7.51 -> 7.25 swaps a token; +1,120: 5.11). 50 slots are ~0.1 swaps a
+token, ~0.05 ms. Not worth a reserve below the floor.
+
+**What a swap cost.** A swap into a full store copied the victim down to pinned memory, then the wanted expert up
+into its slot, the copy up ordered after the copy down (one slot), both on the decode's critical path: two 7.2 MiB
+transfers back to back for each one needed.
+
+**The change: slots emptied ahead (`NS_DS4_CLEAN=K`, default 16, 0 = off).** After a decode layer's swaps, each store
+copies its least recently used experts down until K of its usable VRAM slots are empty. The copies run on the copy
+engine while the GPU computes the layer; the next swap that lands in an empty slot is one copy up. Each store gets K
+more pinned slots for the experts copied down. The copies are the ones the swaps would have made, only earlier: the
+experts and the kernels are the same, so the numbers are too.
+
+GPU stamps (`NS_PROFILE=gpu`, 256 generated at 3K, both cards summed): "experts: waiting for swaps" 2.63 -> 1.02 ms a
+token. The swaps a token are the same (1,677 vs 1,697 in 256 tokens; K fewer resident experts a store).
+
+| prompt | runs | pp main | pp K=16 | tg main | tg K=16 |
+|---|---|---|---|---|---|
+| 3,249 (`--warm`, 256 generated) | 3+3+2 | 664-667 | 664-667 | 24.83 / 24.87 / 24.75; 24.86 / 24.72 / 24.89; 24.88 / 24.81 | 25.77 / 25.62 / 25.65; 25.74 / 25.62 / 25.72; 25.52 (default build) |
+| 126,914 (128 generated) | 3 | 1,218.8 / 1,197.8 / 1,218.7 | 1,224.0 / 1,224.3 / 1,219.0 | 21.59 / 21.71 / 21.74 | 22.46 / 22.60 / 22.55 |
+| 254,821 (128 generated) | 1 | 1,076.2 | 1,074.8 | 20.12 | 20.97 |
+
+tg +3.5% at 3K (24.8 -> 25.7), +4.0% at 127K (21.7 -> 22.5), +4.2% at 255K (one run); pp unchanged (the prompt
+passes do not empty slots). K = 8: 25.64 / 25.53 / 25.20; K = 24: 25.58 / 25.70 / 25.62; K = 32: 25.48 / 25.57 /
+25.60 (3K). `NS_DS4_CLEAN=0` on the new build: 24.84 / 24.99, main's rate.
+
+**Exactness.** Greedy ids md5-identical to main in every run: 3K 256 tokens `6e852a3b`, 3K 128 tokens `4086dd5d`,
+127K `06c78d5e`, 255K `6d519c7e`. `llm check` against a new llama.cpp CPU reference of the lighthouse log (`mid.txt`,
+1,006 tokens, `ds4w/ref/mid`, l_last of every layer + the head; llama.cpp-v4 built for the CPU only in `ds4w/llcpu`):
+main's and K=16's outputs are the same line for line but the timing line (next token 270 " the", the reference's).
+
+**Measured and not kept:**
+
+- **Pinned copies kept** (`NS_DS4_KEEP`, removed): an expert swapped up kept its pinned slot while pinned memory had
+  room, so giving it up later needed no copy down; the B70 took its whole pinned share (+843 slots, 6 GiB more host
+  memory: MemAvailable 24 -> 17 GiB in the run). tg 25.12 / 25.33 / 25.10 at 3K (+1.4%); with K=16 on top 24.91 /
+  25.02 / 25.13, below K=16 alone. Only ~30% of the B70's evictions found a kept copy (756 of ~2,500; 1,721 copies
+  taken back for room).
+- **More VRAM slots**: ~0.37 GiB a card above the 1.5 GiB floor; worth ~0.05 ms a token by the replay above. Not built.
+- **The shared expert before the router readback** (the ling3 / ds2 item): already so here. `moe` starts the logits'
+  copy down, queues the shared expert, then waits; the host's pick (0.2 s over 11,000 layer passes, ~18 us each)
+  hides behind the shared expert (4.8 ms a token, ~0.11 ms a layer). Nothing to add.
+
+One run of main at 127K hung after load (2026-12-10 02:48: "Fault response: Unsuccessful -ENOMEM" from the xe driver
+on a host address) the second another job's capped container hit its memory cgroup's OOM killer with the box
+swapping - the same signature as the DSpark stall in "Speed round". The rerun was clean. Host memory pressure from
+other jobs, not this engine's plan, is the likeliest cause; it is not proved.

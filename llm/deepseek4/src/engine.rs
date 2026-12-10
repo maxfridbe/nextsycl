@@ -190,6 +190,22 @@ fn stage_files() -> bool {
     *V.get_or_init(|| std::env::var("NS_DS4_STAGE").map_or(true, |v| v != "0"))
 }
 
+/// VRAM slots of each store kept empty during decode (NS_DS4_CLEAN=K, default 16; 0 = off): after a layer's swaps the
+/// least recently used experts past K empty slots are copied down to pinned memory then, while the GPU computes, so a
+/// later swap into such a slot is one copy up, not a copy down and then a copy up behind it (each store gets K more
+/// pinned slots for them). B70 + B65, 2026-12-10: the GPU-stamp wait for swaps 2.6 -> 1.0 ms a token; tg 24.8 -> 25.7
+/// at 3K, 21.7 -> 22.5 at 127K (8: 25.5, 24: 25.6, 32: 25.6); the same greedy ids
+fn clean_slots() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS4_CLEAN").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+}
+
+/// NS_DS4_MEMLOG=1: each GPU's free memory after load and in the run's report
+fn mem_log() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS4_MEMLOG").is_ok_and(|v| v == "1"))
+}
+
 /// `total` bytes shared out in proportion to `want` (bytes), none past its want: what one does not take goes to the rest
 fn share_out(total: usize, want: &[usize]) -> Vec<usize> {
     let mut got = vec![0usize; want.len()];
@@ -415,6 +431,12 @@ struct Store {
     stage_tk: Option<i64>,
     /// experts prompt passes read from the file
     staged: u64,
+    /// per host slot, the copy up that last read it
+    rread: HashMap<usize, i64>,
+    /// per VRAM slot emptied ahead (NS_DS4_CLEAN), the copy down still reading it
+    vdrain: HashMap<usize, i64>,
+    /// VRAM slots emptied ahead (NS_DS4_CLEAN)
+    cleaned: u64,
 }
 
 impl Store {
@@ -931,7 +953,8 @@ impl Part {
         let ne = g.n_expert as usize;
         let want_v: Vec<usize> = classes.iter().map(|(sb, ls)| sb * ls.len() * ne).collect();
         let nvs: Vec<usize> = share_out(budget, &want_v).iter().zip(&classes).map(|(b, (sb, ls))| (b / sb).min(ls.len() * ne)).collect();
-        let want_r: Vec<usize> = classes.iter().zip(&nvs).map(|((sb, ls), nv)| if ls.len() * ne > *nv { (ls.len() * ne - nv + 1) * sb } else { 0 }).collect();
+        // (and NS_DS4_CLEAN's pinned slots for the VRAM experts copied down ahead)
+        let want_r: Vec<usize> = classes.iter().zip(&nvs).map(|((sb, ls), nv)| if ls.len() * ne > *nv { (ls.len() * ne - nv + 1 + clean_slots()) * sb } else { 0 }).collect();
         let nrs: Vec<usize> = share_out(mirror_bytes, &want_r).iter().zip(&classes).map(|(b, (sb, _))| b / sb).collect();
         let t0 = Instant::now();
         let mut stores = Vec::new();
@@ -1063,7 +1086,8 @@ impl Part {
         }
         let store = Store { vram, host, slot_bytes, per_chunk, loc, vowner, vused: vec![0; nv], rfree, tick: 0, hits: 0, misses: 0, from_host: 0, direct: 0,
                             rwrite: HashMap::new(), down_any: None, vfill: HashMap::new(), last_up: None, prefetched: HashMap::new(), usage: HashMap::new(),
-                            pf_issued: 0, pf_used: 0, base: nv, lend: 0, lent: false, stage: Vec::new(), stage_tk: None, staged: 0 };
+                            pf_issued: 0, pf_used: 0, base: nv, lend: 0, lent: false, stage: Vec::new(), stage_tk: None, staged: 0,
+                            rread: HashMap::new(), vdrain: HashMap::new(), cleaned: 0 };
         Ok((store, in_v.len(), in_r.len()))
     }
 
@@ -1187,7 +1211,8 @@ impl Part {
                 let (vch, vo) = c.vat(s);
                 if let Some(f) = c.rfree.pop() {
                     let (rch, ro) = c.rat(f);
-                    let t = self.ops.stream_copy_on(0, &c.host[rch].device_view(ro, sb)?, 0, &c.vram[vch], vo, sb, &[after, c.vfill.get(&s).copied(), c.rwrite.get(&f).copied()])?;
+                    let t = self.ops.stream_copy_on(0, &c.host[rch].device_view(ro, sb)?, 0, &c.vram[vch], vo, sb,
+                                                    &[after, c.vfill.get(&s).copied(), c.rwrite.get(&f).copied(), c.rread.get(&f).copied()])?;
                     c.rwrite.insert(f, t);
                     c.down_any = Some(t);
                     c.loc.insert(v, Loc::R(f));
@@ -1404,6 +1429,9 @@ impl Part {
                 }
             },
         }).collect::<Result<Vec<_>>>()?;
+        if promote && clean_slots() > 0 {
+            self.clean(c, tick)?;
+        }
         let arriving = need.iter().map(|ex| pending.contains(&(l, *ex))).collect();
         if !promote {
             if let Some(t) = c.down_any.take() {
@@ -1411,6 +1439,36 @@ impl Part {
             }
         }
         Ok((slots, arriving, last))
+    }
+
+    /// NS_DS4_CLEAN: the least recently used VRAM experts (none of this pass's) copied down now, while the GPU computes,
+    /// until K usable slots are empty (only into free pinned slots: the copies are what the swaps would have made, made
+    /// earlier - placement only, the numbers are the same)
+    fn clean(&self, c: &mut Store, tick: u64) -> Result<()> {
+        let k = clean_slots();
+        let empty = (0..c.vowner.len()).filter(|&i| c.usable(i) && c.vowner[i].is_none()).count();
+        if empty >= k {
+            return Ok(());
+        }
+        let sb = c.slot_bytes;
+        let order: Vec<usize> = c.victims(tick).into_iter().filter(|&i| c.vowner[i].is_some()).take(k - empty).collect();
+        for s in order {
+            let Some(v) = c.vowner[s] else { continue };
+            let Some(f) = c.rfree.pop() else { break };
+            let (vch, vo) = c.vat(s);
+            let (rch, ro) = c.rat(f);
+            let t = self.ops.stream_copy_on(0, &c.host[rch].device_view(ro, sb)?, 0, &c.vram[vch], vo, sb,
+                                            &[c.vfill.get(&s).copied(), c.rread.get(&f).copied(), c.rwrite.get(&f).copied()])?;
+            c.rwrite.insert(f, t);
+            c.down_any = Some(t);
+            c.vdrain.insert(s, t);
+            c.loc.insert(v, Loc::R(f));
+            c.cleaned += 1;
+            c.vowner[s] = None;
+            c.prefetched.remove(&v);
+            c.vfill.remove(&s);
+        }
+        Ok(())
     }
 
     /// The draft block's pass: its experts not in VRAM left out of `by` (scaling the kept ones up to the whole
@@ -1509,7 +1567,8 @@ impl Part {
             c.prefetched.remove(&v);
             if let Some(f) = c.rfree.pop() {
                 let (rch, ro) = c.rat(f);
-                let t = self.ops.stream_copy_on(0, &c.host[rch].device_view(ro, sb)?, 0, &c.vram[vch], vo, sb, &[after, reading.get(&f).copied(), fill])?;
+                let t = self.ops.stream_copy_on(0, &c.host[rch].device_view(ro, sb)?, 0, &c.vram[vch], vo, sb,
+                                                &[after, reading.get(&f).copied(), fill, c.rread.get(&f).copied()])?;
                 down = Some(t);
                 c.rwrite.insert(f, t);
                 c.down_any = Some(t);
@@ -1521,11 +1580,13 @@ impl Part {
                 c.from_host += 1;
                 let (rch, ro) = c.rat(r);
                 let split = expert_parts(m, l)?.down.0.min(sb);
-                let deps = [down.or(after), c.rwrite.get(&r).copied()];
+                let drain = c.vdrain.remove(&s);
+                let deps = [down.or(after).or(drain), c.rwrite.get(&r).copied()];
                 let host = c.host[rch].device_view(ro, sb)?;
                 let t1 = self.ops.stream_copy_on(1, &c.vram[vch], vo, &host, 0, split, &deps)?;
                 let t2 = self.ops.stream_copy_on(1, &c.vram[vch], vo + split, &host, split, sb - split, &deps)?;
                 reading.insert(r, t2);
+                c.rread.insert(r, t2);
                 c.rfree.push(r);
                 c.vfill.insert(s, t2);
                 c.last_up = Some(t2);
@@ -1536,6 +1597,7 @@ impl Part {
                     self.ops.await_ticket(t)?;
                 }
                 self.ops.gpu.sync()?;
+                c.vdrain.remove(&s);
                 let parts = expert_parts(m, l)?;
                 let b = buf.get_or_insert_with(|| vec![0u8; sb]);
                 read_expert(m, l, ex, &parts, b)?;
@@ -1732,6 +1794,11 @@ impl<'g> Ds4<'g> {
                 log(format!("{}: {:.2} GiB held for the sessions' {} tokens", gpu.name, gib(reserve), kv.0 * kv.1));
             }
             let part = Part::load(&m, gpu, range, last, &mtp_here, expert_bytes, share, reserve, log)?;
+            if mem_log() {
+                if let Ok((t, f)) = gpu.memory() {
+                    log(format!("{}: {:.2} GiB of {:.2} free after load", gpu.name, gib(f.unwrap_or(0) as usize), gib(t as usize)));
+                }
+            }
             spare = share.saturating_sub(part.host_bytes);
             parts.push(part);
         }
@@ -1787,6 +1854,26 @@ impl<'g> Ds4<'g> {
     }
 
     /// (VRAM hits, swaps, of them from host memory, host-memory reads by prompt passes, prefetched, prefetches used)
+    /// Per GPU: its stores' slots, swaps and the VRAM slots emptied ahead (NS_DS4_CLEAN); its free memory now
+    /// (NS_DS4_MEMLOG)
+    pub fn store_report(&self) -> Vec<String> {
+        self.parts.iter().map(|p| {
+            let (mut hits, mut misses, mut host, mut cleaned, mut vs, mut rs) = (0, 0, 0, 0, 0, 0);
+            for c in &p.stores {
+                let c = c.lock().unwrap();
+                hits += c.hits;
+                misses += c.misses;
+                host += c.from_host;
+                cleaned += c.cleaned;
+                vs += c.vowner.len();
+                rs += c.host.iter().map(|h| h.len).sum::<usize>() / c.slot_bytes.max(1);
+            }
+            let free = if mem_log() { p.ops.gpu.memory().ok().and_then(|(_, f)| f).map_or(String::new(), |f| format!("; {:.2} GiB free", gib(f as usize))) } else { String::new() };
+            format!("[{} layers {}-{}: {vs} VRAM slots, {rs} pinned; {hits} hits, {misses} swapped in ({host} from pinned memory), {cleaned} copied down ahead{free}]",
+                    p.ops.gpu.name, p.layers.start, p.layers.end - 1)
+        }).collect()
+    }
+
     pub fn expert_stats(&self) -> (u64, u64, u64, u64, u64, u64) {
         self.parts.iter().flat_map(|p| &p.stores).fold((0, 0, 0, 0, 0, 0), |a, c| {
             let c = c.lock().unwrap();
