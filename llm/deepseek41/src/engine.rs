@@ -100,7 +100,30 @@ pub static GATE_REDONE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static GATE_OVERTURNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GATE_NEAR_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The decode step the launch census restarted at (NS_DS41_LAUNCH_COUNT)
+pub static COUNT_FROM_STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GATE_READ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Decode's copies up into VRAM from the pinned host tier and from the file's staging slots (swaps and prefetches), and
+/// the host's time on the next layer's guess (prefetch, reads ahead) after a layer's combine (NS_DS41_BREAKDOWN reports them)
+pub static UP_HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static UP_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static GUESS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The host counters the breakdown reports over its window
+pub fn bd_counters() -> Vec<(&'static str, &'static std::sync::atomic::AtomicU64)> {
+    vec![("ROUTER_WAIT_NS", &ROUTER_WAIT_NS), ("ROUTE_HOST_NS", &ROUTE_HOST_NS), ("TURN_NS", &TURN_NS), ("GUESS_NS", &GUESS_NS),
+         ("ENS_AHEAD_NS", &ENS_AHEAD_NS), ("ENS_STAGE_NS", &ENS_STAGE_NS), ("ENS_SLOT_NS", &ENS_SLOT_NS), ("ENS_SWAP_NS", &ENS_SWAP_NS),
+         ("ENS_COPY_NS", &ENS_COPY_NS), ("WALL_HEAD_NS", &WALL_HEAD_NS), ("WALL_STREAMS_NS", &WALL_STREAMS_NS), ("AHEAD_NEAR", &AHEAD_NEAR), ("AHEAD_TAKEN", &AHEAD_TAKEN),
+         ("STAGED_READS", &STAGED_READS), ("UP_HOST", &UP_HOST), ("UP_FILE", &UP_FILE), ("DIO_N", &DIO_N),
+         ("DIO_READ_NS", &DIO_READ_NS), ("DIO_COPY_NS", &DIO_COPY_NS)]
+}
+
+/// The layer's phase for the launch census (ops.rs PHASE)
+fn set_phase(ph: u8) {
+    if crate::ops::launch_count() {
+        crate::ops::PHASE.store(ph, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
@@ -387,6 +410,25 @@ fn pipeline() -> bool {
 /// Whether the DSpark towers load and draft (NS_DS41_MTP=1; default off)
 pub fn mtp_on() -> bool {
     std::env::var("NS_DS41_MTP").is_ok_and(|v| v == "1")
+}
+
+/// Debug: the towers loaded (and the host's routing their verify passes need) but no drafts (NS_DS41_MTP_NODRAFT=1): the
+/// reference a drafting run's text must equal
+fn mtp_nodraft() -> bool {
+    std::env::var("NS_DS41_MTP_NODRAFT").is_ok_and(|v| v != "0")
+}
+/// The draft policy (NS_DS41_DRAFT_STOP=1): drafts stop at the drafter's first unsure one (draft_thresholds) and the depth
+/// adapts to the acceptance (up to NS_DS41_DRAFTS, from NS_DS41_DRAFT_DEPTH0, default 2)
+fn draft_stop() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_DRAFT_STOP").is_ok_and(|v| v != "0"))
+}
+fn draft_depth0() -> usize {
+    env_usize("NS_DS41_DRAFT_DEPTH0", 2).clamp(1, mtp_drafts())
+}
+fn draft_thresholds() -> (f32, f32) {
+    let f = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    (f("NS_DS41_DRAFT_P", 0.88), f("NS_DS41_DRAFT_PROD", 0.70))
 }
 
 /// Drafts a verify pass checks (NS_DS41_DRAFTS, 1..7, default 2: the third is rarely kept)
@@ -730,25 +772,99 @@ fn read_expert(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8]) -> Result<()> 
     m.file.read_into(&vq.blob, vq.starts[ex as usize], &mut host[..vq.span]).map_err(e)
 }
 
-/// `read_expert`, a ggml-typed expert's three slabs on threads of their own (a synchronous read of one expert is the wait of
+/// `read_expert`, a ggml-typed expert's three slabs on threads of their own (`split`: decode's, each slab's parts by NS_DS41_SPLIT_READ - a
+/// prompt's reads are the drives' throughput, the copy collapses under their queue) (a synchronous read of one expert is the wait of
 /// a decode layer: 3 reads in flight keep the drive busier than 1 does)
-fn read_expert_par(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8], force: bool) -> Result<()> {
+fn read_expert_par(m: &Model, vq: &LayerVq, ex: u64, host: &mut [u8], force: bool, split: bool) -> Result<()> {
     if vq.std.is_none() {
         return read_expert(m, vq, ex, host);
+    }
+    if let Some(d) = direct_files(&m.file.paths, force) {
+        // O_DIRECT: each slab's parts (NS_DS41_SPLIT_READ: one from each drive) on threads of their own
+        if host.len() < vq.lay(ex).3 {
+            return Err(Error("read_expert_par: a slot short of the expert's span".into()));
+        }
+        let mut segs = expert_segs(vq, ex, host.as_mut_ptr() as usize, split);
+        if crit_main() {
+            // a layer waits on these: the main drive alone (the copy, a QLC drive, falls to ~1.5 GB/s and tens of ms a read
+            // with the reads ahead queued on it)
+            for sg in segs.iter_mut() {
+                if sg.4 == 0 {
+                    sg.4 = 1;
+                }
+            }
+        }
+        let rep = replica(&m.file.paths);
+        let res: Vec<Result<()>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = segs.into_iter().map(|sg| {
+                let d = &d;
+                // SAFETY: the parts are disjoint ranges of `host` (the expert's span, checked above)
+                sc.spawn(move || unsafe { read_seg_direct(d, rep, sg) }.map_err(e))
+            }).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("an expert reader panicked".into())))).collect()
+        });
+        return res.into_iter().collect();
     }
     let (_, up, down, _) = vq.lay(ex);
     let (a, rest) = host.split_at_mut(up);
     let (b, c) = rest.split_at_mut(down - up);
     let res: Vec<Result<()>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = [(0usize, a), (1, b), (2, c)].into_iter().map(|(i, buf)| {
+        let hs: Vec<_> = [(0usize, a, 0usize), (1, b, up), (2, c, down)].into_iter().map(|(i, buf, base)| {
             sc.spawn(move || {
                 let (t, off, n, _) = vq.mat_of(ex, i).ok_or_else(|| Error("an expert's matrix".into()))?;
-                read_slab(m, t, off, &mut buf[..n], force)
+                let at = vq.mat_at(ex, i) - base;
+                read_slab(m, t, off, &mut buf[at..at + n], force)
             })
         }).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("an expert reader panicked".into())))).collect()
     });
     res.into_iter().collect()
+}
+
+/// Decode's reads a layer waits on (the staged ones) from the main drive only, not the copy (NS_DS41_CRIT_MAIN=1)
+fn crit_main() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_CRIT_MAIN").is_ok_and(|v| v != "0"))
+}
+
+/// A read of (part of) a slab: shard, file offset, bytes, destination address, drive (0: the main file or its copy by the
+/// expert's hash - Replica::pick, 1: the main file, 2: the copy)
+type Seg = (usize, u64, usize, usize, u8);
+
+/// NS_DS41_SPLIT_READ: the share of every O_DIRECT slab read from the copy (NS_DS41_REPLICA) beside the rest from the main
+/// file, the two parts at once (default 0.4; 0: whole slabs, each from one drive by NS_DS41_REPLICA_SHARE)
+fn split_read() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_SPLIT_READ").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.4).clamp(0.0, 1.0))
+}
+
+/// The reads of a slab [at, at + len) of `shard` into `dst`: with `direct` and NS_DS41_SPLIT_READ, two parts split at a
+/// 4 KiB boundary of the file - the first from the main file, the rest from the copy; else one, the drive by the expert's hash
+fn slab_segs(shard: usize, at: u64, len: usize, dst: usize, direct: bool) -> Vec<Seg> {
+    let f = split_read();
+    if direct && f > 0.0 && f < 1.0 && len >= 1 << 20 && replica_any().is_some_and(|r| r.direct(shard).is_some()) {
+        let mid = (at + (len as f64 * (1.0 - f)) as u64) / 4096 * 4096;
+        if mid > at && mid < at + len as u64 {
+            let k = (mid - at) as usize;
+            return vec![(shard, at, k, dst, 1), (shard, mid, len - k, dst + k, 2)];
+        }
+    }
+    vec![(shard, at, len, dst, 0)]
+}
+
+/// One part read O_DIRECT (through the thread's bounce buffer) from the drive it names
+///
+/// # Safety
+/// [dst, dst + len) must be the part's own writable memory, nobody else's meanwhile
+unsafe fn read_seg_direct(d: &[std::fs::File], rep: Option<&Replica>, sg: Seg) -> std::io::Result<()> {
+    let (shard, at, len, dst, drive) = sg;
+    let f = match drive {
+        1 => &d[shard],
+        2 => rep.and_then(|r| r.direct(shard)).unwrap_or(&d[shard]),
+        _ => rep.and_then(|r| r.pick(shard, at, true)).unwrap_or(&d[shard]),
+    };
+    // SAFETY: the caller's
+    pread_direct(f, at, unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, len) })
 }
 
 /// Tensor t (n values) as q4_K: from the cache (NS_DS41_Q4K_CACHE, a directory; the file named by the model file, its
@@ -827,13 +943,22 @@ impl Replica {
         ((at >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57 < self.share).then_some(())?;
         if direct { d.as_ref() } else { Some(b) }
     }
+    /// The copy of `shard` opened O_DIRECT
+    fn direct(&self, shard: usize) -> Option<&std::fs::File> {
+        self.files.get(shard)?.as_ref()?.1.as_ref()
+    }
+}
+
+static REPLICA: std::sync::OnceLock<Option<Replica>> = std::sync::OnceLock::new();
+/// The copies once `replica` opened them (None before, or without NS_DS41_REPLICA)
+fn replica_any() -> Option<&'static Replica> {
+    REPLICA.get().and_then(|r| r.as_ref())
 }
 
 /// The copies of `paths` (NS_DS41_REPLICA), opened once
 fn replica(paths: &[std::path::PathBuf]) -> Option<&'static Replica> {
     use std::os::unix::fs::OpenOptionsExt;
-    static R: std::sync::OnceLock<Option<Replica>> = std::sync::OnceLock::new();
-    R.get_or_init(|| {
+    REPLICA.get_or_init(|| {
         let dir = std::path::PathBuf::from(std::env::var("NS_DS41_REPLICA").ok().filter(|d| !d.is_empty())?);
         let share = env_usize("NS_DS41_REPLICA_SHARE", 40).min(100) as u64 * 128 / 100;
         let o_direct = if cfg!(target_arch = "aarch64") { 0o200000 } else { 0o40000 };
@@ -885,6 +1010,17 @@ thread_local! {
     static DBUF: std::cell::RefCell<DirectBuf> = const { std::cell::RefCell::new(DirectBuf { ptr: std::ptr::null_mut(), cap: 0 }) };
 }
 
+/// Decode's file reads go O_DIRECT (NS_DS41_ODIRECT, the cards' setting)
+fn dio_decode() -> bool {
+    env_usize("NS_DS41_ODIRECT", 0) != 0
+}
+/// Decode's and the load's O_DIRECT reads: their count, the time in the reads and the time copying out of the bounce buffer
+/// (NS_DS41_BREAKDOWN reports them; a read straight into a pinned staging slot fails: EFAULT, the driver's pinned pages
+/// cannot be pinned again for the drive's DMA)
+pub static DIO_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIO_READ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIO_COPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Bytes [at, at + dst.len()) of `file` (opened O_DIRECT) into dst: the 4 KiB-aligned span around them read into the
 /// thread's own buffer, the wanted part copied out
 fn pread_direct(file: &std::fs::File, at: u64, dst: &mut [u8]) -> std::io::Result<()> {
@@ -896,6 +1032,7 @@ fn pread_direct(file: &std::fs::File, at: u64, dst: &mut [u8]) -> std::io::Resul
         let buf = b.get((end - a) as usize);
         let want = (at - a) as usize + dst.len();
         let mut got = 0;
+        let t0 = Instant::now();
         // (the last bytes of a file are short of the aligned span: enough is enough)
         while got < want {
             let k = file.read_at(&mut buf[got..], a + got as u64)?;
@@ -904,7 +1041,11 @@ fn pread_direct(file: &std::fs::File, at: u64, dst: &mut [u8]) -> std::io::Resul
             }
             got += k;
         }
+        let t1 = Instant::now();
         dst.copy_from_slice(&buf[(at - a) as usize..want]);
+        DIO_READ_NS.fetch_add(t1.duration_since(t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        DIO_COPY_NS.fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        DIO_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     })
 }
@@ -924,13 +1065,14 @@ fn read_slab(m: &Model, t: &Tensor, off: u64, dst: &mut [u8], force: bool) -> Re
 
 /// The file reads of expert `x` of a layer into the memory at `dst` (its span): a VQ expert is one range of the blob, a
 /// ggml-typed one three slabs, one in each merged tensor (a job each, on different threads)
-fn expert_segs(vq: &LayerVq, x: u64, dst: usize) -> Vec<(usize, u64, usize, usize)> {
+/// (`direct`: the reads go O_DIRECT - each slab's parts by NS_DS41_SPLIT_READ)
+fn expert_segs(vq: &LayerVq, x: u64, dst: usize, direct: bool) -> Vec<Seg> {
     match &vq.std {
         Some(_) => (0..3).filter_map(|i| {
             let (t, off, n, _) = vq.mat_of(x, i)?;
-            Some((t.shard, t.offset + off, n, dst + vq.mat_at(x, i)))
-        }).collect(),
-        None => vec![(vq.blob.shard, vq.blob.offset + vq.starts[x as usize], vq.span, dst)],
+            Some(slab_segs(t.shard, t.offset + off, n, dst + vq.mat_at(x, i), direct))
+        }).flatten().collect(),
+        None => vec![(vq.blob.shard, vq.blob.offset + vq.starts[x as usize], vq.span, dst, 0)],
     }
 }
 
@@ -975,6 +1117,8 @@ struct Store {
     down_any: Option<i64>,
     vfill: HashMap<usize, i64>,
     last_up: Option<i64>,
+    /// this ensure call's last gate | up part copied up (NS_DS41_COPY_SPLIT: an expert's copy up in two, gate | up first)
+    gu_last: Option<i64>,
     prefetched: HashMap<(u64, u64), i64>,
     usage: HashMap<(u64, u64), u64>,
     base: usize,
@@ -1075,6 +1219,8 @@ pub struct Part {
     oa_tab: Mutex<HashMap<u64, Arc<DevBuf>>>,
     /// the next layer's file experts a prompt pass already started reading (layer, expert -> pinned slot and its reads)
     pre_reads: Mutex<PreReads>,
+    /// the last `ensure`'s last gate | up part copied up (Store::gu_last; NS_DS41_COPY_SPLIT)
+    gu_ticket: Mutex<Option<i64>>,
     vq: HashMap<u64, LayerVq>,
     cbs: HashMap<u64, DevBuf>,
     /// the codebooks as float32 (the decode products' weights without a conversion each)
@@ -1145,9 +1291,9 @@ struct FileReader {
     tx: Mutex<std::sync::mpsc::Sender<RJob>>,
 }
 struct RJob {
-    /// (shard, file offset, bytes, destination address): a VQ expert is one range of the file, a ggml-typed one three
-    /// (a job each, on different threads)
-    seg: (usize, u64, usize, usize),
+    /// what to read where (Seg): a VQ expert is one range of the file, a ggml-typed one three slabs or their parts (a job
+    /// each, on different threads)
+    seg: Seg,
     /// a prompt pass's read: O_DIRECT (NS_DS41_PROMPT_ODIRECT), past the page cache
     direct: bool,
     done: Arc<RDone>,
@@ -1202,16 +1348,18 @@ impl FileReader {
                     Err(_) => return,
                 };
                 use std::os::unix::fs::FileExt;
-                let (shard, at, len, dst) = job.seg;
+                let (shard, at, len, dst, drive) = job.seg;
                 // SAFETY: the job's staging slot is its own (read_ahead) until its done flag is set and waited for
                 // (stage_slot or ensure), the pinned buffer alive for the engine
                 let b = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, len) };
                 let d = if job.direct { &pdirect } else { &direct };
-                let r = match (rep.and_then(|r| r.pick(shard, at, d.is_some())), d) {
-                    (Some(c), Some(_)) => pread_direct(c, at, b),
-                    (Some(c), None) => c.read_exact_at(b, at),
-                    (None, Some(d)) => pread_direct(&d[shard], at, b),
-                    (None, None) => files[shard].read_exact_at(b, at),
+                let r = match d {
+                    // SAFETY: the part is the job's own (above)
+                    Some(d) => unsafe { read_seg_direct(d, rep, job.seg) },
+                    None => match rep.and_then(|r| if drive == 1 { None } else { r.pick(shard, at, false) }) {
+                        Some(c) => c.read_exact_at(b, at),
+                        None => files[shard].read_exact_at(b, at),
+                    },
                 };
                 job.done.finish(r.map_err(|e| format!("reading an expert: {e}")));
             });
@@ -1635,11 +1783,29 @@ impl Part {
         self.ops.vq_mmv(table, entries, (cb, vq_wide((&self.cbf, &self.cbh), l, var)), x, y, y_rows, rows, cols, v.nbit, var, lut)
     }
 
+    /// Layer l's down matrices' type when `exp_mmv` would run them as split-Q8 products of one column an entry (the std kernels,
+    /// not the XQ file's), else None
+    fn down_sq8_type(&self, l: u64, f: usize) -> Option<u32> {
+        let s = self.evq(l).std.as_ref()?;
+        if s.xq.is_some() || !std_q8() {
+            return None;
+        }
+        let ty = s.ty[2].code();
+        self.ops.std_mmvq_supported(ty, f).then_some(ty)
+    }
+
     /// Whether these matrices' products of `t` decode rows would each be matmul's quantize + Q8_0 `mmvq` (q80_wide: whole
     /// rows of at least 1,024 inputs), so that ns_ds41_q80_multi gives the same numbers in one launch (NS_DS41_FUSE)
     fn q80_fusable(&self, ws: &[&Mat], t: usize) -> bool {
         fuse() && (1..=MMVQ_COLS).contains(&t) && ws.len() <= 8
             && ws.iter().all(|w| w.ty == GType::Q8_0 && w.cols >= 1024 && w.cols.is_multiple_of(32) && !w.f32() && self.ops.mmvq_supported(w.ty.code()))
+    }
+
+    /// The same for Q6_K matrices (inputs a multiple of 256) and ns_ds41_q6k_multi (NS_DS41_Q6K_MULTI): the B65's layers
+    /// 27+ hold q_a, kv and o_a in Q6_K
+    fn q6k_fusable(&self, ws: &[&Mat], t: usize) -> bool {
+        q6k_multi() && (1..=MMVQ_COLS).contains(&t) && ws.len() <= 8
+            && ws.iter().all(|w| w.ty == GType::Q6K && w.cols >= 256 && w.cols.is_multiple_of(256) && !w.f32() && self.ops.mmvq_supported(w.ty.code()))
     }
 
     /// Two products of the same x: at one decode row, both q4_K (or both float32) in one launch (NS_DS41_KV_FUSE=0: two)
@@ -1662,6 +1828,13 @@ impl Part {
             let (y1, y2) = (self.arena.f32(t * w1.rows)?, self.arena.f32(t * w2.rows)?);
             self.ops.quantize_q8_1((x, 0), &self.q8, w1.cols, t)?;
             self.ops.q80_multi(&[&w1.buf, &w2.buf], &[(&self.q8, 0), (&self.q8, 0)], &[(&y1, 0), (&y2, 0)], &[w1.rows, w2.rows], w1.cols, t)?;
+            return Ok((y1, y2));
+        }
+        if self.q6k_fusable(&[w1, w2], t) && w1.cols == w2.cols {
+            // both Q6_K on the same input: one quantization, one launch
+            let (y1, y2) = (self.arena.f32(t * w1.rows)?, self.arena.f32(t * w2.rows)?);
+            self.ops.quantize_q8_1((x, 0), &self.q8, w1.cols, t)?;
+            self.ops.q6k_multi(&[&w1.buf, &w2.buf], &[(&self.q8, 0), (&self.q8, 0)], &[(&y1, 0), (&y2, 0)], &[w1.rows, w2.rows], w1.cols, t)?;
             return Ok((y1, y2));
         }
         Ok((self.mm(l1, r1, x, t)?, self.mm(l2, r2, x, t)?))
@@ -1704,6 +1877,7 @@ impl Part {
             let v = need.iter().map(|x| buf.view(*x as usize * span, span)).collect::<Result<Vec<_>>>()?;
             return Ok((v, vec![false; need.len()], None));
         }
+        *self.gu_ticket.lock().unwrap() = None;
         let groups = self.by_store(l, need)?;
         if groups.len() == 1 {
             return self.ensure_in(m, groups[0].0, l, need, promote);
@@ -1749,6 +1923,7 @@ impl Part {
         let mut pending: Vec<u64> = Vec::new();
         let mut last: Option<i64> = None;
         let mut reading: HashMap<usize, i64> = HashMap::new();
+        c.gu_last = None;
         for &ex in need {
             match c.loc.get(&(l, ex)).copied() {
                 Some(Loc::V(s)) => {
@@ -1758,6 +1933,7 @@ impl Part {
                         c.pf_used += 1;
                         pending.push(ex);
                         last = Some(last.map_or(tk, |a| a.max(tk)));
+                        c.gu_last = Some(c.gu_last.map_or(tk, |a| a.max(tk)));
                     }
                 }
                 Some(Loc::R(r)) if !promote => c.rused[r] = tick,
@@ -1823,6 +1999,13 @@ impl Part {
             if let Some(t) = c.down_any.take() {
                 self.ops.await_ticket(t)?;
             }
+        }
+        {
+            let mut g = self.gu_ticket.lock().unwrap();
+            *g = match (*g, c.gu_last) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
         }
         Ok((slots, arriving, last))
     }
@@ -1891,7 +2074,7 @@ impl Part {
         let base = buf.lock().unwrap().as_mut_slice().as_mut_ptr() as usize;
         let mut out = HashMap::with_capacity(n);
         for (i, ex) in files.iter().take(n).enumerate() {
-            let segs = expert_segs(vq, *ex, base + (base_slot + i) * sb);
+            let segs = expert_segs(vq, *ex, base + (base_slot + i) * sb, false);
             let done = Arc::new(RDone::new(segs.len()));
             for seg in segs {
                 if rd.tx.lock().unwrap().send(RJob { seg, done: done.clone(), direct: true }).is_err() {
@@ -2003,10 +2186,11 @@ impl Part {
         let up = match from {
             Some(Loc::R(r)) => {
                 c.from_host += 1;
+                UP_HOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (rch, ro) = c.rat(r);
                 let deps = [down, c.rwrite.get(&r).copied(), zero];
                 let host = c.host[rch].device_view(ro, sb)?;
-                let t = self.ops.stream_copy_on(1, &c.vram[vch], vo, &host, 0, vq.lay(ex).3, &deps)?;
+                let t = self.copy_up(c, (vch, vo), &host, vq.lay(ex), &deps)?;
                 reading.insert(r, t);
                 c.rread.insert(r, t);
                 c.rfree.push(r);
@@ -2017,6 +2201,7 @@ impl Part {
             }
             _ => {
                 c.from_file += 1;
+                UP_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let k = match staged.get(&ex) {
                     Some(&k) => k,
                     None => {
@@ -2025,7 +2210,8 @@ impl Part {
                         k
                     }
                 };
-                let t = self.ops.stream_copy_on(1, &c.vram[vch], vo, &c.stage.device_view(k * sb, sb)?, 0, vq.lay(ex).3, &[down, fill, zero])?;
+                let st = c.stage.device_view(k * sb, sb)?;
+                let t = self.copy_up(c, (vch, vo), &st, vq.lay(ex), &[down, fill, zero])?;
                 c.stage_tk[k] = Some(t);
                 c.stage_held[k] = false;
                 c.vfill.insert(s, t);
@@ -2039,6 +2225,23 @@ impl Part {
         }
         c.loc.insert(key, Loc::V(s));
         Ok(up)
+    }
+
+    /// An expert's copy up from `src` (host memory) into VRAM chunk / offset `to` on the up lane, after `deps`: its ticket.
+    /// With NS_DS41_COPY_SPLIT two copies, gate | up then down, the first's ticket kept in `gu_last` (the products of the
+    /// experts arriving start their gate | up while the downs still copy)
+    fn copy_up(&self, c: &mut Store, to: (usize, usize), src: &DevBuf, lay: (usize, usize, usize, usize), deps: &[Option<i64>]) -> Result<i64> {
+        let (_, _, down, span) = lay;
+        let dst = &c.vram[to.0];
+        if copy_split() && down > 0 && down < span {
+            let t1 = self.ops.stream_copy_on(1, dst, to.1, src, 0, down, deps)?;
+            let t2 = self.ops.stream_copy_on(1, dst, to.1 + down, src, down, span - down, deps)?;
+            c.gu_last = Some(c.gu_last.map_or(t1, |a| a.max(t1)));
+            return Ok(t2);
+        }
+        let t = self.ops.stream_copy_on(1, dst, to.1, src, 0, span, deps)?;
+        c.gu_last = Some(c.gu_last.map_or(t, |a| a.max(t)));
+        Ok(t)
     }
 
     /// A host slot for an expert moved down from VRAM: a free one, else (NS_DS41_HOST_LRU) the least recently used
@@ -2179,7 +2382,7 @@ impl Part {
         for x in xs {
             let k = self.stage_slot(c)?;
             let dst = c.stage.as_mut_slice().as_mut_ptr() as usize + k * sb;
-            let segs = expert_segs(vq, x, dst);
+            let segs = expert_segs(vq, x, dst, dio_decode());
             let done = Arc::new(RDone::new(segs.len()));
             for seg in segs {
                 if rd.tx.lock().unwrap().send(RJob { seg, done: done.clone(), direct: false }).is_err() {
@@ -2213,7 +2416,7 @@ impl Part {
             for (x, buf) in jobs {
                 let failed = &failed;
                 sc.spawn(move || {
-                    if let Err(e) = read_expert_par(m, vq, x, buf, prompt && prompt_odirect()) {
+                    if let Err(e) = read_expert_par(m, vq, x, buf, prompt && prompt_odirect(), !prompt) {
                         *failed.lock().unwrap() = Some(e.0);
                     }
                 });
@@ -2384,6 +2587,10 @@ pub struct Decoder {
     mtp: bool,
     pub drafted: u64,
     pub accepted: u64,
+    /// the draft policy (NS_DS41_DRAFT_STOP): the depth now, full accepts in a row, drafts rejected since the depth moved
+    depth: usize,
+    full_run: u32,
+    rejected: u32,
 }
 
 impl Decoder {
@@ -2820,7 +3027,7 @@ impl Part {
             stores.push(Mutex::new(Store { vram, host, slot_bytes, per_chunk, loc, vowner, vused: vec![0; nv], rfree: (in_r.len()..nr).collect(), rowner, rused: vec![0; nr], rmark: None, tick: 0, hits: 0, rread: HashMap::new(),
                                            slotaddr: None, vzero: HashMap::new(), n_expert: g.n_expert as usize,
                                            misses: 0, from_host: 0, from_file: 0, direct: 0, rwrite: HashMap::new(), down_any: None, vfill: HashMap::new(),
-                                           last_up: None, prefetched: HashMap::new(), usage: HashMap::new(), base: nv, lend: 0, lent: false, lend_at: 0, taken: 0, lend_chunk: 0, xlend: 0, x_chunk: 0, x_on: 0, pf_issued: 0,
+                                           last_up: None, gu_last: None, prefetched: HashMap::new(), usage: HashMap::new(), base: nv, lend: 0, lent: false, lend_at: 0, taken: 0, lend_chunk: 0, xlend: 0, x_chunk: 0, x_on: 0, pf_issued: 0,
                                            pf_used: 0, stage: HostBuf::new(gpu, STAGE * slot_bytes)?, stage_tk: vec![None; STAGE], stage_next: 0,
                                            stage_rd: vec![None; STAGE], ahead: HashMap::new(), stage_held: vec![false; STAGE] }));
         }
@@ -2958,7 +3165,7 @@ impl Part {
         let ring = if ring_bytes > 0 { Some((DevBuf::new(gpu, ring_bytes)?, ring_slot)) } else { None };
         let nfs = prompt_file_slots();
         let pstage = if ring_bytes > 0 && nfs > 0 { Some((Mutex::new(HostBuf::new(gpu, nfs * ring_slot)?), ring_slot, Mutex::new(vec![None; nfs]))) } else { None };
-        Ok(Part { ops, arena, big, small, layers, mats, vecs, groups, scratch, q8, biases: Mutex::new(HashMap::new()), oa_tab: Mutex::new(HashMap::new()), pre_reads: Mutex::new(None), vq, cbs, cbf, cbh, vq_pick, stores, store_of, draft,
+        Ok(Part { ops, arena, big, small, layers, mats, vecs, groups, scratch, q8, biases: Mutex::new(HashMap::new()), oa_tab: Mutex::new(HashMap::new()), pre_reads: Mutex::new(None), gu_ticket: Mutex::new(None), vq, cbs, cbf, cbh, vq_pick, stores, store_of, draft,
                   hold: std::sync::atomic::AtomicBool::new(false), kv_reserve, x_due: std::sync::atomic::AtomicBool::new(lent && lend_extra()), x_first: std::sync::atomic::AtomicBool::new(true), relend: std::sync::atomic::AtomicBool::new(false), expert_slots: nv_all, host_slots: nr_all, weight_bytes: bytes,
                   up: Mutex::new((HostBuf::new(gpu, UP_BYTES)?, 0)), back: Mutex::new(HostBuf::new(gpu, BACK_BYTES)?), sel, cand, zeros, ring, ring_free: Mutex::new(None), pstage, devtab, xtags, xv: HashMap::new(), xbuf: None, exact_pass: std::sync::atomic::AtomicBool::new(false),
                   reader: if file_ahead() > 0 { Some(FileReader::new(&m.file.paths, env_usize("NS_DS41_READERS", 16).max(env_usize("NS_DS41_PROMPT_READERS", 32)))?) } else { None } })
@@ -3929,7 +4136,7 @@ impl<'g> Ds41<'g> {
         let rr = raw_ring();
         let qb = p.mat(l, Role::QB)?;
         // decode rows: q_a's norm, its Q8_1 quantization for q_b and kv's post in one launch (q_b then reads that)
-        let q8b = if kv_fused() && t <= MMVQ_COLS && p.q80_fusable(&[qb], t) && qb.cols == ql && ql.is_multiple_of(256) && qb.rows == nh * hd {
+        let q8b = if kv_fused() && t <= MMVQ_COLS && (p.q80_fusable(&[qb], t) || p.q6k_fusable(&[qb], t)) && qb.cols == ql && ql.is_multiple_of(256) && qb.rows == nh * hd {
             Some(p.arena.bytes(o.q8_1_bytes(ql, t))?)
         } else {
             None
@@ -3971,6 +4178,12 @@ impl<'g> Ds41<'g> {
         let og = p.arena.f32(rb * ng * ol)?;
         let sinks = p.vec(l, Role::Sinks)?;
         let scale = 1.0 / (hd as f32).sqrt();
+        // NS_DS41_FUSE2 bit 1: decode's attention launch also writes att's row as Q8_1 for o_a's quantization-free product
+        let att_q8 = if fuse2(1) && t == 1 && rb == 1 && kv_fused() && att_fuse() && hd == 512 && nh % 8 == 0 && self.oa_q80(p, l, 1)? {
+            Some(p.arena.bytes(o.q8_1_bytes(ng * gw, 1))?)
+        } else {
+            None
+        };
         for r0 in (0..t).step_by(rb) {
             let tr = rb.min(t - r0);
             match &q8b {
@@ -3986,12 +4199,12 @@ impl<'g> Ds41<'g> {
             if tr <= MMVQ_COLS && kv_fused() && att_fuse() && hd == 512 && nh % 8 == 0 {
                 // decode: q's rotation, the attention and its output's rotation back + simulation in three launches
                 self.timed(p, "attention: attend", || {
-                    o.attend_dec(&q, raw, rr, compv, sel.as_ref().map(|(s, k)| (s, *k)), sinks, &att, tr, nh, pos0 + r0, g.window as usize, scale, rd, rope)
+                    o.attend_dec(&q, raw, rr, compv, sel.as_ref().map(|(s, k)| (s, *k)), sinks, &att, tr, nh, pos0 + r0, g.window as usize, scale, rd, rope, att_q8.as_ref())
                 })?;
                 if r0 == 0 && tr == t {
                     tap(&format!("q-{l}"), &q)?;
                 }
-                self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr))?;
+                self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr, att_q8.as_ref()))?;
                 if let Some(lr) = lora(crate::looped::Site::OA) {
                     self.lora_add(p, lr, (&att, 0, nh * hd), (&oa, r0 * ng * ol, ng * ol), tr)?;
                 }
@@ -4013,7 +4226,7 @@ impl<'g> Ds41<'g> {
                 }
                 o.quant_sim(&att, tr * nh, hd, 32, 0)?;
             }
-            self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr))?;
+            self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr, None))?;
             if let Some(lr) = lora(crate::looped::Site::OA) {
                 // each group's LoRA on its heads' de-rotated output (the plugin's grouped_wo_a_lora_add)
                 self.lora_add(p, lr, (&att, 0, nh * hd), (&oa, r0 * ng * ol, ng * ol), tr)?;
@@ -4079,7 +4292,27 @@ impl<'g> Ds41<'g> {
 
     /// The grouped o_a: att [tr][groups][gw] -> oa rows from r0 ([t][groups][o_lora]); `perm` / `og` scratch
     #[allow(clippy::too_many_arguments)]
-    fn out_a(&self, p: &Part, l: u64, att: &DevBuf, perm: &DevBuf, og: &DevBuf, oa: &DevBuf, r0: usize, tr: usize) -> Result<()> {
+    /// Whether `out_a` of one decode row takes its one-quantization-and-one-launch Q8_0 form (the std and the q_4K forms go first)
+    fn oa_q80(&self, p: &Part, l: u64, tr: usize) -> Result<bool> {
+        let g = &self.m.g;
+        let (ng, ol, gw) = (g.o_groups as usize, g.o_lora as usize, (g.n_head * g.head_dim / g.o_groups) as usize);
+        let Some(gm) = p.groups.get(&l) else { return Ok(false) };
+        if tr != 1 {
+            return Ok(false);
+        }
+        let w = p.mat(l, Role::OutA)?;
+        if std_oa() && p.ops.std_supported(w.ty.code(), gw) {
+            return Ok(false);
+        }
+        if tr < dense_f16_min() && q4k_own() && w.ty == GType::Q4K {
+            return Ok(false);
+        }
+        Ok(p.q80_fusable(&gm.iter().collect::<Vec<_>>(), 1) && gm.len() == ng && gm.iter().all(|w| w.cols == gw && w.rows == ol))
+    }
+
+    /// `att_q8`: att's row already quantized to Q8_1 (the attention launch made them; NS_DS41_FUSE2)
+    #[allow(clippy::too_many_arguments)]
+    fn out_a(&self, p: &Part, l: u64, att: &DevBuf, perm: &DevBuf, og: &DevBuf, oa: &DevBuf, r0: usize, tr: usize, att_q8: Option<&DevBuf>) -> Result<()> {
         let g = &self.m.g;
         let o = &p.ops;
         let (ng, ol, gw) = (g.o_groups as usize, g.o_lora as usize, (g.n_head * g.head_dim / g.o_groups) as usize);
@@ -4126,11 +4359,26 @@ impl<'g> Ds41<'g> {
                 // one decode row: its groups are consecutive slices of att's row (the permutes move nothing), so one
                 // quantization of the row and the eight products in one launch, written where the permute put them
                 let blk = gw / 32 * 36;
+                let q8 = match att_q8 {
+                    Some(b) => b,
+                    None => {
+                        o.quantize_q8_1((att, 0), &p.q8, ng * gw, 1)?;
+                        &p.q8
+                    }
+                };
+                let ws: Vec<&DevBuf> = gm.iter().map(|w| &w.buf).collect();
+                let xs: Vec<(&DevBuf, usize)> = (0..ng).map(|gi| (q8, gi * blk)).collect();
+                let ys: Vec<(&DevBuf, usize)> = (0..ng).map(|gi| (oa, r0 * ng * ol + gi * ol)).collect();
+                o.q80_multi(&ws, &xs, &ys, &vec![ol; ng], gw, 1)
+            }
+            Some(gm) if tr == 1 && p.q6k_fusable(&gm.iter().collect::<Vec<_>>(), 1) && gm.len() == ng && gm.iter().all(|w| w.cols == gw && w.rows == ol) => {
+                // the same for Q6_K groups (the B65's layers 27+): one quantization of the row, one launch
+                let blk = gw / 32 * 36;
                 o.quantize_q8_1((att, 0), &p.q8, ng * gw, 1)?;
                 let ws: Vec<&DevBuf> = gm.iter().map(|w| &w.buf).collect();
                 let xs: Vec<(&DevBuf, usize)> = (0..ng).map(|gi| (&p.q8, gi * blk)).collect();
                 let ys: Vec<(&DevBuf, usize)> = (0..ng).map(|gi| (oa, r0 * ng * ol + gi * ol)).collect();
-                o.q80_multi(&ws, &xs, &ys, &vec![ol; ng], gw, 1)
+                o.q6k_multi(&ws, &xs, &ys, &vec![ol; ng], gw, 1)
             }
             Some(gm) => {
                 let perm = perm.view(0, tr * ng * gw * 4)?;
@@ -4238,7 +4486,10 @@ impl<'g> Ds41<'g> {
         // the anchor (the state entering the core) and LoopCD's reference pass output, kept whole (streams and mix)
         let mut anchor: Option<DevBuf> = None;
         let mut cd_ref: Option<DevBuf> = None;
-        for (l, pass) in steps {
+        // NS_DS41_FUSE2 bit 8: the layer's FFN output whose hc_post the next layer's first mHC launch makes (decode, live steps)
+        let mut pend: Option<DevBuf> = None;
+        let steps: Vec<(u64, usize)> = steps;
+        for (si, &(l, pass)) in steps.iter().enumerate() {
             if let Some(lp) = lp.filter(|lp| l == lp.meta.core.0) {
                 if pass == 0 {
                     let a = DevBuf::f32(gpu, sz)?;
@@ -4252,6 +4503,9 @@ impl<'g> Ds41<'g> {
                 }
             }
             let lt0 = Instant::now();
+            if t == 1 {
+                crate::breakdown::stamp(o, crate::breakdown::Lab::LayerGap);
+            }
             p.arena.reset();
             let xs = ring[ix].view(0, t * 4 * d * 4)?;
             let pre_in = ring[ix].view(t * 4 * d * 4, t * 16)?;
@@ -4272,12 +4526,31 @@ impl<'g> Ds41<'g> {
                 o.kcopy(&ms.mh, (k * MTP_KEEP) * d * 4, &mean, (t - keep) * d * 4, keep * d * 4)?;
             }
             let (normed, post, comb) = (&ws[1], &ws[2], &ws[3]);
+            set_phase(1);
             // each half's pre written where it is read next (no copies): the attention half's into attn_pre, the FFN
             // half's into the next streams' tail (it rides with them to the next layer and part)
             let v = |b: &DevBuf| b.view(0, b.len);
             let ws_a = [v(&ws[0])?, v(&ws[1])?, v(&ws[2])?, v(&ws[3])?, v(&attn_pre)?, v(&ws[5])?];
             let ws_f = [v(&ws[0])?, v(&ws[1])?, v(&ws[2])?, v(&ws[3])?, x2.view(t * 4 * d * 4, t * 16)?, v(&ws[5])?];
-            self.timed(p, "hc", || self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws_a, t, None))?;
+            // the layer before's closing hc_post, when deferred: made by this launch, unless the arena's scratch would sit on its input
+            let post_in = match pend.take() {
+                Some(y) => {
+                    let base = p.arena.bytes(256)?.ptr() as usize;
+                    p.arena.reset();
+                    let (ys, ye) = (y.ptr() as usize, y.ptr() as usize + y.len);
+                    if ye <= base || ys >= base + 8192 {
+                        Some(y)
+                    } else {
+                        o.hc_post(&y, &ring[(ix + 2) % 3], post, comb, &xs, t, d)?;
+                        None
+                    }
+                }
+                None => None,
+            };
+            self.timed(p, "hc", || {
+                self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws_a, t,
+                             post_in.as_ref().map(|y| (y, &ring[(ix + 2) % 3])))
+            })?;
             tap(&format!("attn_norm-{l}"), normed)?;
             let att = self.timed(p, "attention", || self.attention(p, l, normed, layers, pos0, t, &mut sh, (pass, self.looped.as_ref()), &mut *tap))?;
             if self.mirror_src == Some(l) {
@@ -4292,15 +4565,27 @@ impl<'g> Ds41<'g> {
                 gpu.sync()?;
                 Ok(Instant::now())
             }).transpose()?;
+            set_phase(2);
+            if t == 1 {
+                crate::breakdown::stamp(o, crate::breakdown::Lab::Attention);
+            }
             let ffn = self.moe(p, l, t, normed, tokens, (pass, self.looped.as_ref()), &mut *tap)?;
+            set_phase(3);
             if let Some(t1) = split {
                 gpu.sync()?;
                 let (a, m) = (t1.duration_since(lt0).as_secs_f64(), t1.elapsed().as_secs_f64());
                 eprintln!("[layer {l} ({t} tokens): attention and the rest {:.1} ms, experts {:.1} ms]", a * 1e3, m * 1e3);
             }
             tap(&format!("ffn_out-{l}"), &ffn)?;
-            o.hc_post(&ffn, x1, post, comb, x2, t, d)?;
-            tap(&format!("l_out-{l}"), &x2.view(0, t * 4 * d * 4)?)?;
+            let defer = fuse2(8) && t == 1 && FUSE_LIVE.load(std::sync::atomic::Ordering::Relaxed) && mh.is_none() && lp.is_none() && hc_fused() && fused() && fuse()
+                && steps.get(si + 1).is_some_and(|&(nl, np)| np == 0 && nl == l + 1 && !g.engram_layers.contains(&nl) && !g.is_mtp(nl));
+            if defer {
+                pend = Some(ffn);
+            } else {
+                o.hc_post(&ffn, x1, post, comb, x2, t, d)?;
+                tap(&format!("l_out-{l}"), &x2.view(0, t * 4 * d * 4)?)?;
+            }
+            set_phase(0);
             ix = (ix + 2) % 3;
             if let Some(lp) = lp.filter(|lp| l + 1 == lp.meta.core.1 && lp.set.omega != 0.0) {
                 let last = lp.set.passes - 1;
@@ -4318,12 +4603,21 @@ impl<'g> Ds41<'g> {
                 }
             }
         }
+        if t == 1 {
+            crate::breakdown::stamp(o, crate::breakdown::Lab::Tail);
+        }
         Ok(ring.swap_remove(ix))
     }
 
     /// The head on the last part for the last `n_out` rows of x: the streams collapsed by the carried mix, the norm,
     /// the output matrix
     fn head(&self, x: &DevBuf, t: usize, n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        Ok(self.head_pick(x, t, n_out, false, tap)?.0)
+    }
+
+    /// `head`; with `pick` (one row) the logits stay on the GPU and the row's argmax - the lowest index of a tie - is
+    /// read instead (NS_DS41_GPU_ARGMAX: a greedy token nobody reads the logits of)
+    fn head_pick(&self, x: &DevBuf, t: usize, n_out: usize, pick: bool, tap: Tap) -> Result<(Vec<Vec<f32>>, Option<u32>)> {
         let g = &self.m.g;
         let (d, eps) = (g.n_embd as usize, g.rms_eps as f32);
         let p = self.parts.last().unwrap();
@@ -4337,8 +4631,14 @@ impl<'g> Ds41<'g> {
         tap("result_norm", &h)?;
         let logits = p.mm(0, Role::Output, &h, n_out)?;
         tap("result_output", &logits)?;
+        if pick && n_out == 1 {
+            let idx = p.arena.f32(4)?;
+            o.argmax((&logits, 0), g.n_vocab as usize, &idx, 0)?;
+            let id = p.read_f32(&idx, 1)?.first().map_or(0, |v| v.to_bits());
+            return Ok((Vec::new(), Some(id)));
+        }
         let v = p.read_f32(&logits, n_out * g.n_vocab as usize)?;
-        Ok(v.chunks(g.n_vocab as usize).map(|c| c.to_vec()).collect())
+        Ok((v.chunks(g.n_vocab as usize).map(|c| c.to_vec()).collect(), None))
     }
 
     /// The layers in order as runs on one part: (part, first layer, end)
@@ -4506,6 +4806,11 @@ impl<'g> Ds41<'g> {
     /// One pass of at most a chunk: the logits of the last `n_out` tokens (1..=8). The towers' rings take the pass's
     /// rows (a verify pass's overwritten slots kept for `rollback`).
     pub fn forward_rows(&self, sess: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        Ok(self.forward_pass(sess, tokens, n_out, false, tap)?.0)
+    }
+
+    /// `forward_rows`; with `pick` (one token, one row) the token's argmax instead of its logits
+    fn forward_pass(&self, sess: &mut Session, tokens: &[u32], n_out: usize, pick: bool, tap: Tap) -> Result<(Vec<Vec<f32>>, Option<u32>)> {
         let t = tokens.len();
         if t == 0 || t > prefill_chunk() || n_out == 0 || n_out > t.min(MMVQ_COLS) {
             return Err(Error(format!("forward: {t} tokens, {n_out} outputs")));
@@ -4534,7 +4839,7 @@ impl<'g> Ds41<'g> {
         }
         WALL_LAYERS_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let tw = Instant::now();
-        let out = self.head(&x, t, n_out, &mut *tap)?;
+        let out = self.head_pick(&x, t, n_out, pick, &mut *tap)?;
         WALL_HEAD_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(ms) = sess.mtp.as_mut() {
             self.mtp_push(ms, pos0, t, (2..=MAX_VERIFY).contains(&t))?;
@@ -4681,7 +4986,7 @@ impl<'g> Ds41<'g> {
             o.quant_sim(&att, b * nh, hd, 32, 0)?;
             let oa = p.arena.f32(b * g.o_groups as usize * g.o_lora as usize)?;
             let og = p.arena.f32(b * g.o_groups as usize * g.o_lora as usize)?;
-            self.out_a(p, l, &att, &q, &og, &oa, 0, b)?;
+            self.out_a(p, l, &att, &q, &og, &oa, 0, b, None)?;
             let a = p.mm(l, Role::OutB, &oa, b)?;
             self.lap(p, "draft: attention", ta)?;
             o.hc_post(&a, &xs, post, comb, &x1, b, d)?;
@@ -4704,25 +5009,46 @@ impl<'g> Ds41<'g> {
         // the Markov bias, on the GPU: the previous token's (tail, then each draft) rank-256 embedding through its head,
         // added to its row, the argmax the next previous token
         let toks = p.arena.bytes((k + 1) * 4)?;
+        let probs = p.arena.bytes(k * 4)?;
+        let stop = draft_stop();
         p.upload(&toks, &(tail as i32).to_le_bytes())?;
         let emb = p.mat(0, Role::MtpMarkovEmbd)?;
         let me = p.arena.f32(emb.cols)?;
         for i in 0..k {
             o.gather_rows(&emb.buf, emb.rows, &toks, i * 4, 1, emb.cols, &me)?;
             let bias = p.mm(0, Role::MtpMarkovHead, &me, 1)?;
-            o.markov_step((&logits, i * vocab), &bias, vocab, &toks, (i + 1) * 4)?;
+            o.markov_step((&logits, i * vocab), &bias, vocab, &toks, (i + 1) * 4, stop.then_some((&probs, i * 4)))?;
         }
-        let tv = p.read_f32(&toks, k + 1)?;
         let _ = (t0, &mut x);
-        Ok(tv[1..].iter().map(|f| f.to_bits()).collect())
+        if !stop {
+            let tv = p.read_f32(&toks, k + 1)?;
+            return Ok(tv[1..].iter().map(|f| f.to_bits()).collect());
+        }
+        let v = match p.read_start(&[(&toks, k + 1), (&probs, k)])? {
+            Some((tk, spans)) => p.read_finish(tk, &spans)?,
+            None => vec![p.read_f32(&toks, k + 1)?, p.read_f32(&probs, k)?],
+        };
+        // the confidence stop (nextcuda's PIPESTOP): drafts after the first only while the drafter's top-1 probability is at
+        // least NS_DS41_DRAFT_P (0.88) and the running product of 0.25 + 0.75 p at least NS_DS41_DRAFT_PROD (0.70)
+        let (pmin, prodmin) = draft_thresholds();
+        let mut prod = 1.0f32;
+        let mut n = 0;
+        for (i, &q) in v[1].iter().enumerate() {
+            prod *= 0.25 + 0.75 * q;
+            if i > 0 && (q < pmin || prod < prodmin) {
+                break;
+            }
+            n = i + 1;
+        }
+        Ok(v[0][1..=n].iter().map(|f| f.to_bits()).collect())
     }
 
     pub fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder { logits, next: None, drafts: Vec::new(), mtp: draft && self.mtp, drafted: 0, accepted: 0 }
+        Decoder { logits, next: None, drafts: Vec::new(), mtp: draft && self.mtp && !mtp_nodraft(), drafted: 0, accepted: 0, depth: draft_depth0(), full_run: 0, rejected: 0 }
     }
 
     pub fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
-        Decoder { logits: Vec::new(), next: Some(next), drafts: Vec::new(), mtp: draft && self.mtp, drafted: 0, accepted: 0 }
+        Decoder { logits: Vec::new(), next: Some(next), drafts: Vec::new(), mtp: draft && self.mtp && !mtp_nodraft(), drafted: 0, accepted: 0, depth: draft_depth0(), full_run: 0, rejected: 0 }
     }
 
     /// The next committed token(s): the pending token with the towers' drafts in one pass, each draft kept exactly when
@@ -4731,10 +5057,20 @@ impl<'g> Ds41<'g> {
         {
             // decode's file reads by window of 32 steps (the report's trace)
             let n = DEC_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if crate::breakdown::on() {
+                let ops: Vec<&Ops> = self.parts.iter().map(|p| &p.ops).collect();
+                let cs = bd_counters();
+                crate::breakdown::step(n, &ops, &cs.iter().map(|c| c.1).collect::<Vec<_>>());
+            }
             if n.is_multiple_of(32) {
                 let r = AHEAD_TAKEN.load(std::sync::atomic::Ordering::Relaxed) + STAGED_READS.load(std::sync::atomic::Ordering::Relaxed);
                 READ_TRACE.lock().unwrap().push(r);
                 TIME_TRACE.lock().unwrap().push(Instant::now());
+            }
+            // NS_DS41_LAUNCH_COUNT=1: the launch census restarts at decode step NS_DS41_COUNT_FROM (default 32)
+            if crate::ops::launch_count() && n == env_usize("NS_DS41_COUNT_FROM", 32) as u64 {
+                crate::ops::LAUNCHES.lock().unwrap().clear();
+                COUNT_FROM_STEP.store(n, std::sync::atomic::Ordering::Relaxed);
             }
             // NS_PROFILE_FROM=N: the synced profile restarts at decode step N (decode only, past the warm-up)
             if let Some(pr) = &self.prof {
@@ -4788,12 +5124,45 @@ impl<'g> Ds41<'g> {
                 if out.len() < toks.len() && !gated {
                     self.rollback(sess, out.len())?;
                 }
+                if draft_stop() {
+                    // adaptive depth (nextcuda's): up after N full accepts in a row (N by depth), down after max(5 depth, 20)
+                    // rejected drafts
+                    let kept = out.len() - 1;
+                    if kept == dr.len() && dr.len() == dec.depth {
+                        dec.full_run += 1;
+                        let need = [2u32, 4, 6, 5, 4, 3, 2][(dec.depth - 1).min(6)];
+                        if dec.full_run >= need && dec.depth < mtp_drafts() {
+                            dec.depth += 1;
+                            (dec.full_run, dec.rejected) = (0, 0);
+                        }
+                    } else if kept < dr.len() {
+                        dec.full_run = 0;
+                        dec.rejected += (dr.len() - kept) as u32;
+                        if dec.rejected >= (5 * dec.depth as u32).max(20) && dec.depth > 1 {
+                            dec.depth -= 1;
+                            dec.rejected = 0;
+                        }
+                    }
+                }
                 let tail = *out.last().unwrap();
                 (out, tail)
             }
+            // plain greedy decode, nothing reading the logits: the argmax on the GPU, 4 bytes back instead of the row
+            Some(x) if gpu_argmax() && smp.greedy() && !smp.forced() && !dec.mtp && sess.mtp.is_none() && self.gate_set.is_none() && self.dry.is_none() => {
+                dec.next = None;
+                FUSE_LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                let r = self.forward_pass(sess, &[x], 1, true, &mut *tap);
+                FUSE_LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                let y = r?.1.ok_or("forward_pass: no pick")?;
+                dec.logits = Vec::new();
+                (vec![y], y)
+            }
             _ => {
                 if let Some(x) = dec.next.take() {
-                    dec.logits = self.forward(sess, &[x], &mut *tap)?;
+                    FUSE_LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let r = self.forward(sess, &[x], &mut *tap);
+                    FUSE_LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    dec.logits = r?;
                 }
                 if self.gate_set.is_some() && gate_fires(&dec.logits, gate()) {
                     if let Some(r) = self.gate_redo(sess, &dec.logits, &mut *tap)? {
@@ -4807,7 +5176,10 @@ impl<'g> Ds41<'g> {
             }
         };
         dec.drafts = match (dec.mtp, sess.mtp.as_ref()) {
-            (true, Some(ms)) if sess.pos + 2 <= sess.max_ctx => self.timed(self.parts.last().unwrap(), "draft", || self.mtp_draft(ms, tail, sess.pos, mtp_drafts(), &mut *tap))?,
+            (true, Some(ms)) if sess.pos + 2 <= sess.max_ctx => {
+                let k = if draft_stop() { dec.depth } else { mtp_drafts() };
+                self.timed(self.parts.last().unwrap(), "draft", || self.mtp_draft(ms, tail, sess.pos, k, &mut *tap))?
+            }
             _ => Vec::new(),
         };
         dec.next = Some(tail);
@@ -4916,8 +5288,18 @@ impl<'g> Ds41<'g> {
             let nbit = vq.nbit;
             let pick = p.vq_pick.get(&nbit).copied().unwrap_or([0, 0]);
             p.exp_mmv(l, false, &gtab, 2 * used, x, (&gu, 0), 2 * used, f, d, pick[0], Some((1, 2 * used)), 1)?;
-            o.swiglu_clamp(&gu.view(0, used * f * 4)?, &gu.view(used * f * 4, used * f * 4)?, &hset, used * f, lim)?;
-            p.exp_mmv(l, true, &dtab, used, &hset, (&dn, 0), used, d, f, pick[1], Some((used, 1)), 1)?;
+            match fuse2(4).then(|| p.down_sq8_type(l, f)).flatten() {
+                // the swiglu and the split Q8 blocks exp_mmv would quantize next, in one launch
+                Some(ty) if f.is_multiple_of(32) => {
+                    let xs = p.arena.bytes(o.std_q8_bytes(f, used))?;
+                    o.swiglu_sq8(&gu.view(0, used * f * 4)?, &gu.view(used * f * 4, used * f * 4)?, &hset, &xs, f, used, lim)?;
+                    o.std_mmvq(ty, &dtab, used, &xs, used, (&dn, 0), used, d, f)?;
+                }
+                _ => {
+                    o.swiglu_clamp(&gu.view(0, used * f * 4)?, &gu.view(used * f * 4, used * f * 4)?, &hset, used * f, lim)?;
+                    p.exp_mmv(l, true, &dtab, used, &hset, (&dn, 0), used, d, f, pick[1], Some((used, 1)), 1)?;
+                }
+            }
             early = Some((info, dn, ctab));
         }
         let pending = match early_read {
@@ -4942,13 +5324,26 @@ impl<'g> Ds41<'g> {
             if let Some(lr) = lora(crate::looped::Site::ShUp) {
                 self.lora_add(p, lr, (x, 0, d), (&su, 0, fs), t)?;
             }
-            o.swiglu_clamp(&sg, &su, &sg, t * f, lim)?;
-            let y = p.mm(l, Role::ShDown, &sg, t)?;
+            let wd = p.mat(l, Role::ShDown)?;
+            let y = if fuse2(2) && t == 1 && lora(crate::looped::Site::ShDown).is_none() && wd.cols == f && f.is_multiple_of(32) && !wd.f32() && wd.ty != GType::Fp8B32
+                && !(wd.ty == GType::Q4K && q4k_own()) && o.mmvq_supported(wd.ty.code()) {
+                // the swiglu and the Q8_1 blocks matmul's mmvq path would quantize next, in one launch
+                o.swiglu_q8_1(&sg, &su, &sg, &p.q8, f, lim)?;
+                let y = p.arena.f32(wd.rows)?;
+                o.mmvq(wd.ty.code(), (&wd.buf, 0), wd.buf.len, &p.q8, (&y, 0), wd.cols, wd.rows, 1)?;
+                y
+            } else {
+                o.swiglu_clamp(&sg, &su, &sg, t * f, lim)?;
+                p.mm(l, Role::ShDown, &sg, t)?
+            };
             if let Some(lr) = lora(crate::looped::Site::ShDown) {
                 self.lora_add(p, lr, (&sg, 0, fs), (&y, 0, d), t)?;
             }
             y
         };
+        if t == 1 {
+            crate::breakdown::stamp(o, crate::breakdown::Lab::PreRead);
+        }
         let tw = Instant::now();
         let (lv, guess, farv) = match pending {
             Some((tk, spans)) => {
@@ -5016,6 +5411,9 @@ impl<'g> Ds41<'g> {
             }
         }
         ROUTE_HOST_NS.fetch_add(th.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if t == 1 {
+            crate::breakdown::stamp(o, crate::breakdown::Lab::ReadBack);
+        }
         if t == 1 && self.prof.is_some() && !p.draft.contains_key(&l)
             && !p.stores_of(l).is_empty() {
                 let (mut any, mut low) = (false, true);
@@ -5087,6 +5485,8 @@ impl<'g> Ds41<'g> {
             let n = v.len();
             (v, vec![false; n], None)
         } else if staging { (Vec::new(), Vec::new(), None) } else { self.timed(p, "experts: misses", || p.ensure(&self.m, l, &need, promote))? };
+        // the arriving experts' gate | up parts (NS_DS41_COPY_SPLIT): their products start before the downs land
+        let copies_gu = if copy_split() && !staging && !exact_pass { *p.gu_ticket.lock().unwrap() } else { None };
         // the slots of the experts left out: a view of the first one's (never read)
         let (slots_of, arriving) = if skipped > 0 && !slots_of.is_empty() {
             let (mut so, mut ar) = (Vec::with_capacity(skip.len()), Vec::with_capacity(skip.len()));
@@ -5146,6 +5546,9 @@ impl<'g> Ds41<'g> {
             p.upload(&ctab.view((2 + used) * 4, used * 4)?, &f32s(&ws))?;
         }
         if t <= MMVQ_COLS {
+            if t == 1 {
+                crate::breakdown::stamp(o, crate::breakdown::Lab::Turn);
+            }
             self.timed(p, "experts: products", || {
                 let gu = p.arena.f32(2 * total * f)?;
                 // routed on the GPU: only the experts it found no VRAM slot for are left
@@ -5155,10 +5558,13 @@ impl<'g> Ds41<'g> {
                         continue;
                     }
                     if wait {
-                        if let Some(tk) = copies {
+                        if let Some(tk) = copies_gu.or(copies) {
                             let tc = Instant::now();
                             o.await_ticket(tk)?;
                             ENS_COPY_NS.fetch_add(tc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if t == 1 {
+                            crate::breakdown::stamp(o, crate::breakdown::Lab::CopyWait);
                         }
                     }
                     // gate and up entries (an expert's tokens as its columns), then down
@@ -5237,6 +5643,10 @@ impl<'g> Ds41<'g> {
                     let (gv, uv) = (gu.view(0, total * f * 4)?, gu.view(total * f * 4, total * f * 4)?);
                     let hset = p.arena.f32(total * f)?;
                     o.swiglu_clamp(&gv, &uv, &hset, total * f, lim)?;
+                    if let (true, Some(_), Some(tk)) = (wait, copies_gu, copies) {
+                        // the downs' parts landed too
+                        o.await_ticket(tk)?;
+                    }
                     p.exp_mmv(l, true, &dtab, dptr.len(), &hset, (&dn, 0), total, d, f, pick[1], dlut, lists.iter().map(|v| v.len()).max().unwrap_or(1))?;
                     if !wait {
                         TURN_NS.fetch_add(turn.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -5353,6 +5763,68 @@ impl<'g> Ds41<'g> {
             }
             t_ptr.push(ent.len() as i32);
         }
+        // the next layer's guess (the prefetch's copies up, the file's reads ahead): with NS_DS41_GUESS_EARLY (default 0)
+        // right after this layer's products are queued - its copies follow this layer's own on the copy lane at once, and
+        // the reads ahead start a combine earlier - else after the combine
+        let guess_work = |gopt: Option<Vec<f32>>| -> Result<()> {
+            let tg = Instant::now();
+            if let Some(gv) = gopt {
+                let gb = p.router_bias(l + 1)?;
+                let mut miss: BTreeMap<usize, f32> = BTreeMap::new();
+                // a decode step's guessed share of the routing weight per expert (cold-skip's measure)
+                let mut gshare: HashMap<usize, f32> = HashMap::new();
+                let used = g.n_expert_used as usize;
+                for ti in 0..t {
+                    let pr: Vec<f32> = gv[ti * ne..(ti + 1) * ne].iter().map(|z| sqrt_softplus(*z)).collect();
+                    let mut order: Vec<usize> = (0..ne).collect();
+                    order.sort_by(|a, b| (pr[*b] + gb[*b]).total_cmp(&(pr[*a] + gb[*a])));
+                    if t == 1 {
+                        let sum: f32 = order.iter().take(used).map(|e| pr[*e]).sum::<f32>() + 1e-20;
+                        for &e in order.iter().take(GUESS_HIT.len()) {
+                            gshare.insert(e, pr[e] / sum);
+                        }
+                    }
+                    if t == 1 && self.prof.is_some() {
+                        GUESS_LAST.lock().unwrap().push((l + 1, order[..GUESS_HIT.len()].to_vec()));
+                    }
+                    for (rank, &e) in order.iter().take(GUESS_HIT.len()).enumerate() {
+                        *miss.entry(e).or_insert(1.0) *= 1.0 - GUESS_HIT[rank];
+                    }
+                }
+                let th = prefetch_p();
+                let mut all: Vec<(usize, f32)> = miss.into_iter().map(|(e, q)| (e, 1.0 - q)).collect();
+                all.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let want: Vec<u64> = all.iter().filter(|x| x.1 >= th).map(|(e, _)| *e as u64).collect();
+                self.timed(p, "experts: prefetch", || p.prefetch(&self.m, l + 1, &want, pf))?;
+                if file_ahead() > 0 {
+                    // a read costs the drive and a slot, not PCIe or VRAM: a lower bar than the copies'
+                    let fth = file_ahead_p();
+                    // with cold-skip, a file expert whose guessed share is well under its bar would be left out anyway: not read
+                    let bar = if t == 1 && cold_skip() > 0.0 { cold_skip() * ahead_skip_bar() } else { 0.0 };
+                    let fwant: Vec<u64> = all.iter().filter(|x| x.1 >= fth && (bar <= 0.0 || gshare.get(&x.0).is_some_and(|s| *s >= bar)))
+                        .map(|(e, _)| *e as u64).collect();
+                    let k = p.read_ahead(l + 1, &fwant, file_ahead())?;
+                    AHEAD_NEAR.fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
+                    // and the guesses further ahead: their best few, their reads given more time than one layer's
+                    for ((lj, _), fv) in far.iter().zip(&farv) {
+                        let fb = p.router_bias(*lj)?;
+                        let key: Vec<f32> = fv.iter().zip(fb.iter()).map(|(z, b)| sqrt_softplus(*z) + b).collect();
+                        let mut order: Vec<usize> = (0..ne).collect();
+                        order.sort_by(|a, b| key[*b].total_cmp(&key[*a]));
+                        let top: Vec<u64> = order.iter().take(far_rank()).map(|e| *e as u64).collect();
+                        let k = p.read_ahead(*lj, &top, far_top())?;
+                        AHEAD_FAR.fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            GUESS_NS.fetch_add(tg.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        };
+        let mut guess = guess;
+        let early_guess = guess_early() && t <= MMVQ_COLS;
+        if early_guess {
+            guess_work(guess.take())?;
+        }
         if let Some((_, _, ctab)) = &early {
             // the GPU's own combine table (the same rows and weights, in expert order)
             o.moe_combine(&y, &dn, &ctab.view(0, (2 + used) * 4)?, &ctab.view((2 + used) * 4, used * 4)?, t, total, d)?;
@@ -5363,54 +5835,11 @@ impl<'g> Ds41<'g> {
             p.upload(&wb, &f32s(&wv))?;
             o.moe_combine(&y, &dn, &cbuf, &wb, t, total, d)?;
         }
-        if let Some(gv) = guess {
-            let gb = p.router_bias(l + 1)?;
-            let mut miss: BTreeMap<usize, f32> = BTreeMap::new();
-            // a decode step's guessed share of the routing weight per expert (cold-skip's measure)
-            let mut gshare: HashMap<usize, f32> = HashMap::new();
-            let used = g.n_expert_used as usize;
-            for ti in 0..t {
-                let pr: Vec<f32> = gv[ti * ne..(ti + 1) * ne].iter().map(|z| sqrt_softplus(*z)).collect();
-                let mut order: Vec<usize> = (0..ne).collect();
-                order.sort_by(|a, b| (pr[*b] + gb[*b]).total_cmp(&(pr[*a] + gb[*a])));
-                if t == 1 {
-                    let sum: f32 = order.iter().take(used).map(|e| pr[*e]).sum::<f32>() + 1e-20;
-                    for &e in order.iter().take(GUESS_HIT.len()) {
-                        gshare.insert(e, pr[e] / sum);
-                    }
-                }
-                if t == 1 && self.prof.is_some() {
-                    GUESS_LAST.lock().unwrap().push((l + 1, order[..GUESS_HIT.len()].to_vec()));
-                }
-                for (rank, &e) in order.iter().take(GUESS_HIT.len()).enumerate() {
-                    *miss.entry(e).or_insert(1.0) *= 1.0 - GUESS_HIT[rank];
-                }
-            }
-            let th = prefetch_p();
-            let mut all: Vec<(usize, f32)> = miss.into_iter().map(|(e, q)| (e, 1.0 - q)).collect();
-            all.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let want: Vec<u64> = all.iter().filter(|x| x.1 >= th).map(|(e, _)| *e as u64).collect();
-            self.timed(p, "experts: prefetch", || p.prefetch(&self.m, l + 1, &want, pf))?;
-            if file_ahead() > 0 {
-                // a read costs the drive and a slot, not PCIe or VRAM: a lower bar than the copies'
-                let fth = file_ahead_p();
-                // with cold-skip, a file expert whose guessed share is well under its bar would be left out anyway: not read
-                let bar = if t == 1 && cold_skip() > 0.0 { cold_skip() * ahead_skip_bar() } else { 0.0 };
-                let fwant: Vec<u64> = all.iter().filter(|x| x.1 >= fth && (bar <= 0.0 || gshare.get(&x.0).is_some_and(|s| *s >= bar)))
-                    .map(|(e, _)| *e as u64).collect();
-                let k = p.read_ahead(l + 1, &fwant, file_ahead())?;
-                AHEAD_NEAR.fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
-                // and the guesses further ahead: their best few, their reads given more time than one layer's
-                for ((lj, _), fv) in far.iter().zip(&farv) {
-                    let fb = p.router_bias(*lj)?;
-                    let key: Vec<f32> = fv.iter().zip(fb.iter()).map(|(z, b)| sqrt_softplus(*z) + b).collect();
-                    let mut order: Vec<usize> = (0..ne).collect();
-                    order.sort_by(|a, b| key[*b].total_cmp(&key[*a]));
-                    let top: Vec<u64> = order.iter().take(far_rank()).map(|e| *e as u64).collect();
-                    let k = p.read_ahead(*lj, &top, far_top())?;
-                    AHEAD_FAR.fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+        if t == 1 {
+            crate::breakdown::stamp(o, crate::breakdown::Lab::Products);
+        }
+        if !early_guess {
+            guess_work(guess.take())?;
         }
         Ok(y)
     }
@@ -5698,6 +6127,45 @@ fn idx_two_min() -> usize {
         0 => usize::MAX,
         v => v,
     })
+}
+/// A decode step is running (`step`): the fusions that leave a tapped intermediate stale may go (NS_DS41_FUSE2 bit 8)
+static FUSE_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A plain greedy decode token's argmax on the GPU, its logits left there (NS_DS41_GPU_ARGMAX; the lowest index of a tie)
+fn gpu_argmax() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_GPU_ARGMAX").is_ok_and(|v| v != "0"))
+}
+/// NS_DS41_FUSE2: decode's second round of fusions, a bit each (1: the attention output's Q8_1 made by its last launch; 2: the
+/// shared expert's swiglu with its down quantization; 4: the routed experts' swiglu with theirs; 8: a layer's closing hc_post
+/// with the next layer's first mHC launch); unset or 0: none, 1: all, 0x2 and the like: those bits
+fn fuse2(bit: u32) -> bool {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("NS_DS41_FUSE2") {
+        Err(_) => 0,
+        Ok(v) => match v.trim() {
+            "0" => 0,
+            h if h.starts_with("0x") => u32::from_str_radix(&h[2..], 16).unwrap_or(0) & 15,
+            _ => 15,
+        },
+    }) & bit != 0
+}
+/// An expert's copy up in two parts, gate | up then down (NS_DS41_COPY_SPLIT=1): the products of the experts arriving
+/// run their gate | up while the downs still copy - the same bytes and products
+fn copy_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_COPY_SPLIT").is_ok_and(|v| v != "0"))
+}
+/// The next layer's guess work right after this layer's products are queued, before the combine (NS_DS41_GUESS_EARLY,
+/// default 0: after the combine - measured no gain) - placement and timing only
+fn guess_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_GUESS_EARLY").is_ok_and(|v| v != "0"))
+}
+/// Decode's Q6_K products that share an input or a quantized row in one launch (ns_ds41_q6k_multi: q_a | kv, o_a's groups,
+/// the shared gate | up on the B65's Q6_K layers; default on; NS_DS41_Q6K_MULTI=0: a quantization and a launch each) - the same numbers
+fn q6k_multi() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_Q6K_MULTI").map_or(true, |v| v != "0"))
 }
 fn fused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

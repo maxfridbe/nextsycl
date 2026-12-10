@@ -874,6 +874,7 @@ dependencies = [
  "nextsycl-audio-omnivoice",
  "nextsycl-audio-qwen3tts",
  "nextsycl-audio-s2pro",
+ "nextsycl-audio-seedvc",
  "nextsycl-audio-sophon",
  "nextsycl-audio-vibevoice",
  "nextsycl-audio-voiceisolator",
@@ -1128,6 +1129,17 @@ dependencies = [
  "nextsycl-tok",
  "serde_json",
  "unicode-normalization",
+]
+
+[[package]]
+name = "nextsycl-audio-seedvc"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
+ "nextsycl-speakerenc",
 ]
 
 [[package]]
@@ -1660,6 +1672,7 @@ name = "nextsycl-llm-qwen4"
 version = "0.0.0"
 dependencies = [
  "nextsycl-core",
+ "nextsycl-diffusion",
  "nextsycl-gguf",
  "nextsycl-llm",
  "nextsycl-tok",

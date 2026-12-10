@@ -265,4 +265,16 @@ int ns_ds41_ticket_wait(ns_gpu* g, int64_t t) {
     NS_CATCH
 }
 
+// a stamp's (ns_stamp's ticket) device times: when the host submitted it, when it started, when it ended (a queue made with
+// NS_PROFILE=gpu; waits for it - debug only, NS_DS41_BREAKDOWN)
+int ns_ds41_stamp_times(ns_gpu* g, int64_t t, uint64_t* submit, uint64_t* start, uint64_t* end) {
+    NS_TRY
+    const auto& e = g->ev[t % g->ev.size()];
+    *submit = e.get_profiling_info<sycl::info::event_profiling::command_submit>();
+    *start = e.get_profiling_info<sycl::info::event_profiling::command_start>();
+    *end = e.get_profiling_info<sycl::info::event_profiling::command_end>();
+    return 0;
+    NS_CATCH
+}
+
 }  // extern "C"

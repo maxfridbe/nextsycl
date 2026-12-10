@@ -170,6 +170,156 @@ pad), and are never routed on the GPU (decode's GPU routing is for text).
   each presented from four different angles": the goblin warrior and the ornate helmet on its stand. Through the
   server: a 198-position prompt with a picture 2.5 s cold, 1.1 s again (the picture's rows and the prompt cache).
 
+## Launch-overhead round (2026-12-09, moe-speedup-review section 7)
+
+Switches, all default off (none paid): `NS_DS41_LAUNCH_COUNT=1` (census, debug), `NS_DS41_GPU_ARGMAX`, `NS_DS41_FUSE2`
+(bits 0x1 o_a's Q8_1 made by the attend merge, 0x2 shared expert swiglu+down quantize, 0x4 routed experts' swiglu+down
+split-Q8, 0x8 a layer's closing hc_post deferred into the next layer's hc_pre_in).
+
+- Step 1, census (B70 + B65, 3,902-token prompt, steps 32..): launches a token B70 963.6 (attention half 320.5, experts half
+  600.1, closing hc_post 24, outside 19), B65 851.1 (attention 462.0, experts 366.1, hc_post 16, outside 7), ~1,815 a
+  token in all. The B65's attention half is 462 because its layers (27+) are Q6_K: q_a/kv/o_a are not Q8_0, so
+  ns_ds41_q80_multi does not cover them (165 quantize_q8_1 + 162 mmvq a token). Wall steady 50-57 ms a token, of it the
+  cards' compute ~35 ms; the rest is drive/host waits that no launch cut touches. (Measured since by device stamps, next
+  section: compute segments 36.6 ms, the drive 12.3, copies 7.0, the router round trip 0.0, outside the cards 3.9.)
+- Step 4, GPU argmax (greedy only; ties: the GPU takes the lowest index, the host the last): ids identical to the base on
+  short, code (1,634), doc3k (3,902) and long32k (28,742 prompt: crosses compress boundaries, window wrap). Steady ms
+  a token (doc3k, last windows) base 56.9, argmax 57.3: no gain (the head's logits copy and host pick are hidden by
+  the drive waits). Dropped, off.
+- Step 3, FUSE2 bits, same prompts, each alone and all together: ids identical in every run (md5 of the text). Steady
+  doc3k windows 7-8 (ms a token) base 56.8/53.8, last window 56.9; bit 0x1 57.5/54.5, 0x2 57.6/54.7, 0x4 58.0/54.6, 0x8
+  57.7/54.6; last windows 57.4-57.8, all together 58.3 (a noisy run); all within run-to-run spread, none faster. Each bit owns ~24 (B70) + 16 (B65)
+  launches a token (just over the 20 a card bar on the B70 only), and removing them moved nothing measurable
+  (< 0.5 ms), so none is kept on by default. Single runs, not three: nothing to promote.
+- Step 2, graphs: gate not passed. The four fusions removed ~160 launches a token (~9% of 1,815) with no change in
+  ms a token beyond noise, so the coverable launch gap is well under 2 ms a token against the 50-57 ms wall set by
+  the drive and host waits (the qwen35 graphs gave nothing either). Not built; the `_pos` kernels and graph cache were
+  not written.
+- Left open: Q6_K multi-product (q_a|kv, o_a) for the B65's layers would cut ~300 launches a token there, but with
+  the same waits hiding it the expected gain is the same nothing. (Wrong: built next round, -0.8 ms a token over three
+  runs, default on.)
+
+## Where a steady decode token goes, and the round after it (2026-12-09, device stamps)
+
+Harness: the exact card's settings (`NS_DS41_FREE_GIB=1.5 NS_PREFILL_CHUNK=16384 NS_DS41_FILL_LENT=1 NS_DS41_PIN_GIB=34
+NS_DS41_ODIRECT=1 NS_DS41_HOST_LRU=1`, the replica at 30%), `--ctx 131072 --gpu 0,1 --ignore-eos`, greedy, a fresh process a
+run; the 3,902-token document (doc3k), 512 tokens. "Steady" = decode's ms a token over steps 256-511 (the report's windows
+9-16; reads there 8.2 a token, the same count in every run of one placement - placement and reads are deterministic, so
+run-to-run spread is ~0.5 ms). Three runs a setting, the median; settings interleaved in one lock window. Runner
+`~/src/ds41bd-batch2.sh`, summary `~/src/ds41bd-sum.py`, outputs `~/src/ds41bd-out/`.
+
+**The breakdown** (`NS_DS41_BREAKDOWN=1` with `NS_PROFILE=gpu`, new): a stamp (a one-item kernel, its device start and end)
+at each boundary of a decode layer on its card; the segment between two stamps is booked under the later one. Segments with
+no kernels in them are the card standing idle. Two runs, the same to 0.3 ms; the stamps cost ~2 ms a token (wall 60.0 against
+57.9 without):
+
+| segment (ms a token, steps 256-511) | B70 (24 layers) | B65 (16 layers) | both |
+|---|---:|---:|---:|
+| attention half (both mHC halves, attention) | 11.32 | 8.09 | 19.4 |
+| router + guess, route1, VRAM experts' products, shared expert | 7.95 | 7.31 | 15.3 |
+| (b) read back + host routing - idle | 0.00 | 0.00 | 0.0 |
+| (a) host turn: the file reads it waits on, swap submissions - idle | 7.98-8.21 | 4.26-4.33 | 12.3 |
+| (c) copy wait: products waiting for experts copied up - idle | 5.27 | 1.70 | 7.0 |
+| the other experts' products + combine | 1.23 | 0.57 | 1.8 |
+| layer start (closing hc_post, guess work, Engram) | 0.06 | 0.04 | 0.1 |
+| card span | 34.0 | 22.0 | 56.0 |
+| outside the cards (hand-over, head 1.9 ms wall, sampler) | | | 3.9 |
+
+Host counters over the same window, a token: router wait 32 ms (the host ahead of the GPU), host routing 0.02 ms, guess work
+0.9, waits for reads ahead 3.4 (3.16 taken of 8.17 started), staged reads 10.4 (5.1), swap submissions 0.6; 29 copies up from
+pinned memory and 8.25 from the file's staging slots. Host submission of the attention half takes 3.1 ms (B70) / 1.5 ms (B65)
+against its 11.3 / 8.1 ms of device time: the host is 3-5x ahead there.
+
+So, of the ~22 ms that is not kernels: **(a) drive reads 12.3 ms, (c) pinned -> VRAM copies 7.0 ms, (b) the router round trip
+0.0 ms** (the VRAM experts' products and the shared expert are queued before the host reads the routing - NS_DS41_GPU_ROUTE -
+and outlast the read back and the host's 0.02 ms of routing), **(d) launch gaps** at most the gaps inside the compute segments:
+the host is far ahead of the device in them, so they are the device's own kernel-to-kernel time (round 3's unitrace: ~13 us
+gaps in two short stretches a layer), ~1-2 ms a token; and 3.9 ms outside the cards.
+
+**The drives** (`~/src/ds41bd-rd.py`: random O_DIRECT reads of a 2.75 MiB slab, nothing else reading, `/proc/diskstats`
+checked): the system NVMe (SK hynix, main shards) QD1 0.89 ms (3.25 GB/s), QD3 1.26 ms (6.84 GB/s), QD6-24 ~7.0 GB/s
+(latency grows with the queue: QD9 3.7 ms, QD24 9.8 ms); the P310 (QLC, the replica) QD1 0.99 ms, QD3 2.09 ms (4.1 GB/s),
+QD6 3.7 GB/s, **QD16 1.5 GB/s with 21-63 ms reads** (it collapses under a queue); both together QD3 7.4 GB/s. Decode
+averages ~1.2 GB/s: not the drives' throughput but one expert's latency (three slabs at QD3, 1.3-2.1 ms) on the critical
+path, ~2.0 ms a staged read measured, with a slab on the P310 for 2 of 3 experts (the 30% share picks by slab).
+
+**Kept / dropped** (doc3k 512, steady 256-511, median of 3; every run's text the prefix of main's 384-token output):
+
+| change | switch | steady ms (off 58.42) | tg (off 14.52) | |
+|---|---|---:|---:|---|
+| every slab read in two parts at once, 60% from the main drive and 40% from the copy | `NS_DS41_SPLIT_READ=0.4` | **55.39** (-3.0) | 15.57 | kept, default 0.4 |
+| Q6_K products of one input in one launch (q_a + kv, o_a's 8 groups, shared gate + up; q_b on the norm's Q8_1): the B65's Q6_K layers, ~230 launches a token fewer | `NS_DS41_Q6K_MULTI` (silo `ns_ds41_q6k_multi`, the shared wide Q6_K kernel's sums) | **57.65** (-0.8) | 14.68 | kept, default on |
+| the next layer's guess work (prefetch copies, reads ahead) before the combine | `NS_DS41_GUESS_EARLY` | 58.14 (384-511: 55.78 against 55.67) | 14.60 | dropped (noise), off |
+| staged reads from the main drive only | `NS_DS41_CRIT_MAIN` | 59.27 (+0.9) | 14.09 | dropped, off |
+| O_DIRECT straight into the pinned staging slot (slabs at their file offsets' residue, no bounce copy) | (removed) | - | - | fails: EFAULT - the driver's pinned host pages cannot be pinned again for the drive's DMA; the bounce copy stays |
+| an expert's copy up in two parts, gate + up first (the arriving experts' gate + up products start while the downs copy) | `NS_DS41_COPY_SPLIT` | paired against off in one window: -0.37, -0.75, +0.68 (median 57.55 against 58.30) | 14.72 | dropped, off: the device's copy wait fell 7.0 -> 5.6 ms in the breakdown, but end to end it is inside the spread |
+| split + Q6_K multi + copy split together | | 54.58 / 57.31 / 56.74 (a busier box from the second run: writes on the system drive, the front door at 27% CPU) against off 57.88 / 58.30 / 60.49 | 15.80 / 13.00 / 14.66 | -2.7 ms paired median |
+| split share 0.3 / 0.5 (one run each, the busy window) | | 59.29 / 57.36 | | 0.4 kept |
+
+The split reads first went to prompt passes too: pp of the 3,902-token prompt 235-251 against 259-273 (their 32 readers queue
+the copy into its collapse); the split is decode's only now (`read_expert_par`'s `split`, the prompt's reads ahead whole).
+With both kept, the breakdown (a busier window) reads: the B65's attention half 8.09 -> 7.59 ms (host submission 1.52 ->
+0.95 ms), the host turn's idle 12.3 -> 11.5 ms, waits on staged reads 10.4 -> 9.9 ms. The bounce copy out of the O_DIRECT
+buffer is small: 79.6 slab reads a token, 114 ms of reader-thread time in the reads against 8.7 ms in the copies (0.11 ms a
+part).
+
+**Compute overlap (asked after the earlier round's "not found").** The device stamps answer it: the read back + host routing
+segment is 0.00 ms idle on both cards - the VRAM experts' products and the shared expert queued before the read back already
+cover it. Where the cards do stand idle (the host turn waiting on the drive, 12 ms; products waiting on copies, 6-7 ms) nothing
+routing-independent is left to queue: the next layer's routers (the guess, and further ahead) run in the pre-read segment, and
+the next layer's attention half starts from this layer's mHC post of the FFN output, so it needs every expert's product. The
+two schedules that move work into those waits - the next layer's guess work before the combine, the gate + up products before
+the downs land - are measured above (no gain end to end).
+
+**The round's defaults against main's settings** (same build, `NS_DS41_Q6K_MULTI=0 NS_DS41_SPLIT_READ=0` for "off"; doc3k
+512, one lock window, interleaved, three runs each; every text main's):
+
+| | steady 256-511 (ms a token) | 384-511 | tg |
+|---|---|---|---|
+| off (main's behaviour) | 58.91 / 59.38 / 58.86 (median 58.91) | 56.38 / 57.02 / 56.62 | 14.35 / 14.15 / 14.26 |
+| **defaults: split reads 0.4 + Q6_K multi** | 54.85 / 55.81 / 55.71 (**55.71, -3.2 ms, -5.4%**) | 53.05 / 53.62 / 53.85 (-3.0) | 15.62 / 14.39 / 14.60 |
+| + `NS_DS41_FUSE2=1` (all four bits) | 55.51 / 55.55 / 55.26 (55.51) | 53.30 / 53.62 / 53.45 | 14.58 / 15.39 / 15.46 |
+| + `NS_DS41_GPU_ARGMAX=1` | 57.51 / 55.42 / 55.27 (55.42) | 53.23 / 53.62 / 53.35 | 15.07 / 15.40 / 15.42 |
+
+FUSE2 and the GPU argmax, now with three runs each on top of the defaults: -0.2 and -0.3 ms, inside the 0.5 ms spread -
+the earlier round's "no gain" stands; both stay off. pp of the 3,902-token prompt is unchanged by the defaults (251-272 both).
+Graphs were not re-evaluated: the gaps a graph could cover are inside the compute segments, where the host is 3-5x ahead of
+the device (the attention half's 3.1 / 1.5 ms of host submission against 11.3 / 8.1 ms of device time).
+
+**DSpark draft policy (`NS_DS41_DRAFT_STOP`, new; the user's follow-up).** The drafter's top-1 probability comes from the
+Markov step's kernel (`ns_ds41_markov_step` now also writes the pick's softmax probability); drafts after the first stop at the
+first with p < 0.88 or where the running product of 0.25 + 0.75 p falls under 0.70 (nextcuda's PIPESTOP); the depth adapts
+(up after 2/4/6/5.. full accepts in a row, down after max(5 depth, 20) rejected drafts) from 2 up to NS_DS41_DRAFTS. The drafter
+file (`dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`, Unsloth's, 8.0 GB) is no longer on the box; fetched for this into
+`/var/mnt/2TBSSD/ds41bd-dspark/` (NS_DS41_DRAFTER). 256 tokens, the round's defaults, one run each (repeats in brackets):
+
+| | code (1,634-token prompt): tg, drafts kept, text | prose (the lighthouse story): tg, drafts kept, text |
+|---|---|---|
+| no towers, GPU routing (served) | 14.04, -, = main | 16.69, -, = main |
+| no towers, host routing (`NS_DS41_GPU_ROUTE=0`: what drafting runs use) | 13.79, -, ref A | -, -, ref B (a near tie from GPU routing at char 47) |
+| towers loaded, no drafts (`NS_DS41_MTP_NODRAFT=1`, new, debug) | 12.87, -, = ref A | 15.56, -, = ref B |
+| 2 drafts fixed | 14.45 (14.58), 163 / 181 (90%), = ref A | 14.18, 115 / 226 (51%), **differs from ref B at the 6th token** |
+| stop + adaptive, up to 4 | 14.88, 159 / 170, differs from ref A at char 212 | 15.08, 95 / 169, differs |
+| stop + adaptive, up to 2 | 15.22 (14.98), 159 / 165 (96%), differs (the same text as up to 4) | 15.05, 95 / 169, differs |
+
+The stop does what it should - on code +6-8% against the plain served decode (fixed 2 drafts +3%), on prose the loss cut
+from -15% to -10% - but **drafting is not exact here**: with the towers loaded and nothing drafted the text is the reference's,
+with drafts it is not (prose with 2 fixed drafts from the 6th token; code once the stop changes which rows a verify pass
+holds), the same text on repeats. So a verify pass's rows (2-3 of them) are not bit-identical to one-token rows on the
+Unsloth form (the VQ file's 46 rows were; spec-check was not re-run on this form). Not a default candidate: inexact, and it
+loses on prose. Left off; the cause (which kernel's sums change with the row count) is the next step if drafting comes back.
+
+**Exactness.** Every run's text is main's (6244ad6d, `~/src/ds41fx-out/b-*.txt`, built as dist-base): doc3k 512 tokens is
+main's 384 plus more (every setting, every run), and with split + Q6_K multi + copy split on: short (20-token prompt, 256)
+md5 748b3418, code (1,634, 256) 434910e3, long32k (28,742-token prompt: compress-ratio boundaries and the window wrap, 256)
+375077ae - each main's md5; with the defaults alone (copy split off) short and code again main's md5s. MTP and DSpark off.
+
+**Earlier claims checked.** The launch-overhead round's "card compute ~35 ms of 50-57, the rest drive/host waits launch cuts
+don't touch" holds in kind: compute segments 36.6 ms (attention half 19.4 incl. its gaps), but the rest is now split - the
+drive 12.3 ms, copies 7.0 ms, the router round trip nothing, outside the cards 3.9 ms. Its "Q6_K multi-product: the expected
+gain is the same nothing" was wrong: -0.8 ms a token, three runs. Its FUSE2 / GPU argmax "no gain" from single runs holds
+with three (above).
+
 ## Open
 
 - Decode (~22-23 tok/s against V4's 25.6; 24 not reached): SYCL graphs for the attention half (its kernels need no

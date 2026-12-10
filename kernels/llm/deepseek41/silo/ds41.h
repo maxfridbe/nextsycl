@@ -34,13 +34,16 @@ int ns_ds41_attend(ns_gpu* g, const float* q, const uint16_t* raw, int64_t R, co
 int ns_ds41_attend_xmx_supported(int64_t H, int64_t D);
 /* nm (1..8) Q8_0 products in one launch (fuse.cpp): y[i] [ncols][rows[i]] = W_i [rows[i]][n_in] . x_i (Q8_1, ncols columns
  * of n_in), q80_wide's sums - the same numbers as nm calls of ns_mmvq */
+/* the same for up to 8 Q6_K matrices (inputs a multiple of 256): the shared wide Q6_K kernel's sums, bit for bit */
+int ns_ds41_q6k_multi(ns_gpu* g, int nm, const void* const* w, const void* const* x_q8_1, float* const* y, const int64_t* rows, int64_t n_in,
+                      int64_t ncols);
 int ns_ds41_q80_multi(ns_gpu* g, int nm, const void* const* w, const void* const* x_q8_1, float* const* y, const int64_t* rows, int64_t n_in,
                       int64_t ncols);
 /* decode (T <= 8): q's rotation (in place), the split attention, the output rotated back and E4M3-simulated - what
  * ns_ds41_rope + ns_ds41_attend + ns_ds41_att_post do, in three launches */
 int ns_ds41_attend_dec(ns_gpu* g, float* q, const uint16_t* raw, int64_t R, const uint16_t* comp, int64_t ratio, const int32_t* sel, int64_t K,
                        const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window, float scale, int64_t rd, float freq_base,
-                       float freq_scale, float ext_factor, float mscale, float corr0, float corr1);
+                       float freq_scale, float ext_factor, float mscale, float corr0, float corr1, void* q8);
 int ns_ds41_attend_xmx(ns_gpu* g, const float* q, const uint16_t* raw, int64_t R, const uint16_t* comp, int64_t ratio, const int32_t* sel, int64_t K,
                        const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window, float scale);
 /* dst [B][A][C] = src [A][B][C] */
@@ -48,6 +51,8 @@ int ns_ds41_permute(ns_gpu* g, const float* src, float* dst, int64_t A, int64_t 
 /* n bytes by a kernel on the compute queue (not a copy engine): its ticket; the host waits for a ticket */
 int ns_ds41_kcopy(ns_gpu* g, void* dst, const void* src, size_t n, int64_t* ticket);
 int ns_ds41_ticket_wait(ns_gpu* g, int64_t t);
+/* a stamp's device times (submitted, started, ended; NS_PROFILE=gpu queues): NS_DS41_BREAKDOWN */
+int ns_ds41_stamp_times(ns_gpu* g, int64_t t, uint64_t* submit, uint64_t* start, uint64_t* end);
 
 /* ---- k41.cpp: this model's own */
 /* The model's low-precision simulations in place on x [rows][cols], a scale a block of `block` values (kernel.py's
@@ -114,7 +119,12 @@ int ns_ds41_route1(ns_gpu* g, const float* logits, const float* bias, int64_t ne
 int ns_ds41_scatter_u64(ns_gpu* g, uint64_t* dst, const int64_t* pairs, int64_t n);
 
 /* The draft's Markov chain on the GPU: *tok = argmax(logits + bias) (the lowest index of a tie), n values */
-int ns_ds41_markov_step(ns_gpu* g, const float* logits, const float* bias, int64_t n, int32_t* tok);
+int ns_ds41_markov_step(ns_gpu* g, const float* logits, const float* bias, int64_t n, int32_t* tok, float* prob);  /* prob: the pick's softmax probability, or null */
+/* *tok = argmax(x[0..n)), the lowest index of a tie: a greedy token's pick on the GPU (NS_DS41_GPU_ARGMAX) */
+int ns_ds41_argmax(ns_gpu* g, const float* x, int64_t n, int32_t* tok);
+/* out = swiglu_clamp(gate, up) over n values, and its Q8_1 blocks (q8_1) / its split Q8 layout (sq8, mmvq.cpp's ns_ds41_quantize_q8) */
+int ns_ds41_swiglu_q8_1(ns_gpu* g, const float* gate, const float* up, float* out, void* q8, int64_t n, float limit);
+int ns_ds41_swiglu_sq8(ns_gpu* g, const float* gate, const float* up, float* out, void* xs, int64_t n, float limit);
 /* out [count][cols] = table rows idx[0..count) (the indices on the GPU) */
 int ns_ds41_gather_rows(ns_gpu* g, const float* table, const int32_t* idx, int64_t count, int64_t cols, float* out);
 

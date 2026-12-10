@@ -16,6 +16,17 @@ pub struct Ops {
     k: &'static ffi::Api,
 }
 
+/// Where a launch belongs in a layer (set by the engine's layer loop; NS_DS41_LAUNCH_COUNT=1 counts the launches by
+/// card, phase and kernel for the report): 0 outside a layer, 1 the attention half (mHC, attention, the mHC after it),
+/// 2 the experts half (router, shared expert, routed products, combine), 3 the layer's closing hc_post
+pub static PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub type Census = std::collections::BTreeMap<(usize, u8, &'static str), u64>;
+pub static LAUNCHES: std::sync::Mutex<Census> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub fn launch_count() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_LAUNCH_COUNT").is_ok_and(|v| v != "0"))
+}
+
 macro_rules! need {
     ($b:expr, $n:expr, $what:expr) => {
         if $b.floats() < ($n) as usize {
@@ -29,7 +40,10 @@ impl Ops {
     pub fn new(gpu: Arc<Gpu>) -> Result<Ops> {
         Ok(Ops { gpu, k: ffi::api()? })
     }
-    fn ok(&self, rc: i32, what: &str) -> Result<()> {
+    fn ok(&self, rc: i32, what: &'static str) -> Result<()> {
+        if launch_count() {
+            *LAUNCHES.lock().unwrap().entry((self.gpu.index, PHASE.load(std::sync::atomic::Ordering::Relaxed), what)).or_insert(0) += 1;
+        }
         ffi::check(rc, what)
     }
     fn raw(&self) -> *mut c_void {
@@ -415,13 +429,22 @@ impl Ops {
     /// Up to 8 Q8_0 products in one launch (ns_ds41_q80_multi): y_i [ncols][rows_i] = W_i [rows_i][n_in] . x_i, x_i Q8_1
     /// blocks (ncols columns of n_in) at byte x_i.1 of x_i.0 - the same numbers as one `mmvq` each
     pub fn q80_multi(&self, w: &[&DevBuf], x: &[(&DevBuf, usize)], y: &[(&DevBuf, usize)], rows: &[usize], n_in: usize, ncols: usize) -> Result<()> {
+        self.dense_multi(false, w, x, y, rows, n_in, ncols)
+    }
+    /// The same for Q6_K matrices (ns_ds41_q6k_multi: n_in a multiple of 256) - the same numbers as one `mmvq` each
+    pub fn q6k_multi(&self, w: &[&DevBuf], x: &[(&DevBuf, usize)], y: &[(&DevBuf, usize)], rows: &[usize], n_in: usize, ncols: usize) -> Result<()> {
+        self.dense_multi(true, w, x, y, rows, n_in, ncols)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn dense_multi(&self, q6k: bool, w: &[&DevBuf], x: &[(&DevBuf, usize)], y: &[(&DevBuf, usize)], rows: &[usize], n_in: usize, ncols: usize) -> Result<()> {
         let nm = w.len();
-        if nm == 0 || nm > 8 || x.len() != nm || y.len() != nm || rows.len() != nm || !n_in.is_multiple_of(32) || n_in < 1024 || !(1..=8).contains(&ncols) {
-            return Err(Error(format!("q80_multi: {nm} matrices of {n_in} inputs, {ncols} columns")));
+        let shape = if q6k { n_in.is_multiple_of(256) && n_in >= 256 } else { n_in.is_multiple_of(32) && n_in >= 1024 };
+        if nm == 0 || nm > 8 || x.len() != nm || y.len() != nm || rows.len() != nm || !shape || !(1..=8).contains(&ncols) {
+            return Err(Error(format!("dense_multi: {nm} matrices of {n_in} inputs, {ncols} columns")));
         }
         let xb = self.q8_1_bytes(n_in, ncols);
         for i in 0..nm {
-            w[i].bounds(0, rows[i] * n_in / 32 * 34)?;
+            w[i].bounds(0, if q6k { rows[i] * n_in / 256 * 210 } else { rows[i] * n_in / 32 * 34 })?;
             x[i].0.bounds(x[i].1, xb)?;
             need!(y[i].0, y[i].1 + ncols * rows[i], "q80_multi y");
         }
@@ -432,15 +455,21 @@ impl Ops {
         let yp: Vec<*mut f32> = y.iter().map(|(b, at)| unsafe { b.fp().add(*at) }).collect();
         let rs: Vec<i64> = rows.iter().map(|r| *r as i64).collect();
         // SAFETY: the arrays hold nm entries; every range checked.
-        let rc = unsafe { (self.k.ds41_q80_multi)(self.raw(), nm as i32, wp.as_ptr(), xp.as_ptr(), yp.as_ptr(), rs.as_ptr(), n_in as i64, ncols as i64) };
-        self.ok(rc, "ds41_q80_multi")
+        let f = if q6k { self.k.ds41_q6k_multi } else { self.k.ds41_q80_multi };
+        let rc = unsafe { f(self.raw(), nm as i32, wp.as_ptr(), xp.as_ptr(), yp.as_ptr(), rs.as_ptr(), n_in as i64, ncols as i64) };
+        self.ok(rc, if q6k { "ds41_q6k_multi" } else { "ds41_q80_multi" })
     }
     /// `attend` at decode (t <= 8, the split form) with q's rotation before it (q rotated in place at pos0.., as `rope`
     /// leaves it) and `att_post` after it, in three launches instead of five (ns_ds41_attend_dec): the same numbers
     #[allow(clippy::too_many_arguments)]
     pub fn attend_dec(&self, q: &DevBuf, raw: &DevBuf, r: usize, comp: Option<(&DevBuf, usize, usize)>, sel: Option<(&DevBuf, usize)>, sinks: &DevBuf,
-                      out: &DevBuf, t: usize, h: usize, pos0: usize, window: usize, scale: f32, rd: usize, rope: crate::model::Rope) -> Result<()> {
+                      out: &DevBuf, t: usize, h: usize, pos0: usize, window: usize, scale: f32, rd: usize, rope: crate::model::Rope,
+                      q8: Option<&DevBuf>) -> Result<()> {
         const D: usize = 512;
+        if let Some(b) = q8 {
+            // the output's Q8_1 blocks (NS_DS41_FUSE2): what `quantize_q8_1(out, h * 512, t)` would write
+            b.bounds(0, self.q8_1_bytes(h * D, t))?;
+        }
         need!(q, t * h * D, "attend_dec q");
         need!(out, t * h * D, "attend_dec out");
         need!(sinks, h, "attend_dec sinks");
@@ -460,7 +489,7 @@ impl Ops {
         let rc = unsafe {
             (self.k.ds41_attend_dec)(self.raw(), q.fp(), raw.ptr().cast(), r as i64, cp, ratio as i64, sp, k as i64, sinks.fp(), out.fp(), t as i64, h as i64,
                                     pos0 as i64, window as i64, scale, rd as i64, rope.base, rope.freq_scale, rope.ext_factor, rope.mscale, rope.corr0,
-                                    rope.corr1)
+                                    rope.corr1, q8.map_or(std::ptr::null_mut(), |b| b.ptr().cast()))
         };
         self.ok(rc, "ds41_attend_dec")
     }
@@ -481,6 +510,14 @@ impl Ops {
         let rc = unsafe { (self.k.ds41_kcopy)(self.raw(), dst.ptr().cast::<u8>().add(at).cast(), src.ptr().cast::<u8>().add(src_at).cast(), n, &mut t) };
         self.ok(rc, "ds41_kcopy")?;
         Ok(t)
+    }
+    /// A stamp's device times in ns: submitted, started, ended (NS_PROFILE=gpu queues; waits for it)
+    pub fn stamp_times(&self, t: i64) -> Result<(u64, u64, u64)> {
+        let (mut a, mut b, mut c) = (0u64, 0u64, 0u64);
+        // SAFETY: valid out pointers.
+        let rc = unsafe { (self.k.ds41_stamp_times)(self.raw(), t, &mut a, &mut b, &mut c) };
+        self.ok(rc, "ds41_stamp_times")?;
+        Ok((a, b, c))
     }
     /// The host waits for ticket t (the queue goes on)
     pub fn ticket_wait(&self, t: i64) -> Result<()> {
@@ -971,13 +1008,47 @@ impl Ops {
         self.ok(rc, "ds41_vq_gemm")
     }
     /// *tok (an i32 at byte `at` of `toks`) = argmax(logits + bias) over n
-    pub fn markov_step(&self, logits: (&DevBuf, usize), bias: &DevBuf, n: usize, toks: &DevBuf, at: usize) -> Result<()> {
+    pub fn markov_step(&self, logits: (&DevBuf, usize), bias: &DevBuf, n: usize, toks: &DevBuf, at: usize, prob: Option<(&DevBuf, usize)>) -> Result<()> {
+        if let Some((b, pa)) = prob {
+            b.bounds(pa, 4)?;
+        }
         need!(logits.0, logits.1 + n, "markov_step logits");
         need!(bias, n, "markov_step bias");
         toks.bounds(at, 4)?;
         // SAFETY: sizes checked.
-        let rc = unsafe { (self.k.ds41_markov_step)(self.raw(), logits.0.fp().add(logits.1), bias.fp(), n as i64, toks.ptr().cast::<u8>().add(at).cast()) };
+        let rc = unsafe { (self.k.ds41_markov_step)(self.raw(), logits.0.fp().add(logits.1), bias.fp(), n as i64, toks.ptr().cast::<u8>().add(at).cast(),
+                                                         prob.map_or(std::ptr::null_mut(), |(b, pa)| b.ptr().cast::<u8>().add(pa).cast())) };
         self.ok(rc, "ds41_markov_step")
+    }
+    /// out = swiglu_clamp(gate, up) over n values and its Q8_1 blocks into `q` (a decode row; the same numbers as `swiglu_clamp`
+    /// then `quantize_q8_1`)
+    pub fn swiglu_q8_1(&self, gate: &DevBuf, up: &DevBuf, out: &DevBuf, q: &DevBuf, n: usize, limit: f32) -> Result<()> {
+        need!(gate, n, "swiglu_q8_1 gate");
+        need!(up, n, "swiglu_q8_1 up");
+        need!(out, n, "swiglu_q8_1 out");
+        q.bounds(0, self.q8_1_bytes(n, 1))?;
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_swiglu_q8_1)(self.raw(), gate.fp(), up.fp(), out.fp(), q.ptr(), n as i64, limit) };
+        self.ok(rc, "ds41_swiglu_q8_1")
+    }
+    /// The same into the split Q8 layout of `cols`-wide columns (n = columns x cols): `swiglu_clamp` then `std_quantize_q8`
+    pub fn swiglu_sq8(&self, gate: &DevBuf, up: &DevBuf, out: &DevBuf, xs: &DevBuf, cols: usize, ncols: usize, limit: f32) -> Result<()> {
+        let n = cols * ncols;
+        need!(gate, n, "swiglu_sq8 gate");
+        need!(up, n, "swiglu_sq8 up");
+        need!(out, n, "swiglu_sq8 out");
+        xs.bounds(0, self.std_q8_bytes(cols, ncols))?;
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_swiglu_sq8)(self.raw(), gate.fp(), up.fp(), out.fp(), xs.ptr(), n as i64, limit) };
+        self.ok(rc, "ds41_swiglu_sq8")
+    }
+    /// The i32 at byte `at` of `tok` = the index of the largest of x (from float `x.1`, n values), the lowest of a tie
+    pub fn argmax(&self, x: (&DevBuf, usize), n: usize, tok: &DevBuf, at: usize) -> Result<()> {
+        need!(x.0, x.1 + n, "argmax x");
+        tok.bounds(at, 4)?;
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_argmax)(self.raw(), x.0.fp().add(x.1), n as i64, tok.ptr().cast::<u8>().add(at).cast()) };
+        self.ok(rc, "ds41_argmax")
     }
     /// out [count][cols] = rows of table [rows][cols] named by the i32s at byte `at` of idx (on the GPU; each below `rows`)
     #[allow(clippy::too_many_arguments)]

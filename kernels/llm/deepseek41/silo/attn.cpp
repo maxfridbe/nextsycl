@@ -16,6 +16,8 @@
 #include "ns.h"
 #include "ns_internal.hpp"
 #include "ds41.h"
+#include "ns_q8_1.hpp"
+#include "ns_gguf.h"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -401,7 +403,7 @@ void attend_q16_rope(sycl::queue& queue, float* q, half* qh, int64_t T, int64_t 
 }
 // attend_merge, then ns_ds41_att_post's rotation back and E4M3 simulation on the merged value (a sub-group of 32 a block)
 void attend_merge_post(sycl::queue& queue, const float* part, const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window,
-                       int64_t ratio, bool has_comp, bool has_sel, int64_t K, int64_t kb, int64_t ns, DecRope r) {
+                       int64_t ratio, bool has_comp, bool has_sel, int64_t K, int64_t kb, int64_t ns, DecRope r, block_q8_1* q8 = nullptr) {
     queue.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (T * H) * D), sycl::range<1>(D)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
         // 32-bit index arithmetic (positions, heads and splits are small): 64-bit divisions are software routines here
         const int rh = (int) it.get_group(0), t = rh / (int) H, hh = rh % (int) H, d = (int) it.get_local_id(0);
@@ -432,7 +434,23 @@ void attend_merge_post(sycl::queue& queue, const float* part, const float* sinks
         }
         const float amax = sycl::reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
         const float s = dec_pow2_ceil(sycl::fmax(amax, 1e-4f) / 448.f);
-        out[rh * D + d] = dec_e4m3_round(sycl::fmin(sycl::fmax(v / s, -448.f), 448.f)) * s;
+        const float ov = dec_e4m3_round(sycl::fmin(sycl::fmax(v / s, -448.f), 448.f)) * s;
+        out[rh * D + d] = ov;
+        if (q8) {
+            // NS_DS41_FUSE2: the output row's Q8_1 blocks (o_a's input) made here, ns_quantize_q8_1's arithmetic: the 32 lanes of
+            // a sub-group hold one block's 32 values in order (D = 512 = 16 blocks a head)
+            float amax2 = sycl::fabs(ov), sum2 = ov;
+#pragma unroll
+            for (int o2 = 16; o2 > 0; o2 >>= 1) {
+                amax2 = sycl::fmax(amax2, sycl::permute_group_by_xor(sg, amax2, o2));
+                sum2 += sycl::permute_group_by_xor(sg, sum2, o2);
+            }
+            const float dq = ns::q8_1_finite(amax2 / 127.0f);
+            const size_t gi = (size_t) rh * D + d;
+            block_q8_1* b = q8 + gi / 32;
+            b->qs[gi % 32] = ns::q8_1_quant(ov, dq, amax2);
+            if (gi % 32 == 0) b->ds = ns::q8_1_ds(dq, sum2);
+        }
     });
 }
 
@@ -515,7 +533,7 @@ int ns_ds41_attend_xmx(ns_gpu* g, const float* q, const uint16_t* raw, int64_t R
 // is what ns_ds41_attend + ns_ds41_att_post leave. Fails (nothing queued) where the split form does not apply.
 int ns_ds41_attend_dec(ns_gpu* g, float* q, const uint16_t* raw, int64_t R, const uint16_t* comp, int64_t ratio, const int32_t* sel, int64_t K,
                        const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window, float scale, int64_t rd, float freq_base,
-                       float freq_scale, float ext_factor, float mscale, float corr0, float corr1) {
+                       float freq_scale, float ext_factor, float mscale, float corr0, float corr1, void* q8) {
     NS_TRY
     static const bool xmx = [] { const char* v = getenv("NS_DS41_ATTN_XMX"); return !v || v[0] != '0'; }();
     static const bool split = [] { const char* v = getenv("NS_DS41_ATTN_SPLIT"); return !v || v[0] != '0'; }();
@@ -546,7 +564,8 @@ int ns_ds41_attend_dec(ns_gpu* g, float* q, const uint16_t* raw, int64_t R, cons
         const int32_t* selr = sel ? sel + r0 * K : nullptr;
         attend_q16_rope(g->q, qr, qh, rows, H, pos0 + r0, scale * LOG2E, rp);
         attend_xmx<1, true, DS4_ATTN_CH_DEC>(g->q, qr, r16, R, c16, ratio, selr, K, sinks, outr, rows, H, pos0 + r0, window, scale, kb, ns, part, qh);
-        attend_merge_post(g->q, part, sinks, outr, rows, H, pos0 + r0, window, ratio, comp != nullptr, sel != nullptr, K, kb, ns, rp);
+        attend_merge_post(g->q, part, sinks, outr, rows, H, pos0 + r0, window, ratio, comp != nullptr, sel != nullptr, K, kb, ns, rp,
+                          q8 ? static_cast<block_q8_1*>(q8) + r0 * H * D / 32 : nullptr);
     };
     if (same) launch(0, T);
     else

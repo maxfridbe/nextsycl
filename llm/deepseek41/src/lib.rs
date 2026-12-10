@@ -8,6 +8,7 @@
 /// The architecture this engine is, and the silo's name
 pub const ARCH: &str = "deepseek41";
 
+pub mod breakdown;
 pub mod dry;
 pub mod engine;
 pub mod engram;
@@ -65,6 +66,20 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "gate", env: "NS_DS41_GATE", value: "GAP|inf", help: "tokens whose top-two logit gap is under this are recomputed on a second set's routed experts, the sampler reading the corrected logits (default 0: off; needs gate-experts)", at: At::Load },
     EngineOption { name: "gate-experts", env: "NS_DS41_GATE_EXPERTS", value: "GGUF", help: "the margin gate's second GGUF set, its first shard", at: At::Load },
     EngineOption { name: "gate-near", env: "NS_DS41_GATE_NEAR", value: "GAP", help: "with the gate: an overturn by less than this keeps the cheap word, unless it has a digit or an operator (default 0: off)", at: At::Load },
+    EngineOption { name: "gpu-argmax", env: "NS_DS41_GPU_ARGMAX", value: "0|1", help: "a plain greedy decode token's argmax on the GPU, the logits left there (the lowest index of a tie)", at: At::Load },
+    EngineOption { name: "fuse2", env: "NS_DS41_FUSE2", value: "0|1|0xBITS", help: "decode's second round of fusions (1: all; or 0xBITS: 1 the attention output's Q8_1 in its last launch, 2 the shared expert's swiglu with its down quantization, 4 the routed experts', 8 a layer's closing hc_post with the next layer's first mHC launch; 0: none)", at: At::Load },
+    EngineOption { name: "q6k-multi", env: "NS_DS41_Q6K_MULTI", value: "0|1", help: "decode's Q6_K products that share an input or a quantized row in one launch (q_a | kv, o_a's eight groups, the shared gate | up; q_b reads the Q8_1 made with q_a's norm) - the same numbers, fewer launches on layers whose attention is Q6_K", at: At::Load },
+    EngineOption { name: "split-read", env: "NS_DS41_SPLIT_READ", value: "FRACTION", help: "the share of every O_DIRECT expert slab read from the copy (NS_DS41_REPLICA) beside the rest from the main file, both parts at once (default 0.4; 0: whole slabs, each from one drive by NS_DS41_REPLICA_SHARE)", at: At::Load },
+    EngineOption { name: "copy-split", env: "NS_DS41_COPY_SPLIT", value: "0|1", help: "decode's copies up of an expert in two parts, gate | up first: the arriving experts' gate | up products start while the downs copy", at: At::Load },
+    EngineOption { name: "guess-early", env: "NS_DS41_GUESS_EARLY", value: "0|1", help: "the next layer's guess work (prefetch copies, file reads ahead) right after a layer's products are queued instead of after its combine (default 0: no measured gain)", at: At::Load },
+    EngineOption { name: "crit-main", env: "NS_DS41_CRIT_MAIN", value: "0|1", help: "decode's staged file reads (the ones a layer waits on) from the main drive only, not the copy (default 0: slower)", at: At::Load },
+    EngineOption { name: "draft-stop", env: "NS_DS41_DRAFT_STOP", value: "0|1", help: "with the DSpark drafter: drafts after the first stop at the drafter's first top-1 probability under draft-p or running product of 0.25 + 0.75 p under draft-prod, and the depth adapts to the acceptance up to NS_DS41_DRAFTS", at: At::Load },
+    EngineOption { name: "draft-p", env: "NS_DS41_DRAFT_P", value: "P", help: "draft-stop's top-1 probability bar (default 0.88)", at: At::Load },
+    EngineOption { name: "draft-prod", env: "NS_DS41_DRAFT_PROD", value: "P", help: "draft-stop's running product bar (default 0.70)", at: At::Load },
+    EngineOption { name: "draft-depth0", env: "NS_DS41_DRAFT_DEPTH0", value: "N", help: "draft-stop's starting depth (default 2)", at: At::Load },
+    EngineOption { name: "bd-from", env: "NS_DS41_BD_FROM", value: "STEP", help: "debug: the decode step the breakdown's window starts at (default 64)", at: At::Load },
+    EngineOption { name: "breakdown", env: "NS_DS41_BREAKDOWN", value: "0|1", help: "debug (needs NS_PROFILE=gpu): the report splits a steady decode token by device stamps at each layer's boundaries - attention, router, read back, the host's turn, copy waits, products - and the host counters, from decode step NS_DS41_BD_FROM (default 64)", at: At::Load },
+    EngineOption { name: "launch-count", env: "NS_DS41_LAUNCH_COUNT", value: "0|1", help: "debug: the report counts a decode token's kernel launches by card, layer part and kernel (from step NS_DS41_COUNT_FROM, default 32)", at: At::Load },
     EngineOption { name: "arena-mib", env: "NS_ARENA_MIB", value: "MIB", help: "the prompt path's temporaries", at: At::Load },
 ];
 
@@ -292,6 +307,25 @@ impl Engine for engine::Ds41<'_> {
             v.push(format!("[margin gate {}: {} tokens recomputed, {} of them changed the best token, {} let stand by the near-tie rule; {:.2} s, {:.2} s of it reading the second set]",
                            engine::gate(), ld(&engine::GATE_REDONE), ld(&engine::GATE_OVERTURNED), ld(&engine::GATE_NEAR_KEPT),
                            ld(&engine::GATE_NS) as f64 * 1e-9, ld(&engine::GATE_READ_NS) as f64 * 1e-9));
+        }
+        if breakdown::on() {
+            v.extend(breakdown::report(&engine::bd_counters()));
+        }
+        if ops::launch_count() {
+            // the launch census, per decode token a card (steps from NS_DS41_COUNT_FROM to the end)
+            let steps = engine::DEC_STEPS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(engine::COUNT_FROM_STEP.load(std::sync::atomic::Ordering::Relaxed)).max(1) as f64;
+            let c = ops::LAUNCHES.lock().unwrap().clone();
+            let names = ["outside layers", "attention half", "experts half", "closing hc_post"];
+            for card in c.keys().map(|k| k.0).collect::<std::collections::BTreeSet<_>>() {
+                let tot = |ph: u8| c.iter().filter(|(k, _)| k.0 == card && k.1 == ph).map(|(_, v)| *v).sum::<u64>() as f64 / steps;
+                v.push(format!("[launches a token on GPU {card} ({steps} steps): {}; all {:.1}]",
+                               (0..4u8).map(|ph| format!("{} {:.1}", names[ph as usize], tot(ph))).collect::<Vec<_>>().join(", "), (0..4u8).map(tot).sum::<f64>()));
+                for ph in 0..4u8 {
+                    let mut ks: Vec<_> = c.iter().filter(|(k, _)| k.0 == card && k.1 == ph).map(|(k, n)| (k.2, *n as f64 / steps)).collect();
+                    ks.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    v.push(format!("[  GPU {card} {}: {}]", names[ph as usize], ks.iter().map(|(n, x)| format!("{n} {x:.1}")).collect::<Vec<_>>().join(", ")));
+                }
+            }
         }
         let gn = engine::GUESS_N.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
         v.push(format!("[the guess's k-th best expert among the next layer's picks (of {gn} decode layers), k = 1..16: {}]",
