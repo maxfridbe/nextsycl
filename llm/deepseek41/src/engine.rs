@@ -100,7 +100,16 @@ pub static GATE_REDONE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static GATE_OVERTURNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GATE_NEAR_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The decode step the launch census restarted at (NS_DS41_LAUNCH_COUNT)
+pub static COUNT_FROM_STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GATE_READ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The layer's phase for the launch census (ops.rs PHASE)
+fn set_phase(ph: u8) {
+    if crate::ops::launch_count() {
+        crate::ops::PHASE.store(ph, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
@@ -1633,6 +1642,17 @@ impl Part {
         }
         let cb = self.cbs.get(&l).ok_or_else(|| Error(format!("layer {l}: no codebook")))?;
         self.ops.vq_mmv(table, entries, (cb, vq_wide((&self.cbf, &self.cbh), l, var)), x, y, y_rows, rows, cols, v.nbit, var, lut)
+    }
+
+    /// Layer l's down matrices' type when `exp_mmv` would run them as split-Q8 products of one column an entry (the std kernels,
+    /// not the XQ file's), else None
+    fn down_sq8_type(&self, l: u64, f: usize) -> Option<u32> {
+        let s = self.evq(l).std.as_ref()?;
+        if s.xq.is_some() || !std_q8() {
+            return None;
+        }
+        let ty = s.ty[2].code();
+        self.ops.std_mmvq_supported(ty, f).then_some(ty)
     }
 
     /// Whether these matrices' products of `t` decode rows would each be matmul's quantize + Q8_0 `mmvq` (q80_wide: whole
@@ -3971,6 +3991,12 @@ impl<'g> Ds41<'g> {
         let og = p.arena.f32(rb * ng * ol)?;
         let sinks = p.vec(l, Role::Sinks)?;
         let scale = 1.0 / (hd as f32).sqrt();
+        // NS_DS41_FUSE2 bit 1: decode's attention launch also writes att's row as Q8_1 for o_a's quantization-free product
+        let att_q8 = if fuse2(1) && t == 1 && rb == 1 && kv_fused() && att_fuse() && hd == 512 && nh % 8 == 0 && self.oa_q80(p, l, 1)? {
+            Some(p.arena.bytes(o.q8_1_bytes(ng * gw, 1))?)
+        } else {
+            None
+        };
         for r0 in (0..t).step_by(rb) {
             let tr = rb.min(t - r0);
             match &q8b {
@@ -3986,12 +4012,12 @@ impl<'g> Ds41<'g> {
             if tr <= MMVQ_COLS && kv_fused() && att_fuse() && hd == 512 && nh % 8 == 0 {
                 // decode: q's rotation, the attention and its output's rotation back + simulation in three launches
                 self.timed(p, "attention: attend", || {
-                    o.attend_dec(&q, raw, rr, compv, sel.as_ref().map(|(s, k)| (s, *k)), sinks, &att, tr, nh, pos0 + r0, g.window as usize, scale, rd, rope)
+                    o.attend_dec(&q, raw, rr, compv, sel.as_ref().map(|(s, k)| (s, *k)), sinks, &att, tr, nh, pos0 + r0, g.window as usize, scale, rd, rope, att_q8.as_ref())
                 })?;
                 if r0 == 0 && tr == t {
                     tap(&format!("q-{l}"), &q)?;
                 }
-                self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr))?;
+                self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr, att_q8.as_ref()))?;
                 if let Some(lr) = lora(crate::looped::Site::OA) {
                     self.lora_add(p, lr, (&att, 0, nh * hd), (&oa, r0 * ng * ol, ng * ol), tr)?;
                 }
@@ -4013,7 +4039,7 @@ impl<'g> Ds41<'g> {
                 }
                 o.quant_sim(&att, tr * nh, hd, 32, 0)?;
             }
-            self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr))?;
+            self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr, None))?;
             if let Some(lr) = lora(crate::looped::Site::OA) {
                 // each group's LoRA on its heads' de-rotated output (the plugin's grouped_wo_a_lora_add)
                 self.lora_add(p, lr, (&att, 0, nh * hd), (&oa, r0 * ng * ol, ng * ol), tr)?;
@@ -4079,7 +4105,27 @@ impl<'g> Ds41<'g> {
 
     /// The grouped o_a: att [tr][groups][gw] -> oa rows from r0 ([t][groups][o_lora]); `perm` / `og` scratch
     #[allow(clippy::too_many_arguments)]
-    fn out_a(&self, p: &Part, l: u64, att: &DevBuf, perm: &DevBuf, og: &DevBuf, oa: &DevBuf, r0: usize, tr: usize) -> Result<()> {
+    /// Whether `out_a` of one decode row takes its one-quantization-and-one-launch Q8_0 form (the std and the q_4K forms go first)
+    fn oa_q80(&self, p: &Part, l: u64, tr: usize) -> Result<bool> {
+        let g = &self.m.g;
+        let (ng, ol, gw) = (g.o_groups as usize, g.o_lora as usize, (g.n_head * g.head_dim / g.o_groups) as usize);
+        let Some(gm) = p.groups.get(&l) else { return Ok(false) };
+        if tr != 1 {
+            return Ok(false);
+        }
+        let w = p.mat(l, Role::OutA)?;
+        if std_oa() && p.ops.std_supported(w.ty.code(), gw) {
+            return Ok(false);
+        }
+        if tr < dense_f16_min() && q4k_own() && w.ty == GType::Q4K {
+            return Ok(false);
+        }
+        Ok(p.q80_fusable(&gm.iter().collect::<Vec<_>>(), 1) && gm.len() == ng && gm.iter().all(|w| w.cols == gw && w.rows == ol))
+    }
+
+    /// `att_q8`: att's row already quantized to Q8_1 (the attention launch made them; NS_DS41_FUSE2)
+    #[allow(clippy::too_many_arguments)]
+    fn out_a(&self, p: &Part, l: u64, att: &DevBuf, perm: &DevBuf, og: &DevBuf, oa: &DevBuf, r0: usize, tr: usize, att_q8: Option<&DevBuf>) -> Result<()> {
         let g = &self.m.g;
         let o = &p.ops;
         let (ng, ol, gw) = (g.o_groups as usize, g.o_lora as usize, (g.n_head * g.head_dim / g.o_groups) as usize);
@@ -4126,9 +4172,15 @@ impl<'g> Ds41<'g> {
                 // one decode row: its groups are consecutive slices of att's row (the permutes move nothing), so one
                 // quantization of the row and the eight products in one launch, written where the permute put them
                 let blk = gw / 32 * 36;
-                o.quantize_q8_1((att, 0), &p.q8, ng * gw, 1)?;
+                let q8 = match att_q8 {
+                    Some(b) => b,
+                    None => {
+                        o.quantize_q8_1((att, 0), &p.q8, ng * gw, 1)?;
+                        &p.q8
+                    }
+                };
                 let ws: Vec<&DevBuf> = gm.iter().map(|w| &w.buf).collect();
-                let xs: Vec<(&DevBuf, usize)> = (0..ng).map(|gi| (&p.q8, gi * blk)).collect();
+                let xs: Vec<(&DevBuf, usize)> = (0..ng).map(|gi| (q8, gi * blk)).collect();
                 let ys: Vec<(&DevBuf, usize)> = (0..ng).map(|gi| (oa, r0 * ng * ol + gi * ol)).collect();
                 o.q80_multi(&ws, &xs, &ys, &vec![ol; ng], gw, 1)
             }
@@ -4238,7 +4290,10 @@ impl<'g> Ds41<'g> {
         // the anchor (the state entering the core) and LoopCD's reference pass output, kept whole (streams and mix)
         let mut anchor: Option<DevBuf> = None;
         let mut cd_ref: Option<DevBuf> = None;
-        for (l, pass) in steps {
+        // NS_DS41_FUSE2 bit 8: the layer's FFN output whose hc_post the next layer's first mHC launch makes (decode, live steps)
+        let mut pend: Option<DevBuf> = None;
+        let steps: Vec<(u64, usize)> = steps;
+        for (si, &(l, pass)) in steps.iter().enumerate() {
             if let Some(lp) = lp.filter(|lp| l == lp.meta.core.0) {
                 if pass == 0 {
                     let a = DevBuf::f32(gpu, sz)?;
@@ -4272,12 +4327,31 @@ impl<'g> Ds41<'g> {
                 o.kcopy(&ms.mh, (k * MTP_KEEP) * d * 4, &mean, (t - keep) * d * 4, keep * d * 4)?;
             }
             let (normed, post, comb) = (&ws[1], &ws[2], &ws[3]);
+            set_phase(1);
             // each half's pre written where it is read next (no copies): the attention half's into attn_pre, the FFN
             // half's into the next streams' tail (it rides with them to the next layer and part)
             let v = |b: &DevBuf| b.view(0, b.len);
             let ws_a = [v(&ws[0])?, v(&ws[1])?, v(&ws[2])?, v(&ws[3])?, v(&attn_pre)?, v(&ws[5])?];
             let ws_f = [v(&ws[0])?, v(&ws[1])?, v(&ws[2])?, v(&ws[3])?, x2.view(t * 4 * d * 4, t * 16)?, v(&ws[5])?];
-            self.timed(p, "hc", || self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws_a, t, None))?;
+            // the layer before's closing hc_post, when deferred: made by this launch, unless the arena's scratch would sit on its input
+            let post_in = match pend.take() {
+                Some(y) => {
+                    let base = p.arena.bytes(256)?.ptr() as usize;
+                    p.arena.reset();
+                    let (ys, ye) = (y.ptr() as usize, y.ptr() as usize + y.len);
+                    if ye <= base || ys >= base + 8192 {
+                        Some(y)
+                    } else {
+                        o.hc_post(&y, &ring[(ix + 2) % 3], post, comb, &xs, t, d)?;
+                        None
+                    }
+                }
+                None => None,
+            };
+            self.timed(p, "hc", || {
+                self.hc_half(p, l, Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, Role::AttnNorm, &xs, &pre_in, &ws_a, t,
+                             post_in.as_ref().map(|y| (y, &ring[(ix + 2) % 3])))
+            })?;
             tap(&format!("attn_norm-{l}"), normed)?;
             let att = self.timed(p, "attention", || self.attention(p, l, normed, layers, pos0, t, &mut sh, (pass, self.looped.as_ref()), &mut *tap))?;
             if self.mirror_src == Some(l) {
@@ -4292,15 +4366,24 @@ impl<'g> Ds41<'g> {
                 gpu.sync()?;
                 Ok(Instant::now())
             }).transpose()?;
+            set_phase(2);
             let ffn = self.moe(p, l, t, normed, tokens, (pass, self.looped.as_ref()), &mut *tap)?;
+            set_phase(3);
             if let Some(t1) = split {
                 gpu.sync()?;
                 let (a, m) = (t1.duration_since(lt0).as_secs_f64(), t1.elapsed().as_secs_f64());
                 eprintln!("[layer {l} ({t} tokens): attention and the rest {:.1} ms, experts {:.1} ms]", a * 1e3, m * 1e3);
             }
             tap(&format!("ffn_out-{l}"), &ffn)?;
-            o.hc_post(&ffn, x1, post, comb, x2, t, d)?;
-            tap(&format!("l_out-{l}"), &x2.view(0, t * 4 * d * 4)?)?;
+            let defer = fuse2(8) && t == 1 && FUSE_LIVE.load(std::sync::atomic::Ordering::Relaxed) && mh.is_none() && lp.is_none() && hc_fused() && fused() && fuse()
+                && steps.get(si + 1).is_some_and(|&(nl, np)| np == 0 && nl == l + 1 && !g.engram_layers.contains(&nl) && !g.is_mtp(nl));
+            if defer {
+                pend = Some(ffn);
+            } else {
+                o.hc_post(&ffn, x1, post, comb, x2, t, d)?;
+                tap(&format!("l_out-{l}"), &x2.view(0, t * 4 * d * 4)?)?;
+            }
+            set_phase(0);
             ix = (ix + 2) % 3;
             if let Some(lp) = lp.filter(|lp| l + 1 == lp.meta.core.1 && lp.set.omega != 0.0) {
                 let last = lp.set.passes - 1;
@@ -4324,6 +4407,12 @@ impl<'g> Ds41<'g> {
     /// The head on the last part for the last `n_out` rows of x: the streams collapsed by the carried mix, the norm,
     /// the output matrix
     fn head(&self, x: &DevBuf, t: usize, n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        Ok(self.head_pick(x, t, n_out, false, tap)?.0)
+    }
+
+    /// `head`; with `pick` (one row) the logits stay on the GPU and the row's argmax - the lowest index of a tie - is
+    /// read instead (NS_DS41_GPU_ARGMAX: a greedy token nobody reads the logits of)
+    fn head_pick(&self, x: &DevBuf, t: usize, n_out: usize, pick: bool, tap: Tap) -> Result<(Vec<Vec<f32>>, Option<u32>)> {
         let g = &self.m.g;
         let (d, eps) = (g.n_embd as usize, g.rms_eps as f32);
         let p = self.parts.last().unwrap();
@@ -4337,8 +4426,14 @@ impl<'g> Ds41<'g> {
         tap("result_norm", &h)?;
         let logits = p.mm(0, Role::Output, &h, n_out)?;
         tap("result_output", &logits)?;
+        if pick && n_out == 1 {
+            let idx = p.arena.f32(4)?;
+            o.argmax((&logits, 0), g.n_vocab as usize, &idx, 0)?;
+            let id = p.read_f32(&idx, 1)?.first().map_or(0, |v| v.to_bits());
+            return Ok((Vec::new(), Some(id)));
+        }
         let v = p.read_f32(&logits, n_out * g.n_vocab as usize)?;
-        Ok(v.chunks(g.n_vocab as usize).map(|c| c.to_vec()).collect())
+        Ok((v.chunks(g.n_vocab as usize).map(|c| c.to_vec()).collect(), None))
     }
 
     /// The layers in order as runs on one part: (part, first layer, end)
@@ -4506,6 +4601,11 @@ impl<'g> Ds41<'g> {
     /// One pass of at most a chunk: the logits of the last `n_out` tokens (1..=8). The towers' rings take the pass's
     /// rows (a verify pass's overwritten slots kept for `rollback`).
     pub fn forward_rows(&self, sess: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        Ok(self.forward_pass(sess, tokens, n_out, false, tap)?.0)
+    }
+
+    /// `forward_rows`; with `pick` (one token, one row) the token's argmax instead of its logits
+    fn forward_pass(&self, sess: &mut Session, tokens: &[u32], n_out: usize, pick: bool, tap: Tap) -> Result<(Vec<Vec<f32>>, Option<u32>)> {
         let t = tokens.len();
         if t == 0 || t > prefill_chunk() || n_out == 0 || n_out > t.min(MMVQ_COLS) {
             return Err(Error(format!("forward: {t} tokens, {n_out} outputs")));
@@ -4534,7 +4634,7 @@ impl<'g> Ds41<'g> {
         }
         WALL_LAYERS_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let tw = Instant::now();
-        let out = self.head(&x, t, n_out, &mut *tap)?;
+        let out = self.head_pick(&x, t, n_out, pick, &mut *tap)?;
         WALL_HEAD_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(ms) = sess.mtp.as_mut() {
             self.mtp_push(ms, pos0, t, (2..=MAX_VERIFY).contains(&t))?;
@@ -4681,7 +4781,7 @@ impl<'g> Ds41<'g> {
             o.quant_sim(&att, b * nh, hd, 32, 0)?;
             let oa = p.arena.f32(b * g.o_groups as usize * g.o_lora as usize)?;
             let og = p.arena.f32(b * g.o_groups as usize * g.o_lora as usize)?;
-            self.out_a(p, l, &att, &q, &og, &oa, 0, b)?;
+            self.out_a(p, l, &att, &q, &og, &oa, 0, b, None)?;
             let a = p.mm(l, Role::OutB, &oa, b)?;
             self.lap(p, "draft: attention", ta)?;
             o.hc_post(&a, &xs, post, comb, &x1, b, d)?;
@@ -4735,6 +4835,11 @@ impl<'g> Ds41<'g> {
                 let r = AHEAD_TAKEN.load(std::sync::atomic::Ordering::Relaxed) + STAGED_READS.load(std::sync::atomic::Ordering::Relaxed);
                 READ_TRACE.lock().unwrap().push(r);
                 TIME_TRACE.lock().unwrap().push(Instant::now());
+            }
+            // NS_DS41_LAUNCH_COUNT=1: the launch census restarts at decode step NS_DS41_COUNT_FROM (default 32)
+            if crate::ops::launch_count() && n == env_usize("NS_DS41_COUNT_FROM", 32) as u64 {
+                crate::ops::LAUNCHES.lock().unwrap().clear();
+                COUNT_FROM_STEP.store(n, std::sync::atomic::Ordering::Relaxed);
             }
             // NS_PROFILE_FROM=N: the synced profile restarts at decode step N (decode only, past the warm-up)
             if let Some(pr) = &self.prof {
@@ -4791,9 +4896,22 @@ impl<'g> Ds41<'g> {
                 let tail = *out.last().unwrap();
                 (out, tail)
             }
+            // plain greedy decode, nothing reading the logits: the argmax on the GPU, 4 bytes back instead of the row
+            Some(x) if gpu_argmax() && smp.greedy() && !smp.forced() && !dec.mtp && sess.mtp.is_none() && self.gate_set.is_none() && self.dry.is_none() => {
+                dec.next = None;
+                FUSE_LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                let r = self.forward_pass(sess, &[x], 1, true, &mut *tap);
+                FUSE_LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                let y = r?.1.ok_or("forward_pass: no pick")?;
+                dec.logits = Vec::new();
+                (vec![y], y)
+            }
             _ => {
                 if let Some(x) = dec.next.take() {
-                    dec.logits = self.forward(sess, &[x], &mut *tap)?;
+                    FUSE_LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let r = self.forward(sess, &[x], &mut *tap);
+                    FUSE_LIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    dec.logits = r?;
                 }
                 if self.gate_set.is_some() && gate_fires(&dec.logits, gate()) {
                     if let Some(r) = self.gate_redo(sess, &dec.logits, &mut *tap)? {
@@ -4916,8 +5034,18 @@ impl<'g> Ds41<'g> {
             let nbit = vq.nbit;
             let pick = p.vq_pick.get(&nbit).copied().unwrap_or([0, 0]);
             p.exp_mmv(l, false, &gtab, 2 * used, x, (&gu, 0), 2 * used, f, d, pick[0], Some((1, 2 * used)), 1)?;
-            o.swiglu_clamp(&gu.view(0, used * f * 4)?, &gu.view(used * f * 4, used * f * 4)?, &hset, used * f, lim)?;
-            p.exp_mmv(l, true, &dtab, used, &hset, (&dn, 0), used, d, f, pick[1], Some((used, 1)), 1)?;
+            match fuse2(4).then(|| p.down_sq8_type(l, f)).flatten() {
+                // the swiglu and the split Q8 blocks exp_mmv would quantize next, in one launch
+                Some(ty) if f.is_multiple_of(32) => {
+                    let xs = p.arena.bytes(o.std_q8_bytes(f, used))?;
+                    o.swiglu_sq8(&gu.view(0, used * f * 4)?, &gu.view(used * f * 4, used * f * 4)?, &hset, &xs, f, used, lim)?;
+                    o.std_mmvq(ty, &dtab, used, &xs, used, (&dn, 0), used, d, f)?;
+                }
+                _ => {
+                    o.swiglu_clamp(&gu.view(0, used * f * 4)?, &gu.view(used * f * 4, used * f * 4)?, &hset, used * f, lim)?;
+                    p.exp_mmv(l, true, &dtab, used, &hset, (&dn, 0), used, d, f, pick[1], Some((used, 1)), 1)?;
+                }
+            }
             early = Some((info, dn, ctab));
         }
         let pending = match early_read {
@@ -4942,8 +5070,18 @@ impl<'g> Ds41<'g> {
             if let Some(lr) = lora(crate::looped::Site::ShUp) {
                 self.lora_add(p, lr, (x, 0, d), (&su, 0, fs), t)?;
             }
-            o.swiglu_clamp(&sg, &su, &sg, t * f, lim)?;
-            let y = p.mm(l, Role::ShDown, &sg, t)?;
+            let wd = p.mat(l, Role::ShDown)?;
+            let y = if fuse2(2) && t == 1 && lora(crate::looped::Site::ShDown).is_none() && wd.cols == f && f.is_multiple_of(32) && !wd.f32() && wd.ty != GType::Fp8B32
+                && !(wd.ty == GType::Q4K && q4k_own()) && o.mmvq_supported(wd.ty.code()) {
+                // the swiglu and the Q8_1 blocks matmul's mmvq path would quantize next, in one launch
+                o.swiglu_q8_1(&sg, &su, &sg, &p.q8, f, lim)?;
+                let y = p.arena.f32(wd.rows)?;
+                o.mmvq(wd.ty.code(), (&wd.buf, 0), wd.buf.len, &p.q8, (&y, 0), wd.cols, wd.rows, 1)?;
+                y
+            } else {
+                o.swiglu_clamp(&sg, &su, &sg, t * f, lim)?;
+                p.mm(l, Role::ShDown, &sg, t)?
+            };
             if let Some(lr) = lora(crate::looped::Site::ShDown) {
                 self.lora_add(p, lr, (&sg, 0, fs), (&y, 0, d), t)?;
             }
@@ -5698,6 +5836,27 @@ fn idx_two_min() -> usize {
         0 => usize::MAX,
         v => v,
     })
+}
+/// A decode step is running (`step`): the fusions that leave a tapped intermediate stale may go (NS_DS41_FUSE2 bit 8)
+static FUSE_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A plain greedy decode token's argmax on the GPU, its logits left there (NS_DS41_GPU_ARGMAX; the lowest index of a tie)
+fn gpu_argmax() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_GPU_ARGMAX").is_ok_and(|v| v != "0"))
+}
+/// NS_DS41_FUSE2: decode's second round of fusions, a bit each (1: the attention output's Q8_1 made by its last launch; 2: the
+/// shared expert's swiglu with its down quantization; 4: the routed experts' swiglu with theirs; 8: a layer's closing hc_post
+/// with the next layer's first mHC launch); unset or 0: none, 1: all, 0x2 and the like: those bits
+fn fuse2(bit: u32) -> bool {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("NS_DS41_FUSE2") {
+        Err(_) => 0,
+        Ok(v) => match v.trim() {
+            "0" => 0,
+            h if h.starts_with("0x") => u32::from_str_radix(&h[2..], 16).unwrap_or(0) & 15,
+            _ => 15,
+        },
+    }) & bit != 0
 }
 fn fused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

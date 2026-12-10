@@ -65,6 +65,9 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "gate", env: "NS_DS41_GATE", value: "GAP|inf", help: "tokens whose top-two logit gap is under this are recomputed on a second set's routed experts, the sampler reading the corrected logits (default 0: off; needs gate-experts)", at: At::Load },
     EngineOption { name: "gate-experts", env: "NS_DS41_GATE_EXPERTS", value: "GGUF", help: "the margin gate's second GGUF set, its first shard", at: At::Load },
     EngineOption { name: "gate-near", env: "NS_DS41_GATE_NEAR", value: "GAP", help: "with the gate: an overturn by less than this keeps the cheap word, unless it has a digit or an operator (default 0: off)", at: At::Load },
+    EngineOption { name: "gpu-argmax", env: "NS_DS41_GPU_ARGMAX", value: "0|1", help: "a plain greedy decode token's argmax on the GPU, the logits left there (the lowest index of a tie)", at: At::Load },
+    EngineOption { name: "fuse2", env: "NS_DS41_FUSE2", value: "0|1|0xBITS", help: "decode's second round of fusions (1: all; or 0xBITS: 1 the attention output's Q8_1 in its last launch, 2 the shared expert's swiglu with its down quantization, 4 the routed experts', 8 a layer's closing hc_post with the next layer's first mHC launch; 0: none)", at: At::Load },
+    EngineOption { name: "launch-count", env: "NS_DS41_LAUNCH_COUNT", value: "0|1", help: "debug: the report counts a decode token's kernel launches by card, layer part and kernel (from step NS_DS41_COUNT_FROM, default 32)", at: At::Load },
     EngineOption { name: "arena-mib", env: "NS_ARENA_MIB", value: "MIB", help: "the prompt path's temporaries", at: At::Load },
 ];
 
@@ -292,6 +295,22 @@ impl Engine for engine::Ds41<'_> {
             v.push(format!("[margin gate {}: {} tokens recomputed, {} of them changed the best token, {} let stand by the near-tie rule; {:.2} s, {:.2} s of it reading the second set]",
                            engine::gate(), ld(&engine::GATE_REDONE), ld(&engine::GATE_OVERTURNED), ld(&engine::GATE_NEAR_KEPT),
                            ld(&engine::GATE_NS) as f64 * 1e-9, ld(&engine::GATE_READ_NS) as f64 * 1e-9));
+        }
+        if ops::launch_count() {
+            // the launch census, per decode token a card (steps from NS_DS41_COUNT_FROM to the end)
+            let steps = engine::DEC_STEPS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(engine::COUNT_FROM_STEP.load(std::sync::atomic::Ordering::Relaxed)).max(1) as f64;
+            let c = ops::LAUNCHES.lock().unwrap().clone();
+            let names = ["outside layers", "attention half", "experts half", "closing hc_post"];
+            for card in c.keys().map(|k| k.0).collect::<std::collections::BTreeSet<_>>() {
+                let tot = |ph: u8| c.iter().filter(|(k, _)| k.0 == card && k.1 == ph).map(|(_, v)| *v).sum::<u64>() as f64 / steps;
+                v.push(format!("[launches a token on GPU {card} ({steps} steps): {}; all {:.1}]",
+                               (0..4u8).map(|ph| format!("{} {:.1}", names[ph as usize], tot(ph))).collect::<Vec<_>>().join(", "), (0..4u8).map(tot).sum::<f64>()));
+                for ph in 0..4u8 {
+                    let mut ks: Vec<_> = c.iter().filter(|(k, _)| k.0 == card && k.1 == ph).map(|(k, n)| (k.2, *n as f64 / steps)).collect();
+                    ks.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    v.push(format!("[  GPU {card} {}: {}]", names[ph as usize], ks.iter().map(|(n, x)| format!("{n} {x:.1}")).collect::<Vec<_>>().join(", ")));
+                }
+            }
         }
         let gn = engine::GUESS_N.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
         v.push(format!("[the guess's k-th best expert among the next layer's picks (of {gn} decode layers), k = 1..16: {}]",

@@ -458,6 +458,100 @@ int ns_ds41_markov_step(ns_gpu* g, const float* logits, const float* bias, int64
     NS_CATCH
 }
 
+// *tok = the index of the largest of x[0..n), the LOWEST index of a tie (a NaN never wins; all -inf: 0) - the host's
+// `argmax`, for a greedy decode token whose logits nobody else reads (NS_DS41_GPU_ARGMAX)
+int ns_ds41_argmax(ns_gpu* g, const float* x, int64_t n, int32_t* tok) {
+    NS_TRY
+    constexpr int WG = 1024;
+    if (n <= 0) return ns_fail("ns_ds41_argmax: an empty row");
+    g->q.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) {
+        const int lid = it.get_local_id(0);
+        float best = -INFINITY;
+        int32_t bi = 0;
+        for (int64_t i = lid; i < n; i += WG) {
+            const float v = x[i];
+            if (v > best) {
+                best = v;
+                bi = (int32_t) i;
+            }
+        }
+        const float m = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>());
+        const int32_t w = sycl::reduce_over_group(it.get_group(), best == m ? bi : INT32_MAX, sycl::minimum<int32_t>());
+        if (lid == 0) *tok = w;
+    });
+    return 0;
+    NS_CATCH
+}
+
+// h = swiglu_clamp(gate, up) (glm5next's ns_swiglu_clamp, the same statements) and its Q8_1 blocks (ns_quantize_q8_1's arithmetic: a
+// sub-group holds a block's 32 values in order) in one launch - the shared expert's down product's input (NS_DS41_FUSE2)
+int ns_ds41_swiglu_q8_1(ns_gpu* g, const float* gate, const float* up, float* out, void* q8, int64_t n, float limit) {
+    NS_TRY
+    if (n % 32 != 0) return ns_fail("ns_ds41_swiglu_q8_1: n a multiple of 32");
+    block_q8_1* q = static_cast<block_q8_1*>(q8);
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + 255) / 256 * 256)), sycl::range<1>(256)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        auto sg = it.get_sub_group();
+        const std::size_t i = it.get_global_id(0);
+        float v = 0.0f;
+        if ((int64_t) i < n) {
+            const float a = sycl::fmin(gate[i], limit);
+            const float u = sycl::fmin(sycl::fmax(up[i], -limit), limit);
+            v = a / (1.f + sycl::exp(-a)) * u;
+            out[i] = v;
+        }
+        float amax = sycl::fabs(v), sum = v;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, o));
+            sum += sycl::permute_group_by_xor(sg, sum, o);
+        }
+        if ((int64_t) i >= n) return;
+        const float d = ns::q8_1_finite(amax / 127.0f);
+        block_q8_1* b = q + i / 32;
+        b->qs[i % 32] = ns::q8_1_quant(v, d, amax);
+        if (i % 32 == 0) b->ds = ns::q8_1_ds(d, sum);
+    });
+    return 0;
+    NS_CATCH
+}
+
+// the same with the split Q8 layout of ns_ds41_quantize_q8 (mmvq.cpp: the routed experts' down input): n values in columns of any
+// multiple of 32 (a column's blocks start on a block)
+int ns_ds41_swiglu_sq8(ns_gpu* g, const float* gate, const float* up, float* out, void* xs, int64_t n, float limit) {
+    NS_TRY
+    if (n % 32 != 0) return ns_fail("ns_ds41_swiglu_sq8: n a multiple of 32");
+    int8_t* qs = static_cast<int8_t*>(xs);
+    sycl::half* dd_ = reinterpret_cast<sycl::half*>(qs + n);
+    int16_t* sm = reinterpret_cast<int16_t*>(dd_ + n / 32);
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ((n + 255) / 256 * 256)), sycl::range<1>(256)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        auto sg = it.get_sub_group();
+        const int64_t i = it.get_global_id(0);
+        float v = 0.0f;
+        if (i < n) {
+            const float a = sycl::fmin(gate[i], limit);
+            const float u = sycl::fmin(sycl::fmax(up[i], -limit), limit);
+            v = a / (1.f + sycl::exp(-a)) * u;
+            out[i] = v;
+        }
+        float amax = sycl::fabs(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = sycl::fmax(amax, sycl::permute_group_by_xor(sg, amax, o));
+        const sycl::half dh = (sycl::half) (amax / 127.0f);
+        const float dd = (float) dh;
+        const int8_t qv = (int8_t) (dd > 0.f ? sycl::clamp(sycl::round(v / dd), -127.f, 127.f) : 0.f);
+        int t = qv;
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) t += sycl::permute_group_by_xor(sg, t, o);
+        if (i >= n) return;
+        const int64_t b = i / 32, l = i % 32;
+        qs[i] = qv;
+        if (l == 0) dd_[b] = dh;
+        if (l % 16 == 0) sm[i / 16] = (int16_t) t;
+    });
+    return 0;
+    NS_CATCH
+}
+
 int ns_ds41_gather_rows(ns_gpu* g, const float* table, const int32_t* idx, int64_t count, int64_t cols, float* out) {
     NS_TRY
     g->q.parallel_for(sycl::range<2>(count, cols), [=](sycl::id<2> id) { out[id[0] * cols + id[1]] = table[(int64_t) idx[id[0]] * cols + id[1]]; });

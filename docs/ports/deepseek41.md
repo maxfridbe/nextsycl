@@ -170,6 +170,33 @@ pad), and are never routed on the GPU (decode's GPU routing is for text).
   each presented from four different angles": the goblin warrior and the ornate helmet on its stand. Through the
   server: a 198-position prompt with a picture 2.5 s cold, 1.1 s again (the picture's rows and the prompt cache).
 
+## Launch-overhead round (2026-12-09, moe-speedup-review section 7)
+
+Switches, all default off (none paid): `NS_DS41_LAUNCH_COUNT=1` (census, debug), `NS_DS41_GPU_ARGMAX`, `NS_DS41_FUSE2`
+(bits 0x1 o_a's Q8_1 made by the attend merge, 0x2 shared expert swiglu+down quantize, 0x4 routed experts' swiglu+down
+split-Q8, 0x8 a layer's closing hc_post deferred into the next layer's hc_pre_in).
+
+- Step 1, census (B70 + B65, 3,902-token prompt, steps 32..): launches a token B70 963.6 (attention half 320.5, experts half
+  600.1, closing hc_post 24, outside 19), B65 851.1 (attention 462.0, experts 366.1, hc_post 16, outside 7), ~1,815 a
+  token in all. The B65's attention half is 462 because its layers (27+) are Q6_K: q_a/kv/o_a are not Q8_0, so
+  ns_ds41_q80_multi does not cover them (165 quantize_q8_1 + 162 mmvq a token). Wall steady 50-57 ms a token, of it the
+  cards' compute ~35 ms; the rest is drive/host waits that no launch cut touches.
+- Step 4, GPU argmax (greedy only; ties: the GPU takes the lowest index, the host the last): ids identical to the base on
+  short, code (1,634), doc3k (3,902) and long32k (28,742 prompt: crosses compress boundaries, window wrap). Steady ms
+  a token (doc3k, last windows) base 56.9, argmax 57.3: no gain (the head's logits copy and host pick are hidden by
+  the drive waits). Dropped, off.
+- Step 3, FUSE2 bits, same prompts, each alone and all together: ids identical in every run (md5 of the text). Steady
+  doc3k windows 7-8 (ms a token) base 56.8/53.8, last window 56.9; bit 0x1 57.5/54.5, 0x2 57.6/54.7, 0x4 58.0/54.6, 0x8
+  57.7/54.6; last windows 57.4-57.8, all together 58.3 (a noisy run); all within run-to-run spread, none faster. Each bit owns ~24 (B70) + 16 (B65)
+  launches a token (just over the 20 a card bar on the B70 only), and removing them moved nothing measurable
+  (< 0.5 ms), so none is kept on by default. Single runs, not three: nothing to promote.
+- Step 2, graphs: gate not passed. The four fusions removed ~160 launches a token (~9% of 1,815) with no change in
+  ms a token beyond noise, so the coverable launch gap is well under 2 ms a token against the 50-57 ms wall set by
+  the drive and host waits (the qwen35 graphs gave nothing either). Not built; the `_pos` kernels and graph cache were
+  not written.
+- Left open: Q6_K multi-product (q_a|kv, o_a) for the B65's layers would cut ~300 launches a token there, but with
+  the same waits hiding it the expected gain is the same nothing.
+
 ## Open
 
 - Decode (~22-23 tok/s against V4's 25.6; 24 not reached): SYCL graphs for the attention half (its kernels need no

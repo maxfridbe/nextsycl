@@ -46,7 +46,7 @@ pub struct Api {
     pub ds41_attend: unsafe extern "C" fn(Gpu, *const f32, *const u16, i64, *const u16, i64, *const i32, i64, *const f32, *mut f32, i64, i64, i64, i64, f32) -> c_int,
     #[allow(clippy::type_complexity)]
     pub ds41_attend_dec: unsafe extern "C" fn(Gpu, *mut f32, *const u16, i64, *const u16, i64, *const i32, i64, *const f32, *mut f32, i64, i64, i64, i64, f32,
-                                              i64, f32, f32, f32, f32, f32, f32) -> c_int,
+                                              i64, f32, f32, f32, f32, f32, f32, *mut c_void) -> c_int,
     #[allow(clippy::type_complexity)]
     pub ds41_q80_multi: unsafe extern "C" fn(Gpu, c_int, *const *const c_void, *const *const c_void, *const *mut f32, *const i64, i64, i64) -> c_int,
     pub ds41_permute: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, i64, i64) -> c_int,
@@ -98,6 +98,9 @@ pub struct Api {
     pub ds41_q4k_mv: unsafe extern "C" fn(Gpu, *const c_void, i64, i64, *const f32, i64, i64, i64, *mut f32, i64, i64) -> c_int,
     pub ds41_vq_codebook_f16: unsafe extern "C" fn(Gpu, *const u8, i64, *mut c_void) -> c_int,
     pub ds41_markov_step: unsafe extern "C" fn(Gpu, *const f32, *const f32, i64, *mut i32) -> c_int,
+    pub ds41_swiglu_q8_1: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, *mut c_void, i64, f32) -> c_int,
+    pub ds41_swiglu_sq8: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, *mut c_void, i64, f32) -> c_int,
+    pub ds41_argmax: unsafe extern "C" fn(Gpu, *const f32, i64, *mut i32) -> c_int,
     pub ds41_gather_rows: unsafe extern "C" fn(Gpu, *const f32, *const i32, i64, i64, *mut f32) -> c_int,
     pub ds41_fp8_mmv: unsafe extern "C" fn(Gpu, *const u8, i64, i64, *const f32, i64, i64, i64, *mut f32, i64, i64) -> c_int,
     // loop.cpp (the Looped adapter)
@@ -224,6 +227,9 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             ds41_vq_codebook_f16: own!("ns_ds41_vq_codebook_f16"),
             ds41_markov_step: own!("ns_ds41_markov_step"),
             ds41_gather_rows: own!("ns_ds41_gather_rows"),
+            ds41_argmax: own!("ns_ds41_argmax"),
+            ds41_swiglu_q8_1: own!("ns_ds41_swiglu_q8_1"),
+            ds41_swiglu_sq8: own!("ns_ds41_swiglu_sq8"),
             ds41_q4k_mv: own!("ns_ds41_q4k_mv"),
             ds41_lr_down: own!("ns_ds41_lr_down"),
             ds41_lr_up: own!("ns_ds41_lr_up"),

@@ -16,6 +16,17 @@ pub struct Ops {
     k: &'static ffi::Api,
 }
 
+/// Where a launch belongs in a layer (set by the engine's layer loop; NS_DS41_LAUNCH_COUNT=1 counts the launches by
+/// card, phase and kernel for the report): 0 outside a layer, 1 the attention half (mHC, attention, the mHC after it),
+/// 2 the experts half (router, shared expert, routed products, combine), 3 the layer's closing hc_post
+pub static PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub type Census = std::collections::BTreeMap<(usize, u8, &'static str), u64>;
+pub static LAUNCHES: std::sync::Mutex<Census> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub fn launch_count() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_LAUNCH_COUNT").is_ok_and(|v| v != "0"))
+}
+
 macro_rules! need {
     ($b:expr, $n:expr, $what:expr) => {
         if $b.floats() < ($n) as usize {
@@ -29,7 +40,10 @@ impl Ops {
     pub fn new(gpu: Arc<Gpu>) -> Result<Ops> {
         Ok(Ops { gpu, k: ffi::api()? })
     }
-    fn ok(&self, rc: i32, what: &str) -> Result<()> {
+    fn ok(&self, rc: i32, what: &'static str) -> Result<()> {
+        if launch_count() {
+            *LAUNCHES.lock().unwrap().entry((self.gpu.index, PHASE.load(std::sync::atomic::Ordering::Relaxed), what)).or_insert(0) += 1;
+        }
         ffi::check(rc, what)
     }
     fn raw(&self) -> *mut c_void {
@@ -439,8 +453,13 @@ impl Ops {
     /// leaves it) and `att_post` after it, in three launches instead of five (ns_ds41_attend_dec): the same numbers
     #[allow(clippy::too_many_arguments)]
     pub fn attend_dec(&self, q: &DevBuf, raw: &DevBuf, r: usize, comp: Option<(&DevBuf, usize, usize)>, sel: Option<(&DevBuf, usize)>, sinks: &DevBuf,
-                      out: &DevBuf, t: usize, h: usize, pos0: usize, window: usize, scale: f32, rd: usize, rope: crate::model::Rope) -> Result<()> {
+                      out: &DevBuf, t: usize, h: usize, pos0: usize, window: usize, scale: f32, rd: usize, rope: crate::model::Rope,
+                      q8: Option<&DevBuf>) -> Result<()> {
         const D: usize = 512;
+        if let Some(b) = q8 {
+            // the output's Q8_1 blocks (NS_DS41_FUSE2): what `quantize_q8_1(out, h * 512, t)` would write
+            b.bounds(0, self.q8_1_bytes(h * D, t))?;
+        }
         need!(q, t * h * D, "attend_dec q");
         need!(out, t * h * D, "attend_dec out");
         need!(sinks, h, "attend_dec sinks");
@@ -460,7 +479,7 @@ impl Ops {
         let rc = unsafe {
             (self.k.ds41_attend_dec)(self.raw(), q.fp(), raw.ptr().cast(), r as i64, cp, ratio as i64, sp, k as i64, sinks.fp(), out.fp(), t as i64, h as i64,
                                     pos0 as i64, window as i64, scale, rd as i64, rope.base, rope.freq_scale, rope.ext_factor, rope.mscale, rope.corr0,
-                                    rope.corr1)
+                                    rope.corr1, q8.map_or(std::ptr::null_mut(), |b| b.ptr().cast()))
         };
         self.ok(rc, "ds41_attend_dec")
     }
@@ -978,6 +997,36 @@ impl Ops {
         // SAFETY: sizes checked.
         let rc = unsafe { (self.k.ds41_markov_step)(self.raw(), logits.0.fp().add(logits.1), bias.fp(), n as i64, toks.ptr().cast::<u8>().add(at).cast()) };
         self.ok(rc, "ds41_markov_step")
+    }
+    /// out = swiglu_clamp(gate, up) over n values and its Q8_1 blocks into `q` (a decode row; the same numbers as `swiglu_clamp`
+    /// then `quantize_q8_1`)
+    pub fn swiglu_q8_1(&self, gate: &DevBuf, up: &DevBuf, out: &DevBuf, q: &DevBuf, n: usize, limit: f32) -> Result<()> {
+        need!(gate, n, "swiglu_q8_1 gate");
+        need!(up, n, "swiglu_q8_1 up");
+        need!(out, n, "swiglu_q8_1 out");
+        q.bounds(0, self.q8_1_bytes(n, 1))?;
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_swiglu_q8_1)(self.raw(), gate.fp(), up.fp(), out.fp(), q.ptr(), n as i64, limit) };
+        self.ok(rc, "ds41_swiglu_q8_1")
+    }
+    /// The same into the split Q8 layout of `cols`-wide columns (n = columns x cols): `swiglu_clamp` then `std_quantize_q8`
+    pub fn swiglu_sq8(&self, gate: &DevBuf, up: &DevBuf, out: &DevBuf, xs: &DevBuf, cols: usize, ncols: usize, limit: f32) -> Result<()> {
+        let n = cols * ncols;
+        need!(gate, n, "swiglu_sq8 gate");
+        need!(up, n, "swiglu_sq8 up");
+        need!(out, n, "swiglu_sq8 out");
+        xs.bounds(0, self.std_q8_bytes(cols, ncols))?;
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_swiglu_sq8)(self.raw(), gate.fp(), up.fp(), out.fp(), xs.ptr(), n as i64, limit) };
+        self.ok(rc, "ds41_swiglu_sq8")
+    }
+    /// The i32 at byte `at` of `tok` = the index of the largest of x (from float `x.1`, n values), the lowest of a tie
+    pub fn argmax(&self, x: (&DevBuf, usize), n: usize, tok: &DevBuf, at: usize) -> Result<()> {
+        need!(x.0, x.1 + n, "argmax x");
+        tok.bounds(at, 4)?;
+        // SAFETY: sizes checked.
+        let rc = unsafe { (self.k.ds41_argmax)(self.raw(), x.0.fp().add(x.1), n as i64, tok.ptr().cast::<u8>().add(at).cast()) };
+        self.ok(rc, "ds41_argmax")
     }
     /// out [count][cols] = rows of table [rows][cols] named by the i32s at byte `at` of idx (on the GPU; each below `rows`)
     #[allow(clippy::too_many_arguments)]

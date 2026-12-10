@@ -40,7 +40,7 @@ int ns_ds41_q80_multi(ns_gpu* g, int nm, const void* const* w, const void* const
  * ns_ds41_rope + ns_ds41_attend + ns_ds41_att_post do, in three launches */
 int ns_ds41_attend_dec(ns_gpu* g, float* q, const uint16_t* raw, int64_t R, const uint16_t* comp, int64_t ratio, const int32_t* sel, int64_t K,
                        const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window, float scale, int64_t rd, float freq_base,
-                       float freq_scale, float ext_factor, float mscale, float corr0, float corr1);
+                       float freq_scale, float ext_factor, float mscale, float corr0, float corr1, void* q8);
 int ns_ds41_attend_xmx(ns_gpu* g, const float* q, const uint16_t* raw, int64_t R, const uint16_t* comp, int64_t ratio, const int32_t* sel, int64_t K,
                        const float* sinks, float* out, int64_t T, int64_t H, int64_t pos0, int64_t window, float scale);
 /* dst [B][A][C] = src [A][B][C] */
@@ -115,6 +115,11 @@ int ns_ds41_scatter_u64(ns_gpu* g, uint64_t* dst, const int64_t* pairs, int64_t 
 
 /* The draft's Markov chain on the GPU: *tok = argmax(logits + bias) (the lowest index of a tie), n values */
 int ns_ds41_markov_step(ns_gpu* g, const float* logits, const float* bias, int64_t n, int32_t* tok);
+/* *tok = argmax(x[0..n)), the lowest index of a tie: a greedy token's pick on the GPU (NS_DS41_GPU_ARGMAX) */
+int ns_ds41_argmax(ns_gpu* g, const float* x, int64_t n, int32_t* tok);
+/* out = swiglu_clamp(gate, up) over n values, and its Q8_1 blocks (q8_1) / its split Q8 layout (sq8, mmvq.cpp's ns_ds41_quantize_q8) */
+int ns_ds41_swiglu_q8_1(ns_gpu* g, const float* gate, const float* up, float* out, void* q8, int64_t n, float limit);
+int ns_ds41_swiglu_sq8(ns_gpu* g, const float* gate, const float* up, float* out, void* xs, int64_t n, float limit);
 /* out [count][cols] = table rows idx[0..count) (the indices on the GPU) */
 int ns_ds41_gather_rows(ns_gpu* g, const float* table, const int32_t* idx, int64_t count, int64_t cols, float* out);
 
