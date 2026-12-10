@@ -375,26 +375,26 @@ void gu_iq3s(sycl::queue& q, int64_t n_embd, int64_t n_ff, const uint64_t* grp_p
     });
 }
 
-template <int NE, int KU>
+template <int NE, int KU, int RPG>
 void down_iq3s(sycl::queue& q, int gu_type, int64_t n_embd, int64_t n_ff, const uint64_t* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                const int32_t* ent_dst, int64_t groups, const block_q8_1* hq, float* out) {
-    const int64_t tiles = n_embd / RPG3;
+    const int64_t tiles = n_embd / RPG;
     const int64_t nb = n_ff / 256, d_row = nb * 110, hb = n_ff / 32;
     const size_t down_off = 2 * (size_t) n_ff * (size_t) row_bytes(gu_type, n_embd);
     q.submit([&](sycl::handler& hd) {
     sycl::local_accessor<uint32_t, 1> lut(sycl::range<1>(512), hd);
-    hd.parallel_for(sycl::nd_range<1>(sycl::range<1>(groups * tiles * RPG3 * SG3), sycl::range<1>(RPG3 * SG3)),
+    hd.parallel_for(sycl::nd_range<1>(sycl::range<1>(groups * tiles * RPG * SG3), sycl::range<1>(RPG * SG3)),
                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG3)]] {
 #pragma clang fp contract(off)
         const int64_t wg = it.get_group(0);
         const int64_t gi = wg / tiles;
         if (gi >= *n_groups) return;   // uniform in the work-group
-        for (int i = (int) it.get_local_linear_id(); i < 512; i += RPG3 * SG3) lut[i] = iq3s_grid[i];
+        for (int i = (int) it.get_local_linear_id(); i < 512; i += RPG * SG3) lut[i] = iq3s_grid[i];
         sycl::group_barrier(it.get_group());
         const uint32_t* grid = lut.template get_multi_ptr<sycl::access::decorated::no>().get();
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = (int) sg.get_local_id()[0];
-        const int64_t r = (wg % tiles) * RPG3 + sg.get_group_id()[0];
+        const int64_t r = (wg % tiles) * RPG + sg.get_group_id()[0];
         const uint8_t* row = (const uint8_t*) grp_ptr[gi] + down_off + r * d_row;
         const int e1 = grp_start[gi + 1];
         for (int c0 = grp_start[gi]; c0 < e1; c0 += NE) {
@@ -432,6 +432,12 @@ int moe_ku() {
     return ku;
 }
 
+// rows a work-group of the down kernel (NS_GLM_MOE_RPG: 2, 4 or 8; for measuring - a row's sums do not depend on it)
+int moe_rpg() {
+    static const int v = [] { const char* e = std::getenv("NS_GLM_MOE_RPG"); const int n = e ? std::atoi(e) : 4; return n == 2 || n == 8 ? n : 4; }();
+    return v;
+}
+
 // one entry a group (entries == groups: a one-token pass) takes the NE = 1 kernels
 void launch_gu_iq3s(sycl::queue& q, int64_t n_embd, int64_t n_ff, const uint64_t* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_tok, int64_t groups, int64_t entries, const block_q8_1* x, float* h, float limit) {
@@ -443,7 +449,9 @@ void launch_gu_iq3s(sycl::queue& q, int64_t n_embd, int64_t n_ff, const uint64_t
 
 void launch_down_iq3s(sycl::queue& q, int gu_type, int64_t n_embd, int64_t n_ff, const uint64_t* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, int64_t groups, int64_t entries, const block_q8_1* hq, float* out) {
-#define NS_DN(NE, KU) if (moe_ku() == KU) return down_iq3s<NE, KU>(q, gu_type, n_embd, n_ff, grp_ptr, grp_start, n_groups, ent_dst, groups, hq, out);
+#define NS_DN(NE, KU) if (moe_ku() == KU) { if (moe_rpg() == 2) return down_iq3s<NE, KU, 2>(q, gu_type, n_embd, n_ff, grp_ptr, grp_start, n_groups, ent_dst, groups, hq, out); \
+                                          if (moe_rpg() == 8) return down_iq3s<NE, KU, 8>(q, gu_type, n_embd, n_ff, grp_ptr, grp_start, n_groups, ent_dst, groups, hq, out); \
+                                          return down_iq3s<NE, KU, RPG3>(q, gu_type, n_embd, n_ff, grp_ptr, grp_start, n_groups, ent_dst, groups, hq, out); }
     if (entries == groups) { NS_DN(1, 1) NS_DN(1, 2) NS_DN(1, 4) }
     NS_DN(MAXE, 1) NS_DN(MAXE, 2) NS_DN(MAXE, 4)
 #undef NS_DN

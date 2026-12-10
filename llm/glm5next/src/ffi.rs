@@ -165,6 +165,23 @@ pub struct Silo {
     pub moe_down: unsafe extern "C" fn(Gpu, c_int, c_int, i64, i64, *const u64, *const i32, *const i32, *const i32, i64, i64, *const c_void, *mut f32) -> c_int,
     pub mmv_supported: unsafe extern "C" fn(c_int) -> c_int,
     pub mmv: unsafe extern "C" fn(Gpu, c_int, *const c_void, *const f32, *mut f32, i64, i64, i64) -> c_int,
+    pub kda_fbgb_supported: unsafe extern "C" fn(c_int, i64, i64, i64) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub kda_fbgb: unsafe extern "C" fn(Gpu, *const c_void, *const c_void, *const f32, *const f32, *mut f32, *mut f32, i64, i64, i64) -> c_int,
+    pub kda_inproj_supported: unsafe extern "C" fn(*const c_int, *const i64, c_int, i64, i64) -> c_int,
+    pub kda_inproj: unsafe extern "C" fn(Gpu, *const SiloMat, c_int, *const f32, *const c_void, i64, i64) -> c_int,
+    pub moe_guq_supported: unsafe extern "C" fn(c_int, i64, i64) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub moe_guq: unsafe extern "C" fn(Gpu, c_int, i64, i64, *const u64, *const i32, *const i32, *const i32, i64, i64, *const c_void, *mut c_void, f32) -> c_int,
+}
+
+/// silo.h's ns_llm_glm5next_mat: a matrix of `kda_inproj`'s table
+#[repr(C)]
+pub struct SiloMat {
+    pub ty: c_int,
+    pub w: *const c_void,
+    pub y: *mut f32,
+    pub rows: i64,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -201,6 +218,12 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             moe_down: sym!("ns_llm_glm5next_moe_down"),
             mmv_supported: sym!("ns_llm_glm5next_mmv_supported"),
             mmv: sym!("ns_llm_glm5next_mmv"),
+            kda_fbgb_supported: sym!("ns_llm_glm5next_kda_fbgb_supported"),
+            kda_fbgb: sym!("ns_llm_glm5next_kda_fbgb"),
+            kda_inproj_supported: sym!("ns_llm_glm5next_kda_inproj_supported"),
+            kda_inproj: sym!("ns_llm_glm5next_kda_inproj"),
+            moe_guq_supported: sym!("ns_llm_glm5next_moe_guq_supported"),
+            moe_guq: sym!("ns_llm_glm5next_moe_guq"),
         }))
     })
     .as_ref()

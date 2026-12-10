@@ -94,6 +94,72 @@ impl Ops {
         };
         self.ok(rc, "mmv (silo)")
     }
+    /// NS_KDA_FB_FUSE (default on; 0 off): a KDA layer's f_b and g_b (IQ4_NL) in one launch with their quantization (kda.cpp)
+    pub fn kda_fb_fuse(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NS_KDA_FB_FUSE").map_or(true, |v| v != "0"))
+    }
+    /// whether the silo's fused f_b + g_b takes this shape (the switch is checked by the caller: the harness runs it too)
+    pub fn kda_fbgb_ok(&self, ty: u32, n_in: usize, n_out: usize, ncols: usize) -> bool {
+        // SAFETY: a capability query.
+        self.s.is_some_and(|s| unsafe { (s.kda_fbgb_supported)(ty as i32, n_in as i64, n_out as i64, ncols as i64) } != 0)
+    }
+    /// yf = Wf . xf, yg = Wg . xg (IQ4_NL [n_out, n_in]; x [ncols, n_in] float32) in one launch: equal bit for bit to
+    /// quantize + mmvq of each
+    pub fn kda_fbgb(&self, wf: &DevBuf, wg: &DevBuf, xf: &DevBuf, xg: &DevBuf, yf: &DevBuf, yg: &DevBuf, n_in: usize, n_out: usize, ncols: usize) -> Result<()> {
+        let s = self.s.ok_or_else(|| Error("kda_fbgb: no silo".into()))?;
+        let row_bytes = n_in / 32 * 18;
+        wf.bounds(0, n_out * row_bytes)?;
+        wg.bounds(0, n_out * row_bytes)?;
+        need!(xf, n_in * ncols, "kda_fbgb xf");
+        need!(xg, n_in * ncols, "kda_fbgb xg");
+        need!(yf, n_out * ncols, "kda_fbgb yf");
+        need!(yg, n_out * ncols, "kda_fbgb yg");
+        // SAFETY: sizes checked (IQ4_NL: 18 bytes a block of 32).
+        let rc = unsafe { (s.kda_fbgb)(self.raw(), wf.ptr(), wg.ptr(), xf.fp(), xg.fp(), yf.fp(), yg.fp(), n_in as i64, n_out as i64, ncols as i64) };
+        self.ok(rc, "kda_fbgb (silo)")
+    }
+    /// NS_KDA_MULTI (default on; 0 off): a KDA layer's six input products in one launch (kda.cpp)
+    pub fn kda_multi(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NS_KDA_MULTI").map_or(true, |v| v != "0"))
+    }
+    /// whether the silo's table launch takes these matrices (type, rows)
+    pub fn kda_inproj_ok(&self, mats: &[(u32, usize)], n_in: usize, ncols: usize) -> bool {
+        let (ty, rows): (Vec<i32>, Vec<i64>) = mats.iter().map(|(t, r)| (*t as i32, *r as i64)).unzip();
+        // SAFETY: a capability query over the two arrays.
+        self.s.is_some_and(|s| unsafe { (s.kda_inproj_supported)(ty.as_ptr(), rows.as_ptr(), ty.len() as i32, n_in as i64, ncols as i64) } != 0)
+    }
+    /// The matrices (type, stored blocks, output y [ncols, rows], rows) on x [ncols, n_in] (float32) and `q` (its q8_1
+    /// quantization, when a Q4_K one is among them) in one launch
+    pub fn kda_inproj(&self, mats: &[(u32, &DevBuf, &DevBuf, usize)], x: &DevBuf, q: Option<&DevBuf>, n_in: usize, ncols: usize) -> Result<()> {
+        let s = self.s.ok_or_else(|| Error("kda_inproj: no silo".into()))?;
+        need!(x, n_in * ncols, "kda_inproj x");
+        if let Some(q) = q {
+            if q.len < self.q8_1_bytes(n_in, ncols) {
+                return Err(Error("kda_inproj: the Q8_1 input is short".into()));
+            }
+        }
+        let mut table = Vec::with_capacity(mats.len());
+        for (ty, w, y, rows) in mats {
+            need!(y, rows * ncols, "kda_inproj y");
+            let bytes = match *ty {
+                21 => rows * (n_in / 256) * 110,
+                12 => rows * (n_in / 256) * 144,
+                _ => return Err(Error(format!("kda_inproj: type {ty}"))),
+            };
+            w.bounds(0, bytes)?;
+            table.push(ffi::SiloMat { ty: *ty as i32, w: w.ptr(), y: y.fp(), rows: *rows as i64 });
+        }
+        // SAFETY: sizes checked; the table is read during the call.
+        let rc = unsafe { (s.kda_inproj)(self.raw(), table.as_ptr(), table.len() as i32, x.fp(), q.map_or(std::ptr::null(), |q| q.ptr().cast_const()), n_in as i64, ncols as i64) };
+        self.ok(rc, "kda_inproj (silo)")
+    }
+    /// NS_GLM_MOE_FUSEQ=1: decode's expert gate | up with the SwiGLU's q8_1 quantization in one launch (kda.cpp)
+    pub fn moe_fuseq(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NS_GLM_MOE_FUSEQ").is_ok_and(|v| v == "1"))
+    }
     pub fn silo_f16(&self, ty: u32) -> bool {
         // SAFETY: a capability query.
         self.s.is_some_and(|s| unsafe { (s.dequant_f16_supported)(ty as i32) } != 0)
@@ -698,12 +764,36 @@ impl Ops {
         // SAFETY: arithmetic only.
         self.s.map_or(shared, |s| shared.max(unsafe { (s.moe_scratch_bytes)(entries as i64, n_ff as i64) }))
     }
+    /// whether the silo's fused gate | up + SwiGLU + q8_1 takes this gate | up type
+    pub fn moe_guq_ok(&self, gu: u32, n_embd: usize, n_ff: usize) -> bool {
+        // SAFETY: a capability query.
+        self.s.is_some_and(|s| unsafe { (s.moe_guq_supported)(gu as i32, n_embd as i64, n_ff as i64) } != 0)
+    }
+    /// The silo's fused phase 1 (kda.cpp) on `table` (moe_grouped's layout): gate | up of every entry, the clamped
+    /// SwiGLU as float32 and q8_1 into `scratch` where the shared phase 1 leaves them (the harness runs it directly)
+    pub fn moe_guq(&self, gu: u32, n_embd: usize, n_ff: usize, table: &DevBuf, groups: usize, entries: usize, xq: &DevBuf, scratch: &DevBuf, limit: f32) -> Result<()> {
+        let s = self.s.ok_or_else(|| Error("moe_guq: no silo".into()))?;
+        let ints = groups * 2 + (groups + 1) + 1 + 2 * entries;
+        if table.len < ints * 4 || scratch.len < self.moe_scratch_bytes(entries, n_ff) {
+            return Err(Error("moe_guq: the table or the scratch is short".into()));
+        }
+        let base = table.ptr().cast::<u8>();
+        // SAFETY: the table's layout is moe_grouped's, sizes checked.
+        let rc = unsafe {
+            let ptrs = base.cast::<u64>();
+            let i32s = base.add(groups * 8).cast::<i32>();
+            let (gs, ng) = (i32s, i32s.add(groups + 1));
+            let tok = ng.add(1 + entries);
+            (s.moe_guq)(self.raw(), gu as i32, n_embd as i64, n_ff as i64, ptrs, gs, ng, tok, groups as i64, entries as i64, xq.ptr(), scratch.ptr(), limit)
+        };
+        self.ok(rc, "moe_guq (silo)")
+    }
     /// A layer's experts in two launches. `table` holds, as u64: the groups' blob pointers [groups]; then as i32:
     /// grp_start [groups + 1], n_groups [1], ent_dst [entries], ent_tok [entries] (at the offsets returned by
     /// `moe_table`). `xq` the tokens' Q8_1, `out` [entries, n_embd] (unweighted rows).
     #[allow(clippy::too_many_arguments)]
     pub fn moe_grouped(&self, gu: u32, down: u32, n_embd: usize, n_ff: usize, table: &DevBuf, groups: usize, entries: usize, xq: &DevBuf, scratch: &DevBuf,
-                       out: &DevBuf, limit: f32, lanes: usize, phase: i32) -> Result<()> {
+                       out: &DevBuf, limit: f32, lanes: usize, phase: i32, decode: bool) -> Result<()> {
         let ints = groups * 2 + (groups + 1) + 1 + 2 * entries; // the u64 pointers as two i32 each, then the i32 tables
         if table.len < ints * 4 || scratch.len < self.moe_scratch_bytes(entries, n_ff) {
             return Err(Error("moe_grouped: the table or the scratch is short".into()));
@@ -727,7 +817,11 @@ impl Ops {
                 // then those rows)
                 Some(s) => {
                     let mut rc = 0;
-                    if phase != 2 {
+                    // decode (at most 8 entries a group): gate | up, the SwiGLU and its q8_1 in one launch (NS_GLM_MOE_FUSEQ)
+                    let fused = decode && self.moe_fuseq() && self.moe_guq_ok(gu, n_embd, n_ff);
+                    if phase != 2 && fused {
+                        rc = (s.moe_guq)(self.raw(), gu as i32, n_embd as i64, n_ff as i64, ptrs, gs, ng, tok, groups as i64, entries as i64, xq.ptr(), scratch.ptr(), limit);
+                    } else if phase != 2 {
                         rc = (self.k.moe_grouped)(self.raw(), gu as i32, STAND_IN_DOWN, n_embd as i64, n_ff as i64, ptrs, gs, ng, dst, tok, groups as i64,
                                                   entries as i64, xq.ptr(), scratch.ptr(), out.fp(), limit, lanes as i32, 1);
                     }

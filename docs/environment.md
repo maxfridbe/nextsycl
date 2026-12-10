@@ -120,7 +120,11 @@ GLM-5.3 (`llm/glm5next`, `kernels/llm/glm5next`; docs/glm5next.md).
 | `NS_DECODE_DIRECT` | 0 | Experiment: 1 = decode reads host-slot experts in place instead of making them resident | llm glm5next |
 | `NS_DECODE_LANES` | 4 | Experiment: lanes a row in decode's grouped MoE kernels (also a verify pass's) | llm glm5next |
 | `NS_DENSE_F16` | 1 | Experiment: 0 = only the experts take the fp16 XMX prompt path, not the dense matrices | llm glm5next |
-| `NS_DRAFTS` | 1 | Drafts a verify pass checks: 1, or 2 (the draft block chained on its own output) (--opt-drafts) | llm glm5next |
+| `NS_DRAFTS` | 1 | Drafts a verify pass checks at most: 1, 2 or 3 (the draft block chained on its own output) (--opt-drafts) | llm glm5next |
+| `NS_MTP_STOP` | 0.7,0.6 | `P,Q`: greedy drafts are kept while the draft block's top-1 probability is >= P and the running product of (0.25 + 0.75 p) >= Q; past that no further draft (none: a plain one-token pass); `0,0` keeps every draft. The committed tokens do not depend on it (--opt-mtp-stop) | llm glm5next |
+| `NS_MTP_GATE` | 0 | `G` (greedy): the draft block makes a draft only after a token the main model gave a top-1 probability >= G; otherwise it writes its cache rows alone (no experts, no head). The committed tokens do not depend on it (--opt-mtp-gate) | llm glm5next |
+| `NS_MTP_CACHE_ONLY` | 1 | 0: a draft-block pass without a head (prompt passes, NS_MTP_GATE's skipped drafts) still runs its FFN half (nothing reads it; its `mtp_out` tap for dumps) | llm glm5next |
+| `NS_MTP_VOCAB` | 65536 | the MTP draft head on ids below N (GLM's BPE ranks) + the 60 control tokens; a session with more than 10% of its committed tokens outside drafts with the whole head; 0: always the whole head. The verify head is whole: only drafts change (--opt-mtp-vocab) | llm glm5next |
 | `NS_ESIMD_MAX` | the GPU's limit (B70 256, B65 128) | Experiment: most tokens of an expert the ESIMD gate/up kernel takes; 0 = never | llm glm5next |
 | `NS_EXPERT_PROFILE` | none (cli service sets /cache/expert-profile-<model id>.txt, a new one first copied from the shared expert-profile.txt) | File of layer expert weight lines: which experts fill VRAM first at load; the server writes decode's requests to it at stop (--opt-expert-profile) | llm glm5next, serve (llm server, saves it) |
 | `NS_FREE_MISSES` | 0 | Debug: 1 = decode's expert misses read resident slots instead (WRONG output; the speed with no copies) | llm glm5next |
@@ -132,11 +136,16 @@ GLM-5.3 (`llm/glm5next`, `kernels/llm/glm5next`; docs/glm5next.md).
 | `NS_GLM_MMV_RPS` | 1 | rows a sub-group in the silo's IQ3_S decode product (1, 2 or 4; for measuring) | llm glm5next |
 | `NS_GLM_MMV_KU` | 2 | blocks decoded a step in the silo's IQ3_S decode product (1, 2 or 4; for measuring) | llm glm5next |
 | `NS_GLM_MOE_IQ3S` | (unset) | `old`: the silo's grouped experts read IQ3_S with the 16-lane kernels (ggml's vec_dot calls) instead of the 32-lane ones in mmv.cpp's layout; for comparing | llm glm5next |
+| `NS_GLM_MOE_RPG` | 4 | rows a work-group in the silo's IQ3_S expert down kernel (2, 4 or 8; for measuring, a row's sums do not depend on it) | llm glm5next |
 | `NS_GLM_MOE_KU` | 2 | blocks decoded a step in the silo's 32-lane IQ3_S expert kernels (1, 2 or 4; for measuring) | llm glm5next |
 | `NS_WRITE_GGUF_HEADER` | (unset) | 1: `cargo test -p nextsycl-gguf ns_gguf_header` rewrites kernels/ns/ns_gguf.h from crates/gguf formats (the GGUF block layouts and codebooks the kernels include) instead of only checking it | build (crates/gguf) |
 | `NS_FIXED_LAYERS` | 1 | 0: no layer kept whole in VRAM - by default a part's few layers whose experts are larger than the rest (the REAP-50 IQ3_M file's Q4_K-down layers 3-4) stay whole in VRAM of their own, so the expert slots fit the usual size | llm glm5next |
 | `NS_MTP_HID` | mean | normed: the MTP draft block reads the final hidden state after output_norm (llama.cpp's glm5-next fork and vLLM) instead of the 4 streams' mean before it (ds4's form) - an acceptance A/B | llm glm5next |
 | `NS_HC_FUSED` | 1 | Experiment: 0 = the hyper-connection pre-mix as separate steps, not the fused two-launch kernel | llm glm5next |
+| `NS_KDA_FB_FUSE` | 1 | 0: not (default: a KDA layer's ssm_f_b and ssm_g_b (IQ4_NL) at decode widths in one silo launch that also quantizes their inputs (kda.cpp; bit for bit the two quantize + mmvq pairs)) (--opt-kda-fb-fuse) | llm glm5next |
+| `NS_KDA_MULTI` | 1 | 0: not (default: a KDA layer's six input products (IQ3_S q, k, f_a, g_a, beta; Q4_K v) at decode widths in one silo launch from a table (kda.cpp; bit for bit the six launches)) (--opt-kda-multi) | llm glm5next |
+| `NS_MOE_SHARED_FIRST` | 1 | how a decode layer reads its router back. 1: the router's and the guess's logits in one buffer, copied in queue order to pinned host memory, the routing-free shared expert queued behind the copy, the host spinning only on the copy (the card computes while the host picks); 2: one buffer, one blocking read, the shared expert after the pick; 0: two blocking reads, the shared expert after the pick (the order before 2026-12-09). Exact in every mode (--opt-moe-shared-first) | llm glm5next |
+| `NS_GLM_MOE_FUSEQ` | 0 | 1: decode's routed-expert gate \| up with the clamped SwiGLU and its q8_1 quantization in one silo launch (kda.cpp; bit for bit the shared phase 1 = gate \| up launch + quantize launch; IQ3_S / Q4_K gate \| up) (--opt-glm-moe-fuseq) | llm glm5next |
 | `NS_KDA_COLS` | by GPU size (4 at 200+ compute units, else 8) | Experiment: columns a sub-group in the KDA scan kernel: 1, 2, 4 or 8 | kernels:llm glm5next |
 | `NS_KV` | q8 | The MLA latent cache's form: q8 (544 bytes a token and layer) or f16 (1,024) (--opt-kv) | llm glm5next; cli (passes it to the container) |
 | `NS_LEND` | 1 | 0 = the prompt arena does not hold experts while no chunk needs it (--opt-lend) | llm glm5next |
