@@ -153,17 +153,64 @@ fn ahead() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| env_usize("NS_ML4_AHEAD", AHEAD_DEFAULT).min(PF_SLOTS / 2))
 }
-/// Off by default: here the drive is the step's limit (~74 file experts a token), and a guess's misses take its bandwidth -
-/// hardac1 prose, 256 tokens, the same text: K 0 tg 1.44, K 4 1.35 (7,096 of 18,765 guessed reads unused), K 8 0.71
-/// (36,885 of 52,180; and past `used` the router goes back to the host). ling3 gained with K 8 because 90% of its
-/// experts were on the cards and the drive had room.
-const AHEAD_DEFAULT: usize = 0;
+/// 4 by default since 2026-12-10: the guesses go in the reader pool's second queue, at most NS_ML4_AHEAD_QD pieces in
+/// flight, the wanted reads always first; the next layer moves the guesses it wants to the front and drops the rest
+/// before they are read. hardac1 prose, 128 tokens, exact (the same text), with NS_ML4_PIECE_COPY: tg 1.47 at K 0, 1.63
+/// at K 2, 1.66-1.67 at K 4 (63% of the guessed reads used), 1.64 at K 6, 1.61 at K 8. The old way (read at once beside
+/// the layer's own reads, no depth limit): K 0 tg 1.44, K 4 1.35, K 8 0.71
+const AHEAD_DEFAULT: usize = 4;
+
+/// NS_ML4_AHEAD_CONF=W: a guessed expert is read ahead only when its guessed routing weight (over the layer's `used` picks)
+/// is at least W (default 0: every one of the best K); NS_ML4_AHEAD_MARGIN=M: and it leads the next guessed pick by at
+/// least M (default 0)
+fn ahead_gate() -> (f32, f32) {
+    static G: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *G.get_or_init(|| (env_f64("NS_ML4_AHEAD_CONF").unwrap_or(0.0) as f32, env_f64("NS_ML4_AHEAD_MARGIN").unwrap_or(0.0) as f32))
+}
+
+/// NS_ML4_AHEAD_AUTO=P: read-ahead switches itself off for AHEAD_PAUSE layer passes when, over a window of AHEAD_WINDOW
+/// guessed experts, fewer than P percent were used by their layer (default 75; 0: never)
+fn ahead_auto() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_usize("NS_ML4_AHEAD_AUTO", 0))
+}
+/// NS_ML4_AHEAD_SRC=sh: the guess made from this layer's residual plus its shared expert's output (read back after the
+/// shared expert ran, a second round trip) instead of the residual alone (default `res`)
+fn ahead_src_sh() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_ML4_AHEAD_SRC").is_ok_and(|v| v == "sh"))
+}
+/// NS_ML4_PIECE_COPY (default 1): a file-read expert's pieces are copied into VRAM each as it lands, not the whole expert
+/// after its last piece (the copy then runs beside the drive, and the products wait only for the last piece's copy);
+/// hardac1 prose tg 1.36-1.37 -> 1.45-1.47, exact. 0: the whole expert at once
+fn piece_copy() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_ML4_PIECE_COPY").map_or(true, |v| v != "0"))
+}
+/// NS_ML4_AHEAD_DEFER=1: a layer's guesses for the next one wait until its own reads are in; by default (0) they are
+/// queued at once - the guessed queue's depth (NS_ML4_AHEAD_QD) already keeps them from crowding the wanted reads, and
+/// starting early wins (hardac1 prose: K 2 tg 1.60 deferred, 1.63 at once; K 4 1.66 / 1.67)
+fn ahead_defer() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_ML4_AHEAD_DEFER").is_ok_and(|v| v == "1"))
+}
+/// NS_ML4_AHEAD_DRY=1 (measurement): the guesses are made (and logged with NS_ML4_AHEAD_LOG) but nothing is read
+fn ahead_dry() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NS_ML4_AHEAD_DRY").is_ok_and(|v| v == "1"))
+}
+/// VRAM a card keeps free under NS_ML4_EXTRA_GIB's extra places (the 1.5 GiB guard plus room for the driver)
+const EXTRA_FLOOR: usize = 7 * GIB / 4;
+const AHEAD_WINDOW: u64 = 128;
+const AHEAD_PAUSE: i64 = 71 * 16;
 
 /// Experts being read ahead on a card: (layer, expert) -> (slot, its reads); the free slots
 #[derive(Default)]
 struct PfState {
     free: Vec<usize>,
     map: HashMap<(usize, usize), (usize, Reads)>,
+    /// guesses dropped (cancelled) whose pieces may still be in flight: (slot, reads)
+    dead: Vec<(usize, Reads)>,
 }
 
 /// NS_ML4_PROFILE_PROMPTS=1: prompt passes count toward the expert profile too (by default only decode's requests do)
@@ -432,10 +479,20 @@ struct Counts {
     card_uses: [[AtomicU64; 3]; 2],
     rb_ns: AtomicU64,
     join_ns: AtomicU64,
+    /// NS_PROFILE=1: per layer, one-token passes' file bytes read, the nanoseconds from the first read's issue to the last one's end, and the passes that read
+    rd: Mutex<Vec<(u64, u64, u64)>>,
     /// experts read ahead, those of them their layer used, and the file experts one-token passes needed (the guess's target)
     ahead: AtomicU64,
     ahead_used: AtomicU64,
     ahead_wanted: AtomicU64,
+    /// one-token passes' layers by file misses: 0, 1-2, 3-4, 5-8, 9 and more
+    miss_hist: [AtomicU64; 5],
+    /// the auto-off's window: experts guessed and used since it opened, and the layer passes left of a pause
+    aw_guessed: AtomicU64,
+    aw_used: AtomicU64,
+    aw_pause: std::sync::atomic::AtomicI64,
+    /// passes paused by the auto-off, in all
+    aw_paused: AtomicU64,
     /// file-tier experts one-token passes left out (NS_ML4_COLD_SKIP)
     cold_skipped: AtomicU64,
     /// ... and prompt passes (NS_ML4_COLD_SKIP_PROMPT)
@@ -496,7 +553,34 @@ pub struct MistralLarge4<'g> {
     lay: Mutex<[Vec<[f64; NCAT]>; 2]>,
     cur_wide: std::sync::atomic::AtomicBool,
     pf_tokens: Mutex<(usize, f64)>,
+    /// NS_PROFILE=gpu: device timestamps around one-token passes' host waits - (card, layer, GK_*, ticket, ticket) pending
+    /// until the pass ends, the last layer's end stamp, seconds per layer by GK_*
+    gst: bool,
+    gpend: Mutex<Vec<GSpan>>,
+    last_e: Mutex<Option<(usize, i64)>>,
+    gtab: Mutex<Vec<[f64; GK_N]>>,
+    /// NS_ML4_AHEAD_LOG=FILE (measurement): each one-token layer's guesses (this layer's residual through the next
+    /// router: `res`) and the previous token's picks (`prev`) against its picks, one line each, appended after each pass
+    ahead_log: Option<std::path::PathBuf>,
+    glog: Mutex<HashMap<usize, Vec<Guess>>>,
+    prev_picks: Mutex<Vec<Vec<(usize, f32)>>>,
+    alog: Mutex<String>,
 }
+
+/// NS_PROFILE=gpu's spans of a one-token pass's MoE layer, on the card's own clock: the attention half (the last layer's
+/// end to the router's results), the read-back (GPU idle while the host reads the picks), the host's turn (GPU idle while
+/// it routes and issues the reads), the waits for file reads (GPU idle: its queue ran dry before the reads ended), the MoE
+/// half (router results to the layer's end, the idle spans included)
+/// A pending NS_PROFILE=gpu span: (card, layer, GK_*, ticket from, ticket to)
+type GSpan = (usize, usize, usize, i64, i64);
+/// A logged guess (NS_ML4_AHEAD_LOG): (expert, weight, in the file)
+type Guess = (usize, f32, bool);
+const GK_ATTN: usize = 0;
+const GK_RB: usize = 1;
+const GK_TURN: usize = 2;
+const GK_READ: usize = 3;
+const GK_LAYER: usize = 4;
+const GK_N: usize = 5;
 
 fn gib(n: usize) -> f64 {
     n as f64 / GIB as f64
@@ -941,7 +1025,7 @@ impl<'g> MistralLarge4<'g> {
                 slot: slot_max,
                 xfer,
                 xdeps: Mutex::new(Vec::new()),
-                pfs: Mutex::new(PfState { free: if ahead() > 0 { (0..PF_SLOTS).rev().collect() } else { Vec::new() }, map: HashMap::new() }),
+                pfs: Mutex::new(PfState { free: if ahead() > 0 { (0..PF_SLOTS).rev().collect() } else { Vec::new() }, map: HashMap::new(), dead: Vec::new() }),
                 flip: [DevBuf::f32(gpu, 8 * c)?, DevBuf::f32(gpu, 8 * c)?],
                 ff: DevBuf::from_f32(gpu, &ff_host)?,
                 _vram: dev,
@@ -1126,7 +1210,39 @@ impl<'g> MistralLarge4<'g> {
             lay: Mutex::new([vec![[0.0; NCAT]; nl], vec![[0.0; NCAT]; nl]]),
             cur_wide: false.into(),
             pf_tokens: Mutex::new((0, 0.0)),
+            gst: std::env::var("NS_PROFILE").is_ok_and(|v| v == "gpu"),
+            gpend: Mutex::new(Vec::new()),
+            last_e: Mutex::new(None),
+            gtab: Mutex::new(Vec::new()),
+            ahead_log: std::env::var_os("NS_ML4_AHEAD_LOG").map(std::path::PathBuf::from),
+            glog: Mutex::new(HashMap::new()),
+            prev_picks: Mutex::new(vec![Vec::new(); nl]),
+            alog: Mutex::new(String::new()),
         })
+    }
+
+    /// the auto-off's pause: true (and counted down) while read-ahead is paused
+    fn ahead_paused(&self) -> bool {
+        if ahead_auto() == 0 || self.counts.aw_pause.load(Relaxed) <= 0 {
+            return false;
+        }
+        self.counts.aw_pause.fetch_sub(1, Relaxed);
+        self.counts.aw_paused.fetch_add(1, Relaxed);
+        true
+    }
+
+    /// a layer's guesses into the auto-off's window; a full window under the bar pauses read-ahead
+    fn ahead_window(&self, used: u64, unused: u64) {
+        let c = &self.counts;
+        c.aw_used.fetch_add(used, Relaxed);
+        let g = c.aw_guessed.fetch_add(used + unused, Relaxed) + used + unused;
+        if g >= AHEAD_WINDOW {
+            let u = c.aw_used.swap(0, Relaxed);
+            c.aw_guessed.store(0, Relaxed);
+            if (u * 100) < g * ahead_auto() as u64 {
+                c.aw_pause.store(AHEAD_PAUSE, Relaxed);
+            }
+        }
     }
 
     pub fn gpu_info(&self) -> Vec<GpuInfo> {
@@ -1166,6 +1282,8 @@ impl<'g> MistralLarge4<'g> {
         if ahead() > 0 {
             v.push(format!("[read ahead (NS_ML4_AHEAD={}): {} experts guessed and read for the next layer; {} of the {} file experts one-token passes needed were among them]", ahead(),
                            c.ahead.load(Relaxed), c.ahead_used.load(Relaxed), c.ahead_wanted.load(Relaxed)));
+            v.push(format!("[read ahead gate: weight >= {}, lead >= {}; auto-off under {}% used (NS_ML4_AHEAD_AUTO): {} layer passes paused]", ahead_gate().0, ahead_gate().1, ahead_auto(),
+                           c.aw_paused.load(Relaxed)));
         }
         if cold_skip() > 0.0 {
             v.push(format!("[cold experts left out (NS_ML4_COLD_SKIP={}{}, APPROXIMATE): {}]", cold_skip(), if cold_renorm() { ", renormalized" } else { "" },
@@ -1175,12 +1293,47 @@ impl<'g> MistralLarge4<'g> {
             v.push(format!("[cold experts left out of prompt passes (NS_ML4_COLD_SKIP_PROMPT={}, <= {} tokens, APPROXIMATE): {}]", cold_skip_prompt(),
                            cold_skip_prompt_max(), c.cold_skipped_prompt.load(Relaxed)));
         }
+        let mh: Vec<u64> = c.miss_hist.iter().map(|x| x.load(Relaxed)).collect();
+        v.push(format!("[one-token layers by file misses: 0: {}, 1-2: {}, 3-4: {}, 5-8: {}, 9+: {}]", mh[0], mh[1], mh[2], mh[3], mh[4]));
         v.push(format!("[decode's file reads by the host's wait: {} under 1 ms, {} under 2 ms, {} longer]", c.read_wait[0].load(Relaxed), c.read_wait[1].load(Relaxed), c.read_wait[2].load(Relaxed)));
         let (a, b, d) = (c.vram.load(Relaxed), c.pinned.load(Relaxed), c.file.load(Relaxed));
         v.push(format!("[experts used: {a} from VRAM, {b} from pinned host memory, {d} read from the file ({:.1}% on the cards); {:.1} GiB read from the file in all; {} moved into VRAM by recency; \
                         the host waited {:.2} s for the routers' read-backs, {:.2} s for expert reads]",
                        100.0 * (a + b) as f64 / (a + b + d).max(1) as f64, self.reader.bytes.load(Relaxed) as f64 / GIB as f64, c.promoted.load(Relaxed), c.rb_ns.load(Relaxed) as f64 * 1e-9,
                        c.join_ns.load(Relaxed) as f64 * 1e-9));
+        {
+            let rd = self.counts.rd.lock().unwrap();
+            let (tb, tn, np): (u64, u64, u64) = rd.iter().fold((0, 0, 0), |a, r| (a.0 + r.0, a.1 + r.1, a.2 + r.2));
+            if np > 0 {
+                v.push(format!("[achieved file read bandwidth, one-token passes' own reads (first issue to last piece's end, layers with misses): {:.2} GB/s, {:.1} GiB in {:.2} s over {np} layer passes]",
+                               tb as f64 / tn.max(1) as f64, tb as f64 / GIB as f64, tn as f64 * 1e-9));
+                if self.pf || self.gst {
+                    let per: Vec<String> = rd.iter().enumerate().filter(|(_, r)| r.2 > 0).map(|(l, r)| format!("{l}:{:.1}", r.0 as f64 / r.1.max(1) as f64)).collect();
+                    v.push(format!("[achieved GB/s by layer: {}]", per.join(" ")));
+                }
+            }
+        }
+        if self.gst {
+            let tab = self.gtab.lock().unwrap();
+            let (n, secs) = *self.pf_tokens.lock().unwrap();
+            v.push(format!("[NS_PROFILE=gpu, {n} one-token passes, {secs:.2} s: seconds by MoE layer on the card's clock - attention half, read-back (GPU idle), host turn (GPU idle), \
+                            waits for file reads (GPU idle), MoE half (router results to layer end, idle included)]"));
+            v.push("layer,attn,readback idle,turn idle,read idle,moe".into());
+            let mut tot = [0.0; GK_N];
+            for (l, row) in tab.iter().enumerate() {
+                if row.iter().all(|x| *x == 0.0) {
+                    continue;
+                }
+                v.push(format!("{l},{:.4},{:.4},{:.4},{:.4},{:.4}", row[0], row[1], row[2], row[3], row[4]));
+                for k in 0..GK_N {
+                    tot[k] += row[k];
+                }
+            }
+            let tn = n.max(1) as f64;
+            v.push(format!("total,{:.3},{:.3},{:.3},{:.3},{:.3}", tot[0], tot[1], tot[2], tot[3], tot[4]));
+            v.push(format!("[a token on the GPU's clocks: attention {:.1} ms + MoE {:.1} ms, of which idle {:.1} ms (read-back {:.1}, host turn {:.1}, file reads {:.1}); wall {:.1} ms]",
+                           1e3 * tot[0] / tn, 1e3 * tot[4] / tn, 1e3 * (tot[1] + tot[2] + tot[3]) / tn, 1e3 * tot[1] / tn, 1e3 * tot[2] / tn, 1e3 * tot[3] / tn, 1e3 * secs / tn));
+        }
         if self.pf {
             let lay = self.lay.lock().unwrap();
             let (n, secs) = *self.pf_tokens.lock().unwrap();
@@ -1772,52 +1925,77 @@ impl<'g> MistralLarge4<'g> {
         // one token: the next layer's routing guessed beside this one's (its norm and router on this layer's residual, when the
         // next layer is on this card), the two read back at once
         let guess: Option<&Moe> = match self.layers.get(l + 1) {
-            Some(Layer { ffn: Ffn::Moe(nm), .. }) if t == 1 && ahead() > 0 && self.owner.get(l + 1) == Some(&self.owner[l]) => Some(&**nm),
+            Some(Layer { ffn: Ffn::Moe(nm), .. }) if t == 1 && ahead() > 0 && self.owner.get(l + 1) == Some(&self.owner[l]) && !self.ahead_paused() => Some(&**nm),
             _ => None,
         };
-        let logits = a.f32(t * ne + if guess.is_some() { ne } else { 0 })?;
+        // the guess made with this layer's router read-back (from the residual), or later (from residual + shared expert)
+        let gin: Option<&Moe> = guess.filter(|_| !ahead_src_sh());
+        let logits = a.f32(t * ne + if gin.is_some() { ne } else { 0 })?;
         let own = logits.view(0, t * ne * 4)?;
         self.matmul(cd, &m.router, x, t, &own)?;
-        if let Some(nm) = guess {
+        if let Some(nm) = gin {
             let gx = a.f32(c)?;
             self.rms(cd, res, &self.layers[l + 1].ffn_norm, &gx, 1, c)?;
             self.matmul(cd, &nm.router, &gx, 1, &logits.view(t * ne * 4, ne * 4)?)?;
         }
         tap(&format!("ffn_moe_logits-{l}"), &own)?;
+        // NS_PROFILE=gpu: the attention half ran from the last layer's end to here; the read-back's latency from here to `st_a`
+        let st_r = if t == 1 { self.gstamp(cd) } else { -1 };
+        if st_r >= 0 {
+            let mut le = self.last_e.lock().unwrap();
+            if let Some((ci, tk)) = le.take().filter(|p| p.0 == self.owner[l]) {
+                self.gpend.lock().unwrap().push((ci, l, GK_ATTN, tk, st_r));
+            }
+        }
         let tw0 = Instant::now();
         // each row's picks, and the next layer's guessed ones: routed on the card (the silo) or the logits read back
-        let rows = t + guess.is_some() as usize;
         // SAFETY: plain query.
+        // (the guessed row takes its best max(used, K) on the card too, so K above `used` keeps the routing on the card)
+        let kg = used.max(ahead());
         let on_card = self.k.silo.as_ref().filter(|f| {
-            silo_route_on() && g.expert_norm && g.expert_scale == 1.0 && (guess.is_none() || ahead() <= used) && unsafe { (f.route_supported)(ne as i64, used as i64) } != 0
+            silo_route_on() && g.expert_norm && g.expert_scale == 1.0 && unsafe { (f.route_supported)(ne as i64, used as i64) } != 0
+                && (gin.is_none() || unsafe { (f.route_supported)(ne as i64, kg as i64) } != 0)
         });
         let routes: Vec<Vec<(usize, f32)>> = match on_card {
             Some(sf) => {
-                let ids = a.bytes(rows * used * 4)?;
-                let ws = a.f32(rows * used)?;
-                // SAFETY: logits holds rows rows of ne floats; ids and ws rows * used entries.
-                ffi::check(unsafe { (sf.route)(raw, logits.fp().cast_const(), ids.ptr().cast::<i32>(), ws.fp(), rows as i64, ne as i64, used as i64) }, "route")?;
-                let mut ib = vec![0u8; rows * used * 4];
-                ids.read(0, &mut ib)?;
-                let wv = ws.to_f32()?;
-                (0..rows)
-                    .map(|r| (0..used).map(|k| {
-                        let i = r * used + k;
-                        (i32::from_le_bytes([ib[4 * i], ib[4 * i + 1], ib[4 * i + 2], ib[4 * i + 3]]).clamp(0, ne as i32 - 1) as usize, wv[i])
-                    }).collect())
-                    .collect()
+                // the picks and their weights side by side, the guessed row's after this layer's: one read-back
+                let n = t * used;
+                let ng = if gin.is_some() { kg } else { 0 };
+                let both = a.bytes((n + ng) * 8)?;
+                let (ids, ws) = (both.view(0, n * 4)?, both.view(n * 4, n * 4)?);
+                // SAFETY: logits holds t (+1) rows of ne floats; ids and ws t * used entries.
+                ffi::check(unsafe { (sf.route)(raw, logits.fp().cast_const(), ids.ptr().cast::<i32>(), ws.fp(), t as i64, ne as i64, used as i64) }, "route")?;
+                if ng > 0 {
+                    let (gi, gw) = (both.view(n * 8, ng * 4)?, both.view(n * 8 + ng * 4, ng * 4)?);
+                    // SAFETY: the guessed row is logits' row t; gi and gw ng entries.
+                    ffi::check(unsafe { (sf.route)(raw, logits.view(t * ne * 4, ne * 4)?.fp().cast_const(), gi.ptr().cast::<i32>(), gw.fp(), 1, ne as i64, ng as i64) }, "route")?;
+                }
+                let mut ib = vec![0u8; (n + ng) * 8];
+                both.read(0, &mut ib)?;
+                let word = |i: usize| [ib[4 * i], ib[4 * i + 1], ib[4 * i + 2], ib[4 * i + 3]];
+                let id = |i: usize| i32::from_le_bytes(word(i)).clamp(0, ne as i32 - 1) as usize;
+                let mut v: Vec<Vec<(usize, f32)>> = (0..t).map(|r| (0..used).map(|k| (id(r * used + k), f32::from_le_bytes(word(n + r * used + k)))).collect()).collect();
+                if ng > 0 {
+                    let g0 = 2 * n;
+                    v.push((0..ng).map(|k| (id(g0 + k), f32::from_le_bytes(word(g0 + ng + k)))).collect());
+                }
+                v
             }
             None => {
                 let lg_all = logits.to_f32()?;
                 let mut v: Vec<Vec<(usize, f32)>> = (0..t).map(|tok| route(&lg_all[tok * ne..(tok + 1) * ne], used, g.expert_norm, g.expert_scale)).collect();
-                if guess.is_some() {
-                    v.push(route(&lg_all[t * ne..], ahead(), g.expert_norm, g.expert_scale));
+                if gin.is_some() {
+                    v.push(route(&lg_all[t * ne..], used.max(ahead()), g.expert_norm, g.expert_scale));
                 }
                 v
             }
         };
         if t == 1 {
             self.counts.rb_ns.fetch_add(tw0.elapsed().as_nanos() as u64, Relaxed);
+        }
+        let st_a = if st_r >= 0 { self.gstamp(cd) } else { -1 };
+        if st_a >= 0 {
+            self.gpend.lock().unwrap().push((self.owner[l], l, GK_RB, st_r, st_a));
         }
         let mut per: Vec<Vec<(i32, f32, i32)>> = vec![Vec::new(); ne];
         for (tok, picks) in routes.iter().take(t).enumerate() {
@@ -1834,6 +2012,24 @@ impl<'g> MistralLarge4<'g> {
         let (mut hot, mut miss): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         let mut cache = cd.cache[li].lock().unwrap();
         let xprev: Vec<i64> = std::mem::take(&mut *cd.xdeps.lock().unwrap());
+        if t == 1 && self.ahead_log.is_some() {
+            // src layer rank expert weight in-the-file picked
+            let mut out = self.alog.lock().unwrap();
+            use std::fmt::Write;
+            if let Some(gs) = self.glog.lock().unwrap().remove(&l) {
+                for (r, (ex, w, file)) in gs.iter().enumerate() {
+                    let _ = writeln!(out, "res {l} {r} {ex} {w:.4} {} {}", *file as u8, !per[*ex].is_empty() as u8);
+                }
+            }
+            for (r, (ex, w)) in routes[0].iter().enumerate() {
+                let _ = writeln!(out, "cur {l} {r} {ex} {w:.4} {} 1", cache.of[*ex].is_none() as u8);
+            }
+            let mut pp = self.prev_picks.lock().unwrap();
+            for (r, (ex, w)) in pp[l].iter().enumerate() {
+                let _ = writeln!(out, "prev {l} {r} {ex} {w:.4} {} {}", cache.of[*ex].is_none() as u8, !per[*ex].is_empty() as u8);
+            }
+            pp[l] = routes[0].clone();
+        }
         for &ex in &need {
             match cache.of[ex] {
                 Some(si) => {
@@ -1879,6 +2075,9 @@ impl<'g> MistralLarge4<'g> {
             }
         }
         self.counts.file.fetch_add(miss.len() as u64, Relaxed);
+        if t == 1 {
+            self.counts.miss_hist[match miss.len() { 0 => 0, 1..=2 => 1, 3..=4 => 2, 5..=8 => 3, _ => 4 }].fetch_add(1, Relaxed);
+        }
         // experts of this layer read ahead during the one before: their reads are taken over; the rest go in waves
         let mut pre: Vec<(usize, usize, Reads)> = Vec::new();
         if ahead() > 0 {
@@ -1888,13 +2087,27 @@ impl<'g> MistralLarge4<'g> {
             }
             miss.retain(|&ex| match pfs.map.remove(&(l, ex)) {
                 Some((si, hs)) => {
+                    // wanted now: its pieces no worker took yet go before any guess
+                    store::promote(&hs);
                     pre.push((ex, si, hs));
                     false
                 }
                 None => true,
             });
+            // this layer's guesses it did not use: what is not read yet is dropped (their places come back below)
+            let gone: Vec<(usize, usize)> = pfs.map.keys().filter(|k| k.0 == l).copied().collect();
+            let left = gone.len() as u64;
+            for k in gone {
+                if let Some(v) = pfs.map.remove(&k) {
+                    v.1.iter().for_each(|h| h.cancel());
+                    pfs.dead.push(v);
+                }
+            }
             if t == 1 {
                 self.counts.ahead_used.fetch_add(pre.len() as u64, Relaxed);
+                if ahead_auto() > 0 {
+                    self.ahead_window(pre.len() as u64, left);
+                }
             }
         }
         if t == 1 {
@@ -1909,36 +2122,104 @@ impl<'g> MistralLarge4<'g> {
         let total = m.layout().2;
         let ring = cd.stage.device_view(0, cd.stage.len)?;
         let waves: Vec<&[usize]> = miss.chunks(WAVE).collect();
-        let issue = |k: usize| -> Reads {
-            let mut hs = Reads::new();
-            for (j, &ex) in waves[k].iter().enumerate() {
-                // SAFETY: the ring holds 2 * WAVE slots of `slot` >= an expert's bytes.
-                let dst = unsafe { ring.ptr().cast::<u8>().add(((k % 2) * WAVE + j) * slot) };
-                hs.extend(spawn_reads(&self.reader, m.src(ex), dst));
-            }
-            hs
+        // a wave's reads, an expert's pieces apiece
+        let issue = |k: usize| -> Vec<Option<Reads>> {
+            waves[k]
+                .iter()
+                .enumerate()
+                .map(|(j, &ex)| {
+                    // SAFETY: the ring holds 2 * WAVE slots of `slot` >= an expert's bytes.
+                    let dst = unsafe { ring.ptr().cast::<u8>().add(((k % 2) * WAVE + j) * slot) };
+                    Some(spawn_reads(&self.reader, m.src(ex), dst, false))
+                })
+                .collect()
         };
         let tr = Instant::now();
+        // this layer's own file reads (the waves), timed from the first issue to the last piece's end (achieved GB/s)
+        let rd_t0 = store::now_ns();
+        let rd_end = std::cell::Cell::new(0u64);
         let mut wait = 0.0;
-        let mut inflight: Option<Reads> = (!waves.is_empty()).then(|| issue(0));
-        // the next layer's guessed experts that are in the file: their reads start now, behind this layer's first wave
-        if let Some(nm) = guess {
-            let picks: Vec<(usize, f32)> = routes[t].iter().take(ahead()).copied().collect();
+        let mut inflight: Option<Vec<Option<Reads>>> = (!waves.is_empty()).then(|| issue(0));
+        // the next layer's guessed experts that are in the file: chosen now (the gate: weight, lead), read as guesses - in the
+        // pool's guessed queue, a few pieces deep - once this layer's own reads are in (NS_ML4_AHEAD_DEFER, default) or at once
+        let pending: std::cell::RefCell<Vec<usize>> = std::cell::RefCell::new(Vec::new());
+        let start_ahead = |r: &[(usize, f32)]| {
             let ncache = cd.cache[li + 1].lock().unwrap();
-            let mut pfs = cd.pfs.lock().unwrap();
-            for (ex, _) in picks {
-                if ncache.of[ex].is_some() || pfs.map.contains_key(&(l + 1, ex)) {
+            if self.ahead_log.is_some() {
+                self.glog.lock().unwrap().insert(l + 1, r.iter().map(|&(ex, w)| (ex, w, ncache.of[ex].is_none())).collect());
+            }
+            if ahead_dry() {
+                return;
+            }
+            let (conf, margin) = ahead_gate();
+            let pfs = cd.pfs.lock().unwrap();
+            let mut p = pending.borrow_mut();
+            for i in 0..ahead().min(r.len()) {
+                let ex = r[i].0;
+                if r[i].1 < conf || r[i].1 - r.get(i + 1).map_or(0.0, |x| x.1) < margin || ncache.of[ex].is_some() || pfs.map.contains_key(&(l + 1, ex)) || p.contains(&ex) {
                     continue;
                 }
+                p.push(ex);
+            }
+        };
+        let fire = || {
+            let p = std::mem::take(&mut *pending.borrow_mut());
+            let Some(nm) = guess else { return };
+            if p.is_empty() {
+                return;
+            }
+            let mut pfs = cd.pfs.lock().unwrap();
+            for ex in p {
                 let Some(si) = pfs.free.pop() else { break };
                 // SAFETY: slot si of the read-ahead region, past the ring's 2 * WAVE slots (the stage was sized for PF_SLOTS more).
                 let dst = unsafe { ring.ptr().cast::<u8>().add((2 * WAVE + si) * slot) };
-                pfs.map.insert((l + 1, ex), (si, spawn_reads(&self.reader, nm.src(ex), dst)));
+                pfs.map.insert((l + 1, ex), (si, spawn_reads(&self.reader, nm.src(ex), dst, true)));
                 self.counts.ahead.fetch_add(1, Relaxed);
             }
+        };
+        if gin.is_some() {
+            start_ahead(&routes[t]);
+            if !ahead_defer() || waves.is_empty() {
+                fire();
+            }
+        }
+        // NS_PROFILE=gpu: the host's turn (routing, the places, issuing the reads) left the GPU without work from `st_a` to here
+        if st_a >= 0 {
+            let st_b = self.gstamp(cd);
+            self.gpend.lock().unwrap().push((self.owner[l], l, GK_TURN, st_a, st_b));
         }
         // the shared expert and the experts already in VRAM run while the file is read and the pinned ones are copied
         let sh = self.dense(cd, &m.shared, x, t)?;
+        // NS_ML4_AHEAD_SRC=sh: the guess from the residual plus the shared expert's output, routed and read back now
+        if let (Some(nm), true) = (guess, ahead_src_sh()) {
+            let gsum = a.f32(c)?;
+            gsum.write_async(0, &vec![0u8; c * 4])?;
+            // SAFETY: gsum, res and sh hold c floats.
+            ffi::check(unsafe { (self.k.add)(raw, gsum.fp(), res.fp().cast_const(), c as i64) }, "add")?;
+            // SAFETY: as above.
+            ffi::check(unsafe { (self.k.add)(raw, gsum.fp(), sh.fp().cast_const(), c as i64) }, "add")?;
+            let gx = a.f32(c)?;
+            self.rms(cd, &gsum, &self.layers[l + 1].ffn_norm, &gx, 1, c)?;
+            let gl = a.f32(ne)?;
+            self.matmul(cd, &nm.router, &gx, 1, &gl)?;
+            let gr: Vec<(usize, f32)> = match on_card {
+                Some(sf) => {
+                    let ids = a.bytes(used * 4)?;
+                    let ws = a.f32(used)?;
+                    // SAFETY: gl holds ne floats; ids and ws `used` entries.
+                    ffi::check(unsafe { (sf.route)(raw, gl.fp().cast_const(), ids.ptr().cast::<i32>(), ws.fp(), 1, ne as i64, used as i64) }, "route")?;
+                    let mut ib = vec![0u8; used * 4];
+                    ids.read(0, &mut ib)?;
+                    let wv = ws.to_f32()?;
+                    (0..used).map(|k| (i32::from_le_bytes([ib[4 * k], ib[4 * k + 1], ib[4 * k + 2], ib[4 * k + 3]]).clamp(0, ne as i32 - 1) as usize, wv[k])).collect()
+                }
+                None => route(&gl.to_f32()?, used.max(ahead()), g.expert_norm, g.expert_scale),
+            };
+            start_ahead(&gr);
+            if !ahead_defer() || waves.is_empty() {
+                fire();
+            }
+        }
         enum Job {
             Pinned(usize, DevBuf),
             /// read ahead: the expert, its slot past the ring, its reads (taken when its copy is issued)
@@ -2016,7 +2297,42 @@ impl<'g> MistralLarge4<'g> {
         let mut copy_t: Vec<i64> = Vec::with_capacity(njobs);
         let mut joined = 0usize;
         let lane = copy_lane();
-        let issue_copy = |jobs: &mut Vec<Job>, j: usize, tickets: &[i64], copy_t: &mut Vec<i64>, joined: &mut usize, inflight: &mut Option<Reads>, wait: &mut f64| -> Result<()> {
+        // NS_ML4_PIECE_COPY: a read expert's pieces copied into VRAM each as it lands (the copy lane runs beside the drive),
+        // its products queued behind the last piece's copy; `own`: this layer's reads (the bandwidth figure)
+        let pc = piece_copy();
+        let copy_pieces = |hs: Reads, src: &DevBuf, tgt: &DevBuf, after: &[i64], ln: i32, wait: &mut f64, own: bool| -> Result<i64> {
+            let tw = Instant::now();
+            let done = hs.iter().all(|h| h.is_finished());
+            let st_c = if t == 1 && !done { self.gstamp(cd) } else { -1 };
+            let (mut tk, mut first, mut err) = (-1i64, true, None);
+            for h in hs {
+                let (at, len) = (h.1, h.2);
+                match h.wait() {
+                    Ok(end) => {
+                        if own {
+                            rd_end.set(rd_end.get().max(end));
+                        }
+                    }
+                    Err(x) => {
+                        err = err.or(Some(x));
+                        continue;
+                    }
+                }
+                tk = ffi::stream_copy(raw, &tgt.view(at, len)?, &src.view(at, len)?, len, if first { after } else { &[] }, ln)?;
+                first = false;
+            }
+            if st_c >= 0 {
+                let st_d = self.gstamp(cd);
+                self.gpend.lock().unwrap().push((self.owner[l], l, GK_READ, st_c, st_d));
+            }
+            if t < 8 && !done {
+                let w = tw.elapsed().as_secs_f64();
+                self.counts.read_wait[if w < 0.001 { 0 } else if w < 0.002 { 1 } else { 2 }].fetch_add(1, Relaxed);
+            }
+            *wait += tw.elapsed().as_secs_f64();
+            err.map_or(Ok(tk), Err)
+        };
+        let issue_copy = |jobs: &mut Vec<Job>, j: usize, tickets: &[i64], copy_t: &mut Vec<i64>, joined: &mut usize, inflight: &mut Option<Vec<Option<Reads>>>, wait: &mut f64| -> Result<()> {
             let mut after: Vec<i64> = Vec::new();
             if src_ready[j] >= 0 {
                 after.push(src_ready[j]);
@@ -2038,13 +2354,51 @@ impl<'g> MistralLarge4<'g> {
                 }
             };
             let ln = if lane == 2 { (j % 2) as i32 } else { lane };
+            if pc {
+                match &mut jobs[j] {
+                    Job::Ahead(_, si, hs) if hs.is_some() => {
+                        let src = ring.view((2 * WAVE + *si) * slot, total)?;
+                        copy_t.push(copy_pieces(hs.take().unwrap(), &src, &tgt, &after, ln, wait, false)?);
+                        return Ok(());
+                    }
+                    Job::Wave(_, k, jj) => {
+                        let (k, jj) = (*k, *jj);
+                        // the waves go in order: wave k is the one in flight
+                        let hs = inflight.as_mut().and_then(|w| w.get_mut(jj)).and_then(|h| h.take()).ok_or_else(|| e("a wave's reads out of order"))?;
+                        let src = ring.view(((k % 2) * WAVE + jj) * slot, total)?;
+                        copy_t.push(copy_pieces(hs, &src, &tgt, &after, ln, wait, true)?);
+                        if jj + 1 == waves[k].len() {
+                            *joined += 1;
+                            if *joined == waves.len() {
+                                *inflight = None;
+                                fire();
+                            } else {
+                                if *joined >= 2 {
+                                    let w0 = npin + (*joined - 2) * WAVE;
+                                    for tk in &copy_t[w0..w0 + waves[*joined - 2].len()] {
+                                        ffi::ticket_wait(raw, *tk)?;
+                                    }
+                                }
+                                *inflight = Some(issue(*joined));
+                            }
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
             let src: DevBuf = match &mut jobs[j] {
                 Job::Pinned(_, b) => b.view(0, total)?,
                 Job::Ahead(_, si, hs) => {
                     if let Some(hs) = hs.take() {
                         let tw = Instant::now();
                         let done = hs.iter().all(|h| h.is_finished());
+                        let st_c = if t == 1 && !done { self.gstamp(cd) } else { -1 };
                         join_all(hs)?;
+                        if st_c >= 0 {
+                            let st_d = self.gstamp(cd);
+                            self.gpend.lock().unwrap().push((self.owner[l], l, GK_READ, st_c, st_d));
+                        }
                         if t < 8 && !done {
                             self.counts.read_wait[if tw.elapsed().as_secs_f64() < 0.001 { 0 } else if tw.elapsed().as_secs_f64() < 0.002 { 1 } else { 2 }].fetch_add(1, Relaxed);
                         }
@@ -2056,7 +2410,13 @@ impl<'g> MistralLarge4<'g> {
                     let (k, jj) = (*k, *jj);
                     while *joined <= k {
                         let tw = Instant::now();
-                        join_all(inflight.take().unwrap())?;
+                        let hs: Reads = inflight.take().unwrap().into_iter().flatten().flatten().collect();
+                        let st_c = if t == 1 && !hs.iter().all(|h| h.is_finished()) { self.gstamp(cd) } else { -1 };
+                        rd_end.set(rd_end.get().max(join_all(hs)?));
+                        if st_c >= 0 {
+                            let st_d = self.gstamp(cd);
+                            self.gpend.lock().unwrap().push((self.owner[l], l, GK_READ, st_c, st_d));
+                        }
                         if t < 8 {
                             let n = waves[*joined].len().max(1) as u64;
                             let per_ex = tw.elapsed().as_secs_f64() / n as f64;
@@ -2064,6 +2424,10 @@ impl<'g> MistralLarge4<'g> {
                         }
                         *wait += tw.elapsed().as_secs_f64();
                         *joined += 1;
+                        if *joined == waves.len() {
+                            // the drive has nothing of this layer's left: the next layer's guesses go now
+                            fire();
+                        }
                         if *joined < waves.len() {
                             // the next wave lands in the half of the ring the wave two before used: its copies out of it must
                             // have run (they were all issued: the jobs go in order)
@@ -2121,18 +2485,29 @@ impl<'g> MistralLarge4<'g> {
             }
         }
         if let Some(hs) = inflight.take() {
-            join_all(hs)?;
+            join_all(hs.into_iter().flatten().flatten().collect())?;
         }
+        fire();
         if ahead() > 0 {
             // this layer's read-ahead slots come back (their copies run before the next read-back on this card's queue); guesses no layer
             // used go back once their reads are done (none is waited for)
             let mut pfs = cd.pfs.lock().unwrap();
             pfs.free.extend(used_slots);
-            let stale: Vec<(usize, usize)> = pfs.map.iter().filter(|(k, v)| k.0 <= l && v.1.iter().all(|h| h.is_finished())).map(|(k, _)| *k).collect();
+            let stale: Vec<(usize, usize)> = pfs.map.keys().filter(|k| k.0 <= l).copied().collect();
             for k in stale {
-                if let Some((si, hs)) = pfs.map.remove(&k) {
+                if let Some(v) = pfs.map.remove(&k) {
+                    v.1.iter().for_each(|h| h.cancel());
+                    pfs.dead.push(v);
+                }
+            }
+            // dropped guesses: their places come back once no piece is in flight (none is waited for)
+            let dead = std::mem::take(&mut pfs.dead);
+            for (si, hs) in dead {
+                if hs.iter().all(|h| h.is_finished()) {
                     let _ = join_all(hs);
                     pfs.free.push(si);
+                } else {
+                    pfs.dead.push((si, hs));
                 }
             }
         }
@@ -2185,6 +2560,16 @@ impl<'g> MistralLarge4<'g> {
         if t == 1 {
             self.counts.join_ns.fetch_add((wait * 1e9) as u64, Relaxed);
         }
+        if t == 1 && !waves.is_empty() && rd_end.get() > rd_t0 {
+            let mut rd = self.counts.rd.lock().unwrap();
+            if rd.len() <= l {
+                rd.resize(l + 1, (0, 0, 0));
+            }
+            let r = &mut rd[l];
+            r.0 += (miss.len() * m.src(miss[0]).mats.iter().map(|x| x.2).sum::<usize>()) as u64;
+            r.1 += rd_end.get() - rd_t0;
+            r.2 += 1;
+        }
         if self.pf {
             let w = self.cur_wide.load(Relaxed) as usize;
             let mut lay = self.lay.lock().unwrap();
@@ -2194,7 +2579,44 @@ impl<'g> MistralLarge4<'g> {
         tap(&format!("ffn_shexp-{l}"), &sh)?;
         // SAFETY: ys holds `used` planes of `plane` floats; sh, res and out `plane` floats.
         ffi::check(unsafe { (self.k.moe_sum)(raw, ys.fp().cast_const(), used as i64, sh.fp().cast_const(), res.fp().cast_const(), out.fp(), plane as i64) }, "moe_sum")?;
+        if st_a >= 0 {
+            let st_e = self.gstamp(cd);
+            self.gpend.lock().unwrap().push((self.owner[l], l, GK_LAYER, st_r, st_e));
+            *self.last_e.lock().unwrap() = Some((self.owner[l], st_e));
+        }
         Ok(())
+    }
+
+    /// NS_PROFILE=gpu: a device timestamp on the card's queue (its ticket; -1 when off)
+    fn gstamp(&self, cd: &Card) -> i64 {
+        if !self.gst {
+            return -1;
+        }
+        let Ok(api) = nextsycl_core::api() else { return -1 };
+        let mut tk = -1i64;
+        // SAFETY: an out-pointer to a local.
+        if unsafe { (api.stamp)(cd.gpu.raw(), &mut tk) } != 0 {
+            return -1;
+        }
+        tk
+    }
+
+    /// NS_PROFILE=gpu: the pass's timestamp pairs into the per-layer table (after the pass: every ticket has ended)
+    fn gresolve(&self) {
+        let pend = std::mem::take(&mut *self.gpend.lock().unwrap());
+        *self.last_e.lock().unwrap() = None;
+        let Ok(api) = nextsycl_core::api() else { return };
+        let mut tab = self.gtab.lock().unwrap();
+        for (ci, l, k, t0, t1) in pend {
+            let mut ns = 0f64;
+            // SAFETY: tickets of this card's queue, ended (the pass read its logits back); an out-pointer to a local.
+            if t0 >= 0 && t1 >= 0 && unsafe { (api.elapsed)(self.cards[ci].gpu.raw(), t0, t1, &mut ns) } == 0 {
+                if tab.len() <= l {
+                    tab.resize(l + 1, [0.0; GK_N]);
+                }
+                tab[l][k] += ns.max(0.0) * 1e-9;
+            }
+        }
     }
 
     /// The scratch and places a pass of `t` rows wants: prompt passes the big arena (the extra places dropped and their
@@ -2244,7 +2666,14 @@ impl<'g> MistralLarge4<'g> {
                 if ex.is_none() {
                     let per_layer: Vec<usize> = cd.layers.clone().map(|l| if let Ffn::Moe(m) = &self.layers[l].ffn { m.layout().2.next_multiple_of(256) } else { 0 }).collect();
                     let moe = per_layer.iter().filter(|b| **b > 0).count().max(1);
-                    let bytes = cd.arena_bytes.saturating_sub(DECODE_ARENA);
+                    // NS_ML4_EXTRA_GIB: more VRAM than the arena's for these places, as long as the card keeps EXTRA_FLOOR free
+                    // (the free memory read here still counts the arena's bytes the even split below takes back)
+                    let base_bytes = cd.arena_bytes.saturating_sub(DECODE_ARENA);
+                    let more = env_f64("NS_ML4_EXTRA_GIB").map_or(0, |g| {
+                        let free = cd.gpu.memory().ok().and_then(|m| m.1).unwrap_or(0) as usize;
+                        ((g * GIB as f64) as usize).min(free.saturating_sub(base_bytes + EXTRA_FLOOR))
+                    });
+                    let bytes = base_bytes + more;
                     let mut used = 0usize;
                     let mut base = Vec::with_capacity(per_layer.len());
                     let mut each = vec![0usize; per_layer.len()];
@@ -2252,6 +2681,22 @@ impl<'g> MistralLarge4<'g> {
                         if let Some(n) = (bytes / moe).checked_div(*b) {
                             each[li] = n;
                             used += n * *b;
+                        }
+                    }
+                    if more > 0 {
+                        // what the even split left over: a place more for the layers in turn while it lasts
+                        let mut li = 0;
+                        let mut miss = 0;
+                        while miss < per_layer.len() {
+                            let b = per_layer[li];
+                            if b > 0 && used + b <= bytes {
+                                each[li] += 1;
+                                used += b;
+                                miss = 0;
+                            } else {
+                                miss += 1;
+                            }
+                            li = (li + 1) % per_layer.len();
                         }
                     }
                     if used > 0 {
@@ -2298,6 +2743,19 @@ impl<'g> MistralLarge4<'g> {
         let (x, grave) = self.run_layers(s, x, t, p0, 0..self.layers.len(), &mut *tap)?;
         let all = self.head_rows(&x, t, n_out, &mut *tap)?;
         drop(grave);
+        if let (Some(path), 1) = (&self.ahead_log, t) {
+            let txt = std::mem::take(&mut *self.alog.lock().unwrap());
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = f.write_all(txt.as_bytes());
+            }
+        }
+        if self.gst && t == 1 {
+            self.gresolve();
+            let mut p = self.pf_tokens.lock().unwrap();
+            p.0 += 1;
+            p.1 += pass_t0.elapsed().as_secs_f64();
+        }
         if self.pf && t == 1 {
             let mut p = self.pf_tokens.lock().unwrap();
             p.0 += 1;
