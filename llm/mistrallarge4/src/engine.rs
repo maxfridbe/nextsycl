@@ -196,6 +196,8 @@ fn ahead_dry() -> bool {
     static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("NS_ML4_AHEAD_DRY").is_ok_and(|v| v == "1"))
 }
+/// VRAM a card keeps free under NS_ML4_EXTRA_GIB's extra places (the 1.5 GiB guard plus room for the driver)
+const EXTRA_FLOOR: usize = 7 * GIB / 4;
 const AHEAD_WINDOW: u64 = 128;
 const AHEAD_PAUSE: i64 = 71 * 16;
 
@@ -2652,7 +2654,12 @@ impl<'g> MistralLarge4<'g> {
                 if ex.is_none() {
                     let per_layer: Vec<usize> = cd.layers.clone().map(|l| if let Ffn::Moe(m) = &self.layers[l].ffn { m.layout().2.next_multiple_of(256) } else { 0 }).collect();
                     let moe = per_layer.iter().filter(|b| **b > 0).count().max(1);
-                    let bytes = cd.arena_bytes.saturating_sub(DECODE_ARENA);
+                    // NS_ML4_EXTRA_GIB: more VRAM than the arena's for these places, as long as the card keeps EXTRA_FLOOR free
+                    let more = env_f64("NS_ML4_EXTRA_GIB").map_or(0, |g| {
+                        let free = cd.gpu.memory().ok().and_then(|m| m.1).unwrap_or(0) as usize;
+                        ((g * GIB as f64) as usize).min(free.saturating_sub(EXTRA_FLOOR))
+                    });
+                    let bytes = cd.arena_bytes.saturating_sub(DECODE_ARENA) + more;
                     let mut used = 0usize;
                     let mut base = Vec::with_capacity(per_layer.len());
                     let mut each = vec![0usize; per_layer.len()];
@@ -2660,6 +2667,22 @@ impl<'g> MistralLarge4<'g> {
                         if let Some(n) = (bytes / moe).checked_div(*b) {
                             each[li] = n;
                             used += n * *b;
+                        }
+                    }
+                    if more > 0 {
+                        // what the even split left over: a place more for the layers in turn while it lasts
+                        let mut li = 0;
+                        let mut miss = 0;
+                        while miss < per_layer.len() {
+                            let b = per_layer[li];
+                            if b > 0 && used + b <= bytes {
+                                each[li] += 1;
+                                used += b;
+                                miss = 0;
+                            } else {
+                                miss += 1;
+                            }
+                            li = (li + 1) % per_layer.len();
                         }
                     }
                     if used > 0 {
