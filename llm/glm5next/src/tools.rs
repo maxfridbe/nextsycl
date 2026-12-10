@@ -203,6 +203,7 @@ fn bits_equal(a: &[f32], b: &[f32]) -> bool {
 
 /// The silo's launch fusions (kda.cpp) against the launches they replace, bit for bit, on the file's real matrices
 /// (a KDA layer's, an MoE layer's expert) at 1..8 columns; and their time hot (what a token's launches cost apart or fused)
+#[allow(clippy::type_complexity)]
 fn fusion_proofs(f: &Gguf, m: &Model, g: &std::sync::Arc<nextsycl_core::Gpu>, o: &crate::ops::Ops, rng: &mut Rng) -> Result<(), String> {
     use nextsycl_core::DevBuf;
     let e = |x: nextsycl_core::Error| x.0;
