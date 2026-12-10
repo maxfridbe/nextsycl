@@ -20,7 +20,7 @@ streams: true                   # the engram rows are read from the file as deco
 ctx: '1048576,32768'          # two sessions (--parallel 2): ONE of the full context (its K / V 22 GiB pinned host with the drafter's), one of 32K (in VRAM); never 2 x 1M (40 GiB pinned)
 tools: true
 tasks: true
-env: {NS_Q4_MTP: "1", NS_Q4_MTP_DRAFTS: "2", NS_Q4_VISION: '{vision}'}   # the MTP drafter (--opt-mtp): exact; 2 drafts a step (user's choice 2026-12-08; round 8 measured 3 + the stop 2-6% faster - awaiting the user), the chain cut by the drafter's confidence (NS_Q4_MTP_STOP, default 0,0.8,0: round 8, 2026-12-10 - B70 against round 7's 2 fixed drafts, with round 8's kernels: tg chat 111 -> 125, code 142 -> 161, 8K 109 -> 138, 32K 105 -> 132; 2 drafts were the user's choice 2026-12-08), B70 +30-34% tg at 8-32K and +11% at 200K for 5-14% of pp (docs/ports/qwen4-35b-a3b.md round 4)
+env: {NS_Q4_MTP: "1", NS_Q4_MTP_DRAFTS: "2", NS_Q4_VISION: '{vision}'}   # the MTP drafter (--opt-mtp): exact; 3 drafts a step (user's choice 2026-12-10, after round 8 measured 3 + the stop 2-6% faster than 2), the chain cut by the drafter's confidence (NS_Q4_MTP_STOP, default 0,0.8,0: round 8, 2026-12-10 - B70 against round 7's 2 fixed drafts, with round 8's kernels: tg chat 111 -> 125, code 142 -> 161, 8K 109 -> 138, 32K 105 -> 132; 2 drafts were the user's choice 2026-12-08), B70 +30-34% tg at 8-32K and +11% at 200K for 5-14% of pp (docs/ports/qwen4-35b-a3b.md round 4)
 silo:                   # its tuned kernels: kernels/llm/qwen4/silo (dist/silo/libnextsycl-qwen4.so)
   name: qwen4
   required: false       # its own kernels run it too (slower)
