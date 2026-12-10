@@ -424,6 +424,33 @@ fn the_page_has_no_start_or_stop() {
     assert!(unloads >= 1 && page.contains("\"system.unload\"]({ model, force_when_idle: true"), "the page's × is system.unload with force_when_idle");
 }
 
+/// The backplane's main page (wfe/home) shows the box: status, API, config. No model's functionality lives there - a
+/// model's own features (describe, generate, speak ...) belong on its sub page (/open/<id>/). User directive 2026-12-09.
+#[test]
+fn the_main_page_has_no_model_functionality() {
+    let src = root().join("wfe/home/src");
+    let mut dirs = vec![src];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "gen") {
+                    dirs.push(p);
+                }
+                continue;
+            }
+            if !p.extension().is_some_and(|x| x == "ts" || x == "tsx") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            for kind in ["llm", "image", "audio", "video", "model3d", "chat"] {
+                let call = format!("[\"{kind}.");
+                assert!(!text.contains(&call), "{}: the main page calls a model method ({call}...): put it on the model's sub page", p.display());
+            }
+        }
+    }
+}
+
 /// Rule 8: the two places a holder is chosen for room look at its pin and hold first
 #[test]
 fn room_passes_over_pins_and_holds() {

@@ -62,7 +62,7 @@ export const ui = {
   state: null as State | null,
   spec: null as Spec | null,
   error: null as string | null,
-  tab: (() => { try { return localStorage.getItem("ns-tab") ?? "status"; } catch { return "status"; } })() as Tab,
+  tab: (() => { try { const t = localStorage.getItem("ns-tab"); return t === "api" || t === "config" ? t : "status"; } catch { return "status"; } })() as Tab,
   config: null as Config | null,
   /** settings edited and not saved: name -> value ("" removes it) */
   edits: {} as Record<string, string>,
@@ -233,7 +233,7 @@ export async function maintenance(on: boolean): Promise<void> {
   void poll();
 }
 
-export type Tab = "status" | "api" | "config" | "describe";
+export type Tab = "status" | "api" | "config";
 
 export async function loadConfig(): Promise<void> {
   try {

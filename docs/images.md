@@ -157,8 +157,8 @@ The prompt that would draw a picture, written the way the target image model rea
 qwen-image, z-image, h3, hunyuanimage, moss-image, ming-image, tags), with a negative prompt for the models that read
 one and a canvas at the picture's aspect for the target. The describer is a chat model that reads pictures
 (`qwen3.8-27b-q4-describe`: Qwen3.8-27B and its vision tower, a short context); the front door's `image.describe` runs it
-as a job in the image queue (label, cancel), the home page's Describe tab calls it, and so does the image page's
-Describe panel (below). The contract, the measured speeds and
+as a job in the image queue (label, cancel), and the image page's
+Describe panel (below) calls it. The contract, the measured speeds and
 a round trip (describe, draw the prompt again, compare) are in [docs/api/image-describe.md](api/image-describe.md).
 
 ### The image page's Describe panel
