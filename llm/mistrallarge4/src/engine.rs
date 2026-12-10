@@ -257,23 +257,8 @@ struct Moe {
 }
 
 impl Moe {
-    /// NS_ML4_DIRECT_ZC's layout applies: every expert's matrices start at the same place in a 4 KiB page (strides of whole pages)
-    fn paged(&self) -> bool {
-        store::direct_zc() && [&self.gate, &self.up, &self.down].iter().all(|w| w.stride.is_multiple_of(4096))
-    }
-    /// where the gate matrix starts in a slot: 0, or (`paged`) its file offset's place in a page
-    fn off_gate(&self) -> usize {
-        if self.paged() { (self.gate.offset % 4096) as usize } else { 0 }
-    }
-    /// an expert's slot: [gate | up | down], each 256-aligned: (offset of up, offset of down, total bytes). `paged`: each
-    /// matrix at its file offset's place in a page, a matrix's last page and the next one's first apart, the total whole
-    /// pages - an O_DIRECT read of the file's pages lands in place without touching another matrix
+    /// an expert's slot: [gate | up | down], each 256-aligned: (offset of up, offset of down, total bytes)
     fn layout(&self) -> (usize, usize, usize) {
-        if self.paged() {
-            let w = [&self.gate, &self.up, &self.down].map(|w| (w.offset, w.stride));
-            let (_, u0, d0, total) = paged_layout(w);
-            return (u0, d0, total);
-        }
         let off_up = self.gate.slot_bytes();
         let off_down = off_up + self.up.slot_bytes();
         (off_up, off_down, off_down + self.down.slot_bytes())
@@ -281,19 +266,8 @@ impl Moe {
     fn src(&self, ex: usize) -> Src {
         let (u, d, _) = self.layout();
         let m = |w: &Experts, at: usize| (w.shard, w.offset + (ex * w.stride) as u64, w.stride, at);
-        Src { mats: [m(&self.gate, self.off_gate()), m(&self.up, u), m(&self.down, d)], cached: self.warm[ex], pad: self.paged() }
+        Src { mats: [m(&self.gate, 0), m(&self.up, u), m(&self.down, d)], cached: self.warm[ex] }
     }
-}
-
-/// NS_ML4_DIRECT_ZC's slot layout of three matrices (file offset, bytes): each at its file offset's place in a 4 KiB page,
-/// a page boundary between one's last page and the next one's first; (gate, up, down, total) - the total whole pages
-fn paged_layout(w: [(u64, usize); 3]) -> (usize, usize, usize, usize) {
-    let pg = |x: usize| x.next_multiple_of(4096);
-    let r = |i: usize| (w[i].0 % 4096) as usize;
-    let g0 = r(0);
-    let u0 = pg(g0 + w[0].1) + r(1);
-    let d0 = pg(u0 + w[1].1) + r(2);
-    (g0, u0, d0, pg(d0 + w[2].1))
 }
 
 enum Ffn {
@@ -1077,13 +1051,13 @@ impl<'g> MistralLarge4<'g> {
                                 if r.vram {
                                     tmp.resize(tot, 0);
                                     for &(shard, off, len, at) in &src.mats {
-                                        reader.read(shard, off, tmp[at..].as_mut_ptr(), len, false, src.pad).map_err(e)?;
+                                        reader.read(shard, off, tmp[at..].as_mut_ptr(), len, false).map_err(e)?;
                                     }
                                     r.buf.write(0, &tmp)
                                 } else {
                                     for &(shard, off, len, at) in &src.mats {
                                         // SAFETY: at + len is inside this expert's slot, which no one else writes.
-                                        reader.read(shard, off, unsafe { r.buf.ptr().cast::<u8>().add(at) }, len, false, src.pad).map_err(e)?;
+                                        reader.read(shard, off, unsafe { r.buf.ptr().cast::<u8>().add(at) }, len, false).map_err(e)?;
                                     }
                                     Ok(())
                                 }
@@ -1174,7 +1148,7 @@ impl<'g> MistralLarge4<'g> {
                             for _ in 0..2 {
                                 for &(sh, o, n, _) in &src.pieces(store::read_parts()) {
                                     tmp.resize(n, 0);
-                                    if let Err(x) = reader.read(sh, o, tmp.as_mut_ptr(), n, true, false) {
+                                    if let Err(x) = reader.read(sh, o, tmp.as_mut_ptr(), n, true) {
                                         errs.lock().unwrap().push(e(x));
                                         return;
                                     }
@@ -1333,10 +1307,6 @@ impl<'g> MistralLarge4<'g> {
                     v.push(format!("[achieved GB/s by layer: {}]", per.join(" ")));
                 }
             }
-        }
-        if store::direct_zc() {
-            v.push(format!("[NS_ML4_DIRECT_ZC: {} reads landed straight in their slots{}]", store::ZC_READS.load(Relaxed),
-                           if store::ZC_OK.load(Relaxed) { "" } else { " (then turned off: O_DIRECT could not target the memory)" }));
         }
         if self.gst {
             let tab = self.gtab.lock().unwrap();
@@ -1889,8 +1859,6 @@ impl<'g> MistralLarge4<'g> {
         let c = self.g.n_embd as usize;
         let fe = m.gate.rows;
         let (off_up, off_down, _) = m.layout();
-        // SAFETY: the gate matrix's place inside the slot (0, or its page offset under NS_ML4_DIRECT_ZC).
-        let gbase = unsafe { base.add(m.off_gate()) };
         let a = cd.ar();
         let raw = cd.gpu.raw();
         let n = list.len();
@@ -1912,7 +1880,7 @@ impl<'g> MistralLarge4<'g> {
             // SAFETY: x holds t rows of c floats, the indices are tokens < t; xe holds n * c floats.
             ffi::check(unsafe { (self.k.gather)(raw, x.fp(), ib.ptr().cast::<i32>().cast_const(), xe.fp(), n as i64, c as i64) }, "gather")?;
             let (mut xq, mut xs) = (None, None);
-            self.dec_product(cd, m.gate.ty, gbase, &xe, &mut xq, &mut xs, c, fe, n, &gt)?;
+            self.dec_product(cd, m.gate.ty, base, &xe, &mut xq, &mut xs, c, fe, n, &gt)?;
             // SAFETY: base + off_up is inside the slot (total bytes).
             self.dec_product(cd, m.up.ty, unsafe { base.add(off_up) }, &xe, &mut xq, &mut xs, c, fe, n, &up)?;
             self.swiglu(cd, &gt, &up, n * fe)?;
@@ -1923,7 +1891,7 @@ impl<'g> MistralLarge4<'g> {
             let xe = a.bytes(n * c * 2)?;
             // SAFETY: x holds t rows of c floats and the indices are tokens < t; xe holds n * c halves.
             ffi::check(unsafe { (self.k.gather_f16)(raw, x.fp(), ib.ptr().cast::<i32>().cast_const(), xe.ptr().cast::<u16>(), n as i64, c as i64) }, "gather_f16")?;
-            self.half_product(cd, &m.gate, gbase, &xe, n, &gt)?;
+            self.half_product(cd, &m.gate, base, &xe, n, &gt)?;
             // SAFETY: inside the slot.
             self.half_product(cd, &m.up, unsafe { base.add(off_up) }, &xe, n, &up)?;
             self.swiglu(cd, &gt, &up, n * fe)?;
@@ -2038,6 +2006,9 @@ impl<'g> MistralLarge4<'g> {
                 for (r, (ex, w, file)) in gs.iter().enumerate() {
                     let _ = writeln!(out, "res {l} {r} {ex} {w:.4} {} {}", *file as u8, !per[*ex].is_empty() as u8);
                 }
+            }
+            for (r, (ex, w)) in routes[0].iter().enumerate() {
+                let _ = writeln!(out, "cur {l} {r} {ex} {w:.4} {} 1", cache.of[*ex].is_none() as u8);
             }
             let mut pp = self.prev_picks.lock().unwrap();
             for (r, (ex, w)) in pp[l].iter().enumerate() {
@@ -3121,33 +3092,6 @@ mod tests {
     }
 
     /// The routing as llama.cpp's graph has it for softmax gating: the probabilities pick and weigh, renormalized
-    #[test]
-    fn the_paged_layout_keeps_each_matrix_s_pages_apart() {
-        // matrices at their file offset's place in a page; the page-rounded extents of the three never overlap, and every
-        // piece of a padded read starts on a page except a matrix's first
-        let w = [(14_234_656u64 + 2304, 7_372_800usize), (20_544 + 3904, 7_372_800), (19_328 + 1408, 10_911_744)];
-        let (g, u, d, total) = super::paged_layout(w);
-        let at = [g, u, d];
-        let mut ends = Vec::new();
-        for (&(off, len), &a) in w.iter().zip(&at) {
-            let r = (off % 4096) as usize;
-            assert_eq!(a % 4096, r);
-            ends.push((a - r, (a + len).next_multiple_of(4096)));
-        }
-        assert!(ends[0].1 <= ends[1].0 && ends[1].1 <= ends[2].0 && ends[2].1 <= total && total % 4096 == 0);
-        let src = crate::store::Src { mats: [(0, w[0].0, w[0].1, g), (1, w[1].0, w[1].1, u), (2, w[2].0, w[2].1, d)], cached: false, pad: true };
-        let pieces = src.pieces(4);
-        for (sh, off, len, slot_at) in &pieces {
-            let (moff, mlen, mat) = (w[*sh].0, w[*sh].1, at[*sh]);
-            assert!(*off >= moff && off + *len as u64 <= moff + mlen as u64);
-            assert_eq!(*slot_at - mat, (*off - moff) as usize);
-            assert!(*off == moff || off % 4096 == 0, "a cut off a page");
-        }
-        for (i, &(_, len)) in w.iter().enumerate() {
-            assert_eq!(pieces.iter().filter(|p| p.0 == i).map(|p| p.2).sum::<usize>(), len);
-        }
-    }
-
     #[test]
     fn routing_takes_the_most_probable_and_renormalizes() {
         let logits = [0.0f32, 2.0, 1.0, 2.0, -1.0];

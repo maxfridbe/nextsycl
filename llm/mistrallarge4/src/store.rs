@@ -80,18 +80,6 @@ pub struct Reader {
     force: Option<bool>,
 }
 
-/// Reads straight into the slots still allowed (cleared at the first failure), the first failure said, the reads done so
-pub static ZC_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-static ZC_OFF_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static ZC_READS: AtomicU64 = AtomicU64::new(0);
-
-/// NS_ML4_DIRECT_ZC=1: expert slots laid out so each matrix sits at its file offset's place in a 4 KiB page with a page
-/// of room around it, and O_DIRECT reads land straight in the pinned slot (no bounce buffer, no copy)
-pub fn direct_zc() -> bool {
-    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("NS_ML4_DIRECT_ZC").is_ok_and(|v| v == "1"))
-}
-
 /// O_DIRECT's value on Linux x86-64 / aarch64 (no libc crate in the workspace for one constant)
 const O_DIRECT: i32 = 0o40000;
 
@@ -112,49 +100,17 @@ impl Reader {
         Ok(Reader { files, bytes: AtomicU64::new(0), force })
     }
 
-    /// `len` bytes at file offset `off` of shard `shard` into `dst`. `pad`: the caller's memory around dst[..len] up
-    /// to the 4 KiB pages of the file range is room this read may overwrite (a slot laid out by `direct_zc`), so an
-    /// O_DIRECT read lands in place when dst sits at the file offset's place in a page
-    pub fn read(&self, shard: usize, off: u64, dst: *mut u8, len: usize, cached: bool, pad: bool) -> std::io::Result<()> {
+    /// `len` bytes at file offset `off` of shard `shard` into `dst`
+    pub fn read(&self, shard: usize, off: u64, dst: *mut u8, len: usize, cached: bool) -> std::io::Result<()> {
         self.bytes.fetch_add(len as u64, Relaxed);
+        // SAFETY: the caller owns dst[..len] and no one else touches it until this returns.
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, len) };
         let (b, d) = &self.files[shard];
-        let Some(d) = d.as_ref().filter(|_| self.force.unwrap_or(!cached)) else {
-            // SAFETY: the caller owns dst[..len] and no one else touches it until this returns.
-            return b.read_exact_at(unsafe { std::slice::from_raw_parts_mut(dst, len) }, off);
-        };
+        let Some(d) = d.as_ref().filter(|_| self.force.unwrap_or(!cached)) else { return b.read_exact_at(out, off) };
         let a0 = off & !4095;
         let end = off + len as u64;
         let a1 = end.div_ceil(4096) * 4096;
         let need = (end - a0) as usize;
-        let base = (dst as usize).wrapping_sub((off - a0) as usize);
-        if pad && base.is_multiple_of(4096) && ZC_OK.load(Relaxed) {
-            // SAFETY: the caller's room: [base, base + a1 - a0) is the slot's padded range for this piece (`pad`).
-            let buf = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, (a1 - a0) as usize) };
-            let mut got = 0usize;
-            while got < need {
-                match d.read_at(&mut buf[got..], a0 + got as u64) {
-                    Ok(0) => break,
-                    Ok(r) => got += r,
-                    Err(x) => {
-                        // memory O_DIRECT cannot target (EFAULT/EINVAL): the bounce buffer from now on
-                        if got == 0 && !ZC_OFF_SAID.swap(true, Relaxed) {
-                            eprintln!("[mistrallarge4: reads straight into the slots failed ({x}): the bounce buffer from now on]");
-                        }
-                        ZC_OK.store(false, Relaxed);
-                        break;
-                    }
-                }
-                if got < need && !got.is_multiple_of(4096) {
-                    break;
-                }
-            }
-            if got >= need {
-                ZC_READS.fetch_add(1, Relaxed);
-                return Ok(());
-            }
-        }
-        // SAFETY: the caller owns dst[..len] and no one else touches it until this returns.
-        let out = unsafe { std::slice::from_raw_parts_mut(dst, len) };
         let ok = BOUNCE.with(|bb| {
             let mut bb = bb.borrow_mut();
             bb.grow((a1 - a0) as usize);
@@ -188,8 +144,6 @@ pub struct Src {
     pub mats: [(usize, u64, usize, usize); 3],
     /// through the page cache (the warm tier's)
     pub cached: bool,
-    /// the slot has room around each matrix up to its file pages (`direct_zc`'s layout): reads may land in place
-    pub pad: bool,
 }
 
 impl Src {
@@ -197,11 +151,10 @@ impl Src {
     /// pieces, so what the warm tier cached is found again
     pub fn pieces(&self, parts: usize) -> Vec<(usize, u64, usize, usize)> {
         let mut v = Vec::new();
-        // in place (`pad`), the cuts fall on the file's pages so no two pieces write one page
-        let al = if self.pad { piece_align().max(4096) } else { piece_align() };
+        let al = piece_align();
         for &(shard, off, len, at) in &self.mats {
             let n = parts.min(len.div_ceil(1 << 20)).max(1);
-            if al > 4096 || self.pad {
+            if al > 4096 {
                 // NS_ML4_PIECE_ALIGN: the cuts at multiples of `al` in the file (the first piece starts at the matrix, the last ends at it)
                 let end = off + len as u64;
                 let mut from = off;
@@ -388,7 +341,7 @@ pub fn spawn_reads(r: &Arc<Reader>, src: Src, dst: *mut u8, spec: bool) -> Reads
     let mut hs = Reads::new();
     let pool = read_pool();
     let mut q = pool.q.lock().unwrap();
-    let (cached, pad) = (src.cached, src.pad);
+    let cached = src.cached;
     for (sh, o, l, at) in src.pieces(parts) {
         let r = r.clone();
         // SAFETY: at + l is inside the slot dst points to (the slot sizes are computed from these).
@@ -397,7 +350,7 @@ pub fn spawn_reads(r: &Arc<Reader>, src: Src, dst: *mut u8, spec: bool) -> Reads
         let st2 = st.clone();
         let job: Job = Box::new(move || {
             let p = p;
-            let res = if st2.cancel.load(Relaxed) { Err(std::io::Error::other("cancelled")) } else { r.read(sh, o, p.0, l, cached, pad) };
+            let res = if st2.cancel.load(Relaxed) { Err(std::io::Error::other("cancelled")) } else { r.read(sh, o, p.0, l, cached) };
             if let Err(x) = res {
                 *st2.err.lock().unwrap() = Some(x.to_string());
             }
