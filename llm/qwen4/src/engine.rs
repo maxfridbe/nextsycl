@@ -365,6 +365,8 @@ pub struct Session {
     mtp: Option<MtpState>,
     /// committed tokens counted against the drafter's part of the vocabulary: (all, outside it)
     seen: [u64; 2],
+    /// the drafter's probabilities of the last step's guesses (all made, kept or not: NS_Q4_DRAFT_DEBUG)
+    dprobs: Vec<f32>,
     /// the DFlash2 drafter's ring (NS_Q4_DFLASH)
     df: Option<DfState>,
     /// the pictures' spans of cells (ascending): the rotary positions of every cell follow from them (empty: text only,
@@ -576,8 +578,9 @@ type GraphKey = (u64, usize, u8);
 const G_DECODE: u8 = 0;
 const G_DRAFT: u8 = 1;
 const G_VERIFY: u8 = 16;
-/// drafts a step at most (NS_Q4_MTP_DRAFTS): a verify pass is at most MTP_MAX + 1 rows (the few-row kernels take <= 8)
-const MTP_MAX: usize = 3;
+/// drafts a step at most (NS_Q4_MTP_DRAFTS): a verify pass is at most MTP_MAX + 1 rows (the few-row kernels take <= 8;
+/// more than 3 drafts never paid - 4..7 are for timing 5-8-row passes)
+const MTP_MAX: usize = 7;
 /// the rows a recorded pass's fixed buffers hold (the longest verify pass)
 /// (a DFlash2 verify pass: the pending token and 7 guesses, the few-row kernels' 8)
 const IO_ROWS: usize = DF_ROWS;
@@ -589,6 +592,43 @@ const IO_ROWS: usize = DF_ROWS;
 const MTP_VOCAB: usize = 65536;
 /// the CJK block's ids the part adds by default (NS_Q4_MTP_VOCAB_CJK)
 const MTP_VOCAB_CJK: usize = 0;
+
+/// The draft policy (draft_policy): P and Q for the guesses after the first, S for the first; keep_failing: the guess
+/// that fails P is still verified (NS_Q4_MTP_GATE's old meaning), only the chain stops
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MtpStop {
+    p: f32,
+    q: f32,
+    s: f32,
+    keep_failing: bool,
+}
+
+impl MtpStop {
+    /// NS_Q4_MTP_STOP="P,Q[,S]" (default MTP_STOP), else NS_Q4_MTP_GATE=G alone, else every guess kept
+    fn from_env() -> MtpStop {
+        let stop = env_str("NS_Q4_MTP_STOP");
+        match (stop, env_f64("NS_Q4_MTP_GATE")) {
+            (None, Some(g)) => MtpStop { p: g as f32, q: 0.0, s: 0.0, keep_failing: true },
+            (st, _) => MtpStop::parse(st.as_deref().unwrap_or(MTP_STOP)),
+        }
+    }
+    fn parse(v: &str) -> MtpStop {
+        let f: Vec<f32> = v.split(',').map(|x| x.trim().parse().unwrap_or(0.0)).collect();
+        MtpStop { p: f.first().copied().unwrap_or(0.0), q: f.get(1).copied().unwrap_or(0.0), s: f.get(2).copied().unwrap_or(0.0), keep_failing: false }
+    }
+}
+
+/// the split attention's query heads a sub-group by default (NS_Q4_SATTN_HEADS): 2 - four sub-groups a cell stride share
+/// the key head's 8 query heads. With all 8 in one sub-group its queries and sums are 128 floats a lane (spilled, most
+/// likely): B70 8K, a decode row's attention 1.78 -> 0.40 ms of a 13.6 ms pass, no-MTP tg 72.9 -> 82.3; the same sums
+/// (attn.cpp)
+const SATTN_HEADS: usize = 2;
+
+/// the draft policy's default (NS_Q4_MTP_STOP): a guess after the first is verified while the running product of
+/// (0.25 + 0.75 p) stays at or above 0.8 (after a first guess of p 1: p >= 0.73; after two of the same p: >= 0.86 each);
+/// the first always. B70, 3 drafts, against 2 fixed (main's card): tg chat +12%, code +14%, 8K +27%, 32K +25% with this
+/// round's kernels (docs/ports/qwen4-35b-a3b.md round 8)
+const MTP_STOP: &str = "0,0.8,0";
 
 /// A verify pass's result: each row's logits, or (a greedy sampler) each row's token found on the card
 enum Rows {
@@ -668,9 +708,25 @@ pub struct Qwen4<'g> {
     /// NS_Q4_PROFILE=host: no syncs; each decode pass's host time to queue its work (before the logits' read) and its whole
     /// time - a launch-bound pass queues for about as long as it runs
     host_prof: Option<Mutex<(f64, f64, u64)>>,
+    /// NS_Q4_PROFILE=gpu (with NS_PROFILE=gpu, the queue's timestamps): each part of a pass between device stamps, no syncs
+    /// (passes eager, as with NS_Q4_PROFILE=1); the means a pass by (kind, rows) in the report - the GPU's own times
+    gprof: Option<Mutex<GProf>>,
+    /// (NS_Q4_PROFILE=gpu) the kind of the pass being queued (GK_*) and its rows
+    gctx: Mutex<(u8, usize)>,
+    /// NS_Q4_MOE_STATS=1: a few-row pass's routed experts counted by rows (pairs, distinct, layers) - a read-back a layer
+    moe_stats: Option<Mutex<MoeStats>>,
     /// the silo's split attention for passes of at most 8 rows: the cells of a part (NS_Q4_SATTN_PART, default 64; 0 = the
     /// plain kernel), when the silo has it
     split_part: usize,
+    /// the split attention's query heads a sub-group (NS_Q4_SATTN_HEADS: 8 = the key head's 8 in one sub-group; 4, 2, 1:
+    /// 2, 4, 8 sub-groups a cell stride, each a share of the heads - the same sums, fewer registers a lane)
+    sattn_heads: usize,
+    /// a few-row pass's routed experts over the union of its rows' experts (NS_Q4_MOE_UNION; the same sums; off: B70 tg
+    /// -9% - a repeated expert's second read hits the cache already)
+    moe_union: bool,
+    /// the fused decode experts' Q6_K down projection two rows a sub-group (NS_Q4_Q6_PAIR, default on; the same sums; B70
+    /// tg +0.7% no MTP at 8K, +1.6% on a chat with MTP)
+    q6_pair: bool,
     /// the silo's decode experts (the router's ids stay on the card: no read-back a layer; NS_Q4_SILO_EXPERTS=0 off)
     silo_experts: bool,
     /// the prompt passes' experts grouped by expert on XMX (the silo's; NS_Q4_GMOE=0: the per-expert expansion + half GEMM)
@@ -702,8 +758,8 @@ pub struct Qwen4<'g> {
     dflash: Option<Dflash>,
     /// (drafts made, accepted, verify passes)
     mtp_count: Mutex<(u64, u64, u64)>,
-    /// a chain goes on past a guess only when the drafter gave it at least this probability (NS_Q4_MTP_GATE; 0: always)
-    mtp_gate: f32,
+    /// which guesses a chain keeps and how far it goes (NS_Q4_MTP_STOP, NS_Q4_MTP_GATE: draft_policy)
+    mtp_stop: MtpStop,
     /// no drafts before this position (NS_Q4_MTP_FROM, default 0: from the first pool; 2048 = round 5's start)
     mtp_from: usize,
     /// drafts a step (NS_Q4_MTP_DRAFTS, 1 ..= MTP_MAX): draft i + 1 from draft i's own streams, one verify pass of all
@@ -737,6 +793,38 @@ pub struct Qwen4<'g> {
     next_session: AtomicU64,
     /// the last session's cells in VRAM / in pinned host memory (the report line)
     last_tiers: Mutex<(usize, usize)>,
+}
+
+/// NS_Q4_MOE_STATS: by a pass's rows, (row-expert pairs, distinct experts, layers)
+type MoeStats = HashMap<usize, (u64, u64, u64)>;
+
+/// A profiling mark: a host time (NS_Q4_PROFILE=1: the GPU synced) or a device stamp's ticket (gpu)
+#[derive(Clone, Copy)]
+enum Mark {
+    Host(std::time::Instant),
+    Gpu(i64),
+}
+
+/// NS_Q4_PROFILE=gpu: the stamps not read yet (kind, rows, part, start, end) and the sums by (kind, rows, part)
+#[derive(Default)]
+struct GProf {
+    pend: Vec<(u8, usize, usize, i64, i64)>,
+    acc: HashMap<(u8, usize, usize), (f64, u64)>,
+}
+/// the kinds of passes the gpu profile keeps apart: a main pass (decode, verify, prompt), an MTP draft (its drafter
+/// rows), the MTP block's rows inside a main pass
+const GK_PASS: u8 = 0;
+const GK_DRAFT: u8 = 1;
+const GK_MTP: u8 = 2;
+/// gpu profile parts past PARTS: the MTP block's rows (inside a main pass / a draft), the whole pass
+const GP_MTP: usize = PARTS.len();
+const GP_WHOLE: usize = PARTS.len() + 1;
+fn gpart_name(p: usize) -> &'static str {
+    match p {
+        GP_MTP => "mtp block",
+        GP_WHOLE => "whole",
+        _ => PARTS[p],
+    }
 }
 
 /// The parts of a pass the profile times
@@ -971,7 +1059,8 @@ impl<'g> Qwen4<'g> {
                 };
                 mix && [&l.hc_attn, &l.hc_ffn].iter().all(|h| mm_ok(&h.down_inject) && mm_ok(&h.up) && h.inject) && [&l.moe.sh_gate, &l.moe.sh_up, &l.moe.sh_down].iter().all(|m| mm_ok(m))
             });
-        let graphs = env_str("NS_Q4_GRAPHS").is_none_or(|v| v != "0") && silo_experts && mmvq_experts && split_part > 0 && k.silo.as_ref().is_some_and(|s| s.gdec.is_some());
+        // (NS_Q4_MOE_STATS reads the experts back a layer: no recorded passes)
+        let graphs = env_str("NS_Q4_GRAPHS").is_none_or(|v| v != "0") && env_str("NS_Q4_MOE_STATS").is_none() && silo_experts && mmvq_experts && split_part > 0 && k.silo.as_ref().is_some_and(|s| s.gdec.is_some());
         let mtp_graphs = graphs && (mtp.is_some() || dflash.is_some()) && env_str("NS_Q4_MTP_GRAPHS").is_none_or(|v| v != "0") && k.silo.as_ref().is_some_and(|s| s.argmax.is_some());
         let mtp_drafts = env_f64("NS_Q4_MTP_DRAFTS").map_or(1, |v| v as usize).clamp(1, MTP_MAX);
         let nl = env_f64("NS_Q4_MTP_VOCAB").map_or(MTP_VOCAB, |v| v as usize);
@@ -1054,7 +1143,13 @@ impl<'g> Qwen4<'g> {
             idx_round,
             profile: env_str("NS_Q4_PROFILE").filter(|v| v != "0" && v != "host").map(|_| Mutex::new([(0.0, 0); PARTS.len()])),
             host_prof: env_str("NS_Q4_PROFILE").filter(|v| v == "host").map(|_| Mutex::new((0.0, 0.0, 0))),
+            gprof: env_str("NS_Q4_PROFILE").filter(|v| v == "gpu").map(|_| Mutex::new(GProf::default())),
+            gctx: Mutex::new((GK_PASS, 1)),
+            moe_stats: env_str("NS_Q4_MOE_STATS").filter(|v| v != "0").map(|_| Mutex::new(HashMap::new())),
             split_part,
+            moe_union: env_str("NS_Q4_MOE_UNION").is_some_and(|v| v != "0"),
+            q6_pair: env_str("NS_Q4_Q6_PAIR").is_none_or(|v| v != "0"),
+            sattn_heads: env_f64("NS_Q4_SATTN_HEADS").map_or(SATTN_HEADS, |v| v as usize).clamp(1, 8).next_power_of_two().min(8),
             silo_experts,
             gmoe,
             silo_route: env_str("NS_Q4_SILO_ROUTE").is_none_or(|v| v != "0"),
@@ -1070,7 +1165,7 @@ impl<'g> Qwen4<'g> {
             dflash,
             mtp_count: Mutex::new((0, 0, 0)),
             mtp_from: env_f64("NS_Q4_MTP_FROM").map_or(0, |v| v as usize),
-            mtp_gate: env_f64("NS_Q4_MTP_GATE").unwrap_or(0.0) as f32,
+            mtp_stop: MtpStop::from_env(),
             mtp_drafts,
             mtp_vocab,
             vocab_fallback: env_f64("NS_Q4_MTP_VOCAB_FALLBACK").unwrap_or(0.1),
@@ -1092,6 +1187,13 @@ impl<'g> Qwen4<'g> {
     /// `f` timed as part `part` of the profile (a sync before and after) when profiling, else just run
     fn timed<T>(&self, part: usize, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let Some(p) = &self.profile else { return f() };
+        if self.gprof.is_some() {
+            let a = self.stamp()?;
+            let r = f()?;
+            let b = self.stamp()?;
+            self.gnote(part, a, b);
+            return Ok(r);
+        }
         self.gpu.sync()?;
         let t0 = std::time::Instant::now();
         let r = f()?;
@@ -1103,16 +1205,63 @@ impl<'g> Qwen4<'g> {
     }
 
     /// When profiling: the time since the last lap (a sync first) into part `part` (none past the parts: the start)
-    fn lap(&self, part: usize, t0: &mut Option<std::time::Instant>) -> Result<()> {
+    fn lap(&self, part: usize, t0: &mut Option<Mark>) -> Result<()> {
         let Some(p) = &self.profile else { return Ok(()) };
+        if self.gprof.is_some() {
+            let now = self.stamp()?;
+            if let (Some(Mark::Gpu(a)), true) = (*t0, part < PARTS.len()) {
+                self.gnote(part, a, now);
+            }
+            *t0 = Some(Mark::Gpu(now));
+            return Ok(());
+        }
         self.gpu.sync()?;
         let now = std::time::Instant::now();
-        if let (Some(s), true) = (*t0, part < PARTS.len()) {
+        if let (Some(Mark::Host(s)), true) = (*t0, part < PARTS.len()) {
             let mut p = p.lock().unwrap();
             p[part].0 += (now - s).as_secs_f64();
             p[part].1 += 1;
         }
-        *t0 = Some(now);
+        *t0 = Some(Mark::Host(now));
+        Ok(())
+    }
+
+    /// A device timestamp after the work queued so far (NS_Q4_PROFILE=gpu): its ticket
+    fn stamp(&self) -> Result<i64> {
+        let api = nextsycl_core::api()?;
+        let mut t = 0i64;
+        // SAFETY: t is a valid out pointer.
+        ffi::check(unsafe { (api.stamp)(self.raw(), &mut t) }, "stamp")?;
+        Ok(t)
+    }
+
+    /// Part `part` of the pass being queued ran between stamps a and b (NS_Q4_PROFILE=gpu)
+    fn gnote(&self, part: usize, a: i64, b: i64) {
+        if let Some(g) = &self.gprof {
+            let (k, t) = *self.gctx.lock().unwrap();
+            g.lock().unwrap().pend.push((k, t, part, a, b));
+        }
+    }
+
+    /// Sets the kind and rows of the pass being queued (NS_Q4_PROFILE=gpu); returns the one before
+    fn gset(&self, kind: u8, t: usize) -> (u8, usize) {
+        std::mem::replace(&mut *self.gctx.lock().unwrap(), (kind, t))
+    }
+
+    /// The stamps queued so far read (they are waited for) into the means (NS_Q4_PROFILE=gpu)
+    fn gread(&self) -> Result<()> {
+        let Some(g) = &self.gprof else { return Ok(()) };
+        let api = nextsycl_core::api()?;
+        let mut g = g.lock().unwrap();
+        let pend = std::mem::take(&mut g.pend);
+        for (k, t, part, a, b) in pend {
+            let mut ns = 0f64;
+            // SAFETY: two tickets of this GPU's queue; ns a valid out pointer.
+            ffi::check(unsafe { (api.elapsed)(self.raw(), a, b, &mut ns) }, "elapsed")?;
+            let x = g.acc.entry((k, t, part)).or_insert((0.0, 0));
+            x.0 += ns * 1e-9;
+            x.1 += 1;
+        }
         Ok(())
     }
 
@@ -1161,7 +1310,30 @@ impl<'g> Qwen4<'g> {
             let n1 = n.max(1) as f64;
             format!("[decode passes: {n}; host queueing {:.2} ms a pass, the pass {:.2} ms]", 1e3 * q / n1, 1e3 * w / n1)
         }))
-        .chain(self.profile.as_ref().map(|p| {
+        .chain(self.moe_stats.as_ref().map(|m| {
+            let m = m.lock().unwrap();
+            let mut v: Vec<String> = m.iter().map(|(t, (p, d, n))| format!("{t} rows: {p} pairs, {d} distinct experts ({:.1}% repeats) in {n} layers", 100.0 * (1.0 - *d as f64 / (*p).max(1) as f64))).collect();
+            v.sort();
+            format!("[routed experts of few-row passes: {}]", v.join("; "))
+        }))
+        .chain(self.gprof.as_ref().map(|g| {
+            let _ = self.gread();
+            let g = g.lock().unwrap();
+            let mut keys: Vec<(u8, usize)> = g.acc.keys().map(|k| (k.0, k.1)).collect();
+            keys.sort();
+            keys.dedup();
+            let mut lines = Vec::new();
+            for (k, t) in keys {
+                let passes = g.acc.get(&(k, t, GP_WHOLE)).map_or(0, |x| x.1).max(1) as f64;
+                let whole = g.acc.get(&(k, t, GP_WHOLE)).map_or(0.0, |x| x.0);
+                let parts: Vec<String> = (0..GP_WHOLE)
+                    .filter_map(|p| g.acc.get(&(k, t, p)).map(|x| format!("{} {:.3}", gpart_name(p), 1e3 * x.0 / passes)))
+                    .collect();
+                lines.push(format!("{} t={t}: {passes} passes, {:.3} ms a pass; ms a pass: {}", ["pass", "draft", "mtp rows"][k as usize], 1e3 * whole / passes, parts.join("; ")));
+            }
+            format!("[gpu profile (device stamps, no syncs):\n  {}]", lines.join("\n  "))
+        }))
+        .chain(self.profile.as_ref().filter(|_| self.gprof.is_none()).map(|p| {
             let p = p.lock().unwrap();
             let total: f64 = p.iter().take(SUB_PARTS).map(|x| x.0).sum();
             let parts: Vec<String> = PARTS.iter().zip(p.iter()).map(|(n, (s, c))| format!("{n} {:.3} s ({:.1}%, {c} calls)", s, 100.0 * s / total.max(1e-9))).collect();
@@ -1258,7 +1430,7 @@ impl<'g> Qwen4<'g> {
         };
         let df = self.dflash.as_ref().map(|d| d.state(&self.gpu)).transpose()?;
         self.gpu.sync()?;
-        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp, seen: [0, 0], df, spans: Vec::new() })
+        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp, seen: [0, 0], dprobs: Vec::new(), df, spans: Vec::new() })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -1929,7 +2101,8 @@ impl<'g> Qwen4<'g> {
                     let selp = sel.ptr().cast::<i32>().cast_const();
                     match (self.k.silo.as_ref(), self.split_part > 0 && gr <= 8) {
                         (Some(sf), true) => {
-                            let part = self.split_part as i64;
+                            // (the silo reads the heads a sub-group from bits 16.. of the part: attn.cpp part_heads)
+                            let part = (self.split_part | if self.sattn_heads < 8 { self.sattn_heads << 16 } else { 0 }) as i64;
                             let scratch = ar.bytes((sf.sattn_split_scratch)(gr as i64, hkv as i64, top as i64, part))?;
                             if let (Some(gp), Some(gd)) = (gp, gd) {
                                 ffi::check((gd.sattn_split_pos)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64,
@@ -2169,6 +2342,19 @@ impl<'g> Qwen4<'g> {
         let route = self.k.silo.as_ref().and_then(|x| x.route).filter(|_| ne % 32 == 0 && ne <= 256 && self.silo_route).unwrap_or(self.k.route);
         // SAFETY: logits t * E floats, ids / wts t * K.
         ffi::check(unsafe { route(raw, logits.fp(), ids.ptr().cast::<i32>(), tail.wts.fp(), t as i64, ne as i64, nu as i64) }, "route")?;
+        if let (Some(st), true) = (&self.moe_stats, t > 1) {
+            // (NS_Q4_MOE_STATS: the rows' experts read back - a sync - and counted: pairs, distinct experts)
+            let mut b = vec![0u8; t * nu * 4];
+            ids.read(0, &mut b)?;
+            let mut v: Vec<i32> = b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            v.sort_unstable();
+            v.dedup();
+            let mut st = st.lock().unwrap();
+            let x = st.entry(t).or_insert((0, 0, 0));
+            x.0 += (t * nu) as u64;
+            x.1 += v.len() as u64;
+            x.2 += 1;
+        }
         self.lap(5, &mut t0)?;
         let sf = self.k.silo.as_ref().ok_or_else(|| e("no silo"))?;
         let yg = ar.f32(ne_ * ff)?;
@@ -2176,17 +2362,38 @@ impl<'g> Qwen4<'g> {
         let aq = ar.bytes(self.q8_bytes(ff, ne_))?;
         let idp = ids.ptr().cast::<i32>().cast_const();
         let xcol = (n / 32) as i64;
-        // SAFETY: the experts' buffers hold n_expert strides; ids t * nu ids < n_expert (route's); hq t columns, yg / yu ne_ * ff floats, aq their blocks, ys ne_ * n.
-        unsafe {
-            if w.gate.ty == w.up.ty && w.gate.stride == w.up.stride && matches!(w.gate.ty, GType::Q4K | GType::Q5K) {
-                ffi::check((f.experts_pair)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.up.buf.ptr(), w.gate.stride as i64, idp, hq.ptr(), xcol, nu as i64, yg.fp(), yu.fp(), n as i64, ff as i64, ne_ as i64), "experts gate | up")?;
-            } else {
-                ffi::check((sf.experts)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.gate.stride as i64, idp, hq.ptr(), xcol, nu as i64, yg.fp(), n as i64, ff as i64, ne_ as i64), "experts gate")?;
-                ffi::check((sf.experts)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), w.up.stride as i64, idp, hq.ptr(), xcol, nu as i64, yu.fp(), n as i64, ff as i64, ne_ as i64), "experts up")?;
+        let dty = w.down.ty.code() as i32 | if self.q6_pair && w.down.ty == GType::Q6K { 0x100 } else { 0 };
+        let col = self.q8_bytes(ff, 1);
+        // (NS_Q4_MOE_UNION: a few-row pass's distinct experts read once for every row that picked them - the same sums)
+        if let Some(un) = sf.union.filter(|_| self.moe_union && t > 1 && ne_ <= 64) {
+            let uni = ar.bytes((1 + 64 * 10) * 4)?;
+            let up = uni.ptr().cast::<i32>();
+            let nul = std::ptr::null_mut::<f32>();
+            // SAFETY: as the per-slot calls below; uni 1 + 64 x 10 ints (ne_ <= 64 slots).
+            unsafe {
+                ffi::check((un.0)(raw, idp, ne_ as i64, up), "experts union index")?;
+                if w.gate.ty == w.up.ty && w.gate.stride == w.up.stride && matches!(w.gate.ty, GType::Q4K | GType::Q5K) {
+                    ffi::check((un.1)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.up.buf.ptr(), w.gate.stride as i64, up, hq.ptr(), xcol, nu as i64, yg.fp(), yu.fp(), n as i64, ff as i64, ne_ as i64), "experts union gate | up")?;
+                } else {
+                    ffi::check((un.1)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), std::ptr::null(), w.gate.stride as i64, up, hq.ptr(), xcol, nu as i64, yg.fp(), nul, n as i64, ff as i64, ne_ as i64), "experts union gate")?;
+                    ffi::check((un.1)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), std::ptr::null(), w.up.stride as i64, up, hq.ptr(), xcol, nu as i64, yu.fp(), nul, n as i64, ff as i64, ne_ as i64), "experts union up")?;
+                }
+                ffi::check((f.swiglu_q)(raw, yg.fp(), yu.fp(), aq.ptr(), (ne_ * ff) as i64), "swiglu_q")?;
+                ffi::check((un.1)(raw, dty, w.down.buf.ptr(), std::ptr::null(), w.down.stride as i64, up, aq.ptr(), (col / 36) as i64, 1, tail.ys.fp(), nul, ff as i64, n as i64, ne_ as i64), "experts union down")?;
             }
-            ffi::check((f.swiglu_q)(raw, yg.fp(), yu.fp(), aq.ptr(), (ne_ * ff) as i64), "swiglu_q")?;
-            let col = self.q8_bytes(ff, 1);
-            ffi::check((sf.experts)(raw, w.down.ty.code() as i32, w.down.buf.ptr(), w.down.stride as i64, idp, aq.ptr(), (col / 36) as i64, 1, tail.ys.fp(), ff as i64, n as i64, ne_ as i64), "experts down")?;
+        } else {
+            // SAFETY: the experts' buffers hold n_expert strides; ids t * nu ids < n_expert (route's); hq t columns, yg / yu ne_ * ff floats, aq their blocks, ys ne_ * n.
+            unsafe {
+                if w.gate.ty == w.up.ty && w.gate.stride == w.up.stride && matches!(w.gate.ty, GType::Q4K | GType::Q5K) {
+                    ffi::check((f.experts_pair)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.up.buf.ptr(), w.gate.stride as i64, idp, hq.ptr(), xcol, nu as i64, yg.fp(), yu.fp(), n as i64, ff as i64, ne_ as i64), "experts gate | up")?;
+                } else {
+                    ffi::check((sf.experts)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.gate.stride as i64, idp, hq.ptr(), xcol, nu as i64, yg.fp(), n as i64, ff as i64, ne_ as i64), "experts gate")?;
+                    ffi::check((sf.experts)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), w.up.stride as i64, idp, hq.ptr(), xcol, nu as i64, yu.fp(), n as i64, ff as i64, ne_ as i64), "experts up")?;
+                }
+                ffi::check((f.swiglu_q)(raw, yg.fp(), yu.fp(), aq.ptr(), (ne_ * ff) as i64), "swiglu_q")?;
+                // (NS_Q4_Q6_PAIR: the silo's Q6_K down rows two a sub-group, moe.cpp q6k_experts_t - the same sums)
+                ffi::check((sf.experts)(raw, dty, w.down.buf.ptr(), w.down.stride as i64, idp, aq.ptr(), (col / 36) as i64, 1, tail.ys.fp(), ff as i64, n as i64, ne_ as i64), "experts down")?;
+            }
         }
         self.lap(6, &mut t0)?;
         let sg = ar.f32(t * ffs)?;
@@ -2406,6 +2613,13 @@ impl<'g> Qwen4<'g> {
         let ar = self.ar();
         ar.reset();
         let prev = s.prev;
+        let gs = match self.gprof.is_some() {
+            true => {
+                self.gset(GK_PASS, t);
+                Some(self.stamp()?)
+            }
+            false => None,
+        };
         let emb_host = self.embed(tokens)?;
         let rp = self.rope_rows(s, p0, t)?;
         let r = ar.f32(t * hcn * n)?;
@@ -2458,8 +2672,13 @@ impl<'g> Qwen4<'g> {
         let logits = ar.f32(n_out * g.n_vocab)?;
         self.head_fwd(rows, n_out, logits.fp(), &mut *tap)?;
         tap("result_output", &logits)?;
+        if let Some(a) = gs {
+            let b = self.stamp()?;
+            self.gnote(GP_WHOLE, a, b);
+        }
         let queued = t_start.elapsed().as_secs_f64();
         let all = logits.to_f32()?;
+        self.gread()?;
         if let (Some(h), true) = (&self.host_prof, t == 1) {
             let mut h = h.lock().unwrap();
             h.0 += queued;
@@ -2609,6 +2828,15 @@ impl<'g> Qwen4<'g> {
         let raw = self.raw();
         let ar = self.ar();
         let mk = ar.mark();
+        let gs = match self.gprof.is_some() {
+            true => {
+                let a = self.stamp()?;
+                let outer = *self.gctx.lock().unwrap();
+                self.gset(if outer.0 == GK_DRAFT { GK_DRAFT } else { GK_MTP }, tm);
+                Some((a, outer))
+            }
+            false => None,
+        };
         let ebp = match emb {
             Some(p) => p,
             None => {
@@ -2686,6 +2914,14 @@ impl<'g> Qwen4<'g> {
                 }
             }
         };
+        if let Some((a, outer)) = gs {
+            let b = self.stamp()?;
+            self.gset(outer.0, outer.1);
+            self.gnote(GP_MTP, a, b);
+            if outer.0 == GK_DRAFT {
+                self.gnote(GP_WHOLE, a, b);
+            }
+        }
         ar.rewind(mk);
         Ok(res)
     }
@@ -2727,6 +2963,20 @@ impl<'g> Qwen4<'g> {
         }
     }
 
+    /// After draft i (0-based) with the drafter's probability p for its guess (`prod`: the running product of 0.25 + 0.75 p
+    /// over the chain, updated): whether the guess goes into the verify pass, and whether the chain goes on past it.
+    /// NS_Q4_MTP_STOP="P,Q[,S]": the first guess is kept when p >= S; a later one when p >= P and the product >= Q (else it
+    /// and the rest are dropped); the chain goes on past a kept guess only when it passes P / Q too. NS_Q4_MTP_GATE=G (the
+    /// old switch) is P = G with Q = S = 0, the guess failing it kept. Only the guesses change: the committed tokens are the
+    /// model's own either way
+    fn draft_policy(&self, i: usize, p: f32, prod: &mut f32) -> (bool, bool) {
+        *prod *= 0.25 + 0.75 * p;
+        let st = &self.mtp_stop;
+        let pass = p >= st.p && *prod >= st.q;
+        let keep = if i == 0 { p >= st.s } else { pass || st.keep_failing };
+        (keep, keep && pass)
+    }
+
     /// The drafter's guesses at the k tokens after `x` (the pending token at position s.pos): its row at s.pos, greedy,
     /// then (k > 1) each next row from the guess before and the drafter's own output streams (a chain, as llama.cpp's
     /// and vLLM's MTP drafts). The drafter's cache counts as filled to s.pos + 1 only: the verify pass refills the chain's
@@ -2737,6 +2987,9 @@ impl<'g> Qwen4<'g> {
         let p = s.pos;
         let mut out = Vec::with_capacity(k);
         let mut tok = x;
+        let mut prod = 1.0f32;
+        s.dprobs.clear();
+        let gwas = self.gset(GK_DRAFT, 1);
         for i in 0..k {
             let ar = self.ar();
             ar.reset();
@@ -2769,12 +3022,17 @@ impl<'g> Qwen4<'g> {
                 m.hchain.copy_within(0, &ho, 0, hb)?;
             }
             tok = self.draft_token(s, best);
-            out.push(tok);
-            if conf < self.mtp_gate {
-                // (a guess the drafter is unsure of: no chain on it)
+            let (keep, more) = self.draft_policy(i, conf, &mut prod);
+            s.dprobs.push(conf);
+            if keep {
+                out.push(tok);
+            }
+            if !keep || !more {
                 break;
             }
         }
+        self.gset(gwas.0, gwas.1);
+        self.gread()?;
         if let Some(m) = s.mtp.as_mut() {
             m.pos = p + 1;
         }
@@ -2859,6 +3117,8 @@ impl<'g> Qwen4<'g> {
         self.io_write_pos(io, p)?;
         let mut out = Vec::with_capacity(k);
         let mut tok = x;
+        let mut prod = 1.0f32;
+        s.dprobs.clear();
         for i in 0..k {
             let pools = graph_pools((p + i + 1) / g.kpool, g.idx_top / g.kpool);
             self.io_write(&io.emb, i * n * 4, &bytes(&self.embed(&[tok])?))?;
@@ -2894,8 +3154,13 @@ impl<'g> Qwen4<'g> {
             self.mprof(1, t0);
             t0 = std::time::Instant::now();
             tok = draft_id(self.mtp_vocab.as_deref().filter(|_| !whole), i32::from_le_bytes([b[0], b[1], b[2], b[3]]).max(0) as usize);
-            out.push(tok);
-            if f32::from_le_bytes([b[4], b[5], b[6], b[7]]) < self.mtp_gate {
+            let conf = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            let (keep, more) = self.draft_policy(i, conf, &mut prod);
+            s.dprobs.push(conf);
+            if keep {
+                out.push(tok);
+            }
+            if !keep || !more {
                 break;
             }
         }
@@ -2927,7 +3192,8 @@ impl<'g> Qwen4<'g> {
         let io = self.graph_io.as_ref().ok_or_else(|| e("no graph buffers"))?;
         let (n, hcn, v) = (g.n_embd, g.hc, g.n_vocab);
         let t = toks.len();
-        if !(2..=IO_ROWS).contains(&t) {
+        // (one row: a step whose first guess the draft policy dropped - the pending token alone, with the drafter's rows)
+        if !(1..=IO_ROWS).contains(&t) {
             return Err(e(format!("a verify pass of {t} rows")));
         }
         let t0 = std::time::Instant::now();
@@ -2937,7 +3203,9 @@ impl<'g> Qwen4<'g> {
         let heads = g.ple_heads() * g.ple_dim;
         let prev = s.prev;
         let mut pv = prev;
-        if pre {
+        if pre && t == 1 {
+            // (x's embedding and engram rows and the positions are on the card: the draft's)
+        } else if pre {
             // the last guess's embedding (the earlier rows' were the drafts' inputs), the guesses' engram rows (x's are there)
             io.emb.view((t - 1) * n * 4, n * 4)?.write_async(0, &bytes(&self.embed(&toks[t - 1..])?))?;
             let _ = self.table.rows(&toks[..1], &mut pv);
@@ -2950,7 +3218,7 @@ impl<'g> Qwen4<'g> {
             io.write_pos(p0)?;
         }
         // (after the pass the two tokens before the next are its last two, as the eager pass shifts them)
-        pv = [toks[t - 2] as i32, toks[t - 1] as i32];
+        pv = if t == 1 { [prev[1], toks[0] as i32] } else { [toks[t - 2] as i32, toks[t - 1] as i32] };
         let (gp, gp2) = (io.gpass(pools, 0), io.gpass(pools, 1));
         let mpos = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?.pos;
         if let Some(m) = s.mtp.as_mut() {
@@ -3224,7 +3492,7 @@ impl<'g> Qwen4<'g> {
                     out.push(y);
                 }
                 if env_str("NS_Q4_DRAFT_DEBUG").is_some() {
-                    eprintln!("[draft at {p0}: guesses {drafts:?}, the model's {out:?}]");
+                    eprintln!("[draft at {p0}: guesses {drafts:?} p {:?}, the model's {out:?}]", s.dprobs);
                 }
                 {
                     let mut c = self.mtp_count.lock().unwrap();

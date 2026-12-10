@@ -937,3 +937,160 @@ The playbook is in docs/ports/moe-decode-playbook-nextcuda.md. This is a read-on
 5. Log at load which fast path each layer takes (mmvq_experts falls back silently). Copy-first drafts for code and quoting.
 
 Unknown: expert overlap between consecutive rows; whether the graph cache is bounded; the ~1 ms host round trip between draft and verify.
+
+## Round 8: the pass by part, the decode attention's registers, the draft stop (2026-12-10)
+
+The model as named in the run tables: `qwen4_qwen4_35b-a3b_q4kxl_qwen4-35b-a3b` (engine qwen4, silo qwen4, card
+qwen4-35b-a3b-q4kxl). Build copy `~/src/nsbuild-q4` (targets and dists on the 4TB: `/var/mnt/4TBSSD/nsq4-target`,
+`nsq4-dist-base` = main 86c13272's, `nsq4-dist-e` = this round's final), work dir `/var/mnt/4TBSSD/nsq4-work` (`kl.sh` the llm
+library and the silo, `rs.sh` the binary, `batch.sh GPUS LIST` runs `llm generate` lines under the card's lock, `table.py`
+the A/B tables, `calib.py` / `sim.py` the draft calibration and its replay, prompts in `prompts/`). Every run: `nextsycl llm
+generate ... --ignore-eos`, greedy, `--gen-out` ids; chat = a 118-token travel question (200 generated), zh = the same in
+Chinese (104 tokens, 200), code = a Rust CSV-to-JSON program (119 tokens, 300), 8K = engineering notes from docs/ports
+(9,920 tokens, 128), 32K = the same longer (41,646 tokens, 128); pp = prompt tokens/s, tg = generated tokens/s.
+
+| change | file | switch | numerics |
+|---|---|---|---|
+| a pass timed by part with device stamps | engine `gnote` / `gread` / `stamp` | `NS_Q4_PROFILE=gpu` (with `NS_PROFILE=gpu`) | none (passes eager) |
+| the split decode attention: the key head's 8 query heads over 4 sub-groups (2 each) instead of one | silo `attn.cpp` (`attend_cells<HG>`, `split_parts`), engine | `NS_Q4_SATTN_HEADS` (default **2**; 8 = before) | **bit for bit**: each head's dot, butterfly and running softmax, and the merge, are the same statements on the same cells |
+| the experts' Q6_K down rows (512 inputs) two a sub-group | silo `moe.cpp` (`q6k_experts_t<PAIR>`) | `NS_Q4_Q6_PAIR` (default **1**) | **bit for bit**: the one-row kernel's lanes 16-31 had no block (they added 0 at the butterfly's first step) |
+| the draft stop | engine `draft_policy`, `MtpStop` | `NS_Q4_MTP_STOP=P,Q[,S]` (default **0,0.8,0**; replaces `NS_Q4_MTP_GATE`) | none (only which guesses are verified) |
+| a one-row verify pass (the first guess dropped: `S` > 0) | engine `verify_graphed` | with `NS_Q4_MTP_STOP`'s S | bit for bit |
+| up to 7 chained drafts (timing 5-8-row passes) | engine `MTP_MAX` | `NS_Q4_MTP_DRAFTS` 4..7 | not exact at 8 rows (below) |
+| the rows' experts counted | engine `ffn_fz` | `NS_Q4_MOE_STATS` | none (a read-back a layer; no graphs) |
+| a verify pass's experts over their union | silo `moe.cpp` (`union_index`, `experts_union_launch`, `q6k_union_t`), engine | `NS_Q4_MOE_UNION` (default 0: loses) | bit for bit |
+| the drafter's probabilities in the draft log | engine `step` | `NS_Q4_DRAFT_DEBUG` | none |
+| card | `qwen4-35b-a3b-q4kxl.yml` | `NS_Q4_MTP_DRAFTS` 2 -> **3** | none |
+
+### The pass by part (B70, the 8K prompt, eager passes, device stamps, ms a pass)
+
+Each part sits between two device timestamps (a one-item kernel each, read after the pass - no syncs). The passes run
+eager (no graphs), so "embed + engram" includes the host's engram gather the GPU waits for; the whole pass is within ~1 ms
+of the graphed pass (no-MTP tg 72-73 graphed = 13.7 ms a token against 13.6 here). t = a verify pass's rows (MTP drafts +
+1); "draft" = one MTP draft pass.
+
+| part | t=1 | t=2 | t=3 | t=4 | t=8 | after: t=1 | t=2 | t=3 | t=4 | t=8 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| embed + engram | 0.15 | 0.34 | 0.35 | 0.70 | 3.19 | 0.15 | 0.25 | 0.35 | 0.44 | 0.77 |
+| hc mix (80 a pass) | 1.83 | 1.95 | 2.11 | 2.35 | 2.95 | 1.81 | 1.93 | 2.07 | 2.34 | 2.93 |
+| DeltaNet (30) | 2.85 | 3.09 | 3.35 | 3.68 | 5.09 | 2.82 | 3.06 | 3.33 | 3.67 | 5.08 |
+| QSA (10) | 3.17 | 4.26 | 5.50 | 7.33 | 13.11 | 1.77 | 2.21 | 2.67 | 3.13 | 4.52 |
+| - of which attention | 1.78 | 2.64 | 3.61 | 5.17 | 10.06 | **0.40** | **0.62** | **0.85** | **1.06** | **1.56** |
+| hc combine (80) | 1.23 | 1.25 | 1.27 | 1.27 | 1.27 | 1.23 | 1.24 | 1.26 | 1.26 | 1.28 |
+| router (40) | 0.62 | 0.79 | 0.99 | 1.19 | 1.98 | 0.62 | 0.79 | 0.99 | 1.18 | 1.97 |
+| routed experts (40) | 2.11 | 3.53 | 4.86 | 6.05 | 11.09 | 2.08 | 3.48 | 4.80 | 5.99 | 11.05 |
+| shared expert (40) | 0.76 | 0.79 | 0.82 | 0.90 | 1.11 | 0.73 | 0.78 | 0.81 | 0.89 | 1.10 |
+| head | 0.74 | 0.76 | 0.79 | 0.83 | 1.16 | 0.74 | 0.76 | 0.79 | 0.83 | 1.16 |
+| the MTP block's rows | - | 0.53 | 0.71 | 0.89 | 1.68 | - | 0.38 | 0.50 | 0.60 | 0.96 |
+| **whole pass** | **13.64** | **17.46** | **20.90** | **25.35** | **42.80** | **12.10** | **15.05** | **17.72** | **20.49** | **30.96** |
+| one draft | - | 0.92 | 0.86 | 0.92 | 0.85 | - | 0.71 | 0.70 | 0.69 | 0.66 |
+
+("after" = `NS_Q4_SATTN_HEADS=2`; the Q6_K pair is not in it.) What it says:
+
+- **The decode attention was the part that grew with the rows and it was slow at one row too**: 178 us a layer for ~2 K
+  cells, ~4 MB of K / V (~23 GB/s). One sub-group held the key head's 8 query heads (queries + sums: 128 floats a lane).
+  Spreading the heads over 4 sub-groups (`HG` 2: 4 x 4 sub-groups a work-group) runs it 4.4x faster at one row and 6.4x at
+  8 rows with the same bits. (Register spills are the likely cause; not confirmed from the compiler's output. HG 4: 2.5x,
+  HG 1: as 2.)
+- **The routed experts are now the part that grows**: +1.3-1.4 ms a row (2.08 / 3.48 / 4.80 / 5.99 / 11.05). At one row they
+  read ~0.65 GB a pass at ~310 GB/s, about half the card's bandwidth.
+- **What does not grow**: the hyper-connection mixes and combines (3.0 ms at t=1: 160 small launches, ~19 us each of a few
+  MB), DeltaNet (2.8 ms, ~375 GB/s), the head, the shared expert. These are the one-row floor (12.1 ms).
+- The review's "GPU-bound ~14 ms vs ~6 ms of weights" holds: ~2.9 GB of weights a pass at ~610 GB/s is ~4.8 ms; the rest is
+  small kernels' latency (hc, router, the QSA's small steps) and the parts below bandwidth.
+
+### The rows' experts overlap, and the union kernel (`NS_Q4_MOE_STATS`, `NS_Q4_MOE_UNION`)
+
+A verify pass's rows share experts: 2 rows 17.9% of the (row, expert) pairs are repeats (21,120 pairs, 17,335 distinct, 8K
+prompt), 4 rows 35.2% (8K) / 39.3% (chat), 8 rows 48.8%. The union kernel (a table of the distinct experts made on the card,
+each expert's weight blocks decoded once and dotted with every row's column that picked it, each column's lanes and order
+the per-slot kernel's) is exact (8K ids = no-MTP at 1, 2, 3 and 7 drafts) but **slower**: routed experts 3.48 -> 4.98 ms
+at 2 rows, 5.99 -> 7.69 at 4; tg with 3 drafts chat 122.4 -> 111.3, code 164.3 -> 149.8, 8K 141.1 -> 128.2 (3 runs each,
+same window). The repeated expert's second read in the per-slot kernel already hits the cache (the two work-groups run at
+the same time), so the union saves little traffic, and one work-group now does an expert's columns one after another with
+8 columns' accumulators. Kept as an option, off. The sibling round's lesson holds here.
+
+### The draft stop (`NS_Q4_MTP_STOP`)
+
+Calibration (B70, 3 drafts, `NS_Q4_DRAFT_DEBUG`, 623 steps over the five prompts, `calib.py`): a first guess with p >= 0.95
+is accepted 93-100% of the time, one at p 0.4-0.7 17-75% (under 50% on chat and zh); a second guess after an accepted
+first is accepted 85-96% at p >= 0.95 and mostly 0-50% below 0.7 (small bins). `sim.py` replays the logged steps under a policy with the step costs from
+the table above (a draft 0.7 ms + 0.3 host, verify passes 12.1 / 15.1 / 17.7 / 20.5 ms + 0.5): fixed 2 drafts 115.5 tg, fixed
+3 114.5, and 3 drafts with the running product of (0.25 + 0.75 p) >= 0.75-0.8 ~124 - the stop on the first guess (S) adds
+nothing, P on its own little. Measured (B70, 131K session, 3 interleaved runs, tg; drafts accepted / made of one run):
+
+| prompt | A: main (2 drafts, fixed) | B: this round, 2 drafts | C: 3 drafts, stop 0,0.75 | D: 3 drafts, stop 0,0.8 (default) |
+|---|---|---|---|---|
+| chat | 111.5 / 111.5 / 111.3 (109/184) | 120.2 / 120.9 / 120.8 (103/145) | 118.9 / 122.5 / 122.5 (110/160) | **124.9 / 125.0 / 125.0** (109/146) |
+| zh | 105.6 / 108.6 / 108.6 (112/178) | 117.8 / 118.4 / 118.4 (106/140) | 116.5 / 117.1 / 117.2 (112/152) | **120.1 / 120.1 / 120.3** (112/143) |
+| code | 139.0 / 143.3 / 143.5 (192/216) | 153.2 / 153.1 / 153.1 (191/208) | 163.5 / 164.2 / 164.5 (210/231) | **161.4 / 161.3 / 161.5** (207/230) |
+| 8K | 107.5 / 109.4 / 109.5 (77/102) | 134.2 / 134.2 / 134.6 (75/86) | 140.7 / 141.2 / 141.1 (82/97) | **137.9 / 137.6 / 137.7** (80/96) |
+| 32K | 104.3 / 105.9 / 105.8 (77/104) | 121.9 / 126.2 / 126.2 (74/91) | 128.8 / 133.0 / 133.2 (80/100) | **129.0 / 133.1 / 133.0** (79/96) |
+
+(B = this round's kernels with the stop at 2 drafts; the B-A gap is mostly the attention: the 8K / 32K verify passes read
+~2 K cells a row.) D against A: chat +12%, zh +12%, code +14%, 8K +27%, 32K +25%. C and D are within 3% of each other in
+opposite directions (D ahead on chat / zh, C on code / 8K); D is the default (chat is most of the traffic) and the card goes to
+3 drafts. pp is the prompt pass, unchanged (the first run of each prompt is lower: the page cache).
+
+### The Q6_K pair (`NS_Q4_Q6_PAIR`)
+
+B70, 131K session, attention heads 2, 2 runs each interleaved: no-MTP 8K tg 82.43 / 82.50 -> 83.10 / 83.02 (+0.7%); chat with
+2 drafts 116.87 / 116.62 -> 118.62 / 118.73 (+1.6%); ids equal. Default on.
+
+### Final: main against this round at the card's 1M session (B70) and the B65
+
+B70 (GPU 0), the card's 1,048,576-cell session, 3 interleaved runs (tg; drafts accepted / made), main = main 86c13272 with
+the card's env (`NS_Q4_MTP_DRAFTS=2`), this round = `nsq4-dist-e` with the new card env (3 drafts, the default stop); no MTP:
+one run each. (The B65 runs below went at the same time on GPU 1: the host was shared.)
+
+| prompt | main, MTP | this round, MTP | gain | main, no MTP | this round, no MTP |
+|---|---|---|---|---|---|
+| chat | 107.9 / 108.3 / 110.0 (109/184) | **122.3 / 122.6 / 122.2** (109/146) | +12.6% | 77.1 | 83.1 |
+| zh | 105.5 / 106.0 / 105.4 (112/178) | **117.8 / 117.3 / 117.8** (112/143) | +11.4% | 76.9 | 84.2 |
+| code | 139.1 / 139.2 / 139.5 (192/216) | **157.2 / 157.3 / 157.1** (207/230) | +12.9% | 76.8 | 82.8 |
+| 8K | 105.9 / 106.2 / 107.6 (77/102) | **134.7 / 133.4 / 137.0** (80/96) | +26.8% | 72.1 | 82.0 |
+| 32K | 101.8 / 102.9 / 104.1 (77/104) | **130.6 / 132.3 / 130.5** (79/96) | +27.4% | 70.8 | 80.0 |
+
+pp is unchanged (the prompt passes run the same kernels; only passes of up to 8 rows take the split attention): 8K 2,250-2,830,
+32K 2,270-2,570 across runs of both builds, by page cache and load.
+
+B65 (GPU 1), 131K session, 2 interleaved runs (beside the B70's 1M runs): chat main 70.9 / 71.7 (98/204) -> this round
+82.1 / 82.4 (99/159), +15%; 8K 76.1 / 74.5 (78/100) -> 94.7 / 95.8 (76/96), +27%; no MTP (one run) chat 60.9 -> 65.4, 8K
+54.6 -> 63.0.
+
+### Exactness
+
+Greedy ids (md5 of `--gen-out`), B70:
+- every prompt (chat, zh, code, 8K, 32K): main's served config (MTP, 2 drafts), this round with MTP off, 2 drafts, 3 drafts
+  with the stop at 0.75 and 0.8, the union kernel on and off, heads 8 / 4 / 2 / 1 (8K, chat), the Q6_K pair on and off -
+  **all the same ids per prompt** (chat 62386824, zh de2c3e5d, code 9c5a27a0, 8K ff5d18b5, 32K 7331c2cd at 131K; the same ids at the 1M session, main and this round, MTP on and off);
+- the host-tier attention (`NS_Q4_KV=host NS_Q4_KV_DEV_CELLS=4096`, 8K): main, this round, this round with 3 drafts - the
+  same ids as the VRAM cache's;
+- the one-row verify pass (`NS_Q4_MTP_STOP=0,0.75,0.5`, the first guess dropped below p 0.5): chat and 8K ids equal;
+- B65 (its own ids, as before: the card's arithmetic differs): chat b94ea40d and 8K a5e72ea1 for main MTP / no MTP and this
+  round MTP / no MTP alike.
+- **Not exact: 7 drafts (8-row verify passes)** on main's kernels already (heads 8): the 8K prompt's 64 ids part from the
+  no-draft ids at token 62. 1-3 drafts are exact; 4-7 are a timing aid only (`NS_Q4_MTP_DRAFTS` past 3 never paid). Not
+  looked into (DFlash's 8-row passes were exact on round 7's prompts).
+- `nextsycl llm spec-check` was not run this round; the per-prompt id equality above is the check.
+
+### What lost, and corrections to the 2026-12-09 review
+
+- **The union expert kernel** (review item 1): exact, overlap real (18% of pairs at 2 rows, 35-39% at 4), but slower (-9%).
+- **Ring rollback** (item 4): round 7's step profile already timed the rollback at 0.08-0.11 ms a step (B65), not the
+  "2 MB x 30 layers + sync" cost the review guessed; not built.
+- "DPAS for decode matvecs: weight-bound" was wrong as stated - a pass is ~12 ms against ~4.8 ms of weights at bandwidth; the
+  time is the attention (fixed here), small kernels' latency and the experts below bandwidth. DPAS would still change the
+  numbers (not exact), so it stays out.
+- "2-row and 8-row passes cost 1.25x and 2.6x a one-row pass because of the experts": half of that growth was the
+  attention. After this round: t=2 1.24x, t=4 1.69x, t=8 2.56x (from 1.28 / 1.86 / 3.14 before), the experts the main
+  part of what is left.
+- The router already runs on the card with no host read-back in the fused decode path (ffn_fz); nothing to move.
+
+### What is left after round 8
+
+- The routed experts' growth (+1.3 ms a row) and their one-row rate (~310 GB/s).
+- The one-row floor: the hyper-connection mixes and combines (3.0 ms) and the routers (0.6 ms) are small kernels' latency;
+  fusing a combine with the next mix needs a grid-wide reduction (the mix reads the whole normed row).
+- Adaptive depth (a session that keeps accepting full chains drafting 4) was not tried: 4-6 drafts were never checked for
+  exactness, 7 are not exact (above).

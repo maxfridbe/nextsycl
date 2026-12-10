@@ -110,6 +110,11 @@ glm5next, mistrallarge4 and deepseek41 are being redone separately.
    - The qwen4 corrections: decode is GPU-bound (~14 ms vs ~6 ms of weights), so DPAS is not ruled out by bandwidth.
    - museglimmer shows int8 DPAS keeps each column's arithmetic at any width; it would change today's text, not verify exactness.
    - The graph cache is bounded at 16.
+   - **Done 2026-12-10 (qwen4 round 8, docs/ports/qwen4-35b-a3b.md):** the by-part table showed the decode attention, not
+     the experts, as the part that grew with the rows (and 13% of a one-row pass: a sub-group held 8 heads' registers);
+     split 4 ways it runs 4-6x faster, exact. The union expert kernel was built: exact, the overlap real (18% of pairs at 2
+     rows, 35-39% at 4), but tg -9% (the repeats hit the cache already). The draft stop (3 drafts, running product >= 0.8)
+     won. B70 1M session tg against main: chat +13%, code +13%, 8K / 32K +27%.
 8. **Weights-once expert kernels** (minimaxm3, deepseek4, nemotronh): at most 13-21% of verify routed-expert time. Count distinct experts first.
 9. **ricursive fusions/graphs:** 2-5%, not ~10 of 96 ms. Measure host queueing vs device time first.
 10. **deepseek2 cold skip:** approximate, opt-in only.

@@ -22,6 +22,12 @@ pub struct SiloFns {
     pub experts: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, *const i32, *const c_void, i64, i64, *mut f32, i64, i64, i64) -> c_int,
     /// the prompt pass's grouped experts on XMX (pmoe.cpp; None in a silo without them)
     pub pmoe: Option<PMoe>,
+    /// a few-row pass's experts over their union (moe.cpp: the table, then ns_q4s_experts(_pair) over it)
+    #[allow(clippy::type_complexity)]
+    pub union: Option<(
+        unsafe extern "C" fn(Gpu, *const i32, i64, *mut i32) -> c_int,
+        unsafe extern "C" fn(Gpu, c_int, *const c_void, *const c_void, i64, *const i32, *const c_void, i64, i64, *mut f32, *mut f32, i64, i64, i64) -> c_int,
+    )>,
     /// the position-free decode kernels (gdec.cpp, attn.cpp; a decode pass as a graph)
     pub gdec: Option<GDec>,
     /// the router, a sub-group a row (gdec.cpp; ns_q4_route's numbers)
@@ -324,6 +330,10 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                         cat_streams: {
                             let p = s.symbol("ns_q4s_cat_streams");
                             (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        union: {
+                            let (a, b) = (s.symbol("ns_q4s_experts_union_index"), s.symbol("ns_q4s_experts_union"));
+                            (!a.is_null() && !b.is_null()).then(|| (std::mem::transmute::<*mut c_void, _>(a), std::mem::transmute::<*mut c_void, _>(b)))
                         },
                         argmax: {
                             let p = s.symbol("ns_q4s_argmax");

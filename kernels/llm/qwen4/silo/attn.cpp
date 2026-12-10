@@ -21,6 +21,10 @@ constexpr int STATE = GQ * 2 + GQ * D;   // a part's floats: m [GQ], l [GQ], acc
 constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
 
 inline int64_t n_parts(int64_t K, int64_t part) { return (4 * K + 3 + part - 1) / part; }
+// a split call's `part` argument: the cells of a part in its low 16 bits, the query heads a sub-group (HG: 8, 4, 2; 0 = 8)
+// in bits 16..23 (the engine's NS_Q4_SATTN_HEADS)
+inline int64_t part_cells(int64_t part) { return part & 0xffff; }
+inline int part_heads(int64_t part) { const int h = int((part >> 16) & 0xff); return h == 0 ? GQ : h; }
 
 // the two tiers of a cache: [Hkv][ndev][D] on the card, [Hkv][hcap][D] after them (pinned host); a row of cell c of head h
 struct Tiers {
@@ -32,19 +36,24 @@ struct Tiers {
 
 // one sub-group's running softmax over the cells [i0, i1) of row t's list (its first Kr selected pools' cells - the row's
 // selection is K ids, K its stride - then the tail), every NSG-th cell from i0 + sgi; the work-group's sub-groups merged
-// into m, l, acc of local memory
-template <class It>
+// into m, l, acc of local memory. HG query heads a sub-group (of the key head's GQ): with HG < GQ the work-group has
+// GQ / HG sub-groups for each of the NSG cell strides, each taking heads [hg * HG, hg * HG + HG) of the same cells - a
+// head's sums are computed exactly as with HG = GQ (each head's dot, butterfly and running softmax are its own), in a
+// fraction of the registers (GQ = 8 heads' queries and sums are 128 floats a lane: most likely spilled - HG 2 runs the
+// B70's decode attention ~4x faster)
+template <int HG = GQ, class It>
 inline void attend_cells(const It& it, const Tiers& tr, const float* qp, int64_t qs, const int32_t* sel, int64_t K, int64_t Kr, int64_t t, int64_t hk, int64_t p0,
                          int64_t i0, int64_t i1, float* sm, float* sl, float* sacc) {
     auto sg = it.get_sub_group();
-    const int lane = (int) sg.get_local_linear_id(), sgi = (int) sg.get_group_linear_id();
+    const int lane = (int) sg.get_local_linear_id(), sgl = (int) sg.get_group_linear_id();
+    const int sgi = sgl % NSG, j0 = (sgl / NSG) * HG;
     const int64_t p = p0 + t, nv = (p + 1) / 4;
     const float scale = 1.0f / sycl::sqrt((float) D);
-    float qv[GQ][DL];
-    for (int j = 0; j < GQ; ++j)
-        for (int e = 0; e < DL; ++e) qv[j][e] = qp[t * qs + (hk * GQ + j) * D + lane * DL + e] * scale;
-    float m[GQ], l[GQ], acc[GQ][DL];
-    for (int j = 0; j < GQ; ++j) {
+    float qv[HG][DL];
+    for (int j = 0; j < HG; ++j)
+        for (int e = 0; e < DL; ++e) qv[j][e] = qp[t * qs + (hk * GQ + j0 + j) * D + lane * DL + e] * scale;
+    float m[HG], l[HG], acc[HG][DL];
+    for (int j = 0; j < HG; ++j) {
         m[j] = NEG_INF;
         l[j] = 0.0f;
         for (int e = 0; e < DL; ++e) acc[j][e] = 0.0f;
@@ -62,15 +71,15 @@ inline void attend_cells(const It& it, const Tiers& tr, const float* qp, int64_t
         const half* vr = tr.v(hk, cell) + lane * DL;
         float kf[DL], vf[DL];
         for (int e = 0; e < DL; ++e) { kf[e] = (float) kr[e]; vf[e] = (float) vr[e]; }
-        float s[GQ];
-        for (int j = 0; j < GQ; ++j) {
+        float s[HG];
+        for (int j = 0; j < HG; ++j) {
             float d = 0.0f;
             for (int e = 0; e < DL; ++e) d += qv[j][e] * kf[e];
             s[j] = d;
         }
         for (int o = SGZ / 2; o > 0; o >>= 1)
-            for (int j = 0; j < GQ; ++j) s[j] += sycl::permute_group_by_xor(sg, s[j], o);
-        for (int j = 0; j < GQ; ++j) {
+            for (int j = 0; j < HG; ++j) s[j] += sycl::permute_group_by_xor(sg, s[j], o);
+        for (int j = 0; j < HG; ++j) {
             const float mn = sycl::fmax(m[j], s[j]);
             const float a = sycl::exp(m[j] - mn), pw = sycl::exp(s[j] - mn);
             l[j] = l[j] * a + pw;
@@ -78,9 +87,9 @@ inline void attend_cells(const It& it, const Tiers& tr, const float* qp, int64_t
             m[j] = mn;
         }
     }
-    for (int j = 0; j < GQ; ++j) {
-        if (lane == 0) { sm[sgi * GQ + j] = m[j]; sl[sgi * GQ + j] = l[j]; }
-        for (int e = 0; e < DL; ++e) sacc[(sgi * GQ + j) * D + lane * DL + e] = acc[j][e];
+    for (int j = 0; j < HG; ++j) {
+        if (lane == 0) { sm[sgi * GQ + j0 + j] = m[j]; sl[sgi * GQ + j0 + j] = l[j]; }
+        for (int e = 0; e < DL; ++e) sacc[(sgi * GQ + j0 + j) * D + lane * DL + e] = acc[j][e];
     }
     sycl::group_barrier(it.get_group());
 }
@@ -112,8 +121,46 @@ int ns_q4s_sattn_split_supported(int64_t D, int64_t Hq, int64_t Hkv) {
 }
 
 size_t ns_q4s_sattn_split_scratch(int64_t T, int64_t Hkv, int64_t K, int64_t part) {
+    part = q4s::part_cells(part);
     return (size_t) (T * Hkv * q4s::n_parts(K, part > 0 ? part : 1) * q4s::STATE) * sizeof(float);
 }
+
+}  // extern "C"
+
+namespace q4s {
+// the split kernel's parts: a work-group a (row, key head, part), NSG x GQ / HG sub-groups (attend_cells)
+template <int HG>
+void split_parts(sycl::queue& q, const float* qp, int64_t qs, const Tiers tr, const int32_t* sel, int64_t K, int64_t T, int64_t Hkv, int64_t p0_, const int64_t* pp, float* st,
+                 int64_t part, int64_t NP) {
+    constexpr int WG = NSG * SGZ * (GQ / HG);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sm(sycl::range<1>(NSG * GQ), h);
+        sycl::local_accessor<float, 1> sl(sycl::range<1>(NSG * GQ), h);
+        sycl::local_accessor<float, 1> sacc(sycl::range<1>(NSG * GQ * D), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) (T * Hkv * NP) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SGZ)]] {
+            const int64_t gi = it.get_group(0), pi = gi % NP, hk = (gi / NP) % Hkv, t = gi / (NP * Hkv);
+            const int64_t p0 = pp ? pp[0] : p0_;
+            // (as the one-head-group kernel below: the row's own selection size)
+            const int64_t Kr = sycl::min<int64_t>(K, (p0 + t + 1) / 4);
+            const int64_t n_items = 4 * Kr + (p0 + t + 1) % 4;
+            const int64_t i0 = pi * part, i1 = sycl::min<int64_t>(n_items, i0 + part);
+            float* lm = sm.get_multi_ptr<sycl::access::decorated::no>().get();
+            float* ll = sl.get_multi_ptr<sycl::access::decorated::no>().get();
+            float* la = sacc.get_multi_ptr<sycl::access::decorated::no>().get();
+            attend_cells<HG>(it, tr, qp, qs, sel, K, Kr, t, hk, p0, i0, i1, lm, ll, la);
+            float* ps = st + gi * STATE;
+            for (int o = (int) it.get_local_linear_id(); o < GQ * D; o += WG) {
+                float M, L, A;
+                merge_sg(lm, ll, la, o, M, L, A);
+                ps[2 * GQ + o] = A;
+                if (o % D == 0) { ps[o / D] = M; ps[GQ + o / D] = L; }
+            }
+        });
+    });
+}
+}  // namespace q4s
+
+extern "C" {
 
 // the split kernel, its first position p0 or (pp not null) read from pp[0] on the card (a pass recorded as a graph)
 static int sattn_split_impl(ns_gpu* g, const float* qp, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
@@ -122,11 +169,16 @@ static int sattn_split_impl(ns_gpu* g, const float* qp, int64_t qs, const void* 
     using namespace q4s;
     if (!ns_q4s_sattn_split_supported(Dd, Hq, Hkv)) return ns_fail("ns_q4s_sattn_split: head dim 256, 8 query heads a key head");
     if (T <= 0) return 0;
+    const int hg = part_heads(part);
+    part = part_cells(part);
     if (part < NSG) return ns_fail("ns_q4s_sattn_split: a part of at least 4 cells");
     const Tiers tr = tiers(kd, vd, ndev, kh, vh, hcap);
     float* st = static_cast<float*>(scratch);
     const int64_t NP = n_parts(K, part);
-    g->q.submit([&](sycl::handler& h) {
+    if (hg == 4) split_parts<4>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP);
+    else if (hg == 2) split_parts<2>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP);
+    else if (hg == 1) split_parts<1>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP);
+    else g->q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sm(sycl::range<1>(NSG * GQ), h);
         sycl::local_accessor<float, 1> sl(sycl::range<1>(NSG * GQ), h);
         sycl::local_accessor<float, 1> sacc(sycl::range<1>(NSG * GQ * D), h);

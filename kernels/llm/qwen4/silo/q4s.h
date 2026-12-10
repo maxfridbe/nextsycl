@@ -39,6 +39,13 @@ int ns_q4s_experts(ns_gpu* g, int type, const void* base, int64_t stride, const 
 /* the gate and up matrices (both Q4_K or both Q5_K, the same stride) in one launch: y and y2 as two ns_q4s_experts calls */
 int ns_q4s_experts_pair(ns_gpu* g, int type, const void* base, const void* base2, int64_t stride, const int32_t* ids, const void* x_q8_1, int64_t xstep, int64_t xdiv, float* y,
                         float* y2, int64_t n_in, int64_t n_out, int64_t K);
+/* ns_q4s_experts with type | 0x100: Q6_K rows of at most 512 two a sub-group (the same sums). The union of a few-row
+ * pass's experts: experts_union_index makes the table of the K <= 64 ids' distinct experts (uni: 1 + 64 x 10 ints, on
+ * the card), experts_union then runs ns_q4s_experts (base2 null) or ns_q4s_experts_pair (base2) over it - each distinct
+ * expert's rows read once for every slot that picked it, each slot's y[k] the per-slot call's bit for bit */
+int ns_q4s_experts_union_index(ns_gpu* g, const int32_t* ids, int64_t K, int32_t* uni);
+int ns_q4s_experts_union(ns_gpu* g, int type, const void* base, const void* base2, int64_t stride, const int32_t* uni, const void* x_q8_1, int64_t xstep, int64_t xdiv, float* y,
+                         float* y2, int64_t n_in, int64_t n_out, int64_t K);
 
 /* ---- the prompt pass's routed experts on XMX (pmoe.cpp) ----
  * tiles [ntiles][3] = (expert, first row, rows - at most ns_q4s_moe_tile_rows()) over x [rows][n_in] half in expert order
