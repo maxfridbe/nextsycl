@@ -98,6 +98,28 @@ paths:
       summary: 'What the server made since it started, newest first ({data: [...]}; files deleted since drop out)'
       tags:
       - page
+  /internal_api/images/layers:
+    post:
+      description: 'A picture taken apart into RGBA layers (Qwen-Image-Layered): each a link, or the PNG as base64; the denoising step is in /internal_api/progress. The public call is image.layers on the front door'
+      operationId: layers
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageLayersReq'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Layers'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A picture taken apart into RGBA layers (Qwen-Image-Layered): each a link, or the PNG as base64; the denoising step is in'
+      tags:
+      - internal
   /internal_api/images/remove-background:
     post:
       operationId: removeBackground
@@ -821,6 +843,152 @@ components:
       required:
       - prompt
       type: object
+    ImageLayersReq:
+      additionalProperties: true
+      description: What image.layers takes.
+      properties:
+        batch:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group inside the project
+          maxLength: 60
+        cfg:
+          anyOf:
+          - type: number
+          - type: 'null'
+          default: 4
+          description: 'true guidance against the negative prompt (default 4; 1 = off: one pass a step; above 1: two passes a step), 1 to 20'
+          maximum: 20
+          minimum: 1
+        cfg_normalize:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true (default): the guided prediction is rescaled to the conditional one''s norm (the pipeline''s cfg_normalize); false: as guided'
+        held:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: false
+          description: 'queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch'
+        image:
+          description: 'the picture to take apart: PNG, JPEG or WebP as base64, a data: URL, upload:<name> (image.upload) or blob:<id> / a bare blob id (blob.upload, or a layer an earlier answer made: a layer sent back in is decomposed again). Transparency is kept (RGBA); at most 40 MP'
+          type: string
+        label:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'names the job for <kind>.status and <kind>.cancel (default: its id)'
+          maxLength: 120
+        layers:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 4
+          description: 'how many layers to make besides the picture''s own composite: 2 to 10 (default 4; the model was trained on 3 to 8)'
+          maximum: 10
+          minimum: 2
+        max_willing_to_wait_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+          minimum: 0
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the model''s id: an image model that takes pictures apart (qwen-image-layered-q8, qwen-image-layered-q4km); none: the loaded one, else the first enabled'
+        negative_prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'what not to show (default: a single space, the model''s own)'
+        priority:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 0
+          description: 'a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)'
+          maximum: 9
+          minimum: -9
+        project:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+          maxLength: 60
+        prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'what the picture shows (the caption); empty or absent: the model''s own text encoder describes the picture (the answer''s caption, captioned true)'
+        queue:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn'
+        reentrant_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: idempotent submit (as image.generate)
+          maxLength: 200
+        resolution:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 640
+          description: 'the working size''s bucket: the picture is scaled to about resolution x resolution pixels, 640 (default) or 1024'
+        response_format:
+          anyOf:
+          - $ref: '#/components/schemas/ResponseFormat'
+          - type: 'null'
+          description: 'blob (default): each layer''s `id` (POST /rpc/blob.download {id}), no bytes inline; url: the id and the server''s link (deprecated); b64_json: the PNGs as base64 (deprecated)'
+        rsvp_s:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: 'hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s'
+          minimum: 0
+        seed:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          description: 'the noise''s seed (default 0: the same picture and settings give the same layers)'
+          minimum: 0
+        steps:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          default: 50
+          description: the denoising steps (default 50; 10 to 100)
+          maximum: 100
+          minimum: 10
+        title:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+          maxLength: 120
+        use_en_prompt:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true (default): an automatic caption is written in English; false: in Chinese (the model''s own default). Only when no prompt is given'
+        wait:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          default: true
+          description: 'true: answer when it ends; false: answer at once with the job'
+      required:
+      - image
+      type: object
     ImageOcrReq:
       additionalProperties: true
       description: What image.ocr takes.
@@ -1278,6 +1446,11 @@ components:
           anyOf:
           - type: number
           - type: 'null'
+        layers:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: it takes pictures apart into layers (image.layers)
         loaded_at:
           description: when its model finished loading (Unix seconds)
           type: number
@@ -1379,6 +1552,100 @@ components:
       required:
       - model
       - loaded_at
+      type: object
+    LayerItem:
+      description: 'One layer of a picture taken apart: its link (url) or its PNG (b64_json); the front door adds `id`, its blob'
+      properties:
+        b64_json:
+          anyOf:
+          - type: string
+          - type: 'null'
+        height:
+          type: integer
+        index:
+          description: its place in the stack
+          type: integer
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the RGBA PNG (straight alpha): a link (response_format url / blob) or base64'
+        width:
+          description: the working size
+          type: integer
+      required:
+      - index
+      - width
+      - height
+      type: object
+    Layers:
+      description: A picture taken apart into layers
+      properties:
+        caption:
+          description: 'what the layers were made under: the request''s prompt, or the one the model wrote'
+          type: string
+        captioned:
+          description: the model wrote the caption (the request gave none)
+          type: boolean
+        cfg:
+          type: number
+        created:
+          type: integer
+        data:
+          description: the layers, the bottom one first as the model returns them
+          items:
+            $ref: '#/components/schemas/LayerItem'
+          type: array
+        height:
+          type: integer
+        layers:
+          description: the layers asked for
+          type: integer
+        model:
+          type: string
+        nextsycl:
+          $ref: '#/components/schemas/LayersRun'
+        resolution:
+          type: integer
+        seed:
+          type: integer
+        steps:
+          type: integer
+        width:
+          type: integer
+      required:
+      - created
+      - model
+      - data
+      - caption
+      - captioned
+      - layers
+      - width
+      - height
+      - steps
+      - cfg
+      - resolution
+      - seed
+      - nextsycl
+      type: object
+    LayersRun:
+      description: How a decomposition went
+      properties:
+        seconds:
+          type: number
+        seed:
+          type: integer
+        steps:
+          type: integer
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+          description: the card's energy over the request, watt-hours
+      required:
+      - seconds
+      - steps
+      - seed
       type: object
     LoraInfo:
       description: A LoRA registered for the model

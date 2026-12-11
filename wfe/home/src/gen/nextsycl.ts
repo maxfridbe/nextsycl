@@ -1218,6 +1218,120 @@ export interface ImageJobsReq {
   [key: string]: unknown;
 }
 
+/** What image.layers takes. */
+export interface ImageLayersReq {
+  /**
+   * hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
+   * @minimum 0
+   */
+  rsvp_s?: number | null;
+  /**
+   * the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+   * @minimum 0
+   */
+  max_willing_to_wait_s?: number | null;
+  /**
+   * a group inside the project
+   * @maxLength 60
+   */
+  batch?: string | null;
+  /**
+   * true (default): the guided prediction is rescaled to the conditional one's norm (the pipeline's cfg_normalize); false: as guided
+   * @default true
+   */
+  cfg_normalize?: boolean | null;
+  /**
+   * true guidance against the negative prompt (default 4; 1 = off: one pass a step; above 1: two passes a step), 1 to 20
+   * @minimum 1
+   * @maximum 20
+   * @default 4
+   */
+  cfg?: number | null;
+  /**
+   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+   * @default false
+   */
+  held?: boolean | null;
+  /** the picture to take apart: PNG, JPEG or WebP as base64, a data: URL, upload:<name> (image.upload) or blob:<id> / a bare blob id (blob.upload, or a layer an earlier answer made: a layer sent back in is decomposed again). Transparency is kept (RGBA); at most 40 MP */
+  image: string;
+  /**
+   * names the job for <kind>.status and <kind>.cancel (default: its id)
+   * @maxLength 120
+   */
+  label?: string | null;
+  /**
+   * how many layers to make besides the picture's own composite: 2 to 10 (default 4; the model was trained on 3 to 8)
+   * @minimum 2
+   * @maximum 10
+   * @default 4
+   */
+  layers?: number | null;
+  /** the model's id: an image model that takes pictures apart (qwen-image-layered-q8, qwen-image-layered-q4km); none: the loaded one, else the first enabled */
+  model?: string | null;
+  /** what not to show (default: a single space, the model's own) */
+  negative_prompt?: string | null;
+  /**
+   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+   * @minimum -9
+   * @maximum 9
+   * @default 0
+   */
+  priority?: number | null;
+  /** what the picture shows (the caption); empty or absent: the model's own text encoder describes the picture (the answer's caption, captioned true) */
+  prompt?: string | null;
+  /**
+   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+   * @maxLength 60
+   */
+  project?: string | null;
+  /**
+   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+   * @default true
+   */
+  queue?: boolean | null;
+  /**
+   * idempotent submit (as image.generate)
+   * @maxLength 200
+   */
+  reentrant_id?: string | null;
+  /**
+   * the working size's bucket: the picture is scaled to about resolution x resolution pixels, 640 (default) or 1024
+   * @default 640
+   */
+  resolution?: number | null;
+  /** blob (default): each layer's `id` (POST /rpc/blob.download {id}), no bytes inline; url: the id and the server's link (deprecated); b64_json: the PNGs as base64 (deprecated) */
+  response_format?: ResponseFormat | null;
+  /**
+   * the noise's seed (default 0: the same picture and settings give the same layers)
+   * @minimum 0
+   */
+  seed?: number | null;
+  /**
+   * the denoising steps (default 50; 10 to 100)
+   * @minimum 10
+   * @maximum 100
+   * @default 50
+   */
+  steps?: number | null;
+  /**
+   * a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+   * @maxLength 120
+   */
+  title?: string | null;
+  /**
+   * true (default): an automatic caption is written in English; false: in Chinese (the model's own default). Only when no prompt is given
+   * @default true
+   */
+  use_en_prompt?: boolean | null;
+  /**
+   * true: answer when it ends; false: answer at once with the job
+   * @default true
+   */
+  wait?: boolean | null;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What image.ocr takes. */
 export interface ImageOcrReq {
   /**
@@ -3524,6 +3638,12 @@ export interface Methods {
    */
   "image.remove_background": { req: ImageRemoveBackgroundReq; resp: any };
   /**
+   * A picture taken apart into RGBA layers (Qwen-Image-Layered: the picture and an optional caption in, `layers` transparent pictures out - background, objects, text - each editable on its own; send a layer back in to split it further). Steps 50, true guidance 4, working size 640 or 1024 (the picture is scaled to it; the layers come back at that size); with no prompt the model's own text encoder captions the picture. The layers are files: each answer item's `id` is a blob (POST /rpc/blob.download {id}), response_format blob by default. A job like image.upscale (wait, reentrant_id, status, cancel; progress is the denoising step)
+   * @tags image
+   * @example {"image":"blob:3a0e5c0b9d1f4a7e8b2c6d4f1a3e5b70","label":"poster-layers","layers":4,"model":"qwen-image-layered-q8","resolution":640}
+   */
+  "image.layers": { req: ImageLayersReq; resp: any };
+  /**
    * A clip made bigger by an upscaler (as image.upscale: the variant, scale, noise, tile) - frame by frame, or SeedVR2 the clip whole (frames in chunks together) -, its sound copied as it was; an MP4 back. A job in the image queue (image.status, image.cancel)
    * @tags video
    * @example {"file":"h3_20261019_121939","model":"real-esrgan","scale":2,"variant":"realesr-animevideov3"}
@@ -4251,6 +4371,12 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"image":"upload:up_1792400000_chair.png","mask":true,"model":"birefnet","post_process_mask":true}
      */
     "image.remove_background": (req: ImageRemoveBackgroundReq): Promise<any> => post("image.remove_background", req),
+    /**
+     * A picture taken apart into RGBA layers (Qwen-Image-Layered: the picture and an optional caption in, `layers` transparent pictures out - background, objects, text - each editable on its own; send a layer back in to split it further). Steps 50, true guidance 4, working size 640 or 1024 (the picture is scaled to it; the layers come back at that size); with no prompt the model's own text encoder captions the picture. The layers are files: each answer item's `id` is a blob (POST /rpc/blob.download {id}), response_format blob by default. A job like image.upscale (wait, reentrant_id, status, cancel; progress is the denoising step)
+     * @tags image
+     * @example {"image":"blob:3a0e5c0b9d1f4a7e8b2c6d4f1a3e5b70","label":"poster-layers","layers":4,"model":"qwen-image-layered-q8","resolution":640}
+     */
+    "image.layers": (req: ImageLayersReq): Promise<any> => post("image.layers", req),
     /**
      * A clip made bigger by an upscaler (as image.upscale: the variant, scale, noise, tile) - frame by frame, or SeedVR2 the clip whole (frames in chunks together) -, its sound copied as it was; an MP4 back. A job in the image queue (image.status, image.cancel)
      * @tags video

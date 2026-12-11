@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::{edit_body, err, init_picture, ImageServer};
-use crate::home::methods::{ImageOcrReq, ImageRemoveBackgroundReq, ImageUpscaleReq, ImageVectorizeReq, VideoUpscaleReq};
+use crate::home::methods::{ImageLayersReq, ImageOcrReq, ImageRemoveBackgroundReq, ImageUpscaleReq, ImageVectorizeReq, VideoUpscaleReq};
 use crate::page::{CancelReq, Cancelled, Cx, Fail, FileName, Given, Gpu, Health, ModelList};
 use crate::serve::routes::ChatBody;
 
@@ -246,6 +246,9 @@ pub struct Info {
     /// it removes backgrounds (a remover)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remove_background: Option<bool>,
+    /// it takes pictures apart into layers (image.layers)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<bool>,
     /// an upscaler's variants (empty: it draws)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upscale: Option<Vec<UpscaleInfo>>,
@@ -421,6 +424,54 @@ pub struct CutOut {
     pub nextsycl: CutOutRun,
 }
 
+/// One layer of a picture taken apart: its link (url) or its PNG (b64_json); the front door adds `id`, its blob
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct LayerItem {
+    /// its place in the stack
+    pub index: i64,
+    /// the working size
+    pub width: i64,
+    pub height: i64,
+    /// the RGBA PNG (straight alpha): a link (response_format url / blob) or base64
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b64_json: Option<String>,
+}
+
+/// How a decomposition went
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct LayersRun {
+    pub seconds: f64,
+    /// the card's energy over the request, watt-hours
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wh: Option<f64>,
+    pub steps: i64,
+    pub seed: i64,
+}
+
+/// A picture taken apart into layers
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct Layers {
+    pub created: i64,
+    pub model: String,
+    /// the layers, the bottom one first as the model returns them
+    pub data: Vec<LayerItem>,
+    /// what the layers were made under: the request's prompt, or the one the model wrote
+    pub caption: String,
+    /// the model wrote the caption (the request gave none)
+    pub captioned: bool,
+    /// the layers asked for
+    pub layers: i64,
+    pub width: i64,
+    pub height: i64,
+    pub steps: i64,
+    pub cfg: f64,
+    pub resolution: i64,
+    pub seed: i64,
+    pub nextsycl: LayersRun,
+}
+
 /// A reading (OCR): the text and how it went
 #[derive(Serialize, Deserialize, Rpc)]
 pub struct Reading {
@@ -583,6 +634,13 @@ fn remove_background(s: &ImageServer, cx: &mut Cx, req: Given<ImageRemoveBackgro
     s.remove_background(&req.0, &cx.base()).map(Checked::new)
 }
 
+/// A picture taken apart into RGBA layers (Qwen-Image-Layered): each a link, or the PNG as base64; the denoising step is in
+/// /internal_api/progress. The public call is image.layers on the front door
+#[route(post = "/internal_api/images/layers", tags = "internal")]
+fn layers(s: &ImageServer, cx: &mut Cx, req: Given<ImageLayersReq>) -> Result<Checked<Layers>, Fail> {
+    s.layers(&req.0, &cx.base()).map(Checked::new)
+}
+
 /// A picture upscaled (Real-ESRGAN, waifu2x, SeedVR2): a link, or the PNG as base64
 #[route(post = "/internal_api/images/upscale", tags = "internal")]
 fn upscale(s: &ImageServer, cx: &mut Cx, req: Given<ImageUpscaleReq>) -> Result<Checked<Upscaled>, Fail> {
@@ -617,7 +675,7 @@ fn chat(s: &ImageServer, cx: &mut Cx, req: Given<ChatBody>) -> Result<Sent<Untyp
     Ok(Sent::new())
 }
 
-routes![sync ImageServer, Cx, Fail; gpu, health, models, info, progress, history, cancel, file, generations, edits, vectorize, remove_background,
+routes![sync ImageServer, Cx, Fail; gpu, health, models, info, progress, history, cancel, file, generations, edits, vectorize, remove_background, layers,
         upscale, upscale_video, depth_video, ocr, chat];
 
 /// The table, made once

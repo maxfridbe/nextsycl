@@ -203,6 +203,13 @@ controls:
   note: '...'                    # optional: one sentence for a picker
 ```
 
+A model that takes a picture apart into layers (`image.layers`: Qwen-Image-Layered; its engine's `decomposes()`) adds two
+keys to schema 1, which the check accepts and a nextcuda reader ignores: `layers: {min, max, default}` (the layers
+a request may ask for) and `resolution: {values: [640, 1024], default: 640}` (the working size's buckets: the picture
+is scaled to about value x value pixels, its aspect kept). Its `size` block is then not a request's size but the
+bounds of the working canvas (`default` the bucket's square), `edit` is null and `transparent` true; the
+architecture test `a_model_that_decomposes_declares_layers_and_resolution` holds the cards to it.
+
 The values come from the engine (image/<arch>/src: its step, guidance and size checks, edits, LoRAs, samplers,
 shift, options) and, for what it makes well, from pictures made and looked at; a model nextcuda serves too states the
 same rules unless the engine here differs (the card's comment then says where and why).

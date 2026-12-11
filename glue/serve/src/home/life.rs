@@ -441,6 +441,8 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
         "image" if arch == "starvector" => (vec!["vectorize", "svg"], vec!["image.vectorize", "image.svg"]),
         "image" if arch == "unlimited-svg" => (vec!["vectorize", "svg", "long_svg"], vec!["image.svg", "image.vectorize"]),
         "image" if arch == "birefnet" || arch == "isnet" => (vec!["remove_background", "mask", "rgba"], vec!["image.remove_background"]),
+        // a model that takes a picture apart into RGBA layers (image.layers): it does not draw from a prompt
+        "image" if arch == "qwen-image-layered" => (vec!["layers", "rgba", "caption"], vec!["image.layers"]),
         // a depth estimator: video.control's depth control video
         "image" if arch == "depth-anything-v2" => (vec!["depth"], vec!["video.control"]),
         "image" => {

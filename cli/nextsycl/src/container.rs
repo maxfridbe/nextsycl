@@ -143,7 +143,7 @@ pub fn needs_runtime(args: &[String]) -> bool {
         || (matches!(a.first(), Some(&("image" | "video" | "audio" | "model3d" | "3d"))) && matches!(a.get(1), Some(&("selftest" | "check"))))
         // commands that make an answer from a file (a recording, a picture): they need no --here
         || (a.first() == Some(&"audio") && matches!(a.get(1), Some(&("transcribe" | "stt" | "isolate" | "convert" | "styletransfer" | "libra-fit"))))
-        || (a.first() == Some(&"image") && matches!(a.get(1), Some(&("upscale" | "upscale-check" | "vectorize" | "remove-background"))))
+        || (a.first() == Some(&"image") && matches!(a.get(1), Some(&("upscale" | "upscale-check" | "vectorize" | "remove-background" | "layers"))))
 }
 
 /// Whether the kernel library loads here: every library it links found (oneAPI's are inside the image, not on a
@@ -299,7 +299,7 @@ mod tests {
         }
         assert!(needs_runtime(&a("gpus")));
         assert!(needs_runtime(&a("audio transcribe talk.wav")) && needs_runtime(&a("audio stt talk.wav")), "a recording is written down on the GPU");
-        for c in ["upscale", "upscale-check", "vectorize", "remove-background"] {
+        for c in ["upscale", "upscale-check", "vectorize", "remove-background", "layers"] {
             assert!(needs_runtime(&a(&format!("image {c} pic.png"))), "image {c} runs on the GPU");
         }
     }

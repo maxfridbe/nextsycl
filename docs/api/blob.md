@@ -113,7 +113,7 @@ made file (below) deletes that file. `system.files.delete {"kind": "blob", "name
 Every request field that takes a picture, a recording or a mesh as base64 / a `data:` URL / `upload:<name>` takes
 **`blob:<id>`**, or the bare 32-hex id (unambiguous: no picture, recording or mesh is 24 bytes of base64). The fields:
 `image`, `init_image`, `images[]` (image.generate, image.edit, image.ocr, image.upscale, image.vectorize, image.svg,
-image.remove_background, image.describe, model3d.generate / refine); `ref_audio`, `ref_audios[]`, `speakers[]` (a string, or
+image.remove_background, image.layers, image.describe, model3d.generate / refine); `ref_audio`, `ref_audios[]`, `speakers[]` (a string, or
 an object's `ref_audio`), `audio`, `source`, `target`, `sample` (audio.speak, audio.transcribe, audio.edit, audio.isolate,
 audio.styletransfer, audio.generate, audio.voices.add); `mesh` (model3d.rig, model3d.tool, model3d.refine); a view
 `{"image": "blob:<id>", "side": ...}` in model3d.generate's `images[]`. (The list is `upload_fields` in
@@ -171,7 +171,7 @@ serve`).
 
 ## Answers: every made file has an id
 
-Every method that makes a file (image.*, audio.*, model3d.* answers' `data[]`) puts the file's blob id in each item that
+Every method that makes a file (image.*, audio.*, model3d.* answers' `data[]`; image.layers: one item, one blob, a layer) puts the file's blob id in each item that
 links one: `data[].id`. `POST /rpc/blob.download {id}` is the file. The file is registered where it is (nothing copied) under the hash
 of its bytes, so the same output is always the same id.
 

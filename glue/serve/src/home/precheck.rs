@@ -160,6 +160,32 @@ fn queue_fields(b: &Value) -> Result<(), Fail> {
 }
 
 impl Home {
+    /// image.layers: the model (named: it must decompose), `layers` 2 to 10, `resolution` 640 or 1024, steps, cfg, the
+    /// picture decoded
+    fn precheck_layers(&self, b: &Value, all: &[Value]) -> Result<(), Fail> {
+        self.decomposer_for(b, all)?;
+        whole(b, "layers", 2, 10)?;
+        whole(b, "steps", 10, 100)?;
+        number(b, "cfg", 1.0, 20.0)?;
+        if let Some(r) = whole(b, "resolution", 0, u64::MAX)? {
+            if r != 640 && r != 1024 {
+                return Err(bad(format!("resolution {r}: 640 or 1024")));
+            }
+        }
+        for k in ["cfg_normalize", "use_en_prompt"] {
+            if !b[k].is_null() && !b[k].is_boolean() {
+                return Err(bad(format!("{k} {}: true or false", b[k])));
+            }
+        }
+        if let Some(f) = b["response_format"].as_str() {
+            if !["url", "b64_json", "blob"].contains(&f) {
+                return Err(bad(format!("response_format {f}: url, b64_json or blob")));
+            }
+        }
+        let bytes = crate::media::bytes(b["image"].as_str().unwrap_or("")).map_err(|e| bad(format!("image: {e}")))?;
+        crate::image::picture(&bytes, "image").map(|_| ()).map_err(bad)
+    }
+
     /// The checks for `name` (a job method) before it is queued
     pub(super) fn precheck(&self, name: &str, b: &Value, all: &[Value]) -> Result<(), Fail> {
         queue_fields(b)?;
@@ -171,6 +197,8 @@ impl Home {
                 Some(why) => Err(bad(why)),
                 None => Ok(()),
             },
+            // a model that does not decompose, the layer count, the bucket and the picture, refused at submit (wait: false too)
+            "image.layers" => self.precheck_layers(b, all),
             // the target, the settings and the describer known now; the picture decodes (wait: false too)
             "image.describe" => {
                 let (family, target_model) = super::api::describe_target(b["target"].as_str().unwrap_or(""), all)?;

@@ -238,6 +238,120 @@ export interface ImageGenerationsBody {
   [key: string]: unknown;
 }
 
+/** What image.layers takes. */
+export interface ImageLayersReq {
+  /**
+   * hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
+   * @minimum 0
+   */
+  rsvp_s?: number | null;
+  /**
+   * the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+   * @minimum 0
+   */
+  max_willing_to_wait_s?: number | null;
+  /**
+   * a group inside the project
+   * @maxLength 60
+   */
+  batch?: string | null;
+  /**
+   * true (default): the guided prediction is rescaled to the conditional one's norm (the pipeline's cfg_normalize); false: as guided
+   * @default true
+   */
+  cfg_normalize?: boolean | null;
+  /**
+   * true guidance against the negative prompt (default 4; 1 = off: one pass a step; above 1: two passes a step), 1 to 20
+   * @minimum 1
+   * @maximum 20
+   * @default 4
+   */
+  cfg?: number | null;
+  /**
+   * queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+   * @default false
+   */
+  held?: boolean | null;
+  /** the picture to take apart: PNG, JPEG or WebP as base64, a data: URL, upload:<name> (image.upload) or blob:<id> / a bare blob id (blob.upload, or a layer an earlier answer made: a layer sent back in is decomposed again). Transparency is kept (RGBA); at most 40 MP */
+  image: string;
+  /**
+   * names the job for <kind>.status and <kind>.cancel (default: its id)
+   * @maxLength 120
+   */
+  label?: string | null;
+  /**
+   * how many layers to make besides the picture's own composite: 2 to 10 (default 4; the model was trained on 3 to 8)
+   * @minimum 2
+   * @maximum 10
+   * @default 4
+   */
+  layers?: number | null;
+  /** the model's id: an image model that takes pictures apart (qwen-image-layered-q8, qwen-image-layered-q4km); none: the loaded one, else the first enabled */
+  model?: string | null;
+  /** what not to show (default: a single space, the model's own) */
+  negative_prompt?: string | null;
+  /**
+   * a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+   * @minimum -9
+   * @maximum 9
+   * @default 0
+   */
+  priority?: number | null;
+  /** what the picture shows (the caption); empty or absent: the model's own text encoder describes the picture (the answer's caption, captioned true) */
+  prompt?: string | null;
+  /**
+   * a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+   * @maxLength 60
+   */
+  project?: string | null;
+  /**
+   * false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+   * @default true
+   */
+  queue?: boolean | null;
+  /**
+   * idempotent submit (as image.generate)
+   * @maxLength 200
+   */
+  reentrant_id?: string | null;
+  /**
+   * the working size's bucket: the picture is scaled to about resolution x resolution pixels, 640 (default) or 1024
+   * @default 640
+   */
+  resolution?: number | null;
+  /** blob (default): each layer's `id` (POST /rpc/blob.download {id}), no bytes inline; url: the id and the server's link (deprecated); b64_json: the PNGs as base64 (deprecated) */
+  response_format?: ResponseFormat | null;
+  /**
+   * the noise's seed (default 0: the same picture and settings give the same layers)
+   * @minimum 0
+   */
+  seed?: number | null;
+  /**
+   * the denoising steps (default 50; 10 to 100)
+   * @minimum 10
+   * @maximum 100
+   * @default 50
+   */
+  steps?: number | null;
+  /**
+   * a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+   * @maxLength 120
+   */
+  title?: string | null;
+  /**
+   * true (default): an automatic caption is written in English; false: in Chinese (the model's own default). Only when no prompt is given
+   * @default true
+   */
+  use_en_prompt?: boolean | null;
+  /**
+   * true: answer when it ends; false: answer at once with the job
+   * @default true
+   */
+  wait?: boolean | null;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What image.ocr takes. */
 export interface ImageOcrReq {
   /**
@@ -594,6 +708,8 @@ export interface Info {
   vectorize?: boolean | null;
   /** it removes backgrounds (a remover) */
   remove_background?: boolean | null;
+  /** it takes pictures apart into layers (image.layers) */
+  layers?: boolean | null;
   /** an upscaler's variants (empty: it draws) */
   upscale?: UpscaleInfo[] | null;
   /** when its model finished loading (Unix seconds) */
@@ -601,6 +717,48 @@ export interface Info {
   /** it ends after this many idle seconds (--idle-exit; null: never), idle since (Unix seconds) */
   idle_exit_s?: number | null;
   idle_since?: number | null;
+}
+
+/** One layer of a picture taken apart: its link (url) or its PNG (b64_json); the front door adds `id`, its blob */
+export interface LayerItem {
+  /** its place in the stack */
+  index: number;
+  /** the working size */
+  width: number;
+  height: number;
+  /** the RGBA PNG (straight alpha): a link (response_format url / blob) or base64 */
+  url?: string | null;
+  b64_json?: string | null;
+}
+
+/** A picture taken apart into layers */
+export interface Layers {
+  created: number;
+  model: string;
+  /** the layers, the bottom one first as the model returns them */
+  data: LayerItem[];
+  /** what the layers were made under: the request's prompt, or the one the model wrote */
+  caption: string;
+  /** the model wrote the caption (the request gave none) */
+  captioned: boolean;
+  /** the layers asked for */
+  layers: number;
+  width: number;
+  height: number;
+  steps: number;
+  cfg: number;
+  resolution: number;
+  seed: number;
+  nextsycl: LayersRun;
+}
+
+/** How a decomposition went */
+export interface LayersRun {
+  seconds: number;
+  /** the card's energy over the request, watt-hours */
+  wh?: number | null;
+  steps: number;
+  seed: number;
 }
 
 /** A LoRA registered for the model */
@@ -1022,6 +1180,12 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
      * @tags internal
      */
     removeBackground: (req: ImageRemoveBackgroundReq): Promise<CutOut> => r.json("POST", r.url("/internal_api/images/remove-background", req, false), JSON.stringify(req), "application/json", false),
+    /**
+     * A picture taken apart into RGBA layers (Qwen-Image-Layered): each a link, or the PNG as base64; the denoising step is in /internal_api/progress. The public call is image.layers on the front door
+     * @route POST /internal_api/images/layers
+     * @tags internal
+     */
+    layers: (req: ImageLayersReq): Promise<Layers> => r.json("POST", r.url("/internal_api/images/layers", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A picture upscaled (Real-ESRGAN, waifu2x, SeedVR2): a link, or the PNG as base64
      * @route POST /internal_api/images/upscale

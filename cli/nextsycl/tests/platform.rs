@@ -194,6 +194,12 @@ fn picture_cards_promise_no_more_than_their_engines_take() {
                     assert!(num(&k["steps"]["min"]) == n && num(&k["steps"]["max"]) == n, "{id}: its own {n} sigmas");
                 }
             }
+            "qwen-image-layered" => {
+                // a picture in, layers out: no edits, no LoRAs, every layer RGBA; the buckets and counts image.layers checks
+                assert!(k["edit"].is_null() && k["loras"] == false && k["transparent"] == true && k["n"] == 1, "{id}: image.layers: no edits or LoRAs, RGBA, one result");
+                assert!(k["layers"]["min"] == 2 && k["layers"]["max"] == 10, "{id}: image.layers takes 2 to 10 layers");
+                assert!(k["resolution"]["values"] == serde_json::json!([640, 1024]), "{id}: image.layers works at the 640 or 1024 bucket");
+            }
             a => panic!("{id}: a picture-making architecture {a} this test does not know: add its engine's limits here"),
         }
         // the front door takes 1 to 8 pictures a request, and 8 pictures an edit

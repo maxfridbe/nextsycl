@@ -39,7 +39,7 @@ const FEATURES: &[&str] = &[
     "video.negative_prompt.ignored", "image.canvases", "image.cancel", "spec.open",
     "image.edit.strength", "audio.speak.continue_from", "video.preview", "system.busy.parallel",
     "errors.retryable", "errors.no_room", "jobs.precheck", "image.info.steps", "image.generate.init_image", "image.edit.reference",
-    "video.failure", "video.gpu", "video.engines.ignored", "audio.speak.precheck.voice", "jobs.cancel.reentrant_id", "rpc.errors.body", "audio.transcribe", "image.upscale", "video.upscale", "image.vectorize", "image.svg", "image.remove_background",
+    "image.layers", "video.failure", "video.gpu", "video.engines.ignored", "audio.speak.precheck.voice", "jobs.cancel.reentrant_id", "rpc.errors.body", "audio.transcribe", "image.upscale", "video.upscale", "image.vectorize", "image.svg", "image.remove_background",
     "rpc.http200", "result.run", "models.capabilities", "system.cards", "jobs.list", "jobs.status.one", "jobs.queue", "jobs.priority", "jobs.held",
     "jobs.stage", "uploads", "voices.owner", "voices.ready", "room.free_idle", "room.wait", "llm.no_room", "llm.keep_up_s",
     "system.maintenance", "errors.maintenance", "jobs.model3d", "model3d.generate", "model3d.rig", "model3d.upload.mesh", "model3d.refine",
@@ -372,6 +372,20 @@ impl Home {
         let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && removes_background(m)).collect();
         self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
             .ok_or_else(|| (409, "no background remover is enabled (system.enable birefnet)".to_string()))
+    }
+
+    /// The model for image.layers: the one named (it must take pictures apart), else the loaded or first enabled one that does
+    pub(super) fn decomposer_for(&self, b: &Value, all: &[Value]) -> Result<String, Fail> {
+        if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
+            let id = self.pick("image", b, all)?;
+            if let Some(why) = not_a_decomposer(&id, all) {
+                return Err((400, why));
+            }
+            return Ok(id);
+        }
+        let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && decomposes(m)).collect();
+        self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
+            .ok_or_else(|| (409, "no model that decomposes pictures into layers is enabled (system.enable qwen-image-layered-q8)".to_string()))
     }
 
     /// The recogniser for audio.transcribe: the one named (it must listen), else the loaded or first enabled one
@@ -949,7 +963,7 @@ impl Home {
                     self.pick("image", b, &all)?
                 } else {
                     // no model named: the loaded or first enabled one that draws (not a reader, not an upscaler)
-                    let draws = |m: &Value| !s(m, "arch").contains("ocr") && !upscales(m) && !vectorizes(m) && !removes_background(m) && !crate::describe::is_native(m)
+                    let draws = |m: &Value| !s(m, "arch").contains("ocr") && !upscales(m) && !vectorizes(m) && !removes_background(m) && !decomposes(m) && !crate::describe::is_native(m)
                         && !super::control::estimates_depth(m);
                     let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && draws(m)).collect();
                     self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
@@ -966,6 +980,9 @@ impl Home {
                 }
                 if all.iter().any(|m| m["id"] == id.as_str() && removes_background(m)) {
                     return Err((400, format!("{id} removes backgrounds; image.{} needs a model that draws (image.remove_background for {id})", m.name)));
+                }
+                if all.iter().any(|m| m["id"] == id.as_str() && decomposes(m)) {
+                    return Err((400, format!("{id} takes pictures apart into layers; image.{} needs a model that draws (image.layers for {id})", m.name)));
                 }
                 if all.iter().any(|m| m["id"] == id.as_str() && super::control::estimates_depth(m)) {
                     return Err((400, format!("{id} estimates depth; image.{} needs a model that draws (video.control with control depth for {id})", m.name)));
@@ -1014,6 +1031,20 @@ impl Home {
                 let mut body = b.clone();
                 body["model"] = json!(id);
                 relay(&t, "POST", "/internal_api/images/remove-background", Some(&body), 3600)
+            }
+            ("image", "layers") => {
+                let id = self.decomposer_for(b, &all)?;
+                let job = b["request_id"].as_str();
+                let t = self.ensure_for(&id, job)?;
+                self.sent(job);
+                let mut body = b.clone();
+                body["model"] = json!(id);
+                // the layers are files (their blob ids are the answer): the server keeps them, unless the caller wants base64
+                if body.get("response_format").is_none_or(|f| f.is_null()) {
+                    body["response_format"] = json!("url");
+                }
+                // 50 steps, two passes each, at 1024: minutes
+                relay(&t, "POST", "/internal_api/images/layers", Some(&body), 7200)
             }
             ("image", "upscale") | ("video", "upscale") => {
                 let id = self.upscaler_for(b, &all)?;
@@ -1484,7 +1515,7 @@ impl Home {
             "audio.generate" => ("audio", &[("audio", false)]),
             "audio.voices.add" => ("audio", &[("sample", false)]),
             "model3d.generate" => ("model3d", &[("image", false), ("images", true)]),
-            "image.upscale" | "image.vectorize" | "image.svg" | "image.remove_background" | "image.describe" => ("image", &[("image", false)]),
+            "image.upscale" | "image.vectorize" | "image.svg" | "image.remove_background" | "image.layers" | "image.describe" => ("image", &[("image", false)]),
             "model3d.rig" | "model3d.tool" => ("model3d", &[("mesh", false)]),
             "model3d.refine" => ("model3d", &[("image", false), ("mesh", false)]),
             _ => ("", &[]),
@@ -2060,9 +2091,20 @@ pub(super) fn not_a_remover(id: &str, all: &[Value]) -> Option<String> {
     all.iter().any(|m| m["id"] == id && !removes_background(m)).then(|| format!("{id} does not remove backgrounds (birefnet, isnet-general-use do)"))
 }
 
+/// A model that takes a picture apart into RGBA layers (image.layers: Qwen-Image-Layered; its engine's `decomposes()`)
+pub(super) fn decomposes(m: &Value) -> bool {
+    s(m, "arch") == "qwen-image-layered"
+}
+
+/// Why `id`, a registered model, cannot take pictures apart (the engine's own words); None when it can or is not
+/// registered (that is pick's to say)
+pub(super) fn not_a_decomposer(id: &str, all: &[Value]) -> Option<String> {
+    all.iter().any(|m| m["id"] == id && !decomposes(m)).then(|| format!("{id} does not decompose pictures into layers (qwen-image-layered-q8 does)"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{code_of, describe_pick, describe_target, enrolled_for, reads_pictures, rpc_error, speaks, table};
+    use super::{code_of, decomposes, describe_pick, describe_target, not_a_decomposer, enrolled_for, reads_pictures, rpc_error, speaks, table};
     use crate::describe::Family;
     use serde_json::json;
 
@@ -2107,6 +2149,17 @@ mod tests {
         assert!(!super::super::life::describes_native(&all[1], &all, &cards));
         assert!(!super::super::life::describes_native(&all[2], &all, &cards), "the describer itself does not draw");
         assert_eq!(table::find("image.describers").unwrap().runs_on(), "llm");
+    }
+
+    #[test]
+    fn a_model_that_decomposes_does_that_and_nothing_that_draws() {
+        let all = vec![json!({"id": "qil", "kind": "image", "arch": "qwen-image-layered"}), json!({"id": "qi", "kind": "image", "arch": "qwen-image-2.1"})];
+        assert!(decomposes(&all[0]) && !decomposes(&all[1]));
+        assert_eq!(not_a_decomposer("qi", &all).as_deref(), Some("qi does not decompose pictures into layers (qwen-image-layered-q8 does)"));
+        assert!(not_a_decomposer("qil", &all).is_none() && not_a_decomposer("unregistered", &all).is_none());
+        let (c, m) = super::super::life::capabilities(&all[0]);
+        assert!(c.contains(&"layers") && c.contains(&"rgba") && m == vec!["image.layers"], "no generate, no edit: {c:?} {m:?}");
+        assert!(!super::super::life::capabilities(&all[1]).1.contains(&"image.layers"));
     }
 
     #[test]

@@ -183,6 +183,13 @@ fn init_picture(s: &str) -> Result<nextsycl_image::Picture, String> {
     picture(&crate::media::bytes(s).map_err(|e| format!("image: {e}"))?, "image")
 }
 
+/// image.layers: the layers asked for (the model was trained on 3 to 8), the default, the guidance and the bucket it runs at
+const LAYERS_MIN: u32 = 2;
+const LAYERS_MAX: u32 = 10;
+const LAYERS_DEFAULT: u32 = 4;
+const LAYERS_CFG: f32 = 4.0;
+const LAYERS_RESOLUTION: u32 = 640;
+
 /// a PDF's pages are rendered at this (a letter page: 1275 x 1650)
 const PDF_DPI: f32 = 150.0;
 
@@ -386,6 +393,7 @@ impl ImageServer {
             "saves": self.out_dir.is_some(), "wfe": self.wfe.is_some(),
             "vectorize": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.vectorizes())).unwrap_or(false),
             "remove_background": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.removes_background())).unwrap_or(false),
+            "layers": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.decomposes())).unwrap_or(false),
             "upscale": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.upscale_variants())).unwrap_or_default().iter()
                 .map(|v| json!({"variant": v.id, "about": v.about, "scales": v.scales, "noise": v.noise})).collect::<Vec<_>>(),
         })
@@ -756,6 +764,129 @@ impl ImageServer {
             }
         }
         Ok(json!({"created": now(), "data": [item], "nextsycl": {"seconds": seconds}}))
+    }
+
+    /// POST /internal_api/images/layers: {image, model, prompt, negative_prompt, layers, steps, cfg, resolution, seed, cfg_normalize,
+    /// use_en_prompt, response_format} - the picture taken apart (Qwen-Image-Layered): the layers as RGBA PNGs at the working
+    /// size, kept and linked (url: <name>-layer<i>.png) or as base64 (b64_json); the denoising step is in the progress
+    fn layers(&self, b: &Value, base: &str) -> Result<Value, (u16, String)> {
+        let bad = |m: String| (400u16, m);
+        let raw = b["image"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("image: the picture (base64, a data: URL or a blob) is required".into()))?;
+        let pic = init_picture(raw).map_err(bad)?;
+        if let Some(m) = b["model"].as_str().filter(|m| !m.is_empty() && *m != self.model) {
+            return Err((404, format!("model {m} is not served here (this server: {})", self.model)));
+        }
+        let num = |k: &str, lo: u64, hi: u64| -> Result<Option<u64>, (u16, String)> {
+            match &b[k] {
+                Value::Null => Ok(None),
+                v => {
+                    let x = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(|| bad(format!("{k}: a whole number")))?;
+                    if !(lo..=hi).contains(&x) {
+                        return Err(bad(format!("{k} {x}: from {lo} to {hi}")));
+                    }
+                    Ok(Some(x))
+                }
+            }
+        };
+        let flag = |k: &str| -> Result<Option<bool>, (u16, String)> {
+            match &b[k] {
+                Value::Null => Ok(None),
+                v => v.as_bool().map(Some).ok_or_else(|| bad(format!("{k}: true or false"))),
+            }
+        };
+        let layers = num("layers", LAYERS_MIN as u64, LAYERS_MAX as u64)?.unwrap_or(LAYERS_DEFAULT as u64) as u32;
+        let steps = num("steps", 10, 100)?.map(|v| v as u32);
+        let resolution = match num("resolution", 0, u64::MAX)? {
+            Some(r) if r != 640 && r != 1024 => return Err(bad(format!("resolution {r}: 640 or 1024"))),
+            r => r.map(|r| r as u32),
+        };
+        let cfg = match &b["cfg"] {
+            Value::Null => None,
+            v => {
+                let x = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(|| bad("cfg: a number".into()))?;
+                if !(1.0..=20.0).contains(&x) {
+                    return Err(bad(format!("cfg {x}: from 1 to 20")));
+                }
+                Some(x as f32)
+            }
+        };
+        let seed = num("seed", 0, u64::MAX)?.unwrap_or(0);
+        let url = b["response_format"].as_str() != Some("b64_json");
+        if url && self.out_dir.is_none() {
+            return Err(bad("response_format url / blob: this server keeps no files (start it with an output directory, or ask b64_json)".into()));
+        }
+        let req = nextsycl_image::LayersRequest {
+            picture: pic,
+            caption: b["prompt"].as_str().filter(|p| !p.trim().is_empty()).map(str::to_string),
+            negative: b["negative_prompt"].as_str().map(str::to_string),
+            layers,
+            steps,
+            cfg,
+            resolution,
+            seed,
+            cfg_normalize: flag("cfg_normalize")?,
+            use_en_prompt: flag("use_en_prompt")?.unwrap_or(true),
+            extra: Default::default(),
+        };
+        let (pw, ph) = (req.picture.width, req.picture.height);
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let g = self.engine.lock().unwrap_or_else(|p| p.into_inner());
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        let (engine, _) = match g.as_ref() {
+            None => return Err((503, "the engine is not loaded".into())),
+            Some((e, _)) if !e.decomposes() => return Err(bad(format!("{} does not decompose pictures into layers (qwen-image-layered-q8 does)", self.model))),
+            Some(x) => x,
+        };
+        let Some(_running) = self.cancel.begin(b["request_id"].as_str()) else {
+            return Err((499, "cancelled".into()));
+        };
+        let j0 = self.tele.joules();
+        let t0 = Instant::now();
+        let what = format!("{layers} layers of a {pw}x{ph} picture");
+        let p = &self.progress;
+        *p.lock().unwrap() = json!({"busy": true, "prompt": what, "at": 0, "of": steps.unwrap_or(50), "phase": "caption", "seconds": 0.0});
+        let out = engine.decompose(&req, &mut |st| {
+            *p.lock().unwrap() = json!({"busy": true, "prompt": what, "at": st.at, "of": st.of, "phase": if st.at == 0 { "caption" } else { "layers" },
+                                        "seconds": st.seconds});
+            if self.cancel.stopping() {
+                return Err(nextsycl_core::Error("cancelled".into()));
+            }
+            Ok(())
+        });
+        *p.lock().unwrap() = json!({"busy": false});
+        let out = out.map_err(|e| crate::engine_status(e, 400))?;
+        let seconds = t0.elapsed().as_secs_f64();
+        let wh = match (j0, self.tele.joules()) {
+            (Some(a), Some(b)) if b >= a => Some((b - a) / 3600.0),
+            _ => None,
+        };
+        let stem = format!("{}-{}", unique(), self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
+        let mut data = Vec::with_capacity(out.layers.len());
+        for (i, layer) in out.layers.iter().enumerate() {
+            let meta = [("prompt", out.caption.clone()), ("model", self.model.clone()), ("seed", seed.to_string()), ("layer", i.to_string()),
+                        ("size", format!("{}x{}", layer.width, layer.height)), ("steps", out.steps.to_string()), ("seconds", format!("{seconds:.2}"))];
+            let png = layer.png_bytes(&meta).map_err(|e| (500u16, e))?;
+            let mut item = json!({"index": i, "width": layer.width, "height": layer.height});
+            if let Some(dir) = &self.out_dir {
+                use std::io::Write;
+                let name = format!("{stem}-layer{i}.png");
+                claim(&dir.join(&name))?.write_all(&png).map_err(|e| (500u16, format!("{}: {e}", dir.display())))?;
+                let mut h = self.history.lock().unwrap();
+                h.push_front(json!({"kind": "layer", "url": format!("/v1/images/files/{name}"), "prompt": out.caption, "seed": seed, "steps": out.steps,
+                                    "width": layer.width, "height": layer.height, "layer": i, "seconds": seconds, "created": now()}));
+                h.truncate(200);
+                if url {
+                    item["url"] = json!(format!("{base}/v1/images/files/{name}"));
+                }
+            }
+            if !url {
+                item["b64_json"] = json!(http::base64(&png));
+            }
+            data.push(item);
+        }
+        Ok(json!({"created": now(), "model": self.model, "data": data, "caption": out.caption, "captioned": out.captioned, "layers": layers,
+                  "width": out.width, "height": out.height, "steps": out.steps, "cfg": cfg.unwrap_or(LAYERS_CFG), "resolution": resolution.unwrap_or(LAYERS_RESOLUTION),
+                  "seed": seed, "nextsycl": {"seconds": seconds, "wh": wh, "steps": out.steps, "seed": seed}}))
     }
 
     /// An upscale request's settings (image.upscale and video.upscale share them)

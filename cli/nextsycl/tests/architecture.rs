@@ -33,6 +33,8 @@
 //! (public /rpc, OpenAI's served paths, /openapi.yml, /health, /cert.pem, pages; the rest under /internal_api/; the
 //! deprecated file links by name until their removal step) and `the_route_scan_reads_each_shape`.
 //!
+//! And a model that decomposes pictures into layers says so in its card: `a_model_that_decomposes_declares_layers_and_resolution`.
+//!
 //! And every model card has a summary of two sentences (model-cards/README.md), shown on the front door's page:
 //! `every_model_card_has_a_two_sentence_summary` (and `the_sentence_count_reads_versions_and_abbreviations`).
 
@@ -448,6 +450,51 @@ fn the_main_page_has_no_model_functionality() {
                 assert!(!text.contains(&call), "{}: the main page calls a model method ({call}...): put it on the model's sub page", p.display());
             }
         }
+    }
+}
+
+/// A model that takes a picture apart into layers (`image.layers`; its engine's `decomposes()`, the card's arch
+/// `qwen-image-layered`) says so in its card - the layer counts and the resolution buckets (`controls.layers`,
+/// `controls.resolution`: model-cards/README.md, Image controls) - and no other card does; the method is declared and its
+/// contract documented, and the backplane's main page has no layers UI (the main-page test above).
+#[test]
+fn a_model_that_decomposes_declares_layers_and_resolution() {
+    let dir = root().join("model-cards/image");
+    let (mut seen, mut bad) = (0, Vec::new());
+    for f in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "yml")) {
+        let card: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let decomposes = card["arch"] == "qwen-image-layered";
+        let has = card["controls"]["layers"].is_object() && card["controls"]["resolution"].is_object();
+        if decomposes {
+            seen += 1;
+            if !has {
+                bad.push(format!("{name}: a model that decomposes declares controls.layers and controls.resolution"));
+            }
+            if card["controls"]["edit"] != serde_json::Value::Null || card["controls"]["transparent"] != true {
+                bad.push(format!("{name}: a model that decomposes takes no edits and makes RGBA pictures"));
+            }
+            for role in ["transformer", "text-encoder", "vae", "tokenizer"] {
+                if card["files"][role].is_null() {
+                    bad.push(format!("{name}: no {role} file"));
+                }
+            }
+        } else if card["controls"].get("layers").is_some() || card["controls"].get("resolution").is_some() {
+            bad.push(format!("{name}: layers / resolution controls are for a model that decomposes"));
+        }
+    }
+    assert!(seen >= 2, "the Qwen-Image-Layered cards were not found ({seen})");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // the method, its contract page and the capability tag are in place
+    let methods = std::fs::read_to_string(root().join("glue/serve/src/home/methods.rs")).unwrap();
+    assert!(methods.contains("#[rpc(name = \"image.layers\""), "image.layers is declared in home/methods.rs");
+    assert!(root().join("docs/api/image-layers.md").is_file(), "docs/api/image-layers.md is the method's contract");
+    let tags = std::fs::read_to_string(root().join("glue/serve/src/home/tags.rs")).unwrap();
+    assert!(tags.contains("(\"layers\", \"layers\")"), "the layers capability has its tag");
+    // it is a job: its queue, backplane and maintenance lists name it
+    for (file, what) in [("jobs.rs", "METHODS"), ("backplane.rs", "RUNS_MODEL"), ("maint.rs", "starts_work")] {
+        let src = std::fs::read_to_string(root().join("glue/serve/src/home").join(file)).unwrap();
+        assert!(src.contains("\"image.layers\""), "{file}: {what} names image.layers");
     }
 }
 
@@ -1313,7 +1360,7 @@ fn every_wfe_page_is_built_and_the_layers_page_is_registered() {
         let p = e.path();
         if p.join("index.html").is_file() {
             let name = p.file_name().unwrap().to_string_lossy().to_string();
-            assert!(list.split(|c| c == '(' || c == ')' || c == ' ').any(|w| w == name), "wfe/{name} is not in build.sh's apps");
+            assert!(list.split(['(', ')', ' ']).any(|w| w == name), "wfe/{name} is not in build.sh's apps");
         }
     }
     let mod_rs = std::fs::read_to_string(root().join("glue/serve/src/home/mod.rs")).unwrap();

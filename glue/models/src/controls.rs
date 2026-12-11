@@ -51,10 +51,12 @@ pub fn size_of(s: &str) -> Option<(u64, u64)> {
 }
 
 /// The block checked: its shape, every range ordered, the default size within its own rules, version 1. The fields
-/// nextcuda's schema 1 has and no others
+/// nextcuda's schema 1 has, and no others but ours for a model that takes a picture apart (image.layers): `layers`, the
+/// layer counts a request may ask for ({min, max, default}, whole, 1 at least), and `resolution`, the working size's
+/// buckets ({values: [whole numbers], default: one of them})
 pub fn check(c: &Value) -> Result<(), String> {
     let o = c.as_object().ok_or("controls: an object")?;
-    const FIELDS: &[&str] = &["version", "steps", "cfg", "negative", "size", "seed", "n", "loras", "edit", "transparent", "sampler", "shift", "options", "note"];
+    const FIELDS: &[&str] = &["version", "steps", "cfg", "negative", "size", "seed", "n", "loras", "edit", "transparent", "sampler", "shift", "options", "note", "layers", "resolution"];
     if let Some(k) = o.keys().find(|k| !FIELDS.contains(&k.as_str())) {
         return Err(format!("controls.{k}: not a field of schema {VERSION}"));
     }
@@ -141,6 +143,21 @@ pub fn check(c: &Value) -> Result<(), String> {
         }
         if ed["strength_with_reference"] == true && (ed["strength"] == false || ed["reference"] == false) {
             return Err("controls.edit.strength_with_reference: needs strength and reference".into());
+        }
+    }
+    if o.contains_key("layers") {
+        let (min, _, _) = range(&c["layers"], "layers", true)?;
+        if min < 1.0 {
+            return Err("controls.layers.min: 1 at least".into());
+        }
+    }
+    if let Some(r) = o.get("resolution") {
+        let vals = r["values"].as_array().filter(|a| !a.is_empty() && a.iter().all(|x| x.as_u64().is_some_and(|n| n > 0))).ok_or("controls.resolution.values: a list of whole numbers (the buckets' side)")?;
+        if !vals.contains(&r["default"]) {
+            return Err("controls.resolution.default: one of values".into());
+        }
+        if let Some(k) = r.as_object().and_then(|o| o.keys().find(|k| !["values", "default"].contains(&k.as_str()))) {
+            return Err(format!("controls.resolution.{k}: not a field (values, default)"));
         }
     }
     if let Some(s) = o.get("sampler") {
@@ -231,6 +248,15 @@ mod tests {
         bad(&|c| c["shift"]["min"] = json!(0), "shift");
         bad(&|c| c["options"][0]["type"] = json!("float"), "options");
         bad(&|c| c["colour"] = json!(1), "colour");
+        // a model that takes a picture apart: layers and the resolution's buckets
+        let mut l = good();
+        l["layers"] = json!({"min": 2, "max": 10, "default": 4});
+        l["resolution"] = json!({"values": [640, 1024], "default": 640});
+        check(&l).unwrap();
+        bad(&|c| c["layers"] = json!({"min": 2, "max": 10, "default": 11}), "layers");
+        bad(&|c| c["layers"] = json!({"min": 0, "max": 10, "default": 4}), "layers.min");
+        bad(&|c| c["resolution"] = json!({"values": [640, 1024], "default": 512}), "resolution.default");
+        bad(&|c| c["resolution"] = json!({"values": [], "default": 640}), "resolution.values");
         let mut c = good();
         c["edit"] = Value::Null;
         c["cfg"] = json!({"min": 1, "max": 30, "default": 4});

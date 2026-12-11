@@ -45,6 +45,8 @@ impl Store for Mem {
             // the clips beside the test's own files (video.control reads its source there)
             "NS_VIDEO_OUT" => Some(self.dir.join("clips").to_string_lossy().into_owned()),
             "NS_BLOB_OUT" => Some(self.dir.join("blobs").to_string_lossy().into_owned()),
+            // the made pictures beside the test's own files (a stand-in image server writes there)
+            "NS_IMAGE_OUT" => Some(self.dir.join("images").to_string_lossy().into_owned()),
             _ => None,
         }
     }
@@ -274,7 +276,7 @@ fn maintenance_refuses_work_and_answers_the_rest() {
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!((st, v["error"]["code"].clone()), (503, json!("maintenance")), "{text}");
     // every way to start work is refused, the newer ones too: upscaling, vectorizing, a recording
-    for method in ["image.upscale", "image.vectorize", "image.remove_background", "video.upscale", "audio.transcribe"] {
+    for method in ["image.upscale", "image.vectorize", "image.remove_background", "image.layers", "video.upscale", "audio.transcribe"] {
         let e = err(&a, method, json!({"image": "AAAA"}));
         assert_eq!(e["code"], "maintenance", "{method} starts work: {e}");
     }
@@ -449,6 +451,168 @@ fn a_background_goes_to_a_remover_and_a_model_that_draws_is_refused_in_the_platf
     let v = ok(&a, "system.version", json!({}));
     assert!(v["methods"].as_array().unwrap().iter().any(|m| m == "image.remove_background"));
     assert!(v["features"].as_array().unwrap().iter().any(|m| m == "image.remove_background"));
+}
+
+
+fn layered_entry() -> Value {
+    let mut m = entry("qwen-image-layered-q8", "image", &[], true);
+    m["arch"] = json!("qwen-image-layered");
+    m
+}
+
+#[test]
+fn layers_go_to_a_model_that_decomposes_and_every_other_model_is_refused_in_one_wording() {
+    let mut drawer = entry("qwen-image-2.1-q8", "image", &[], true);
+    drawer["arch"] = json!("qwen-image-2.1");
+    // only a model that draws: nobody to take a picture apart (409, never retry as is)
+    let a = door("layers-none", vec![drawer.clone()], vec![]);
+    let e = err(&a, "image.layers", json!({"image": "AAAA"}));
+    assert_eq!(e["status"], 409, "{e}");
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("no model that decomposes pictures into layers")), "{e}");
+    let a = door("layers", vec![drawer, layered_entry()], vec![]);
+    // naming a model that draws: invalid_params, at submit - waiting or not
+    for wait in [true, false] {
+        let e = err(&a, "image.layers", json!({"image": "AAAA", "model": "qwen-image-2.1-q8", "wait": wait}));
+        assert_eq!((e["status"].clone(), e["code"].clone(), e["retryable"].clone()), (json!(400), json!("invalid_params"), json!(false)), "{e}");
+        assert_eq!(e["message"], "qwen-image-2.1-q8 does not decompose pictures into layers (qwen-image-layered-q8 does)", "{e}");
+    }
+    // the other way round: the layered model is not asked to draw (image.generate), and is told where to go
+    let e = err(&a, "image.generate", json!({"prompt": "a fox", "model": "qwen-image-layered-q8"}));
+    assert_eq!(e["status"], 400, "{e}");
+    assert!(e["message"].as_str().is_some_and(|m| m.contains("image.layers for qwen-image-layered-q8")), "{e}");
+    // its numbers are checked when the job is submitted (wait: false too), before the picture is read
+    for (k, v, want) in [("layers", json!(1), "layers 1: from 2 to 10"), ("layers", json!(11), "layers 11: from 2 to 10"), ("layers", json!("x"), "image.layers: expected a whole number"),
+                         ("resolution", json!(512), "resolution 512: 640 or 1024"), ("resolution", json!(2048), "resolution 2048: 640 or 1024"),
+                         ("steps", json!(5), "steps 5: from 10 to 100"), ("cfg", json!(0.5), "cfg 0.5: from 1 to 20"), ("response_format", json!("png"), "image.layers:")] {
+        for wait in [true, false] {
+            let e = err(&a, "image.layers", json!({"image": "AAAA", k: v.clone(), "wait": wait}));
+            assert_eq!((e["status"].clone(), e["code"].clone()), (json!(400), json!("invalid_params")), "{k} {v}: {e}");
+            assert!(e["message"].as_str().is_some_and(|m| m.starts_with(want)), "{k} {v}: {e}");
+        }
+    }
+    // the edges of the ranges pass the numbers (and fail only at the picture)
+    for (k, v) in [("layers", json!(2)), ("layers", json!(10)), ("resolution", json!(640)), ("resolution", json!(1024)), ("steps", json!(10)), ("cfg", json!(1))] {
+        let e = err(&a, "image.layers", json!({"image": "AAAA", k: v.clone()}));
+        assert!(e["message"].as_str().is_some_and(|m| m.starts_with("image:")), "{k} {v}: {e}");
+    }
+    // it advertises image.layers and the layers tag, and nothing that draws
+    let all = ok(&a, "system.models", json!({}));
+    let m = all["models"].as_array().unwrap().iter().find(|m| m["id"] == "qwen-image-layered-q8").cloned().expect("listed");
+    assert_eq!(m["methods"], json!(["image.layers"]), "{m}");
+    assert!(m["capabilities"].as_array().unwrap().iter().any(|c| c == "layers"), "{m}");
+    let v = ok(&a, "system.version", json!({}));
+    assert!(v["methods"].as_array().unwrap().iter().any(|m| m == "image.layers"));
+    assert!(v["features"].as_array().unwrap().iter().any(|m| m == "image.layers"));
+    // the document lists it with the request's numbers
+    let (st, doc) = http(&a, "GET", "/openapi.yml", Some(TOKEN), None);
+    assert_eq!(st, 200);
+    assert!(doc.contains("image.layers"), "image.layers is in the document");
+}
+
+/// A stand-in image server holding a model that decomposes: it answers /internal_api/images/layers with `layers + 1` made
+/// files in `out` (each its own bytes) linked as the real server links them, and records the bodies it was sent
+fn fake_layers_server(model: &'static str, out: PathBuf) -> (u16, Arc<Mutex<Vec<Value>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            let end = loop {
+                if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+                match c.read(&mut buf) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                    _ => break raw.len(),
+                }
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&raw[..end]).into_owned();
+            let want: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+            while raw.len() < end + want {
+                match c.read(&mut buf) {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+            let body = match path.as_str() {
+                "/internal_api/info" => json!({"model": model, "loaded_at": 1.0, "idle_exit_s": 600, "idle_since": 1.0, "layers": true}),
+                "/internal_api/progress" => json!({"busy": false, "waiting": 0}),
+                "/internal_api/images/layers" => {
+                    let b: Value = serde_json::from_slice(&raw[end..]).unwrap_or(Value::Null);
+                    let n = b["layers"].as_u64().unwrap_or(4) + 1;
+                    std::fs::create_dir_all(&out).unwrap();
+                    let mut data = Vec::new();
+                    for i in 0..n {
+                        let name = format!("fake-{port}-{}-layer{i}.png", seen.lock().unwrap().len());
+                        let png = nextsycl_image::Picture { width: 2, height: 2, channels: 4, data: vec![(10 * i) as u8; 16] }.png_bytes(&[]).unwrap();
+                        std::fs::write(out.join(&name), png).unwrap();
+                        data.push(json!({"index": i, "width": 2, "height": 2, "url": format!("http://127.0.0.1:{port}/v1/images/files/{name}")}));
+                    }
+                    seen.lock().unwrap().push(b);
+                    json!({"created": 1, "model": model, "data": data, "caption": "a barn", "captioned": true, "layers": n - 1, "width": 2, "height": 2, "steps": 50,
+                           "cfg": 4.0, "resolution": 640, "seed": 0, "nextsycl": {"seconds": 1.5, "steps": 50, "seed": 0}})
+                }
+                _ => json!({}),
+            };
+            let body = body.to_string();
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (port, bodies)
+}
+
+#[test]
+fn a_decomposition_answers_each_layer_as_a_blob_the_picture_going_in_by_file() {
+    let out = std::env::temp_dir().join(format!("nextsycl-front-door-{}-layers-blobs", std::process::id())).join("images");
+    let (port, bodies) = fake_layers_server("qwen-image-layered-q8", out);
+    let ports = Ports { llm: 0, switch: 0, image: port, audio: 0, model3d: 0, image2: 0, audio2: 0, model3d2: 0, video: 0, chat_ui: 0 };
+    let a = door_with("layers-blobs", vec![layered_entry()], vec![], ports);
+    // the picture goes in as a blob
+    let png = nextsycl_image::Picture { width: 4, height: 4, channels: 4, data: vec![200; 64] }.png_bytes(&[]).unwrap();
+    let (_, head, _) = raw(&a, "POST", "/rpc/blob.upload", Some(TOKEN), "Content-Type: image/png\r\n", &png);
+    let id = header_of(&head, "x-blob-id").expect("X-Blob-Id");
+    let r = ok(&a, "image.layers", json!({"image": format!("blob:{id}"), "layers": 3, "label": "barn-layers", "seed": 7}));
+    // layers + 1 items, each with its blob id: the bytes the server made
+    let data = r["data"].as_array().unwrap_or_else(|| panic!("no data: {r}"));
+    assert_eq!(data.len(), 4, "{r}");
+    let mut ids = std::collections::BTreeSet::new();
+    for (i, d) in data.iter().enumerate() {
+        assert_eq!(d["index"], json!(i), "{d}");
+        let lid = d["id"].as_str().unwrap_or_else(|| panic!("layer {i} has no blob id: {d}"));
+        assert!(lid.len() == 32 && lid.chars().all(|c| c.is_ascii_hexdigit()), "{lid}");
+        ids.insert(lid.to_string());
+        let (st, head, bytes) = raw(&a, "POST", "/rpc/blob.download", Some(TOKEN), "Content-Type: application/json\r\n", json!({"id": lid}).to_string().as_bytes());
+        assert_eq!((st, header_of(&head, "content-type").as_deref()), (200, Some("image/png")), "{head}");
+        let want = nextsycl_image::Picture { width: 2, height: 2, channels: 4, data: vec![(10 * i) as u8; 16] }.png_bytes(&[]).unwrap();
+        assert_eq!(bytes, want, "layer {i}: the blob is the file the server made");
+        assert!(d.get("b64_json").is_none(), "no bytes inline unless asked: {d}");
+    }
+    assert_eq!(ids.len(), 4, "four different layers, four ids");
+    assert_eq!((r["caption"].clone(), r["captioned"].clone()), (json!("a barn"), json!(true)), "{r}");
+    // what the server was sent: the model, the picture as the blob's own file (no bytes on the hop), the links asked for
+    let sent = bodies.lock().unwrap()[0].clone();
+    assert_eq!((sent["model"].clone(), sent["layers"].clone(), sent["seed"].clone(), sent["response_format"].clone()), (json!("qwen-image-layered-q8"), json!(3), json!(7), json!("url")), "{sent}");
+    assert!(sent["image"].as_str().is_some_and(|i| i.starts_with("nsfile:")), "{sent}");
+    // response_format blob is asked of the server as url; the ids are the answer all the same
+    let r = ok(&a, "image.layers", json!({"image": format!("blob:{id}"), "layers": 2, "response_format": "blob", "label": "barn-layers-2"}));
+    assert_eq!(r["data"].as_array().unwrap().len(), 3, "{r}");
+    assert!(r["data"].as_array().unwrap().iter().all(|d| d["id"].is_string()), "{r}");
+    assert_eq!(bodies.lock().unwrap()[1]["response_format"], json!("url"));
+    // a layer's id goes back in: recursive decomposition (the id is a picture)
+    let first = data[1]["id"].as_str().unwrap();
+    let r = ok(&a, "image.layers", json!({"image": format!("blob:{first}"), "layers": 2, "label": "barn-layers-3"}));
+    assert_eq!(r["data"].as_array().unwrap().len(), 3, "{r}");
+    // a blob that is not here: 404 naming the field
+    let e = err(&a, "image.layers", json!({"image": "blob:00000000000000000000000000000000"}));
+    assert!(e["status"] == 404 && e["message"].as_str().is_some_and(|m| m.starts_with("image:")), "{e}");
 }
 
 #[test]

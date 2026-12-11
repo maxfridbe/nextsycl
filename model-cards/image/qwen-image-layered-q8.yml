@@ -1,0 +1,163 @@
+# Qwen-Image-Layered Q8_0 (a picture taken apart into RGBA layers)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: qwen-image-layered-q8
+kind: image
+family: Qwen
+released: 2025-12-17             # Hugging Face createdAt of Qwen/Qwen-Image-Layered (the original model)
+arch: qwen-image-layered
+license: apache-2.0
+commercial: true
+title: Qwen-Image-Layered Q8_0 (one picture to RGBA layers)
+summary: 'Qwen''s Qwen-Image-Layered at Q8_0: takes one picture and a layer count and answers it as that many transparent RGBA layers - background, objects, text - each editable on its own, captioning the picture itself when it is given no prompt. The near-lossless quantization (22.4 GB of weights, 39.2 GB to download with the text encoder); Apache-2.0, commercial use allowed.'
+about: 'Qwen''s 20B Qwen-Image-Layered (Q8_0 GGUF by unsloth): a Qwen-Image DiT with a layer-aware 3D rotary embedding, the Qwen2.5-VL 7B text encoder (it also writes the caption), and an RGBA VAE; 2 to 10 layers (trained on 3 to 8), working size 640 or 1024, true guidance 4 over 50 steps. image.layers; a layer sent back in is split again'
+gpus: '0'
+vram_gib: 24.5                 # an estimate (the engine's measurement replaces it)
+defaults:
+  steps: 50
+  cfg: 4.0
+  size: 640x640
+  layers: 4
+  resolution: 640
+env: {}
+trained_resolution:
+  sizes: ['640x640']
+  pixels: [409600, 1048576]
+  note: 'Trained on buckets of about 640 x 640 and 1024 x 1024 pixels (the picture is scaled to the bucket, its aspect kept): the 640 bucket is the default and the better trained; docs/ports/qwen-image-layered.md.'
+files:
+  transformer:
+    key: qil-q80
+    url: https://huggingface.co/unsloth/Qwen-Image-Layered-GGUF/resolve/4bb0a560b7a8fb190b10498992ea39af5a80ff04/qwen-image-layered-Q8_0.gguf
+    size: 22354602624
+    sha256: ca29ba73b924f1e15c2412d450ad494a3820a913641737d201a6113a79b49155
+    path: qwen-image-layered/diffusion_models/qwen-image-layered-Q8_0.gguf
+  transformer-config:
+    key: qil-transformer-config
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/transformer/config.json
+    size: 424
+    sha256: 74f0a7be28597c3331c7fd1198a6094f64470281d380d7b7d66e14582a1ef3e2
+    path: qwen-image-layered/transformer-config.json
+  text-encoder:
+    key: qil-te-1
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/text_encoder/model-00001-of-00004.safetensors
+    size: 4968243304
+    sha256: d725335e4ea2399be706469e4b8807716a8fa64bd03468252e9f7acf2415fee4
+    path: qwen-image-layered/text_encoder/model-00001-of-00004.safetensors
+  text-encoder-2:
+    key: qil-te-2
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/text_encoder/model-00002-of-00004.safetensors
+    size: 4991495816
+    sha256: b1830db6908dcc76df3a71492acbcf2b8cac130114cf1f3c2d9edae8de8c6de3
+    path: qwen-image-layered/text_encoder/model-00002-of-00004.safetensors
+  text-encoder-3:
+    key: qil-te-3
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/text_encoder/model-00003-of-00004.safetensors
+    size: 4932751040
+    sha256: 09c1807c6d00d7cab94f7db39d4c02ebb8537225ccde383861ac48db97945aa6
+    path: qwen-image-layered/text_encoder/model-00003-of-00004.safetensors
+  text-encoder-4:
+    key: qil-te-4
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/text_encoder/model-00004-of-00004.safetensors
+    size: 1691924384
+    sha256: 5dd068336d14d45ffb43cef374d286cc6ba9d8741b028f90a7d040d847961f4a
+    path: qwen-image-layered/text_encoder/model-00004-of-00004.safetensors
+  text-encoder-index:
+    key: qil-te-index
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/text_encoder/model.safetensors.index.json
+    size: 57619
+    sha256: 3067e9b0f35596ff3426a0d0ec8c982a51fa1e110c4fc30dcf3be9ea37409df6
+    path: qwen-image-layered/text_encoder/model.safetensors.index.json
+  text-encoder-config:
+    key: qil-te-config
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/text_encoder/config.json
+    size: 1489
+    sha256: dd3751d7ec57b72c4ec75a7fdd700da066222904640001954fa1448b4b3271fe
+    path: qwen-image-layered/text_encoder/config.json
+  vae:
+    key: qil-vae
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/vae/diffusion_pytorch_model.safetensors
+    size: 253817336
+    sha256: 06520463778e64dca1039c7447890065ee220bc408d15412182e5c3e06f304f1
+    path: qwen-image-layered/vae/diffusion_pytorch_model.safetensors
+  vae-config:
+    key: qil-vae-config
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/vae/config.json
+    size: 753
+    sha256: 438ecd28c4c248b83d1d3adfbf8e6c9405ec3c4e0a20539cd43e28a830430a2b
+    path: qwen-image-layered/vae/config.json
+  tokenizer:
+    key: qil-tokenizer
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/processor/tokenizer.json
+    size: 11421896
+    sha256: 9c5ae00e602b8860cbd784ba82a8aa14e8feecec692e7076590d014d7b7fdafa
+    path: qwen-image-layered/processor/tokenizer.json
+  processor-added-tokens:
+    key: qil-proc-added-tokens
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/processor/added_tokens.json
+    size: 605
+    sha256: 58b54bbe36fc752f79a24a271ef66a0a0830054b4dfad94bde757d851968060b
+    path: qwen-image-layered/processor/added_tokens.json
+  processor-chat-template:
+    key: qil-proc-chat-template
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/processor/chat_template.json
+    size: 1049
+    sha256: 94174d7176c52a7192f96fc34eb2cf23c7c2059d63cdbfadca1586ba89731fb7
+    path: qwen-image-layered/processor/chat_template.json
+  processor-merges:
+    key: qil-proc-merges
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/processor/merges.txt
+    size: 1671853
+    sha256: 8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5
+    path: qwen-image-layered/processor/merges.txt
+  processor-preprocessor-config:
+    key: qil-proc-preprocessor-config
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/processor/preprocessor_config.json
+    size: 572
+    sha256: 29d27c703e5186231bc2ca07a876738a9f67ef5cb300ea2f72cf4048170d090d
+    path: qwen-image-layered/processor/preprocessor_config.json
+  processor-special-tokens-map:
+    key: qil-proc-special-tokens-map
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/processor/special_tokens_map.json
+    size: 613
+    sha256: 76862e765266b85aa9459767e33cbaf13970f327a0e88d1c65846c2ddd3a1ecd
+    path: qwen-image-layered/processor/special_tokens_map.json
+  processor-tokenizer-config:
+    key: qil-proc-tokenizer-config
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/processor/tokenizer_config.json
+    size: 7297
+    sha256: 25b69e8537bdfad786fe0830bc02d33d9daffdb9186cfb71c86805703abb8465
+    path: qwen-image-layered/processor/tokenizer_config.json
+  processor-vocab:
+    key: qil-proc-vocab
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/processor/vocab.json
+    size: 2776833
+    sha256: ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910
+    path: qwen-image-layered/processor/vocab.json
+  scheduler-config:
+    key: qil-scheduler-config
+    url: https://huggingface.co/Qwen/Qwen-Image-Layered/resolve/8f0ca708dfff6ba1dd5f2d85d78f8c108a040bcf/scheduler/scheduler_config.json
+    size: 482
+    sha256: 62feb23bf1a8a59695435a23caed6cd073d6ed5b1175e15d1e937ec8c055ef1a
+    path: qwen-image-layered/scheduler_config.json
+guide: guides/qwen-image-layered.md
+encoder:                         # its text encoder (image.describe describer native would read the same files; it captions the picture here)
+  name: Qwen2.5-VL-7B-Instruct
+  sees: true
+controls:                        # its request rules (model-cards/README.md, Image controls; schema 1, plus layers and resolution)
+  version: 1
+  steps: {min: 10, max: 100, default: 50}
+  cfg: {min: 1, max: 20, default: 4}      # true guidance against the negative prompt; 1: off (one pass a step)
+  negative: true
+  size:                          # not a request's size: the picture's own, scaled to the resolution's bucket (the layers come back at it)
+    min_side: 64
+    max_side: 2048
+    multiple: 16
+    max_pixels: 1048576
+    default: 640x640
+  seed: true
+  n: 1
+  loras: false
+  edit: null
+  transparent: true              # every layer is RGBA
+  layers: {min: 2, max: 10, default: 4}   # the layers a request may ask for (trained on 3 to 8)
+  resolution: {values: [640, 1024], default: 640}   # the working size's buckets
+  note: 'Qwen-Image-Layered: one picture in, 2 to 10 RGBA layers out; 50 steps, guidance 4, 640 bucket'
