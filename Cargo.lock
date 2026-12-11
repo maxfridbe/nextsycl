@@ -891,6 +891,7 @@ dependencies = [
  "nextsycl-image-flashvsr",
  "nextsycl-image-h3image",
  "nextsycl-image-hunyuanimage21",
+ "nextsycl-image-ideogram",
  "nextsycl-image-janus",
  "nextsycl-image-jeveration",
  "nextsycl-image-mingimage",
@@ -1357,6 +1358,18 @@ dependencies = [
  "nextsycl-image",
  "nextsycl-tok",
  "serde_json",
+]
+
+[[package]]
+name = "nextsycl-image-ideogram"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
+ "nextsycl-image",
+ "nextsycl-qwen3vl",
+ "nextsycl-tok",
 ]
 
 [[package]]

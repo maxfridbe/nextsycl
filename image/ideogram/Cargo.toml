@@ -1,0 +1,14 @@
+[package]
+name = "nextsycl-image-ideogram"
+description = "Ideogram-4.6-dev (Ideogram AI, non-commercial): a 34-layer single-stream DiT over Qwen3-VL-8B hidden states, FLUX.2 VAE, text to image and reference edits; Rust and SYCL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-image.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-tok.workspace = true
+nextsycl-qwen3vl.workspace = true

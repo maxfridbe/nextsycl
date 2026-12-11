@@ -36,6 +36,7 @@ nextsycl-image-olmocr2.workspace = true
 nextsycl-image-hunyuanimage21.workspace = true
 nextsycl-image-mingimage.workspace = true
 nextsycl-image-zimage.workspace = true
+nextsycl-image-ideogram.workspace = true
 nextsycl-image-jeveration.workspace = true
 nextsycl-image-janus.workspace = true
 nextsycl-llm-llama.workspace = true

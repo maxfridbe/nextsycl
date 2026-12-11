@@ -40,7 +40,7 @@ nextsycl image engines | selftest [--gpu N]";
 pub fn engines() -> Vec<nextsycl_image::ImageKind> {
     vec![nextsycl_image_qwenimage21::kind(), nextsycl_image_unlimitedocr::kind(), nextsycl_image_unlimitedocr::svg_kind(), nextsycl_image_paddleocrvl::kind(), nextsycl_image_olmocr2::kind(), nextsycl_image_hunyuanimage21::kind(),
          nextsycl_image_upscale::kind(), nextsycl_image_starvector::kind(), nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(),
-         nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_janus::kind(), nextsycl_image_jeveration::kind(),
+         nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_ideogram::kind(), nextsycl_image_janus::kind(), nextsycl_image_jeveration::kind(),
          nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()]
 }
 
@@ -815,6 +815,15 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         println!("worst relative error {worst:.2e}");
         return Ok(());
     }
+    if m["arch"].as_str() == Some(nextsycl_image_ideogram::ARCH) {
+        let gs = gpus(args)?;
+        let mut log = |s: String| eprintln!("{s}");
+        let e = nextsycl_image_ideogram::Ideogram::load(&files, &gs, &mut log).map_err(|e| e.0)?;
+        let st = opt(args, "--stages").unwrap_or("sigmas,dit,steps,vae");
+        let worst = nextsycl_image_ideogram::check::run(&e, dir, &st.split(',').collect::<Vec<_>>(), &mut log).map_err(|e| e.0)?;
+        println!("worst relative error {worst:.2e}");
+        return Ok(());
+    }
     if m["arch"].as_str() == Some(nextsycl_image_janus::ARCH) {
         let gs = gpus(args)?;
         let mut log = |s: String| eprintln!("{s}");
@@ -876,7 +885,7 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
     if m["arch"] != nextsycl_image_qwenimage21::ARCH {
         return Err(format!("check knows {}, {}, {}, {}, {}, {}, {} and the OCR engines", nextsycl_image_qwenimage21::ARCH, nextsycl_image_hunyuanimage21::ARCH,
                            nextsycl_image_mingimage::ARCH, nextsycl_image_mossimage::ARCH, nextsycl_image_ph3image::ARCH, nextsycl_image_h3image::ARCH,
-                           nextsycl_image_zimage::ARCH));
+                           nextsycl_image_zimage::ARCH, nextsycl_image_ideogram::ARCH));
     }
     let stages: Vec<&str> = opt(args, "--stages").unwrap_or("te,dit,vae").split(',').collect(); // + edit-pre, edit-te, edit-vae, edit-dit
     let i: usize = opt(args, "--gpu").and_then(|v| v.parse().ok()).unwrap_or(0);
