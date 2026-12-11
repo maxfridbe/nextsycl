@@ -27,14 +27,21 @@ input. The pipeline is diffusers' `QwenImageLayeredPipeline`.
 ## The engine
 
 - **bf16 compute, f32 residual streams**, weights as stored (BF16 and Q8_0 / Q4_K / Q5_K / Q6_K through the shared
-  `linear` / `linear_q`; no tuning of any shared kernel). Modulation is the same for every row and both guidance passes: computed
-  once per step on the card and read back.
+  `linear` / `linear_q`; no tuning of any shared kernel), or - `NS_QIL_INT8`, which the Q8_0 card sets to `all` - the block
+  matrices in **int8 ConvRot** (rotated by the 256 x 256 Hadamard matrix along their inputs and quantized per row at load, the
+  activations per row on the fly by the shared `int8_linear`: the card's int8 rate). Modulation is the same for every row and
+  both guidance passes: computed once per step on the card and read back.
+- **Joint attention on the engine's silo** (`kernels/image/qwenimagelayered/silo`, `dist/silo/libnextsycl-qwenimagelayered.so`)
+  from 8,192 tokens (every request): the shared form's SageAttention arithmetic and kernel (ARK's int8 one), with its own
+  streaming passes around the kernel over the float32 q | k | v. Without the silo (or `NS_QIL_SILO_SAGE=0`) the shared
+  kernels' attention.
 - **q | k | v are float32 between the projection and the attention**, v's weights 1/64 and the output projection's 64x (exact in
   bf16): see Gotchas.
 - **Text encoder streamed**: the DiT (21.0 GiB of the Q8_0 file) stays on the card; the 14 GiB bf16 text tower is read layer by
   layer from the page cache for all prompts at once (about 4-30 s a request, cached per prompt: the last 8 prompts' hidden
-  states, the prompt-cache rule). **Auto-caption** needs the whole model, so it frees the transformer, loads the Qwen2.5-VL
-  decoder + vision tower, writes the caption, frees them and reloads the transformer (about 20 s; a repeat of the same
+  states, the prompt-cache rule). **Auto-caption** needs the whole model beside the transformer, which does not fit: it parks the
+  transformer's last blocks in host memory (as many as the captioner needs: 18 of 60, 5.8 GiB, with int8), loads the Qwen2.5-VL
+  decoder + vision tower, writes the caption, frees them and copies the blocks back (0.9 s out, 0.5 s back; a repeat of the same
   picture, bucket and language comes from a 16-entry cache in 0 s). See "Caption".
 - Engine returns the **layers only, bottom first** (the background is item 0); the API, docs, spec and the page agree and an
   architecture test keeps it so.
@@ -55,6 +62,10 @@ reference's noise fed to the engine. Numbers are relative L2 error on the B70.
 | DiT prediction, step 0 / step 1 | 2.7e-2 / 6.7e-2 |
 | latents after step 0 / step 1 | 2.7e-2 / 1.0e-1 |
 | auto-caption: processor pixels / vision tokens / first logits / greedy tokens | 1.2e-7 / 8.4e-4 - 2.9e-3 / 1.1e-2 (same argmax) / 64 of 64 agree on both test pictures |
+| DiT prediction step 0, int8 all + the silo's Sage (ARK's kernel; forced at this size), 2026-12-11 | 4.12e-2 (the shared bf16 Sage 4.90e-2; half attention, as this size runs, 2.58e-2) |
+
+Two runs of the same code differ by 0.9-1.2e-2 at step 0 (non-deterministic kernels' last bits, amplified by the same
+sensitivity): changes are judged against that, not against zero (Speed, the 2026-12-11 round).
 
 The DiT error is **not a bug but this model's sensitivity**, and it is why the target "5e-3 per step" is not reachable in
 bf16. The evidence:
@@ -108,7 +119,7 @@ and 50 % for attention:
 Memory: the weights as stored 21.0 GiB (Q8_0) plus activations (q|k|v in f32 is 3 x 4 B per channel and token: 1.4 GB at 24k
 tokens, 2.3 GB at 41k; the f32 residuals 0.5 and 0.7 GB; the FFN hidden 1 GB) and the pool the kernels keep.
 
-**Measured** (`qilcheck bench`, random tokens through the real denoiser, the dumped prompts' hidden states, seconds per step
+**Measured at the port, before the speed round** (`qilcheck bench`, random tokens through the real denoiser, the dumped prompts' hidden states, seconds per step
 for both passes; whole-run VRAM from the card after the run; host RAM peak resident 0.65 GB):
 
 | size, layers | tokens | estimate s/step | B70 s/step | B65 s/step | B70 / B65 card used (GiB) | 50 steps B70 / B65 |
@@ -129,15 +140,92 @@ groups are 19 % of a step at this size and shrink to a few percent at 1024 (atte
 at 640 x 4 (estimate 3.7 s, measured 5.2 s), and the larger cases are within a few percent of the estimate (attention
 dominated, 1024 x 8 layers is faster than estimated because the int8 kernel beats the 50 % assumed).
 
-**What was not done, and why.**
-- *Batching the two guidance passes into one launch per GEMM*: the GEMMs are compute-bound (M is 9,600 rows), so doubling M
-  adds nothing; the only saving is the Q8_0 -> bf16 slice expansion done twice per step, about 0.1 s of 5.
-- *int8 XMX products for the Q8_0 weights*: the shared `int8_linear` takes per-output-channel scales (ComfyUI int8), the file
-  has per-32-element ones: using it would mean re-quantising the weights, and int8 activations on a model whose residual
-  stream reaches 3e10 and whose attention is an argmax would need ConvRot-style rotation to keep the quality. Not attempted;
-  it needs its own parity study.
-- *Attention*: already the int8 SageAttention / ARK kernel from S = 8192; at 640 x 4 layers it is at about 45 % of bf16 peak.
-  Left as is: nothing tuned in a silo for this model.
+### Speed round (2026-12-11): int8 products, the attention's silo, guidance batching measured, caption parking
+
+**Estimate (written before measuring).** At 640 x 4 layers on the B70 the block products were 2.5 s of a 5.0 s step (QIL_PROF
+above): on the int8 rate (twice bf16's) they would take ~1.25 s, the activations' rotation and quantization added. The
+attention's passes around the Sage kernel (k's mean one column a work-item, three element-wise launches, a half result
+converted) were taken as ~40 % of its 13.7 ms a call, as at P-H3-Image: ~0.65 s a step. Estimate: 5.2 -> ~3.3 s a step,
+and more at 1024 for the products, less for the attention (its kernel grows as S^2, the passes as S).
+
+**What was done** (each measured alone, kept only if it won):
+
+1. **int8 ConvRot block matrices** (`NS_QIL_INT8`, the Q8_0 card: `all`). Each block matrix (both streams' q|k|v, output,
+   MLP; `txt` for the text stream's) is expanded to float32 on the card from its stored parts (Q8_0 / bf16; the q and k rows
+   permuted as stored bytes), rotated along its inputs by the 256 x 256 Hadamard matrix (a product on the card) and
+   quantized per row; v's 1/64 and the output's 64 go into the row scales (exact). The products are the shared
+   `int8_linear` (activations rotated and quantized per row on the fly): block 0's image products at 9,600 rows take
+   19.3 ms against 37.2 ms as stored (`qilcheck gemm`), 1.93x. The transformer is 19.5 GiB on the card instead of 24.2.
+
+   Which matrices (B70, 640 x 4, `qilcheck bench`, the shared attention; DiT prediction at 256 px / 2 layers, step 0):
+
+   | NS_QIL_INT8 | s/step | step 0 against the bf16 run | step 0 against the reference |
+   |---|---|---|---|
+   | 0 (as stored) | 5.19 | (the same run again: 9.4e-3) | 2.58e-2 |
+   | mlp | 4.35 | 1.75e-2 | 2.81e-2 |
+   | mlp,txt | 4.25 | 1.88e-2 | 2.90e-2 |
+   | out,mlp | 4.33 | 1.96e-2 | 3.12e-2 |
+   | out,mlp,txt | 4.21 | 2.32e-2 | 3.68e-2 |
+   | all | 3.95 | 1.91e-2 | 2.76e-2 |
+
+   Every choice moves the prediction by about twice what two runs of the same bf16 code differ by (this model's sensitivity:
+   the non-deterministic kernels' last bits, amplified - see Parity); none is measurably closer to the reference than
+   another, so the fastest, `all`, is the card's setting. At 640 x 4 against the bf16 run with the same attention: 1.90e-2
+   (run to run 1.10e-2). The Q4_K_M card stays as stored (`NS_QIL_INT8` 0: its K-quants are smaller than int8).
+
+2. **The joint attention on a silo** (`kernels/image/qwenimagelayered/silo`, `NS_QIL_SILO_SAGE`). The shared form's Sage
+   arithmetic (q and k - k's mean to int8 per head and 64 rows, v in half) with MiniMax-H3-Image's silo passes copied and
+   changed to read the engine's float32 q | k | v (k's column sums in parallel slices with atomics; q, k, v in one launch of
+   32-byte loads) and its sycl-tla kernel copied (`silo/tla`, the scale folded into the exponent, bfloat16 written by the
+   kernel; `NS_QIL_SAGE_TLA=0`: ARK's kernel and a result pass). From 8,192 tokens, like the shared form, so every size
+   computes what it did. At 640 x 4 an attention takes 8.0 ms (preparation 1.3, kernel 6.7 at ~169 TFLOPS) against 13.7.
+
+   Parity (the shared form's Sage forced at 256 px with NSD_SAGE_MIN_S=0, and at 640 x 4 one step): the shared form against
+   itself run to run 1.21e-2 / 1.10e-2; the silo with its kernel 1.41e-2 / 1.22e-2, with ARK's 1.26e-2 / 1.21e-2; all three
+   4.7-4.9e-2 from the reference at 256 px (Sage itself costs that against the half attention there, 2.6e-2 - why the
+   shared form starts it at 8,192). Speed at 640 x 4 (3 steps, the last): bf16 5.20 -> 4.65 with ARK's kernel; int8 3.96
+   -> 3.43 (ARK's) -> **3.34** (the silo's own).
+
+   A first run of this comparison went wrong: the dist the runs used had no `libnextsycl-flash.so`, so the shared form and
+   the silo with ARK's kernel both fell back to oneDNN's half attention, and the silo's own kernel (the only Sage in that
+   comparison) looked 3.7e-2 off. The runner now copies the library and every log line shows the attention it loaded.
+
+3. **Batching the two guidance passes** (one product of 2 n rows for the image stream; the text streams and attentions stay
+   apart). Measured (`qilcheck gemm`, block 0's four image products, median of 5): as stored at 640 x 4 37.17 ms for two
+   passes against 37.03 batched (-0.4 %); int8 19.30 against 19.34 (+0.2 %) at 640 x 4 and 86.78 against 89.07 (+2.6 %)
+   at 1024 x 8. The products are compute-bound at these row counts: nothing to gain, not done.
+
+4. **The caption's transformer reload** replaced by parking the last blocks in host memory (see Caption): 0.9 s out and 0.5 s
+   back, where the reload took 7.7 s with the file in the page cache and 39 s without.
+
+**Measured after** (`qilcheck bench`, seconds a step for both passes, the second of two steps - the first carries the
+primitives' warm-up; before = as stored and the shared attention, after = the defaults: int8 all and the silo; card memory
+after the run; 2026-12-11, both cards in the same hour, each pair back to back):
+
+| size, layers | tokens | B70 before | B70 after | | B65 before | B65 after | | card used before / after (GiB) |
+|---|---|---|---|---|---|---|---|---|
+| 640, 4 | 9,600 | 5.21 | **3.33** | 1.56x | 7.89 | **4.97** | 1.59x | 25.7 / 20.3 |
+| 640, 8 | 16,000 | 9.24 | **6.19** | 1.49x | 14.20 | **9.45** | 1.50x | 26.1 / 20.4 |
+| 1024, 4 | 24,576 | 16.09 | **11.44** | 1.41x | 26.08 | **18.72** | 1.39x | 26.6 / 20.5 |
+| 1024, 8 | 40,960 | 33.69 | **25.50** | 1.32x | 52.06 | **39.38** | 1.32x | 27.7 / 20.7 |
+
+50 steps after: B70 2.8 / 5.2 / 9.5 / 21.3 min, B65 4.1 / 7.9 / 15.6 / 32.8 min (the four rows; the steps only). The gain
+shrinks with the size because the attention's kernel (unchanged arithmetic, S^2) takes a larger share; the card memory is
+the same on both cards.
+
+Whole run, 640 x 640, 4 layers, 50 steps, the made-up scene with its caption given, B70 (qilcheck gen, the text encoder and
+VAE included): before 291.7 s, after **172.6 s** (1.69x; 197.8 s in a second run while other work held the box). The layers
+(`reference/qwenimagelayered/cmp_layers.py`, RGBA PSNR against the before run): background 37.9 dB, sun + cloud + hills 35.1, hills 35.4, house +
+text 33.5, the composites 41.6 dB apart and both 35 dB from the picture; the same split into the same four layers (looked
+at). Two bf16 runs (this one and the port's of 2026-12-11 morning) are 39.5-42.7 dB apart, composites 45.3 dB.
+
+**Left** (not done here): fusing the elementwise groups (layer norms, gelu, gate-adds, rope: ~0.8 s of a 3.3 s step at
+640 x 4) into the products' epilogues or each other in the silo; q and k quantized straight out of the rope (skipping their
+float32 write and read: most of the attention's 1.3 ms preparation); the text stream's products at a few dozen rows are
+bound by reading their weights; the captioner's own load (7-36 s from the page cache, the 2 TB drive when cold) - a
+captioner kept resident would need the transformer smaller than this card allows.
+
+**Older notes (before this round).**
 - *Fusing gate-add + layer-norm and gelu into the GEMM epilogue* (about 10 % at 640 x 4): silo work not done.
 
 ## Caption
@@ -145,10 +233,19 @@ dominated, 1024 x 8 layers is faster than estimated because the int8 kernel beat
 With no prompt (`caption` empty or blank) the engine writes one the way `get_image_caption` does: the pipeline's English
 (or, with `use_en_prompt` false, Chinese) annotator prompt with the picture, the whole Qwen2.5-VL (a float32 vision tower,
 14.1 GB of bf16 decoder) greedy until `<|im_end|>`, at most 512 tokens, special tokens dropped, text stripped; `captioned`
-is true in the answer. The transformer cannot stay resident beside the model (32 GB cards), so the request frees it, runs the
-captioner, frees that and reloads the transformer; if the caption fails the transformer is reloaded anyway. Measured on the
-B65: transformer off 0.1 s, captioner load 6.5-8.3 s (17 s cold), vision 0.4-1.1 s, prompt pass 0.7 s, 34.5 tokens/s, the
-transformer back 9-10 s: about 20 s a request. Captions the engine wrote, verbatim:
+is true in the answer. The transformer cannot stay resident beside the captioner on a 32 GB card (int8 transformer 19.5 GiB,
+captioner ~16 GiB with its pass, 1.5 GiB kept free), so the request **parks the transformer's last blocks in host memory**,
+one block at a time until the card has the captioner's room (`Dit::park`), runs the captioner, frees it and copies the blocks
+back (`Dit::unpark`); if a block cannot come back the transformer is loaded again from its file, and a request finding blocks
+still parked brings them back first. `NS_QIL_CAPTION_PARK=0` is the old way: the whole transformer freed and loaded again
+from its file after the caption.
+
+Measured on the B70 (int8 transformer, the made-up scene, 91 tokens; 2026-12-11): parked 18 blocks (5.8 GiB) in 0.9 s, back
+in 0.5 s; freed and reloaded instead: 0.1 s and 7.7 s with the GGUF in the page cache, 39.1 s when it was not (a 21 GB file
+on the 2 TB drive, read again each caption - which also pushes the text encoder's files out of the cache). The captioner's
+own load is the same either way and depends on the page cache alone: 7.0-36 s in these runs (the box shared with other
+work), vision 0.7 s, prompt 0.4 s, 35 tokens/s. Host memory: the parked blocks only, for the caption's length. Earlier
+(before parking, B65): transformer back 9-10 s. Captions the engine wrote, verbatim:
 
 - the made-up scene (640 x 640): "A bright, sunny day with a clear blue sky. A single white cloud floats near the top left,
   while a bright yellow sun shines in the upper right corner. Below, a red house with a brown triangular roof sits nestled
@@ -172,8 +269,11 @@ Result of a 50-step, 4-layer, 640 x 640 run on the B70 of a made-up scene (blue 
 and the word HELLO): 292 s, layers background first: the sky; the sun and the cloud; the hills; the house and the text.
 
 Q4_K_M (B70, same scene, auto-caption, 25 steps): 174 s including the caption (91 tokens, 32 tok/s) and the 27 s transformer
-reload; the final latents are finite (rms 0.363, as the Q8 run's 0.362). Its `vram_gib` (15.0) is still the estimate: the card
-memory was not measured, and Q4_K_M parity against the reference was not run (only the Q8_0 file was compared).
+reload; the final latents are finite (rms 0.363, as the Q8 run's 0.362). The engine as merged (main, 2026-12-11) refused the card's file at load (`norm_out.linear.weight: F32 weights are not read
+yet`, then the timestep embedder's Q8_0 matrices as vectors), though an earlier build ran it as above: both types are read
+now. Measured since (B70, 640 x 4 layers, `qilcheck bench`): 5.15 s a step as stored, 4.53 with the
+attention's silo, the card 18.9 GiB used (the card's `vram_gib`); its matrices stay as stored (`NS_QIL_INT8` 0: int8 would
+be larger than its K-quants). Q4_K_M parity against the reference was not run (only the Q8_0 file was compared).
 
 The page was driven end to end against a build copy's own `image serve` (headless Chromium, B65, 10 steps): auto-caption, 4
 layers, hide a layer, slider, decompose a layer again (breadcrumb), no console errors, no horizontal scroll at 1280 px.

@@ -100,7 +100,25 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
         let job = crate::Job { layers, h, w, image_tokens: &image, noise_tokens: noise, cond, uncond: Some(uncond), steps, cfg: 4.0, cfg_normalize: false };
         let t = std::time::Instant::now();
         let mut last = std::time::Instant::now();
-        e.denoise(&job, &mut |i, _, _| { log(format!("bench step {}/{steps}: {:.2} s", i + 1, last.elapsed().as_secs_f64())); last = std::time::Instant::now(); Ok(()) })?;
+        // QIL_SAVE / QIL_AGAINST as in dit: this run's velocities kept, or compared with a kept run's (one engine setting against another at a real size)
+        let (save, against) = (std::env::var("QIL_SAVE").ok(), std::env::var("QIL_AGAINST").ok());
+        let mut errs = Vec::new();
+        e.denoise(&job, &mut |i, v, _| {
+            log(format!("bench step {}/{steps}: {:.2} s", i + 1, last.elapsed().as_secs_f64()));
+            if let Some(d) = &save {
+                std::fs::write(format!("{d}/bench_pred_{i}.f32"), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| Error(e.to_string()))?;
+            }
+            if let Some(d) = &against {
+                let b = std::fs::read(format!("{d}/bench_pred_{i}.f32")).map_err(|e| Error(format!("{d}/bench_pred_{i}.f32: {e}")))?;
+                let o: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                errs.push(format!("bench pred step {i} against {d}: rel L2 {:.2e}", compare(v, &o).0));
+            }
+            last = std::time::Instant::now();
+            Ok(())
+        })?;
+        for l in errs {
+            log(l);
+        }
         if std::env::var("QIL_PROF").is_ok() {
             log(format!("op groups (waits around each, so the total is a little over the wall time):\n{}", crate::dit::prof_report()));
         }
@@ -111,7 +129,23 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
         }
         log(format!("bench {size} px, {layers} layers, {} tokens/pass: {steps} steps in {:.1} s", (layers + 2) * per, t.elapsed().as_secs_f64()));
     }
-    if want("dit") && !stages.iter().any(|x| x == "bench") {
+    if stages.iter().any(|x| x == "gemm") {
+        // QIL_BENCH=size:layers: block 0's image products at one pass's rows and at both passes' (batched guidance)
+        let spec = std::env::var("QIL_BENCH").unwrap_or_else(|_| "640:4".into());
+        let v: Vec<usize> = spec.split(':').filter_map(|x| x.parse().ok()).collect();
+        let m = (v[1] + 2) * (v[0] / 16) * (v[0] / 16);
+        let g = e.dit.lock().unwrap_or_else(|p| p.into_inner());
+        let d = g.as_ref().ok_or_else(|| Error("no transformer".into()))?;
+        let (mut a, mut b) = (0f64, 0f64);
+        for (name, t1, t2) in d.bench_products(&e.nsd, m, 5)? {
+            log(format!("gemm {name}: {m} rows {:.2} ms, {} rows {:.2} ms: two passes {:.2} ms against one batched {:.2} ms ({:+.1} %)", t1 * 1e3, 2 * m, t2 * 1e3, 2.0 * t1 * 1e3,
+                        t2 * 1e3, 100.0 * (t2 / (2.0 * t1) - 1.0)));
+            a += 2.0 * t1;
+            b += t2;
+        }
+        log(format!("gemm block total: two passes {:.2} ms, batched {:.2} ms ({:+.1} %); a step's 60 blocks {:.2} s against {:.2} s", a * 1e3, b * 1e3, 100.0 * (b / a - 1.0), a * 60.0, b * 60.0));
+    }
+    if want("dit") && !stages.iter().any(|x| x == "bench" || x == "gemm") {
         let noise = npy(dir, "noise_packed")?;
         let image = npy(dir, "image_latents_packed")?;
         let cond = std::sync::Arc::new(npy(dir, "embeds")?);
@@ -127,13 +161,32 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
         worst = worst.max(report(log, "sigmas", &ours, &sig));
         let job = crate::Job { layers, h, w, image_tokens: &image, noise_tokens: noise, cond, uncond: Some(uncond), steps, cfg: 4.0, cfg_normalize: false };
         let mut errs = Vec::new();
+        // QIL_SAVE=DIR keeps this run's predictions and latents (pred_i.f32, latents_i.f32); QIL_AGAINST=DIR reports this run
+        // against such a run (another engine setting: int8 against bf16) besides the reference
+        let save = std::env::var("QIL_SAVE").ok();
+        let against = std::env::var("QIL_AGAINST").ok();
+        let mut errs2 = Vec::new();
         let x = e.denoise(&job, &mut |i, v, x| {
             let r = npy(dir, &format!("pred_{i}"))?;
             errs.push((format!("dit pred step {i}"), report(&mut |s| eprintln!("{s}"), &format!("dit pred step {i}"), v, &r)));
             let l = npy(dir, &format!("latents_{i}"))?;
             errs.push((format!("dit latents step {i}"), report(&mut |s| eprintln!("{s}"), &format!("dit latents step {i}"), x, &l)));
+            for (nm, val) in [("pred", v), ("latents", x)] {
+                if let Some(d) = &save {
+                    let b: Vec<u8> = val.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    std::fs::write(format!("{d}/{nm}_{i}.f32"), b).map_err(|e| Error(e.to_string()))?;
+                }
+                if let Some(d) = &against {
+                    let b = std::fs::read(format!("{d}/{nm}_{i}.f32")).map_err(|e| Error(format!("{d}/{nm}_{i}.f32: {e}")))?;
+                    let o: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    errs2.push((format!("dit {nm} step {i} against {d}"), compare(val, &o).0));
+                }
+            }
             Ok(())
         })?;
+        for (n, r) in &errs2 {
+            log(format!("{n}: rel L2 {r:.2e}"));
+        }
         for (name, v) in crate::dit::DUMP.lock().unwrap().iter() {
             if let Ok(d) = std::env::var("QIL_DUMP_DIR") {
                 let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();

@@ -8,17 +8,18 @@ arch: qwen-image-layered
 license: apache-2.0
 commercial: true
 title: Qwen-Image-Layered Q8_0 (one picture to RGBA layers)
-summary: 'Qwen''s Qwen-Image-Layered at Q8_0: takes one picture and a layer count and answers it as that many transparent RGBA layers - background, objects, text - each editable on its own, captioning the picture itself when it is given no prompt. The near-lossless quantization (22.4 GB of weights, 39.2 GB to download with the text encoder); Apache-2.0, commercial use allowed.'
+summary: 'Qwen''s Qwen-Image-Layered at Q8_0 (its block matrices run as int8 on the card): takes one picture and a layer count and answers it as that many transparent RGBA layers - background, objects, text - each editable on its own, captioning the picture itself when it is given no prompt. The near-lossless quantization (22.4 GB of weights, 39.2 GB to download with the text encoder); Apache-2.0, commercial use allowed.'
 about: 'Qwen''s 20B Qwen-Image-Layered (Q8_0 GGUF by unsloth): a Qwen-Image DiT with a layer-aware 3D rotary embedding, the Qwen2.5-VL 7B text encoder (it also writes the caption), and an RGBA VAE; 2 to 10 layers (trained on 3 to 8), working size 640 or 1024, true guidance 4 over 50 steps. image.layers; a layer sent back in is split again'
 gpus: '0'
-vram_gib: 27.9                 # measured on the B70 and B65 (docs/ports/qwen-image-layered.md): 25.7 at 640 px 4 layers, 27.9 at 1024 px 8 layers
+vram_gib: 20.7                 # measured on the B70 and B65 with int8 (docs/ports/qwen-image-layered.md, Speed): 20.3 at 640 px 4 layers, 20.7 at 1024 px 8 layers (as stored: 25.7 / 27.7)
 defaults:
   steps: 50
   cfg: 4.0
   size: 640x640
   layers: 4
   resolution: 640
-env: {}
+env:
+  NS_QIL_INT8: all              # the block matrices in int8 ConvRot: 1.8x a 640 x 4-layer run, 5 GiB less VRAM; docs/ports/qwen-image-layered.md, Speed
 trained_resolution:
   sizes: ['640x640']
   pixels: [409600, 1048576]
