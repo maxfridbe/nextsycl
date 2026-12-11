@@ -80,7 +80,7 @@ export function Settings() {
         <label class="inline"><input attrs={{ type: "checkbox" }} props={{ checked: f.cfgNormalize }} on={{ change: (e: Event) => setForm("cfgNormalize", checked(e)) }} /> cfg normalize</label>
         <label class="inline"><input attrs={{ type: "checkbox" }} props={{ checked: f.useEn }} on={{ change: (e: Event) => setForm("useEn", checked(e)) }} /> write the auto-caption in English</label>
         <button type="button" attrs={{ id: "go", disabled: !ready || !lv || state.busy }} on={{ click: () => void run() }}>
-          <span class="i" props={{ innerHTML: state.busy ? "&#xf110;" : "&#xf5fd;" }} />{state.busy ? "Working…" : "Take apart"}
+          <span class="i" props={{ innerHTML: state.busy ? "&#xf110;" : "&#xf24d;" }} />{state.busy ? "Working…" : "Take apart"}
         </button>
       </div>
     </div>

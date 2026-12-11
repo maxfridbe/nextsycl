@@ -46,7 +46,7 @@ async function pollProgress(): Promise<void> {
     /* transient */
   }
   render();
-  setTimeout(() => void pollProgress(), state.busy || state.progress?.busy ? 500 : 3000);
+  setTimeout(() => void pollProgress(), state.busy || state.progress?.busy ? 500 : 1000);
 }
 
 async function pollGpu(): Promise<void> {

@@ -201,7 +201,7 @@ figure.page img{aspect-ratio:1/1}
 .checker.mini img{width:100%;height:100%;object-fit:contain;display:block}
 .checker.comp{display:block;width:100%;height:100%}
 .checker.comp canvas,.checker.comp img{display:block;width:100%;height:100%;object-fit:contain}
-.svgbox.pv{aspect-ratio:auto;min-height:160px}
+.svgbox.pv{aspect-ratio:auto;min-height:160px;background:transparent;align-self:start}
 .svgbox.pv .checker.comp{height:auto}
 .svgbox.pv .checker.comp canvas,.svgbox.pv .checker.comp img{height:auto;max-height:70vh}
 .split2{display:grid;grid-template-columns:minmax(0,3fr) minmax(280px,2fr);gap:14px;align-items:start}
@@ -230,7 +230,7 @@ figure.page img{aspect-ratio:1/1}
 .slidebox{position:relative;max-width:760px;margin:0 auto;border:1px solid #2a2f3a;border-radius:8px;overflow:hidden;background:#000}
 .slidebox .under{display:block}
 .slidebox .over{position:absolute;inset:0}
-.slidebox .over .checker,.slidebox .over img{width:100%;height:100%;object-fit:contain}
+.slidebox .over .checker,.slidebox .over img{width:100%;height:100%;object-fit:fill}
 .slidebox .under .checker{height:auto}
 .slidebox .under canvas,.slidebox .under img{height:auto;max-height:70vh}
 .slidebox input.slider{position:absolute;left:8px;right:8px;bottom:6px;width:calc(100% - 16px);margin:0}

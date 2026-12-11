@@ -1283,3 +1283,89 @@ fn every_rpc_route_is_post_the_blobs_included() {
     }
     assert!(api.contains("\"blob.upload\"") && api.contains("\"blob.download\""), "api.rs routes the two raw methods");
 }
+
+/// The sources of one wfe page (ts, tsx), the generated client left out: (path under the repo, text)
+fn wfe_sources(app: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![root().join("wfe").join(app).join("src")];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "gen") {
+                    dirs.push(p);
+                }
+            } else if p.extension().is_some_and(|x| x == "ts" || x == "tsx") {
+                out.push((p.strip_prefix(root()).unwrap().display().to_string(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// Every wfe app (a folder with an index.html) is built by wfe/build.sh, and a page that is a model's own (a sub page of
+/// /open/<id>/) has its generated client in the list api_files writes and its choice in the server that serves it
+#[test]
+fn every_wfe_page_is_built_and_the_layers_page_is_registered() {
+    let build = std::fs::read_to_string(root().join("wfe/build.sh")).unwrap();
+    let list = build.lines().find(|l| l.starts_with("[ ${#apps[@]} -eq 0 ] && apps=(")).expect("build.sh's default app list");
+    for e in std::fs::read_dir(root().join("wfe")).unwrap().flatten() {
+        let p = e.path();
+        if p.join("index.html").is_file() {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            assert!(list.split(|c| c == '(' || c == ')' || c == ' ').any(|w| w == name), "wfe/{name} is not in build.sh's apps");
+        }
+    }
+    let mod_rs = std::fs::read_to_string(root().join("glue/serve/src/home/mod.rs")).unwrap();
+    assert!(mod_rs.contains("\"wfe/layers/src/gen/routes.ts\""), "the layers page's client is generated from the image server's routes (home/mod.rs route_tables)");
+    let image = std::fs::read_to_string(root().join("glue/serve/src/image.rs")).unwrap();
+    assert!(image.contains("else if decomposes { \"layers\" }"), "the image server serves wfe/layers for an engine that decomposes");
+    assert!(root().join("wfe/layers/src/gen/routes.ts").is_file(), "wfe/layers/src/gen/routes.ts (nextsycl gen-api)");
+}
+
+/// The layers page is a model's page, not the main one: wfe/home names neither the method nor the page (the more general
+/// `the_main_page_has_no_model_functionality` covers every `["image.` call)
+#[test]
+fn the_main_page_does_not_carry_the_layers_feature() {
+    for (path, text) in wfe_sources("home") {
+        for w in ["image.layers", "decompose", "LayerStack", "layerkit"] {
+            assert!(!text.contains(w), "{path}: the main page mentions {w:?}: the layers feature lives on the model's own page (wfe/layers)");
+        }
+    }
+}
+
+/// The layers page talks to the server through the generated client (api.ts) alone: no fetch of its own and no route
+/// spelled outside it (the one fetch is decode.ts's, of a file the answer linked), and its generic parts (layerkit/) know
+/// no model and reach no page state
+#[test]
+fn the_layers_page_uses_the_generated_client_and_its_parts_are_generic() {
+    for (path, text) in wfe_sources("layers") {
+        let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//") && !l.trim_start().starts_with('*') && !l.trim_start().starts_with("/*")).collect::<Vec<_>>().join("\n");
+        if !path.ends_with("src/api.ts") && !path.ends_with("layerkit/decode.ts") {
+            assert!(!code.contains("fetch("), "{path}: a fetch outside api.ts (the page calls the generated client)");
+        }
+        if !path.ends_with("src/api.ts") {
+            assert!(!code.contains("/rpc/") && !code.contains("internal_api"), "{path}: a route spelled outside api.ts");
+        }
+        if path.contains("/layerkit/") {
+            for w in ["qwen", "Qwen", "state.js", "actions.js", "api.js", "localStorage"] {
+                assert!(!code.contains(w), "{path}: the generic layer parts name {w:?}");
+            }
+            for l in code.lines().filter(|l| l.trim_start().starts_with("import ")) {
+                assert!(l.contains("\"./") || l.contains("\"../jsx.js\"") || l.contains("vendor/snabbdom"), "{path}: layerkit imports outside itself: {l}");
+            }
+        }
+    }
+    let api = std::fs::read_to_string(root().join("wfe/layers/src/api.ts")).unwrap();
+    assert!(api.contains("from \"./gen/routes.js\""), "api.ts is the generated client's user");
+}
+
+/// What is logic on the layers page is tested (wfe/build.sh --test runs it with node): the zip writer, the compositor's
+/// alpha-over, the trail of levels
+#[test]
+fn the_layers_page_logic_has_its_tests() {
+    let t = std::fs::read_to_string(root().join("wfe/layers/test/layerkit.test.mjs")).unwrap();
+    for name in ["alphaOver", "composite", "zipStore", "crc32", "Trail"] {
+        assert!(t.contains(&format!("test(\"{name}")), "wfe/layers/test: no test of {name}");
+    }
+}

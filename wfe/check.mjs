@@ -57,6 +57,21 @@ if (app === "audio") {
   const song = { url: "/v1/audio/files/x.wav", prompt: "Genre: folk", lyrics: "[verse]\nla la", seed: 7, steps: 30, cfg: 1.7, seconds: 30, took: 60, wh: 3.6, created: 0 };
   state.result = song;
   state.history = [song, { ...song, seed: 8 }];
+} else if (app === "layers") {
+  // a trail of two levels, the second with a made-up answer: the breadcrumb, caption, preview and layer list render
+  const px = (r, g, b, a) => ({ width: 1, height: 1, data: new Uint8ClampedArray([r, g, b, a]) });
+  const layer = (i, rgba) => ({ id: `${i}-x`, index: i, label: `layer ${i}`, url: "blob:x", blob: new Blob([]), raster: px(...rgba), width: 1, height: 1, visible: i !== 2 });
+  const pic = { name: "barn.png", url: "data:image/png;base64,AA==", width: 1, height: 1 };
+  state.trail.reset({ title: "picture", input: pic, result: null });
+  state.trail.push({ title: "picture > layer 2", input: { ...pic, name: "layer 2.png" }, result: {
+    layers: [layer(1, [0, 128, 0, 255]), layer(2, [255, 0, 0, 128]), layer(3, [0, 0, 255, 255])], readback: null, caption: "A red barn", captioned: true,
+    width: 1, height: 1, seed: 7, steps: 50, seconds: 71.3, wh: 9.2, took: 75 } });
+  state.progress = { busy: true, at: 12, of: 50, seconds: 8.4 };
+  state.selected = "3-x";
+  const html = JSON.stringify(App());
+  for (const w of ["Working", "decompose again", "Download all (zip)", "A red barn", "written by the model", "denoising: step 12/50"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the layers page lacks", w); process.exit(1); }
+  }
 } else {
   state.progress = { busy: true, picture: 1, pictures: 2, at: 12, of: 40, seconds: 8.4 };
   state.form.loras = { [state.info.loras?.[0]?.id ?? "x"]: 1 };
@@ -70,7 +85,7 @@ let panels = 0, nodes = 0;
 const walkTree = (n) => { nodes++; if (n.sel?.startsWith("section") && n.data?.class?.panel) panels++; for (const c of n.children ?? []) if (typeof c === "object" && c) walkTree(c); };
 walkTree(App());
 console.log(`${app}: rendered ${nodes} nodes, ${panels} panels`);
-if (bad || panels < 3) process.exit(1);
+if (bad || panels < (app === "layers" ? 2 : 3)) process.exit(1);
 
 // the image page's Describe panel: its rules (describe.ts) and the panel rendered from a made-up answer
 async function describeChecks(state) {

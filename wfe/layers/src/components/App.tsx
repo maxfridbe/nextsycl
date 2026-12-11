@@ -44,7 +44,7 @@ function Stats() {
     <div class="stats">
       {card("&#xf04b;", "engine", state.info?.loading ? "Loading" : state.busy ? "Working" : "Idle", live ? `step ${p?.at}/${p?.of}` : "ready")}
       {card("&#xf017;", "last run", r ? fmtT(r.seconds) : "—", r ? `${r.steps} steps · seed ${r.seed}` : "nothing yet")}
-      {card("&#xf5fd;", "layers", r ? String(r.layers.length) : "—", r ? `${r.width}×${r.height}` : "")}
+      {card("&#xf24d;", "layers", r ? String(r.layers.length) : "—", r ? `${r.width}×${r.height}` : "")}
       {card("&#xf03e;", "levels", String(state.trail.length), "in this page")}
     </div>
   );
@@ -56,7 +56,7 @@ export function App() {
   return (
     <div id="app">
       <div class="top">
-        <h1><span class="i" props={{ innerHTML: "&#xf5fd;" }} /> {info ? info.model : "nextsycl layers"}</h1>
+        <h1><span class="i" props={{ innerHTML: "&#xf24d;" }} /> {info ? info.model : "nextsycl layers"}</h1>
         <GpuPill />
       </div>
       {!info ? <Spinner label="Connecting to the model…" /> : info.loading ? <Spinner label="Loading the model…" /> : null}
@@ -66,7 +66,7 @@ export function App() {
       <Panel id="picture" icon="&#xf03e;" title="Picture" hint={lv ? lv.input.name : "none yet"}><Settings /></Panel>
       <Progress />
       {lv?.result
-        ? <Panel id="layers" icon="&#xf5fd;" title="Layers" hint={`${lv.result.layers.length} layers`}><Results /></Panel>
+        ? <Panel id="layers" icon="&#xf24d;" title="Layers" hint={`${lv.result.layers.length} layers`}><Results /></Panel>
         : null}
     </div>
   );

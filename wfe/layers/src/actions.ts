@@ -69,7 +69,7 @@ async function bytesOf(l: RawLayer): Promise<Blob> {
 async function layerOf(l: RawLayer, label: string, at: number): Promise<Layer> {
   const blob = await bytesOf(l);
   const raster = await decodeRaster(blob);
-  return { id: `${at}-${l.id ?? at}`, index: at, label, url: URL.createObjectURL(blob), blob, raster, width: raster.width, height: raster.height, visible: true };
+  return { id: `${at}`, index: at, label, url: URL.createObjectURL(blob), blob, raster, width: raster.width, height: raster.height, visible: true };
 }
 
 /** Takes the level shown apart: the picture goes, the layers come back and are decoded here for the live recomposite */
