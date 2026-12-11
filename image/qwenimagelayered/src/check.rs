@@ -82,7 +82,28 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
         let img = e.vae.decode_f32(&e.nsd, &zr, hh / 8, ww / 8)?;
         worst = worst.max(report(log, "vae decode", &img, &npy(dir, "vae_out")?));
     }
-    if want("dit") {
+    if stages.iter().any(|x| x == "bench") {
+        // QIL_BENCH=size:layers:steps (default 640:4:2): random tokens, the dump's prompts; s/step is the speed
+        let spec = std::env::var("QIL_BENCH").unwrap_or_else(|_| "640:4:2".into());
+        let v: Vec<usize> = spec.split(':').filter_map(|x| x.parse().ok()).collect();
+        let (size, layers, steps) = (v[0], v[1], v[2]);
+        let (h, w) = (size / 8, size / 8);
+        let per = (h / 2) * (w / 2);
+        let mut seed = 12345u64;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed >> 40) as f32 / 8388608.0 - 1.0) * 1.7 }).collect()
+        };
+        let image = rnd(per * 64);
+        let noise = rnd((layers + 1) * per * 64);
+        let cond = std::sync::Arc::new(npy(dir, "embeds")?);
+        let uncond = std::sync::Arc::new(npy(dir, "neg_embeds")?);
+        let job = crate::Job { layers, h, w, image_tokens: &image, noise_tokens: noise, cond, uncond: Some(uncond), steps, cfg: 4.0, cfg_normalize: false };
+        let t = std::time::Instant::now();
+        let mut last = std::time::Instant::now();
+        e.denoise(&job, &mut |i, _, _| { log(format!("bench step {}/{steps}: {:.2} s", i + 1, last.elapsed().as_secs_f64())); last = std::time::Instant::now(); Ok(()) })?;
+        log(format!("bench {size} px, {layers} layers, {} tokens/pass: {steps} steps in {:.1} s", (layers + 2) * per, t.elapsed().as_secs_f64()));
+    }
+    if want("dit") && !stages.iter().any(|x| x == "bench") {
         let noise = npy(dir, "noise_packed")?;
         let image = npy(dir, "image_latents_packed")?;
         let cond = std::sync::Arc::new(npy(dir, "embeds")?);
@@ -117,6 +138,13 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
             got.extend(e.vae.decode_f32(&e.nsd, &crate::unpack_cl(&x[f * per_f..(f + 1) * per_f], h, w), h, w)?);
         }
         worst = worst.max(report(log, "layers (final latents decoded)", &got, &want));
+        // the same decode from the reference's own final latents: separates the denoise error from the decode path
+        let rl = npy(dir, &format!("latents_{}", steps - 1))?;
+        let mut got2 = Vec::new();
+        for f in 1..=layers {
+            got2.extend(e.vae.decode_f32(&e.nsd, &crate::unpack_cl(&rl[f * per_f..(f + 1) * per_f], h, w), h, w)?);
+        }
+        report(log, "layers (reference final latents decoded)", &got2, &want);
     }
     if want("noise") {
         // the seeded noise against torch's: needs the dump's seed (ref.py run --seed 7, 256 px, 2 layers)
