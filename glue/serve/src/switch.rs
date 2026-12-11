@@ -407,8 +407,7 @@ mod tests {
                 // one read() can reset a client still sending, which reads as "nothing up" (flaky under load, 2026-12-11)
                 let mut req = Vec::new();
                 let mut buf = [0u8; 4096];
-                loop {
-                    let Ok(n) = c.read(&mut buf) else { break };
+                while let Ok(n) = c.read(&mut buf) {
                     if n == 0 { break; }
                     req.extend_from_slice(&buf[..n]);
                     if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
