@@ -126,6 +126,20 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
             errs.push((format!("dit latents step {i}"), report(&mut |s| eprintln!("{s}"), &format!("dit latents step {i}"), x, &l)));
             Ok(())
         })?;
+        for (name, v) in crate::dit::DUMP.lock().unwrap().iter() {
+            if let Ok(d) = std::env::var("QIL_DUMP_DIR") {
+                let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let _ = std::fs::write(format!("{d}/eng_{name}.f32"), b);
+            }
+            let file = match name.as_str() {
+                "txt" => "block0_txt".to_string(),
+                "img" => "block0_img".to_string(),
+                other => format!("block0_{other}"),
+            };
+            if dir.join(format!("{file}.npy")).exists() && !name.starts_with("qkv") && !name.starts_with("att") {
+                worst = worst.max(report(log, &format!("block 0 {name}"), v, &npy(dir, &file)?));
+            }
+        }
         for (n, r) in &errs {
             log(format!("{n}: rel L2 {r:.2e}"));
             worst = worst.max(*r);

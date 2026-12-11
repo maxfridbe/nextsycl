@@ -77,6 +77,34 @@ fn q8_to_bf16(b: &[u8]) -> Vec<u8> {
     o
 }
 
+/// QIL_DUMP_BLOCK=N: keep block N's two streams (text, image) of every call in DUMP (the parity check reads them)
+pub static DUMP: std::sync::Mutex<Vec<(String, Vec<f32>)>> = std::sync::Mutex::new(Vec::new());
+fn dump_block() -> Option<usize> {
+    std::env::var("QIL_DUMP_BLOCK").ok()?.parse().ok()
+}
+
+/// QIL_DUMP_BLOCK=N: keep a bf16 buffer's elements (first call only per name)
+fn dbg(nsd: &Nsd, bi: usize, name: &str, b: &DevBuf, off: usize, n: usize) -> Result<()> {
+    if dump_block() != Some(bi) {
+        return Ok(());
+    }
+    let mut d = DUMP.lock().unwrap();
+    if d.iter().any(|(k, _)| k == name) {
+        return Ok(());
+    }
+    nsd.wait()?;
+    let mut v = vec![0u8; n * 2];
+    b.read(off * 2, &mut v)?;
+    d.push((name.to_string(), from_bf16(&v)));
+    Ok(())
+}
+
+fn read_bytes(b: &DevBuf, n: usize) -> Result<Vec<u8>> {
+    let mut v = vec![0u8; n];
+    b.read(0, &mut v)?;
+    Ok(v)
+}
+
 pub fn upload(gpu: &Arc<Gpu>, raw: &[u8]) -> Result<DevBuf> {
     let b = DevBuf::new(gpu, raw.len())?;
     b.write(0, raw)?;
@@ -409,21 +437,50 @@ impl Dit {
             // the two streams' q | k | v rows, side by side in one [text | image] sequence
             for (s, st, x, rows, row0) in [(1usize, &b.txt, &xt, lt, 0usize), (0, &b.img, &xi, n, lt)] {
                 nsd.layer_norm(x.ptr(), Dt::F32, rows, DIM, m(s, 1), m(s, 0), EPS, h.ptr(), Dt::BF16)?;
+                let tag = if s == 0 { "img" } else { "txt" };
+                dbg(nsd, bi, &format!("mod_{tag}"), &h, 0, rows * DIM)?;
                 st.qkv.apply(nsd, h.ptr(), rows, st.qkv_b.fp().cast_const().cast(), el(&qkv, row0 * 3 * DIM), Dt::BF16)?;
+                dbg(nsd, bi, &format!("qkv_{tag}"), &qkv, row0 * 3 * DIM, rows * 3 * DIM)?;
                 for (part, w) in [(0usize, &st.norm_q), (1, &st.norm_k)] {
                     let cs = if s == 0 { rope.img.ptr() } else { rope_txt.ptr() };
                     nsd.rms_rope(el(&qkv, row0 * 3 * DIM + part * DIM), Dt::BF16, rows, HEADS, HEAD, 3 * DIM, w.fp().cast_const().cast(), EPS, cs.cast_const(), HEAD)?;
                 }
             }
+            dbg(nsd, bi, "qkvr", &qkv, 0, tot * 3 * DIM)?;
             nsd.attention(el(&qkv, 0).cast_const(), el(&qkv, DIM).cast_const(), el(&qkv, 2 * DIM).cast_const(), Dt::BF16, tot, HEADS, HEAD, 3 * DIM, att.ptr(), Dt::BF16)?;
+            dbg(nsd, bi, "att", &att, 0, tot * DIM)?;
             for (s, st, x, rows, row0) in [(1usize, &b.txt, &xt, lt, 0usize), (0, &b.img, &xi, n, lt)] {
                 st.out.apply(nsd, el(&att, row0 * DIM).cast_const(), rows, st.out_b.fp().cast_const().cast(), tmp.ptr(), Dt::BF16)?;
+                if dump_block() == Some(bi) {
+                    nsd.wait()?;
+                    let mut d = DUMP.lock().unwrap();
+                    let nm = format!("{}_attn_out", if s == 0 { "img" } else { "txt" });
+                    if !d.iter().any(|(n, _)| *n == nm) {
+                        d.push((nm, from_bf16(&read_bytes(&tmp, rows * DIM * 2)?)));
+                    }
+                }
                 nsd.gate_add(x.ptr(), Dt::F32, rows, DIM, tmp.ptr(), Dt::BF16, zeros.ptr().cast_const().cast(), m(s, 2).cast())?;
                 nsd.layer_norm(x.ptr(), Dt::F32, rows, DIM, m(s, 4), m(s, 3), EPS, h.ptr(), Dt::BF16)?;
                 st.mlp1.apply(nsd, h.ptr(), rows, st.mlp1_b.fp().cast_const().cast(), hid.ptr(), Dt::BF16)?;
                 nsd.gelu(hid.ptr(), Dt::BF16, rows * FFN, true)?;
                 st.mlp2.apply(nsd, hid.ptr(), rows, st.mlp2_b.fp().cast_const().cast(), tmp.ptr(), Dt::BF16)?;
+                if dump_block() == Some(bi) {
+                    nsd.wait()?;
+                    let mut d = DUMP.lock().unwrap();
+                    let nm = format!("{}_mlp_out", if s == 0 { "img" } else { "txt" });
+                    if !d.iter().any(|(n, _)| *n == nm) {
+                        d.push((nm, from_bf16(&read_bytes(&tmp, rows * DIM * 2)?)));
+                    }
+                }
                 nsd.gate_add(x.ptr(), Dt::F32, rows, DIM, tmp.ptr(), Dt::BF16, zeros.ptr().cast_const().cast(), m(s, 5))?;
+            }
+            if dump_block() == Some(bi) {
+                nsd.wait()?;
+                let mut d = DUMP.lock().unwrap();
+                if !d.iter().any(|(n, _)| n == "txt") {
+                    d.push(("txt".into(), xt.to_f32()?));
+                    d.push(("img".into(), xi.to_f32()?));
+                }
             }
         }
         // the final norm and projection on the rows that are the answer

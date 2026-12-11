@@ -32,6 +32,44 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if stages.iter().any(|x| x == "gen") {
+        // a whole decomposition: QIL_PIC picture, QIL_CAPTION_FILE, QIL_LAYERS (4), QIL_STEPS (50), QIL_RES (640), QIL_SEED (7), QIL_OUT dir
+        use nextsycl_image::ImageEngine;
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+        let pic = nextsycl_image::Picture::decode(&std::fs::read(env("QIL_PIC", "")).expect("QIL_PIC")).expect("decode");
+        let req = nextsycl_image::LayersRequest {
+            picture: pic,
+            caption: Some(std::fs::read_to_string(env("QIL_CAPTION_FILE", "/nonexistent")).unwrap_or_default().trim().to_string()).filter(|c| !c.is_empty()),
+            negative: None,
+            layers: env("QIL_LAYERS", "4").parse().unwrap(),
+            steps: Some(env("QIL_STEPS", "50").parse().unwrap()),
+            cfg: None,
+            resolution: Some(env("QIL_RES", "640").parse().unwrap()),
+            seed: env("QIL_SEED", "7").parse().unwrap(),
+            cfg_normalize: None,
+            use_en_prompt: true,
+            extra: Default::default(),
+        };
+        let out = e.decompose(&req, &mut |st| {
+            eprintln!("step {}/{} {:.1} s", st.at, st.of, st.seconds);
+            Ok(())
+        });
+        match out {
+            Ok(o) => {
+                let d = std::path::PathBuf::from(env("QIL_OUT", "/w/gen"));
+                std::fs::create_dir_all(&d).unwrap();
+                for (i, l) in o.layers.iter().enumerate() {
+                    l.write_png(&d.join(format!("layer-{i}.png")), &[]).unwrap();
+                }
+                eprintln!("{} layers {}x{} in {:.1} s", o.layers.len(), o.width, o.height, o.seconds);
+            }
+            Err(e) => {
+                eprintln!("gen: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     match nextsycl_image_qwenimagelayered::check::run(&e, &r, &stages, &mut log) {
         Ok(w) => println!("worst relative error {w:.3e}"),
         Err(e) => {

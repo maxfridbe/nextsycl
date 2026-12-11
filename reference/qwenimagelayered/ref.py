@@ -192,6 +192,29 @@ def stage_run(a):
         if "b0" not in cap:
             cap["b0"] = (o[0].clone(), o[1].clone())
     dit.transformer_blocks[0].register_forward_hook(hook)
+    blk = dit.transformer_blocks[0]
+    def put(name):
+        def f(m, i, o=None):
+            if name not in cap:
+                v = o if o is not None else i[0]
+                cap[name] = v.detach().clone()
+        return f
+    def pre(m, args, kwargs):
+        if "mod_img" not in cap:
+            cap["mod_img"] = kwargs["hidden_states"].detach().clone(); cap["mod_txt"] = kwargs["encoder_hidden_states"].detach().clone()
+            fi, ft = kwargs["image_rotary_emb"]
+            cap["rope_img"] = torch.view_as_real(fi).detach().clone(); cap["rope_txt"] = torch.view_as_real(ft).detach().clone()
+    blk.attn.register_forward_pre_hook(pre, with_kwargs=True)
+    for nm, mod in [("q_img", blk.attn.to_q), ("k_img", blk.attn.to_k), ("v_img", blk.attn.to_v), ("q_txt", blk.attn.add_q_proj), ("k_txt", blk.attn.add_k_proj), ("v_txt", blk.attn.add_v_proj),
+                    ("nq_img", blk.attn.norm_q), ("nk_img", blk.attn.norm_k)]:
+        mod.register_forward_hook(put(nm))
+    blk.attn.to_out[0].register_forward_pre_hook(lambda m, i: put("att_img")(m, i))
+    blk.attn.to_add_out.register_forward_pre_hook(lambda m, i: put("att_txt")(m, i))
+    def ahook(m, i, o):  # attention outputs (image, text), after the output projections
+        cap.setdefault("attn", (o[0].clone(), o[1].clone()))
+    dit.transformer_blocks[0].attn.register_forward_hook(ahook)
+    dit.transformer_blocks[0].img_mlp.register_forward_hook(lambda m, i, o: cap.setdefault("img_mlp", o.clone()))
+    dit.transformer_blocks[0].txt_mlp.register_forward_hook(lambda m, i, o: cap.setdefault("txt_mlp", o.clone()))
     is_rgb = torch.tensor([0], dtype=torch.long)
     for i, t in enumerate(sched.timesteps):
         inp = torch.cat([latents, image_latents], dim=1)
@@ -200,6 +223,11 @@ def stage_run(a):
         c = dit(hidden_states=inp, timestep=ts / 1000, encoder_hidden_states=pe, encoder_hidden_states_mask=None, img_shapes=img_shapes, additional_t_cond=is_rgb, return_dict=False)[0][:, :latents.size(1)]
         if i == 0:
             save(a.out, "block0_txt", cap["b0"][0][0]); save(a.out, "block0_img", cap["b0"][1][0])
+            save(a.out, "block0_img_attn_out", cap["attn"][0][0]); save(a.out, "block0_txt_attn_out", cap["attn"][1][0])
+            save(a.out, "block0_img_mlp_out", cap["img_mlp"][0]); save(a.out, "block0_txt_mlp_out", cap["txt_mlp"][0])
+            for k in ["mod_img", "mod_txt", "rope_img", "rope_txt", "q_img", "k_img", "v_img", "q_txt", "k_txt", "v_txt", "nq_img", "nk_img", "att_img", "att_txt"]:
+                save(a.out, "block0_" + k, cap[k][0] if cap[k].dim() > 2 and k not in ("rope_img", "rope_txt") else cap[k])
+            if os.environ.get("QIL_BLOCK0_ONLY"): print("block 0 dumps done", flush=True); return
         u = dit(hidden_states=inp, timestep=ts / 1000, encoder_hidden_states=ne, encoder_hidden_states_mask=None, img_shapes=img_shapes, additional_t_cond=is_rgb, return_dict=False)[0][:, :latents.size(1)]
         comb = u + a.cfg_scale * (c - u)
         if a.cfg_normalize:
