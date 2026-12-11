@@ -1094,3 +1094,110 @@ Greedy ids (md5 of `--gen-out`), B70:
   fusing a combine with the next mix needs a grid-wide reduction (the mix reads the whole normed row).
 - Adaptive depth (a session that keeps accepting full chains drafting 4) was not tried: 4-6 drafts were never checked for
   exactness, 7 are not exact (above).
+
+## Round 9: long prompts past the VRAM tier (2026-12-10)
+
+The model: `qwen4_qwen4_35b-a3b_q4kxl_qwen4-35b-a3b`. Build copy `~/src/nsbuild-q4` (target `/var/mnt/4TBSSD/nsq4-target`),
+dists `/var/mnt/4TBSSD/nsq4-dist-r9a` (the profile switches only), `-r9b` / `-r9c` (steps), `-r9d` (this round's final), base =
+`nsq4-dist-e` (round 8); work dir `/var/mnt/4TBSSD/nsq4-work` (`batch9.sh` = `ladder.sh` under its own lock owner, lists
+`r9*.txt`, `r9prof.py` reads a bucketed gpu profile; outputs `out/R9*`). Every run: the card's env (`NS_Q4_MTP=1
+NS_Q4_MTP_DRAFTS=3`), `--ctx 1048576`, greedy, `--ignore-eos`; pp = prompt tokens / s, tg = generated tokens / s.
+
+On the card's 1M session pp fell past ~128K: 118 tokens ~600, 9,920 ~2,500, 41,646 ~2,350, 107,935 ~2,200, 224,270 ~1,840,
+483,542 ~1,060 (7.6 min). The session's K / V is in two tiers (round 2): the first 178,148 cells in VRAM, the other 870,428 in
+pinned host memory.
+
+### The profile (B70, device stamps, `NS_Q4_PROFILE=gpu` + `NS_Q4_PROFILE_SPAN`: prompt passes bucketed by position)
+
+Seconds a bucket of 16 passes (32K positions) at 224K, then 32 passes (64K) at 484K:
+
+| bucket | whole | K / V store | indexer scores | indexer top-k | attention | the MTP block |
+|---|---|---|---|---|---|---|
+| 224K: 96-128K | 15.7 | 0.03 | 1.21 | 0.41 | 3.78 | 0.77 |
+| 224K: 128-160K | 16.3 | 0.03 | 1.61 | 0.49 | 3.87 | 0.82 |
+| 224K: 160-192K (crosses 178K) | 22.6 | **4.14** | 1.94 | 0.59 | **4.90** | 1.36 |
+| 224K: 192-224K | 24.6 | **5.95** | 1.83 | 0.54 | **6.83** | 1.61 |
+| 484K: 320-384K (64K) | 83.6 | **15.10** | 7.96 | 2.24 | **32.79** | 5.94 |
+| 484K: 384-448K (64K) | 90.1 | **15.13** | 9.60 | 2.67 | **36.72** | 6.69 |
+
+(The 484K run's buckets below 320K came out garbled - negative times: the device stamps of a 7-minute run wrap - so only the
+late ones are quoted; they agree with the 224K run's shape. The MTP block is one more QSA layer with the same two costs.) The
+rest of a pass (DeltaNet, experts, mixes) does not move with the position. So past the VRAM tier:
+
+- **the K / V store** - `ns_q35_kv_store`, a work-item a half: into pinned host memory each 2-byte write is its own PCIe
+  write, ~0.1 GB/s (4 MB a layer and pass took ~43 ms). Forced with `NS_Q4_KV_DEV_CELLS=16384` at 128K: 7.6 s a 32K bucket
+  against 0.03 s from VRAM;
+- **the attention reading host cells**: the row-blocked kernel (8 rows a work-group) reads its block's union of pools
+  (~1,300-2,000) chunk by chunk, 32 cells, then the products - small dependent loads over PCIe. The same 128K forced to 16K
+  VRAM cells: 12.6 s a bucket against 2.95 s;
+- the indexer's pool scores grow with the context as they must (each row scores every pool: quadratic over the prompt, the
+  arithmetic fixed for exactness) - 1.2 -> 1.9 s a bucket at 224K, 8-10 s a 64K bucket at 484K; the second part left.
+
+`NS_Q4_SEL_STATS` (now also the union of a whole row group and its host part), 484K: a group (the 256 MB score block, 2,048
+down to ~550 rows) picks 260-360K host (row, pool) pairs but only ~15-30K distinct host pools (p99 28,137, max 32,901 of
+6,171 groups): each 8-row block re-read pools other blocks of the group had already pulled over the bus.
+
+### What changed
+
+| change | file | switch | numerics |
+|---|---|---|---|
+| a prompt pass's host-tier rows stored into an arena scratch laid out as the tier, then copied a key head at a time (4 device copies of up to 1 MB a layer) | engine `qsa_layer` | `NS_Q4_KV_HOST_COPY` (default **1**) | the same halves: bit for bit |
+| a row group's host pools staged: mark the group's picked host pools (among each row's complete pools) and its incomplete pools, number them in pool order by a one-work-group scan, copy each once into a VRAM stage (a work-group a pool, many loads in flight); the row-blocked attention reads a staged cell from the stage through the map, an unstaged one (past the stage's room) from the host as before | silo `stage.cpp` (`ns_q4s_kv_stage`), `xattn.cpp` (`ns_q4s_sattn_xmx_rb_staged`: the kernel's `STG` template copy), engine (`Stage`, the session's sizing) | `NS_Q4_KV_STAGE_MIB` (default **256** = 32,768 pools; 0 off) | the same halves in the same order: bit for bit |
+| prompt passes bucketed by position in the gpu profile; the group union in the selection stats | engine | `NS_Q4_PROFILE_SPAN`, `NS_Q4_SEL_STATS` | none |
+
+The stage comes out of the VRAM tier's room: 178,148 -> 166,184 cells in VRAM on the B70's 1M session (VRAM free at the end
+2.85 GiB either way). Forced host tier, B70: 32K with 4,096 VRAM cells pp 1,066 (round 8) -> 1,450 (store copy) -> 2,489 (store
+copy + stage); with a 32 MiB stage that overflows (falls back to host reads per pool) 1,352 without the copy; 128K with 16,384
+VRAM cells 1,051 -> 1,523 (stage) -> 2,264 (both; 2,386 with the whole prompt in VRAM). The same 128K profile with both: the store
+0.06 s a bucket (was 7.6), the attention 3.40 + 0.38 staging (was 12.6; 2.95 from VRAM).
+
+### Final: round 8 against this round (B70, GPU 0, the card's 1M session)
+
+The full ladder (`r9lad.txt`): each prompt twice, base and new interleaved (base first in each pair), then the B65's rows
+(`r9b65.txt`) after it. pp / tg of each run:
+
+| prompt | base pp | new pp | base tg | new tg |
+|---|---|---|---|---|
+| chat (118) | 601.1 / 594.6 | 594.3 / 622.1 | 119.59 / 120.98 | 120.12 / 120.93 |
+| code (119) | 589.7 / 603.6 | 599.8 / 624.9 | 154.80 / 156.17 | 155.65 / 156.73 |
+| 8K (9,920) | 2622.8 / 2422.3 | 2646.9 / 2794.5 | 133.16 / 133.39 | 134.17 / 135.38 |
+| 32K (41,646) | 2341.0 / 2351.7 | 2646.1 / 2647.4 | 129.22 / 129.53 | 131.58 / 130.68 |
+| 128K (107,935) | 2188.4 / 2200.1 | 2412.4 / 2425.5 | 120.60 / 121.23 | 121.49 / 123.80 |
+| 224K (224,270) | 1843.7 / 1837.1 (122 s) | **2149.7 / 2155.7** (104 s) | 97.46 / 97.78 | 97.41 / 97.49 |
+| 484K (483,542) | 1061.4 / 1064.2 (455 s) | **1686.0 / 1704.1** (285 s) | 77.61 / 77.68 | 77.44 / 77.39 |
+
+**The second run of a pair is ~10% faster whichever build it is** (the 8K-128K gains above are that, not this round: these
+prompts never reach the host tier). Checked: 32K, four builds twice each in one window (`r9att.txt`: base, new, new with both
+switches off, r9a) all 2,614-2,660; reversed pairs (`r9rev*.txt`, new first): 128K new 2,217.7 / base 2,422.6 - the mirror of
+the ladder; 224K new **2,108.3** / base 1,885.7 (+12%); 484K new **1,682.9** (287 s) / base 1,077.4 (449 s) (+56%). So: **224K
++12-17%, 484K +56-60%; up to 128K and tg unchanged** (tg after the long prompts too: the decode passes take neither path).
+
+B65 (GPU 1), the same session and env (`r9b65.txt`, base first in each pair):
+
+| prompt | base pp | new pp | base tg | new tg |
+|---|---|---|---|---|
+| chat | 279.7 / 396.8 | 325.2 / 430.1 | 83.13 / 82.41 | 82.85 / 83.66 |
+| 32K | 1290.6 / 1471.2 | 1309.6 / 1588.0 | 88.68 / 88.45 | 88.87 / 88.53 |
+| 224K | 1098.2 / 1144.6 (204 / 196 s) | **1189.0 / 1277.9** (189 / 176 s) | 74.69 / 74.95 | 73.99 / 74.58 |
+
+(The B65's chat / 32K differences are inside the order effect above; its 224K +8-12%. The B65 was not run reversed or at 484K.)
+
+### Exactness
+
+Greedy ids (md5 of `--gen-out`), base (`nsq4-dist-e`) against this round, every run above: **all equal** - B70 chat 62386824,
+code 9c5a27a0, 8K ff5d18b5, 32K 7331c2cd, 128K fa3f34f7, 224K 75bc8d73, 484K 3027bfb8 (both ladder rounds and the reversed
+pairs); B65 chat b94ea40d, 32K 8590db4e, 224K ab496fdc (both rounds). With the host tier forced at 32K
+(`NS_Q4_KV_DEV_CELLS=4096`): round 8, the stage alone (256 and 32 MiB - the second overflows and mixes staged and host
+reads), the store copy alone, both - all 7331c2cd. (Both changes read and write the same halves in the same order; the
+row groups and 8-row blocks are untouched, so the attention's sums are the same statements.)
+
+### What is left after round 9
+
+- The indexer's pool scores: every prompt row scores every complete pool (4 heads x 128, float32, in order - the arithmetic
+  the selection's exactness rests on), so they grow with the context: ~0.3 s of a 2,048-row pass at 450K. A faster
+  bit-exact score kernel (the tiled one is 64 x 64 a work-group, scalar float) is the next prompt part; the top-k (4 reads
+  of the row) is a third of it.
+- The stage copies a group's host pools each layer (0.4-0.7 s of a 32K bucket with 16K VRAM cells); the copies of one layer
+  could overlap the previous layer's work on a second queue.
+- Decode past the VRAM tier (tg 77 after 484K against ~121 after 128K) reads its ~2K host cells a token over PCIe and its
+  indexer scores grow; untouched here.
