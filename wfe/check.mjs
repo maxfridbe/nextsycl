@@ -44,6 +44,7 @@ for (const p of seen) {
 console.log(bad ? `${bad} modules failed to parse` : "all modules parse as ES modules");
 
 const OWN = {
+  ph3image: {"present": ["Pictures", "LoRAs", "8 (fixed)", "picture 1", "trained at"], "absent": ["strength", "start-sigma", "min-area", "shift", "negative", "sampler", "schedule", "transparent", "guidance (cfg)", "(changed)"], "edit": true, "strength": false, "loras": true, "family": "h3", "native": true, "negative": false},
   minimaxh3: {"present": ["strength", "start-sigma", "min-area", "LoRAs", "Pictures", "shift", "picture 1 (changed)"], "absent": ["negative", "sampler", "schedule", "transparent", "guidance (cfg)", "magic", "native"], "edit": true, "strength": true, "loras": true, "family": "h3", "native": false, "negative": false},
 };
 globalThis.localStorage = { getItem: () => null, setItem: () => {} };
