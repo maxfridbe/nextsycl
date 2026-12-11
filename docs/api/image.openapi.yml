@@ -887,7 +887,7 @@ components:
           - type: integer
           - type: 'null'
           default: 4
-          description: 'how many layers to make besides the picture''s own composite: 2 to 10 (default 4; the model was trained on 3 to 8)'
+          description: 'how many layers to make: 2 to 10 (default 4; the model was trained on 3 to 8)'
           maximum: 10
           minimum: 2
         max_willing_to_wait_s:

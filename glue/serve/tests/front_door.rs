@@ -603,13 +603,13 @@ fn a_decomposition_answers_each_layer_as_a_blob_the_picture_going_in_by_file() {
     assert!(sent["image"].as_str().is_some_and(|i| i.starts_with("nsfile:")), "{sent}");
     // response_format blob is asked of the server as url; the ids are the answer all the same
     let r = ok(&a, "image.layers", json!({"image": format!("blob:{id}"), "layers": 2, "response_format": "blob", "label": "barn-layers-2"}));
-    assert_eq!(r["data"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(r["data"].as_array().unwrap().len(), 2, "{r}");
     assert!(r["data"].as_array().unwrap().iter().all(|d| d["id"].is_string()), "{r}");
     assert_eq!(bodies.lock().unwrap()[1]["response_format"], json!("url"));
     // a layer's id goes back in: recursive decomposition (the id is a picture)
     let first = data[1]["id"].as_str().unwrap();
     let r = ok(&a, "image.layers", json!({"image": format!("blob:{first}"), "layers": 2, "label": "barn-layers-3"}));
-    assert_eq!(r["data"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(r["data"].as_array().unwrap().len(), 2, "{r}");
     // a blob that is not here: 404 naming the field
     let e = err(&a, "image.layers", json!({"image": "blob:00000000000000000000000000000000"}));
     assert!(e["status"] == 404 && e["message"].as_str().is_some_and(|m| m.starts_with("image:")), "{e}");
