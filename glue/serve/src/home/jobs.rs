@@ -196,6 +196,8 @@ impl Home {
 
     /// Start the kind's next waiting jobs while it has fewer running than servers (the first not held, in order)
     fn dispatch(self: &Arc<Self>, kind: &str) {
+        // a job ended or started: a restart waiting for idle looks now (restart.rs)
+        self.restart.poke();
         // maintenance: the queue waits (system.maintenance off dispatches again)
         if self.maintenance().is_some() {
             return;

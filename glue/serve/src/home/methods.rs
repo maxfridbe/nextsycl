@@ -654,6 +654,30 @@ pub struct SystemRestartReq {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What system.restart_when_idle takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct SystemRestartWhenIdleReq {
+    /// true: withdraw the request (also lifts a drain)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<bool>,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What system.drain_and_shutdown takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct SystemDrainAndShutdownReq {
+    /// true: lift the drain (and the request)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<bool>,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What system.maintenance takes.
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
@@ -3915,6 +3939,18 @@ fn system_maintenance(h: &Arc<Home>, req: SystemMaintenanceReq) -> Answer {
     h.legacy("system.maintenance", req)
 }
 
+/// Restart serve at the first idle moment, so systemd starts it on the new binary: answers at once {pending, draining: false, busy, reasons}; serve ends (exit 0, Restart=always) once nothing has been busy on two looks in a row (every 2 s, and when a job ends). New work is still taken meanwhile. {"cancel": true} withdraws the request. system.busy shows restart_pending
+#[rpc(name = "system.restart_when_idle", tags = "system", example = r#"{}"#)]
+fn system_restart_when_idle(h: &Arc<Home>, req: SystemRestartWhenIdleReq) -> Answer {
+    h.legacy("system.restart_when_idle", req)
+}
+
+/// Like system.restart_when_idle, but from the call NEW work is refused (what maintenance refuses: chat, generation, edits, speech, system.load / enable, the OpenAI POST routes) with error code draining (retryable, retry_after_s 60; /v1: HTTP 503 + Retry-After); work already running or queued finishes, then serve ends for systemd to restart it. State, listings, status and cancels answer as always. {"cancel": true} lifts the drain. system.busy shows restart_pending and draining
+#[rpc(name = "system.drain_and_shutdown", tags = "system", example = r#"{}"#)]
+fn system_drain_and_shutdown(h: &Arc<Home>, req: SystemDrainAndShutdownReq) -> Answer {
+    h.legacy("system.drain_and_shutdown", req)
+}
+
 /// The drives the models are on: device, PCIe link, mount, size, free space, the models' bytes, the read speed as measured (and when); each model's bytes by drive, whether it streams its weights from the disk while it serves, and for each other drive what a move needs or why it cannot move now; the move under way (or the last)
 #[rpc(name = "system.drives", tags = "system", example = r#"{}"#)]
 fn system_drives(h: &Arc<Home>, req: SystemDrivesReq) -> Answer {
@@ -4502,7 +4538,7 @@ rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     system_state, system_busy, system_ping, system_version, system_files_stat, system_files_get, system_files_delete, blob_stat, blob_delete,
     system_models, system_models_pull, system_models_pulls, system_models_pull_cancel, system_cards, system_enable,
     system_gpus, system_disable, system_load, system_unload, system_pin, system_unpin, system_eta, system_stats, system_config, system_config_set,
-    system_restart, system_maintenance, system_drives, system_drive_measure, system_move, system_move_cancel,
+    system_restart, system_maintenance, system_restart_when_idle, system_drain_and_shutdown, system_drives, system_drive_measure, system_move, system_move_cancel,
     llm_chat, llm_requests, llm_models, llm_describe_prompt_guide_md, image_generate, image_edit,
     image_upscale, image_vectorize, image_svg, image_remove_background, image_layers, video_upscale, image_ocr, image_describe, image_describers, image_info, image_status,
     image_jobs, image_queue_list, image_queue_move, image_queue_pause, image_queue_resume, image_upload,

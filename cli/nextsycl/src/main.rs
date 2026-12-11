@@ -74,6 +74,11 @@ every kind:
   nextsycl maintenance [on|off|status] [--message TEXT] [--eta MINUTES] [--unload]
                                 the front door's maintenance mode: callers told, new work refused, queues waiting;
                                 on prints the bypass key (header X-Maintenance-Bypass) for testing meanwhile
+  nextsycl serve restart-when-idle [--cancel]
+                                the front door ends itself at the first idle moment (two idle looks, 2 s apart) so systemd
+                                starts it on the new binary; new work is still taken
+  nextsycl serve drain-and-shutdown [--cancel]
+                                the same, but new work is refused (503 draining, Retry-After 60) from now; --cancel lifts it
   nextsycl version
 
 language models (nextsycl llm ...; the names without `llm` still work):
@@ -1347,6 +1352,7 @@ fn main() -> ExitCode {
         Some("generate") => generate(&args),
         // `serve FILE` (the llm server's old name), else the box at a glance
         Some("serve") if args.get(1).is_some_and(|a| Path::new(a).exists()) => serve_cmd(&args),
+        Some("serve") if matches!(args.get(1).map(String::as_str), Some("restart-when-idle" | "drain-and-shutdown")) => host::serve_restart(&cfg, &args[1..]),
         Some("serve") => host::home(&cfg, rest),
         Some("spec-check") => spec_check(&args),
         Some("batch-check") => batch_check(&args),

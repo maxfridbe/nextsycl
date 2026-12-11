@@ -2408,6 +2408,14 @@ export interface SystemDisableReq {
   [key: string]: unknown;
 }
 
+/** What system.drain_and_shutdown takes. */
+export interface SystemDrainAndShutdownReq {
+  /** true: lift the drain (and the request) */
+  cancel?: boolean | null;
+  /** other keys */
+  [key: string]: unknown;
+}
+
 /** What system.drive.measure takes. */
 export interface SystemDriveMeasureReq {
   /** the drive's id (nvme1n1) or its mount point (system.drives) */
@@ -2580,6 +2588,14 @@ export interface SystemPingReq {
 export interface SystemRestartReq {
   /** serve | switch | studio | video | image | audio | llm */
   service: string;
+  /** other keys */
+  [key: string]: unknown;
+}
+
+/** What system.restart_when_idle takes. */
+export interface SystemRestartWhenIdleReq {
+  /** true: withdraw the request (also lifts a drain) */
+  cancel?: boolean | null;
   /** other keys */
   [key: string]: unknown;
 }
@@ -3558,6 +3574,18 @@ export interface Methods {
    */
   "system.maintenance": { req: SystemMaintenanceReq; resp: any };
   /**
+   * Restart serve at the first idle moment, so systemd starts it on the new binary: answers at once {pending, draining: false, busy, reasons}; serve ends (exit 0, Restart=always) once nothing has been busy on two looks in a row (every 2 s, and when a job ends). New work is still taken meanwhile. {"cancel": true} withdraws the request. system.busy shows restart_pending
+   * @tags system
+   * @example {}
+   */
+  "system.restart_when_idle": { req: SystemRestartWhenIdleReq; resp: any };
+  /**
+   * Like system.restart_when_idle, but from the call NEW work is refused (what maintenance refuses: chat, generation, edits, speech, system.load / enable, the OpenAI POST routes) with error code draining (retryable, retry_after_s 60; /v1: HTTP 503 + Retry-After); work already running or queued finishes, then serve ends for systemd to restart it. State, listings, status and cancels answer as always. {"cancel": true} lifts the drain. system.busy shows restart_pending and draining
+   * @tags system
+   * @example {}
+   */
+  "system.drain_and_shutdown": { req: SystemDrainAndShutdownReq; resp: any };
+  /**
    * The drives the models are on: device, PCIe link, mount, size, free space, the models' bytes, the read speed as measured (and when); each model's bytes by drive, whether it streams its weights from the disk while it serves, and for each other drive what a move needs or why it cannot move now; the move under way (or the last)
    * @tags system
    */
@@ -4291,6 +4319,18 @@ export function client(post: Post, raw?: PostRaw) {
      * @example {"eta_s":3600,"message":"kernel work","on":true,"unload":true}
      */
     "system.maintenance": (req: SystemMaintenanceReq): Promise<any> => post("system.maintenance", req),
+    /**
+     * Restart serve at the first idle moment, so systemd starts it on the new binary: answers at once {pending, draining: false, busy, reasons}; serve ends (exit 0, Restart=always) once nothing has been busy on two looks in a row (every 2 s, and when a job ends). New work is still taken meanwhile. {"cancel": true} withdraws the request. system.busy shows restart_pending
+     * @tags system
+     * @example {}
+     */
+    "system.restart_when_idle": (req: SystemRestartWhenIdleReq): Promise<any> => post("system.restart_when_idle", req),
+    /**
+     * Like system.restart_when_idle, but from the call NEW work is refused (what maintenance refuses: chat, generation, edits, speech, system.load / enable, the OpenAI POST routes) with error code draining (retryable, retry_after_s 60; /v1: HTTP 503 + Retry-After); work already running or queued finishes, then serve ends for systemd to restart it. State, listings, status and cancels answer as always. {"cancel": true} lifts the drain. system.busy shows restart_pending and draining
+     * @tags system
+     * @example {}
+     */
+    "system.drain_and_shutdown": (req: SystemDrainAndShutdownReq): Promise<any> => post("system.drain_and_shutdown", req),
     /**
      * The drives the models are on: device, PCIe link, mount, size, free space, the models' bytes, the read speed as measured (and when); each model's bytes by drive, whether it streams its weights from the disk while it serves, and for each other drive what a move needs or why it cannot move now; the move under way (or the last)
      * @tags system

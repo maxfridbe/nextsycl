@@ -254,6 +254,15 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
     running work finishes; `--unload` unloads the models not answering. Open WebUI's chats are answered with the
     notice by the switcher (it reads `maintenance.json` beside the registry). Turning it on prints a bypass key:
     requests with `X-Maintenance-Bypass: <key>` go through, so a developer can test through :8000 meanwhile.
+  - **Restart when idle / drain and shutdown** (deploys; `nextsycl serve restart-when-idle [--cancel]` and
+    `nextsycl serve drain-and-shutdown [--cancel]`, `system.restart_when_idle` / `system.drain_and_shutdown {cancel}`):
+    serve ends itself (exit 0; the unit's `Restart=always` starts it on the new `dist/nextsycl`) once `system.busy`
+    has said idle on two looks in a row (every 2 s, and when a job ends), so a deployer runs `./build.sh all`, asks, and
+    does not wait. The first leaves the box open (new work is taken; it ends at the first gap); the second refuses new
+    work from the call - what maintenance refuses, with code `draining` (503, retryable, `retry_after_s` 60; `/v1`
+    HTTP 503 + `Retry-After`) - while what runs, and jobs already queued, finish. `system.busy` and `system.state`
+    show `restart_pending` and `draining`; `cancel` lifts either. The servers serve started stay up, as with
+    `system.restart serve`.
 
   ![nextsycl serve: the GPUs, the models](screenshots/home-desktop.webp)
   ![nextsycl serve: the API tab](screenshots/home-api.webp)

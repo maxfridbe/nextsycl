@@ -336,6 +336,8 @@ pub fn result(method: &str) -> Option<String> {
   "version": {"type": "string"}, "api": {"type": "integer"}, "at": {"type": "number", "description": "the box's clock, unix seconds"}}}"#.into(),
         "system.busy" => r#"{"type": "object", "required": ["busy"], "properties": {
   "busy": {"type": "boolean", "description": "anything below is true or non-empty"},
+  "restart_pending": {"type": "boolean", "description": "system.restart_when_idle or system.drain_and_shutdown stands: serve ends at the first idle moment"},
+  "draining": {"type": "boolean", "description": "system.drain_and_shutdown stands: new work is refused with code draining"},
   "reasons": {"type": "array", "items": {"type": "string"}, "description": "what is working, in words"},
   "loading": {"type": "array", "items": {"type": "string"}, "description": "models loading"},
   "working": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "kind": {"type": "string"}}}, "description": "picture and sound models answering a request"},
@@ -451,6 +453,11 @@ pub fn result(method: &str) -> Option<String> {
   "bypass": {"type": "string", "description": "turning it on: the X-Maintenance-Bypass key that lets a request through"},
   "unloading": {"type": "array", "items": {"type": "string"}, "description": "models being unloaded (unload: true)"},
   "draining": {"type": "array", "items": {"type": "string"}, "description": "work still running, as system.busy's reasons"}}}"#.into(),
+        "system.restart_when_idle" | "system.drain_and_shutdown" => r#"{"type": "object", "required": ["pending"], "properties": {
+  "pending": {"type": "boolean", "description": "serve will end at the first idle moment (false after cancel)"},
+  "draining": {"type": "boolean", "description": "new work is refused (system.drain_and_shutdown)"},
+  "busy": {"type": "boolean", "description": "something is running now"},
+  "reasons": {"type": "array", "items": {"type": "string"}, "description": "what is running, as system.busy's"}}}"#.into(),
         "llm.chat" => r#"{"type": "object", "description": "OpenAI's chat.completion", "properties": {"id": {"type": "string"}, "object": {"type": "string"}, "created": {"type": "integer"}, "model": {"type": "string"},
   "choices": {"type": "array", "items": {"type": "object", "properties": {"index": {"type": "integer"}, "finish_reason": {"type": "string"},
     "message": {"type": "object", "properties": {"role": {"type": "string"}, "content": {"type": "string", "nullable": true}, "reasoning_content": {"type": "string", "nullable": true}, "tool_calls": {"type": "array", "items": {"type": "object"}}}}}}},
@@ -696,6 +703,8 @@ pub const NOT_DOWNLOADED: (u16, &str, &str) = (409, "model_not_downloaded",
 /// The error every method that starts work may give besides its own (maint.rs's starts_work)
 pub const MAINTENANCE: (u16, &str, &str) = (503, "maintenance", "maintenance mode is on (system.maintenance): refused with the notice (error.maintenance) and error.retry_after_s; retryable");
 
+pub const DRAINING: (u16, &str, &str) = (503, "draining", "the server is draining for a restart (system.drain_and_shutdown): new work refused, error.retry_after_s (60); retryable");
+
 /// What every answer's error code means
 pub const CODES: &str = "Every /rpc answer is the envelope: {\"ok\": true, \"result\": ...} or {\"ok\": false, \"error\": {code, message, retryable, status, method, field}}, \
 always with HTTP 200 - errors too (401, an unknown method, a body too large to read). Read ok and error.code: error.status is the code's number by convention, \
@@ -709,8 +718,9 @@ cancelled 499 (image.cancel / audio.cancel stopped it), unavailable 502 (the kin
 no_room 503 (the model's cards are held by work that is not idle, by a pin or by a hold; idle models neither pinned nor held are stopped for it first; the message names each card and holder, \"pinned: X (unpin to free the room)\", \"held by rsvp_s: X (until its hold ends: X N s)\"), \
 wait_too_long 503 (max_willing_to_wait_s: error.eta, error.max_willing_to_wait_s, and error.waited_s when it was withdrawn at the limit; retryable), \
 maintenance 503 (system.maintenance is on: what starts work - chat, generation, edits, speech, system.load / enable - is refused; error.maintenance has the notice, \
-error.retry_after_s when to try again; status, listings and cancels answer as always), timeout 504, internal 500. \
-Every error has retryable: true for no_room, wait_too_long, maintenance, unavailable, timeout and video's busy (the same call may work later), false otherwise \
+error.retry_after_s when to try again; status, listings and cancels answer as always), \
+draining 503 (system.drain_and_shutdown stands: the same work is refused while what runs finishes and serve restarts; error.retry_after_s 60), timeout 504, internal 500. \
+Every error has retryable: true for no_room, wait_too_long, maintenance, draining, unavailable, timeout and video's busy (the same call may work later), false otherwise \
 (change the request: a bad value, a disabled or missing model, a cancel).";
 
 /// The label convention the video methods share

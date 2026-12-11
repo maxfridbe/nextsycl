@@ -203,3 +203,28 @@ pub fn maintenance(cfg: &Config, args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// `nextsycl serve restart-when-idle | drain-and-shutdown [--cancel]`: the front door's system.restart_when_idle /
+/// system.drain_and_shutdown (its token read as the other commands do; never printed)
+pub fn serve_restart(cfg: &Config, args: &[String]) -> Result<(), String> {
+    let (method, what) = match args.first().map(String::as_str) {
+        Some("restart-when-idle") => ("system.restart_when_idle", "restart when idle"),
+        _ => ("system.drain_and_shutdown", "drain and shutdown"),
+    };
+    let cancel = args.iter().any(|a| a == "--cancel");
+    let (t, token) = crate::audio::door(cfg)?;
+    let v = nextsycl_serve::http::rpc(&t, &token, method, &serde_json::json!({"cancel": cancel}), 30)?;
+    if v["pending"] == true {
+        println!("{what}: pending{}", if v["draining"] == true { " (draining: new work refused)" } else { "" });
+        if v["busy"] == true {
+            for r in v["reasons"].as_array().into_iter().flatten() {
+                println!("still running: {}", r.as_str().unwrap_or(""));
+            }
+        } else {
+            println!("idle now: serve ends within a few seconds");
+        }
+    } else {
+        println!("{what}: cancelled");
+    }
+    Ok(())
+}

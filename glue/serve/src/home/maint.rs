@@ -23,7 +23,7 @@ pub(super) fn starts_work(method: &str) -> bool {
 }
 
 /// The OpenAI routes that start work
-fn openai_starts_work(method: &str, path: &str) -> bool {
+pub(super) fn openai_starts_work(method: &str, path: &str) -> bool {
     (method == "GET" && path == "/v1/realtime") || method == "POST" && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/images/generations" | "/v1/images/edits" | "/v1/audio/speech" | "/v1/audio/transcriptions")
 }
 

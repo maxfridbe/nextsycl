@@ -865,7 +865,7 @@ fn voice(cfg: &Config, args: &[String]) -> Result<(), String> {
 }
 
 /// The front door (NS_SERVE_PORT on this machine) and its API token (NS_API_TOKEN, or serve.json beside the registry)
-fn door(cfg: &Config) -> Result<(nextsycl_serve::http::Target, String), String> {
+pub(crate) fn door(cfg: &Config) -> Result<(nextsycl_serve::http::Target, String), String> {
     let reg = models::registry(cfg);
     let token = cfg.get("NS_API_TOKEN").or_else(|| {
         std::fs::read_to_string(reg.with_file_name("serve.json")).ok()

@@ -38,6 +38,7 @@ mod life;
 mod maint;
 pub(crate) mod methods;
 mod precheck;
+mod restart;
 mod pulls;
 mod spec;
 pub(crate) mod stats;
@@ -322,6 +323,8 @@ pub struct Home {
     /// lets a request through it (kept in the state file; empty: none)
     maint_file: PathBuf,
     maint_bypass: Mutex<String>,
+    /// restart when idle / drain and shutdown (restart.rs)
+    restart: restart::Gate,
     /// the drives: their measured speeds (kept in the state file), a measurement and a move under way (disks.rs)
     disks: disks::Disks,
     /// models being downloaded, and the last ones (pulls.rs)
@@ -464,7 +467,7 @@ impl Home {
             holds_file, holds_mx: Mutex::new(()), history, history_dir, stats, video_watch: Mutex::new(Vec::new()), withdrawn: Mutex::new(BTreeMap::new()),
             chat_last: Mutex::new(now()), cards_fixed: std::sync::atomic::AtomicBool::new(false),
             pending: Mutex::new(Vec::new()), admit: Mutex::new(()), asked: Mutex::new(BTreeMap::new()), lock_paused: Mutex::new(Some(json!({"by": "gpu run", "left": true}))), progress: Mutex::new(BTreeMap::new()),
-            maint_file, maint_bypass, disks: disks::Disks::new(&st), pulls: pulls::Pulls::default(), tls: std::sync::OnceLock::new(),
+            maint_file, maint_bypass, restart: restart::Gate::default(), disks: disks::Disks::new(&st), pulls: pulls::Pulls::default(), tls: std::sync::OnceLock::new(),
         });
         let me = h.clone();
         std::thread::spawn(move || me.sample_cards());
@@ -472,6 +475,8 @@ impl Home {
         std::thread::spawn(move || me.video_room_loop());
         let me = h.clone();
         std::thread::spawn(move || me.backplane_loop());
+        let me = h.clone();
+        std::thread::spawn(move || me.restart_loop());
         h.resume_jobs();
         // saved voices without what they say: heard once by the recogniser (transcribe.rs)
         let me = h.clone();
@@ -871,7 +876,7 @@ impl Home {
         });
         json!({"ts": now(), "host": meminfo(), "cards": cards, "models": models, "services": self.services(), "runs": runs,
                "idle_minutes": self.o.idle_minutes, "ports": {"video": self.o.ports.video, "chat_ui": self.o.ports.chat_ui},
-               "maintenance": maintenance, "cards_taken": self.box_taken(), "cards_taken_gpus": self.taken_gpus(), "drives": self.drives_view(&all, &models),
+               "maintenance": maintenance, "restart_pending": self.restart_flags().0, "draining": self.restart_flags().1, "cards_taken": self.box_taken(), "cards_taken_gpus": self.taken_gpus(), "drives": self.drives_view(&all, &models),
                // the models a card offers that are not here yet, their downloads, and whether a request fetches one itself
                "available": self.not_downloaded_all(), "pulls": self.pulls_view(), "auto_pull": self.auto_pull()})
     }
