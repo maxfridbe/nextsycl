@@ -44,6 +44,7 @@ for (const p of seen) {
 console.log(bad ? `${bad} modules failed to parse` : "all modules parse as ES modules");
 
 const OWN = {
+  mossimage: {"present": ["negative prompt", "guidance (cfg)", "shift", "LoRAs", "steps", "also a negative prompt", "1:8"], "absent": ["an edit", "strength", "sampler", "schedule", "transparent", "magic", "start-sigma", "native"], "edit": false, "loras": true, "family": "moss-image", "native": false, "negative": true},
   ph3image: {"present": ["Pictures", "LoRAs", "8 (fixed)", "picture 1", "trained at"], "absent": ["strength", "start-sigma", "min-area", "shift", "negative", "sampler", "schedule", "transparent", "guidance (cfg)", "(changed)"], "edit": true, "strength": false, "loras": true, "family": "h3", "native": true, "negative": false},
   minimaxh3: {"present": ["strength", "start-sigma", "min-area", "LoRAs", "Pictures", "shift", "picture 1 (changed)"], "absent": ["negative", "sampler", "schedule", "transparent", "guidance (cfg)", "magic", "native"], "edit": true, "strength": true, "loras": true, "family": "h3", "native": false, "negative": false},
 };
