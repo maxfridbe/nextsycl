@@ -42,11 +42,23 @@ pub struct SiloFns {
     /// a prompt pass's host-tier cells staged in VRAM, and the row-blocked attention reading them there (stage.cpp, xattn.cpp;
     /// NS_Q4_KV_STAGE_MIB)
     pub kv_stage: Option<KvStage>,
+    /// a few-row pass's VRAM cache of a layer's picked host pools (dcache.cpp, attn.cpp; NS_Q4_KV_DCACHE)
+    pub dcache: Option<DCache>,
     /// the indexer's scores of a decode / verify pass (idx.cpp; ns_q4_idx_score's numbers; the position by value or on the card)
     #[allow(clippy::type_complexity)]
     pub idx_dec: Option<unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, *const i64, i64, i64, f32) -> c_int>,
+    /// the same scores, a work-item several pools (idx.cpp ns_q4s_idx_score_dec2: the last argument the pools an item, 0 by
+    /// the rows; bit for bit)
+    #[allow(clippy::type_complexity)]
+    pub idx_dec2: Option<unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, *const i64, i64, i64, f32, i64) -> c_int>,
+    /// the same, the keys staged in local memory in whole lines (ns_q4s_idx_score_dec3)
+    #[allow(clippy::type_complexity)]
+    pub idx_dec3: Option<unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, *const i64, i64, i64, f32, i64) -> c_int>,
     /// the indexer's top-k (idx.cpp; ns_topk's arguments and selection)
     pub topk: Option<unsafe extern "C" fn(Gpu, *const f32, *mut i32, i64, i64, i64, i64) -> c_int>,
+    /// the top-k of a few rows over many work-groups (idx.cpp ns_q4s_topk_dec: its scratch bytes, the kernel; the same selection)
+    #[allow(clippy::type_complexity)]
+    pub topk_dec: Option<(unsafe extern "C" fn(i64, i64, i64) -> usize, unsafe extern "C" fn(Gpu, *const f32, *mut i32, i64, i64, i64, i64, *mut c_void, i64) -> c_int)>,
     /// the fused decode kernels (fuse.cpp; None in a silo without them)
     pub fuse: Option<Fuse>,
     /// the DFlash2 block drafter's kernels (dflash.cpp; None in a silo without them)
@@ -67,6 +79,14 @@ pub struct SiloFns {
 pub struct KvStage {
     pub stage: unsafe extern "C" fn(Gpu, *const i32, i64, i64, i64, i64, *const c_void, *const c_void, i64, i64, i64, *mut i32, i64, *mut i32, *mut i32, *mut c_void, *mut c_void, i64, i64) -> c_int,
     pub attn: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32, *const i32, *const c_void, *const c_void, i64) -> c_int,
+}
+
+/// The silo's VRAM cache of picked host pools for few-row passes (q4s.h: ns_q4s_dc_prepare, ns_q4s_dc_copy, ns_q4s_sattn_split_dc)
+#[allow(clippy::type_complexity)]
+pub struct DCache {
+    pub prepare: unsafe extern "C" fn(Gpu, *const i32, i64, i64, i64, *const i64, i64, *mut i32, i64, *mut i32, *mut u32, *mut u32, i64, *mut i32, *mut i32) -> c_int,
+    pub copy: unsafe extern "C" fn(Gpu, *const c_void, *const c_void, i64, i64, i64, *mut c_void, *mut c_void, i64, *const i32, *const u32, i64) -> c_int,
+    pub attn: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *const i64, *mut f32, *mut c_void, i64, *const c_void, *const c_void, i64) -> c_int,
 }
 
 /// The silo's DFlash2 drafter kernels (q4s.h, dflash.cpp)
@@ -279,13 +299,33 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                             let (a, b) = (s.symbol("ns_q4s_kv_stage"), s.symbol("ns_q4s_sattn_xmx_rb_staged"));
                             (!a.is_null() && !b.is_null()).then(|| KvStage { stage: std::mem::transmute::<*mut c_void, _>(a), attn: std::mem::transmute::<*mut c_void, _>(b) })
                         },
+                        dcache: {
+                            let (a, b, c) = (s.symbol("ns_q4s_dc_prepare"), s.symbol("ns_q4s_dc_copy"), s.symbol("ns_q4s_sattn_split_dc"));
+                            (!a.is_null() && !b.is_null() && !c.is_null()).then(|| DCache {
+                                prepare: std::mem::transmute::<*mut c_void, _>(a),
+                                copy: std::mem::transmute::<*mut c_void, _>(b),
+                                attn: std::mem::transmute::<*mut c_void, _>(c),
+                            })
+                        },
                         idx_dec: {
                             let p = s.symbol("ns_q4s_idx_score_dec");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        idx_dec2: {
+                            let p = s.symbol("ns_q4s_idx_score_dec2");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        idx_dec3: {
+                            let p = s.symbol("ns_q4s_idx_score_dec3");
                             (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
                         },
                         topk: {
                             let p = s.symbol("ns_q4s_topk");
                             (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        topk_dec: {
+                            let (a, b) = (s.symbol("ns_q4s_topk_dec_scratch"), s.symbol("ns_q4s_topk_dec"));
+                            (!a.is_null() && !b.is_null()).then(|| (std::mem::transmute::<*mut c_void, _>(a), std::mem::transmute::<*mut c_void, _>(b)))
                         },
                         fuse: {
                             let p = [

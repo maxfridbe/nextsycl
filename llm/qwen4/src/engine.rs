@@ -348,6 +348,29 @@ struct Stage {
     nmap: usize,
 }
 
+/// A two-tier session's VRAM cache of the host pools its few-row passes picked (NS_Q4_KV_DCACHE): each main QSA layer a share
+/// of the stage's slots (the stage serves prompt passes only, so a prompt pass leaves the cache dirty)
+struct DcState {
+    layers: Vec<DcLayer>,
+    /// slots a layer
+    per: usize,
+    /// to be cleared before the next pass that uses it (a prompt pass reused the slots, or positions went back)
+    dirty: bool,
+    /// the first position of the last pass that used it
+    hi: usize,
+    /// the pass being run uses it
+    on: bool,
+}
+
+/// One layer's cache: map (host pool -> slot or -1, int32 [nmap]), owner (slot -> pool or -1), stamp (the step that last used
+/// a slot), state (ring pointer, step, misses copied, -)
+struct DcLayer {
+    map: DevBuf,
+    owner: DevBuf,
+    stamp: DevBuf,
+    state: DevBuf,
+}
+
 /// The default stage, MiB (NS_Q4_KV_STAGE_MIB): 8 KiB a pool (2 key heads x 4 cells x 256 halves of K and of V)
 const STAGE_MIB: usize = 256;
 
@@ -391,6 +414,10 @@ pub struct Session {
     spans: Vec<vision::Span>,
     /// the VRAM stage of a prompt pass's host-tier cells (two tiers and NS_Q4_KV_STAGE_MIB)
     stage: Option<Stage>,
+    /// the few-row passes' cache of picked host pools in the stage's slots (NS_Q4_KV_DCACHE)
+    dc: Option<DcState>,
+    /// the few-row top-k's scratch (NS_Q4_TOPK_DEC: its histograms kept zero between calls)
+    topk_scr: Option<DevBuf>,
 }
 
 /// A session's MTP state: the main model's last streams (the drafter's next h), the streams of a few-row pass's rows (a
@@ -597,6 +624,8 @@ type GraphKey = (u64, usize, u8);
 const G_DECODE: u8 = 0;
 const G_DRAFT: u8 = 1;
 const G_VERIFY: u8 = 16;
+/// a decode or verify pass that reads the cache of picked host pools (NS_Q4_KV_DCACHE): a recording of its own
+const G_DC: u8 = 128;
 /// drafts a step at most (NS_Q4_MTP_DRAFTS): a verify pass is at most MTP_MAX + 1 rows (the few-row kernels take <= 8;
 /// more than 3 drafts never paid - 4..7 are for timing 5-8-row passes)
 const MTP_MAX: usize = 7;
@@ -737,6 +766,9 @@ pub struct Qwen4<'g> {
     prof_span: usize,
     /// NS_Q4_MOE_STATS=1: a few-row pass's routed experts counted by rows (pairs, distinct, layers) - a read-back a layer
     moe_stats: Option<Mutex<MoeStats>>,
+    /// NS_Q4_PICK_STATS=1: a few-row pass's indexer picks read back a layer (no recorded passes): how far back each picked
+    /// host-tier pool was last picked by the same layer, and the pools a cache of the last W rows' picks would hold
+    pick_stats: Option<Mutex<PickStats>>,
     /// the silo's split attention for passes of at most 8 rows: the cells of a part (NS_Q4_SATTN_PART, default 64; 0 = the
     /// plain kernel), when the silo has it
     split_part: usize,
@@ -757,6 +789,14 @@ pub struct Qwen4<'g> {
     silo_route: bool,
     /// the prompt passes' QSA attention on XMX (the silo's; NS_Q4_XATTN=0: the vector kernel)
     xattn: bool,
+    /// a few-row pass's indexer scores (NS_Q4_IDX_DEC): 2 the silo's kernel of several pools a work-item (the default), 1 the
+    /// one-pool kernel; and the pools a work-item (NS_Q4_IDX_DEC_P, 0: by the rows)
+    idx_dec: usize,
+    idx_dec_p: usize,
+    /// a few-row pass's top-k over many work-groups (NS_Q4_TOPK_DEC, default 1; 0: one work-group a row)
+    topk_dec: bool,
+    /// a two-tier session's few-row passes keep their picked host pools in VRAM (NS_Q4_KV_DCACHE; needs the stage)
+    dcache: bool,
     /// the silo's top-k of the indexer's scores (ns_topk's selection; NS_Q4_TOPK=0: the shared kernel)
     silo_topk: bool,
     /// decode passes (<= 8 rows) through the silo's fused kernels (NS_Q4_FUSE=0 off; the plain launches' numbers)
@@ -825,6 +865,21 @@ pub struct Qwen4<'g> {
 
 /// NS_Q4_MOE_STATS: by a pass's rows, (row-expert pairs, distinct experts, layers)
 type MoeStats = HashMap<usize, (u64, u64, u64)>;
+
+/// NS_Q4_PICK_STATS: per layer the row count and each host pool's last row that picked it; the picks by reuse distance
+/// (PICK_DIST buckets, then never picked before), VRAM-tier picks, and per window W the pools picked within the last W rows
+/// summed over rows (a cache of the last W rows' host picks: its size)
+#[derive(Default)]
+struct PickStats {
+    last: HashMap<usize, (u64, HashMap<i32, u64>)>,
+    dist: [u64; PICK_DIST.len() + 2],
+    vram: u64,
+    rows: u64,
+    win: [u64; PICK_WIN.len()],
+}
+/// reuse distance buckets' upper ends (rows), and the windows whose cache sizes are counted
+const PICK_DIST: [u64; 7] = [1, 2, 4, 16, 64, 256, 1024];
+const PICK_WIN: [u64; 5] = [1, 4, 16, 64, 256];
 
 /// A profiling mark: a host time (NS_Q4_PROFILE=1: the GPU synced) or a device stamp's ticket (gpu)
 #[derive(Clone, Copy)]
@@ -1091,7 +1146,7 @@ impl<'g> Qwen4<'g> {
                 mix && [&l.hc_attn, &l.hc_ffn].iter().all(|h| mm_ok(&h.down_inject) && mm_ok(&h.up) && h.inject) && [&l.moe.sh_gate, &l.moe.sh_up, &l.moe.sh_down].iter().all(|m| mm_ok(m))
             });
         // (NS_Q4_MOE_STATS reads the experts back a layer: no recorded passes)
-        let graphs = env_str("NS_Q4_GRAPHS").is_none_or(|v| v != "0") && env_str("NS_Q4_MOE_STATS").is_none() && silo_experts && mmvq_experts && split_part > 0 && k.silo.as_ref().is_some_and(|s| s.gdec.is_some());
+        let graphs = env_str("NS_Q4_GRAPHS").is_none_or(|v| v != "0") && env_str("NS_Q4_MOE_STATS").is_none() && env_str("NS_Q4_PICK_STATS").is_none_or(|v| v == "0") && silo_experts && mmvq_experts && split_part > 0 && k.silo.as_ref().is_some_and(|s| s.gdec.is_some());
         let mtp_graphs = graphs && (mtp.is_some() || dflash.is_some()) && env_str("NS_Q4_MTP_GRAPHS").is_none_or(|v| v != "0") && k.silo.as_ref().is_some_and(|s| s.argmax.is_some());
         let mtp_drafts = env_f64("NS_Q4_MTP_DRAFTS").map_or(1, |v| v as usize).clamp(1, MTP_MAX);
         let nl = env_f64("NS_Q4_MTP_VOCAB").map_or(MTP_VOCAB, |v| v as usize);
@@ -1178,6 +1233,7 @@ impl<'g> Qwen4<'g> {
             gctx: Mutex::new((GK_PASS, 1)),
             prof_span: env_f64("NS_Q4_PROFILE_SPAN").map_or(0, |v| v as usize),
             moe_stats: env_str("NS_Q4_MOE_STATS").filter(|v| v != "0").map(|_| Mutex::new(HashMap::new())),
+            pick_stats: env_str("NS_Q4_PICK_STATS").filter(|v| v != "0").map(|_| Mutex::new(PickStats::default())),
             split_part,
             moe_union: env_str("NS_Q4_MOE_UNION").is_some_and(|v| v != "0"),
             q6_pair: env_str("NS_Q4_Q6_PAIR").is_none_or(|v| v != "0"),
@@ -1189,6 +1245,10 @@ impl<'g> Qwen4<'g> {
             fuse,
             xattn_rb: env_str("NS_Q4_XATTN_RB").is_none_or(|v| v != "0"),
             silo_topk: env_str("NS_Q4_TOPK").is_none_or(|v| v != "0"),
+            idx_dec: env_f64("NS_Q4_IDX_DEC").map_or(2, |v| v as usize),
+            idx_dec_p: env_f64("NS_Q4_IDX_DEC_P").map_or(0, |v| v as usize),
+            topk_dec: env_str("NS_Q4_TOPK_DEC").is_none_or(|v| v != "0"),
+            dcache: env_str("NS_Q4_KV_DCACHE").is_none_or(|v| v != "0"),
             xattn,
             graphs,
             vision,
@@ -1355,6 +1415,18 @@ impl<'g> Qwen4<'g> {
             v.sort();
             format!("[routed experts of few-row passes: {}]", v.join("; "))
         }))
+        .chain(self.pick_stats.as_ref().map(|m| {
+            let m = m.lock().unwrap();
+            let host: u64 = m.dist.iter().sum();
+            let pct = |x: u64| 100.0 * x as f64 / host.max(1) as f64;
+            let mut lo = 0;
+            let mut d: Vec<String> = PICK_DIST.iter().enumerate().map(|(i, &hi)| { let s = format!("{}-{hi} {:.1}%", lo + 1, pct(m.dist[i])); lo = hi; s }).collect();
+            d.push(format!(">{lo} {:.1}%", pct(m.dist[PICK_DIST.len()])));
+            d.push(format!("never {:.1}%", pct(m.dist[PICK_DIST.len() + 1])));
+            let w: Vec<String> = PICK_WIN.iter().zip(m.win.iter()).map(|(w, s)| format!("W{w} {:.0}", *s as f64 / m.rows.max(1) as f64)).collect();
+            format!("[indexer picks of few-row passes: {} layer rows, {:.1} host pools a layer row ({:.1} VRAM); host picks last picked by the layer that many rows before: {}; host pools picked within the last W rows, a layer: {}]",
+                    m.rows, host as f64 / m.rows.max(1) as f64, m.vram as f64 / m.rows.max(1) as f64, d.join(", "), w.join(", "))
+        }))
         .chain(self.gprof.as_ref().map(|g| {
             let _ = self.gread();
             let g = g.lock().unwrap();
@@ -1416,7 +1488,9 @@ impl<'g> Qwen4<'g> {
         let slot_bytes = 2 * g.n_head_kv * g.kpool * g.head_dim * 2;
         let stage_ok = on_host && self.tiers && self.stage_mib > 0 && self.xattn && self.xattn_rb && self.k.silo.as_ref().is_some_and(|x| x.kv_stage.is_some() && x.xattn_rb.is_some());
         let slots = if stage_ok { (self.stage_mib << 20) / slot_bytes } else { 0 };
-        let stage_bytes = if slots > 0 { slots * (slot_bytes + 4) + (cap / g.kpool + 2) * 4 + 256 } else { 0 };
+        let dc_ok = slots > 0 && self.dcache && self.k.silo.as_ref().is_some_and(|x| x.dcache.is_some()) && self.split_part > 0 && self.sattn_heads < 8;
+        let stage_bytes = if slots > 0 { slots * (slot_bytes + 4) + (cap / g.kpool + 2) * 4 + 256 } else { 0 }
+            + if dc_ok { g.n_qsa() * ((cap / g.kpool + 2) * 4 + 256) + slots * 8 } else { 0 };
         let ndev = if on_host && self.tiers && (self.kv_mode != "host" || most < usize::MAX) {
             let reserve = (env_f64("NS_Q4_KV_RESERVE_GIB").unwrap_or(1.0).max(0.0) * GIB as f64) as usize + stage_bytes;
             let room = (total as usize).saturating_sub(committed + fixed + self.spare + reserve).min(free.map_or(usize::MAX, |x| (x as usize).saturating_sub(fixed + self.spare + reserve)));
@@ -1475,8 +1549,26 @@ impl<'g> Qwen4<'g> {
         } else {
             None
         };
+        let dc = match (&stage, dc_ok) {
+            (Some(st), true) => {
+                let per = st.slots / g.n_qsa();
+                let layers = (0..g.n_qsa())
+                    .map(|_| {
+                        Ok(DcLayer { map: DevBuf::new(&self.gpu, st.nmap * 4)?, owner: DevBuf::new(&self.gpu, per * 4)?, stamp: DevBuf::new(&self.gpu, per * 4)?, state: DevBuf::new(&self.gpu, 16)? })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Some(DcState { layers, per, dirty: true, hi: 0, on: false })
+            }
+            _ => None,
+        };
+        // (8 rows of the top-k's scratch for the session's pools, the graphs' rounding included)
+        let topk_scr = match self.k.silo.as_ref().and_then(|x| x.topk_dec).filter(|_| self.silo_topk && self.topk_dec) {
+            // SAFETY: a size query.
+            Some((tsz, _)) => Some(zeros(unsafe { tsz(8, (g.idx_top / g.kpool) as i64, (graph_pools(cap / g.kpool + 1, g.idx_top / g.kpool) + GRAPH_POOLS) as i64) })?),
+            None => None,
+        };
         self.gpu.sync()?;
-        let dev_bytes = fixed + if on_host { kv_bytes(g, ndev, nc) } else { kv } + if stage.is_some() { stage_bytes } else { 0 };
+        let dev_bytes = fixed + topk_scr.as_ref().map_or(0, |b| b.len) + if on_host { kv_bytes(g, ndev, nc) } else { kv } + if stage.is_some() { stage_bytes } else { 0 };
         *self.last_tiers.lock().unwrap() = if on_host { (ndev, cap - ndev) } else { (cap, 0) };
         self.committed.fetch_add(dev_bytes, Relaxed);
         let id = self.next_session.fetch_add(1, Relaxed);
@@ -1492,7 +1584,7 @@ impl<'g> Qwen4<'g> {
         };
         let df = self.dflash.as_ref().map(|d| d.state(&self.gpu)).transpose()?;
         self.gpu.sync()?;
-        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp, seen: [0, 0], dprobs: Vec::new(), df, spans: Vec::new(), stage })
+        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp, seen: [0, 0], dprobs: Vec::new(), df, spans: Vec::new(), stage, dc, topk_scr })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -1504,6 +1596,9 @@ impl<'g> Qwen4<'g> {
             c.ring.fill(0)?;
         }
         s.ple_hist.fill(0)?;
+        if let Some(dc) = s.dc.as_mut() {
+            dc.dirty = true;
+        }
         if let Some(m) = s.mtp.as_mut() {
             m.h.fill(0)?;
             m.pos = 0;
@@ -1935,7 +2030,8 @@ impl<'g> Qwen4<'g> {
     /// A QSA layer on h [t, n] at positions p0..: its output [t, n]
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    fn qsa_layer(&self, a: &Qsa, c: &Cache, st: Option<&Stage>, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap, gp: Option<GPass>, mq: Option<(&ffi::Fuse, &DevBuf)>, rp: Option<&RopeRows>) -> Result<DevBuf> {
+    #[allow(clippy::type_complexity)]
+    fn qsa_layer(&self, a: &Qsa, c: &Cache, st: Option<&Stage>, dcl: Option<(&DcLayer, &Stage, usize, usize)>, tks: Option<&DevBuf>, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap, gp: Option<GPass>, mq: Option<(&ffi::Fuse, &DevBuf)>, rp: Option<&RopeRows>) -> Result<DevBuf> {
         let g = &self.g;
         let (hq, hkv, d, n) = (g.n_head, g.n_head_kv, g.head_dim, g.n_embd);
         let (id, ih) = (g.idx_dim, g.idx_heads);
@@ -2121,7 +2217,25 @@ impl<'g> Qwen4<'g> {
                 // SAFETY: qi rows r0.. (4 x 128), pooled's first `pools` rows, score gr * pools, sel gr * top ids, qn rows r0.., att rows r0...
                 let dec = self.k.silo.as_ref().and_then(|x| x.idx_dec).filter(|_| self.idx_tiled && gr <= 8 && ih == 4 && id == 128);
                 unsafe {
-                    if let Some(dec) = dec {
+                    let dec2 = match self.idx_dec {
+                        3 => self.k.silo.as_ref().and_then(|x| x.idx_dec3),
+                        2 => self.k.silo.as_ref().and_then(|x| x.idx_dec2),
+                        _ => None,
+                    }
+                    .filter(|_| dec.is_some());
+                    if let Some(dec2) = dec2 {
+                        let pp = gp.map_or(std::ptr::null(), |x| x.pos);
+                        ffi::check(dec2(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, pp, ih as i64, id as i64, scale,
+                                        self.idx_dec_p as i64), "idx_score_dec2")?;
+                        if let (Some(dec), None, true) = (dec, gp, env_str("NS_Q4_IDX_VERIFY").is_some()) {
+                            // (a check: the one-pool kernel into a second buffer, every score compared bit for bit)
+                            let s2 = ar.f32(gr * pools)?;
+                            ffi::check(dec(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), s2.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, std::ptr::null(), ih as i64, id as i64, scale), "idx_score_dec")?;
+                            let (a1, a2) = (score.to_f32()?, s2.to_f32()?);
+                            let bad = a1.iter().zip(a2.iter()).take(gr * pools).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                            eprintln!("[idx dec verify: layer {l} rows {r0}+{gr} pools {pools}: {bad} scores differ]");
+                        }
+                    } else if let Some(dec) = dec {
                         let pp = gp.map_or(std::ptr::null(), |x| x.pos);
                         ffi::check(dec(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, pp, ih as i64, id as i64, scale), "idx_score_dec")?;
                     } else if let (Some(gp), Some(gd)) = (gp, gd) {
@@ -2143,8 +2257,68 @@ impl<'g> Qwen4<'g> {
                 self.lap(13, &mut t1)?;
                 // SAFETY: as above.
                 unsafe {
-                    let topk = self.k.silo.as_ref().and_then(|x| x.topk).filter(|_| self.silo_topk).unwrap_or(self.k.topk);
-                    ffi::check(topk(raw, score.fp(), sel.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64), "topk")?;
+                    match self.k.silo.as_ref().and_then(|x| x.topk_dec).filter(|_| self.silo_topk && self.topk_dec && gr <= 8) {
+                        Some((tsz, tk)) => match tks.filter(|b| tsz(gr as i64, top as i64, pools as i64) <= b.len) {
+                            // (the session's buffer: kept zero between calls)
+                            Some(b) => ffi::check(tk(raw, score.fp(), sel.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64, b.ptr(), 1), "topk_dec")?,
+                            None => {
+                                let tscr = ar.bytes(tsz(gr as i64, top as i64, pools as i64))?;
+                                ffi::check(tk(raw, score.fp(), sel.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64, tscr.ptr(), 0), "topk_dec")?;
+                            }
+                        },
+                        None => {
+                            let topk = self.k.silo.as_ref().and_then(|x| x.topk).filter(|_| self.silo_topk).unwrap_or(self.k.topk);
+                            ffi::check(topk(raw, score.fp(), sel.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64), "topk")?;
+                        }
+                    }
+                    if let (Some(ps), true) = (&self.pick_stats, gr <= 8) {
+                        // (a measurement: each row's host-tier picks against the layer's earlier rows)
+                        let mut b = vec![0u8; gr * top * 4];
+                        sel.read(0, &mut b)?;
+                        let ids: Vec<i32> = b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        let hp = if tiered { (ndev / g.kpool) as i32 } else { i32::MAX };
+                        let mut ps = ps.lock().unwrap();
+                        for r in 0..gr {
+                            let nv = ((p0 + r0 + r + 1) / g.kpool) as i32;
+                            let kr = top.min(nv as usize);
+                            let (mut dist, mut vram) = ([0u64; PICK_DIST.len() + 2], 0u64);
+                            let (row, last) = {
+                                let e = ps.last.entry(l).or_default();
+                                e.0 += 1;
+                                (e.0, &mut e.1)
+                            };
+                            for &j in &ids[r * top..r * top + kr] {
+                                if j < 0 || j >= nv {
+                                    continue;
+                                }
+                                if j < hp {
+                                    vram += 1;
+                                    continue;
+                                }
+                                let b = match last.insert(j, row) {
+                                    None => PICK_DIST.len() + 1,
+                                    Some(x) => PICK_DIST.iter().position(|&hi| row - x <= hi).unwrap_or(PICK_DIST.len()),
+                                };
+                                dist[b] += 1;
+                            }
+                            let mut win = [0u64; PICK_WIN.len()];
+                            for &x in last.values() {
+                                for (i, &w) in PICK_WIN.iter().enumerate() {
+                                    if row - x < w {
+                                        win[i] += 1;
+                                    }
+                                }
+                            }
+                            for i in 0..dist.len() {
+                                ps.dist[i] += dist[i];
+                            }
+                            for i in 0..win.len() {
+                                ps.win[i] += win[i];
+                            }
+                            ps.vram += vram;
+                            ps.rows += 1;
+                        }
+                    }
                     if gr > 8 && env_str("NS_Q4_SEL_STATS").is_some() {
                         // (a measurement: how many distinct pools blocks of 4 / 8 / 16 consecutive rows select together)
                         let mut b = vec![0u8; gr * top * 4];
@@ -2193,7 +2367,19 @@ impl<'g> Qwen4<'g> {
                             // (the silo reads the heads a sub-group from bits 16.. of the part: attn.cpp part_heads)
                             let part = (self.split_part | if self.sattn_heads < 8 { self.sattn_heads << 16 } else { 0 }) as i64;
                             let scratch = ar.bytes((sf.sattn_split_scratch)(gr as i64, hkv as i64, top as i64, part))?;
-                            if let (Some(gp), Some(gd)) = (gp, gd) {
+                            if let (Some((dl, dst, slot0, per)), Some(dcf), true) = (dcl, sf.dcache.as_ref(), tiered) {
+                                // (the layer's cache of picked host pools: hits read from VRAM slots, misses copied there first)
+                                let sel2 = ar.bytes(gr * top * 4)?;
+                                let list = ar.bytes(2 * gr * top * 4)?;
+                                let pp = gp.map_or(std::ptr::null(), |x| x.pos);
+                                ffi::check((dcf.prepare)(raw, selp, top as i64, gr as i64, (p0 + r0) as i64, pp, ndev as i64, dl.map.ptr().cast(), dst.nmap as i64, dl.owner.ptr().cast(), dl.stamp.ptr().cast(),
+                                                         dl.state.ptr().cast(), per as i64, sel2.ptr().cast(), list.ptr().cast()), "dc_prepare")?;
+                                let off = 4 * slot0 * d * 2;
+                                let (ck, cv) = (dst.k.ptr().cast::<u8>().add(off).cast::<std::ffi::c_void>(), dst.v.ptr().cast::<u8>().add(off).cast::<std::ffi::c_void>());
+                                ffi::check((dcf.copy)(raw, kh, vh, hcap as i64, hkv as i64, d as i64, ck, cv, dst.slots as i64, list.ptr().cast_const().cast(), dl.state.ptr().cast_const().cast(), (gr * top).min(per) as i64), "dc_copy")?;
+                                ffi::check((dcf.attn)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, sel2.ptr().cast_const().cast(), top as i64, gr as i64, hq as i64, hkv as i64,
+                                                      d as i64, (p0 + r0) as i64, pp, att.fp().add(r0 * hq * d), scratch.ptr(), part, ck.cast_const(), cv.cast_const(), dst.slots as i64), "sattn_split_dc")?;
+                            } else if let (Some(gp), Some(gd)) = (gp, gd) {
                                 ffi::check((gd.sattn_split_pos)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64,
                                                                 d as i64, gp.pos, att.fp().add(r0 * hq * d), scratch.ptr(), part), "sattn_split_pos")?;
                             } else {
@@ -2682,6 +2868,33 @@ impl<'g> Qwen4<'g> {
     }
 
     /// One forward pass of at most a chunk: the last `n_out` rows' logits
+    /// Before a pass of t rows at p0: whether its QSA layers use the cache of picked host pools (NS_Q4_KV_DCACHE) - a few-row
+    /// pass once complete pools live in the host tier. A cached pool's cells are all below the pass that cached it, written
+    /// for good unless positions go back; a prompt pass reuses the stage's slots. Either leaves the cache to be cleared first
+    fn dc_begin(&self, s: &mut Session, t: usize, p0: usize) -> Result<()> {
+        let ndev = s.qsa.first().map_or(0, |c| c.ndev);
+        let Some(dc) = s.dc.as_mut() else { return Ok(()) };
+        dc.on = false;
+        if t > 8 || p0 < dc.hi {
+            dc.dirty = true;
+        }
+        if t > 8 || ndev == 0 || p0 < ndev + self.g.kpool {
+            return Ok(());
+        }
+        if dc.dirty {
+            for l in &dc.layers {
+                l.map.fill(0xff)?;
+                l.owner.fill(0xff)?;
+                l.stamp.fill(0)?;
+                l.state.fill(0)?;
+            }
+            dc.dirty = false;
+        }
+        dc.hi = p0;
+        dc.on = true;
+        Ok(())
+    }
+
     fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap, graph_ok: bool) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
         let g = &self.g;
@@ -2714,6 +2927,7 @@ impl<'g> Qwen4<'g> {
         let t_start = std::time::Instant::now();
         let (n, hcn) = (g.n_embd, g.hc);
         let p0 = s.pos;
+        self.dc_begin(s, tokens.len(), p0)?;
         let ar = self.ar();
         ar.reset();
         let prev = s.prev;
@@ -2834,7 +3048,11 @@ impl<'g> Qwen4<'g> {
                     o
                 }
                 Mixer::Qsa(a) => {
-                    let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], s.stage.as_ref(), &mixed, t, p0, l, &mut *tap, gp, mq, rp))?;
+                    let dcl = match (s.dc.as_ref().filter(|d| d.on && t <= 8), s.stage.as_ref()) {
+                        (Some(d), Some(st)) => d.layers.get(qi).map(|x| (x, st, qi * d.per, d.per)),
+                        _ => None,
+                    };
+                    let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], s.stage.as_ref(), dcl, s.topk_scr.as_ref(), &mixed, t, p0, l, &mut *tap, gp, mq, rp))?;
                     qi += 1;
                     tap(&format!("attn_output-{l}"), &o)?;
                     o
@@ -2971,7 +3189,7 @@ impl<'g> Qwen4<'g> {
         let (mixed, inj) = self.hc_mix(&lw.hc_attn, res.fp(), tm, &mut *noop, "")?;
         let inj = inj.ok_or_else(|| e("hc inject"))?;
         let Mixer::Qsa(a) = &lw.mix else { return Err(e("the MTP block is not QSA")) };
-        let cur = self.qsa_layer(a, &s.qsa[nq], s.stage.as_ref(), &mixed, tm, q0, l, &mut *noop, gp, None, rp.as_ref())?;
+        let cur = self.qsa_layer(a, &s.qsa[nq], s.stage.as_ref(), None, s.topk_scr.as_ref(), &mixed, tm, q0, l, &mut *noop, gp, None, rp.as_ref())?;
         self.hc_combine(&res, &cur, &inj, tm)?;
         ar.rewind(m1);
         let m2 = ar.mark();
@@ -3330,7 +3548,9 @@ impl<'g> Qwen4<'g> {
         }
         self.mprof(2, t0);
         let t0 = std::time::Instant::now();
-        let res = self.replay(s.id, pools, G_VERIFY + t as u8, || {
+        self.dc_begin(s, t, p0)?;
+        let dk = if s.dc.as_ref().is_some_and(|d| d.on) { G_DC } else { 0 };
+        let res = self.replay(s.id, pools, (G_VERIFY + t as u8) | dk, || {
             let raw = self.raw();
             let ar = self.ar();
             ar.reset();
@@ -3461,7 +3681,9 @@ impl<'g> Qwen4<'g> {
         io.ple.write(0, &bytes(&self.table.gather(&rows)?))?;
         io.write_pos(p0)?;
         let gp = io.gpass(pools, 0);
-        self.replay(s.id, pools, G_DECODE, || {
+        self.dc_begin(s, 1, p0)?;
+        let dk = if s.dc.as_ref().is_some_and(|d| d.on) { G_DC } else { 0 };
+        self.replay(s.id, pools, G_DECODE | dk, || {
             let raw = self.raw();
             let ar = self.ar();
             ar.reset();

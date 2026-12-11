@@ -41,9 +41,16 @@ struct Tiers {
 // head's sums are computed exactly as with HG = GQ (each head's dot, butterfly and running softmax are its own), in a
 // fraction of the registers (GQ = 8 heads' queries and sums are 128 floats a lane: most likely spilled - HG 2 runs the
 // B70's decode attention ~4x faster)
-template <int HG = GQ, class It>
+// DC: the selection may name a VRAM cache slot of the layer's picked host pools (dcache.cpp: DC_FLAG + slot; the cache
+// [Hkv][4 * cs][D] half like the tiers) - the same halves as the host cells it holds
+constexpr int32_t DC_FLAG = 0x40000000;
+struct DCache {
+    const half *k = nullptr, *v = nullptr;
+    int64_t cs = 0;
+};
+template <int HG = GQ, bool DC = false, class It>
 inline void attend_cells(const It& it, const Tiers& tr, const float* qp, int64_t qs, const int32_t* sel, int64_t K, int64_t Kr, int64_t t, int64_t hk, int64_t p0,
-                         int64_t i0, int64_t i1, float* sm, float* sl, float* sacc) {
+                         int64_t i0, int64_t i1, float* sm, float* sl, float* sacc, const DCache dc = DCache{}) {
     auto sg = it.get_sub_group();
     const int lane = (int) sg.get_local_linear_id(), sgl = (int) sg.get_group_linear_id();
     const int sgi = sgl % NSG, j0 = (sgl / NSG) * HG;
@@ -60,15 +67,25 @@ inline void attend_cells(const It& it, const Tiers& tr, const float* qp, int64_t
     }
     for (int64_t idx = i0 + sgi; idx < i1; idx += NSG) {
         int64_t cell;
+        const half *kr, *vr;
         if (idx < 4 * Kr) {
             const int64_t j = sel[t * K + idx / 4];
+            if constexpr (DC) {
+                if (j >= DC_FLAG) {
+                    const int64_t at = (hk * 4 * dc.cs + 4 * (j - DC_FLAG) + idx % 4) * D + lane * DL;
+                    kr = dc.k + at;
+                    vr = dc.v + at;
+                    goto have;
+                }
+            }
             if (j < 0 || j >= nv) continue;
             cell = 4 * j + idx % 4;
         } else {
             cell = 4 * nv + (idx - 4 * Kr);
         }
-        const half* kr = tr.k(hk, cell) + lane * DL;
-        const half* vr = tr.v(hk, cell) + lane * DL;
+        kr = tr.k(hk, cell) + lane * DL;
+        vr = tr.v(hk, cell) + lane * DL;
+    have:
         float kf[DL], vf[DL];
         for (int e = 0; e < DL; ++e) { kf[e] = (float) kr[e]; vf[e] = (float) vr[e]; }
         float s[HG];
@@ -129,9 +146,9 @@ size_t ns_q4s_sattn_split_scratch(int64_t T, int64_t Hkv, int64_t K, int64_t par
 
 namespace q4s {
 // the split kernel's parts: a work-group a (row, key head, part), NSG x GQ / HG sub-groups (attend_cells)
-template <int HG>
+template <int HG, bool DC = false>
 void split_parts(sycl::queue& q, const float* qp, int64_t qs, const Tiers tr, const int32_t* sel, int64_t K, int64_t T, int64_t Hkv, int64_t p0_, const int64_t* pp, float* st,
-                 int64_t part, int64_t NP) {
+                 int64_t part, int64_t NP, const DCache dc = DCache{}) {
     constexpr int WG = NSG * SGZ * (GQ / HG);
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sm(sycl::range<1>(NSG * GQ), h);
@@ -147,7 +164,7 @@ void split_parts(sycl::queue& q, const float* qp, int64_t qs, const Tiers tr, co
             float* lm = sm.get_multi_ptr<sycl::access::decorated::no>().get();
             float* ll = sl.get_multi_ptr<sycl::access::decorated::no>().get();
             float* la = sacc.get_multi_ptr<sycl::access::decorated::no>().get();
-            attend_cells<HG>(it, tr, qp, qs, sel, K, Kr, t, hk, p0, i0, i1, lm, ll, la);
+            attend_cells<HG, DC>(it, tr, qp, qs, sel, K, Kr, t, hk, p0, i0, i1, lm, ll, la, dc);
             float* ps = st + gi * STATE;
             for (int o = (int) it.get_local_linear_id(); o < GQ * D; o += WG) {
                 float M, L, A;
@@ -165,7 +182,7 @@ extern "C" {
 // the split kernel, its first position p0 or (pp not null) read from pp[0] on the card (a pass recorded as a graph)
 static int sattn_split_impl(ns_gpu* g, const float* qp, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
                             const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dd, int64_t p0_, const int64_t* pp, float* out, void* scratch,
-                            int64_t part) {
+                            int64_t part, const q4s::DCache dc = q4s::DCache{}) {
     using namespace q4s;
     if (!ns_q4s_sattn_split_supported(Dd, Hq, Hkv)) return ns_fail("ns_q4s_sattn_split: head dim 256, 8 query heads a key head");
     if (T <= 0) return 0;
@@ -175,7 +192,13 @@ static int sattn_split_impl(ns_gpu* g, const float* qp, int64_t qs, const void* 
     const Tiers tr = tiers(kd, vd, ndev, kh, vh, hcap);
     float* st = static_cast<float*>(scratch);
     const int64_t NP = n_parts(K, part);
-    if (hg == 4) split_parts<4>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP);
+    if (dc.k) {
+        // (the cached host pools: the heads a sub-group as the default, 2, or 4 / 1)
+        if (hg == 4) split_parts<4, true>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP, dc);
+        else if (hg == 1) split_parts<1, true>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP, dc);
+        else if (hg == 2) split_parts<2, true>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP, dc);
+        else return ns_fail("ns_q4s_sattn_split_dc: 1, 2 or 4 query heads a sub-group");
+    } else if (hg == 4) split_parts<4>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP);
     else if (hg == 2) split_parts<2>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP);
     else if (hg == 1) split_parts<1>(g->q, qp, qs, tr, sel, K, T, Hkv, p0_, pp, st, part, NP);
     else g->q.submit([&](sycl::handler& h) {
@@ -234,6 +257,15 @@ int ns_q4s_sattn_split_pos(ns_gpu* g, const float* qp, int64_t qs, const void* k
                            const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dd, const int64_t* pos, float* out, void* scratch, int64_t part) {
     NS_TRY
     return sattn_split_impl(g, qp, qs, kd, vd, ndev, kh, vh, hcap, sel, K, T, Hq, Hkv, Dd, 0, pos, out, scratch, part);
+    NS_CATCH
+}
+
+int ns_q4s_sattn_split_dc(ns_gpu* g, const float* qp, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
+                          const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dd, int64_t p0, const int64_t* pos, float* out, void* scratch, int64_t part,
+                          const void* ck, const void* cv, int64_t cstride) {
+    NS_TRY
+    const q4s::DCache dc{static_cast<const sycl::half*>(ck), static_cast<const sycl::half*>(cv), cstride};
+    return sattn_split_impl(g, qp, qs, kd, vd, ndev, kh, vh, hcap, sel, K, T, Hq, Hkv, Dd, p0, pos, out, scratch, part, dc);
     NS_CATCH
 }
 

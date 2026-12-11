@@ -72,6 +72,27 @@ int ns_q4s_sattn_xmx(ns_gpu* g, const float* q, int64_t qs, const void* kd, cons
 int ns_q4s_sattn_xmx_rb(ns_gpu* g, const float* q, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
                         const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t p0, float* out);
 
+/* ---- a few-row pass's top-k over many work-groups (idx.cpp): ns_topk's selection; scratch ns_q4s_topk_dec_scratch bytes,
+ * kept 1: its histograms and counts zero on entry (left zero on exit) */
+size_t ns_q4s_topk_dec_scratch(int64_t T, int64_t K, int64_t n);
+int ns_q4s_topk_dec(ns_gpu* g, const float* score, int32_t* sel, int64_t T, int64_t n, int64_t ld, int64_t K, void* scratch, int64_t kept);
+
+/* ---- a few-row pass's VRAM cache of a layer's picked host-tier pools (dcache.cpp, NS_Q4_KV_DCACHE) ----
+ * ns_q4s_dc_prepare (one work-group): the picks sel [T][K] at p0 (or pp[0]) against the layer's cache - map [nmap] (host pool
+ * relative to ndev / 4 -> slot or -1), owner [slots] (slot -> pool or -1), stamp [slots] (the step that last used it), state
+ * [4] (ring pointer, step, misses copied): hits stamped, misses given slots in ring order (slots this pass uses skipped),
+ * sel2 [T][K] the picks with a cached one as 0x40000000 + slot, list [2 x T x K] (slot, pool) of the misses to copy;
+ * ns_q4s_dc_copy: those pools' 4 cells of every key head copied from the host tier into the cache ([Hkv][4 x cstride][D] half
+ * from ck / cv); ns_q4s_sattn_split_dc: ns_q4s_sattn_split (pos not null: _pos) reading a cached pool from its slot - the same
+ * halves, the same result bit for bit */
+int ns_q4s_dc_prepare(ns_gpu* g, const int32_t* sel, int64_t K, int64_t T, int64_t p0, const int64_t* pp, int64_t ndev, int32_t* map, int64_t nmap, int32_t* owner,
+                      uint32_t* stamp, uint32_t* state, int64_t slots, int32_t* sel2, int32_t* list);
+int ns_q4s_dc_copy(ns_gpu* g, const void* kh, const void* vh, int64_t hcap, int64_t Hkv, int64_t D, void* ck, void* cv, int64_t cstride, const int32_t* list,
+                   const uint32_t* state, int64_t launch);
+int ns_q4s_sattn_split_dc(ns_gpu* g, const float* q, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
+                          const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t p0, const int64_t* pos, float* out, void* scratch, int64_t part,
+                          const void* ck, const void* cv, int64_t cstride);
+
 /* ---- a prompt pass's host-tier cells staged in VRAM (stage.cpp, NS_Q4_KV_STAGE) ----
  * ns_q4s_kv_stage: for a group of T rows at p0 with their picks sel [T][K] (the attention's arguments), every host-tier pool
  * (cells [ndev, ndev + hcap) at kh / vh) a row picks among its complete pools, and the pools of the rows' own incomplete
@@ -117,6 +138,13 @@ int ns_q4s_idx_score_tiled(ns_gpu* g, const float* qi, const void* pooled, float
  * position p0, or pp[0] when pp is not null (a recorded pass) */
 int ns_q4s_idx_score_dec(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, int64_t H,
                          int64_t D, float scale);
+/* the same scores, a work-item P pools (each query value read from local memory once for them; P 0: by T - 4 at 1-3 rows,
+ * 2 at 4-5, 1 at 6-8): the scores bit for bit */
+int ns_q4s_idx_score_dec2(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, int64_t H,
+                          int64_t D, float scale, int64_t P);
+/* the same again, the work-group's pools' inputs copied to local memory 32 at a time in whole lines first (coalesced) */
+int ns_q4s_idx_score_dec3(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, int64_t H,
+                          int64_t D, float scale, int64_t P);
 
 /* ---- fused decode kernels (fuse.cpp): each the plain launches' numbers bit for bit ----
  * ns_q4s_q80_multi: y_m [ncols][rows_m] = W_m . x for nm (1..4) Q8_0 matrices of n_in (>= 1,024) inputs sharing the Q8_1
