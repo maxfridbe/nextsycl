@@ -113,6 +113,24 @@ steps 1 to 50 (8: the model's), the shift a request's (3: the model's). A 1024 x
 ConvRot DiT, the card's int8 products) takes 3.3 s / 4.8 s and 13.8 GiB, the same compositions with small details
 drawn differently. Port notes, parity and speed: [ports/z-image-turbo.md](ports/z-image-turbo.md).
 
+## Ideogram-4.6-dev
+
+```sh
+nextsycl models pull ideogram-4.6-dev-q6k            # (the VAE is gated: accept the terms on ideogram-ai/Ideogram-4.6-dev-Comfy first)
+nextsycl image gen 'A poster with the title "NIGHT MARKET" in bold white letters across the top' --model ideogram-4.6-dev-q6k [--size 1344x768] [--steps 12]
+nextsycl image edit 'Change the lanterns to green' --image poster.png --model ideogram-4.6-dev-q6k
+nextsycl image check <reference dump dir> --model ideogram-4.6-dev-q6k [--stages sigmas,rope,dit,oneblock,steps,vae,vaeenc,te,bench]
+```
+
+Ideogram AI's 4.6 dev model (Ideogram 4.6 Non-Commercial License; gated on Hugging Face): a 34-layer, 4608-wide DiT conditioned on 13 hidden
+states of Qwen3-VL-8B, the FLUX.2 VAE, distilled to 12 Euler steps with no guidance (one pass a step). It draws lettering well and takes reference
+pictures for edits (the pictures ride in the DiT's sequence; no mask, no strength: the canvas is the first picture's size). No negative prompt, no
+cfg (another is refused), no LoRAs; sides are multiples of 16 from 256 to 4096 (at most 4 MP, refused when the card has no room), the page
+offering 1:6 to 6:1 ratios. The DiT is Abiray's Q6_K (or Q4_K_M) GGUF; the text encoder is Qwen-Image 2.1's file (the same bytes as Ideogram's own).
+A 1024 x 1024 picture, the whole request: B70 13.2 s (0.84 s a step with every block half on the card), B65 about 16 s; an edit with one 1 MP
+reference 16.4 s. The model's magic prompt (a LoRA that writes the JSON caption) is not ported. Port notes, parity and speed:
+[ports/ideogram-4.6.md](ports/ideogram-4.6.md).
+
 ## HunyuanImage 2.1
 
 ```sh
