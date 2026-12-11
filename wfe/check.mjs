@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 
 const base = process.env.NS_WFE || "http://localhost:8086";
-const root = "/tmp/nswfecheck";
+const root = process.env.NS_WFE_ROOT || "/tmp/nswfecheck";
 await rm(root, { recursive: true, force: true });
 await mkdir(root, { recursive: true });
 await writeFile(join(root, "package.json"), '{"type":"module"}');
@@ -44,7 +44,7 @@ for (const p of seen) {
 console.log(bad ? `${bad} modules failed to parse` : "all modules parse as ES modules");
 
 globalThis.localStorage = { getItem: () => null, setItem: () => {} };
-globalThis.document = { getElementById: () => null };
+globalThis.document = { getElementById: () => null, baseURI: "http://localhost/" };
 // the app the page loads: /ui/<app>/src/main.js
 const app = entry.split("/")[2];
 const { App } = await import(join(root, `${app}/src/components/App.js`));
@@ -69,6 +69,23 @@ if (app === "audio") {
   }
   for (const w of ["Create", "Songs", "Speech", "Conversation", "Isolate", "lyrics", ...(sing ? [] : ["pitch shift", "guidance"])]) {
     if (html.includes(w)) { console.log("RENDER FAIL: the", app, "page shows", w); process.exit(1); }
+  }
+} else if (app === "olmocr") {
+  // olmOCR-2's page: a reading with a heading, a table, an equation and a figure, rendered beside the model's text; its own few controls only
+  state.info = { model: "olmocr-2-7b-q8", arch: "olmocr2", reads: true, max_pages: 24, prompts: [{ id: "page", prompt: "Attached is one page", title: "Page" }] };
+  state.historyLoaded = true;
+  const md = "# Title\n\nSome **bold** text.\n\n$$\nE=mc^2\n$$\n\n![A chart](page_1_2_3_4.png)\n";
+  state.pages = [{ name: "a.png", url: "data:image/png;base64,AA==", width: 64, height: 64 }];
+  state.result = { text: md, pages: 1, tokens: 40, prompt_tokens: 900, seconds: 3, tok_s: 58, read_tok_s: 800 };
+  state.history = [state.result];
+  state.progress = { busy: true, reading: true, pages: 1, text: "", tokens: 0, seconds: 0 };
+  state.showPrompt = true;
+  const html = JSON.stringify(App());
+  for (const w of ["split columns", "max tokens a page", "temperature", "seed", "Rendered beside the text", "Markdown", "the instruction", "figure", "E=mc^2", "Pages read"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the olmocr page lacks", w); process.exit(1); }
+  }
+  for (const w of ["tiles", "read inside pictures", "repetition guard", "each page on its own", "Boxes", "Your own"]) {
+    if (html.includes(w)) { console.log("RENDER FAIL: the olmocr page shows", w); process.exit(1); }
   }
 } else if (app === "ideogram") {
   // a run whose magic prompt wrote a caption, and a history item without one: the caption, its two buttons, the toggle and its edit note

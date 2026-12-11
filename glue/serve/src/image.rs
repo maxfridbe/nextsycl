@@ -120,10 +120,15 @@ fn rewrites_prompt(options: &[nextsycl_core::options::EngineOption]) -> bool {
     options.iter().any(|o| o.name == "magic-prompt")
 }
 
-/// The page's app (a directory of dist/wfe) for what the loaded engine does: one that reads pictures gets the OCR page, one that writes
-/// SVG the SVG page, one that takes them apart the layers page, one that rewrites its prompt the Ideogram page, the rest the image page
-fn page_app(reads: bool, vectorizes: bool, decomposes: bool, rewrites: bool) -> &'static str {
-    if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else if rewrites { "ideogram" } else { "image" }
+/// The page's app (a directory of dist/wfe) for the loaded engine: one page a model (user 2026-12-11), each with that model's controls and
+/// nothing else - picked by the engine's arch; an arch without its own page falls back to what the engine does: one that reads pictures
+/// gets the OCR page, one that writes SVG the SVG page, one that takes them apart the layers page, one that rewrites its prompt the
+/// Ideogram page, the rest the image page
+fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrites: bool) -> &'static str {
+    match arch {
+        "olmocr2" => "olmocr",
+        _ => if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else if rewrites { "ideogram" } else { "image" },
+    }
 }
 
 fn now() -> u64 {
@@ -349,9 +354,9 @@ impl ImageServer {
     fn page(&self, s: &mut Conn, cors: &str) {
         // a model that reads pictures gets the OCR page, one that writes them as SVG the SVG page, one that takes them apart into layers the layers
         // page, one that rewrites its prompt (Ideogram's magic prompt) its own page; the rest the generic one
-        let (reads, vectorizes, decomposes, rewrites) = self.engine.lock().map(|g| g.as_ref().map_or((false, false, false, false), |(e, _)| (e.reads(), e.vectorizes(), e.decomposes(), rewrites_prompt(e.options()))))
-            .unwrap_or((false, false, false, false));
-        let (root, app) = (self.wfe.as_ref().expect("checked by the route"), page_app(reads, vectorizes, decomposes, rewrites));
+        let (arch, reads, vectorizes, decomposes, rewrites) = self.engine.lock().map(|g| g.as_ref().map_or((String::new(), false, false, false, false), |(e, _)| (e.arch().to_string(), e.reads(), e.vectorizes(), e.decomposes(), rewrites_prompt(e.options()))))
+            .unwrap_or_default();
+        let (root, app) = (self.wfe.as_ref().expect("checked by the route"), page_app(&arch, reads, vectorizes, decomposes, rewrites));
         let dir = root.join(app);
         match (crate::wfe::text(root, &format!("{app}/index.html")), crate::wfe::text(root, &format!("{app}/style.css"))) {
             (Some(h), Some(c)) => http::respond_bytes(s, 200, "text/html; charset=utf-8", h.replace("__CSS__", &c).as_bytes(),
@@ -1462,11 +1467,12 @@ mod tests {
 
     #[test]
     fn the_page_follows_what_the_engine_does() {
-        assert_eq!(page_app(false, false, false, true), "ideogram");
-        assert_eq!(page_app(false, false, false, false), "image");
-        assert_eq!(page_app(true, false, false, true), "ocr", "a reader keeps its page");
-        assert_eq!(page_app(false, true, false, false), "svg");
-        assert_eq!(page_app(false, false, true, false), "layers");
+        assert_eq!(page_app("ideogram", false, false, false, true), "ideogram");
+        assert_eq!(page_app("z-image", false, false, false, false), "image");
+        assert_eq!(page_app("some-reader", true, false, false, true), "ocr", "a reader without a page of its own keeps the generic one");
+        assert_eq!(page_app("some-vectorizer", false, true, false, false), "svg");
+        assert_eq!(page_app("qwen-image-layered", false, false, true, false), "layers");
+        assert_eq!(page_app("olmocr2", true, false, false, false), "olmocr");
         let opt = |name: &'static str| nextsycl_core::options::EngineOption { name, env: "", value: "", help: "", at: nextsycl_core::options::At::Request };
         assert!(rewrites_prompt(&[opt("steps-x"), opt("magic-prompt")]) && !rewrites_prompt(&[opt("steps-x")]) && !rewrites_prompt(&[]));
     }
