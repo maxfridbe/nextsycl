@@ -133,6 +133,8 @@ fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrite
         "olmocr2" => "olmocr",
         "paddleocr-vl" => "paddleocr",
         "unlimited-ocr" => "unlimitedocr",
+        "starvector" => "starvector",
+        "unlimited-svg" => "unlimitedsvg",
         _ => if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else if rewrites { "ideogram" } else { "image" },
     }
 }
@@ -1486,6 +1488,8 @@ mod tests {
         assert_eq!(page_app("paddleocr-vl", true, false, false, false), "paddleocr");
         assert_eq!(page_app("unlimited-ocr", true, false, false, false), "unlimitedocr");
         assert_eq!(page_app("p-h3-image", false, false, false, false), "ph3image");
+        assert_eq!(page_app("starvector", false, true, false, false), "starvector");
+        assert_eq!(page_app("unlimited-svg", false, true, false, false), "unlimitedsvg");
         let opt = |name: &'static str| nextsycl_core::options::EngineOption { name, env: "", value: "", help: "", at: nextsycl_core::options::At::Request };
         assert!(rewrites_prompt(&[opt("steps-x"), opt("magic-prompt")]) && !rewrites_prompt(&[opt("steps-x")]) && !rewrites_prompt(&[]));
     }

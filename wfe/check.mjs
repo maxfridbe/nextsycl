@@ -133,6 +133,28 @@ if (app === "audio") {
   for (const w of ["tiles", "split columns", "read inside pictures", "repetition guard", "max tokens", "temperature", "seed", "Find a phrase", "the phrase to find", "Your own", "each page on its own", "as one document", "On the page", "Readings"]) {
     if (!html.includes(w)) { console.log("RENDER FAIL: the unlimitedocr page lacks", w); process.exit(1); }
   }
+} else if (app === "starvector" || app === "unlimitedsvg") {
+  // the SVG pages: a drawing beside its picture with save / copy and its structure; each model's own settings, and none of the other's
+  const star = app === "starvector";
+  state.info = { model: star ? "starvector-1b-im2svg" : "unlimited-svg", arch: star ? "starvector" : "unlimited-svg", vectorize: true };
+  state.picture = { name: "logo.png", url: "data:image/png;base64,AA==", width: 64, height: 64 };
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><g id="a"><path d="M0 0L10 10"/></g></svg>';
+  state.drawn = [{ svg, closed: true, truncated: false, repaired: false, valid: true, parse_error: null, tokens: 120, max_length: 4096, prompt_tokens: 300, prompt_seconds: 1,
+                   seconds: 3, tok_s: 40, pp_tok_s: 300, wh: 0.1, picture: state.picture.url, width: 64, height: 64 }];
+  state.progress = { busy: true, phase: "tokens", tokens: 5, seconds: 1, text: "<svg xmlns=\"http://www.w3.org/2000/svg\"><g>" };
+  state.view = "side";
+  if (!JSON.stringify(App()).includes("the SVG so far")) { console.log("RENDER FAIL: the", app, "page does not draw the SVG while it is written"); process.exit(1); }
+  state.busy = false;
+  state.progress = { busy: false };
+  const html = JSON.stringify(App());
+  const want = star ? ["beams", "top_p", "repetition penalty", "max length", "the model's own (2 beams sampled)", "greedy", "sample"] : ["exact (0)", "diagram (0.3)", "photo (0.6)", "max tokens"];
+  const not = star ? ["max tokens", "exact (0)", "photo (0.6)"] : ["beams", "top_p", "repetition penalty", "max length", "sample"];
+  for (const w of [...want, "temperature", "seed", "Draw as SVG", "Side by side", "Save .svg", "Save .png", "copy SVG", "1 group", "the picture", "Drawings"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the", app, "page lacks", w); process.exit(1); }
+  }
+  for (const w of not) {
+    if (html.includes(w)) { console.log("RENDER FAIL: the", app, "page shows", w); process.exit(1); }
+  }
 } else if (app === "ideogram") {
   // a run whose magic prompt wrote a caption, and a history item without one: the caption, its two buttons, the toggle and its edit note
   state.progress = { busy: true, picture: 1, pictures: 1, at: 0, of: 12, seconds: 4.2 };
