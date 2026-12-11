@@ -403,8 +403,20 @@ mod tests {
         std::thread::spawn(move || {
             for c in l.incoming().take(n).flatten() {
                 let mut c = c;
+                // the whole request (headers, then Content-Length bytes) before answering: answering and closing after
+                // one read() can reset a client still sending, which reads as "nothing up" (flaky under load, 2026-12-11)
+                let mut req = Vec::new();
                 let mut buf = [0u8; 4096];
-                let _ = c.read(&mut buf);
+                loop {
+                    let Ok(n) = c.read(&mut buf) else { break };
+                    if n == 0 { break; }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+                        let len = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if req.len() >= end + 4 + len { break; }
+                    }
+                }
                 let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
