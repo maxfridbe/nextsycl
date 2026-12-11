@@ -211,6 +211,13 @@ pub fn serve_restart(cfg: &Config, args: &[String]) -> Result<(), String> {
         Some("restart-when-idle") => ("system.restart_when_idle", "restart when idle"),
         _ => ("system.drain_and_shutdown", "drain and shutdown"),
     };
+    // anything but --cancel (--help, a typo) prints the usage and asks nothing: these restart the live server
+    if let Some(a) = args.iter().skip(1).find(|a| *a != "--cancel") {
+        let usage = format!("usage: nextsycl serve {} [--cancel]\n  {what}: {}", args[0],
+            if method == "system.restart_when_idle" { "serve keeps taking work and restarts at its first idle moment (systemd starts the new binary)" }
+            else { "serve refuses new work now (503 draining), lets running and queued work finish, then restarts" });
+        return if a == "--help" || a == "-h" { println!("{usage}"); Ok(()) } else { Err(format!("{a}: not an option\n{usage}")) };
+    }
     let cancel = args.iter().any(|a| a == "--cancel");
     let (t, token) = crate::audio::door(cfg)?;
     let v = nextsycl_serve::http::rpc(&t, &token, method, &serde_json::json!({"cancel": cancel}), 30)?;
