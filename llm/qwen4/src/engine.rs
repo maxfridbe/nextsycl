@@ -334,6 +334,23 @@ impl Cache {
     }
 }
 
+/// A two-tier session's stage (NS_Q4_KV_STAGE_MIB): a prompt row group's picked host-tier pools copied into VRAM once
+/// (`ns_q4s_kv_stage`), shared by the QSA layers one after another (the queue is in order)
+struct Stage {
+    /// K and V of the staged pools, [kv head][4 * slots][256] half each
+    k: DevBuf,
+    v: DevBuf,
+    /// the host tier's pools -> their slot or -1 (int32, (cap - ndev) / 4 + 1), the slots' pools (int32, slots), the slots used
+    map: DevBuf,
+    list: DevBuf,
+    count: DevBuf,
+    slots: usize,
+    nmap: usize,
+}
+
+/// The default stage, MiB (NS_Q4_KV_STAGE_MIB): 8 KiB a pool (2 key heads x 4 cells x 256 halves of K and of V)
+const STAGE_MIB: usize = 256;
+
 struct GdnState {
     s: DevBuf,
     conv: DevBuf,
@@ -372,6 +389,8 @@ pub struct Session {
     /// the pictures' spans of cells (ascending): the rotary positions of every cell follow from them (empty: text only,
     /// every cell at its own place)
     spans: Vec<vision::Span>,
+    /// the VRAM stage of a prompt pass's host-tier cells (two tiers and NS_Q4_KV_STAGE_MIB)
+    stage: Option<Stage>,
 }
 
 /// A session's MTP state: the main model's last streams (the drafter's next h), the streams of a few-row pass's rows (a
@@ -713,6 +732,9 @@ pub struct Qwen4<'g> {
     gprof: Option<Mutex<GProf>>,
     /// (NS_Q4_PROFILE=gpu) the kind of the pass being queued (GK_*) and its rows
     gctx: Mutex<(u8, usize)>,
+    /// NS_Q4_PROFILE_SPAN=N (with NS_Q4_PROFILE=gpu): prompt passes (> 8 rows) kept apart by position, a bucket of N
+    /// cells each (0: one line for all of them)
+    prof_span: usize,
     /// NS_Q4_MOE_STATS=1: a few-row pass's routed experts counted by rows (pairs, distinct, layers) - a read-back a layer
     moe_stats: Option<Mutex<MoeStats>>,
     /// the silo's split attention for passes of at most 8 rows: the cells of a part (NS_Q4_SATTN_PART, default 64; 0 = the
@@ -746,6 +768,12 @@ pub struct Qwen4<'g> {
     idx_tiled: bool,
     /// a host-resident cache's first cells in VRAM (two tiers; needs the silo's attention; NS_Q4_KV_TIERS=0 off)
     tiers: bool,
+    /// a two-tier session's VRAM stage for a prompt pass's host-tier cells, MiB (NS_Q4_KV_STAGE_MIB; 0 off): each row
+    /// group's picked host pools copied there once, the row-blocked attention reading them from VRAM (the same values)
+    stage_mib: usize,
+    /// a prompt pass's rows for the host tier stored into VRAM, then copied over a head at a time (NS_Q4_KV_HOST_COPY=0:
+    /// the store kernel writes the host tier directly)
+    host_copy: bool,
     /// decode passes recorded as SYCL graphs and replayed (NS_Q4_GRAPHS=0 off; needs the silo's position-free kernels)
     graphs: bool,
     /// the vision tower (the model's mmproj file: NS_Q4_VISION), when there is one
@@ -819,6 +847,8 @@ const GK_MTP: u8 = 2;
 /// gpu profile parts past PARTS: the MTP block's rows (inside a main pass / a draft), the whole pass
 const GP_MTP: usize = PARTS.len();
 const GP_WHOLE: usize = PARTS.len() + 1;
+/// NS_Q4_PROFILE_SPAN: a prompt pass's position bucket b is kept as rows + PSPAN_KEY * (b + 1)
+const PSPAN_KEY: usize = 1 << 32;
 fn gpart_name(p: usize) -> &'static str {
     match p {
         GP_MTP => "mtp block",
@@ -828,7 +858,7 @@ fn gpart_name(p: usize) -> &'static str {
 }
 
 /// The parts of a pass the profile times
-const PARTS: [&str; 17] = [
+const PARTS: [&str; 18] = [
     "embed + engram",
     "hc mix",
     "deltanet",
@@ -846,6 +876,7 @@ const PARTS: [&str; 17] = [
     "(of qsa) indexer top-k",
     "(of qsa) attention",
     "(of qsa) gate, output",
+    "(of qsa) kv stage",
 ];
 /// the parts that are inside another (not in the total)
 const SUB_PARTS: usize = 9;
@@ -1145,6 +1176,7 @@ impl<'g> Qwen4<'g> {
             host_prof: env_str("NS_Q4_PROFILE").filter(|v| v == "host").map(|_| Mutex::new((0.0, 0.0, 0))),
             gprof: env_str("NS_Q4_PROFILE").filter(|v| v == "gpu").map(|_| Mutex::new(GProf::default())),
             gctx: Mutex::new((GK_PASS, 1)),
+            prof_span: env_f64("NS_Q4_PROFILE_SPAN").map_or(0, |v| v as usize),
             moe_stats: env_str("NS_Q4_MOE_STATS").filter(|v| v != "0").map(|_| Mutex::new(HashMap::new())),
             split_part,
             moe_union: env_str("NS_Q4_MOE_UNION").is_some_and(|v| v != "0"),
@@ -1180,6 +1212,8 @@ impl<'g> Qwen4<'g> {
             graph_count: Mutex::new((0, 0)),
             next_session: AtomicU64::new(1),
             tiers: k.silo.is_some() && env_str("NS_Q4_KV_TIERS").is_none_or(|v| v != "0"),
+            stage_mib: env_f64("NS_Q4_KV_STAGE_MIB").map_or(STAGE_MIB, |v| v.max(0.0) as usize),
+            host_copy: env_str("NS_Q4_KV_HOST_COPY").is_none_or(|v| v != "0"),
             last_tiers: Mutex::new((0, 0)),
         })
     }
@@ -1241,6 +1275,11 @@ impl<'g> Qwen4<'g> {
             let (k, t) = *self.gctx.lock().unwrap();
             g.lock().unwrap().pend.push((k, t, part, a, b));
         }
+    }
+
+    /// The gpu profile's key of a pass of t rows at p0: t, or with NS_Q4_PROFILE_SPAN a prompt pass's bucket above PSPAN_KEY
+    fn prof_key(&self, t: usize, p0: usize) -> usize {
+        if self.prof_span > 0 && t > 8 { t + PSPAN_KEY * (p0 / self.prof_span + 1) } else { t }
     }
 
     /// Sets the kind and rows of the pass being queued (NS_Q4_PROFILE=gpu); returns the one before
@@ -1329,7 +1368,11 @@ impl<'g> Qwen4<'g> {
                 let parts: Vec<String> = (0..GP_WHOLE)
                     .filter_map(|p| g.acc.get(&(k, t, p)).map(|x| format!("{} {:.3}", gpart_name(p), 1e3 * x.0 / passes)))
                     .collect();
-                lines.push(format!("{} t={t}: {passes} passes, {:.3} ms a pass; ms a pass: {}", ["pass", "draft", "mtp rows"][k as usize], 1e3 * whole / passes, parts.join("; ")));
+                let at = match t / PSPAN_KEY {
+                    0 => String::new(),
+                    b => format!(" at {}..{}", (b - 1) * self.prof_span, b * self.prof_span),
+                };
+                lines.push(format!("{} t={}{at}: {passes} passes, {:.3} ms a pass; ms a pass: {}", ["pass", "draft", "mtp rows"][k as usize], t % PSPAN_KEY, 1e3 * whole / passes, parts.join("; ")));
             }
             format!("[gpu profile (device stamps, no syncs):\n  {}]", lines.join("\n  "))
         }))
@@ -1369,8 +1412,13 @@ impl<'g> Qwen4<'g> {
         let per_cell = kv_bytes(g, 1, nc);
         // (NS_Q4_KV_DEV_CELLS=N: at most N cells in VRAM - a check of the two tiers on a short prompt, with NS_Q4_KV=host too)
         let most = env_f64("NS_Q4_KV_DEV_CELLS").map_or(usize::MAX, |v| v as usize);
+        // (the stage of a prompt pass's host cells comes out of the VRAM tier's room: 256 MiB is ~12K cells of a 1M session's)
+        let slot_bytes = 2 * g.n_head_kv * g.kpool * g.head_dim * 2;
+        let stage_ok = on_host && self.tiers && self.stage_mib > 0 && self.xattn && self.xattn_rb && self.k.silo.as_ref().is_some_and(|x| x.kv_stage.is_some() && x.xattn_rb.is_some());
+        let slots = if stage_ok { (self.stage_mib << 20) / slot_bytes } else { 0 };
+        let stage_bytes = if slots > 0 { slots * (slot_bytes + 4) + (cap / g.kpool + 2) * 4 + 256 } else { 0 };
         let ndev = if on_host && self.tiers && (self.kv_mode != "host" || most < usize::MAX) {
-            let reserve = (env_f64("NS_Q4_KV_RESERVE_GIB").unwrap_or(1.0).max(0.0) * GIB as f64) as usize;
+            let reserve = (env_f64("NS_Q4_KV_RESERVE_GIB").unwrap_or(1.0).max(0.0) * GIB as f64) as usize + stage_bytes;
             let room = (total as usize).saturating_sub(committed + fixed + self.spare + reserve).min(free.map_or(usize::MAX, |x| (x as usize).saturating_sub(fixed + self.spare + reserve)));
             let n = (room / per_cell).min(cap).min(most) / g.kpool * g.kpool;
             if n >= 4096.min(most) && n < cap { n } else { 0 }
@@ -1413,8 +1461,22 @@ impl<'g> Qwen4<'g> {
             }
         }
         let ple_hist = zeros((g.ple_conv - 1) * g.ple_ngram * g.hc * g.n_embd * 4)?;
+        let stage = if ndev > 0 && slots > 0 {
+            let nmap = (cap - ndev) / g.kpool + 1;
+            Some(Stage {
+                k: DevBuf::new(&self.gpu, slots * slot_bytes / 2)?,
+                v: DevBuf::new(&self.gpu, slots * slot_bytes / 2)?,
+                map: DevBuf::new(&self.gpu, nmap * 4)?,
+                list: DevBuf::new(&self.gpu, slots * 4)?,
+                count: zeros(4)?,
+                slots,
+                nmap,
+            })
+        } else {
+            None
+        };
         self.gpu.sync()?;
-        let dev_bytes = fixed + if on_host { kv_bytes(g, ndev, nc) } else { kv };
+        let dev_bytes = fixed + if on_host { kv_bytes(g, ndev, nc) } else { kv } + if stage.is_some() { stage_bytes } else { 0 };
         *self.last_tiers.lock().unwrap() = if on_host { (ndev, cap - ndev) } else { (cap, 0) };
         self.committed.fetch_add(dev_bytes, Relaxed);
         let id = self.next_session.fetch_add(1, Relaxed);
@@ -1430,7 +1492,7 @@ impl<'g> Qwen4<'g> {
         };
         let df = self.dflash.as_ref().map(|d| d.state(&self.gpu)).transpose()?;
         self.gpu.sync()?;
-        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp, seen: [0, 0], dprobs: Vec::new(), df, spans: Vec::new() })
+        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp, seen: [0, 0], dprobs: Vec::new(), df, spans: Vec::new(), stage })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -1872,7 +1934,8 @@ impl<'g> Qwen4<'g> {
 
     /// A QSA layer on h [t, n] at positions p0..: its output [t, n]
     #[allow(clippy::too_many_arguments)]
-    fn qsa_layer(&self, a: &Qsa, c: &Cache, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap, gp: Option<GPass>, mq: Option<(&ffi::Fuse, &DevBuf)>, rp: Option<&RopeRows>) -> Result<DevBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_layer(&self, a: &Qsa, c: &Cache, st: Option<&Stage>, h: &DevBuf, t: usize, p0: usize, l: usize, tap: Tap, gp: Option<GPass>, mq: Option<(&ffi::Fuse, &DevBuf)>, rp: Option<&RopeRows>) -> Result<DevBuf> {
         let g = &self.g;
         let (hq, hkv, d, n) = (g.n_head, g.n_head_kv, g.head_dim, g.n_embd);
         let (id, ih) = (g.idx_dim, g.idx_heads);
@@ -1931,8 +1994,25 @@ impl<'g> Qwen4<'g> {
                 let (a, b) = (p0.max(first), (p0 + t).min(first + len));
                 if a < b {
                     let r = a - p0;
-                    ffi::check((self.k.kv_store)(raw, kn.fp().add(r * hkv * d), (hkv * d) as i64, vr.fp().add(r * hkv * d), (hkv * d) as i64, (b - a) as i64, hkv as i64, d as i64, len as i64,
-                                                 (a - first) as i64, tk.ptr(), tv.ptr()), "kv_store")?;
+                    if c._host.is_some() && self.host_copy && b - a > 8 {
+                        // (the host tier of a prompt pass: the rows stored into VRAM as the tier lays them out, then each
+                        // head's rows copied over in one piece - the store kernel's 2-byte writes into pinned host memory
+                        // ran at ~0.1 GB/s; the same halves)
+                        let nr = b - a;
+                        let mk = ar.mark();
+                        let (sk, sv) = (ar.bytes(hkv * nr * d * 2)?, ar.bytes(hkv * nr * d * 2)?);
+                        ffi::check((self.k.kv_store)(raw, kn.fp().add(r * hkv * d), (hkv * d) as i64, vr.fp().add(r * hkv * d), (hkv * d) as i64, nr as i64, hkv as i64, d as i64, nr as i64,
+                                                     0, sk.ptr(), sv.ptr()), "kv_store")?;
+                        let row = d * 2;
+                        for hh in 0..hkv {
+                            tk.copy_within((hh * len + a - first) * row, &sk, hh * nr * row, nr * row)?;
+                            tv.copy_within((hh * len + a - first) * row, &sv, hh * nr * row, nr * row)?;
+                        }
+                        ar.rewind(mk);
+                    } else {
+                        ffi::check((self.k.kv_store)(raw, kn.fp().add(r * hkv * d), (hkv * d) as i64, vr.fp().add(r * hkv * d), (hkv * d) as i64, (b - a) as i64, hkv as i64, d as i64, len as i64,
+                                                     (a - first) as i64, tk.ptr(), tv.ptr()), "kv_store")?;
+                    }
                 }
             }
         } }
@@ -2082,6 +2162,15 @@ impl<'g> Qwen4<'g> {
                             }
                             line += &format!(" union of {rb} rows {:.0}", tot as f64 / nb.max(1) as f64);
                         }
+                        // (the whole group's union, and how much of it the host tier holds: what a stage of the group's
+                        // host cells would copy, against the 8-row blocks' reads of host cells)
+                        let hp = (ndev / g.kpool) as i32;
+                        let mut u: Vec<i32> = ids.iter().copied().filter(|&j| j >= 0).collect();
+                        let host_reads = u.iter().filter(|&&j| j >= hp).count();
+                        u.sort_unstable();
+                        u.dedup();
+                        let host_u = u.iter().filter(|&&j| j >= hp).count();
+                        line += &format!("; group union {} pools, {host_u} of them host (of {host_reads} host picks; vram tier {} pools)", u.len(), hp);
                         eprintln!("{line}]");
                     }
                     if env_str("NS_Q4_TOPK_VERIFY").is_some() && self.silo_topk {
@@ -2113,9 +2202,24 @@ impl<'g> Qwen4<'g> {
                             }
                         }
                         (Some(sf), false) if self.xattn && gr > 8 && self.xattn_rb && sf.xattn_rb.is_some() && top <= 512 => {
-                            let xf = sf.xattn_rb.ok_or_else(|| e("no xattn_rb"))?;
-                            ffi::check(xf(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
-                                          (p0 + r0) as i64, att.fp().add(r0 * hq * d)), "sattn_xmx_rb")?;
+                            // (a group whose rows reach the host tier, with a stage: its picked host pools copied to VRAM
+                            // once, then read there - the same values)
+                            match (st.filter(|_| tiered && p0 + r0 + gr > ndev), sf.kv_stage.as_ref()) {
+                                (Some(st), Some(ks)) => {
+                                    let launch = st.slots.min(gr * top + gr / g.kpool + 2).min(st.nmap);
+                                    ffi::check((ks.stage)(raw, selp, top as i64, gr as i64, (p0 + r0) as i64, ndev as i64, kh, vh, hcap as i64, hkv as i64, d as i64, st.map.ptr().cast(),
+                                                          st.nmap as i64, st.list.ptr().cast(), st.count.ptr().cast(), st.k.ptr(), st.v.ptr(), st.slots as i64, launch as i64), "kv_stage")?;
+                                    self.lap(17, &mut t1)?;
+                                    ffi::check((ks.attn)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64,
+                                                         d as i64, (p0 + r0) as i64, att.fp().add(r0 * hq * d), st.map.ptr().cast_const().cast(), st.k.ptr().cast_const(), st.v.ptr().cast_const(),
+                                                         (g.kpool * st.slots) as i64), "sattn_xmx_rb_staged")?;
+                                }
+                                _ => {
+                                    let xf = sf.xattn_rb.ok_or_else(|| e("no xattn_rb"))?;
+                                    ffi::check(xf(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64, d as i64,
+                                                  (p0 + r0) as i64, att.fp().add(r0 * hq * d)), "sattn_xmx_rb")?;
+                                }
+                            }
                         }
                         (Some(sf), false) if self.xattn && gr > 8 => {
                             let (_, xf) = sf.xattn.ok_or_else(|| e("no xattn"))?;
@@ -2615,7 +2719,7 @@ impl<'g> Qwen4<'g> {
         let prev = s.prev;
         let gs = match self.gprof.is_some() {
             true => {
-                self.gset(GK_PASS, t);
+                self.gset(GK_PASS, self.prof_key(t, p0));
                 Some(self.stamp()?)
             }
             false => None,
@@ -2730,7 +2834,7 @@ impl<'g> Qwen4<'g> {
                     o
                 }
                 Mixer::Qsa(a) => {
-                    let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], &mixed, t, p0, l, &mut *tap, gp, mq, rp))?;
+                    let o = self.timed(3, || self.qsa_layer(a, &s.qsa[qi], s.stage.as_ref(), &mixed, t, p0, l, &mut *tap, gp, mq, rp))?;
                     qi += 1;
                     tap(&format!("attn_output-{l}"), &o)?;
                     o
@@ -2832,7 +2936,7 @@ impl<'g> Qwen4<'g> {
             true => {
                 let a = self.stamp()?;
                 let outer = *self.gctx.lock().unwrap();
-                self.gset(if outer.0 == GK_DRAFT { GK_DRAFT } else { GK_MTP }, tm);
+                self.gset(if outer.0 == GK_DRAFT { GK_DRAFT } else { GK_MTP }, self.prof_key(tm, q0));
                 Some((a, outer))
             }
             false => None,
@@ -2867,7 +2971,7 @@ impl<'g> Qwen4<'g> {
         let (mixed, inj) = self.hc_mix(&lw.hc_attn, res.fp(), tm, &mut *noop, "")?;
         let inj = inj.ok_or_else(|| e("hc inject"))?;
         let Mixer::Qsa(a) = &lw.mix else { return Err(e("the MTP block is not QSA")) };
-        let cur = self.qsa_layer(a, &s.qsa[nq], &mixed, tm, q0, l, &mut *noop, gp, None, rp.as_ref())?;
+        let cur = self.qsa_layer(a, &s.qsa[nq], s.stage.as_ref(), &mixed, tm, q0, l, &mut *noop, gp, None, rp.as_ref())?;
         self.hc_combine(&res, &cur, &inj, tm)?;
         ar.rewind(m1);
         let m2 = ar.mark();

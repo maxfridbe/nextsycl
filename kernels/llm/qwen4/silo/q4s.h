@@ -72,6 +72,20 @@ int ns_q4s_sattn_xmx(ns_gpu* g, const float* q, int64_t qs, const void* kd, cons
 int ns_q4s_sattn_xmx_rb(ns_gpu* g, const float* q, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
                         const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t p0, float* out);
 
+/* ---- a prompt pass's host-tier cells staged in VRAM (stage.cpp, NS_Q4_KV_STAGE) ----
+ * ns_q4s_kv_stage: for a group of T rows at p0 with their picks sel [T][K] (the attention's arguments), every host-tier pool
+ * (cells [ndev, ndev + hcap) at kh / vh) a row picks among its complete pools, and the pools of the rows' own incomplete
+ * cells, copied once into the stage ks / vs ([Hkv][4 * slots][D] half each); map [nmap] (int32, pools relative to ndev / 4)
+ * gets each such pool's slot, -1 for the rest (and for those past the stage's room: read from the host as before), list
+ * [slots] the slots' pools, count[0] the slots used; `launch` bounds the copy's work-groups (<= slots).
+ * ns_q4s_sattn_xmx_rb_staged: ns_q4s_sattn_xmx_rb reading a staged cell from the stage - the same halves, the same result bit
+ * for bit (scells = 4 * slots) */
+int ns_q4s_kv_stage(ns_gpu* g, const int32_t* sel, int64_t K, int64_t T, int64_t p0, int64_t ndev, const void* kh, const void* vh, int64_t hcap, int64_t Hkv,
+                    int64_t D, int32_t* map, int64_t nmap, int32_t* list, int32_t* count, void* ks, void* vs, int64_t slots, int64_t launch);
+int ns_q4s_sattn_xmx_rb_staged(ns_gpu* g, const float* q, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
+                               const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t p0, float* out, const int32_t* smap,
+                               const void* ks, const void* vs, int64_t scells);
+
 /* ---- a decode pass as a graph (gdec.cpp, attn.cpp): the kernels that took the first position by value read it from pos[0]
  * (device memory) - ns_q35_kv_store's store into the cache's tier (q4s_sattn's two tiers), ns_q4_idx_pool / ns_q4_idx_ring /
  * ns_q4_idx_score (q4.h), ns_q4s_sattn_split; bit for bit the by-value kernels */

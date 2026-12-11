@@ -258,9 +258,12 @@ static_assert(2 * RB * 512 <= KW + VW, "the merge scratch fits the K | V words")
 static_assert(RB == 4 || RB == 8, "4 or 8 rows a block");
 };
 
-template <int RB>
+// STG (ns_q4s_sattn_xmx_rb_staged): a host cell whose pool ns_q4s_kv_stage copied to the VRAM stage (smap[pool] >= 0) is read
+// from there - the same halves - as a third range of cells, [ndev + hcap, ndev + hcap + scells)
+template <int RB, bool STG>
 void sattn_xmx_rb(sycl::queue& queue, const float* qp, int64_t qs, const half* kd, const half* vd, int64_t ndev, const half* kh, const half* vh, int64_t hcap,
-                  const int32_t* sel, int64_t K, int64_t T, int64_t Hkv, int64_t p0, float* out) {
+                  const int32_t* sel, int64_t K, int64_t T, int64_t Hkv, int64_t p0, float* out, const int32_t* smap = nullptr, const half* ks = nullptr,
+                  const half* vs = nullptr, int64_t scells = 0) {
     using C = Rb<RB>;
     constexpr int CH = C::CH, CHP = C::CHP, NQ = C::NQ, WGB = C::WGB, RM = C::RM, RBITS = C::RBITS, KW = C::KW, VW = C::VW, SW = C::SW, PW = C::PW, UW = C::UW,
                   CW = C::CW, WORDS = C::WORDS, QR = C::QR;
@@ -400,15 +403,36 @@ void sattn_xmx_rb(sycl::queue& queue, const float* qp, int64_t qs, const half* k
                         for (int r = 0; r < nrows; ++r)
                             if (cell >= 4 * nvr[r] && cell <= pr[r]) m |= 1u << r;
                     }
+                    if constexpr (STG) {
+                        if (m && cell >= ndev) {
+                            const int32_t sl = smap[(cell - ndev) >> 2];
+                            if (sl >= 0) cell = ndev + hcap + 4 * (int64_t) sl + ((cell - ndev) & 3);
+                        }
+                    }
                     cl[tid] = (int32_t) (m ? cell : -1);
                     cm[tid] = m;
                 }
                 sycl::group_barrier(it.get_group());
+                // (a cell's K / V row: VRAM tier, host tier, or - STG - the stage)
+                auto krow = [&](int64_t cell) -> const half* {
+                    if (cell < ndev) return kd + (khs + cell) * D;
+                    if constexpr (STG) {
+                        if (cell >= ndev + hcap) return ks + (hk * scells + cell - ndev - hcap) * D;
+                    }
+                    return kh + (khh + cell - ndev) * D;
+                };
+                auto vrow = [&](int64_t cell) -> const half* {
+                    if (cell < ndev) return vd + (khs + cell) * D;
+                    if constexpr (STG) {
+                        if (cell >= ndev + hcap) return vs + (hk * scells + cell - ndev - hcap) * D;
+                    }
+                    return vh + (khh + cell - ndev) * D;
+                };
                 for (int i = tid; i < CH * (D / 8); i += WGB) {
                     const int n = i / (D / 8), c = i % (D / 8);
                     const int64_t cell = cl[n];
                     sycl::uint4 w(0, 0, 0, 0);
-                    if (cell >= 0) w = *reinterpret_cast<const sycl::uint4*>((cell < ndev ? kd + (khs + cell) * D : kh + (khh + cell - ndev) * D) + 8 * c);
+                    if (cell >= 0) w = *reinterpret_cast<const sycl::uint4*>(krow(cell) + 8 * c);
                     kp[(4 * c + 0) * CH + n] = w.x();
                     kp[(4 * c + 1) * CH + n] = w.y();
                     kp[(4 * c + 2) * CH + n] = w.z();
@@ -418,8 +442,8 @@ void sattn_xmx_rb(sycl::queue& queue, const float* qp, int64_t qs, const half* k
                     const int prr = i / (D / 8), c = i % (D / 8);
                     const int64_t ca = cl[2 * prr], cb = cl[2 * prr + 1];
                     sycl::uint4 a(0, 0, 0, 0), b(0, 0, 0, 0);
-                    if (ca >= 0) a = *reinterpret_cast<const sycl::uint4*>((ca < ndev ? vd + (khs + ca) * D : vh + (khh + ca - ndev) * D) + 8 * c);
-                    if (cb >= 0) b = *reinterpret_cast<const sycl::uint4*>((cb < ndev ? vd + (khs + cb) * D : vh + (khh + cb - ndev) * D) + 8 * c);
+                    if (ca >= 0) a = *reinterpret_cast<const sycl::uint4*>(vrow(ca) + 8 * c);
+                    if (cb >= 0) b = *reinterpret_cast<const sycl::uint4*>(vrow(cb) + 8 * c);
                     const uint32_t av[4] = {a.x(), a.y(), a.z(), a.w()}, bv[4] = {b.x(), b.y(), b.z(), b.w()};
                     uint32_t* dst = vp + prr * D + 8 * c;
 #pragma unroll
@@ -561,8 +585,26 @@ int ns_q4s_sattn_xmx_rb(ns_gpu* g, const float* q, int64_t qs, const void* kd, c
     // NS_Q4_XATTN_RB_ROWS: 8 rows a block (default since 2026-12-06), 4 = the older 4-row blocks
     static const int rows = std::getenv("NS_Q4_XATTN_RB_ROWS") ? std::atoi(std::getenv("NS_Q4_XATTN_RB_ROWS")) : 8;
     const auto *k0 = static_cast<const half*>(kd), *v0 = static_cast<const half*>(vd), *k1 = static_cast<const half*>(kh), *v1 = static_cast<const half*>(vh);
-    if (rows == 8) sattn_xmx_rb<8>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out);
-    else sattn_xmx_rb<4>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out);
+    if (rows == 8) sattn_xmx_rb<8, false>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out);
+    else sattn_xmx_rb<4, false>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out);
+    return 0;
+    NS_CATCH
+}
+
+int ns_q4s_sattn_xmx_rb_staged(ns_gpu* g, const float* q, int64_t qs, const void* kd, const void* vd, int64_t ndev, const void* kh, const void* vh, int64_t hcap,
+                               const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dd, int64_t p0, float* out, const int32_t* smap,
+                               const void* ks, const void* vs, int64_t scells) {
+    NS_TRY
+    using namespace q4s_x;
+    if (!ns_q4s_sattn_xmx_supported(Dd, Hq, Hkv)) return ns_fail("ns_q4s_sattn_xmx_rb_staged: head dim 256, 8 query heads a key head");
+    if (K < 1 || K > 512) return ns_fail("ns_q4s_sattn_xmx_rb_staged: 1 to 512 pools a row");
+    if (ndev % 4 != 0 || ndev + hcap + scells >= (int64_t) INT32_MAX) return ns_fail("ns_q4s_sattn_xmx_rb_staged: the VRAM tier whole pools, the cells in 31 bits");
+    if (T <= 0) return 0;
+    static const int rows = std::getenv("NS_Q4_XATTN_RB_ROWS") ? std::atoi(std::getenv("NS_Q4_XATTN_RB_ROWS")) : 8;
+    const auto *k0 = static_cast<const half*>(kd), *v0 = static_cast<const half*>(vd), *k1 = static_cast<const half*>(kh), *v1 = static_cast<const half*>(vh);
+    const auto *k2 = static_cast<const half*>(ks), *v2 = static_cast<const half*>(vs);
+    if (rows == 8) sattn_xmx_rb<8, true>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out, smap, k2, v2, scells);
+    else sattn_xmx_rb<4, true>(g->q, q, qs, k0, v0, ndev, k1, v1, hcap, sel, K, T, Hkv, p0, out, smap, k2, v2, scells);
     return 0;
     NS_CATCH
 }

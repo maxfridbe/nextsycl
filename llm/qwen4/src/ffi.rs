@@ -39,6 +39,9 @@ pub struct SiloFns {
     /// the prompt pass's QSA attention on XMX a block of 4 rows over their pools' union (xattn.cpp; sattn_tiered's arguments)
     #[allow(clippy::type_complexity)]
     pub xattn_rb: Option<unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int>,
+    /// a prompt pass's host-tier cells staged in VRAM, and the row-blocked attention reading them there (stage.cpp, xattn.cpp;
+    /// NS_Q4_KV_STAGE_MIB)
+    pub kv_stage: Option<KvStage>,
     /// the indexer's scores of a decode / verify pass (idx.cpp; ns_q4_idx_score's numbers; the position by value or on the card)
     #[allow(clippy::type_complexity)]
     pub idx_dec: Option<unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, *const i64, i64, i64, f32) -> c_int>,
@@ -57,6 +60,13 @@ pub struct SiloFns {
         unsafe extern "C" fn(i64, i64, i64) -> c_int,
         unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
     )>,
+}
+
+/// The silo's staging of a prompt pass's host-tier cells (q4s.h: ns_q4s_kv_stage, ns_q4s_sattn_xmx_rb_staged)
+#[allow(clippy::type_complexity)]
+pub struct KvStage {
+    pub stage: unsafe extern "C" fn(Gpu, *const i32, i64, i64, i64, i64, *const c_void, *const c_void, i64, i64, i64, *mut i32, i64, *mut i32, *mut i32, *mut c_void, *mut c_void, i64, i64) -> c_int,
+    pub attn: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, i64, *const c_void, *const c_void, i64, *const i32, i64, i64, i64, i64, i64, i64, *mut f32, *const i32, *const c_void, *const c_void, i64) -> c_int,
 }
 
 /// The silo's DFlash2 drafter kernels (q4s.h, dflash.cpp)
@@ -264,6 +274,10 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                         xattn_rb: {
                             let p = s.symbol("ns_q4s_sattn_xmx_rb");
                             (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        kv_stage: {
+                            let (a, b) = (s.symbol("ns_q4s_kv_stage"), s.symbol("ns_q4s_sattn_xmx_rb_staged"));
+                            (!a.is_null() && !b.is_null()).then(|| KvStage { stage: std::mem::transmute::<*mut c_void, _>(a), attn: std::mem::transmute::<*mut c_void, _>(b) })
                         },
                         idx_dec: {
                             let p = s.symbol("ns_q4s_idx_score_dec");
