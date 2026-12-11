@@ -199,6 +199,9 @@ if (app === "audio") {
   state.zoom = pic;
   await describeChecks(state);
 }
+// the pages of one model each (user 2026-12-11): their controls present, the other models' absent
+const modelPages = { qwenimage: modelCheckQwen, zimage: modelCheckZimage, hunyuanimage: modelCheckHunyuan };
+if (modelPages[app]) await modelPages[app](state);
 let panels = 0, nodes = 0;
 const walkTree = (n) => { nodes++; if (n.sel?.startsWith("section") && n.data?.class?.panel) panels++; for (const c of n.children ?? []) if (typeof c === "object" && c) walkTree(c); };
 walkTree(App());
@@ -272,4 +275,59 @@ async function ownImageChecks(state) {
   if (D.targetOf(state.info) !== state.info.model) { console.log("DESCRIBE FAIL: the target is the page's model"); process.exit(1); }
   if (D.takesNegative() !== !!spec.negative) { console.log("DESCRIBE FAIL: negative prompt rule"); process.exit(1); }
   if (D.errorText({ code: "conflict", message: "x" }).includes("409") !== true) { console.log("DESCRIBE FAIL: conflict text"); process.exit(1); }
+}
+// Qwen-Image 2.1: the full card (guidance, negative prompt, edits with strength, LoRAs, transparency), and the turbo card (6 steps, none of the guidance)
+async function modelCheckQwen(state) {
+  const range = (min, max, d) => ({ min, max, default: d });
+  const full = { version: 1, steps: range(20, 100, 40), cfg: range(1, 30, 1), negative: true, n: 8, loras: true, transparent: true,
+                 edit: { images: 8, mask: false, strength: true, reference: true }, note: "Qwen-Image 2.1: 40 steps" };
+  const turbo = { ...full, steps: range(6, 6, 6), cfg: null, negative: false, sampler: { values: ["euler"], default: "euler" }, note: "6-step distill" };
+  const info = { model: "qwen-image-2.1-q8", arch: "qwen-image-2.1", edits: true, guidance: true, shift: true, transparent: true, grid: 16, max_pictures: 8,
+                 samplers: ["euler"], schedules: ["shift"], loras: [{ id: "l1", title: "L1", loaded: null }], options: [],
+                 defaults: { width: 1024, height: 1024, steps: 40, cfg: 1, sampler: "euler", schedule: "shift", shift: 3 } };
+  const need = (html, words, what) => { for (const w of words) if (!html.includes(w)) { console.log(`RENDER FAIL: the ${what} lacks`, w); process.exit(1); } };
+  const lack = (html, words, what) => { for (const w of words) if (html.includes(w)) { console.log(`RENDER FAIL: the ${what} shows`, w); process.exit(1); } };
+  const { App } = await import(join(root, `${app}/src/components/App.js`));
+  state.panels = { sampling: true, pictures: true, loras: true };
+  state.info = info; state.controls = full;
+  state.pictures = [{ url: "data:image/png;base64,AA==", name: "a.png", w: 64, h: 64 }];
+  let html = JSON.stringify(App());
+  need(html, ["negative prompt", "guidance (cfg)", "transparent (RGBA)", "strength", "pictures are references", "LoRAs (", "Pictures (", "Qwen-Image 2.1: 40 steps"], "Qwen-Image page");
+  state.info = { ...info, model: "qwen-image-2.1-turbo-q8" }; state.controls = turbo;
+  html = JSON.stringify(App());
+  need(html, ["steps", "6-step distill", "No negative prompt", "strength"], "Qwen-Image turbo page");
+  lack(html, ["guidance (cfg)", "magic prompt"], "Qwen-Image turbo page");
+}
+
+// Z-Image-Turbo: text to image only - its steps, size and shift, none of the guidance, negative prompt, edits, LoRAs or transparency
+async function modelCheckZimage(state) {
+  const { App } = await import(join(root, `${app}/src/components/App.js`));
+  state.panels = { sampling: true };
+  state.info = { model: "z-image-turbo", arch: "z-image", edits: false, guidance: false, shift: true, transparent: false, grid: 16, samplers: ["euler"], schedules: ["shift"], loras: [], options: [],
+                 defaults: { width: 1024, height: 1024, steps: 8, cfg: 1, sampler: "euler", schedule: "shift", shift: 3 } };
+  state.controls = { version: 1, steps: { min: 4, max: 16, default: 8 }, cfg: null, negative: false, n: 8, loras: false, edit: null, transparent: false,
+                     sampler: { values: ["euler"], default: "euler" }, shift: { min: 0.1, max: 20, default: 3 }, note: "8 steps without guidance" };
+  const html = JSON.stringify(App());
+  for (const w of ["steps", "shift", "sampler", "schedule", "8 steps without guidance"]) if (!html.includes(w)) { console.log("RENDER FAIL: the Z-Image page lacks", w); process.exit(1); }
+  for (const w of ["negative prompt", "guidance (cfg)", "transparent", "LoRA", "Pictures (", "strength"]) if (html.includes(w)) { console.log("RENDER FAIL: the Z-Image page shows", w); process.exit(1); }
+}
+
+// HunyuanImage 2.1: the base card (negative prompt, guidance, its guidance mode) and the distilled card (embedded guidance, no negative prompt, no mode); no edits, LoRAs or transparency
+async function modelCheckHunyuan(state) {
+  const { App } = await import(join(root, `${app}/src/components/App.js`));
+  const size = { min_side: 1024, max_side: 3072, multiple: 32, max_pixels: 4194304, default: "2048x2048", presets: { ratios: ["1:1", "16:9"], pixels: [1048576, 4194304] } };
+  const base = { version: 1, steps: { min: 30, max: 100, default: 50 }, cfg: { min: 1, max: 10, default: 3.5 }, negative: true, n: 8, loras: false, edit: null, transparent: false, size,
+                 sampler: { values: ["euler", "dpmpp_2m", "uni_pc"], default: "euler" }, options: [{ name: "guidance", type: "text", default: "apg" }], note: "50 steps with guidance" };
+  const info = { model: "hunyuanimage-2.1-q8", arch: "hunyuanimage-2.1", edits: false, guidance: true, shift: true, transparent: true, grid: 32, samplers: ["euler"], schedules: ["shift"], loras: [],
+                 options: [{ name: "guidance", value: "apg|cfg", help: "mode" }], defaults: { width: 2048, height: 2048, steps: 50, cfg: 3.5, sampler: "euler", schedule: "shift", shift: 5 } };
+  state.panels = { sampling: true };
+  state.info = info; state.controls = base;
+  let html = JSON.stringify(App());
+  for (const w of ["negative prompt", "guidance (cfg)", "guidance", "50 steps with guidance", "shift"]) if (!html.includes(w)) { console.log("RENDER FAIL: the HunyuanImage base page lacks", w); process.exit(1); }
+  for (const w of ["transparent", "LoRA", "Pictures (", "strength", "magic prompt"]) if (html.includes(w)) { console.log("RENDER FAIL: the HunyuanImage page shows", w); process.exit(1); }
+  state.info = { ...info, model: "hunyuanimage-2.1-distilled-q8" };
+  state.controls = { ...base, steps: { min: 8, max: 16, default: 8 }, cfg: { min: 2.5, max: 4, default: 3.25 }, negative: false, options: undefined, note: "8 steps, embedded guidance" };
+  html = JSON.stringify(App());
+  for (const w of ["No negative prompt", "guidance (cfg)", "8 steps, embedded guidance"]) if (!html.includes(w)) { console.log("RENDER FAIL: the HunyuanImage distilled page lacks", w); process.exit(1); }
+  if (html.includes("apg|cfg") || html.includes("int8")) { console.log("RENDER FAIL: the distilled page shows the base card's guidance mode"); process.exit(1); }
 }

@@ -41,7 +41,7 @@
 //!   GET  /internal_api/progress            the request running: its picture, step, seconds; requests waiting
 //!   GET  /internal_api/history             the pictures made since the server started, newest first
 //!   GET  /internal_api/gpu                 the card: VRAM, power, temperatures
-//!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, wfe/ocr for a model that reads, wfe/svg for one that writes SVG, wfe/ideogram for one that rewrites its prompt, built into
+//!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, wfe/ocr for a model that reads, wfe/svg for one that writes SVG, wfe/ideogram for one that rewrites its prompt, wfe/qwenimage for Qwen-Image 2.1, wfe/zimage for Z-Image-Turbo, wfe/hunyuanimage for HunyuanImage 2.1, built into
 //!                                 dist/wfe - TSX on snabbdom, H3's scheme; the page's CSS inlined at __CSS__ as H3's
 //!                                 server does)
 //! ```
@@ -137,6 +137,9 @@ fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrite
         "unlimited-ocr" => "unlimitedocr",
         "starvector" => "starvector",
         "unlimited-svg" => "unlimitedsvg",
+        "qwen-image-2.1" => "qwenimage",
+        "z-image" => "zimage",
+        "hunyuanimage-2.1" => "hunyuanimage",
         _ => if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else if rewrites { "ideogram" } else { "image" },
     }
 }
@@ -1478,7 +1481,10 @@ mod tests {
     #[test]
     fn the_page_follows_what_the_engine_does() {
         assert_eq!(page_app("ideogram", false, false, false, true), "ideogram");
-        assert_eq!(page_app("z-image", false, false, false, false), "image");
+        assert_eq!(page_app("some-new-model", false, false, false, false), "image");
+        assert_eq!(page_app("qwen-image-2.1", false, false, false, false), "qwenimage");
+        assert_eq!(page_app("z-image", false, false, false, false), "zimage");
+        assert_eq!(page_app("hunyuanimage-2.1", false, false, false, false), "hunyuanimage");
         assert_eq!(page_app("some-reader", true, false, false, true), "ocr", "a reader without a page of its own keeps the generic one");
         assert_eq!(page_app("some-vectorizer", false, true, false, false), "svg");
         assert_eq!(page_app("qwen-image-layered", false, false, true, false), "layers");

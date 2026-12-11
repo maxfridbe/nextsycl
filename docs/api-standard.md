@@ -42,7 +42,7 @@ the handlers, or the document and the client disagree:
 | front door: the OpenAI routes and the file links (behind the token) | glue/serve/src/home/api/openai.rs | docs/api/v1.openapi.yml | - |
 
 A model's page asks the door, not its server, for what only the cards know: `GET /open/<id>/internal_api/trained`
-(its card's `trained_resolution`, for the size pickers), answered by the door beside `internal_api/describe` and
+(its card's `trained_resolution`, for the size pickers, and its `controls`, the request rules a page shows as limits), answered by the door beside `internal_api/describe` and
 `internal_api/voices/enroll`. A model's run statistics are `POST /rpc/system.stats` (CONTRIBUTING rule 9), typed.
 
 The front door's /rpc methods are `#[rpc]` handlers the same way (home/methods.rs: wfe/home/src/gen/nextsycl.ts),
