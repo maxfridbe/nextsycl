@@ -5,7 +5,8 @@ dumping every stage the engine is checked against.
     python ref.py mkimg --out DIR --size 256                   a synthetic RGBA test scene (input.png, no photo, no character)
     python ref.py te    --cfg MODEL_DIR --prompt TEXT --out DIR [--name embeds]   text encoder: tokens, embeds [S, 3584]
     python ref.py vae   --cfg MODEL_DIR --image PNG --size 256 --out DIR           VAE: RGBA -> latents (mean, normalized) -> RGBA
-    python ref.py caption --cfg MODEL_DIR --image PNG --size 256 --out DIR [--max-new 24]   greedy caption (vision tower + decode)
+    python ref.py caption --cfg MODEL_DIR --image PNG --res 640 --out DIR [--max-new 24] [--lang en|cn]
+                        the pipeline's automatic caption (get_image_caption): vision tokens, first logits, greedy tokens
     python ref.py run   --cfg MODEL_DIR --image PNG --size 256 --layers 2 --steps 2 --seed 7 --out DIR [--cfg-scale 4]
                         the pipeline's denoising loop with embeds from DIR (te --name embeds / neg_embeds): noise, image latents,
                         sigmas, block 0's output, every step's cond / uncond / combined prediction and latents, the decoded layers
@@ -144,21 +145,112 @@ def stage_vae(a):
     print("latents", tuple(zn.shape), "out", tuple(y.shape))
 
 
-def stage_caption(a):
-    from transformers import AutoProcessor
-    proc = AutoProcessor.from_pretrained(os.path.join(a.cfg, "processor"))
-    te = load_te(a.cfg)
+def caption_prompt(lang):
+    """The pipeline's caption prompt as its source spells it (image_caption_prompt_en / _cn): a triple-quoted string whose
+    line breaks are part of it, "\\n" escapes and real newlines both"""
     from diffusers.pipelines.qwenimage.pipeline_qwenimage_layered import QwenImageLayeredPipeline as P
     import inspect, re
     src = inspect.getsource(P.__init__)
-    en = re.search(r'self.image_caption_prompt_en = """(.*?)"""', src, re.S).group(1).encode().decode("unicode_escape")
-    mi = proc(text=en, images=pic(a.image, a.size), padding=True, return_tensors="pt")
-    save(a.out, "caption_pixel_values", mi.pixel_values)
-    json.dump({"ids": mi.input_ids[0].tolist(), "grid": mi.image_grid_thw.tolist(), "prompt": en}, open(os.path.join(a.out, "caption-in.json"), "w"))
-    g = te.generate(**mi, max_new_tokens=a.max_new, do_sample=False, temperature=None, top_p=None, top_k=None, repetition_penalty=1.0)
-    new = g[0][mi.input_ids.shape[1]:]
-    json.dump({"tokens": new.tolist(), "text": proc.batch_decode([new], skip_special_tokens=True)[0]}, open(os.path.join(a.out, "caption-out.json"), "w"))
-    print(proc.batch_decode([new], skip_special_tokens=True)[0])
+    return re.search(r'self.image_caption_prompt_%s = """(.*?)"""' % lang, src, re.S).group(1).replace("\\n", "\n")
+
+
+class F32Lin(nn.Module):
+    """A linear whose bf16 weight stays bf16 in memory and is expanded to float32 per call: exact weights, float32 activations,
+    half the memory of a float32 model (the 8B model fits a 36 GB container)"""
+    def __init__(self, lin):
+        super().__init__()
+        self.w = lin.weight.detach()
+        self.b = None if lin.bias is None else lin.bias.detach().float()
+        self.in_features, self.out_features = lin.in_features, lin.out_features
+    def forward(self, x):
+        return F.linear(x.float(), self.w.float(), self.b)
+
+
+def load_te_f32(cfg):
+    """Qwen2_5_VLForConditionalGeneration from the bf16 files: matrices kept bf16 and expanded per call (F32Lin), every
+    other weight (norms, embeddings, the patch convolution) float32"""
+    from transformers import Qwen2_5_VLForConditionalGeneration
+    m = Qwen2_5_VLForConditionalGeneration.from_pretrained(os.path.join(cfg, "text_encoder"), dtype=torch.bfloat16, use_kernels=False).eval()
+    for name, mod in list(m.named_modules()):
+        for cn, child in list(mod.named_children()):
+            if isinstance(child, nn.Linear):
+                setattr(mod, cn, F32Lin(child))
+    for p in m.parameters():
+        p.data = p.data.float()
+    for b in m.buffers():
+        if b.is_floating_point():
+            b.data = b.data.float()
+    m.config.torch_dtype = torch.float32
+    return m
+
+
+def stage_caption(a):
+    """The pipeline's get_image_caption on CPU: the picture resized to the working size as __call__ does (calculate_dimensions,
+    VaeImageProcessor.resize: PIL lanczos), the Qwen2-VL processor (its PIL backend - this container has no torchvision -,
+    which composites RGBA over white), the caption prompt with <|image_pad|> expanded, greedy generation (generate's
+    defaults: no generation_config.json beside the text encoder, eos <|im_end|>). Dumps: caption_input.png (the working-size
+    RGBA the engine reads), caption_pixel_values, caption-in.json (ids, grid), caption_vision (the image tokens after the merger,
+    row order), caption_logits0 (the first written token's logits), caption-out.json (each step's token, its top 5 and their
+    logits, the text)"""
+    from PIL import Image
+    from transformers import AutoTokenizer
+    from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
+    from transformers.image_transforms import convert_to_rgb
+    from diffusers.pipelines.qwenimage.pipeline_qwenimage_layered import calculate_dimensions
+    from diffusers.image_processor import VaeImageProcessor
+    im = Image.open(a.image).convert("RGBA")
+    cw, ch = calculate_dimensions(a.res * a.res, im.size[0] / im.size[1])
+    im = VaeImageProcessor(vae_scale_factor=16).resize(im, ch, cw)
+    os.makedirs(a.out, exist_ok=True)
+    im.save(os.path.join(a.out, "caption_input.png"))
+    rgb = convert_to_rgb(im, return_numpy=True)
+    pc = json.load(open(os.path.join(a.cfg, "processor", "preprocessor_config.json")))
+    ip = Qwen2VLImageProcessorPil(min_pixels=pc["min_pixels"], max_pixels=pc["max_pixels"], image_mean=pc["image_mean"], image_std=pc["image_std"],
+                                  patch_size=pc["patch_size"], temporal_patch_size=pc["temporal_patch_size"], merge_size=pc["merge_size"])
+    px = ip(images=[rgb], return_tensors="pt")
+    pv, grid = px["pixel_values"].float(), px["image_grid_thw"]
+    n_img = int(grid.prod()) // 4
+    prompt = caption_prompt(a.lang)
+    tok = AutoTokenizer.from_pretrained(os.path.join(a.cfg, "processor"))
+    pre, post = prompt.split("<|image_pad|>")
+    ids = tok(pre, add_special_tokens=False).input_ids + [151655] * n_img + tok(post, add_special_tokens=False).input_ids
+    # the processor's own expansion, for the record: the same ids
+    full = tok(prompt.replace("<|image_pad|>", "<|image_pad|>" * n_img), add_special_tokens=False).input_ids
+    assert full == ids, "split tokenization differs from the processor's"
+    save(a.out, "caption_pixel_values", pv)
+    json.dump({"ids": ids, "grid": grid.tolist(), "prompt": prompt, "size": [cw, ch]}, open(os.path.join(a.out, "caption-in.json"), "w"))
+    print("working size", cw, ch, "grid", grid.tolist(), "image tokens", n_img, "prompt tokens", len(ids), flush=True)
+    te = load_te_f32(a.cfg)
+    cap = {}
+    def hook(m, i, o):
+        cap["vis"] = o
+    te.model.visual.register_forward_hook(hook)
+    input_ids = torch.tensor([ids])
+    mask = torch.ones_like(input_ids)
+    # the processor's mm_token_type_ids (image 1): without them the model cannot build the 3D positions and falls back to 1D ones
+    mm = (input_ids == 151655).int()
+    import time
+    t0 = time.time()
+    out = te(input_ids=input_ids, attention_mask=mask, mm_token_type_ids=mm, pixel_values=pv, image_grid_thw=grid)
+    v = cap["vis"]
+    cands = [v] if torch.is_tensor(v) else [x for x in (getattr(v, "pooler_output", None), getattr(v, "last_hidden_state", None)) if x is not None]
+    cands = [torch.cat(list(x), 0) if isinstance(x, (tuple, list)) else x for x in cands]  # the model splits pooler_output per image in place
+    vis = next(x for x in cands if x.shape[-1] == 3584 and x.shape[0] == n_img)
+    save(a.out, "caption_vision", vis)
+    save(a.out, "caption_logits0", out.logits[0, -1])
+    print("prompt pass", round(time.time() - t0, 1), "s; vision", tuple(vis.shape), vis.dtype, flush=True)
+    del out
+    te.model.rope_deltas = None
+    g = te.generate(input_ids=input_ids, attention_mask=mask, mm_token_type_ids=mm, pixel_values=pv, image_grid_thw=grid, max_new_tokens=a.max_new, do_sample=False,
+                    temperature=None, top_p=None, top_k=None, repetition_penalty=1.0, return_dict_in_generate=True, output_logits=True)
+    new = g.sequences[0][len(ids):]
+    steps = []
+    for lg in g.logits:
+        top = torch.topk(lg[0].float(), 5)
+        steps.append({"ids": top.indices.tolist(), "logits": top.values.tolist()})
+    text = tok.decode(new, skip_special_tokens=True, clean_up_tokenization_spaces=False).strip()
+    json.dump({"tokens": new.tolist(), "steps": steps, "text": text, "seconds": time.time() - t0}, open(os.path.join(a.out, "caption-out.json"), "w"), ensure_ascii=False)
+    print(text)
 
 
 def stage_run(a):
@@ -256,6 +348,7 @@ def main():
     ap.add_argument("--layers", type=int, default=2); ap.add_argument("--steps", type=int, default=2); ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--cfg-scale", type=float, default=4.0); ap.add_argument("--cfg-normalize", action="store_true")
     ap.add_argument("--max-new", type=int, default=24)
+    ap.add_argument("--res", type=int, default=640); ap.add_argument("--lang", default="en")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     if a.stage == "mkimg":
