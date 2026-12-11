@@ -127,3 +127,9 @@ files are read once and the page cache gives the rest back. On a 32 GiB card wit
   the owner says it may be quoted). Prompts are best written as the long description / JSON caption by the user until then.
 - `Ideogram46Snapback` (the edit workflow's post-processing that blends unchanged regions back from the reference): not ported.
 - The text encoder is the int8 file only (the bf16 file is used for the reference).
+
+### Optimisation round (B65, 2026-12-11; the B70 was busy with the front door's work)
+
+- Fused `ns_image_ig_rms_gate_add_norm` (the attention branch's norm, gated residual and the FFN input norm in one pass; same half rounding): DiT forward at 1,024 x 1,024 on the B65 1.281 s -> 1.280 s. No gain: the elementwise parts are bandwidth-bound on the float32 stream either way, so the kernel is kept only as a launch saver. Parity re-run after it: velocity 4.8e-3 on the B65 (d-text; 1.7e-3 on the B70 before the fusion - not re-run there).
+- ComfyUI's int8 ConvRot DiT (`ideogram_4.6_int8_convrot.safetensors`, 9.6 GB, sha256 verified) loads through the engine's int8 path: 8.5 GiB on the card, **0.859 s a step on the B65 (1.49x the Q6_K's 1.280 s)**, int8 products 128-172 TFLOPS against 78-93. Quality NOT checked (no parity run, no picture): no card added.
+- Not done: a silo directory (the fused kernel lives in the engine's own ig.cpp), B70 numbers for the fused and int8 builds.
