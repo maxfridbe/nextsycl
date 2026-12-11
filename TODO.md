@@ -3,6 +3,19 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## Port: Qwen-SVG when its weights are released (user asked 2026-12-11) - waiting on Qwen; check regularly
+
+github.com/QwenLM/Qwen-SVG (Qwen-Image team, arXiv 2612.15631, 2026-12-09): one model writes images (CodeImage: paths +
+gradients), animations (CodeVideo: animateTransform / CSS keyframes), text (CodeLanguage: `<text>` or stroke paths) and sound
+(CodeAudio: `<cosine at gainOffsetDb bins="k:q,...">` MDCT-style windows, 16 kHz / 64 ms window / 32 ms hop, plus `<band>` noise
+energies, decoded by a JavaScript renderer) as one SVG. As of 2026-12-11 the repo holds only README + tech report: no weights
+(nothing on Hugging Face Qwen/ or ModelScope), no base model or size named, and the JS CodeAudio decoder is not published.
+- Check: the repo's file list (`curl -s https://api.github.com/repos/QwenLM/Qwen-SVG/contents`), Hugging Face
+  (`https://huggingface.co/api/models?author=Qwen&sort=createdAt&direction=-1`), ModelScope Qwen/.
+- When weights land: a sonnet agent ports it (likely an `llm` engine on its base architecture + the decoder for CodeAudio),
+  with a testing page on the model's own sub page /open/<id>/ (not the main page) for the new output types - rendered SVG,
+  playing animations, decoded CodeAudio audio, and the code beside it. Check its speed claims; iterate.
+
 ## Decode speed-ups for the ported MoE/LLM engines (user asked 2026-12-09) - reviewed, not started
 
 docs/ports/moe-speedup-review-2026-12-09.md ranks 12 changes from a read-only review of 13 engines against nextcuda's playbook.
