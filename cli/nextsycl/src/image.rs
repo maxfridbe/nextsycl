@@ -31,6 +31,10 @@ nextsycl image vectorize PICTURE --check REFERENCE_DIR [--stages pixels,encoder,
 nextsycl image vectorize PICTURE --model unlimited-svg | --svg-dir RELEASE_DIR [--temp T] [--max-tokens N] [--seed S] [--stream] [--bench] [--out FILE.svg] [--png FILE.png] [--gpu N]
                    (Unlimited-SVG; --check REFERENCE_DIR: against reference/unlimitedsvg/ref.py's dumps; --bench: runs to the length, tg at 1K/5K/10K/20K)
 nextsycl image remove-background PICTURE [--model birefnet|isnet-general-use | --file MODEL_FILE] [--post-process] [--out FILE.png] [--mask FILE.png] [--gpu N]
+nextsycl image layers PICTURE [--model qwen-image-layered-q8|qwen-image-layered-q4km] [--layers N] [--steps N] [--cfg X] [--resolution 640|1024] [--seed N]
+                   [--caption TEXT] [--negative TEXT] [--no-cfg-normalize] [--zh] [--out DIR] [--gpu N]
+                   (a picture taken apart into RGBA layers, Qwen-Image-Layered: DIR/layer-<i>.png and DIR/caption.txt, default DIR ./layers; the
+                    step is on stderr; without --caption the model writes one (--zh: in Chinese); send a layer back in to split it further)
 nextsycl image depth PICTURE [--model ID | --file MODEL.safetensors] [--out DEPTH.png] [--gpu N]   (the picture's relative depth, 8-bit grey)
 nextsycl image depth --check REFERENCE_DIR [--model ID | --file ...] [--gpu N]   (against reference/depthanything/ref.py's dumps)
 nextsycl image remove-background --check REFERENCE_DIR [--model ... | --file ...] [--gpu N]   (against reference/rembg/ref.py's dumps)
@@ -38,7 +42,7 @@ nextsycl image engines | selftest [--gpu N]";
 
 /// The image engines this program has (image/<arch>)
 pub fn engines() -> Vec<nextsycl_image::ImageKind> {
-    vec![nextsycl_image_qwenimage21::kind(), nextsycl_image_unlimitedocr::kind(), nextsycl_image_unlimitedocr::svg_kind(), nextsycl_image_paddleocrvl::kind(), nextsycl_image_olmocr2::kind(), nextsycl_image_hunyuanimage21::kind(),
+    vec![nextsycl_image_qwenimage21::kind(), nextsycl_image_qwenimagelayered::kind(), nextsycl_image_unlimitedocr::kind(), nextsycl_image_unlimitedocr::svg_kind(), nextsycl_image_paddleocrvl::kind(), nextsycl_image_olmocr2::kind(), nextsycl_image_hunyuanimage21::kind(),
          nextsycl_image_upscale::kind(), nextsycl_image_starvector::kind(), nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(),
          nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_ideogram::kind(), nextsycl_image_janus::kind(), nextsycl_image_jeveration::kind(),
          nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()]
@@ -697,6 +701,83 @@ fn remove_background_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `image layers`: a picture taken apart into RGBA layers by a model that decomposes (Qwen-Image-Layered), in this process:
+/// DIR/layer-<i>.png (RGBA) and DIR/caption.txt; the denoising step on stderr
+fn layers_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
+    let mut pos = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--no-cfg-normalize" || a == "--zh" {
+            continue;
+        }
+        if a.starts_with("--") {
+            it.next();
+        } else {
+            pos.push(a.clone());
+        }
+    }
+    let input = pos.first().ok_or(USAGE)?;
+    let num = |k: &str| -> Result<Option<f64>, String> { opt(args, k).map(|v| v.parse::<f64>().map_err(|_| format!("{k} {v}: a number"))).transpose() };
+    let layers = num("--layers")?.unwrap_or(4.0);
+    if layers.fract() != 0.0 || !(2.0..=10.0).contains(&layers) {
+        return Err(format!("--layers {layers}: a whole number from 2 to 10"));
+    }
+    let steps = num("--steps")?;
+    if steps.is_some_and(|s| s.fract() != 0.0 || !(10.0..=100.0).contains(&s)) {
+        return Err("--steps: a whole number from 10 to 100".into());
+    }
+    let cfg_scale = num("--cfg")?;
+    if cfg_scale.is_some_and(|c| !(1.0..=20.0).contains(&c)) {
+        return Err("--cfg: from 1 to 20".into());
+    }
+    let resolution = num("--resolution")?;
+    if resolution.is_some_and(|r| r != 640.0 && r != 1024.0) {
+        return Err("--resolution: 640 or 1024".into());
+    }
+    nextsycl_core::use_kind("image");
+    let (m, files) = model(cfg, Some(opt(args, "--model").unwrap_or("qwen-image-layered-q8")))?;
+    let arch = m["arch"].as_str().unwrap_or("").to_string();
+    let gs = gpus(args)?;
+    let mut log = |s: String| eprintln!("{s}");
+    let kinds = engines();
+    let k = nextsycl_image::kind_for(&kinds, &arch)?;
+    let e = (k.load)(&files, &gs, &Default::default(), &mut log).map_err(|e| e.0)?;
+    if !e.decomposes() {
+        return Err(format!("{} does not decompose pictures into layers (qwen-image-layered-q8 does)", m["id"].as_str().unwrap_or(&arch)));
+    }
+    let pic = nextsycl_image::Picture::decode(&std::fs::read(input).map_err(|e| format!("{input}: {e}"))?)?;
+    let req = nextsycl_image::LayersRequest {
+        picture: pic,
+        caption: opt(args, "--caption").filter(|c| !c.trim().is_empty()).map(str::to_string),
+        negative: opt(args, "--negative").map(str::to_string),
+        layers: layers as u32,
+        steps: steps.map(|s| s as u32),
+        cfg: cfg_scale.map(|c| c as f32),
+        resolution: resolution.map(|r| r as u32),
+        seed: num("--seed")?.unwrap_or(0.0) as u64,
+        cfg_normalize: args.iter().any(|a| a == "--no-cfg-normalize").then_some(false),
+        use_en_prompt: !args.iter().any(|a| a == "--zh"),
+        extra: Default::default(),
+    };
+    let t0 = std::time::Instant::now();
+    let out = e.decompose(&req, &mut |st| {
+        eprint!("\rstep {} of {}  {:.0} s   ", st.at, st.of, st.seconds);
+        Ok(())
+    }).map_err(|e| e.0)?;
+    eprintln!();
+    let dir = PathBuf::from(opt(args, "--out").unwrap_or("layers"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for (i, layer) in out.layers.iter().enumerate() {
+        let f = dir.join(format!("layer-{i}.png"));
+        layer.write_png(&f, &[("model", arch.clone()), ("layer", i.to_string()), ("prompt", out.caption.clone())])?;
+    }
+    let cap = dir.join("caption.txt");
+    std::fs::write(&cap, format!("{}\n", out.caption)).map_err(|e| format!("{}: {e}", cap.display()))?;
+    eprintln!("{} layers at {}x{} in {:.1} s on {} (caption {}): saved in {}", out.layers.len(), out.width, out.height, t0.elapsed().as_secs_f64(), gs[0].name,
+              if out.captioned { "written by the model" } else { "given" }, dir.display());
+    Ok(())
+}
+
 /// `nextsycl image depth`: a picture's depth as a grey PNG, or the network against the reference's dumps
 fn depth_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     let mut pos = Vec::new();
@@ -1063,6 +1144,7 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("upscale-check") => upscale_cmd(cfg, rest, true),
         Some("vectorize") => vectorize_cmd(cfg, rest),
         Some("remove-background") => remove_background_cmd(cfg, rest),
+        Some("layers") => layers_cmd(cfg, rest),
         Some("depth") => depth_cmd(cfg, rest),
         Some("ocr") => ocr(cfg, rest),
         Some("describe") => describe_cmd(cfg, rest),

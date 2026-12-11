@@ -30,6 +30,7 @@ nextsycl-llm-example.workspace = true
 nextsycl-image.workspace = true
 nextsycl-image-example.workspace = true
 nextsycl-image-qwenimage21.workspace = true
+nextsycl-image-qwenimagelayered.workspace = true
 nextsycl-image-unlimitedocr.workspace = true
 nextsycl-image-paddleocrvl.workspace = true
 nextsycl-image-olmocr2.workspace = true

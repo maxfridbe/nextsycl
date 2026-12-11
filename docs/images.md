@@ -199,6 +199,16 @@ The page's own server has no token and no chat model, so the panel talks to the 
 the page cannot stop anyone else's work). A server run alone (`nextsycl image serve --wfe`, port 8086) has no such
 route: the panel says so and points at the front door and `nextsycl image describe`.
 
+## Layers (Qwen-Image-Layered)
+
+`image.layers` takes one picture apart into RGBA layers (background, objects, text), each a transparent PNG to edit or
+recompose on its own: Qwen-Image-Layered (Apache-2.0), cards `qwen-image-layered-q8` and `qwen-image-layered-q4km`, arch
+`qwen-image-layered` (`image/qwenimagelayered`). The picture is scaled to the 640 or 1024 bucket, 2 to 10 layers are made
+in 50 denoising steps with true guidance 4, and the model's text encoder captions the picture when no prompt is given.
+The layers are blobs (`data[].id`, `POST /rpc/blob.download`); a layer sent back in is split again. The contract is
+docs/api/image-layers.md, the command `nextsycl image layers PICTURE --out DIR`, the guide model-cards/guides/qwen-image-layered.md;
+the engine's checks and speeds are in docs/ports/qwen-image-layered.md.
+
 ## The image server and its web front end
 
 ```sh
@@ -220,6 +230,9 @@ its LoRAs' files read-only, the output directory - default `~/.local/share/nexts
   `image.remove_background`) - `image`, `mask`, `post_process_mask`, `response_format`: the RGBA picture at its size
   (its own colours, the mask as straight alpha) and with `mask` the 8-bit grey mask, as `b64_json` / `mask_b64_json`
   or `url` / `mask_url`; `nextsycl.seconds`. docs/ports/remove-background.md has the checks against rembg.
+- `POST /internal_api/images/layers` (a model that decomposes; the front door's `image.layers`) - `image`, `prompt`, `negative_prompt`,
+  `layers`, `steps`, `cfg`, `resolution`, `seed`, `cfg_normalize`, `use_en_prompt`, `response_format`: `data[]` has one RGBA PNG a layer (`url`
+  or `b64_json`; the front door adds each one's blob `id`), `caption`, `captioned`; the step is in `/internal_api/progress`.
 - `GET /v1/models`, `/health`, `/v1/images/files/<f>`, `/internal_api/info` (the model, its defaults, samplers, schedules,
   LoRAs, and what the engine takes: `guidance` (cfg and a negative prompt), `grid` (the sides' multiple: 16, HunyuanImage's
   32), `sizes` (the ratios and pixel budgets a page offers: MOSS-Image's), `transparent` (an alpha channel: Qwen-Image, Ming, HunyuanImage; not MOSS-Image's), `shift`: the page snaps its

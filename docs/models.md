@@ -77,6 +77,8 @@ running in daily use here, with its speed measured. **Listed**: in the catalog, 
 | `minimax-h3-image` (also `-q5`, `-q8`, `-q3`, `-int8`, `-pdmd2`: int8 + the pDMD 2-step LoRA, 2 steps) | MiniMax-H3-Image (MiniMax, MiniMax-H3-Image Community License: hosted service needs MiniMax's written authorization): H3's 50-block denoiser on one latent frame with a six-head output bank, 6 steps, cfg 1; H3's Qwen3-VL 32B text encoder; its 2D transformer VAE decoder; text to image and edits, 1 - 16 MP; Hearthscale's GGUFs (Q3_K read as Q6_K) or Comfy-Org's int8 ConvRot file; [docs/ports/minimax-h3-image.md](ports/minimax-h3-image.md) | `minimax-h3-image` | 15.0 (Q4_K_M) - 23.5 (Q8_0) GiB at 16 MP | checked (ComfyUI written out in torch) |
 | `moss-image-sft-q3kxl` (not offered) | UD-Q3_K_XL: its Q3_K matrices are not read yet | `moss-image` | 2.6 GiB | needs Q3_K in the dequant |
 | `qwen-image-2.1-q4km`, `-uncensored-q4km` | Q4_K_M | `qwenimage21` | 13.6 GiB | listed (needs Q5_K in the dequant) |
+| `qwen-image-layered-q8` | Qwen-Image-Layered Q8_0: one RGBA picture into 3-8 RGBA layers, background first (`image.layers`; auto-caption by Qwen2.5-VL) | `qwenimagelayered` | 25.7-27.9 GiB | checked, served on a build copy |
+| `qwen-image-layered-q4km` | Qwen-Image-Layered Q4_K_M | `qwenimagelayered` | see card | listed |
 
 **LoRAs** for Qwen-Image 2.1 (`--lora NAME[:SCALE]`, merged at load)
 

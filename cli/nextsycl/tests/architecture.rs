@@ -2,7 +2,9 @@
 //!
 //! 1. Every language model caches prompts: `every_llm_template_keeps_a_cacheable_prefix` (each engine's chat template
 //!    has a user-turn marker the server checkpoints at, and a later turn's prompt begins with the earlier one's up to
-//!    its last user turn) and `every_llm_engine_saves_checkpoints` (each served engine's save / restore / read).
+//!    its last user turn) and `every_llm_engine_saves_checkpoints` (each served engine's save / restore / read); a
+//!    language model inside another kind's engine too: `the_layered_caption_is_cached_and_gives_the_card_back` (the
+//!    Qwen-Image-Layered caption: the same picture is not captioned twice, and the transformer it moves off comes back).
 //! 2. SYCL is the only GPU runtime: `sycl_is_the_only_gpu_runtime` (no crate that brings another anywhere in
 //!    Cargo.lock) and `own_kernels_include_no_other_runtime` (kernels/ns, kernels/<kind>/<arch>); `./build.sh test`
 //!    checks the libraries link against no other runtime.
@@ -32,6 +34,8 @@
 //! And every HTTP route follows the user's API standard (docs/api-standard.md): `every_route_follows_the_api_standard`
 //! (public /rpc, OpenAI's served paths, /openapi.yml, /health, /cert.pem, pages; the rest under /internal_api/; the
 //! deprecated file links by name until their removal step) and `the_route_scan_reads_each_shape`.
+//!
+//! And a model that decomposes pictures into layers says so in its card: `a_model_that_decomposes_declares_layers_and_resolution`.
 //!
 //! And every model card has a summary of two sentences (model-cards/README.md), shown on the front door's page:
 //! `every_model_card_has_a_two_sentence_summary` (and `the_sentence_count_reads_versions_and_abbreviations`).
@@ -449,6 +453,69 @@ fn the_main_page_has_no_model_functionality() {
             }
         }
     }
+}
+
+/// A model that takes a picture apart into layers (`image.layers`; its engine's `decomposes()`, the card's arch
+/// `qwen-image-layered`) says so in its card - the layer counts and the resolution buckets (`controls.layers`,
+/// `controls.resolution`: model-cards/README.md, Image controls) - and no other card does; the method is declared and its
+/// contract documented, and the backplane's main page has no layers UI (the main-page test above).
+#[test]
+fn a_model_that_decomposes_declares_layers_and_resolution() {
+    let dir = root().join("model-cards/image");
+    let (mut seen, mut bad) = (0, Vec::new());
+    for f in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "yml")) {
+        let card: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let name = f.file_name().unwrap().to_string_lossy().to_string();
+        let decomposes = card["arch"] == "qwen-image-layered";
+        let has = card["controls"]["layers"].is_object() && card["controls"]["resolution"].is_object();
+        if decomposes {
+            seen += 1;
+            if !has {
+                bad.push(format!("{name}: a model that decomposes declares controls.layers and controls.resolution"));
+            }
+            if card["controls"]["edit"] != serde_json::Value::Null || card["controls"]["transparent"] != true {
+                bad.push(format!("{name}: a model that decomposes takes no edits and makes RGBA pictures"));
+            }
+            for role in ["transformer", "text-encoder", "vae", "tokenizer"] {
+                if card["files"][role].is_null() {
+                    bad.push(format!("{name}: no {role} file"));
+                }
+            }
+        } else if card["controls"].get("layers").is_some() || card["controls"].get("resolution").is_some() {
+            bad.push(format!("{name}: layers / resolution controls are for a model that decomposes"));
+        }
+    }
+    assert!(seen >= 2, "the Qwen-Image-Layered cards were not found ({seen})");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // the method, its contract page and the capability tag are in place
+    let methods = std::fs::read_to_string(root().join("glue/serve/src/home/methods.rs")).unwrap();
+    assert!(methods.contains("#[rpc(name = \"image.layers\""), "image.layers is declared in home/methods.rs");
+    assert!(root().join("docs/api/image-layers.md").is_file(), "docs/api/image-layers.md is the method's contract");
+    let tags = std::fs::read_to_string(root().join("glue/serve/src/home/tags.rs")).unwrap();
+    assert!(tags.contains("(\"layers\", \"layers\")"), "the layers capability has its tag");
+    // it is a job: its queue, backplane and maintenance lists name it
+    for (file, what) in [("jobs.rs", "METHODS"), ("backplane.rs", "RUNS_MODEL"), ("maint.rs", "starts_work")] {
+        let src = std::fs::read_to_string(root().join("glue/serve/src/home").join(file)).unwrap();
+        assert!(src.contains("\"image.layers\""), "{file}: {what} names image.layers");
+    }
+}
+
+/// Rule 1 for a language model inside an image engine: Qwen-Image-Layered's automatic caption (its Qwen2.5-VL writes one when
+/// a request has none) answers a picture it captioned before from its cache - the request path asks the cache before it
+/// writes and keeps what it wrote (the cache's own behaviour: caption.rs's unit test) - and the transformer the caption
+/// takes off the card is loaded back whether the caption worked or not (the reload sits outside the fallible part)
+#[test]
+fn the_layered_caption_is_cached_and_gives_the_card_back() {
+    let lib = std::fs::read_to_string(root().join("image/qwenimagelayered/src/lib.rs")).unwrap();
+    let cap = fn_body(&lib, "caption");
+    let (get, write, put) = (cap.find(".get(k)"), cap.find("self.write_caption("), cap.find(".put(k,"));
+    assert!(matches!((get, write, put), (Some(g), Some(w), Some(p)) if g < w && w < p), "caption: the cache is asked before writing and given what was written");
+    assert!(fn_body(&lib, "decompose").contains("self.caption("), "decompose captions through the cached path");
+    let w = fn_body(&lib, "write_caption");
+    let (out, closure_end, back) = (w.find("drop(g.take())"), w.find("})();"), w.find("self.load_transformer()"));
+    assert!(matches!((out, closure_end, back), (Some(o), Some(c), Some(b)) if o < c && c < b), "write_caption: the transformer is loaded back after the caption, on every path");
+    let src = std::fs::read_to_string(root().join("image/qwenimagelayered/src/caption.rs")).unwrap();
+    assert!(src.contains("fn a_caption_seen_before_is_not_written_again"), "the caption cache's unit test is gone");
 }
 
 /// Rule 8: the two places a holder is chosen for room look at its pin and hold first
@@ -1314,4 +1381,109 @@ fn ideogram_caches_prompts_names_its_license_and_copies_no_gpl_code() {
             assert!(t.contains("c21722a1c0b596629d055ac5f55490f42859ecdb"), "{name}: names the pinned ComfyUI commit");
         }
     }
+}
+
+/// The sources of one wfe page (ts, tsx), the generated client left out: (path under the repo, text)
+fn wfe_sources(app: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![root().join("wfe").join(app).join("src")];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "gen") {
+                    dirs.push(p);
+                }
+            } else if p.extension().is_some_and(|x| x == "ts" || x == "tsx") {
+                out.push((p.strip_prefix(root()).unwrap().display().to_string(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// Every wfe app (a folder with an index.html) is built by wfe/build.sh, and a page that is a model's own (a sub page of
+/// /open/<id>/) has its generated client in the list api_files writes and its choice in the server that serves it
+#[test]
+fn every_wfe_page_is_built_and_the_layers_page_is_registered() {
+    let build = std::fs::read_to_string(root().join("wfe/build.sh")).unwrap();
+    let list = build.lines().find(|l| l.starts_with("[ ${#apps[@]} -eq 0 ] && apps=(")).expect("build.sh's default app list");
+    for e in std::fs::read_dir(root().join("wfe")).unwrap().flatten() {
+        let p = e.path();
+        if p.join("index.html").is_file() {
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            assert!(list.split(['(', ')', ' ']).any(|w| w == name), "wfe/{name} is not in build.sh's apps");
+        }
+    }
+    let mod_rs = std::fs::read_to_string(root().join("glue/serve/src/home/mod.rs")).unwrap();
+    assert!(mod_rs.contains("\"wfe/layers/src/gen/routes.ts\""), "the layers page's client is generated from the image server's routes (home/mod.rs route_tables)");
+    let image = std::fs::read_to_string(root().join("glue/serve/src/image.rs")).unwrap();
+    assert!(image.contains("else if decomposes { \"layers\" }"), "the image server serves wfe/layers for an engine that decomposes");
+    assert!(root().join("wfe/layers/src/gen/routes.ts").is_file(), "wfe/layers/src/gen/routes.ts (nextsycl gen-api)");
+}
+
+/// The layers page is a model's page, not the main one: wfe/home names neither the method nor the page (the more general
+/// `the_main_page_has_no_model_functionality` covers every `["image.` call)
+#[test]
+fn the_main_page_does_not_carry_the_layers_feature() {
+    for (path, text) in wfe_sources("home") {
+        for w in ["image.layers", "decompose", "LayerStack", "layerkit"] {
+            assert!(!text.contains(w), "{path}: the main page mentions {w:?}: the layers feature lives on the model's own page (wfe/layers)");
+        }
+    }
+}
+
+/// The layers page talks to the server through the generated client (api.ts) alone: no fetch of its own and no route
+/// spelled outside it (the one fetch is decode.ts's, of a file the answer linked), and its generic parts (layerkit/) know
+/// no model and reach no page state
+#[test]
+fn the_layers_page_uses_the_generated_client_and_its_parts_are_generic() {
+    for (path, text) in wfe_sources("layers") {
+        let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//") && !l.trim_start().starts_with('*') && !l.trim_start().starts_with("/*")).collect::<Vec<_>>().join("\n");
+        if !path.ends_with("src/api.ts") && !path.ends_with("layerkit/decode.ts") {
+            assert!(!code.contains("fetch("), "{path}: a fetch outside api.ts (the page calls the generated client)");
+        }
+        if !path.ends_with("src/api.ts") {
+            assert!(!code.contains("/rpc/") && !code.contains("internal_api"), "{path}: a route spelled outside api.ts");
+        }
+        if path.contains("/layerkit/") {
+            for w in ["qwen", "Qwen", "state.js", "actions.js", "api.js", "localStorage"] {
+                assert!(!code.contains(w), "{path}: the generic layer parts name {w:?}");
+            }
+            for l in code.lines().filter(|l| l.trim_start().starts_with("import ")) {
+                assert!(l.contains("\"./") || l.contains("\"../jsx.js\"") || l.contains("vendor/snabbdom"), "{path}: layerkit imports outside itself: {l}");
+            }
+        }
+    }
+    let api = std::fs::read_to_string(root().join("wfe/layers/src/api.ts")).unwrap();
+    assert!(api.contains("from \"./gen/routes.js\""), "api.ts is the generated client's user");
+}
+
+/// What is logic on the layers page is tested (wfe/build.sh --test runs it with node): the zip writer, the compositor's
+/// alpha-over, the trail of levels
+#[test]
+fn the_layers_page_logic_has_its_tests() {
+    let t = std::fs::read_to_string(root().join("wfe/layers/test/layerkit.test.mjs")).unwrap();
+    for name in ["alphaOver", "composite", "zipStore", "crc32", "Trail"] {
+        assert!(t.contains(&format!("test(\"{name}")), "wfe/layers/test: no test of {name}");
+    }
+}
+
+/// The layers answer is one contract everywhere: `data[]` holds the layers only (the engine drops the model's frame 0, the
+/// read-back of the picture), the bottom one first. The engine's doc, the API doc, the OpenAPI text, the model guide and the
+/// page's adapter all say so, and none speaks of a composite item.
+#[test]
+fn the_layers_answer_is_the_layers_only_bottom_first_in_every_place_that_describes_it() {
+    let r = root();
+    let read = |p: &str| std::fs::read_to_string(r.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let api = read("docs/api/image-layers.md");
+    assert!(api.contains("**`layers` items**") && api.contains("the bottom one first"), "docs/api/image-layers.md states it");
+    for p in ["docs/api/image-layers.md", "glue/serve/src/home/spec.rs", "model-cards/guides/qwen-image-layered.md", "glue/serve/src/home/methods.rs", "wfe/layers/src/api.ts"] {
+        let t = read(p);
+        assert!(!t.contains("layers + 1") && !t.contains("composite first") && !t.contains("read-back of the picture first"), "{p} describes a composite item the engine does not return");
+    }
+    let spec = read("glue/serve/src/home/spec.rs");
+    assert!(spec.contains("the bottom one first"), "the OpenAPI text says the order");
+    let engine = read("image/qwenimagelayered/src/lib.rs");
+    assert!(engine.contains("frame 0 is the combined picture"), "the engine says it drops the model's frame 0");
 }

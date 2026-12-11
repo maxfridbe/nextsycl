@@ -95,7 +95,7 @@ pub(crate) fn tags(m: &Value, card: Option<&Value>) -> Vec<String> {
                 }
             }
             for (c, tag) in [("describe", "describe"), ("ocr", "ocr"), ("upscale", "upscale"), ("upscale_video", "video upscale"),
-                             ("vectorize", "svg"), ("remove_background", "cutout"), ("depth", "depth"), ("rgba", "transparent")] {
+                             ("vectorize", "svg"), ("remove_background", "cutout"), ("layers", "layers"), ("depth", "depth"), ("rgba", "transparent")] {
                 if cap(c) {
                     add(tag);
                 }
