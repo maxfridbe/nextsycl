@@ -114,6 +114,22 @@ if (app === "audio") {
   for (const w of ["tiles", "read inside pictures", "each page on its own", "Your own"]) {
     if (html.includes(w)) { console.log("RENDER FAIL: the paddleocr page shows", w); process.exit(1); }
   }
+} else if (app === "unlimitedocr") {
+  // Unlimited-OCR's page: every setting it takes, the phrase finder, boxes on the page
+  state.info = { model: "unlimited-ocr-q8", arch: "unlimited-ocr", reads: true, max_pages: 24, prompts: [
+    { id: "parse", prompt: "document parsing.", title: "Document → Markdown with boxes (the model's own)" }, { id: "free", prompt: "Free OCR.", title: "Plain text" } ] };
+  state.historyLoaded = true;
+  state.pages = [{ name: "a.png", url: "data:image/png;base64,AA==", width: 64, height: 64 }, { name: "b.png", url: "data:image/png;base64,AA==", width: 64, height: 64 }];
+  state.resultPages = state.pages;
+  state.form.preset = "locate";
+  state.result = { text: "<|det|>text [10, 10, 500, 60]<|/det|>hello", prompt: "x", pages: 1, tokens: 40, prompt_tokens: 900, seconds: 1, tok_s: 120, read_tok_s: 800 };
+  state.view = "boxes";
+  state.history = [state.result];
+  state.progress = { busy: true, reading: true, pages: 1, text: "", tokens: 0, seconds: 0 };
+  const html = JSON.stringify(App());
+  for (const w of ["tiles", "split columns", "read inside pictures", "repetition guard", "max tokens", "temperature", "seed", "Find a phrase", "the phrase to find", "Your own", "each page on its own", "as one document", "On the page", "Readings"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the unlimitedocr page lacks", w); process.exit(1); }
+  }
 } else if (app === "ideogram") {
   // a run whose magic prompt wrote a caption, and a history item without one: the caption, its two buttons, the toggle and its edit note
   state.progress = { busy: true, picture: 1, pictures: 1, at: 0, of: 12, seconds: 4.2 };
