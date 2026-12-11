@@ -105,7 +105,7 @@ controls:                        # its request rules (model-cards/README.md, Ima
     strength_with_reference: false
   transparent: false
   options:                       # the engine's own: magic-prompt (Ideogram's, the text encoder with its LoRA writes the JSON caption the model was trained on)
-    - {name: magic-prompt, type: bool, default: true, help: 'rewrite the prompt into the JSON caption the model was trained on (Ideogram''s magic prompt, two calls of the text encoder with its LoRA, about 30 s; the answer''s revised_prompt is the caption). Off: the prompt goes in as written. A prompt that already is a JSON caption is never rewritten. Text to image only'}
+    - {name: magic-prompt, type: bool, default: true, help: 'rewrite the prompt into the JSON caption the model was trained on (Ideogram''s magic prompt, two calls of the text encoder with its LoRA, about 30 s; the answer''s revised_prompt is the caption). Off: the prompt goes in as written. A prompt that already is a JSON caption is never rewritten. Text to image only: an edit runs its instruction as written'}
   note: 'Ideogram 4.6 dev: 12 steps, no guidance; lettering, posters and typography; edits with reference pictures; non-commercial license'
 trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
   sizes: ['1024x1024']

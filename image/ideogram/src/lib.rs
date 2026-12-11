@@ -340,8 +340,8 @@ impl Ideogram {
     }
 
     /// Whether this request's prompt goes through the magic prompt: Ideogram's own CLI rewrites by default, so does this unless the request
-    /// (or NS_IDEO_MAGIC_PROMPT) says 0; a card without the adapter has none (asked for, that is an error), and a prompt that already is a
-    /// JSON caption is left as it is
+    /// (or NS_IDEO_MAGIC_PROMPT) says 0; a card without the adapter has none (asked for, that is an error), a prompt that already is a
+    /// JSON caption is left as it is, and an edit runs as written (its magic prompt is not made yet)
     fn magic_wanted(&self, req: &ImageRequest) -> Result<bool> {
         let asked = magic_asked(req.extra.get("magic-prompt").map(String::as_str))?;
         if asked == Some(false) || is_caption(&req.prompt) {
@@ -354,10 +354,12 @@ impl Ideogram {
             };
         }
         if req.edit.is_some() {
-            return match asked {
-                Some(true) => Err(Error(format!("{ARCH}: the magic prompt of an edit (it reads the reference pictures through the vision tower with the LoRA on it) is not made yet: write the edit's instruction yourself"))),
-                _ => Ok(false),
-            };
+            // the magic prompt of an edit (it reads the reference pictures through the vision tower with the LoRA on it) is not made yet: an
+            // edit runs its instruction as written whatever the option says (pages send the option's default, on, with every request)
+            if asked == Some(true) {
+                eprintln!("{ARCH}: magic prompt asked on an edit: not made for edits yet, the instruction runs as written");
+            }
+            return Ok(false);
         }
         Ok(true)
     }
