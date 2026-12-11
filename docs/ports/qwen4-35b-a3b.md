@@ -1201,3 +1201,147 @@ row groups and 8-row blocks are untouched, so the attention's sums are the same 
   could overlap the previous layer's work on a second queue.
 - Decode past the VRAM tier (tg 77 after 484K against ~121 after 128K) reads its ~2K host cells a token over PCIe and its
   indexer scores grow; untouched here.
+
+## Round 10: decode after long prompts (2026-12-10)
+
+The model: `qwen4_qwen4_35b-a3b_q4kxl_qwen4-35b-a3b`. Build copy `~/src/nsbuild-q4` (target `/var/mnt/4TBSSD/nsq4-target`),
+base = `nsq4-dist-r9d` (round 9 = main 87e3c477), steps `nsq4-dist-r10a` .. `-r10h`, this round's final `nsq4-dist-r10i`; work dir
+`/var/mnt/4TBSSD/nsq4-work` (`batch10.sh` = `ladder.sh` under its own lock owner, lists `r10*.txt`, `mklad10.sh` the final lists,
+outputs `out/R10*`). Every run: `--ctx 1048576`, greedy, `--ignore-eos`; "card env" = `NS_Q4_MTP=1 NS_Q4_MTP_DRAFTS=3`; pp =
+prompt tokens / s, tg = generated tokens / s. On this box's B70 the 1M session keeps 225,320 cells in VRAM without the drafter
+and 166,180 with it (one more QSA cache), so with the card env the 224K prompt already reaches the host tier.
+
+### The decode profile (B70, `NS_Q4_PROFILE=gpu`: eager passes, device stamps, ms a pass)
+
+Main = round 9. t = rows of the pass (1: no MTP; 2 and 4: MTP verify passes); "draft" = one drafter pass (one QSA layer).
+
+| prompt, pass | whole | QSA | indexer scores | indexer top-k | attention |
+|---|---|---|---|---|---|
+| 32K, t=1 | 12.78 | 1.92 | 0.20 | 0.19 | 0.40 |
+| 224K, t=1 (all in VRAM) | 14.81 | 4.04 | 1.74 | 0.70 | 0.42 |
+| 484K, t=1 | 18.12 | 7.31 | **3.61** | **1.33** | 0.99 |
+| 224K, t=2 | 21.11 | 7.11 | 3.01 | 0.71 | 1.60 |
+| 224K, t=4 | 27.73 | 9.73 | 3.53 | 0.71 | 2.89 |
+| 484K, t=2 | 25.88 | 11.75 | **6.11** | 1.34 | 2.51 |
+| 484K, t=4 | 33.91 | 15.57 | **6.95** | 1.36 | **4.66** |
+| 484K, draft | 1.27 | - | 0.36 | 0.14 | 0.11 |
+
+Graphed tg without MTP (256 generated): 224K 68.2, 484K 56.7 (32K ~79). So **past ~100K the indexer is most of the
+slowdown, not PCIe**: each token scores every complete pool of every QSA layer (121K pools at 484K: 31 MB of pooled keys a
+layer) and the one-pool score kernel read a query value from local memory for each of its 512 products a pool and row
+(~80-150 GB/s of keys; a verify pass's rows multiplied it); the top-k ran one work-group a row over the whole row four times.
+The host reads show in the attention: 0.4 ms from VRAM, 1.0 at 484K for one row, 4.7 for a 4-row verify pass.
+
+**Pick churn** (`NS_Q4_PICK_STATS`, 484K, 128 generated): a decode row picks 222 host pools a layer (290 from the VRAM tier;
+with the card env's smaller tier 302 / 210). Of the host picks, 50-53% were picked by the same layer the row before, 8-9% two
+rows before, 7% 3-4, 10% 5-16, 5-6% 17-64, ~1% 65-256, and **15-17% never before** (the first row's included); the last 16 rows'
+picks are ~1,200-1,500 distinct host pools a layer, the last 64 rows' 2,500-3,200. So a cache of a few thousand pools a layer
+serves ~85% of the host picks.
+
+### What changed
+
+| change | file | switch | numerics |
+|---|---|---|---|
+| a few-row pass's scores: the work-group's pools' keys copied into local memory 32 inputs at a time in whole 64 B lines, the query values held in registers (a lane input i0 + lane of each row and head) and taken by a sub-group broadcast of a constant lane; one pool a work-item | silo `idx.cpp` `ns_q4s_idx_score_dec4` (and the steps `dec2`: P pools a work-item, `dec3`: + staged keys) | `NS_Q4_IDX_DEC` (default **4**; 1 = before), `NS_Q4_IDX_DEC_P` | **bit for bit**: each (row, pool, head) sum one work-item's over the inputs in order, the same statement (`NS_Q4_IDX_VERIFY` with eager passes: 0 scores differ, every launch, dec2 / dec3 / dec4) |
+| a few-row pass's top-k over many work-groups: the first digit's histogram by many (global atomics), every work-group finds the digit's bin and lists its share's keys above it ("sure") and in it (candidates); one work-group a row does the last two digits over the candidates, marks the selection in a bitmap of the row's positions and reads it out in order; the histograms in a session buffer kept zero; the old way when the candidates overflow | silo `idx.cpp` `ns_q4s_topk_dec` | `NS_Q4_TOPK_DEC` (default **1**) from `NS_Q4_TOPK_DEC_MIN` (8192) pools | **the same selection** (the K-th key and the ties rule fix the set, the bitmap the order; `NS_Q4_TOPK_VERIFY`: 0 ids differ, 563 + 200 launches at 8K and the host-tier 32K) |
+| a VRAM cache of each main QSA layer's picked host pools for decode / verify passes: a one-work-group kernel looks each committed host pick up in the layer's map (hit: stamped), gives the misses slots in ring order (slots this pass uses skipped) and rewrites the picks (slot = flag + index); a copy kernel brings only the misses over PCIe; the split attention reads a cached pool from its slot. The slots are the stage's (256 MiB = 2,978 pools a layer; prompt passes, the stage's users, leave the cache to be cleared); pools with cells at or after the pass's first position are never cached, so a rolled-back verify row is never in it; positions going back clear it | silo `dcache.cpp` (`ns_q4s_dc_prepare`, `ns_q4s_dc_copy`), `attn.cpp` (`ns_q4s_sattn_split_dc`: `attend_cells<HG, DC>`), engine (`DcState`, `dc_begin`, graphs keyed with `G_DC`) | `NS_Q4_KV_DCACHE` (default **1**) | **bit for bit**: the same halves in the same order |
+| the prompt pass's blocked scores with the query values in registers (sub-group broadcasts) instead of local memory | silo `idx.cpp` `ns_q4s_idx_score_tiled2` | `NS_Q4_IDX_TILED2` (default **1**) | **bit for bit** (`NS_Q4_IDX_VERIFY`: 0 differ, 200 launches) |
+| pick reuse statistics | engine | `NS_Q4_PICK_STATS` | none (read-backs, no graphs) |
+
+### The score kernels (B70, 484K, card env, eager; ms a pass)
+
+| kernel | t=2 | t=3 | t=4 | draft (one layer) |
+|---|---|---|---|---|
+| round 9 (one pool a work-item) | 6.11 | 6.88 | 6.95 | 0.360 |
+| dec2, P 4 / 4 / 2 | 2.05 | 2.11 | 1.37 | 0.165 |
+| dec2, P 1 | 0.96 | 1.11 | 1.27 | 0.066 |
+| dec3 (staged keys), P 1 | 0.93 | 1.13 | 1.40 | 0.069 |
+| **dec4 (staged keys + query registers), P 1** | **0.72** | **0.78** | **0.84** | **0.064** |
+
+(One row without MTP: round 9 3.61 ms, dec2 P 4 1.47, dec3 P 4 0.93; dec4 P 1 is ~0.064 a layer.) A pool a work-item wins
+everywhere: more work-items to hide the key reads; dec2 P 4 at 4 rows (64 sums a lane) spilled and ran 9.3 ms at 224K.
+
+### The decode profile after (this round's final, `nsq4-dist-r10i`; the same runs as the first table)
+
+| prompt, pass | whole | QSA | indexer scores | indexer top-k | attention |
+|---|---|---|---|---|---|
+| 224K, t=1 | 14.81 -> **13.53** | 4.04 -> 2.26 | 1.74 -> 0.34 | 0.70 -> 0.38 | 0.42 -> 0.41 |
+| 484K, t=1 | 18.12 -> **13.77** | 7.31 -> 3.10 | 3.61 -> 0.65 | 1.33 -> 0.39 | 0.99 -> 0.72 |
+| 484K, t=2 | 25.88 -> **17.67** | 11.75 -> 4.06 | 6.11 -> 0.72 | 1.34 -> 0.40 | 2.51 -> 1.18 |
+| 484K, t=3 | 29.57 -> **19.82** | 13.92 -> 4.67 | 6.88 -> 0.78 | 1.37 -> 0.41 | 3.53 -> 1.41 |
+| 484K, t=4 | 33.91 -> **23.47** | 15.57 -> 5.73 | 6.95 -> 0.84 | 1.36 -> 0.43 | 4.66 -> 1.92 |
+| 484K, draft | 1.27 -> 0.90 | - | 0.36 -> 0.065 | 0.14 -> 0.040 | 0.11 -> 0.11 |
+
+(The attention here includes the cache's two kernels; a 4-row verify pass at 8K was 20.5 ms in round 8, so a verify pass after
+484K now costs ~15% more than after 8K, against ~65% before.) The prompt side of the same runs, the whole prompt's seconds by
+part: 224K indexer scores 8.16 -> 3.95 s; 484K 28.1 -> 15.3 s, with its top-k 10.7 s, attention 31.3 s and stage 14.4 s.
+
+### Final: round 9 against this round (B70, GPU 0, the card's 1M session, card env)
+
+The full ladder (`r10lad.txt`): each prompt twice, base (`nsq4-dist-r9d`) and new (`nsq4-dist-r10i`) interleaved, base first
+in each pair; generated: chat 200, code 300, 8K / 32K 256, 128K / 224K / 484K 512 (so the long rows' tg is over 512 tokens:
+round 9's 128-token figures were lower, e.g. 484K 77). pp / tg of each run, drafts accepted / made of one run:
+
+| prompt | base pp | new pp | base tg | new tg | drafts |
+|---|---|---|---|---|---|
+| chat (118) | 683.0 / 635.3 | 684.7 / 641.8 | 123.27 / 121.99 | 124.10 / 123.40 | 109/146 both |
+| code (119) | 626.3 / 671.6 | 716.9 / 682.4 | 154.75 / 157.41 | 159.48 / 159.23 | 207/230 both |
+| 8K (9,920) | 2826.2 / 2810.4 | 2837.6 / 2849.5 | 134.27 / 133.77 | 135.97 / 135.71 | 158/194 both |
+| 32K (41,646) | 2334.3 / 2430.6 | 2413.3 / 2584.3 | 130.16 / 130.40 | 132.26 / 131.55 | 157/193 both |
+| 128K (107,935) | 2164.6 / 2266.0 | 2263.1 / 2447.8 | 121.32 / 121.76 | **131.88 / 132.20** | 316/378 both |
+| 224K (224,270) | 2032.7 / 2105.1 | **2162.0 / 2266.6** | 101.73 / 101.83 | **125.56 / 127.04** | 315/372 both |
+| 484K (483,542) | 1668.1 / 1682.4 (290 / 287 s) | **1825.4 / 1833.1** (265 / 264 s) | 86.96 / 87.09 | **126.71 / 126.87** | 330/376 both |
+
+Reversed pairs (`r10rev.txt`, new first): 128K new pp 2434.8 tg 132.29 / base 2496.0, 121.78; 224K new 2160.4, 125.89 /
+base 2262.5, 101.86; 484K new 1707.8 (283 s), 126.78 / base 1829.9 (264 s), 87.78. **pp: the order effect again dominates**
+(the second run of a pair is 5-9% faster whichever build it is). Compared at the same place in a pair - first runs: 224K
+base 2033 / 2105 against new 2160 (+3-6%), 484K base 1668 / 1682 against new 1708 (+2%); second runs: 224K new 2162 / 2267
+against base 2262, 484K new 1825 / 1833 against base 1830 (+0%) - **pp is unchanged to +4% at 224K-484K** (the prompt's
+indexer scores, `NS_Q4_IDX_TILED2`, are ~4 s of a 95 s 224K prompt fewer by the profile; the rest of the pass hides it in this
+noise) and unchanged below. **tg (no order effect): chat / code / 8K / 32K +0.5-2% (run-to-run noise), 128K +9%, 224K +24%,
+484K +46%** - tg after 484K is now within 4% of tg after 128K (round 9: 87 against 121).
+
+Without MTP (`r10nomtp.txt`, one run each, base first - pp with the order effect): 32K tg 79.36 -> 79.92 (pp 2765 -> 2786),
+224K **67.73 -> 79.69** (pp 2268 -> 2399), 484K **56.95 -> 74.82** (pp 1859 -> 2014). Without MTP tg is now flat from 32K to
+224K and 6% lower at 484K (round 9: -15% and -28%).
+
+B65 (GPU 1), the same session and env (`r10b65.txt`, base first in each pair, after the B70's runs):
+
+| prompt | base pp | new pp | base tg | new tg | drafts |
+|---|---|---|---|---|---|
+| chat | 437.3 / 405.9 | 456.8 / 417.2 | 83.26 / 83.29 | 84.83 / 84.43 | 99/159 both |
+| 32K | 1590.7 / 1572.2 | 1607.8 / 1593.5 | 94.14 / 94.28 | **97.13 / 97.39** | 160/195 both |
+| 224K | 1264.9 / 1261.1 (177 / 178 s) | 1328.0 / 1341.9 (169 / 167 s) | 76.02 / 75.90 | **94.16 / 94.39** | 318/380 both |
+
+(B65: tg +2% chat, +3% 32K, +24% 224K; its pp +1-6% inside the order effect. Not run at 484K.)
+
+### Exactness
+
+Greedy ids (md5 of `--gen-out`), base (`nsq4-dist-r9d`) against this round, every run above: **all equal** - B70 chat
+62386824, code 9c5a27a0, 8K f637d47f, 32K da63521d, 128K a2ae671d, 224K 66f11bac, 484K 5cfd34b1 (both ladder rounds and the
+reversed pairs: 256 / 512 generated, so not round 9's 128-token md5s); without MTP 32K / 224K / 484K the same md5s as with it;
+B65 chat b94ea40d, 32K cffc9d42, 224K c23d1c38. The host tier forced at 32K (`NS_Q4_KV_DEV_CELLS=4096`, 128 generated, the
+cache serving nearly every pick): round 9 with MTP, this round with MTP, without MTP and with `NS_Q4_KV_DCACHE=0` - all
+7331c2cd (round 9's 32K md5), on the final build and on the step `-r10d`; tg there 106.8 (round 9) / 108.0 (cache off) /
+**123.1** (cache on), the cache's own gain (+14%) where nearly every pick is a host cell. Kernel checks with eager passes: `NS_Q4_IDX_VERIFY` (dec2, dec3, dec4 against the one-pool
+kernel at every decode / verify launch, tiled2 against the engine's kernel at every prompt launch: 0 scores differ) and
+`NS_Q4_TOPK_VERIFY` (the many-work-group top-k against the shared kernel, 8K and the forced host tier at 32K: 0 ids differ).
+
+### Not done, not kept
+
+- **Stretch: the stage copy overlapped with the previous layer** (round 9's `ns_q4s_kv_stage`): not built. It needs a second
+  queue and events through the engine's single in-order queue. The 484K prompt's profile above puts the stage at 14.4 s of
+  ~264 s (5%) - the bound on what overlapping could save.
+- The steps `dec2` / `dec3` stay as options (`NS_Q4_IDX_DEC=2/3`); dec4 is faster at every row count measured.
+- The prompt's top-k (one work-group a row, 10.7 s of the 484K prompt) was not touched; the many-work-group decode top-k is
+  for passes of up to 8 rows.
+- Not measured: the B65 at 484K and reversed on the B65; DFlash verify passes with the cache (they take the same few-row path
+  and the same rules, but were not run); a session reused with a shorter prompt (positions going back clear the cache: by
+  construction, no test of it beyond the code path).
+
+### What is left after round 10
+
+- A decode row's attention past the tier is 0.72 ms against 0.41 in VRAM (the cache's two launches and the 15% new pools a
+  token); a 4-row verify pass's attention 1.9 ms against 1.06 at 8K, which also grows in VRAM alone (224K, all cells on the
+  card: 2.9 ms in round 9) - the scattered picks, not PCIe.
+- The prompt past ~200K: attention, the stage and the top-k (above) are now its long-context parts.
