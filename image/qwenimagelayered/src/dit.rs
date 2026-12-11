@@ -66,15 +66,36 @@ fn silu(v: &mut [f32]) {
     v.iter_mut().for_each(|x| *x /= 1.0 + (-*x).exp());
 }
 
-/// Q8_0 blocks (f16 scale, 32 int8) as bf16 words
-fn q8_to_bf16(b: &[u8]) -> Vec<u8> {
-    let mut o = Vec::with_capacity(b.len() / 34 * 64);
-    for blk in b.chunks_exact(34) {
-        let s = nextsycl_gguf::safetensors::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-        let v: Vec<f32> = blk[2..].iter().map(|&q| q as i8 as f32 * s).collect();
-        o.extend(to_bf16(&v));
+/// Q8_0 / Q4_K / Q5_K / Q6_K blocks as float32 (the types the file mixes; matrices kept quantized never come here)
+fn dequant_any(ty: GType, b: &[u8]) -> Vec<f32> {
+    use nextsycl_gguf::quant;
+    let mut out = Vec::new();
+    match ty {
+        GType::Q8_0 => {
+            for blk in b.chunks_exact(34) {
+                let s = nextsycl_gguf::safetensors::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                out.extend(blk[2..].iter().map(|&q| q as i8 as f32 * s));
+            }
+        }
+        GType::Q4K | GType::Q5K | GType::Q6K => {
+            let size = match ty {
+                GType::Q4K => 144,
+                GType::Q5K => 176,
+                _ => 210,
+            };
+            let mut y = [0f32; 256];
+            for blk in b.chunks_exact(size) {
+                match ty {
+                    GType::Q4K => quant::deq4k(blk, &mut y),
+                    GType::Q5K => quant::deq5k(blk, &mut y),
+                    _ => quant::dequant_block(quant::From::Q6K, blk, &mut y),
+                }
+                out.extend_from_slice(&y);
+            }
+        }
+        _ => {}
     }
-    o
+    out
 }
 
 /// QIL_DUMP_BLOCK=N: keep block N's two streams (text, image) of every call in DUMP (the parity check reads them)
@@ -322,14 +343,16 @@ impl Dit {
                 k = t.shape[1] as usize;
                 parts.push((f.read(t).map_err(ge)?, t.ty, t.shape[0] as usize));
             }
-            let all_q8 = parts.iter().all(|p| p.1 == GType::Q8_0) && scales.iter().all(|s| *s == 1.0);
+            let quant_code = |t: GType| matches!(t, GType::Q8_0 | GType::Q4K | GType::Q5K | GType::Q6K).then(|| t.code());
+            let keep = quant_code(parts[0].1).filter(|_| parts.iter().all(|p| p.1 == parts[0].1) && scales.iter().all(|s| *s == 1.0));
+            let all_q8 = keep.is_some();
             let mut raw = Vec::new();
             let mut n = 0usize;
             for (((b, ty, rows), (name, p)), sc) in parts.into_iter().zip(names.iter().zip(perm)).zip(scales) {
                 let b = match ty {
                     GType::BF16 => b,
-                    GType::Q8_0 if all_q8 => b,
-                    GType::Q8_0 => q8_to_bf16(&b),
+                    _ if all_q8 => b,
+                    GType::Q8_0 | GType::Q4K | GType::Q5K | GType::Q6K => to_bf16(&dequant_any(ty, &b)),
                     other => return Err(Error(format!("{name}: {} weights are not read yet", other.name()))),
                 };
                 // a power-of-two scale is exact in bf16 (the attention's v is kept small enough for half: see `V_SCALE`)
@@ -346,7 +369,7 @@ impl Dit {
                 }
             }
             bytes.set(bytes.get() + raw.len() as u64);
-            Ok(Mat { w: upload(&gpu, &raw)?, q: if all_q8 { Some(8) } else { None }, n, k })
+            Ok(Mat { w: upload(&gpu, &raw)?, q: keep, n, k })
         };
         let mat = |names: &[&str], perm: &[bool]| -> Result<Mat> { mat_s(names, perm, &vec![1.0; names.len()]) };
         let vec_s = |names: &[&str], perm: &[bool], scales: &[f32]| -> Result<DevBuf> {

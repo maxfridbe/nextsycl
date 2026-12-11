@@ -13,7 +13,7 @@ fn main() {
     let gpu_i: usize = a.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
     let stages: Vec<String> = a.iter().skip(3).cloned().collect();
     let mut files = std::collections::BTreeMap::new();
-    files.insert("transformer".to_string(), m.join("diffusion_models/qwen-image-layered-Q8_0.gguf"));
+    files.insert("transformer".to_string(), std::env::var("QIL_GGUF").map(PathBuf::from).unwrap_or_else(|_| m.join("diffusion_models/qwen-image-layered-Q8_0.gguf")));
     files.insert("text-encoder".to_string(), m.join("text_encoder/model-00001-of-00004.safetensors"));
     files.insert("vae".to_string(), m.join("vae/diffusion_pytorch_model.safetensors"));
     files.insert("tokenizer".to_string(), m.join("processor/tokenizer.json"));

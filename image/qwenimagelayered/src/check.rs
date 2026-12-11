@@ -104,6 +104,11 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
         if std::env::var("QIL_PROF").is_ok() {
             log(format!("op groups (waits around each, so the total is a little over the wall time):\n{}", crate::dit::prof_report()));
         }
+        {
+            let (total, free) = e.nsd.gpu.memory()?;
+            let hwm = std::fs::read_to_string("/proc/self/status").ok().and_then(|t| t.lines().find(|l| l.starts_with("VmHWM")).map(|l| l.to_string())).unwrap_or_default();
+            log(format!("memory after the run: card used {:.1} of {:.1} GiB; host {hwm}", (total - free.unwrap_or(total)) as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64));
+        }
         log(format!("bench {size} px, {layers} layers, {} tokens/pass: {steps} steps in {:.1} s", (layers + 2) * per, t.elapsed().as_secs_f64()));
     }
     if want("dit") && !stages.iter().any(|x| x == "bench") {

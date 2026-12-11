@@ -1227,6 +1227,10 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_Q4_REF_MEM` | 20g | reference/qwen4/q4-dump.sh: the reference container's memory cap | reference/qwen4/q4-dump.sh |
 | `NS_Q4_REF_THREADS` | 16 | reference/qwen4/q4-dump.sh: the reference's CPU threads | reference/qwen4/q4-dump.sh |
 | `NS_QIL_LOG` | off | 1: each denoising step's time on stderr | image qwen-image-layered |
+| `QIL_PROF` | off | qilcheck bench: waits around every op group of the blocks and prints each group's seconds and share (the total is a little over the wall time) | image qwen-image-layered (qilcheck) |
+| `QIL_NAN` | off | 1: after every block, report a non-finite value in a stream (blocks 0, 10, 20 .. always) | image qwen-image-layered |
+| `QIL_NAN_FROM` | off | N: from block N on, report each op's non-finite count and largest value (the first op that overflows) | image qwen-image-layered |
+| `QIL_GGUF` | the Q8_0 file under MODEL_DIR | qilcheck: another transformer GGUF (the Q4_K_M card's) | image qwen-image-layered (qilcheck) |
 | `QIL_BENCH` | 640:4:2 | qilcheck bench: SIZE:LAYERS:STEPS of random tokens through the denoiser (s/step) | image qwen-image-layered (qilcheck) |
 | `QIL_DUMP_BLOCK` | off | qilcheck dit: keep block N's streams of the first pass for the block-0 comparison | image qwen-image-layered (qilcheck) |
 | `QIL_DUMP_DIR` | none | qilcheck dit: also write the kept block's streams there as raw float32 | image qwen-image-layered (qilcheck) |
