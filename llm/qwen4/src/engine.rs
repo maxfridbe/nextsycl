@@ -348,6 +348,10 @@ struct Stage {
     nmap: usize,
 }
 
+/// pools from which a few-row pass's top-k runs over many work-groups (NS_Q4_TOPK_DEC_MIN): below ~32K positions the one
+/// work-group kernel is as fast (B70 chat / 8K tg within 1%) and launches less
+const TOPK_DEC_MIN: usize = 8192;
+
 /// A two-tier session's VRAM cache of the host pools its few-row passes picked (NS_Q4_KV_DCACHE): each main QSA layer a share
 /// of the stage's slots (the stage serves prompt passes only, so a prompt pass leaves the cache dirty)
 struct DcState {
@@ -789,12 +793,17 @@ pub struct Qwen4<'g> {
     silo_route: bool,
     /// the prompt passes' QSA attention on XMX (the silo's; NS_Q4_XATTN=0: the vector kernel)
     xattn: bool,
-    /// a few-row pass's indexer scores (NS_Q4_IDX_DEC): 2 the silo's kernel of several pools a work-item (the default), 1 the
-    /// one-pool kernel; and the pools a work-item (NS_Q4_IDX_DEC_P, 0: by the rows)
+    /// a few-row pass's indexer scores (NS_Q4_IDX_DEC): 4 the silo's kernel with the keys staged in whole lines and the query
+    /// values in registers (the default), 3 the keys staged, 2 several pools a work-item, 1 the one-pool kernel; and the pools a
+    /// work-item (NS_Q4_IDX_DEC_P, 0: the kernel's default)
     idx_dec: usize,
     idx_dec_p: usize,
-    /// a few-row pass's top-k over many work-groups (NS_Q4_TOPK_DEC, default 1; 0: one work-group a row)
+    /// a prompt pass's blocked indexer scores with the query values in registers (NS_Q4_IDX_TILED2; the same scores)
+    idx_tiled2: bool,
+    /// a few-row pass's top-k over many work-groups (NS_Q4_TOPK_DEC, default 1; 0: one work-group a row) from this many pools
+    /// on (NS_Q4_TOPK_DEC_MIN; below, one work-group a row - the same selection)
     topk_dec: bool,
+    topk_dec_min: usize,
     /// a two-tier session's few-row passes keep their picked host pools in VRAM (NS_Q4_KV_DCACHE; needs the stage)
     dcache: bool,
     /// the silo's top-k of the indexer's scores (ns_topk's selection; NS_Q4_TOPK=0: the shared kernel)
@@ -1245,9 +1254,11 @@ impl<'g> Qwen4<'g> {
             fuse,
             xattn_rb: env_str("NS_Q4_XATTN_RB").is_none_or(|v| v != "0"),
             silo_topk: env_str("NS_Q4_TOPK").is_none_or(|v| v != "0"),
-            idx_dec: env_f64("NS_Q4_IDX_DEC").map_or(2, |v| v as usize),
+            idx_dec: env_f64("NS_Q4_IDX_DEC").map_or(4, |v| v as usize),
             idx_dec_p: env_f64("NS_Q4_IDX_DEC_P").map_or(0, |v| v as usize),
+            idx_tiled2: env_str("NS_Q4_IDX_TILED2").is_none_or(|v| v != "0"),
             topk_dec: env_str("NS_Q4_TOPK_DEC").is_none_or(|v| v != "0"),
+            topk_dec_min: env_f64("NS_Q4_TOPK_DEC_MIN").map_or(TOPK_DEC_MIN, |v| v as usize),
             dcache: env_str("NS_Q4_KV_DCACHE").is_none_or(|v| v != "0"),
             xattn,
             graphs,
@@ -2218,6 +2229,7 @@ impl<'g> Qwen4<'g> {
                 let dec = self.k.silo.as_ref().and_then(|x| x.idx_dec).filter(|_| self.idx_tiled && gr <= 8 && ih == 4 && id == 128);
                 unsafe {
                     let dec2 = match self.idx_dec {
+                        4 => self.k.silo.as_ref().and_then(|x| x.idx_dec4),
                         3 => self.k.silo.as_ref().and_then(|x| x.idx_dec3),
                         2 => self.k.silo.as_ref().and_then(|x| x.idx_dec2),
                         _ => None,
@@ -2241,6 +2253,7 @@ impl<'g> Qwen4<'g> {
                     } else if let (Some(gp), Some(gd)) = (gp, gd) {
                         ffi::check((gd.idx_score_pos)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, gp.pos, ih as i64, id as i64, scale), "idx_score_pos")?;
                     } else if let Some((_, tiled)) = self.k.silo.as_ref().and_then(|x| x.idx_score).filter(|x| self.idx_tiled && gr > 8 && (x.0)(ih as i64, id as i64) != 0) {
+                        let tiled = self.k.silo.as_ref().and_then(|x| x.idx_score2).filter(|_| self.idx_tiled2).unwrap_or(tiled);
                         ffi::check(tiled(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, ih as i64, id as i64, scale), "idx_score_tiled")?;
                     } else {
                         ffi::check((self.k.idx_score)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, ih as i64, id as i64, scale), "idx_score")?;
@@ -2257,7 +2270,7 @@ impl<'g> Qwen4<'g> {
                 self.lap(13, &mut t1)?;
                 // SAFETY: as above.
                 unsafe {
-                    match self.k.silo.as_ref().and_then(|x| x.topk_dec).filter(|_| self.silo_topk && self.topk_dec && gr <= 8) {
+                    match self.k.silo.as_ref().and_then(|x| x.topk_dec).filter(|_| self.silo_topk && self.topk_dec && gr <= 8 && pools >= self.topk_dec_min) {
                         Some((tsz, tk)) => match tks.filter(|b| tsz(gr as i64, top as i64, pools as i64) <= b.len) {
                             // (the session's buffer: kept zero between calls)
                             Some(b) => ffi::check(tk(raw, score.fp(), sel.ptr().cast::<i32>(), gr as i64, pools as i64, pools as i64, top as i64, b.ptr(), 1), "topk_dec")?,
@@ -2309,11 +2322,11 @@ impl<'g> Qwen4<'g> {
                                     }
                                 }
                             }
-                            for i in 0..dist.len() {
-                                ps.dist[i] += dist[i];
+                            for (x, y) in ps.dist.iter_mut().zip(dist) {
+                                *x += y;
                             }
-                            for i in 0..win.len() {
-                                ps.win[i] += win[i];
+                            for (x, y) in ps.win.iter_mut().zip(win) {
+                                *x += y;
                             }
                             ps.vram += vram;
                             ps.rows += 1;

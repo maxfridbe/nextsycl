@@ -54,6 +54,9 @@ pub struct SiloFns {
     /// the same, the keys staged in local memory in whole lines (ns_q4s_idx_score_dec3)
     #[allow(clippy::type_complexity)]
     pub idx_dec3: Option<unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, *const i64, i64, i64, f32, i64) -> c_int>,
+    /// dec3 with the query values in registers (ns_q4s_idx_score_dec4)
+    #[allow(clippy::type_complexity)]
+    pub idx_dec4: Option<unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, *const i64, i64, i64, f32, i64) -> c_int>,
     /// the indexer's top-k (idx.cpp; ns_topk's arguments and selection)
     pub topk: Option<unsafe extern "C" fn(Gpu, *const f32, *mut i32, i64, i64, i64, i64) -> c_int>,
     /// the top-k of a few rows over many work-groups (idx.cpp ns_q4s_topk_dec: its scratch bytes, the kernel; the same selection)
@@ -66,6 +69,9 @@ pub struct SiloFns {
     /// the prompt pass's indexer scores, blocked (idx.cpp; ns_q4_idx_score's arguments and numbers): supported (heads, dim), the call
     #[allow(clippy::type_complexity)]
     pub idx_score: Option<(unsafe extern "C" fn(i64, i64) -> c_int, unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int)>,
+    /// the blocked scores with the query values in registers (idx.cpp ns_q4s_idx_score_tiled2; the same arguments and scores)
+    #[allow(clippy::type_complexity)]
+    pub idx_score2: Option<unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int>,
     /// the prompt pass's QSA attention on XMX (xattn.cpp): supported, the call (sattn_tiered's arguments)
     #[allow(clippy::type_complexity)]
     pub xattn: Option<(
@@ -319,6 +325,10 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                             let p = s.symbol("ns_q4s_idx_score_dec3");
                             (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
                         },
+                        idx_dec4: {
+                            let p = s.symbol("ns_q4s_idx_score_dec4");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
                         topk: {
                             let p = s.symbol("ns_q4s_topk");
                             (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
@@ -376,6 +386,10 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                         idx_score: {
                             let (a, b) = (s.symbol("ns_q4s_idx_score_tiled_supported"), s.symbol("ns_q4s_idx_score_tiled"));
                             (!a.is_null() && !b.is_null()).then(|| (std::mem::transmute::<*mut c_void, _>(a), std::mem::transmute::<*mut c_void, _>(b)))
+                        },
+                        idx_score2: {
+                            let p = s.symbol("ns_q4s_idx_score_tiled2");
+                            (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
                         },
                         route: {
                             let p = s.symbol("ns_q4s_route");

@@ -104,6 +104,83 @@ int ns_q4s_idx_score_tiled(ns_gpu* g, const float* qi, const void* pooled, float
     NS_CATCH
 }
 
+// The blocked scores with the query values in registers: ns_q4s_idx_score_tiled reads 16 query values from local memory for
+// every 64 products (a work-item's 4 rows x 4 heads, then 4 pools each), and the local memory, not the arithmetic, set its
+// rate. Here a lane holds inputs i0 + lane and i0 + 16 + lane of its sub-group's 4 rows x 4 heads, read from global memory
+// (whole lines), and the products take them by a sub-group broadcast of a constant lane (a register region). The keys are
+// staged as before. Each (row, pool, head) sum is one work-item's over the inputs in order, the same statement: bit for bit.
+int ns_q4s_idx_score_tiled2(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, int64_t Hh, int64_t Dd,
+                            float scale) {
+    NS_TRY
+    using namespace q4s_i;
+    if (T <= 0 || n <= 0) return 0;
+    if (!ns_q4s_idx_score_tiled_supported(Hh, Dd)) return ns_fail("ns_q4s_idx_score_tiled2: 4 heads of 128");
+    const half* pk = static_cast<const half*>(pooled);
+    const int64_t nrt = (T + TR - 1) / TR, njt = (n + TJ - 1) / TJ;
+    g->q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> ks(sycl::range<1>(DC * KLD), h);      // [input][pool]
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) nrt, (size_t) njt * SG * NSG), sycl::range<2>(1, SG * NSG)),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sgp = it.get_sub_group();
+            const int64_t rt = it.get_group(0), jt = it.get_group(1);
+            const int lid = it.get_local_id(1), lane = lid % SG, sg = lid / SG;
+            const int64_t r0 = rt * TR, j0 = jt * TJ;
+            const int64_t rl = sycl::min<int64_t>(T, r0 + TR) - 1;
+            const int64_t nv_last = (p0 + rl + 1) / 4;
+            const bool live = j0 < nv_last;
+            float acc[RR][JJ][H];
+            for (int a = 0; a < RR; ++a)
+                for (int b = 0; b < JJ; ++b)
+                    for (int c = 0; c < H; ++c) acc[a][b][c] = 0.0f;
+            if (live) {
+                for (int i0 = 0; i0 < D; i0 += DC) {
+                    float qr[RR][H][DC / SG];
+                    for (int a = 0; a < RR; ++a) {
+                        const int64_t t = r0 + sg * RR + a;
+                        for (int c = 0; c < H; ++c)
+                            for (int u = 0; u < DC / SG; ++u) qr[a][c][u] = t < T ? qi[(t * H + c) * D + i0 + u * SG + lane] : 0.0f;
+                    }
+                    for (int e = lid; e < DC * TJ; e += SG * NSG) {
+                        const int j = e / DC, i = e % DC;
+                        const int64_t jj = j0 + j;
+                        ks[i * KLD + j] = jj < n ? (float) pk[jj * D + i0 + i] : 0.0f;
+                    }
+                    sycl::group_barrier(it.get_group());
+#pragma unroll
+                    for (int i = 0; i < DC; ++i) {
+                        float kv[JJ];
+                        for (int b = 0; b < JJ; ++b) kv[b] = ks[i * KLD + b * SG + lane];
+                        for (int a = 0; a < RR; ++a)
+                            for (int c = 0; c < H; ++c) {
+                                const float q = sycl::group_broadcast(sgp, qr[a][c][i / SG], i % SG);
+                                for (int b = 0; b < JJ; ++b) acc[a][b][c] += q * kv[b];
+                            }
+                    }
+                    sycl::group_barrier(it.get_group());
+                }
+            }
+            for (int a = 0; a < RR; ++a) {
+                const int64_t t = r0 + sg * RR + a;
+                if (t >= T) continue;
+                const int64_t nv = (p0 + t + 1) / 4;
+                for (int b = 0; b < JJ; ++b) {
+                    const int64_t j = j0 + b * SG + lane;
+                    if (j >= n) continue;
+                    float s = NEG_INF;
+                    if (j < nv) {
+                        s = 0.0f;
+                        for (int c = 0; c < H; ++c) s += acc[a][b][c] > 0.0f ? acc[a][b][c] : 0.0f;
+                        s *= scale;
+                    }
+                    score[t * ld + j] = s;
+                }
+            }
+        });
+    });
+    return 0;
+    NS_CATCH
+}
+
 // The scores of a few rows (decode, verify: T <= 8): a work-item a pool for every row, the rows' queries in local memory
 // (the engine's kernel read them from global memory for every product), the key read once for all rows; the first
 // position p0, or (pp not null: a recorded pass) pp[0]. Each (row, pool, head) sum over the inputs in order, the
@@ -356,6 +433,116 @@ int ns_q4s_idx_score_dec3(ns_gpu* g, const float* qi, const void* pooled, float*
         case 6: score_dec3_p<6>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
         case 7: score_dec3_p<7>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
         default: score_dec3_p<8>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
+    }
+    return 0;
+    NS_CATCH
+}
+
+// dec3 with the query values in registers: a lane holds input i0 + lane of each (row, head) and the products take it by a
+// sub-group broadcast of a constant lane (a register region, no local-memory read). The sums as dec2's: bit for bit.
+}  // extern "C"
+
+namespace q4s_i {
+template <int TT, int P>
+void score_dec4(sycl::queue& q, const float* qi, const half* pk, float* score, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, float scale) {
+    constexpr int WG = 128, SGZ = 16, DC = 32, KW = DC / 2 + 1;
+    constexpr int NP = WG * P;
+    const int64_t groups = (n + NP - 1) / NP;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> ks(sycl::range<1>(NP * KW), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SGZ)]] {
+            auto sgp = it.get_sub_group();
+            const int lid = (int) it.get_local_id(0);
+            const int sg = lid / SGZ, lane = lid % SGZ;
+            const int64_t g0 = it.get_group(0) * (int64_t) NP;
+            const int64_t base = pp ? pp[0] : p0;
+            const sycl::uint4* pk4 = reinterpret_cast<const sycl::uint4*>(pk);
+            float acc[P][TT][H];
+            for (int b = 0; b < P; ++b)
+                for (int t = 0; t < TT; ++t)
+                    for (int c = 0; c < H; ++c) acc[b][t][c] = 0.0f;
+            for (int i0 = 0; i0 < D; i0 += DC) {
+                float qr[TT][H][DC / SGZ];
+                for (int t = 0; t < TT; ++t)
+                    for (int c = 0; c < H; ++c)
+                        for (int u = 0; u < DC / SGZ; ++u) qr[t][c][u] = qi[(t * H + c) * D + i0 + u * SGZ + lane];
+                sycl::group_barrier(it.get_group());
+                for (int u = lid; u < NP * 4; u += WG) {
+                    const int pl = u / 4, q4 = u % 4;
+                    const int64_t j = g0 + pl;
+                    const sycl::uint4 v = j < n ? pk4[j * (D / 8) + i0 / 8 + q4] : sycl::uint4(0, 0, 0, 0);
+                    uint32_t* dst = &ks[pl * KW + q4 * 4];
+                    dst[0] = v.x();
+                    dst[1] = v.y();
+                    dst[2] = v.z();
+                    dst[3] = v.w();
+                }
+                sycl::group_barrier(it.get_group());
+#pragma unroll
+                for (int e = 0; e < DC; e += 2) {
+                    float kf[P][2];
+                    for (int b = 0; b < P; ++b) {
+                        const uint32_t w = ks[(sg * SGZ * P + b * SGZ + lane) * KW + e / 2];
+                        const sycl::vec<half, 2> hv = sycl::bit_cast<sycl::vec<half, 2>>(w);
+                        kf[b][0] = (float) hv[0];
+                        kf[b][1] = (float) hv[1];
+                    }
+#pragma unroll
+                    for (int e2 = 0; e2 < 2; ++e2)
+                        for (int t = 0; t < TT; ++t)
+                            for (int c = 0; c < H; ++c) {
+                                const float qv = sycl::group_broadcast(sgp, qr[t][c][(e + e2) / SGZ], (e + e2) % SGZ);
+                                for (int b = 0; b < P; ++b) acc[b][t][c] += qv * kf[b][e2];
+                            }
+                }
+            }
+            for (int b = 0; b < P; ++b) {
+                const int64_t j = g0 + sg * SGZ * P + b * SGZ + lane;
+                if (j >= n) continue;
+                for (int t = 0; t < TT; ++t) {
+                    const int64_t nv = (base + t + 1) / 4;
+                    float s = NEG_INF;
+                    if (j < nv) {
+                        s = 0.0f;
+                        for (int c = 0; c < H; ++c) s += acc[b][t][c] > 0.0f ? acc[b][t][c] : 0.0f;
+                        s *= scale;
+                    }
+                    score[t * ld + j] = s;
+                }
+            }
+        });
+    });
+}
+
+template <int TT>
+void score_dec4_p(sycl::queue& q, int64_t P, const float* qi, const half* pk, float* score, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, float scale) {
+    // (B70 484K: P 1 the fastest at every row count - 1 row 0.064 ms a layer, 2 rows 0.072, 4 rows 0.084)
+    if (P <= 0) P = 1;
+    if (P >= 4 && TT <= 2) score_dec4<TT, 4>(q, qi, pk, score, n, ld, p0, pp, scale);
+    else if (P >= 2 && TT <= 4) score_dec4<TT, 2>(q, qi, pk, score, n, ld, p0, pp, scale);
+    else score_dec4<TT, 1>(q, qi, pk, score, n, ld, p0, pp, scale);
+}
+}  // namespace q4s_i
+
+extern "C" {
+
+int ns_q4s_idx_score_dec4(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, int64_t Hh,
+                          int64_t Dd, float scale, int64_t P) {
+    NS_TRY
+    using namespace q4s_i;
+    if (T <= 0 || n <= 0) return 0;
+    if (T > 8 || !ns_q4s_idx_score_tiled_supported(Hh, Dd)) return ns_fail("ns_q4s_idx_score_dec4: at most 8 rows, 4 heads of 128");
+    const half* pk = static_cast<const half*>(pooled);
+    sycl::queue& q = g->q;
+    switch (T) {
+        case 1: score_dec4_p<1>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
+        case 2: score_dec4_p<2>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
+        case 3: score_dec4_p<3>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
+        case 4: score_dec4_p<4>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
+        case 5: score_dec4_p<5>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
+        case 6: score_dec4_p<6>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
+        case 7: score_dec4_p<7>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
+        default: score_dec4_p<8>(q, P, qi, pk, score, n, ld, p0, pp, scale); break;
     }
     return 0;
     NS_CATCH

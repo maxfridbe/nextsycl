@@ -134,6 +134,9 @@ int ns_q4s_argmax(ns_gpu* g, const float* x, int64_t n, int32_t* out);
 int ns_q4s_idx_score_tiled_supported(int64_t H, int64_t D);
 int ns_q4s_idx_score_tiled(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, int64_t H, int64_t D,
                            float scale);
+/* the same blocked scores, the query values in registers (sub-group broadcasts) instead of local memory: bit for bit */
+int ns_q4s_idx_score_tiled2(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, int64_t H, int64_t D,
+                            float scale);
 /* the same for a few rows (T <= 8: decode, verify), a work-item a pool for every row, the queries in local memory; the first
  * position p0, or pp[0] when pp is not null (a recorded pass) */
 int ns_q4s_idx_score_dec(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, int64_t H,
@@ -144,6 +147,9 @@ int ns_q4s_idx_score_dec2(ns_gpu* g, const float* qi, const void* pooled, float*
                           int64_t D, float scale, int64_t P);
 /* the same again, the work-group's pools' inputs copied to local memory 32 at a time in whole lines first (coalesced) */
 int ns_q4s_idx_score_dec3(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, int64_t H,
+                          int64_t D, float scale, int64_t P);
+/* dec3 with the query values in registers, taken by sub-group broadcasts */
+int ns_q4s_idx_score_dec4(ns_gpu* g, const float* qi, const void* pooled, float* score, int64_t T, int64_t n, int64_t ld, int64_t p0, const int64_t* pp, int64_t H,
                           int64_t D, float scale, int64_t P);
 
 /* ---- fused decode kernels (fuse.cpp): each the plain launches' numbers bit for bit ----
