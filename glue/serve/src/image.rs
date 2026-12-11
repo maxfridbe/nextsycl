@@ -126,6 +126,7 @@ fn rewrites_prompt(options: &[nextsycl_core::options::EngineOption]) -> bool {
 /// Ideogram page, the rest the image page
 fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrites: bool) -> &'static str {
     match arch {
+        "minimax-h3-image" => "minimaxh3",
         "olmocr2" => "olmocr",
         _ => if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else if rewrites { "ideogram" } else { "image" },
     }
@@ -1473,6 +1474,8 @@ mod tests {
         assert_eq!(page_app("some-vectorizer", false, true, false, false), "svg");
         assert_eq!(page_app("qwen-image-layered", false, false, true, false), "layers");
         assert_eq!(page_app("olmocr2", true, false, false, false), "olmocr");
+        // the image models with a page of their own
+        assert_eq!(page_app("minimax-h3-image", false, false, false, false), "minimaxh3");
         let opt = |name: &'static str| nextsycl_core::options::EngineOption { name, env: "", value: "", help: "", at: nextsycl_core::options::At::Request };
         assert!(rewrites_prompt(&[opt("steps-x"), opt("magic-prompt")]) && !rewrites_prompt(&[opt("steps-x")]) && !rewrites_prompt(&[]));
     }

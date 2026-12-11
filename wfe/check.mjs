@@ -43,6 +43,9 @@ for (const p of seen) {
 }
 console.log(bad ? `${bad} modules failed to parse` : "all modules parse as ES modules");
 
+const OWN = {
+  minimaxh3: {"present": ["strength", "start-sigma", "min-area", "LoRAs", "Pictures", "shift", "picture 1 (changed)"], "absent": ["negative", "sampler", "schedule", "transparent", "guidance (cfg)", "magic", "native"], "edit": true, "strength": true, "loras": true, "family": "h3", "native": false, "negative": false},
+};
 globalThis.localStorage = { getItem: () => null, setItem: () => {} };
 globalThis.document = { getElementById: () => null, baseURI: "http://localhost/" };
 // the app the page loads: /ui/<app>/src/main.js
@@ -103,6 +106,8 @@ if (app === "audio") {
   for (const w of ["sampler", "schedule", "LoRA", "guidance"]) {
     if (html.includes(w)) { console.log("RENDER FAIL: the ideogram page shows", w); process.exit(1); }
   }
+} else if (OWN[app]) {
+  await ownImageChecks(state);
 } else if (app === "layers") {
   // a trail of two levels, the second with a made-up answer: the breadcrumb, caption, preview and layer list render
   const px = (r, g, b, a) => ({ width: 1, height: 1, data: new Uint8ClampedArray([r, g, b, a]) });
@@ -169,4 +174,35 @@ async function describeChecks(state) {
   A.useDescription();
   eq([state.form.prompt, state.form.width, state.form.height], ["A red barn.", 1184, 880], "use as prompt fills the form");
   eq(Object.keys(A.describeBody()).sort(), ["detail", "image", "target"], "the request carries only what differs");
+}
+
+// A model's own image page (wfe/<app>, one a model family): its page renders with its controls and none of another model's
+async function ownImageChecks(state) {
+  const spec = OWN[app];
+  const D = await import(join(root, `${app}/src/describe.js`));
+  state.progress = { busy: true, picture: 1, pictures: 2, at: 3, of: 6, seconds: 4.2 };
+  const pic = { url: "/v1/images/files/x.png", prompt: "a fox", seed: 7, steps: 6, width: 1024, height: 1024, seconds: 17, wh: 1.3, created: 0, ...(spec.loras ? { loras: [] } : {}) };
+  state.results = [pic, { ...pic, seed: 8 }];
+  state.history = [pic];
+  if (spec.edit) state.pictures = [{ url: "data:image/png;base64,AA==", name: "a.png", w: 64, h: 64 }, { url: "data:image/png;base64,AA==", name: "b.png", w: 64, h: 64 }];
+  if (spec.edit && spec.strength) state.form.strength = 0.5;
+  state.panels.pictures = true; state.panels.loras = true; state.panels.describe = true;
+  const d = state.describe;
+  d.list = { default: "best", best: "qwen3.8-27b-q4-describe", describers: [{ id: "qwen3.8-27b-q4-describe", name: "q", kind: "chat", size_gb: 18, vram_gib: 20, image_models: [], downloaded: true, enabled: true, best: true }] };
+  d.picture = { url: "data:image/png;base64,AA==", name: "barn.png", w: 1024, h: 768 };
+  d.result = { prompt: "A red barn.", negative_prompt: null, target: spec.family, target_model: state.info.model, describer: "best", describer_model: "q", model: "q", words: 3, width: 1024, height: 768,
+               suggested_size: null, timings: { pp_tok_s: 797, tg_tok_s: 60, seconds: 3.2 }, finish: "stop", notes: [] };
+  d.prompt = d.result.prompt;
+  const html = JSON.stringify(App());
+  for (const w of [...spec.present, "Describe", "Use as prompt", "copy"]) {
+    if (!html.includes(w)) { console.log(`RENDER FAIL: the ${app} page lacks`, w); process.exit(1); }
+  }
+  for (const w of spec.absent) {
+    if (html.includes(w)) { console.log(`RENDER FAIL: the ${app} page shows`, w); process.exit(1); }
+  }
+  const native = html.includes("native (this model");
+  if (native !== !!spec.native) { console.log(`RENDER FAIL: the ${app} page's native describer is ${native}`); process.exit(1); }
+  if (D.targetOf(state.info) !== state.info.model) { console.log("DESCRIBE FAIL: the target is the page's model"); process.exit(1); }
+  if (D.takesNegative() !== !!spec.negative) { console.log("DESCRIBE FAIL: negative prompt rule"); process.exit(1); }
+  if (D.errorText({ code: "conflict", message: "x" }).includes("409") !== true) { console.log("DESCRIBE FAIL: conflict text"); process.exit(1); }
 }
