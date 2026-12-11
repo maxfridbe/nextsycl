@@ -157,6 +157,22 @@ if (app === "audio") {
   for (const w of not) {
     if (html.includes(w)) { console.log("RENDER FAIL: the", app, "page shows", w); process.exit(1); }
   }
+} else if (app === "qwen3vl") {
+  // the describer's page: one picture, a question with chips, a system turn, an answer in the thread; no pages, PDFs, tiles or columns
+  state.info = { model: "qwen3-vl-4b-instruct", arch: "qwen3vl-describe", reads: true, prompts: [{ id: "describe", prompt: "Describe this picture in detail.", title: "Describe the picture" }] };
+  state.historyLoaded = true;
+  state.picture = { name: "barn.png", url: "data:image/png;base64,AA==", width: 64, height: 64 };
+  state.thread = [{ question: "What colour is the barn?", system: "Be brief.", picture: state.picture.url, text: "Red.", tokens: 3, prompt_tokens: 1100, seconds: 1, tok_s: 30, read_tok_s: 900 }];
+  state.history = [{ prompt: "Describe this picture in detail.", text: "A red barn in a field.", tokens: 6, seconds: 2, tok_s: 30 }];
+  state.showSystem = true;
+  state.progress = { busy: true, reading: true, text: "A red", tokens: 2, seconds: 0.1 };
+  const html = JSON.stringify(App());
+  for (const w of ["Ask about a picture", "Describe", "Write a prompt", "Read the text", "system prompt", "max tokens", "temperature", "seed", "Take a photo", "What colour is the barn?", "Red.", "Earlier answers", "A red"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the qwen3vl page lacks", w); process.exit(1); }
+  }
+  for (const w of ["PDF", "tiles", "split columns", "pages", "Boxes", "repetition guard"]) {
+    if (html.includes(w)) { console.log("RENDER FAIL: the qwen3vl page shows", w); process.exit(1); }
+  }
 } else if (app === "ideogram") {
   // a run whose magic prompt wrote a caption, and a history item without one: the caption, its two buttons, the toggle and its edit note
   state.progress = { busy: true, picture: 1, pictures: 1, at: 0, of: 12, seconds: 4.2 };

@@ -32,7 +32,7 @@ the handlers, or the document and the client disagree:
 
 | server | table | document | the pages' client |
 |---|---|---|---|
-| image (`nextsycl image serve`) | glue/serve/src/image/routes.rs | docs/api/image.openapi.yml | wfe/image, wfe/ocr, wfe/svg: src/gen/routes.ts |
+| image (`nextsycl image serve`) | glue/serve/src/image/routes.rs | docs/api/image.openapi.yml | wfe/image, wfe/ocr, wfe/svg and the models' own pages (wfe/olmocr, paddleocr, unlimitedocr, starvector, unlimitedsvg, qwen3vl, ...): src/gen/routes.ts |
 | audio (`nextsycl audio serve`) | glue/serve/src/audio/routes.rs | docs/api/audio.openapi.yml | wfe/audio/src/gen/routes.ts |
 | 3D (`nextsycl model3d serve`) | glue/serve/src/model3d/routes.rs | docs/api/model3d.openapi.yml | wfe/model3d/src/gen/routes.ts |
 | chat server (`nextsycl llm serve`) | glue/serve/src/serve/routes.rs | docs/api/llm.openapi.yml | - |

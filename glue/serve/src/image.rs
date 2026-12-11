@@ -42,6 +42,7 @@
 //!   GET  /internal_api/history             the pictures made since the server started, newest first
 //!   GET  /internal_api/gpu                 the card: VRAM, power, temperatures
 //!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, wfe/ocr for a model that reads, wfe/svg for one that writes SVG, wfe/ideogram for one that rewrites its prompt, wfe/qwenimage for Qwen-Image 2.1, wfe/zimage for Z-Image-Turbo, wfe/hunyuanimage for HunyuanImage 2.1, built into
+//!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, wfe/ocr for a reader and wfe/svg for a vectorizer without a page of its own (olmocr, paddleocr, unlimitedocr, qwen3vl, starvector, unlimitedsvg have theirs), wfe/ideogram for one that rewrites its prompt, built into
 //!                                 dist/wfe - TSX on snabbdom, H3's scheme; the page's CSS inlined at __CSS__ as H3's
 //!                                 server does)
 //! ```
@@ -140,6 +141,7 @@ fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrite
         "qwen-image-2.1" => "qwenimage",
         "z-image" => "zimage",
         "hunyuanimage-2.1" => "hunyuanimage",
+        "qwen3vl-describe" => "qwen3vl",
         _ => if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else if rewrites { "ideogram" } else { "image" },
     }
 }
@@ -1500,6 +1502,7 @@ mod tests {
         assert_eq!(page_app("p-h3-image", false, false, false, false), "ph3image");
         assert_eq!(page_app("starvector", false, true, false, false), "starvector");
         assert_eq!(page_app("unlimited-svg", false, true, false, false), "unlimitedsvg");
+        assert_eq!(page_app("qwen3vl-describe", true, false, false, false), "qwen3vl");
         let opt = |name: &'static str| nextsycl_core::options::EngineOption { name, env: "", value: "", help: "", at: nextsycl_core::options::At::Request };
         assert!(rewrites_prompt(&[opt("steps-x"), opt("magic-prompt")]) && !rewrites_prompt(&[opt("steps-x")]) && !rewrites_prompt(&[]));
     }
