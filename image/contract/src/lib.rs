@@ -58,6 +58,43 @@ pub struct Edit {
 }
 
 /// One reading (an OCR model's request): pictures in reading order and the instruction
+/// A picture split into layers (`ImageEngine::decompose`: Qwen-Image-Layered): the picture, RGBA, and how to take it apart
+#[derive(Clone, Debug)]
+pub struct LayersRequest {
+    /// the picture to decompose (RGBA; an RGB one is opaque)
+    pub picture: Picture,
+    /// what the picture shows; None or empty: the model's own text encoder describes it (`use_en_prompt` picks the language)
+    pub caption: Option<String>,
+    /// what to steer away from (None: the model's own, a single space)
+    pub negative: Option<String>,
+    /// how many layers to make besides the picture's own composite (the model was trained on 3 to 8)
+    pub layers: u32,
+    pub steps: Option<u32>,
+    /// true classifier-free guidance (above 1: two passes a step)
+    pub cfg: Option<f32>,
+    /// the working size's bucket: the picture is scaled to about resolution x resolution pixels (640 or 1024)
+    pub resolution: Option<u32>,
+    pub seed: u64,
+    /// rescale the guided prediction to the conditional one's norm
+    pub cfg_normalize: Option<bool>,
+    /// an automatic caption in English (else Chinese)
+    pub use_en_prompt: bool,
+    pub extra: Given,
+}
+
+/// The layers made: RGBA pictures at the working size, the bottom layer first as the model returns them
+#[derive(Clone, Debug, Default)]
+pub struct LayersOutput {
+    pub layers: Vec<Picture>,
+    /// the caption the layers were made under (the request's, or the one the model wrote)
+    pub caption: String,
+    pub captioned: bool,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub seconds: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct OcrRequest {
     /// the pages, in order (a single picture: its tiles are read too; several: each page whole)
@@ -361,6 +398,14 @@ pub trait ImageEngine: Send + Sync {
         Err(Error(format!("{} does not remove backgrounds (birefnet, isnet-general-use do)", self.arch())))
     }
     /// whether it estimates depth (`depth`: Depth Anything V2); video.control's depth control video is made with it
+    /// Whether `decompose` works: the engine takes a picture apart into RGBA layers (Qwen-Image-Layered)
+    fn decomposes(&self) -> bool {
+        false
+    }
+    /// A picture taken apart into layers; `progress` is told each step and may stop the run by returning an error
+    fn decompose(&self, _req: &LayersRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<LayersOutput> {
+        Err(Error(format!("{} does not decompose pictures into layers (qwen-image-layered does)", self.arch())))
+    }
     fn estimates_depth(&self) -> bool {
         false
     }
