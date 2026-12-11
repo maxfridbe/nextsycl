@@ -442,6 +442,8 @@ pub struct Grabs {
     /// (block, the whole stream after it) for these blocks
     pub want: Vec<usize>,
     pub blocks: Vec<(usize, Vec<f32>)>,
+    /// (block, the stream before it): block `at` starts from this instead of its predecessor's output (a one-block check)
+    pub inject: Option<(usize, Vec<f32>)>,
 }
 
 /// y = W x + b on the host (W [n, k] row-major)
@@ -579,8 +581,8 @@ pub fn unpatchify(tok: &[f32], h: usize, w: usize) -> Vec<f32> {
 /// Whether a quantized matrix is to be made half at load (NS_IDEO_EXPAND: `auto` (default) while the card keeps `RESERVE`
 /// free for the pass's work and the VAE; `0` never; `1` always)
 fn expand_mode(gpu: &Gpu, still_needed: u64) -> bool {
-    /// what a 4 MP edit's work and the VAE need beside the weights, and the card's 1.5 GiB margin
-    const RESERVE: u64 = 7 << 30;
+    /// what the work and the VAE need beside the weights (the caller's `reserve` counts a 1 MP picture: this is the room for the bigger ones)
+    const RESERVE: u64 = 3 << 30;
     match std::env::var("NS_IDEO_EXPAND").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
@@ -660,6 +662,11 @@ impl Dit {
     }
 
     /// Whether the model reads reference images (4.6)
+    /// The blocks' count
+    pub fn blocks(&self) -> usize {
+        self.layers.len()
+    }
+
     pub fn edits(&self) -> bool {
         self.refp.is_some()
     }
@@ -835,6 +842,11 @@ impl Dit {
             }
         }
         for (i, (b, m)) in self.layers.iter().zip(&md.layers).enumerate() {
+            if let Some((_, data)) = grabs.as_deref().and_then(|g| g.inject.as_ref()).filter(|(at, _)| *at == i) {
+                nsd.wait()?;
+                let up = DevBuf::from_f32(gpu, data)?;
+                x.copy_within(0, &up, 0, s * DIM * 4)?;
+            }
             self.block(nsd, b, &x, s, &cs, m, &t)?;
             if let Some(g) = grabs.as_deref_mut() {
                 if g.want.contains(&i) {

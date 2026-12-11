@@ -1,0 +1,69 @@
+# Ideogram-4.6-dev Q6_K (text to image and reference-picture edits, 12 steps without guidance; Rust + SYCL)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
+# The DiT is Abiray's Q6_K GGUF of ideogram-ai/Ideogram-4.6-dev (ComfyUI's layout; ungated). The text encoder is Qwen-Image
+# 2.1's Qwen3-VL-8B int8 ConvRot file (the same file: all 1,258 tensors byte-identical to ideogram-ai/Ideogram-4.6-dev-Comfy's
+# text_encoders/qwen3vl_8b_int8_convrot.safetensors, checked 2026-12-11), so nothing new is downloaded for it. The VAE is that repository's
+# vae/flux2-vae.safetensors, which is GATED: the account must accept the Ideogram 4.6 Non-Commercial License at
+# huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy, and `models pull` then fetches it with its token. The tokenizer is Qwen3-VL's: its
+# vocabulary and merges are identical to the copy ComfyUI ships for this model, checked 2026-12-11.
+id: ideogram-4.6-dev-q6k
+kind: image
+family: Ideogram
+released: 2026-12-01             # Hugging Face createdAt of ideogram-ai/Ideogram-4.6-dev (the original model)
+arch: ideogram
+license: ideogram-4-6-non-commercial
+commercial: false
+license_note: 'Ideogram 4.6 Non-Commercial License (huggingface.co/ideogram-ai/Ideogram-4.6-dev/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL): research and personal use, not commercial; the weights are gated (accept the terms on Hugging Face); the Qwen3-VL-8B text encoder inside is Apache-2.0, the FLUX.2 VAE Apache-2.0'
+title: 'Ideogram-4.6-dev Q6_K (text and lettering in pictures, edits with reference pictures; 12 steps; non-commercial; Rust + SYCL)'
+summary: 'Ideogram AI''s 4.6 dev model at Q6_K (8.0 GB DiT, cosine 0.9998 against bf16): typography-strong text to image in 12 steps with no guidance, and edits that take reference pictures. Non-commercial license; its text encoder and VAE are gated on Hugging Face.'
+about: 'Ideogram AI''s Ideogram-4.6-dev: a 34-layer, 4608-wide single-stream DiT (SwiGLU, sandwich norms, interleaved 3-axis RoPE) conditioned on 13 hidden states of Qwen3-VL-8B (53,248 features a token), the FLUX.2 VAE, distilled to 12 Euler steps on its own logit-normal schedule with no guidance (one pass a step). References ride in the sequence between the text and the picture. Abiray''s Q6_K GGUF (204 matrices Q6_K, the rest bf16 / f32). The magic-prompt LoRA of its text encoder is not ported.'
+gpus: '0|1'
+vram_gib: 14.0                   # estimate: 8.0 GiB DiT + the encoder (8.7 int8) + the VAE; replaced by the measured figure (docs/ports/ideogram-4.6.md)
+env: {}
+files:
+  transformer:
+    key: ideogram-4.6-dev-q6k
+    url: https://huggingface.co/Abiray/Ideogram-4.6-dev-GGUF/resolve/3e354ac6cc13c6c705817ee5883f2422120c6ea1/Ideogram-4.6-dev-Q6_K.gguf
+    size: 7967510912
+    sha256: 0edbbc531dfd5f7d0da2381009c752eb229392d6dca5d5c90e52f7bf58cd43b8
+    path: ideogram-4.6/Ideogram-4.6-dev-Q6_K.gguf
+  text-encoder: qwen-image-21-te-int8   # defined in qwen-image-2.1-q8.yml: the same file as Ideogram's own
+  vae:
+    key: ideogram-4.6-vae
+    url: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy/resolve/d93b2476272e07ca999f8931ed950b7d8691c2ac/vae/flux2-vae.safetensors
+    gated: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy
+    size: 336211292
+    sha256: 868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3
+    path: ideogram-4.6/flux2-vae.safetensors
+  tokenizer: qwen-image-21-tokenizer
+guide: guides/ideogram-4.6.md
+encoder:                         # its text encoder (image.describe describer native: none - it reads no pictures here)
+  name: Qwen3-VL-8B
+  sees: false
+controls:                        # its request rules (model-cards/README.md, Image controls; schema 1)
+  version: 1
+  steps: {min: 4, max: 50, default: 12}     # distilled for 12 (only 12 is checked: the range is a guess until the weights can be run)
+  cfg: null                      # guidance-distilled: no CFG, no negative prompt
+  negative: false
+  size:
+    min_side: 256
+    max_side: 4096
+    multiple: 16
+    max_pixels: 4194304
+    default: 1024x1024
+    presets: {ratios: ['1:6', '1:3', '1:2', '9:16', '2:3', '3:4', '4:5', '1:1', '5:4', '4:3', '3:2', '16:9', '2:1', '3:1', '6:1'], pixels: [262144, 589824, 1048576, 1572864, 2097152, 4194304]}
+  seed: true
+  n: 8
+  loras: false                   # none (refused); its magic-prompt LoRA belongs to the text encoder
+  edit:                          # the pictures as references (instructions): the canvas is picture 1's size
+    images: 4
+    mask: false
+    strength: false
+    reference: true
+    strength_with_reference: false
+  transparent: false
+  note: 'Ideogram 4.6 dev: 12 steps, no guidance; lettering, posters and typography; edits with reference pictures; non-commercial license'
+trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
+  sizes: ['1024x1024']
+  min_pixels: 262144
+  note: 'About one megapixel, 1:6 to 6:1 (the model''s magic prompt chooses a ratio in that range); larger sizes are untested'

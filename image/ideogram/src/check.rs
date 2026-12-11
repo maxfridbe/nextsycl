@@ -130,7 +130,7 @@ pub fn run(m: &Ideogram, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String
             worst = worst.max(note("vae encode (DiT latents)", &lat, &get("vae_enc")?.1, log));
         }
     }
-    if !stages.iter().any(|s| ["sigmas", "rope", "dit", "steps", "bench", "full"].contains(s)) {
+    if !stages.iter().any(|s| ["sigmas", "rope", "dit", "steps", "bench", "full", "oneblock"].contains(s)) {
         return Ok(worst);
     }
     let sig = get("sigmas")?.1;
@@ -156,21 +156,36 @@ pub fn run(m: &Ideogram, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String
         let want: Vec<f32> = cos.iter().zip(&sin).flat_map(|(c, s)| [*c, *s]).collect();
         worst = worst.max(note("rope table (cos, sin)", &ours, &want, log));
     }
-    if stages.contains(&"dit") || stages.contains(&"steps") || stages.contains(&"bench") {
+    if stages.contains(&"dit") || stages.contains(&"oneblock") || stages.contains(&"steps") || stages.contains(&"bench") {
         let pre = m.dit.prefix(&m.nsd, &ctx)?;
         let mods = m.dit.mods(&m.nsd, &sig)?;
-        if stages.contains(&"dit") {
+        if stages.contains(&"dit") || stages.contains(&"oneblock") {
             log(format!("text rows {} (+ {} reference rows), image {} rows", pre.rows, refs.as_ref().map_or(0, |r| r.rows), gh * gw));
             for (i, md) in mods.iter().enumerate() {
                 let (_, li) = get(&format!("lat_{i}"))?;
                 let lat = nextsycl_core::DevBuf::from_f32(&m.nsd.gpu, &dit::patchify(&li, gh, gw))?;
-                let mut g = dit::Grabs { want: if i == 0 { vec![0, 1, 16, 32, 33] } else { Vec::new() }, ..Default::default() };
+                let mut g = dit::Grabs { want: if i == 0 { vec![0, 1, 16, 17, 31, 32, 33] } else { Vec::new() }, ..Default::default() };
                 let v = m.dit.velocity(&m.nsd, &pre, refs.as_ref(), &lat, hw, md, if i == 0 { Some(&mut g) } else { None })?.to_f32()?;
                 if i == 0 {
                     worst = worst.max(note("packed rows before the blocks", &g.emb, &get("emb")?.1, log));
                     for (b, x) in &g.blocks {
                         if let Ok((_, want)) = get(&format!("blk_{b}")) {
                             worst = worst.max(note(&format!("block {b} (all rows)"), x, &want, log));
+                        }
+                    }
+                }
+                // one block alone: block b from the reference's stream after block b - 1 (the dump keeps blocks 0, 1, 16, 17, 31, 32, last)
+                if i == 0 && stages.contains(&"oneblock") {
+                    let last = m.dit.blocks() - 1;
+                    for (b, from) in [(1usize, 0usize), (17, 16), (32, 31), (last, last - 1)] {
+                        let (Ok((_, prev)), Ok((_, want))) = (get(&format!("blk_{from}")), get(&format!("blk_{b}"))) else { continue };
+                        if from + 1 != b {
+                            continue;
+                        }
+                        let mut g = dit::Grabs { want: vec![b], inject: Some((b, prev)), ..Default::default() };
+                        m.dit.velocity(&m.nsd, &pre, refs.as_ref(), &lat, hw, md, Some(&mut g))?;
+                        if let Some((_, x)) = g.blocks.first() {
+                            worst = worst.max(note(&format!("block {b} alone (from block {from}'s output)"), x, &want, log));
                         }
                     }
                 }

@@ -46,7 +46,7 @@ fn engines() -> Vec<(&'static str, Vec<&'static str>)> {
     }
     for k in [nextsycl_image_qwenimage21::kind(), nextsycl_image_unlimitedocr::kind(), nextsycl_image_unlimitedocr::svg_kind(), nextsycl_image_paddleocrvl::kind(), nextsycl_image_olmocr2::kind(),
               nextsycl_image_hunyuanimage21::kind(), nextsycl_image_upscale::kind(), nextsycl_image_starvector::kind(),
-              nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(), nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_janus::kind(), nextsycl_image_jeveration::kind(), nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()] {
+              nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(), nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_ideogram::kind(), nextsycl_image_janus::kind(), nextsycl_image_jeveration::kind(), nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()] {
         v.push(("image", k.archs.to_vec()));
     }
     for k in [nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_cosyvoice::kind(), nextsycl_audio_seedvc::kind(), nextsycl_audio_breezetts2::kind(),
@@ -152,6 +152,7 @@ fn cards_say_only_what_the_door_routes() {
 fn picture_cards_promise_no_more_than_their_engines_take() {
     use nextsycl_image_h3image as h3i;
     use nextsycl_image_ph3image as ph3;
+    use nextsycl_image_ideogram as ig;
     use nextsycl_image_zimage as zi;
     let mut seen = 0;
     for c in cards().iter().filter(|c| nextsycl_models::controls::makes_pictures(c)) {
@@ -165,6 +166,12 @@ fn picture_cards_promise_no_more_than_their_engines_take() {
             "z-image" => {
                 assert!(lo as usize >= zi::MIN_SIDE && hi as usize <= zi::MAX_SIDE && px.is_some_and(|p| p as usize <= zi::MAX_PIXELS), "{id}: z-image's limits");
                 assert!(k["edit"].is_null() && k["cfg"].is_null() && k["loras"] == false && k["transparent"] == false, "{id}: z-image: text to image, no guidance, LoRAs or alpha");
+            }
+            "ideogram" => {
+                assert!(lo as usize >= ig::MIN_SIDE && hi as usize <= ig::MAX_SIDE && px.is_some_and(|p| p as usize <= ig::MAX_PIXELS) && mult.is_multiple_of(16), "{id}: ideogram's limits");
+                assert!(k["cfg"].is_null() && k["negative"] == false && k["loras"] == false && k["transparent"] == false, "{id}: ideogram: distilled (no guidance, no negative prompt), no LoRAs or alpha");
+                assert!(k["edit"]["mask"] == false && k["edit"]["strength"] == false, "{id}: its edits are references only: no mask, no img2img start");
+                assert!(num(&k["steps"]["default"]) == ig::STEPS as u64, "{id}: its distilled step count");
             }
             "minimax-h3-image" => {
                 assert!(lo >= h3i::MIN_SIDE as u64 && hi <= h3i::MAX_SIDE as u64 && px.is_some_and(|p| p <= h3i::MAX_PIXELS) && mult.is_multiple_of(h3i::GRID as u64), "{id}: the engine's limits");

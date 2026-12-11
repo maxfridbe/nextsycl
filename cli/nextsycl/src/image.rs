@@ -883,7 +883,7 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if m["arch"] != nextsycl_image_qwenimage21::ARCH {
-        return Err(format!("check knows {}, {}, {}, {}, {}, {}, {} and the OCR engines", nextsycl_image_qwenimage21::ARCH, nextsycl_image_hunyuanimage21::ARCH,
+        return Err(format!("check knows {}, {}, {}, {}, {}, {}, {}, {} and the OCR engines", nextsycl_image_qwenimage21::ARCH, nextsycl_image_hunyuanimage21::ARCH,
                            nextsycl_image_mingimage::ARCH, nextsycl_image_mossimage::ARCH, nextsycl_image_ph3image::ARCH, nextsycl_image_h3image::ARCH,
                            nextsycl_image_zimage::ARCH, nextsycl_image_ideogram::ARCH));
     }

@@ -1283,3 +1283,35 @@ fn every_rpc_route_is_post_the_blobs_included() {
     }
     assert!(api.contains("\"blob.upload\"") && api.contains("\"blob.download\""), "api.rs routes the two raw methods");
 }
+
+/// Ideogram-4.6 (docs/ports/ideogram-4.6.md): its text is encoded once a prompt (the engine keeps the encoded rows of
+/// the last prompts - directive 1's caching, for an image model's encoder), its cards say their license and that the
+/// model is non-commercial, and the reference tools carry no copy of ComfyUI (GPL-3.0): they import a pinned clone
+#[test]
+fn ideogram_caches_prompts_names_its_license_and_copies_no_gpl_code() {
+    let root = root();
+    let lib = std::fs::read_to_string(root.join("image/ideogram/src/lib.rs")).unwrap();
+    assert!(lib.contains("conds: Mutex<Vec<(String, Arc<dit::Prefix>)>>") && lib.contains("fn condition("), "the engine keeps the encoded prompts");
+    let mut cards = 0;
+    for e in std::fs::read_dir(root.join("model-cards/image")).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("ideogram-4.6") {
+            continue;
+        }
+        let t = std::fs::read_to_string(e.path()).unwrap();
+        assert!(t.contains("license: ideogram-4-6-non-commercial") && t.contains("commercial: false"), "{name}: the license");
+        assert!(t.contains("LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL"), "{name}: the license's text is linked");
+        cards += 1;
+    }
+    assert!(cards >= 2, "the Ideogram cards");
+    let dir = root.join("reference/ideogram46");
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        assert!(!name.starts_with("comfy"), "{name}: ComfyUI is GPL-3.0; the reference imports a pinned clone instead of carrying its files");
+        if name.ends_with(".py") {
+            let t = std::fs::read_to_string(e.path()).unwrap();
+            assert!(!t.contains("class Ideogram4") && !t.contains("def precompute_freqs_cis"), "{name}: no ComfyUI code copied in");
+            assert!(t.contains("c21722a1c0b596629d055ac5f55490f42859ecdb"), "{name}: names the pinned ComfyUI commit");
+        }
+    }
+}

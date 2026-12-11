@@ -95,6 +95,66 @@ pub struct Vae {
     enc: Option<Enc>,
 }
 
+/// The VAE file under either naming: diffusers' (`decoder.up_blocks.0.resnets.0.conv_shortcut`) or the original LDM one
+/// ComfyUI's single file keeps (`decoder.up.3.block.0.nin_shortcut`, `encoder.quant_conv`, `decoder.post_quant_conv`).
+/// The code asks by diffusers' names.
+struct Src(SafeTensors);
+
+/// The LDM name of a diffusers one (the up blocks run in the other order: block i is `up.{3 - i}`)
+pub fn ldm_name(n: &str) -> String {
+    let mut s = n.to_string();
+    for (a, b) in [
+        ("conv_norm_out", "norm_out"),
+        ("mid_block.resnets.0", "mid.block_1"),
+        ("mid_block.resnets.1", "mid.block_2"),
+        ("mid_block.attentions.0.to_q", "mid.attn_1.q"),
+        ("mid_block.attentions.0.to_k", "mid.attn_1.k"),
+        ("mid_block.attentions.0.to_v", "mid.attn_1.v"),
+        ("mid_block.attentions.0.to_out.0", "mid.attn_1.proj_out"),
+        ("mid_block.attentions.0.group_norm", "mid.attn_1.norm"),
+        ("conv_shortcut", "nin_shortcut"),
+        ("upsamplers.0.conv", "upsample.conv"),
+        ("downsamplers.0.conv", "downsample.conv"),
+    ] {
+        s = s.replace(a, b);
+    }
+    if let Some(r) = s.strip_prefix("decoder.up_blocks.") {
+        if let Some((i, rest)) = r.split_once('.') {
+            if let Ok(i) = i.parse::<usize>() {
+                let rest = rest.replacen("resnets.", "block.", 1);
+                s = format!("decoder.up.{}.{rest}", 3 - i);
+            }
+        }
+    }
+    if let Some(r) = s.strip_prefix("encoder.down_blocks.") {
+        s = format!("encoder.down.{}", r.replacen(".resnets.", ".block.", 1));
+    }
+    match s.as_str() {
+        _ if s.starts_with("quant_conv.") => format!("encoder.{s}"),
+        _ if s.starts_with("post_quant_conv.") => format!("decoder.{s}"),
+        _ => s,
+    }
+}
+
+impl Src {
+    fn pick(&self, n: &str) -> String {
+        if self.0.tensor(n).is_some() {
+            n.to_string()
+        } else {
+            ldm_name(n)
+        }
+    }
+    fn tensor(&self, n: &str) -> Option<&nextsycl_gguf::safetensors::StTensor> {
+        self.0.tensor(&self.pick(n))
+    }
+    fn need(&self, n: &str) -> nextsycl_gguf::Result<&nextsycl_gguf::safetensors::StTensor> {
+        self.0.need(&self.pick(n))
+    }
+    fn f32(&self, n: &str) -> nextsycl_gguf::Result<Vec<f32>> {
+        self.0.f32(&self.pick(n))
+    }
+}
+
 fn ge(e: nextsycl_gguf::Error) -> Error {
     Error(e.0)
 }
@@ -104,7 +164,7 @@ impl Vae {
         let t0 = std::time::Instant::now();
         let gpu = nsd.gpu.clone();
         let k = ffi::api()?;
-        let st = SafeTensors::open(file).map_err(ge)?;
+        let st = Src(SafeTensors::open(file).map_err(ge)?);
         let vec = |name: &str| -> Result<DevBuf> { DevBuf::from_f32(&gpu, &st.f32(name).map_err(ge)?) };
         // a weight as half on the card
         let half = |name: &str| -> Result<(DevBuf, Vec<u64>)> {
@@ -464,6 +524,21 @@ impl Vae {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diffusers_names_map_to_the_ldm_ones() {
+        use super::ldm_name as l;
+        assert_eq!(l("decoder.up_blocks.0.resnets.2.conv_shortcut.weight"), "decoder.up.3.block.2.nin_shortcut.weight");
+        assert_eq!(l("decoder.up_blocks.2.upsamplers.0.conv.bias"), "decoder.up.1.upsample.conv.bias");
+        assert_eq!(l("encoder.down_blocks.1.resnets.0.norm1.weight"), "encoder.down.1.block.0.norm1.weight");
+        assert_eq!(l("encoder.down_blocks.0.downsamplers.0.conv.weight"), "encoder.down.0.downsample.conv.weight");
+        assert_eq!(l("decoder.mid_block.attentions.0.to_out.0.weight"), "decoder.mid.attn_1.proj_out.weight");
+        assert_eq!(l("decoder.mid_block.resnets.1.conv1.bias"), "decoder.mid.block_2.conv1.bias");
+        assert_eq!(l("decoder.conv_norm_out.weight"), "decoder.norm_out.weight");
+        assert_eq!(l("quant_conv.weight"), "encoder.quant_conv.weight");
+        assert_eq!(l("post_quant_conv.bias"), "decoder.post_quant_conv.bias");
+        assert_eq!(l("bn.running_mean"), "bn.running_mean");
+    }
+
     #[test]
     fn the_statistics_are_128_a_side() {
         assert_eq!(crate::LATENT_SCALE.len(), 128);
