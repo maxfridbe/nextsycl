@@ -1095,6 +1095,101 @@ pub struct ImageRemoveBackgroundReq {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+/// What image.layers takes.
+#[derive(Deserialize, Serialize, Rpc)]
+#[allow(non_snake_case)]
+pub struct ImageLayersReq {
+    /// hold the model this long after the request ends: nothing stops it for room meanwhile. Clamped to NS_MAX_RSVP_S (a day), never shortened by a smaller value, 0 releases; the answer says rsvp_granted_s
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0)]
+    pub rsvp_s: Option<f64>,
+    /// the longest this request may wait to START. A known wait over it is declined at once (wait_too_long, retryable, nothing queued or stopped); an unknown one goes ahead and is withdrawn at the limit; a model already loaded with a free server always starts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 0)]
+    pub max_willing_to_wait_s: Option<f64>,
+    /// a group inside the project
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 60)]
+    pub batch: Option<String>,
+    /// true (default): the guided prediction is rescaled to the conditional one's norm (the pipeline's cfg_normalize); false: as guided
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub cfg_normalize: Option<bool>,
+    /// true guidance against the negative prompt (default 4; 1 = off: one pass a step; above 1: two passes a step), 1 to 20
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(min = 1, max = 20, default = 4)]
+    pub cfg: Option<f64>,
+    /// queue it held: it waits until <kind>.queue.resume names it (its label), its project or batch
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = false)]
+    pub held: Option<bool>,
+    /// the picture to take apart: PNG, JPEG or WebP as base64, a data: URL, upload:<name> (image.upload) or blob:<id> / a bare blob id (blob.upload, or a layer an earlier answer made: a layer sent back in is decomposed again). Transparency is kept (RGBA); at most 40 MP
+    pub image: String,
+    /// names the job for <kind>.status and <kind>.cancel (default: its id)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 120)]
+    pub label: Option<String>,
+    /// how many layers to make besides the picture's own composite: 2 to 10 (default 4; the model was trained on 3 to 8)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 2, max = 10, default = 4)]
+    pub layers: Option<i64>,
+    /// the model's id: an image model that takes pictures apart (qwen-image-layered-q8, qwen-image-layered-q4km); none: the loaded one, else the first enabled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// what not to show (default: a single space, the model's own)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_prompt: Option<String>,
+    /// a waiting job goes ahead of every waiting job of a lower priority (same priority: first come first made)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = -9, max = 9, default = 0)]
+    pub priority: Option<i64>,
+    /// what the picture shows (the caption); empty or absent: the model's own text encoder describes the picture (the answer's caption, captioned true)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// a group of jobs held or released together (<kind>.queue.pause / resume), listed with <kind>.jobs {project}
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 60)]
+    pub project: Option<String>,
+    /// false: refused at once (409 busy, retryable) when the job would not start now - a server free and no runnable job waiting before it; true (default): it waits its turn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub queue: Option<bool>,
+    /// idempotent submit (as image.generate)
+    #[serde(rename = "reentrant_id", default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 200)]
+    pub reentrant_id: Option<String>,
+    /// the working size's bucket: the picture is scaled to about resolution x resolution pixels, 640 (default) or 1024
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(default = 640)]
+    pub resolution: Option<i64>,
+    /// blob (default): each layer's `id` (POST /rpc/blob.download {id}), no bytes inline; url: the id and the server's link (deprecated); b64_json: the PNGs as base64 (deprecated)
+    #[serde(rename = "response_format", default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
+    /// the noise's seed (default 0: the same picture and settings give the same layers)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 0)]
+    pub seed: Option<i64>,
+    /// the denoising steps (default 50; 10 to 100)
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
+    #[schema(min = 10, max = 100, default = 50)]
+    pub steps: Option<i64>,
+    /// a name for people, shown in the lists in place of the label (the label small beside it; without one, the label); never matched on
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(max_length = 120)]
+    pub title: Option<String>,
+    /// true (default): an automatic caption is written in English; false: in Chinese (the model's own default). Only when no prompt is given
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub use_en_prompt: Option<bool>,
+    /// true: answer when it ends; false: answer at once with the job
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(default = true)]
+    pub wait: Option<bool>,
+    /// what else the caller sent: passed on as it came
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
 /// What image.vectorize takes.
 #[derive(Deserialize, Serialize, Rpc)]
 #[allow(non_snake_case)]
@@ -3904,6 +3999,12 @@ fn image_remove_background(h: &Arc<Home>, req: ImageRemoveBackgroundReq) -> Answ
     h.legacy("image.remove_background", req)
 }
 
+/// A picture taken apart into RGBA layers (Qwen-Image-Layered: the picture and an optional caption in, `layers` transparent pictures out - background, objects, text - each editable on its own; send a layer back in to split it further). Steps 50, true guidance 4, working size 640 or 1024 (the picture is scaled to it; the layers come back at that size); with no prompt the model's own text encoder captions the picture. The layers are files: each answer item's `id` is a blob (POST /rpc/blob.download {id}), response_format blob by default. A job like image.upscale (wait, reentrant_id, status, cancel; progress is the denoising step)
+#[rpc(name = "image.layers", tags = "image", example = r#"{"image": "blob:3a0e5c0b9d1f4a7e8b2c6d4f1a3e5b70", "layers": 4, "model": "qwen-image-layered-q8", "resolution": 640, "label": "poster-layers"}"#)]
+fn image_layers(h: &Arc<Home>, req: ImageLayersReq) -> Answer {
+    h.legacy("image.layers", req)
+}
+
 /// A clip made bigger by an upscaler (as image.upscale: the variant, scale, noise, tile) - frame by frame, or SeedVR2 the clip whole (frames in chunks together) -, its sound copied as it was; an MP4 back. A job in the image queue (image.status, image.cancel)
 #[rpc(name = "video.upscale", tags = "video", example = r#"{"file": "h3_20261019_121939", "model": "real-esrgan", "scale": 2, "variant": "realesr-animevideov3"}"#)]
 fn video_upscale(h: &Arc<Home>, req: VideoUpscaleReq) -> Answer {
@@ -4403,7 +4504,7 @@ rpcgen::rpc_methods![sync Arc<Home>, RpcFail;
     system_gpus, system_disable, system_load, system_unload, system_pin, system_unpin, system_eta, system_stats, system_config, system_config_set,
     system_restart, system_maintenance, system_drives, system_drive_measure, system_move, system_move_cancel,
     llm_chat, llm_requests, llm_models, llm_describe_prompt_guide_md, image_generate, image_edit,
-    image_upscale, image_vectorize, image_svg, image_remove_background, video_upscale, image_ocr, image_describe, image_describers, image_info, image_status,
+    image_upscale, image_vectorize, image_svg, image_remove_background, image_layers, video_upscale, image_ocr, image_describe, image_describers, image_info, image_status,
     image_jobs, image_queue_list, image_queue_move, image_queue_pause, image_queue_resume, image_upload,
     image_cancel, image_canvases_list, image_progress, image_history, image_describe_prompt_guide_md, audio_generate,
     audio_speak, audio_transcribe, audio_edit, audio_isolate, audio_styletransfer, audio_voices_list, audio_voices_add, audio_voices_design, audio_voices_enroll, audio_voices_remove,

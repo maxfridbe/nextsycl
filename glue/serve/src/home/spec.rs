@@ -57,6 +57,20 @@ const CUT_OUT: &str = r#"{"type": "object", "properties": {"created": {"type": "
     "width": {"type": "integer", "description": "the picture's own size"}, "height": {"type": "integer"}, "model": {"type": "string", "description": "the model that made it"}}}},
   "nextsycl": {"type": "object", "properties": {"seconds": {"type": "number"}}}}}"#;
 
+/// image.layers's answer (docs/api/image-layers.md): the layers as RGBA PNG files, each a blob
+const LAYERS: &str = r#"{"type": "object", "properties": {"created": {"type": "integer"},
+  "data": {"type": "array", "description": "the layers, the bottom one first as the model returns them: layer 0 is the picture's own composite, the rest the layers asked for (layers + 1 items)", "items": {"type": "object", "properties": {
+    "index": {"type": "integer", "description": "0-based place in the stack"},
+    "id": {"type": "string", "description": "the layer's blob id: POST /rpc/blob.download {id} is the RGBA PNG (straight alpha); also what image / blob:<id> take to decompose the layer again"},
+    "width": {"type": "integer", "description": "the working size (the picture scaled to the resolution's bucket, its aspect kept)"}, "height": {"type": "integer"},
+    "url": {"type": "string", "description": "response_format blob / url: the server's link /v1/images/files/<name>.png (deprecated: use id)"},
+    "b64_json": {"type": "string", "description": "response_format b64_json: the PNG as base64 (deprecated)"}}}},
+  "caption": {"type": "string", "description": "what the layers were made under: the request's prompt, or the one the model's text encoder wrote"},
+  "captioned": {"type": "boolean", "description": "true: the model wrote the caption (the request gave none)"},
+  "layers": {"type": "integer", "description": "the layers asked for (data has one more: the composite)"},
+  "width": {"type": "integer"}, "height": {"type": "integer"}, "steps": {"type": "integer"}, "cfg": {"type": "number"}, "resolution": {"type": "integer"}, "seed": {"type": "integer"}, "model": {"type": "string"},
+  "nextsycl": {"type": "object", "properties": {"seconds": {"type": "number"}, "wh": {"type": "number", "nullable": true}, "steps": {"type": "integer"}, "seed": {"type": "integer"}}}}}"#;
+
 /// image.describe's answer (docs/api/image-describe.md: the same shape on nextcuda)
 const DESCRIBED: &str = r#"{"type": "object", "properties": {
   "prompt": {"type": "string", "description": "the prompt that would draw the picture, written the target's way"},
@@ -449,6 +463,8 @@ pub fn result(method: &str) -> Option<String> {
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}} for the rest)"}}]}}"#),
         "image.remove_background" => format!(r#"{{"oneOf": [{{"allOf": [{CUT_OUT}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the cut-out picture (and mask), and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}} for the rest)"}}]}}"#),
+        "image.layers" => format!(r#"{{"oneOf": [{{"allOf": [{LAYERS}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the layers (blob ids), and the job"}},
+  {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}} for the rest)"}}]}}"#),
         "image.upscale" | "video.upscale" => format!(r#"{{"oneOf": [{{"allOf": [{UPSCALED}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the upscaled picture or clip, and the job"}},
   {{"allOf": [{JOB_VIEW}], "description": "wait: false - the job at once (image.status {{label}} for the rest)"}}]}}"#),
         "model3d.generate" | "model3d.rig" | "model3d.refine" => format!(r#"{{"oneOf": [{{"allOf": [{}, {{"type": "object", "properties": {{"job": {JOB_VIEW}}}}}], "description": "wait (default): the mesh, and the job"}},
@@ -644,8 +660,8 @@ pub fn errors(method: &str) -> &'static [(u16, &'static str, &'static str)] {
         "system.models.pull" => &[(404, "not_found", "no model card of that id"), (409, "conflict", "it is downloaded already"),
                                   (503, "no_room", "no models folder has the room for it (with 1% of the drive, at least 4 GiB, kept free)")],
         "system.models.pull.cancel" => &[(409, "conflict", "no download of that model is under way")],
-        "image.generate" | "image.edit" | "image.ocr" | "image.upscale" | "image.vectorize" | "image.svg" | "image.remove_background" | "image.describe" | "video.upscale" | "audio.generate" | "audio.speak" | "audio.transcribe" | "audio.edit" | "audio.isolate" | "audio.styletransfer" | "audio.voices.design" | "audio.voices.enroll" | "model3d.generate" | "model3d.rig" | "model3d.refine" =>
-            &[(400, "invalid_params", "a value refused, when the job is submitted (wait false too): steps a few-step model does not run, a size, a sampler, a picture that does not decode, a voice or language the speech model does not have, a model that cannot do it (image.remove_background: \"<id> does not remove backgrounds (birefnet, isnet-general-use do)\"), a priority outside -9..9 ..."),
+        "image.generate" | "image.edit" | "image.ocr" | "image.upscale" | "image.vectorize" | "image.svg" | "image.remove_background" | "image.layers" | "image.describe" | "video.upscale" | "audio.generate" | "audio.speak" | "audio.transcribe" | "audio.edit" | "audio.isolate" | "audio.styletransfer" | "audio.voices.design" | "audio.voices.enroll" | "model3d.generate" | "model3d.rig" | "model3d.refine" =>
+            &[(400, "invalid_params", "a value refused, when the job is submitted (wait false too): steps a few-step model does not run, a size, a sampler, a picture that does not decode, a voice or language the speech model does not have, a model that cannot do it (image.remove_background: \"<id> does not remove backgrounds (birefnet, isnet-general-use do)\"; image.layers: \"<id> does not decompose pictures into layers (qwen-image-layered-q8 does)\"), layers outside 2..10, a resolution that is not 640 or 1024, a priority outside -9..9 ..."),
               (404, "not_found", "no such model; a continue_from or upload:<name> that is not here (error.field names which)"), (409, "conflict", "the model is disabled, or none that can do it is enabled (never retry as is)"),
               (409, "busy", "queue: false and the job would not start at once (retryable)"),
               NOT_DOWNLOADED,
@@ -702,7 +718,7 @@ pub const LABELS: &str = "Every job-making request takes a title (120 characters
 Video labels: \"<series> NN/MM: text\" (\"Harbour 03/12: the lamp\"). NN orders video.timeline (the edit order); \
 the series (the text before NN) is where the anchors prev / prev_cam / first / first_cam look, and the project when the request names none. \
 video.cancel, video.queue.move and video.queue.remove name clips by label.\n\n\
-Jobs: image.generate, image.edit, image.upscale, image.vectorize, image.svg, image.remove_background, image.describe, video.upscale and video.control with control depth (in the image queue), audio.generate, audio.speak, audio.transcribe, audio.edit, audio.isolate and audio.styletransfer run as jobs here - the call can drop and the job goes on; \
+Jobs: image.generate, image.edit, image.upscale, image.vectorize, image.svg, image.remove_background, image.layers, image.describe, video.upscale and video.control with control depth (in the image queue), audio.generate, audio.speak, audio.transcribe, audio.edit, audio.isolate and audio.styletransfer run as jobs here - the call can drop and the job goes on; \
 label one (else its id is its label), read it with <kind>.status {label} (stage and waiting_for say what it waits for), list them with <kind>.jobs, \
 stop it with <kind>.cancel {label}; wait: false answers at once. A kind makes as many jobs at once as it has servers (one a card); the rest wait \
 in a queue as video's: priority, held, project and batch on submit, <kind>.queue.list / move / pause / resume. \
