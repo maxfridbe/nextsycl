@@ -170,8 +170,10 @@ impl Llm {
                 }
             }
             let _ = c.spawn();
-            for _ in 0..120 {
-                std::thread::sleep(Duration::from_secs(10));
+            // looked at every second (every 10 s before 2026-12-11: `starting` stayed up to 10 s past the load, and
+            // callers that wait for it - the switcher did - waited that long with the model up)
+            for _ in 0..1200 {
+                std::thread::sleep(Duration::from_secs(1));
                 if self.selected() != m.name {
                     Self::sh(&m.stop); // the selection moved on while it was starting
                     break;
