@@ -140,6 +140,8 @@ fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrite
         "unlimited-svg" => "unlimitedsvg",
         "qwen-image-2.1" => "qwenimage",
         "z-image" => "zimage",
+        "realesrgan" | "waifu2x" | "seedvr2" | "flashvsr" => "upscale",
+        "qwen-image-layered" => "layers",
         "hunyuanimage-2.1" => "hunyuanimage",
         "qwen3vl-describe" => "qwen3vl",
         _ => if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else if rewrites { "ideogram" } else { "image" },
@@ -435,6 +437,8 @@ impl ImageServer {
             "saves": self.out_dir.is_some(), "wfe": self.wfe.is_some(),
             "vectorize": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.vectorizes())).unwrap_or(false),
             "remove_background": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.removes_background())).unwrap_or(false),
+            "depth": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.estimates_depth())).unwrap_or(false),
+            "clips": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.upscales_clips())).unwrap_or(false),
             "layers": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.decomposes())).unwrap_or(false),
             "upscale": self.engine.lock().ok().and_then(|g| g.as_ref().map(|(e, _)| e.upscale_variants())).unwrap_or_default().iter()
                 .map(|v| json!({"variant": v.id, "about": v.about, "scales": v.scales, "noise": v.noise})).collect::<Vec<_>>(),
@@ -929,6 +933,65 @@ impl ImageServer {
         Ok(json!({"created": now(), "model": self.model, "data": data, "caption": out.caption, "captioned": out.captioned, "layers": layers,
                   "width": out.width, "height": out.height, "steps": out.steps, "cfg": cfg.unwrap_or(LAYERS_CFG), "resolution": resolution.unwrap_or(LAYERS_RESOLUTION),
                   "seed": seed, "nextsycl": {"seconds": seconds, "wh": wh, "steps": out.steps, "seed": seed}}))
+    }
+
+    /// POST /internal_api/images/depth: {image (base64 / data URL), model, response_format} - the picture's relative inverse depth (the
+    /// depth model's: Depth Anything V2) scaled to 0..255 by the picture's own range, near bright, as a grey PNG its size, kept and linked
+    /// (url) or base64 (b64_json, the default); range: the depth values that became black and white
+    fn depth_image(&self, b: &Value, base: &str) -> Result<Value, (u16, String)> {
+        let bad = |m: String| (400u16, m);
+        let raw = b["image"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| bad("image: the picture (base64 or a data: URL) is required".into()))?;
+        let pic = init_picture(raw).map_err(bad)?;
+        if let Some(m) = b["model"].as_str().filter(|m| !m.is_empty() && *m != self.model) {
+            return Err((404, format!("model {m} is not served here (this server: {})", self.model)));
+        }
+        let url = b["response_format"].as_str() == Some("url");
+        if url && self.out_dir.is_none() {
+            return Err(bad("response_format url: this server keeps no files (start it with an output directory)".into()));
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let g = self.engine.lock().unwrap_or_else(|p| p.into_inner());
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        let (engine, _) = match g.as_ref() {
+            None => return Err((503, "the engine is not loaded".into())),
+            Some((e, _)) if !e.estimates_depth() => return Err(bad(format!("{} does not estimate depth (depth-anything-v2-small does)", self.model))),
+            Some(x) => x,
+        };
+        let Some(_running) = self.cancel.begin(b["request_id"].as_str()) else {
+            return Err((499, "cancelled".into()));
+        };
+        let j0 = self.tele.joules();
+        let t0 = Instant::now();
+        *self.progress.lock().unwrap() = json!({"busy": true, "prompt": format!("depth of {}x{}", pic.width, pic.height), "at": 0, "of": 1, "phase": "depth", "seconds": 0.0});
+        let out = engine.depth(&pic);
+        *self.progress.lock().unwrap() = json!({"busy": false});
+        let d = out.map_err(|e| crate::engine_status(e, 500))?;
+        let seconds = t0.elapsed().as_secs_f64();
+        let wh = match (j0, self.tele.joules()) {
+            (Some(a), Some(b)) if b >= a => Some((b - a) / 3600.0),
+            _ => None,
+        };
+        let (lo, hi) = d.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+        let grey = nextsycl_image::Picture { width: pic.width, height: pic.height, channels: 1, data: nextsycl_image::depth8(&[&d]).remove(0) };
+        let meta = [("model", self.model.clone()), ("range", format!("{lo} {hi}")), ("seconds", format!("{seconds:.3}"))];
+        let png = grey.png_bytes(&meta).map_err(|e| (500u16, e))?;
+        let mut item = json!({"width": pic.width, "height": pic.height, "model": self.model, "range": [lo, hi]});
+        if let Some(dir) = &self.out_dir {
+            use std::io::Write;
+            let name = format!("{}-{}-depth.png", unique(), self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
+            claim(&dir.join(&name))?.write_all(&png).map_err(|e| (500u16, format!("{}: {e}", dir.display())))?;
+            let mut h = self.history.lock().unwrap();
+            h.push_front(json!({"kind": "depth", "url": format!("/v1/images/files/{name}"), "prompt": "depth map", "width": pic.width, "height": pic.height,
+                                "seconds": seconds, "wh": wh, "created": now()}));
+            h.truncate(200);
+            if url {
+                item["url"] = json!(format!("{base}/v1/images/files/{name}"));
+            }
+        }
+        if !url {
+            item["b64_json"] = json!(http::base64(&png));
+        }
+        Ok(json!({"created": now(), "data": [item], "nextsycl": {"seconds": seconds, "wh": wh}}))
     }
 
     /// An upscale request's settings (image.upscale and video.upscale share them)
@@ -1503,6 +1566,10 @@ mod tests {
         assert_eq!(page_app("starvector", false, true, false, false), "starvector");
         assert_eq!(page_app("unlimited-svg", false, true, false, false), "unlimitedsvg");
         assert_eq!(page_app("qwen3vl-describe", true, false, false, false), "qwen3vl");
+        // the picture tools are picked by arch, whatever the engine's capability bools say
+        for a in ["realesrgan", "waifu2x", "seedvr2", "flashvsr"] {
+            assert_eq!(page_app(a, false, false, false, false), "upscale", "{a}");
+        }
         let opt = |name: &'static str| nextsycl_core::options::EngineOption { name, env: "", value: "", help: "", at: nextsycl_core::options::At::Request };
         assert!(rewrites_prompt(&[opt("steps-x"), opt("magic-prompt")]) && !rewrites_prompt(&[opt("steps-x")]) && !rewrites_prompt(&[]));
     }

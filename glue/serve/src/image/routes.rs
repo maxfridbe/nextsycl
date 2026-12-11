@@ -552,6 +552,53 @@ pub struct DepthVideo {
     pub wh: Option<f64>,
 }
 
+/// What /internal_api/images/depth takes: a picture
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct ImageDepthBody {
+    /// the picture: PNG, JPEG or WebP as base64 or a data: URL
+    pub image: String,
+    /// this server's model (another: 404)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// url (a link: GET it with the token) or b64_json (the PNG as base64, the default)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+    /// the front door's job id (POST /internal_api/cancel {id} stops it)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// A picture's depth map: the grey PNG as a link or base64
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct DepthItem {
+    /// the picture's own size
+    pub width: i64,
+    pub height: i64,
+    pub model: String,
+    /// the depth values that became black and white (relative inverse depth, the model's own scale)
+    pub range: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b64_json: Option<String>,
+}
+
+/// How a depth estimate went
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct DepthRun {
+    pub seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wh: Option<f64>,
+}
+
+/// A picture's depth map
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct DepthMap {
+    pub created: i64,
+    pub data: Vec<DepthItem>,
+    pub nextsycl: DepthRun,
+}
+
 /// The card: its name, memory, power and temperatures
 #[route(get = "/internal_api/gpu", tags = "page")]
 fn gpu(s: &ImageServer, _cx: &mut Cx) -> Result<Checked<Gpu>, Fail> {
@@ -669,6 +716,13 @@ fn upscale_video(s: &ImageServer, cx: &mut Cx, req: Given<VideoUpscaleReq>) -> R
     s.upscale_video(&req.0, &cx.base()).map(Checked::new)
 }
 
+/// A picture's depth map (a depth model: Depth Anything V2): near bright, as a grey PNG its size, a link or base64; the depth values
+/// that became black and white come back as `range`
+#[route(post = "/internal_api/images/depth", tags = "internal")]
+fn depth_image(s: &ImageServer, cx: &mut Cx, req: Given<ImageDepthBody>) -> Result<Checked<DepthMap>, Fail> {
+    s.depth_image(&req.0, &cx.base()).map(Checked::new)
+}
+
 /// A clip made a depth control video (a depth model: Depth Anything V2) - every frame's depth, the clip scaled by one
 /// range, near bright - written in this server's output directory
 #[route(post = "/internal_api/videos/depth", tags = "internal")]
@@ -692,7 +746,7 @@ fn chat(s: &ImageServer, cx: &mut Cx, req: Given<ChatBody>) -> Result<Sent<Untyp
 }
 
 routes![sync ImageServer, Cx, Fail; gpu, health, models, info, progress, history, cancel, file, generations, edits, vectorize, remove_background, layers,
-        upscale, upscale_video, depth_video, ocr, chat];
+        upscale, upscale_video, depth_image, depth_video, ocr, chat];
 
 /// The table, made once
 pub fn table() -> &'static [rpcgen::SyncRoute<ImageServer, Cx, Fail>] {

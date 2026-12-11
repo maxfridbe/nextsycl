@@ -1457,7 +1457,7 @@ fn every_wfe_page_is_built_and_the_layers_page_is_registered() {
     let mod_rs = std::fs::read_to_string(root().join("glue/serve/src/home/mod.rs")).unwrap();
     assert!(mod_rs.contains("\"wfe/layers/src/gen/routes.ts\""), "the layers page's client is generated from the image server's routes (home/mod.rs route_tables)");
     let image = std::fs::read_to_string(root().join("glue/serve/src/image.rs")).unwrap();
-    assert!(image.contains("else if decomposes { \"layers\" }"), "the image server serves wfe/layers for an engine that decomposes");
+    assert!(image.contains("else if decomposes { \"layers\" }") && image.contains("\"qwen-image-layered\" => \"layers\""), "the image server serves wfe/layers for an engine that decomposes, and for qwen-image-layered by its arch");
     assert!(root().join("wfe/layers/src/gen/routes.ts").is_file(), "wfe/layers/src/gen/routes.ts (nextsycl gen-api)");
 }
 

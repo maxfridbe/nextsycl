@@ -82,6 +82,31 @@ export interface Defaults {
   shift: number;
 }
 
+/** A picture's depth map: the grey PNG as a link or base64 */
+export interface DepthItem {
+  /** the picture's own size */
+  width: number;
+  height: number;
+  model: string;
+  /** the depth values that became black and white (relative inverse depth, the model's own scale) */
+  range: number[];
+  url?: string | null;
+  b64_json?: string | null;
+}
+
+/** A picture's depth map */
+export interface DepthMap {
+  created: number;
+  data: DepthItem[];
+  nextsycl: DepthRun;
+}
+
+/** How a depth estimate went */
+export interface DepthRun {
+  seconds: number;
+  wh?: number | null;
+}
+
 /** A depth control video made */
 export interface DepthVideo {
   /** its name, and where it was written (this server's output directory: the front door moves it beside the clips) */
@@ -129,6 +154,18 @@ export interface Gpu {
 export interface Health {
   /** ok, or loading (HTTP 503 then) */
   status: string;
+}
+
+/** What /internal_api/images/depth takes: a picture */
+export interface ImageDepthBody {
+  /** the picture: PNG, JPEG or WebP as base64 or a data: URL */
+  image: string;
+  /** this server's model (another: 404) */
+  model?: string | null;
+  /** url (a link: GET it with the token) or b64_json (the PNG as base64, the default) */
+  response_format?: string | null;
+  /** the front door's job id (POST /internal_api/cancel {id} stops it) */
+  request_id?: string | null;
 }
 
 /** What OpenAI's edits take here (/v1/images/edits): JSON with the pictures as base64 or data: URLs, or the same fields as a multipart form (image, image[] files; options and loras as JSON text) */
@@ -1207,6 +1244,12 @@ export function routes(base = "", fetcher: typeof fetch = (u, i) => fetch(u, i))
      * @tags internal
      */
     upscaleVideo: (req: VideoUpscaleReq = {}): Promise<Upscaled> => r.json("POST", r.url("/internal_api/videos/upscale", req, false), JSON.stringify(req), "application/json", false),
+    /**
+     * A picture's depth map (a depth model: Depth Anything V2): near bright, as a grey PNG its size, a link or base64; the depth values that became black and white come back as `range`
+     * @route POST /internal_api/images/depth
+     * @tags internal
+     */
+    depthImage: (req: ImageDepthBody): Promise<DepthMap> => r.json("POST", r.url("/internal_api/images/depth", req, false), JSON.stringify(req), "application/json", false),
     /**
      * A clip made a depth control video (a depth model: Depth Anything V2) - every frame's depth, the clip scaled by one range, near bright - written in this server's output directory
      * @route POST /internal_api/videos/depth

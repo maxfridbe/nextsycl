@@ -98,6 +98,28 @@ paths:
       summary: 'What the server made since it started, newest first ({data: [...]}; files deleted since drop out)'
       tags:
       - page
+  /internal_api/images/depth:
+    post:
+      description: 'A picture''s depth map (a depth model: Depth Anything V2): near bright, as a grey PNG its size, a link or base64; the depth values that became black and white come back as `range`'
+      operationId: depthImage
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageDepthBody'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DepthMap'
+          description: ok
+        default:
+          description: 'an error: the body''s `error` says what'
+      summary: 'A picture''s depth map (a depth model: Depth Anything V2): near bright, as a grey PNG its size, a link or base64; the depth values'
+      tags:
+      - internal
   /internal_api/images/layers:
     post:
       description: 'A picture taken apart into RGBA layers (Qwen-Image-Layered): each a link, or the PNG as base64; the denoising step is in /internal_api/progress. The public call is image.layers on the front door'
@@ -537,6 +559,63 @@ components:
       - schedule
       - shift
       type: object
+    DepthItem:
+      description: 'A picture''s depth map: the grey PNG as a link or base64'
+      properties:
+        b64_json:
+          anyOf:
+          - type: string
+          - type: 'null'
+        height:
+          type: integer
+        model:
+          type: string
+        range:
+          description: the depth values that became black and white (relative inverse depth, the model's own scale)
+          items:
+            type: number
+          type: array
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+        width:
+          description: the picture's own size
+          type: integer
+      required:
+      - width
+      - height
+      - model
+      - range
+      type: object
+    DepthMap:
+      description: A picture's depth map
+      properties:
+        created:
+          type: integer
+        data:
+          items:
+            $ref: '#/components/schemas/DepthItem'
+          type: array
+        nextsycl:
+          $ref: '#/components/schemas/DepthRun'
+      required:
+      - created
+      - data
+      - nextsycl
+      type: object
+    DepthRun:
+      description: How a depth estimate went
+      properties:
+        seconds:
+          type: number
+        wh:
+          anyOf:
+          - type: number
+          - type: 'null'
+      required:
+      - seconds
+      type: object
     DepthVideo:
       description: A depth control video made
       properties:
@@ -634,6 +713,30 @@ components:
           type: string
       required:
       - status
+      type: object
+    ImageDepthBody:
+      description: 'What /internal_api/images/depth takes: a picture'
+      properties:
+        image:
+          description: 'the picture: PNG, JPEG or WebP as base64 or a data: URL'
+          type: string
+        model:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'this server''s model (another: 404)'
+        request_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the front door's job id (POST /internal_api/cancel {id} stops it)
+        response_format:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'url (a link: GET it with the token) or b64_json (the PNG as base64, the default)'
+      required:
+      - image
       type: object
     ImageEditsBody:
       additionalProperties: true

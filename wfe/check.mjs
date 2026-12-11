@@ -191,6 +191,86 @@ if (app === "audio") {
   }
 } else if (OWN[app]) {
   await ownImageChecks(state);
+} else if (app === "upscale") {
+  // FlashVSR's card (a clip upscaler with request options) with a clip result, then waifu2x's (tiles, denoise levels) with a picture
+  const flash = { model: "flashvsr", arch: "flashvsr", saves: true, clips: true, upscale: [{ variant: "flashvsr-v1.1", about: "real footage", scales: [2, 3, 4], noise: [] }],
+                  options: [{ name: "sparse_ratio", value: "R", help: "top-k" }] };
+  const waifu = { model: "waifu2x", arch: "waifu2x", saves: true, clips: false, options: [], upscale: [
+    { variant: "models-cunet", about: "illustration", scales: [1, 2, 4], noise: [-1, 0, 1, 2, 3] }] };
+  const A = await import(join(root, `${app}/src/actions.js`));
+  const src = { url: "data:image/png;base64,AA==", name: "a.png", w: 64, h: 32, kind: "image" };
+  const res = { kind: "image", url: "internal_api/files/x.png", before: src, width: 256, height: 128, variant: "models-cunet", scale: 4, noise: 1, seconds: 1.5, tiles: 4, tile: 400, created: 0 };
+  const need = (html, words, what) => { for (const w of words) if (!html.includes(w)) { console.log("RENDER FAIL: the upscale page", what, "lacks", w); process.exit(1); } };
+  const lack = (html, words, what) => { for (const w of words) if (html.includes(w)) { console.log("RENDER FAIL: the upscale page", what, "shows", w); process.exit(1); } };
+  state.busy = false;
+  state.info = waifu;
+  state.form = { mode: "image", variant: "", scale: null, noise: null, tile: null, seed: null, crf: 16, options: {} };
+  A.adoptDefaults();
+  state.source = src;
+  state.result = res;
+  state.history = [{ kind: "upscale", url: "internal_api/files/x.png", prompt: "models-cunet 4x", width: 256, height: 128, seconds: 1.5, created: 0 }];
+  state.historyLoaded = true;
+  let html = JSON.stringify(App());
+  need(html, ["models-cunet", "Denoise", "Tile (input pixels)", "before 64×32", "after 256×128", "Upscaled here", "save the upscaled picture", "tiles"], "waifu2x");
+  lack(html, ["Seed", "sampler", "LoRA", "guidance", "prompt", "sparse_ratio", "Encode quality"], "waifu2x");
+  state.info = flash;
+  state.form = { mode: "image", variant: "", scale: null, noise: null, tile: null, seed: null, crf: 16, options: {} };
+  state.source = null;
+  A.adoptDefaults();
+  state.source = { ...src, url: "data:video/mp4;base64,AA==", name: "a.mp4", kind: "video" };
+  state.result = { ...res, kind: "video", url: "internal_api/files/x.mp4", variant: "flashvsr-v1.1", scale: 2, noise: null, tiles: undefined, tile: undefined, frames: 48, fps: "24/1" };
+  html = JSON.stringify(App());
+  need(html, ["flashvsr-v1.1", "Seed", "sparse_ratio", "Encode quality (crf)", "play both", "save the upscaled clip", "frames/s"], "flashvsr");
+  lack(html, ["Denoise", "Tile (input pixels)", "sampler", "LoRA", "guidance"], "flashvsr");
+  state.progress = { busy: true, at: 12, of: 48, phase: "frames", seconds: 8.4 };
+  state.busy = true;
+} else if (app === "cutout") {
+  // a cutout result in each of its three views: the checkerboard, the mask, the slider; the downloads; nothing a drawing page has
+  const src = { url: "data:image/png;base64,AA==", name: "a.png", w: 64, h: 32, kind: "image" };
+  state.busy = false;
+  state.info = { model: "birefnet", arch: "birefnet", remove_background: true, saves: true };
+  state.source = src;
+  state.result = { url: "internal_api/files/x.png", maskUrl: "internal_api/files/x-mask.png", before: src, width: 64, height: 32, hard: true, seconds: 0.7, created: 0 };
+  state.history = [{ kind: "cutout", url: "internal_api/files/x.png", prompt: "background removed", width: 64, height: 32, seconds: 0.7, created: 0 }];
+  state.historyLoaded = true;
+  const need = (html, words, what) => { for (const w of words) if (!html.includes(w)) { console.log("RENDER FAIL: the cutout page", what, "lacks", w); process.exit(1); } };
+  state.form.view = "cutout";
+  let html = JSON.stringify(App());
+  need(html, ["Remove the background", "hard mask", "checker", "Cutout", "Mask", "Before / after", "save the cutout (PNG with alpha)", "save the mask", "hard (post-processed)", "Cut out here"], "cutout view");
+  state.form.view = "mask";
+  need(JSON.stringify(App()), ["the mask"], "mask view");
+  state.form.view = "compare";
+  need(JSON.stringify(App()), ["cmprange", "cutout"], "compare view");
+  html = JSON.stringify(App());
+  for (const w of ["sampler", "LoRA", "guidance", "Seed", "prompt"]) {
+    if (html.includes(w)) { console.log("RENDER FAIL: the cutout page shows", w); process.exit(1); }
+  }
+  state.progress = { busy: true, at: 0, of: 1, phase: "mask", seconds: 0.2 };
+  state.busy = true;
+} else if (app === "depth") {
+  // a depth map in the grey and in a colour map (its coloured copy made), the slider, the range and the downloads; nothing a drawing page has
+  const src = { url: "data:image/png;base64,AA==", name: "a.png", w: 64, h: 32, kind: "image" };
+  state.busy = false;
+  state.info = { model: "depth-anything-v2-small", arch: "depth-anything-v2", depth: true, saves: true };
+  state.source = src;
+  state.result = { url: "internal_api/files/x-depth.png", before: src, width: 64, height: 32, range: [0.12, 9.5], seconds: 0.3, created: 0 };
+  state.history = [{ kind: "depth", url: "internal_api/files/x-depth.png", prompt: "depth map", width: 64, height: 32, seconds: 0.3, created: 0 }];
+  state.historyLoaded = true;
+  const need = (html, words, what) => { for (const w of words) if (!html.includes(w)) { console.log("RENDER FAIL: the depth page", what, "lacks", w); process.exit(1); } };
+  state.form = { map: "gray", invert: false, view: "depth" };
+  let html = JSON.stringify(App());
+  need(html, ["Estimate the depth", "gray", "turbo", "viridis", "inferno", "magma", "far bright", "depth range", "0.12 to 9.50", "save the depth map (grey PNG, near bright)", "Depth maps here"], "grey view");
+  state.form = { map: "turbo", invert: false, view: "depth" };
+  state.colored = { key: "internal_api/files/x-depth.png|turbo|false", url: "data:image/png;base64,BB==" };
+  need(JSON.stringify(App()), ["save the turbo map"], "coloured view");
+  state.form.view = "compare";
+  need(JSON.stringify(App()), ["cmprange", "Before / after"], "compare view");
+  html = JSON.stringify(App());
+  for (const w of ["sampler", "LoRA", "guidance", "Seed", "prompt", "Denoise", "hard mask"]) {
+    if (html.includes(w)) { console.log("RENDER FAIL: the depth page shows", w); process.exit(1); }
+  }
+  state.progress = { busy: true, at: 0, of: 1, phase: "depth", seconds: 0.2 };
+  state.busy = true;
 } else if (app === "layers") {
   // a trail of two levels, the second with a made-up answer: the breadcrumb, caption, preview and layer list render
   const px = (r, g, b, a) => ({ width: 1, height: 1, data: new Uint8ClampedArray([r, g, b, a]) });
