@@ -19,6 +19,12 @@ summary: 'Ideogram AI''s 4.6 dev model at Q6_K (8.0 GB DiT, cosine 0.9998 agains
 about: 'Ideogram AI''s Ideogram-4.6-dev: a 34-layer, 4608-wide single-stream DiT (SwiGLU, sandwich norms, interleaved 3-axis RoPE) conditioned on 13 hidden states of Qwen3-VL-8B (53,248 features a token), the FLUX.2 VAE, distilled to 12 Euler steps on its own logit-normal schedule with no guidance (one pass a step). References ride in the sequence between the text and the picture. Abiray''s Q6_K GGUF (204 matrices Q6_K, the rest bf16 / f32). The magic-prompt LoRA of its text encoder is not ported.'
 gpus: '0|1'
 vram_gib: 14.0                   # estimate: 8.0 GiB DiT + the encoder (8.7 int8) + the VAE; replaced by the measured figure (docs/ports/ideogram-4.6.md)
+defaults:
+  steps: 12
+  cfg: 1.0
+  sampler: euler
+  schedule: shift
+  size: 1024x1024
 env: {}
 files:
   transformer:

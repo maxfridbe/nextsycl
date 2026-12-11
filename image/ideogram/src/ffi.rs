@@ -10,6 +10,7 @@ type P = *const c_void;
 pub struct Api {
     pub ln_mod: unsafe extern "C" fn(G, *const f32, i64, i64, f32, *const f32, M) -> c_int,
     pub rms_mod: unsafe extern "C" fn(G, *const f32, i64, i64, *const f32, f32, *const f32, M) -> c_int,
+    pub rms_gate_add_norm: unsafe extern "C" fn(G, *mut f32, *const f32, i64, i64, *const f32, f32, *const f32, *const f32, f32, *const f32, P) -> c_int,
     pub gate_add: unsafe extern "C" fn(G, *mut f32, i64, i64, P, *const f32) -> c_int,
     pub to_half_rows: unsafe extern "C" fn(G, *const f32, i64, i64, f32, M, i64) -> c_int,
     pub swiglu_scaled: unsafe extern "C" fn(G, P, i64, i64, f32, M) -> c_int,
@@ -49,6 +50,7 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
         Ok(Api {
             ln_mod: sym!("ns_image_ig_ln_mod"),
             rms_mod: sym!("ns_image_ig_rms_mod"),
+            rms_gate_add_norm: sym!("ns_image_ig_rms_gate_add_norm"),
             gate_add: sym!("ns_image_ig_gate_add"),
             to_half_rows: sym!("ns_image_ig_to_half_rows"),
             swiglu_scaled: sym!("ns_image_ig_swiglu_scaled"),

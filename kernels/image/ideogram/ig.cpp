@@ -96,6 +96,49 @@ int ns_image_ig_gate_add(ns_gpu* g, float* x, int64_t M, int64_t C, const void* 
     NS_CATCH
 }
 
+int ns_image_ig_rms_gate_add_norm(ns_gpu* g, float* x, const float* branch, int64_t M, int64_t C, const float* w_post, float eps_post, const float* gate,
+                                  const float* w_next, float eps_next, const float* scale_next, void* out) {
+    NS_TRY
+    if (C > (int64_t) WG * PER) return ns_fail("ns_image_ig_rms_gate_add_norm: rows longer than 8192");
+    half* o = (half*) out;
+    if (M > 0) g->q.parallel_for(rows(M), [=](sycl::nd_item<1> it) {
+        const size_t r = it.get_group(0);
+        const int l = (int) it.get_local_id(0);
+        const float* br = branch + r * C;
+        float* xr = x + r * C;
+        float v[PER];
+        float s = 0.0f;
+        for (int j = 0; j < PER; ++j) {
+            const int64_t i = (int64_t) j * WG + l;
+            v[j] = i < C ? br[i] : 0.0f;
+            s += v[j] * v[j];
+        }
+        const float inv = 1.0f / sycl::sqrt(sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>()) / (float) C + eps_post);
+        float s2 = 0.0f;
+        for (int j = 0; j < PER; ++j) {
+            const int64_t i = (int64_t) j * WG + l;
+            if (i < C) {
+                // the normed branch as half (what the separate kernels stored), then the gated residual
+                const float h = h2f(f2h(v[j] * inv * (w_post ? w_post[i] : 1.0f)));
+                v[j] = xr[i] + h * (gate ? gate[i] : 1.0f);
+                xr[i] = v[j];
+            } else {
+                v[j] = 0.0f;
+            }
+            s2 += v[j] * v[j];
+        }
+        if (w_next) {
+            const float inv2 = 1.0f / sycl::sqrt(sycl::reduce_over_group(it.get_group(), s2, sycl::plus<float>()) / (float) C + eps_next);
+            for (int j = 0; j < PER; ++j) {
+                const int64_t i = (int64_t) j * WG + l;
+                if (i < C) o[r * C + i] = f2h(v[j] * inv2 * w_next[i] * (scale_next ? 1.0f + scale_next[i] : 1.0f));
+            }
+        }
+    });
+    return 0;
+    NS_CATCH
+}
+
 int ns_image_ig_to_half_rows(ns_gpu* g, const float* x, int64_t M, int64_t C, float s, void* out, int64_t ld) {
     NS_TRY
     half* o = (half*) out;

@@ -743,9 +743,8 @@ impl Dit {
         b.o.apply(nsd, t.att.ptr(), m, None, t.of.ptr(), Dt::F32)?;
         t.lap(nsd, "out product")?;
         // SAFETY: as above.
-        ffi::check(unsafe { (k.rms_mod)(gpu.raw(), t.of.fp(), m as i64, DIM as i64, b.n2.fp(), eps_qkv, std::ptr::null(), t.h.ptr()) }, "norm")?;
-        ffi::check(unsafe { (k.gate_add)(gpu.raw(), x.fp(), m as i64, DIM as i64, t.h.ptr(), g1) }, "gate")?;
-        ffi::check(unsafe { (k.rms_mod)(gpu.raw(), x.fp(), m as i64, DIM as i64, b.f1.fp(), EPS, s2, t.h.ptr()) }, "norm")?;
+        // attention's norm, its gated residual and the FFN's input norm in one pass a row
+        ffi::check(unsafe { (k.rms_gate_add_norm)(gpu.raw(), x.fp(), t.of.fp(), m as i64, DIM as i64, b.n2.fp(), eps_qkv, g1, b.f1.fp(), EPS, s2, t.h.ptr()) }, "norm, gate, norm")?;
         t.lap(nsd, "norms and gates")?;
         b.w13.apply(nsd, t.h.ptr(), m, None, t.gp.ptr(), Dt::F16)?;
         t.lap(nsd, "w1 | w3 product")?;
@@ -756,8 +755,7 @@ impl Dit {
         t.lap(nsd, "w2 product")?;
         let eps_act = EPS * ffi::ACT_SCALE * ffi::ACT_SCALE;
         // SAFETY: as above.
-        ffi::check(unsafe { (k.rms_mod)(gpu.raw(), t.of.fp(), m as i64, DIM as i64, b.f2.fp(), eps_act, std::ptr::null(), t.h.ptr()) }, "norm")?;
-        ffi::check(unsafe { (k.gate_add)(gpu.raw(), x.fp(), m as i64, DIM as i64, t.h.ptr(), g2) }, "gate")?;
+        ffi::check(unsafe { (k.rms_gate_add_norm)(gpu.raw(), x.fp(), t.of.fp(), m as i64, DIM as i64, b.f2.fp(), eps_act, g2, std::ptr::null(), 0.0, std::ptr::null(), t.h.ptr()) }, "norm, gate")?;
         t.lap(nsd, "norms and gates")
     }
 
@@ -991,6 +989,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::identity_op)]
     fn a_reference_token_is_a_2x2_group_of_patches() {
         let (h, w) = (4, 6);
         let lat: Vec<f32> = (0..PATCH_IN * h * w).map(|i| i as f32).collect();
@@ -1000,7 +999,7 @@ mod tests {
         let o = (((1 * 2 + 0) * 2 + 0) * 2 + 1) * 32 + 5;
         assert_eq!(t[(1 * gw + 2) * REF_IN + o], lat[(5 * 4 + 1) * h * w + 3 * w + 4]);
         // an odd side wraps round
-        let (_, gh, gw) = ref_tokens(&lat[..PATCH_IN * 3 * 5].to_vec(), 3, 5);
+        let (_, gh, gw) = ref_tokens(&lat[..PATCH_IN * 3 * 5], 3, 5);
         assert_eq!((gh, gw), (2, 3));
     }
 

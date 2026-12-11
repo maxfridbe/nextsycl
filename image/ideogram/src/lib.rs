@@ -56,7 +56,8 @@ fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn Fn
     Ok(Box::new(Ideogram::load(files, gpus, log)?))
 }
 
-/// The scheduler's inverse normal CDF (Wichura's AS 241, double precision): the u with Phi(x) = u
+/// The scheduler's inverse normal CDF (Wichura's AS 241, double precision, the published coefficients as printed): the x with Phi(x) = p
+#[allow(clippy::excessive_precision)]
 pub fn ndtri(p: f64) -> f64 {
     if p <= 0.0 {
         return f64::NEG_INFINITY;
@@ -106,7 +107,7 @@ pub fn sigmas(steps: usize, width: usize, height: usize, mu: f64, std: f64, alph
     // torch.linspace(0, 1, n + 1) in float64: from both ends
     let u = |i: usize| -> f64 {
         let step = 1.0 / n as f64;
-        if i < (n + 1) / 2 {
+        if i < n.div_ceil(2) {
             step * i as f64
         } else {
             1.0 - step * (n - i) as f64
@@ -432,6 +433,7 @@ impl ImageEngine for Ideogram {
 
 /// Ideogram46's latent statistics (ComfyUI `latent_formats.Ideogram46`): the DiT's latents are the FLUX.2 VAE's batch-normalized
 /// ones as `ideogram = flux2 * scale + shift`, per channel of the packed 128 (c * 4 + pi * 2 + pj)
+#[allow(clippy::excessive_precision)]
 pub const LATENT_SCALE: [f32; 128] = [
     1.0997508, 1.0879266, 1.0847897, 1.0787898, 1.0409388, 1.0377033, 1.0472225, 1.0432754, 0.99835718, 1.0045767,
     0.99656679, 1.0007486, 0.98026808, 0.96844267, 0.96630165, 0.95786013, 1.0550235, 1.0492188, 1.0486571, 1.0472407,
@@ -447,6 +449,7 @@ pub const LATENT_SCALE: [f32; 128] = [
     1.0437312, 1.0449666, 0.97833349, 0.98377942, 0.97795346, 0.97828927, 1.0354514, 1.0283534, 1.0330073, 1.0278732,
     1.0664949, 1.0651445, 1.0693036, 1.0663133, 1.0517942, 1.0504279, 1.0431164, 1.0401514,
 ];
+#[allow(clippy::excessive_precision)]
 pub const LATENT_SHIFT: [f32; 128] = [
     -0.053351695, -0.059552484, -0.057423481, -0.060648232, -0.046543153, -0.049497806, -0.037066585, -0.036752428,
     -0.17101665, -0.16785292, -0.17228185, -0.16708816, -0.15741125, -0.1555729, -0.15066089, -0.14913243,

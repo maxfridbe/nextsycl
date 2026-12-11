@@ -20,6 +20,12 @@ int ns_image_ig_ln_mod(ns_gpu* g, const float* x, int64_t M, int64_t C, float ep
 int ns_image_ig_rms_mod(ns_gpu* g, const float* x, int64_t M, int64_t C, const float* w, float eps, const float* scale, void* out);
 /* x [M, C] float32 += other [M, C] half * gate[c] (gate float32 [C]; NULL: 1) - the DiT's tanh-gated residuals */
 int ns_image_ig_gate_add(ns_gpu* g, float* x, int64_t M, int64_t C, const void* other, const float* gate);
+/* The DiT's sandwich step in one pass a row (what rms_mod without a scale, gate_add and the next rms_mod did in three, through
+ * half buffers): x [M, C] float32 += half(rmsnorm(branch [M, C] float32, eps_post) * w_post) * gate[c], then - when w_next is not
+ * NULL - out [M, C] half = rmsnorm(x, eps_next) * w_next * (1 + scale_next[c]) (scale_next may be NULL). The branch's normed
+ * value is rounded to half before the gate, as the separate kernels did, so the numbers are the same. C at most 8,192. */
+int ns_image_ig_rms_gate_add_norm(ns_gpu* g, float* x, const float* branch, int64_t M, int64_t C, const float* w_post, float eps_post, const float* gate,
+                                  const float* w_next, float eps_next, const float* scale_next, void* out);
 /* out [M, C] half, rows `ld` halves apart = x [M, C] float32 * s: a product's output scaled into half's range */
 int ns_image_ig_to_half_rows(ns_gpu* g, const float* x, int64_t M, int64_t C, float s, void* out, int64_t ld);
 /* The gated activation, scaled down: out[r, i] = silu(x[r, i]) * x[r, C + i] * s, out [M, C] half; x [M, 2C] half
