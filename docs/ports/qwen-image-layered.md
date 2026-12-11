@@ -170,3 +170,10 @@ dumps (`QIL_*` in docs/environment.md). A whole run, `gen`: `QIL_PIC=scene.png Q
 
 Result of a 50-step, 4-layer, 640 x 640 run on the B70 of a made-up scene (blue gradient sky, sun, cloud, two hills, a red house
 and the word HELLO): 292 s, layers background first: the sky; the sun and the cloud; the hills; the house and the text.
+
+Q4_K_M (B70, same scene, auto-caption, 25 steps): 174 s including the caption (91 tokens, 32 tok/s) and the 27 s transformer
+reload; the final latents are finite (rms 0.363, as the Q8 run's 0.362). Its `vram_gib` (15.0) is still the estimate: the card
+memory was not measured, and Q4_K_M parity against the reference was not run (only the Q8_0 file was compared).
+
+The page was driven end to end against a build copy's own `image serve` (headless Chromium, B65, 10 steps): auto-caption, 4
+layers, hide a layer, slider, decompose a layer again (breadcrumb), no console errors, no horizontal scroll at 1280 px.
