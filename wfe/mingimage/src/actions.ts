@@ -1,0 +1,228 @@
+/** What the buttons do: build the request from the form, send it, keep the results. Ming-Image design's request, nothing else. */
+import { api, RpcError } from "./api.js";
+import { errorText, sizeToApply, takesNegative, targetOf } from "./describe.js";
+import { GRID } from "./limits.js";
+import { render, saveDescribe, saveForm, state } from "./state.js";
+import type { DescribeJob, Given, Picture } from "./types.js";
+import { snap } from "./util.js";
+
+/** The first time the model is known: nothing in the form depends on it (an empty field is the card's default). */
+export function adoptDefaults(): void {
+  /* nothing to adopt */
+}
+
+/** An aspect at the model's default area (the card's: 1 MP), each side on the grid. */
+export function setAspect(a: number, b: number): void {
+  const d = state.info?.defaults;
+  const area = (d?.width ?? 1024) * (d?.height ?? 1024);
+  const h = Math.sqrt((area * b) / a);
+  state.form.width = snap((h * a) / b, GRID, 512);
+  state.form.height = snap(h, GRID, 512);
+  saveForm();
+  render();
+}
+
+/** One of its trained sizes ("WxH"). */
+export function setSize(wh: string): void {
+  const [w, h] = wh.split("x").map(Number);
+  if (!w || !h) return;
+  state.form.width = w;
+  state.form.height = h;
+  saveForm();
+  render();
+}
+
+export function randomSeed(): void {
+  state.form.seed = Math.floor(Math.random() * 1_000_000);
+  saveForm();
+  render();
+}
+
+/** Use a picture's prompt and seed again. */
+export function reuse(p: Picture): void {
+  state.form.prompt = p.prompt;
+  state.form.seed = p.seed;
+  saveForm();
+  render();
+}
+
+/** A blob as a Given: read as a data: URL, its size from the decoded image. */
+async function given(blob: Blob, name: string): Promise<Given> {
+  const url = await new Promise<string>((ok, fail) => {
+    const r = new FileReader();
+    r.onload = () => ok(String(r.result));
+    r.onerror = () => fail(r.error);
+    r.readAsDataURL(blob);
+  });
+  const size = await new Promise<[number, number]>((ok) => {
+    const im = new Image();
+    im.onload = () => ok([im.naturalWidth, im.naturalHeight]);
+    im.onerror = () => ok([0, 0]);
+    im.src = url;
+  });
+  return { url, name, w: size[0], h: size[1] };
+}
+
+export async function refreshHistory(): Promise<void> {
+  try {
+    state.history = await api.history();
+    render();
+  } catch {
+    /* transient */
+  } finally {
+    state.historyLoaded = true;
+    render();
+  }
+}
+
+/** The request the form makes: only the fields this model takes. */
+export function body(): Record<string, unknown> {
+  const f = state.form;
+  const b: Record<string, unknown> = { model: state.info?.model, prompt: f.prompt.trim(), n: f.n, response_format: "url" };
+  b.size = `${f.width}x${f.height}`;
+  if (f.steps) b.steps = f.steps;
+  if (f.seed !== null) b.seed = f.seed;
+  if (f.cfg !== null && f.cfg !== state.info?.defaults?.cfg) b.cfg = f.cfg;
+  return b;
+}
+
+export async function generate(): Promise<void> {
+  if (state.busy || !state.info || state.info.loading || !state.form.prompt.trim()) return;
+  saveForm();
+  state.busy = true;
+  state.started = performance.now();
+  state.error = null;
+  state.status = "starting";
+  render();
+  try {
+    const b = body();
+    const j = await api.generate(b, false);
+    state.results = j.data.filter((d) => d.url).map((d) => ({
+      url: d.url as string, prompt: d.revised_prompt, seed: d.seed, steps: j.nextsycl.steps, width: d.width ?? state.form.width, height: d.height ?? state.form.height,
+      seconds: j.nextsycl.seconds, wh: j.nextsycl.wh, created: j.created,
+    }));
+    const wh = j.nextsycl.wh != null ? ` · ${j.nextsycl.wh.toFixed(2)} Wh` : "";
+    state.status = `done in ${j.nextsycl.seconds.toFixed(1)} s${wh}`;
+    await refreshHistory();
+  } catch (e) {
+    state.error = e instanceof Error ? e.message : String(e);
+    state.status = "failed";
+  }
+  state.busy = false;
+  state.started = null;
+  render();
+}
+
+/* -- Describe: a picture to the prompt that would draw it (the front door's image.describe, through internal_api/describe) ----- */
+
+/** The describers the front door offers; a server run alone has no such route, and the panel says so. */
+export async function loadDescribers(): Promise<void> {
+  try {
+    state.describe.list = await api.describers();
+  } catch (e) {
+    state.describe.list = e instanceof RpcError && e.status === 404 ? "no" : state.describe.list;
+    if (state.describe.list !== "no") state.describe.error = errorText(e instanceof RpcError ? e : { message: String(e) });
+  }
+  render();
+}
+
+/** A file, a pasted or dropped image as the picture to describe. */
+export async function describePicture(blob: Blob, name: string): Promise<void> {
+  const d = state.describe;
+  d.picture = await given(blob, name);
+  d.result = null;
+  d.error = d.picture.w ? null : "that is not a picture the browser can read (PNG, JPEG or WebP)";
+  d.used = null;
+  state.panels["describe"] = true;
+  render();
+}
+
+/** A picture made here, described. */
+export async function describeMade(p: Picture): Promise<void> {
+  await describePicture(await (await fetch(p.url)).blob(), p.url.split("/").pop() ?? "picture.png");
+}
+
+/** The request the form makes: only what differs from the server's defaults is sent. */
+export function describeBody(): Record<string, unknown> {
+  const d = state.describe;
+  const f = d.form;
+  const target = targetOf(state.info);
+  const b: Record<string, unknown> = { image: d.picture?.url, target, detail: f.detail };
+  if (f.describer && f.describer !== "best") b.describer = f.describer;
+  if (f.maxWords) b.max_words = f.maxWords;
+  if (f.negative && takesNegative()) b.include_negative = true;
+  if (f.language.trim()) b.language = f.language.trim();
+  if (f.instructions.trim()) b.instructions = f.instructions.trim();
+  return b;
+}
+
+const ENDED = new Set(["done", "failed", "cancelled"]);
+
+/** Send the picture as a job and follow it (once a second) until it ends; one runs at a time. */
+export async function runDescribe(): Promise<void> {
+  const d = state.describe;
+  if (!d.picture || d.label) return;
+  const label = `page-describe-${Date.now()}`;
+  d.label = label;
+  d.job = null;
+  d.result = null;
+  d.error = null;
+  d.used = null;
+  d.started = performance.now();
+  saveDescribe();
+  render();
+  try {
+    let job: DescribeJob = await api.describe({ ...describeBody(), label });
+    while (d.label === label) {
+      d.job = job;
+      render();
+      if (ENDED.has(job.state)) break;
+      await new Promise((ok) => setTimeout(ok, 1000));
+      job = await api.describeJob(label);
+    }
+    if (job.state === "done" && job.result) {
+      d.result = job.result;
+      d.prompt = job.result.prompt;
+      d.negative = job.result.negative_prompt ?? "";
+    } else {
+      d.error = errorText(job.error ?? { code: job.state });
+    }
+  } catch (e) {
+    d.error = errorText(e instanceof RpcError ? e : { message: String(e) });
+  }
+  if (d.label === label) d.label = null;
+  d.started = null;
+  render();
+}
+
+/** Stop the job by its label (a bare id is refused by the server: it would stop what is not ours). The loop sees the
+ *  job end `cancelled`. */
+export async function cancelDescribe(): Promise<void> {
+  const label = state.describe.label;
+  if (!label) return;
+  try {
+    await api.describeCancel(label);
+  } catch (e) {
+    state.describe.error = errorText(e instanceof RpcError ? e : { message: String(e) });
+    render();
+  }
+}
+
+/** The description into the form: the prompt (and the negative where this model reads one), and the size it suggests
+ *  where the form's grid takes it. */
+export function useDescription(): void {
+  const d = state.describe;
+  const r = d.result;
+  if (!r) return;
+  state.form.prompt = d.prompt.trim();
+  const said = ["prompt"];
+  
+  const size = sizeToApply(r.suggested_size);
+  if (size) {
+    [state.form.width, state.form.height] = size;
+    said.push(`size ${size[0]}×${size[1]}`);
+  }
+  saveForm();
+  d.used = `in the form: ${said.join(", ")}`;
+  render();
+}
