@@ -1370,6 +1370,8 @@ impl ImageServer {
         });
         *p.lock().unwrap() = json!({"busy": false});
         let pics = pics.map_err(|e| crate::engine_status(e, 400))?;
+        // what the engine really ran when it rewrote the prompt (Ideogram's magic prompt)
+        let revised = engine.revised_prompt();
         let seconds = t0.elapsed().as_secs_f64();
         // the card's energy over the request (its counter's rise), watt-hours
         let wh = match (j0, self.tele.joules()) {
@@ -1380,18 +1382,24 @@ impl ImageServer {
         let mut data = Vec::new();
         for (i, pic) in pics.iter().enumerate() {
             let s = seed + i as u64;
-            let meta = [("prompt", prompt.clone()), ("model", self.model.clone()), ("seed", s.to_string()),
+            let mut meta = vec![("prompt", prompt.clone()), ("model", self.model.clone()), ("seed", s.to_string()),
                         ("size", format!("{}x{}", pic.width, pic.height)), ("steps", steps.to_string()), ("loras", lora_txt.join(",")),
                         ("seconds", format!("{seconds:.2}")), ("wh", wh.map(|w| format!("{:.3}", w / pics.len() as f64)).unwrap_or_default()),
                         ("pictures", if n_pics > 0 { n_pics.to_string() } else { String::new() })];
+            if let Some(r) = &revised {
+                meta.push(("revised_prompt", r.clone()));
+            }
             let png = pic.png_bytes(&meta).map_err(|e| (500u16, e))?;
-            let mut item = json!({"revised_prompt": prompt, "seed": s, "width": pic.width, "height": pic.height});
+            let mut item = json!({"revised_prompt": revised.as_deref().unwrap_or(&prompt), "seed": s, "width": pic.width, "height": pic.height});
+            if revised.is_some() {
+                item["magic_prompt"] = json!(true);
+            }
             if let Some(dir) = &self.out_dir {
                 let name = format!("{}-{}-{s}.png", unique(), self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
                 std::fs::write(dir.join(&name), &png).map_err(|e| (500u16, format!("{}: {e}", dir.display())))?;
                 let link = format!("{base}/v1/images/files/{name}");
                 let mut h = self.history.lock().unwrap();
-                h.push_front(json!({"url": format!("/v1/images/files/{name}"), "prompt": prompt, "seed": s, "steps": steps,
+                h.push_front(json!({"url": format!("/v1/images/files/{name}"), "prompt": prompt, "revised_prompt": revised, "seed": s, "steps": steps,
                                     "width": pic.width, "height": pic.height, "loras": lora_txt, "seconds": seconds,
                                     "wh": wh.map(|w| w / pics.len() as f64), "pictures": n_pics, "created": now()}));
                 h.truncate(200);

@@ -340,6 +340,11 @@ pub trait ImageEngine: Send + Sync {
     fn steps_for(&self, req: &ImageRequest) -> u32 {
         req.steps.unwrap_or(self.defaults().steps)
     }
+    /// the prompt the last `generate` really ran when it rewrote the request's (a model's own prompt rewriting: Ideogram's magic
+    /// prompt writes a JSON caption); None: the request's went in as it was
+    fn revised_prompt(&self) -> Option<String> {
+        None
+    }
     /// seconds the load took
     fn load_seconds(&self) -> f64;
     /// make the request's pictures, reporting each step (an error from `progress` stops it there: a cancel)

@@ -177,3 +177,7 @@ figure.pic .acts .tbtn{margin-left:0;text-decoration:none}
 .describe textarea.short{height:64px}
 .describe label.wide{display:flex;flex-direction:column;gap:4px;margin:8px 0}
 .hint.warn{color:#f59e0b}
+figure.pic details.revised{padding:0 8px 8px;font-size:12px;color:#9ca3af}
+figure.pic details.revised summary{cursor:pointer}
+details.revised pre{white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto;background:#0f172a;border-radius:6px;padding:8px;margin:6px 0 0;color:#cbd5e1;text-align:left}
+.zoom .zcap details.revised{text-align:left}

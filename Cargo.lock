@@ -1371,6 +1371,7 @@ dependencies = [
  "nextsycl-image",
  "nextsycl-qwen3vl",
  "nextsycl-tok",
+ "serde_json",
 ]
 
 [[package]]

@@ -797,7 +797,10 @@ export interface OcrPromptInfo {
 export interface PictureMade {
   url?: string | null;
   b64_json?: string | null;
+  /** the prompt the model ran: the request's, or the caption its own magic prompt wrote from it (Ideogram) */
   revised_prompt: string;
+  /** the model rewrote the prompt (magic prompt): `revised_prompt` is the rewrite */
+  magic_prompt?: boolean | null;
   seed: number;
   width: number;
   height: number;

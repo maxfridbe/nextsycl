@@ -242,23 +242,29 @@ export function Create() {
             <input attrs={{ type: "checkbox" }} props={{ checked: f.rgba }} on={{ change: () => set("rgba", !f.rgba) }} /> transparent (RGBA)
           </label>}
         </div>
-        {(info?.options ?? []).length
+      </Section>
+      {(info?.options ?? []).length
           ? <div class="row">
-              {(info?.options ?? []).map((o) => (
-                <label attrs={{ title: o.help }}>{o.name}
-                  <input
-                    attrs={{ type: "text", placeholder: o.value || "on" }}
-                    props={{ value: f.options[o.name] ?? "" }}
-                    on={{ change: (e: Event) => {
-                      state.form.options[o.name] = (e.target as HTMLInputElement).value;
-                      saveForm(); render();
-                    } }}
-                  />
-                </label>
-              ))}
+              {(info?.options ?? []).map((o) => {
+                const choices = /^[\w.-]+(\|[\w.-]+)+$/.test(o.value) ? o.value.split("|") : null;
+                const change = (e: Event) => {
+                  state.form.options[o.name] = (e.target as HTMLInputElement | HTMLSelectElement).value;
+                  saveForm(); render();
+                };
+                // a value that lists its choices ("1|0") is a choice; "default" leaves it to the engine
+                return (
+                  <label attrs={{ title: o.help }}>{o.name}
+                    {choices
+                      ? <select props={{ value: f.options[o.name] ?? "" }} on={{ change }}>
+                          <option attrs={{ value: "" }}>default</option>
+                          {choices.map((c) => <option attrs={{ value: c }}>{c}</option>)}
+                        </select>
+                      : <input attrs={{ type: "text", placeholder: o.value || "on" }} props={{ value: f.options[o.name] ?? "" }} on={{ change }} />}
+                  </label>
+                );
+              })}
             </div>
           : null}
-      </Section>
       {info?.edits
         ? <Section id="pictures" title={`Pictures (${state.pictures.length ? `${state.pictures.length}: an edit` : "none: a new picture"})`}>
             <Pictures />

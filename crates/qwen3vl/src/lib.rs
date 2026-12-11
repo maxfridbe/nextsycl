@@ -19,6 +19,7 @@
 //! prompt (an edit's reference pictures through the vision tower) are not read yet.
 
 pub mod chat;
+pub mod lora;
 pub mod vision;
 
 use std::path::Path;

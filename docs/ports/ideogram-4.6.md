@@ -15,7 +15,7 @@ gated: the account must accept the terms on `ideogram-ai/Ideogram-4.6-dev-Comfy`
 | text encoder | `text_encoders/qwen3vl_8b_int8_convrot.safetensors` of that repository - **byte-identical to Qwen-Image 2.1's** (all 1,258 tensors compared by SHA-256 on 2026-12-11), so the cards name `qwen-image-21-te-int8` and download nothing; `qwen3vl_8b_bf16.safetensors` (17.5 GB) is the parity reference | 9.35 GB |
 | VAE | `vae/flux2-vae.safetensors` (the FLUX.2 VAE in the original LDM naming: `decoder.up.N.block.M`, `encoder.quant_conv`; the engine reads this and diffusers' naming) | 336 MB |
 | tokenizer | Qwen3-VL's `tokenizer.json` (`qwen-image-21-tokenizer`): its vocabulary and merges are identical to the `qwen25_tokenizer` ComfyUI ships for this model | 11 MB |
-| magic prompt LoRA | `loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors` (840 MB; A / B pairs with an `alpha` each over the language model's projections and the vision tower, 1,104 tensors) - **not ported, see below** | 0.84 GB |
+| magic prompt LoRA | `loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors` (840 MB; ComfyUI's merged form) - not read: the engine reads Ideogram's own `magic_prompt_lora/` folder (`adapter_model.safetensors` fp32 PEFT r 128 / alpha 32, `adapter_config.json`, `lm_head.safetensors` bf16 1.24 GB, `system_prompts.json`, `generation_config.json`; the cards' `magic-*` roles, gated, pinned to revision 3293483f) instead | 0.84 GB |
 
 Cards: `model-cards/image/ideogram-4.6-dev-q6k.yml`, `ideogram-4.6-dev-q4km.yml`; guide `model-cards/guides/ideogram-4.6.md`.
 
@@ -120,13 +120,53 @@ files are read once and the page cache gives the rest back. On a 32 GiB card wit
 
 ### Not done
 
-- **The magic prompt** (the LoRA on the text encoder that writes the JSON caption the DiT is trained on, and the edit's instruction caption).
-  The LoRA file is downloaded and its 1,104 tensors inspected; it needs the language model generating (the existing `Writer` in `crates/qwen3vl`
-  does that for the int8 file) with LoRA side paths on every projection in both the prefill and the one-row decode paths, top-k / top-p sampling,
-  and the system prompts ComfyUI's node carries (text of the LoRA's training, about 3 KB, kept out of this repository with ComfyUI's code until
-  the owner says it may be quoted). Prompts are best written as the long description / JSON caption by the user until then.
+- **The magic prompt for edits** (one call, `image_to_image`: the reference pictures shown to the vision tower with the LoRA on it too, `{"instruction_caption": ...}`): needs
+  Qwen3-VL's vision tower in the text encoder (not loaded: the int8 file's vision part is not used by this engine) with the visual LoRA keys. An explicit
+  `magic-prompt 1` on an edit is an error; the default leaves edits as they are.
 - `Ideogram46Snapback` (the edit workflow's post-processing that blends unchanged regions back from the reference): not ported.
 - The text encoder is the int8 file only (the bf16 file is used for the reference).
+
+### Magic prompt (2026-12-11)
+
+Text-to-image only. Official behaviour (`Qwen3VlLoraMagicPrompt` in Ideogram's repository; the diffusers pipeline does not rewrite, the command line does, by default):
+call 1 (system `text_to_image_brief`, user `Aspect ratio: A\nPrompt: TEXT`) gives `{aspect_ratio, prompt}`; call 2 (system `text_to_image_caption`, user with the brief)
+gives the caption JSON, post-processed (fences stripped, `aspect_ratio` and every `bbox` dropped, element keys put in Ideogram's order, minified, no ASCII escaping).
+Sampling from `generation_config.json` (temperature 0.7, top-k 20, top-p 0.8), seeded by the request's seed; greedy for parity. The system prompts are read from the card's file at run time
+(never quoted in this repository; an architecture test checks that).
+
+Engine: `crates/qwen3vl` `Writer` gains LoRA side paths (`lora.rs`: A matrices of a layer's parts stacked into one `[parts r, k]` matrix, B block-diagonal with alpha / r folded in, applied as
+`linear` then `linear_acc` - no new kernel; 1.93 GiB f32 on the card for the language tower) and a separate bf16 head, top-k, and a per-step logits trace for checks.
+Loaded for a rewrite and dropped after; the engine's load reserves its room (adapter + head + key / value cache of 1,400 + max_new rows + 256 MB) so the DiT keeps fewer blocks half
+when the encoder shares its card. Rewrites are cached (directive 1: seed | aspect | cap | prompt, 16 entries). Request option `magic-prompt` (1|0, default 1; `NS_IDEO_MAGIC_PROMPT`),
+`magic-tokens` (default 2048, Ideogram's 4096; a cut-off answer is an error); the rewritten caption is the answer's `revised_prompt` (OpenAI's own field; so nothing custom on /v1), also in the PNG's settings and the history.
+
+Parity (B65, `nextsycl image check DIR --stages magic`, against `reference/ideogram46/ref_magic.py`: transformers Qwen3-VL on the bf16 text encoder + Ideogram's hook LoRA + the folder's head, CPU, greedy, 48 tokens):
+
+| call | prompt tokens | greedy tokens | logits (relative L2, per step) |
+|---|---|---|---|
+| brief | 287 vs 287, identical | 48 of 48 agree | first 9.9e-2, median 3.6e-2, worst 9.9e-2 |
+| caption | 323 vs 323, identical | 48 of 48 agree | first 7.4e-2, median 2.8e-2, worst 1.1e-1; cosine at worst 0.994 |
+
+The logit error is the int8 ConvRot text encoder against the bf16 one (the same size as Qwen-Image's TE check), not the LoRA path: the tokens do not move. Speed: 25-27 tg tok/s in the check, 16-23 tg tok/s
+in full requests on a B65 (the cache grows); a whole text-to-image request with the rewrite 62 s (page, B65: brief 364 + caption 467 tokens) against 21 s without.
+
+Page (`image serve --here`, my build, B65, headless Chromium at 1280 and 390 px): the engine's `options` appear as a select (`magic-prompt`: default / 1 / 0) and a text field; the revised prompt is a folded block under the picture
+(`details.revised`, also in the zoom). Edit with one picture worked (26 s). Screenshots were kept outside the repository. Finding: the options sat inside the folded Sampling section; they are now an open row under it.
+
+**Plain-poster prompts**: with `magic-prompt 0` a short prompt like "a minimalist travel poster ... headline LAKE ALDER" (seed 11, 1024 x 1024) comes out as a poster *picture* on a grey checkerboard (no alpha: the pixels are painted);
+the same seed with the rewrite gives a full-frame poster. Garden-path and still-life prompts without the rewrite are normal photographs. The pipeline has no flag for it (no background / alpha / style input; `Snapback` only runs
+on edits with a reference of the output's size). So it is the model's behaviour on short plain prompts that name a printed object, avoided by the JSON caption (the magic prompt's job), not a port bug; DiT, VAE and encoder parity
+above are stage-wise against ComfyUI. Not run: a whole-pipeline CPU reference of the poster (a 34-block 8B pass x 12 steps).
+
+### VRAM (B65, 1,024 x 1,024, `NS_IDEO_EXPAND=0`, the card's free memory sampled every 2 s, so a short peak can be missed)
+
+| card | a picture | with the magic prompt |
+|---|---|---|
+| Q6_K | 17.8 GiB | 20.7 GiB |
+| Q4_K_M | 15.6 GiB | 18.9 GiB |
+
+With the default `auto` expansion the engine fills spare room (Q6_K 18.7 / 22.9 GiB): the cards' `vram_gib` are the first set rounded up (21 and 19). Q4_K_M, once (seed 5, "three pears and a blue jug"): a clean photograph,
+same composition quality as Q6_K's; no visible banding or lettering damage.
 
 ### Optimisation round (B65, 2026-12-11; the B70 was busy with the front door's work)
 

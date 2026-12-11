@@ -17,11 +17,14 @@
 //! sizes), ~0.9 MB a token over 36 layers. The products are the shared kernels' (int8 linear, RMS + RoPE, causal
 //! attention by rows); nothing is tuned for writing - this is a describer of a few hundred tokens, not a chat engine.
 
+use std::path::Path;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use nextsycl_core::{DevBuf, Error, Result};
 use nextsycl_diffusion::kernels::{none, Dt, Nsd};
 
+use crate::lora::Lora;
 use crate::{ge, upload_f32, vision, TextEncoder, EPS, GROUP, HEAD};
 
 /// The output head on the card: int8 rows [vocab, hidden] and a scale a row
@@ -32,6 +35,13 @@ pub struct Writer {
     pub vocab: usize,
     /// whether the head is the token embedding (the file has no lm_head)
     pub tied: bool,
+    /// the head is bfloat16 rows [vocab, hidden] (a LoRA's own `lm_head.safetensors`) rather than int8 ConvRot: `w` holds
+    /// them, `s` is unused
+    bf16: bool,
+    /// a LoRA on the language model's projections (side paths in the prompt's pass and every token's)
+    lora: Option<Lora>,
+    /// when set, every step's logits are kept here (a check compares them with the reference's)
+    pub trace: Mutex<Option<Vec<Vec<f32>>>>,
 }
 
 /// How a writing ended
@@ -68,12 +78,13 @@ pub struct Written {
     pub finish: Finish,
 }
 
-/// How to write: at most `max_tokens`; `temperature` 0 greedy, else sampled over the tokens within `top_p` with `seed`;
-/// `stop` the end-of-turn ids
+/// How to write: at most `max_tokens`; `temperature` 0 greedy, else sampled over the `top_k` most likely tokens (0: all)
+/// within `top_p` with `seed` (transformers' order: temperature, top-k, top-p); `stop` the end-of-turn ids
 #[derive(Clone, Debug)]
 pub struct WriteOptions {
     pub max_tokens: usize,
     pub temperature: f32,
+    pub top_k: usize,
     pub top_p: f32,
     pub seed: u64,
     pub stop: Vec<u32>,
@@ -110,14 +121,18 @@ impl Rng {
 }
 
 /// The token to write from the logits: the largest at temperature 0, else one drawn from the softmax at `temperature`
-/// over the most likely tokens whose probabilities sum to `top_p`
-fn pick(logits: &[f32], temperature: f32, top_p: f32, rng: &mut Rng) -> u32 {
+/// over the `top_k` most likely tokens (0: all) and, of those, the most likely whose probabilities sum to `top_p`
+fn pick(logits: &[f32], temperature: f32, top_k: usize, top_p: f32, rng: &mut Rng) -> u32 {
     let best = logits.iter().enumerate().fold(0usize, |b, (i, v)| if *v > logits[b] { i } else { b });
     if temperature <= 0.0 {
         return best as u32;
     }
     let mx = logits[best];
     let mut p: Vec<(u32, f64)> = logits.iter().enumerate().map(|(i, v)| (i as u32, (((v - mx) / temperature) as f64).exp())).collect();
+    if top_k > 0 && top_k < p.len() {
+        p.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        p.truncate(top_k);
+    }
     p.sort_by(|a, b| b.1.total_cmp(&a.1));
     let total: f64 = p.iter().map(|x| x.1).sum();
     let mut keep = 0;
@@ -168,12 +183,37 @@ impl Writer {
     /// The head and the final norm of `enc`'s file (lm_head, else the tied token embedding); refused for a file
     /// without a final norm (a text encoder cut short: it cannot write)
     pub fn new(enc: &TextEncoder) -> Result<Writer> {
+        Self::new_with(enc, None, None)
+    }
+
+    /// The same with a head of its own - bfloat16 rows [vocab, hidden] in `head` (a LoRA's `lm_head.safetensors`, for an
+    /// encoder file that carries none) - and a LoRA on the projections
+    pub fn new_with(enc: &TextEncoder, head: Option<&Path>, lora: Option<Lora>) -> Result<Writer> {
         let st = &enc.file;
         let norm_name = format!("{}norm.weight", enc.prefix);
         if st.tensor(&norm_name).is_none() {
             return Err(Error("the file has no final norm (a text encoder cut short): it cannot write text".into()));
         }
         let norm = upload_f32(&enc.gpu, &st.f32(&norm_name).map_err(ge)?)?;
+        if let Some(path) = head {
+            let hs = nextsycl_gguf::safetensors::SafeTensors::open(path).map_err(ge)?;
+            let t = hs.need("lm_head.weight").map_err(ge)?;
+            if t.dtype != "BF16" || t.shape.len() != 2 || t.shape[1] != enc.hidden as u64 {
+                return Err(Error(format!("{}: lm_head.weight {} {:?}, not bfloat16 rows of {}", path.display(), t.dtype, t.shape, enc.hidden)));
+            }
+            let w = DevBuf::new(&enc.gpu, t.bytes as usize)?;
+            // in slices: the host copy stays small
+            let mut at = 0u64;
+            let mut buf = vec![0u8; 64 << 20];
+            while at < t.bytes {
+                let n = ((t.bytes - at) as usize).min(buf.len());
+                hs.read_into(t, at, &mut buf[..n]).map_err(ge)?;
+                w.write(at as usize, &buf[..n])?;
+                at += n as u64;
+            }
+            let s = DevBuf::new(&enc.gpu, 4)?;
+            return Ok(Writer { w, s, norm, vocab: t.shape[0] as usize, tied: false, bf16: true, lora, trace: Mutex::new(None) });
+        }
         let (name, tied) = if st.tensor("lm_head.weight").is_some() { ("lm_head".to_string(), false) } else { (format!("{}embed_tokens", enc.prefix), true) };
         let t = st.need(&format!("{name}.weight")).map_err(ge)?;
         if t.dtype != "I8" || t.shape.get(1).copied() != Some(enc.hidden as u64) {
@@ -189,7 +229,12 @@ impl Writer {
         let w = DevBuf::new(&enc.gpu, bytes.len())?;
         w.write(0, &bytes)?;
         let s = upload_f32(&enc.gpu, &st.f32(&format!("{name}.weight_scale")).map_err(ge)?)?;
-        Ok(Writer { w, s, norm, vocab, tied })
+        Ok(Writer { w, s, norm, vocab, tied, bf16: false, lora, trace: Mutex::new(None) })
+    }
+
+    /// Bytes the key / value caches of a writing of `rows` tokens take on the card
+    pub fn cache_bytes(enc: &TextEncoder, rows: usize) -> u64 {
+        (enc.layers.len() * rows * (enc.heads + 2 * enc.kv_heads) * HEAD * 4) as u64
     }
 
     /// The prompt `ids` (pictures `seen` at their `<|image_pad|>` runs) read, then tokens written until a stop id,
@@ -244,18 +289,34 @@ impl Writer {
             let gu = DevBuf::f32(gpu, s * 2 * f)?;
             let act = DevBuf::f32(gpu, s * f)?;
             let cs = upload_f32(gpu, &rotations(&pos, enc.theta))?;
+            let side = match &self.lora {
+                Some(l) => Some((l, DevBuf::f32(gpu, s * l.widest)?)),
+                None => None,
+            };
             for (li, (l, c)) in enc.layers.iter().zip(&caches).enumerate() {
                 nsd.rms_norm_mod(x.ptr(), Dt::F32, s, d, l.in_norm.ptr(), EPS, none(), none(), none(), hb.ptr(), Dt::F32)?;
                 nsd.int8_linear(hb.ptr(), Dt::F32, s, d, l.qkv.ptr(), qkv_w, l.qkv_s.ptr(), qkv_w, none(), c.ptr(), Dt::F32, GROUP)?;
+                if let Some((lo, t)) = &side {
+                    lo.layers[li].qkv.add(nsd, hb.ptr(), s, c.ptr(), t)?;
+                }
                 nsd.rms_rope(c.ptr(), Dt::F32, s, h, HEAD, qkv_w, l.q_norm.ptr(), EPS, cs.ptr(), HEAD)?;
                 nsd.rms_rope(f32p(c, h * HEAD), Dt::F32, s, kv, HEAD, qkv_w, l.k_norm.ptr(), EPS, cs.ptr(), HEAD)?;
                 nsd.attention_causal(c.ptr(), f32p(c, h * HEAD), f32p(c, (h + kv) * HEAD), Dt::F32, s, h, kv, HEAD, qkv_w, qkv_w, att.ptr())?;
                 nsd.int8_linear(att.ptr(), Dt::F32, s, h * HEAD, l.o.ptr(), d, l.o_s.ptr(), d, none(), ob.ptr(), Dt::F32, GROUP)?;
+                if let Some((lo, t)) = &side {
+                    lo.layers[li].o.add(nsd, att.ptr(), s, ob.ptr(), t)?;
+                }
                 nsd.gate_add(x.ptr(), Dt::F32, s, d, ob.ptr(), Dt::F32, none(), none())?;
                 nsd.rms_norm_mod(x.ptr(), Dt::F32, s, d, l.post_norm.ptr(), EPS, none(), none(), none(), hb.ptr(), Dt::F32)?;
                 nsd.int8_linear(hb.ptr(), Dt::F32, s, d, l.gu.ptr(), 2 * f, l.gu_s.ptr(), 2 * f, none(), gu.ptr(), Dt::F32, GROUP)?;
+                if let Some((lo, t)) = &side {
+                    lo.layers[li].gu.add(nsd, hb.ptr(), s, gu.ptr(), t)?;
+                }
                 nsd.swiglu(gu.ptr(), Dt::F32, s, f, act.ptr(), Dt::F32)?;
                 nsd.int8_linear(act.ptr(), Dt::F32, s, f, l.down.ptr(), d, l.down_s.ptr(), d, none(), ob.ptr(), Dt::F32, GROUP)?;
+                if let Some((lo, t)) = &side {
+                    lo.layers[li].down.add(nsd, act.ptr(), s, ob.ptr(), t)?;
+                }
                 nsd.gate_add(x.ptr(), Dt::F32, s, d, ob.ptr(), Dt::F32, none(), none())?;
                 for ((st, len), v) in runs.iter().zip(seen) {
                     if let Some(ds) = v.deep.get(li) {
@@ -274,12 +335,29 @@ impl Writer {
         let logits = DevBuf::f32(gpu, self.vocab)?;
         x1.copy_within(0, &x, (s - 1) * d * 4, d * 4)?;
         drop(x);
+        let xb = DevBuf::new(gpu, d * 2)?;
         let head = |x1: &DevBuf| -> Result<Vec<f32>> {
             nsd.rms_norm_mod(x1.ptr(), Dt::F32, 1, d, self.norm.ptr(), EPS, none(), none(), none(), hb1.ptr(), Dt::F32)?;
-            nsd.int8_linear(hb1.ptr(), Dt::F32, 1, d, self.w.ptr(), self.vocab, self.s.ptr(), self.vocab, none(), logits.ptr(), Dt::F32, GROUP)?;
+            if self.bf16 {
+                // the row as bfloat16 (the zeroed buffer plus the float row), a bfloat16 product, the logits as float32
+                xb.write(0, &vec![0u8; d * 2])?;
+                nsd.gate_add(xb.ptr(), Dt::BF16, 1, d, hb1.ptr(), Dt::F32, none(), none())?;
+                nsd.linear(xb.ptr(), Dt::BF16, 1, d, self.w.ptr(), self.vocab, none(), logits.ptr(), Dt::F32)?;
+            } else {
+                nsd.int8_linear(hb1.ptr(), Dt::F32, 1, d, self.w.ptr(), self.vocab, self.s.ptr(), self.vocab, none(), logits.ptr(), Dt::F32, GROUP)?;
+            }
             nsd.wait()?;
-            logits.to_f32()
+            let lg = logits.to_f32()?;
+            if let Some(t) = self.trace.lock().unwrap().as_mut() {
+                t.push(lg.clone());
+            }
+            Ok(lg)
         };
+        let side1 = match &self.lora {
+            Some(l) => Some((l, DevBuf::f32(gpu, l.widest)?)),
+            None => None,
+        };
+
         let mut lg = head(&x1)?;
         let prompt_seconds = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
@@ -289,7 +367,7 @@ impl Writer {
         let mut finish = Finish::Length;
         let mut row = s;
         while out.len() < o.max_tokens {
-            let t = pick(&lg, o.temperature, o.top_p, &mut rng);
+            let t = pick(&lg, o.temperature, o.top_k, o.top_p, &mut rng);
             if o.stop.contains(&t) {
                 finish = Finish::Stop;
                 break;
@@ -310,10 +388,13 @@ impl Writer {
             // the token through every layer at `row`, its text position `next`
             x1.write(0, &enc.embed(&[t])?.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
             let cs1 = upload_f32(gpu, &rotations(&[[next; 3]], enc.theta))?;
-            for (l, c) in enc.layers.iter().zip(&caches) {
+            for (li, (l, c)) in enc.layers.iter().zip(&caches).enumerate() {
                 let r = f32p(c, row * qkv_w);
                 nsd.rms_norm_mod(x1.ptr(), Dt::F32, 1, d, l.in_norm.ptr(), EPS, none(), none(), none(), hb1.ptr(), Dt::F32)?;
                 nsd.int8_linear(hb1.ptr(), Dt::F32, 1, d, l.qkv.ptr(), qkv_w, l.qkv_s.ptr(), qkv_w, none(), r, Dt::F32, GROUP)?;
+                if let Some((lo, t)) = &side1 {
+                    lo.layers[li].qkv.add(nsd, hb1.ptr(), 1, r, t)?;
+                }
                 nsd.rms_rope(r, Dt::F32, 1, h, HEAD, qkv_w, l.q_norm.ptr(), EPS, cs1.ptr(), HEAD)?;
                 nsd.rms_rope(f32p(c, row * qkv_w + h * HEAD), Dt::F32, 1, kv, HEAD, qkv_w, l.k_norm.ptr(), EPS, cs1.ptr(), HEAD)?;
                 match attend {
@@ -321,11 +402,20 @@ impl Writer {
                     None => nsd.attention_causal_rows(c.ptr(), f32p(c, h * HEAD), f32p(c, (h + kv) * HEAD), Dt::F32, row, 1, h, kv, HEAD, qkv_w, qkv_w, att1.ptr())?,
                 }
                 nsd.int8_linear(att1.ptr(), Dt::F32, 1, h * HEAD, l.o.ptr(), d, l.o_s.ptr(), d, none(), o1.ptr(), Dt::F32, GROUP)?;
+                if let Some((lo, t)) = &side1 {
+                    lo.layers[li].o.add(nsd, att1.ptr(), 1, o1.ptr(), t)?;
+                }
                 nsd.gate_add(x1.ptr(), Dt::F32, 1, d, o1.ptr(), Dt::F32, none(), none())?;
                 nsd.rms_norm_mod(x1.ptr(), Dt::F32, 1, d, l.post_norm.ptr(), EPS, none(), none(), none(), hb1.ptr(), Dt::F32)?;
                 nsd.int8_linear(hb1.ptr(), Dt::F32, 1, d, l.gu.ptr(), 2 * f, l.gu_s.ptr(), 2 * f, none(), gu1.ptr(), Dt::F32, GROUP)?;
+                if let Some((lo, t)) = &side1 {
+                    lo.layers[li].gu.add(nsd, hb1.ptr(), 1, gu1.ptr(), t)?;
+                }
                 nsd.swiglu(gu1.ptr(), Dt::F32, 1, f, act1.ptr(), Dt::F32)?;
                 nsd.int8_linear(act1.ptr(), Dt::F32, 1, f, l.down.ptr(), d, l.down_s.ptr(), d, none(), o1.ptr(), Dt::F32, GROUP)?;
+                if let Some((lo, t)) = &side1 {
+                    lo.layers[li].down.add(nsd, act1.ptr(), 1, o1.ptr(), t)?;
+                }
                 nsd.gate_add(x1.ptr(), Dt::F32, 1, d, o1.ptr(), Dt::F32, none(), none())?;
             }
             lg = head(&x1)?;
@@ -344,15 +434,27 @@ mod tests {
     #[test]
     fn a_pick_is_greedy_at_zero_and_seeded_above() {
         let lg = [0.1f32, 2.0, 1.9, -3.0];
-        assert_eq!(pick(&lg, 0.0, 1.0, &mut Rng(1)), 1);
+        assert_eq!(pick(&lg, 0.0, 0, 1.0, &mut Rng(1)), 1);
         // top_p small: only the most likely is left
-        assert_eq!(pick(&lg, 1.0, 0.01, &mut Rng(7)), 1);
+        assert_eq!(pick(&lg, 1.0, 0, 0.01, &mut Rng(7)), 1);
         // the same seed, the same draws
-        let a: Vec<u32> = { let mut r = Rng(42); (0..20).map(|_| pick(&lg, 1.0, 0.95, &mut r)).collect() };
-        let b: Vec<u32> = { let mut r = Rng(42); (0..20).map(|_| pick(&lg, 1.0, 0.95, &mut r)).collect() };
+        let a: Vec<u32> = { let mut r = Rng(42); (0..20).map(|_| pick(&lg, 1.0, 0, 0.95, &mut r)).collect() };
+        let b: Vec<u32> = { let mut r = Rng(42); (0..20).map(|_| pick(&lg, 1.0, 0, 0.95, &mut r)).collect() };
         assert_eq!(a, b);
         assert!(a.iter().all(|t| *t != 3), "the unlikely tail is cut by top_p");
         assert!(a.contains(&1) && a.contains(&2));
+    }
+
+    #[test]
+    fn top_k_keeps_only_the_k_most_likely() {
+        let lg = [0.0f32, 3.0, 2.9, 2.8, 1.0, -1.0];
+        // k 2 at a hot temperature: only the two largest ever come out, and both do
+        let mut r = Rng(3);
+        let drawn: Vec<u32> = (0..200).map(|_| pick(&lg, 5.0, 2, 1.0, &mut r)).collect();
+        assert!(drawn.iter().all(|t| *t == 1 || *t == 2));
+        assert!(drawn.contains(&1) && drawn.contains(&2));
+        // k 1 is greedy
+        assert!((0..20).all(|i| pick(&lg, 2.0, 1, 1.0, &mut Rng(i)) == 1));
     }
 
     #[test]

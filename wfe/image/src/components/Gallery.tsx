@@ -11,6 +11,12 @@ function meta(p: Picture): string {
     (p.loras.length ? ` · ${p.loras.join(", ")}` : "");
 }
 
+/** The prompt a model wrote from the request's (Ideogram's magic prompt), folded away until asked for */
+function Revised(props: { p: Picture }) {
+  const r = props.p.revised_prompt;
+  return r ? <details class="revised"><summary>magic prompt (the caption the model read)</summary><pre>{r}</pre></details> : null;
+}
+
 function Card(props: { p: Picture; big: boolean }) {
   const p = props.p;
   return (
@@ -29,6 +35,7 @@ function Card(props: { p: Picture; big: boolean }) {
           <a class="tbtn" attrs={{ href: p.url, download: p.url.split("/").pop() ?? "picture.png" }}>save</a>
         </span>
       </figcaption>
+      {props.big ? <Revised p={p} /> : null}
     </figure>
   );
 }
@@ -51,7 +58,7 @@ export function Zoom() {
   return (
     <div class="zoom" on={{ click: close }}>
       <img attrs={{ src: p.url, alt: p.prompt }} />
-      <div class="zcap">{p.prompt}<br /><span class="hint">{meta(p)}</span></div>
+      <div class="zcap" on={{ click: (e: Event) => e.stopPropagation() }}>{p.prompt}<br /><span class="hint">{meta(p)}</span><Revised p={p} /></div>
     </div>
   );
 }

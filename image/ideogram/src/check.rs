@@ -10,6 +10,8 @@
 //!   vae     vae_z [128, h, w]                    -> vae_rgb [3, H, W]
 //!   vaeenc  vae_img [3, H, W]                    -> vae_enc [128, H/16, W/16] (the DiT's normalization)
 //!   te      prompt.txt                           -> te_taps [L, 53248] (ids exactly)
+//!   magic   mp_call.txt, mp_aspect.txt, mp_text.txt -> mp_ids (the call's prompt tokens, exactly), mp_gen (the greedy tokens),
+//!           mp_logits [N, vocab] (the head's logits at each token): the magic prompt's LoRA and head, one call
 //! ```
 
 use std::path::Path;
@@ -76,6 +78,62 @@ fn ref_grids(dir: &Path) -> Vec<(Vec<f32>, usize, usize)> {
     (0..).map_while(|k| read_npy(&dir.join(format!("ref_{k}.npy"))).ok()).map(|(s, v)| (f32s(v), s[1], s[2])).collect()
 }
 
+/// The magic prompt's writer against transformers' greedy generate with the LoRA hooked on (reference/ideogram46/ref_magic.py): the
+/// prompt's tokens must be identical, and the engine's greedy tokens and logits are compared while they agree
+fn magic(m: &Ideogram, dir: &Path, log: &mut dyn FnMut(String)) -> Result<f64> {
+    use nextsycl_qwen3vl::chat::WriteOptions;
+    let files = m.magic.as_ref().ok_or_else(|| Error("magic: the engine has no magic prompt files".into()))?;
+    let te = m.encoder()?;
+    let read = |n: &str| std::fs::read_to_string(dir.join(n)).map_err(|e| Error(format!("{n}: {e}")));
+    let prompts = crate::magic::read_prompts(&files.prompts)?;
+    let s = crate::magic::read_sampling(&files.sampling)?;
+    let call = read("mp_call.txt")?;
+    let system = if call.trim() == "caption" { &prompts.caption } else { &prompts.brief };
+    let rendered = crate::magic::chat(system, &crate::magic::user_turn(read("mp_aspect.txt")?.trim(), &read("mp_text.txt")?));
+    let ids = te.tokenize(&rendered);
+    let want_ids: Vec<u32> = read_npy(&dir.join("mp_ids.npy"))?.1.iter().map(|x| *x as u32).collect();
+    let same = ids == want_ids;
+    log(format!("magic prompt tokens         {} ({} vs {} ids)", if same { "identical" } else { "DIFFER" }, ids.len(), want_ids.len()));
+    let mut worst: f64 = if same { 0.0 } else { 1.0 };
+    let want_gen: Vec<u32> = read_npy(&dir.join("mp_gen.npy"))?.1.iter().map(|x| *x as u32).collect();
+    let (shape, want_logits) = read_npy(&dir.join("mp_logits.npy"))?;
+    let vocab = shape[1];
+    let t0 = std::time::Instant::now();
+    let writer = te.writer(&files.adapter_dir, &files.head, log)?;
+    log(format!("magic: adapter and head loaded in {:.1} s", t0.elapsed().as_secs_f64()));
+    *writer.trace.lock().unwrap() = Some(Vec::new());
+    let o = WriteOptions { max_tokens: want_gen.len(), temperature: 0.0, top_k: 0, top_p: 1.0, seed: 0, stop: s.stop.clone() };
+    let w = te.write(&writer, &ids, &o, &mut |_| true)?;
+    log(format!("magic: {} prompt tokens in {:.2} s, {} written in {:.2} s ({:.1} tok/s)", w.prompt_tokens, w.prompt_seconds, w.ids.len(), w.write_seconds,
+                w.ids.len() as f64 / w.write_seconds.max(1e-9)));
+    let agree = w.ids.iter().zip(&want_gen).take_while(|(a, b)| a == b).count();
+    log(format!("greedy tokens               {agree} of {} agree{}", want_gen.len(), if agree == want_gen.len() && w.ids.len() == want_gen.len() { " (all)" } else { "" }));
+    if agree < want_gen.len().min(8) {
+        worst = worst.max(1.0);
+    }
+    let trace = writer.trace.lock().unwrap().take().unwrap_or_default();
+    let mut errs = Vec::new();
+    let mut coss = Vec::new();
+    for (i, lg) in trace.iter().enumerate().take(agree + 1) {
+        if (i + 1) * vocab > want_logits.len() {
+            break;
+        }
+        let want: Vec<f32> = want_logits[i * vocab..(i + 1) * vocab].iter().map(|x| *x as f32).collect();
+        let (rel, _, cos) = compare(lg, &want);
+        errs.push(rel);
+        coss.push(cos);
+    }
+    // the first step's error is the prompt's pass alone
+    let first = errs.first().copied();
+    errs.sort_by(|a, b| a.total_cmp(b));
+    if let (Some(first), Some(med), Some(last)) = (first, errs.get(errs.len() / 2), errs.last()) {
+        let cmin = coss.iter().copied().fold(1.0f64, f64::min);
+        log(format!("logits, {} steps while the tokens agree: rel L2 first {first:.2e}, median {med:.2e}, worst {last:.2e}; cosine at worst {cmin:.5}", errs.len()));
+        worst = worst.max(*last);
+    }
+    Ok(worst)
+}
+
 pub fn run(m: &Ideogram, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)) -> Result<f64> {
     let get = |name: &str| -> Result<(Vec<usize>, Vec<f32>)> { read_npy(&dir.join(format!("{name}.npy"))).map(|(s, v)| (s, f32s(v))) };
     let mut worst = 0f64;
@@ -101,6 +159,9 @@ pub fn run(m: &Ideogram, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String
                 note(&format!("  tap after layer {t}"), &pick(&taps), &pick(&want), log);
             }
         }
+    }
+    if stages.contains(&"magic") {
+        worst = worst.max(magic(m, dir, log)?);
     }
     if stages.contains(&"vae") || stages.contains(&"vaeenc") {
         let vae = m.decoder()?;

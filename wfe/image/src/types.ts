@@ -71,6 +71,8 @@ export interface Gpu {
 export interface Picture {
   url: string;
   prompt: string;
+  /** the prompt the model really ran when it rewrote the request's (Ideogram's magic prompt: a JSON caption) */
+  revised_prompt?: string | null;
   seed: number;
   steps: number;
   width: number;
@@ -85,7 +87,7 @@ export interface Picture {
 
 export interface GenAnswer {
   created: number;
-  data: { url?: string; b64_json?: string; seed: number; revised_prompt: string; width?: number; height?: number }[];
+  data: { url?: string; b64_json?: string; seed: number; revised_prompt: string; magic_prompt?: boolean; width?: number; height?: number }[];
   nextsycl: { seconds: number; steps: number; seed: number; loras: string[]; wh: number | null };
 }
 

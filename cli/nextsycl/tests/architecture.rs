@@ -1383,6 +1383,45 @@ fn ideogram_caches_prompts_names_its_license_and_copies_no_gpl_code() {
     }
 }
 
+/// Ideogram's magic prompt (docs/ports/ideogram-4.6.md): rule 1 for a language model inside an image engine - the rewrite of a prompt
+/// is asked of the cache before the adapter is loaded and written, and kept after (the cache's own unit test is there); the
+/// adapter, the head and Ideogram's system prompts come with the card's files (their license: none of it is kept in this repository);
+/// the server answers what the engine really ran as `revised_prompt`
+#[test]
+fn the_magic_prompt_is_cached_and_ideograms_files_stay_out_of_the_repository() {
+    let root = root();
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let lib = read("image/ideogram/src/lib.rs");
+    let body = fn_body(&lib, "rewrite");
+    let (get, write, put) = (body.find(".get(&key)"), body.find("magic::rewrite("), body.find(".put(key,"));
+    assert!(matches!((get, write, put), (Some(g), Some(w), Some(p)) if g < w && w < p), "rewrite: the cache is asked before writing and given what was written");
+    assert!(fn_body(&lib, "generate").contains("self.rewrite("), "generate rewrites through the cached path");
+    assert!(read("image/ideogram/src/magic.rs").contains("fn a_rewrite_seen_before_is_not_written_again"), "the rewrite cache's unit test is gone");
+    for q in ["q6k", "q4km"] {
+        let card = read(&format!("model-cards/image/ideogram-4.6-dev-{q}.yml"));
+        for role in ["magic-adapter", "magic-config", "magic-head", "magic-prompts", "magic-sampling"] {
+            assert!(card.contains(&format!("  {role}:")), "{q}: the card names {role}");
+        }
+    }
+    // Ideogram's system prompts are theirs: not quoted anywhere in the sources, the cards or the docs
+    for dir in ["image/ideogram/src", "model-cards", "docs", "reference/ideogram46"] {
+        let mut dirs = vec![root.join(dir)];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| ["rs", "yml", "md", "py"].contains(&x.to_string_lossy().as_ref())) {
+                    let t = std::fs::read_to_string(&p).unwrap_or_default();
+                    assert!(!t.contains("You receive short prompts and expand them") && !t.contains("You are a v4 JSON composer"), "{}: Ideogram's system prompt is not kept here", p.display());
+                }
+            }
+        }
+    }
+    let serve = read("glue/serve/src/image.rs");
+    assert!(serve.contains("engine.revised_prompt()") && serve.contains("\"revised_prompt\": revised"), "the image server answers the rewritten prompt as revised_prompt");
+}
+
 /// The sources of one wfe page (ts, tsx), the generated client left out: (path under the repo, text)
 fn wfe_sources(app: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();

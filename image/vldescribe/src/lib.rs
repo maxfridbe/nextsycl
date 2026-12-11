@@ -102,7 +102,7 @@ impl Describer {
         let mut ids = self.enc.tokenize(&before);
         ids.extend(std::iter::repeat_n(pad, seen.n));
         ids.extend(self.enc.tokenize(&after));
-        let o = WriteOptions { max_tokens: if req.max_tokens == 0 { MAX_TOKENS } else { req.max_tokens } as usize, temperature: req.temperature, top_p: 0.95,
+        let o = WriteOptions { max_tokens: if req.max_tokens == 0 { MAX_TOKENS } else { req.max_tokens } as usize, temperature: req.temperature, top_k: 0, top_p: 0.95,
                                seed: req.seed, stop: self.stop.clone() };
         let seen_s = t0.elapsed().as_secs_f64();
         let mut shown_len = 0usize;

@@ -17,6 +17,8 @@
 pub mod check;
 pub mod dit;
 pub mod ffi;
+pub mod json;
+pub mod magic;
 pub mod te;
 pub mod vae;
 
@@ -25,13 +27,24 @@ use std::time::Instant;
 
 use nextsycl_core::{DevBuf, Gpu};
 use nextsycl_diffusion::kernels::Nsd;
-use nextsycl_image::{Defaults, Error, ImageEngine, ImageKind, ImageRequest, LoadOptions, ModelFiles, Picture, Result, Sampler, Schedule, SizePresets, Step};
+use nextsycl_image::{Defaults, EngineOption, At, Error, ImageEngine, ImageKind, ImageRequest, LoadOptions, ModelFiles, Picture, Result, Sampler, Schedule, SizePresets, Step};
 
 pub const ARCH: &str = "ideogram";
 /// the transformer GGUF (ComfyUI's layout), the text encoder (Qwen3-VL-8B, int8 ConvRot), the VAE (the FLUX.2 VAE:
 /// `flux2-vae.safetensors` or diffusers' file), the tokenizer (Qwen3-VL's tokenizer.json). Only the transformer is needed
-/// to load: a request without the others says which is missing.
-pub const ROLES: &[&str] = &["transformer", "text-encoder", "vae", "tokenizer"];
+/// to load: a request without the others says which is missing. The five `magic-*` are Ideogram's `magic_prompt_lora/` (the LoRA
+/// and its config, the language model's head, the system prompts, the sampling): a card without them has no magic prompt.
+pub const ROLES: &[&str] = &["transformer", "text-encoder", "vae", "tokenizer", "magic-adapter", "magic-config", "magic-head", "magic-prompts", "magic-sampling"];
+
+/// What a request may set (`options: {NAME: value}`; `--opt-NAME`; at load the variable is the default)
+pub const OPTIONS: &[EngineOption] = &[
+    EngineOption { name: "magic-prompt", env: "NS_IDEO_MAGIC_PROMPT", value: "1|0", help: "rewrite the prompt into the JSON caption the model was trained on (Ideogram's magic prompt: the text encoder with a LoRA writes it, two calls, about 30 s; the answer's revised_prompt is the caption). Default 1, as Ideogram's own CLI; a prompt that already is a JSON caption is left alone", at: At::Both },
+    EngineOption { name: "magic-tokens", env: "NS_IDEO_MAGIC_TOKENS", value: "N", help: "the most tokens one call of the magic prompt writes (default 2048; Ideogram's 4096 needs 2.4 GiB more on the card); a longer answer is an error", at: At::Both },
+];
+/// the tokens one magic-prompt call may write, unless `magic-tokens` says
+const MAGIC_TOKENS: usize = 2048;
+/// the longest prompt a call reads (the caption call's system prompt and a brief), for the card's room
+const MAGIC_PROMPT_ROWS: usize = 1400;
 /// Ideogram4Scheduler's settings for 4.6 (its tooltips: steps 12, mu 1.25, std 2.25, alpha 0.25)
 pub const STEPS: u32 = 12;
 pub const MU: f64 = 1.25;
@@ -46,7 +59,7 @@ const RATIOS: &[&str] = &["1:6", "1:3", "1:2", "9:16", "2:3", "3:4", "4:5", "1:1
 const PIXELS: &[u32] = &[262_144, 589_824, 1_048_576, 1_572_864, 2_097_152, 4_194_304];
 
 pub fn kind() -> ImageKind {
-    ImageKind { archs: &[ARCH], name: "Ideogram-4.6-dev (34-layer DiT, Qwen3-VL-8B text encoder, FLUX.2 VAE; text to image and edits; Rust + SYCL)", roles: ROLES, load, options: &[] }
+    ImageKind { archs: &[ARCH], name: "Ideogram-4.6-dev (34-layer DiT, Qwen3-VL-8B text encoder, FLUX.2 VAE; text to image and edits; Rust + SYCL)", roles: ROLES, load, options: OPTIONS }
 }
 
 fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
@@ -217,10 +230,38 @@ pub struct Ideogram {
     busy: Mutex<()>,
     /// the last prompts' text rows (the encoder's taps through llm_cond_proj)
     conds: Mutex<Vec<(String, Arc<dit::Prefix>)>>,
+    /// the magic prompt's files, when the card has them
+    magic: Option<magic::Files>,
+    /// the last rewrites (directive 1: a prompt seen before is not written again)
+    rewrites: magic::Cache,
+    /// the caption the last request was made from when the magic prompt wrote it
+    revised: Mutex<Option<String>>,
 }
 
 fn role<'f>(files: &'f ModelFiles, r: &str) -> Result<&'f std::path::Path> {
     files.get(r).map(|p| p.as_path()).ok_or_else(|| Error(format!("{ARCH}: no {r} file (the Ideogram 4.6 files are gated: accept the license at huggingface.co/ideogram-ai/Ideogram-4.6-dev)")))
+}
+
+/// The tokens a magic-prompt call may write: the request's `magic-tokens`, else NS_IDEO_MAGIC_TOKENS (`given`: the request's)
+fn magic_tokens(given: Option<&str>) -> Option<usize> {
+    given.map(str::to_string).or_else(|| std::env::var("NS_IDEO_MAGIC_TOKENS").ok()).and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n >= 64)
+}
+
+/// `magic-prompt` as given (the request's, else NS_IDEO_MAGIC_PROMPT): Some(on / off), None: not said
+fn magic_asked(given: Option<&str>) -> Result<Option<bool>> {
+    let v = given.map(str::to_string).or_else(|| std::env::var("NS_IDEO_MAGIC_PROMPT").ok());
+    match v.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => Ok(None),
+        Some("1" | "true" | "on" | "yes") => Ok(Some(true)),
+        Some("0" | "false" | "off" | "no") => Ok(Some(false)),
+        Some(x) => Err(Error(format!("magic-prompt {x:?}: 1 or 0"))),
+    }
+}
+
+/// Whether a prompt is already what the magic prompt writes: a JSON caption (an object) or a whole chat
+fn is_caption(prompt: &str) -> bool {
+    let t = prompt.trim_start();
+    t.starts_with("<|im_start|>") || (t.starts_with('{') && json::parse(prompt.trim()).is_ok_and(|v| v.is_object()))
 }
 
 const GIB: f64 = (1u64 << 30) as f64;
@@ -245,6 +286,8 @@ impl Ideogram {
             None => 0,
         };
         // the text encoder shares the DiT's card unless a second is given: it stays loaded beside the weights
+        let magic = magic::files_of(&|r| files.get(r).cloned())?;
+        let max_new = magic_tokens(None).unwrap_or(MAGIC_TOKENS);
         let reserve = if same { te_b } else { 0 } + vae::Vae::work_bytes(1 << 20) + dit::work_bytes(4096 + 1024);
         let free = |g: &Gpu| -> Result<u64> {
             let (total, free) = g.memory()?;
@@ -260,13 +303,18 @@ impl Ideogram {
                 None
             }
         };
+        // the magic prompt's adapter, head and caches come to the encoder's card for a rewrite: that room is kept
+        let reserve = match (&magic, &te) {
+            (Some(m), Some(t)) if same => reserve + t.magic_bytes(&m.adapter_dir, &m.head, MAGIC_PROMPT_ROWS + max_new),
+            _ => reserve,
+        };
         let nsd = Nsd::new(&gpu)?;
         let dit = dit::Dit::load(&f, &nsd, reserve + MARGIN, log)?;
         let vae = match files.get("vae") {
             Some(p) => Some(vae::Vae::load(p, &nsd, log)?),
             None => None,
         };
-        Ok(Ideogram { te, nsd, dit, vae, gpu, loaded: Instant::now(), load_s: t0.elapsed().as_secs_f64(), busy: Mutex::new(()), conds: Mutex::new(Vec::new()) })
+        Ok(Ideogram { te, nsd, dit, vae, gpu, loaded: Instant::now(), load_s: t0.elapsed().as_secs_f64(), busy: Mutex::new(()), conds: Mutex::new(Vec::new()), magic, rewrites: magic::Cache::default(), revised: Mutex::new(None) })
     }
 
     fn encoder(&self) -> Result<&te::TextEncoder> {
@@ -289,6 +337,49 @@ impl Ideogram {
             list.remove(0);
         }
         Ok(c)
+    }
+
+    /// Whether this request's prompt goes through the magic prompt: Ideogram's own CLI rewrites by default, so does this unless the request
+    /// (or NS_IDEO_MAGIC_PROMPT) says 0; a card without the adapter has none (asked for, that is an error), and a prompt that already is a
+    /// JSON caption is left as it is
+    fn magic_wanted(&self, req: &ImageRequest) -> Result<bool> {
+        let asked = magic_asked(req.extra.get("magic-prompt").map(String::as_str))?;
+        if asked == Some(false) || is_caption(&req.prompt) {
+            return Ok(false);
+        }
+        if self.magic.is_none() {
+            return match asked {
+                Some(true) => Err(Error(format!("{ARCH}: no magic prompt on this model: its card's magic-* files (Ideogram's magic_prompt_lora/, gated) were not given"))),
+                _ => Ok(false),
+            };
+        }
+        if req.edit.is_some() {
+            return match asked {
+                Some(true) => Err(Error(format!("{ARCH}: the magic prompt of an edit (it reads the reference pictures through the vision tower with the LoRA on it) is not made yet: write the edit's instruction yourself"))),
+                _ => Ok(false),
+            };
+        }
+        Ok(true)
+    }
+
+    /// The caption the magic prompt writes for `prompt` (text to image, `aspect` "W:H"): from the last rewrites when this prompt, aspect,
+    /// seed and token cap were written before, else the adapter and head loaded, two calls written, and kept. `each` is told as it writes
+    /// (false: a cancel)
+    pub(crate) fn rewrite(&self, prompt: &str, aspect: &str, seed: u64, max_new: usize, each: &mut dyn FnMut(usize) -> bool, log: &mut dyn FnMut(String)) -> Result<magic::Rewrite> {
+        let key = magic::Cache::key(prompt, aspect, seed, max_new);
+        if let Some(r) = self.rewrites.get(&key) {
+            return Ok(r);
+        }
+        let (files, te) = (self.magic.as_ref().ok_or_else(|| Error(format!("{ARCH}: no magic prompt files")))?, self.encoder()?);
+        let need = te.magic_bytes(&files.adapter_dir, &files.head, MAGIC_PROMPT_ROWS + max_new);
+        let (total, free) = te.gpu.memory()?;
+        let free = free.unwrap_or(total);
+        if need + MARGIN > free {
+            return Err(Error(format!("{ARCH}: the magic prompt needs about {:.1} GiB on {} and {:.1} GiB are free (magic-tokens lowers it; magic-prompt 0 goes without)", need as f64 / GIB, te.gpu.name, free as f64 / GIB)));
+        }
+        let r = magic::rewrite(te, files, prompt, aspect, seed, max_new, each, log)?;
+        self.rewrites.put(key, r.clone());
+        Ok(r)
     }
 
     /// Refuses a picture whose activations would not fit beside the weights (the card's free memory less the margin)
@@ -354,6 +445,13 @@ impl ImageEngine for Ideogram {
     fn load_seconds(&self) -> f64 {
         self.load_s
     }
+    fn options(&self) -> &'static [EngineOption] {
+        OPTIONS
+    }
+    /// the caption the magic prompt wrote for the last request (None: the prompt went in as it was)
+    fn revised_prompt(&self) -> Option<String> {
+        self.revised.lock().unwrap().clone()
+    }
 
     fn generate(&self, req: &ImageRequest, progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Vec<Picture>> {
         let _one = self.busy.lock().unwrap();
@@ -398,10 +496,33 @@ impl ImageEngine for Ideogram {
         }
         let te = self.encoder()?;
         let vae = self.decoder()?;
-        self.check_room(w, h, te.ids(prompt).len(), 0)?;
-        let sig = sigmas(steps, w, h, MU, STD, ALPHA);
         let of = steps as u32;
         progress(Step { picture: 0, at: 0, of, seconds: t0.elapsed().as_secs_f64() })?;
+        *self.revised.lock().unwrap() = None;
+        // the magic prompt: the prompt becomes the caption the model was trained on (the first rewrite of a prompt takes about half a minute)
+        let written;
+        let prompt = if self.magic_wanted(req)? {
+            let max_new = magic_tokens(req.extra.get("magic-tokens").map(String::as_str)).unwrap_or(MAGIC_TOKENS);
+            let mut stop: Option<Error> = None;
+            let r = self.rewrite(prompt, &magic::aspect_of(w, h), req.seed, max_new, &mut |_| match progress(Step { picture: 0, at: 0, of, seconds: t0.elapsed().as_secs_f64() }) {
+                Ok(()) => true,
+                Err(e) => {
+                    stop = Some(e);
+                    false
+                }
+            }, &mut |l| eprintln!("{l}"));
+            let r = match (r, stop) {
+                (_, Some(e)) => return Err(e),
+                (r, None) => r?,
+            };
+            written = r.caption;
+            *self.revised.lock().unwrap() = Some(written.clone());
+            written.as_str()
+        } else {
+            prompt
+        };
+        self.check_room(w, h, te.ids(prompt).len(), 0)?;
+        let sig = sigmas(steps, w, h, MU, STD, ALPHA);
         let pre = self.condition(prompt)?;
         let refs = if ref_pics.is_empty() {
             None

@@ -166,7 +166,8 @@ export async function generate(): Promise<void> {
     const j = await api.generate(b, state.pictures.length > 0);
     const f = state.form;
     state.results = j.data.filter((d) => d.url).map((d) => ({
-      url: d.url as string, prompt: d.revised_prompt, seed: d.seed, steps: j.nextsycl.steps, width: d.width ?? f.width, height: d.height ?? f.height,
+      // a model that rewrote the prompt (magic prompt) says so: the picture keeps the request's prompt and shows the rewrite beside it
+      url: d.url as string, prompt: d.magic_prompt ? f.prompt.trim() : d.revised_prompt, revised_prompt: d.magic_prompt ? d.revised_prompt : null, seed: d.seed, steps: j.nextsycl.steps, width: d.width ?? f.width, height: d.height ?? f.height,
       loras: j.nextsycl.loras, seconds: j.nextsycl.seconds, wh: j.nextsycl.wh, created: j.created,
     }));
     const wh = j.nextsycl.wh != null ? ` · ${j.nextsycl.wh.toFixed(2)} Wh` : "";

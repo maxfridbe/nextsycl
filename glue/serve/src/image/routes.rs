@@ -266,7 +266,11 @@ pub struct PictureMade {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b64_json: Option<String>,
+    /// the prompt the model ran: the request's, or the caption its own magic prompt wrote from it (Ideogram)
     pub revised_prompt: String,
+    /// the model rewrote the prompt (magic prompt): `revised_prompt` is the rewrite
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_prompt: Option<bool>,
     pub seed: i64,
     pub width: i64,
     pub height: i64,

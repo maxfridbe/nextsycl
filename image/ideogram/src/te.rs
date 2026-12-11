@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 use nextsycl_core::{Error, Gpu, Result};
 use nextsycl_diffusion::kernels::Nsd;
+use nextsycl_qwen3vl::chat::{WriteOptions, Written, Writer};
+use nextsycl_qwen3vl::lora::Lora;
 use nextsycl_qwen3vl::TextEncoder as Qwen;
 
 /// The hidden states taken, in transformers' numbering (0: the embeddings, K: after layer K): the outputs of layers
@@ -79,6 +81,29 @@ impl TextEncoder {
         let bufs = self.enc.encode_taps(&self.nsd, ids, &[], &TAPS, false)?;
         let host = bufs.iter().map(|b| b.to_f32()).collect::<Result<Vec<_>>>()?;
         Ok(stack(&host, ids.len()))
+    }
+
+    /// `text` tokenized as it is (the magic prompt builds its own chat)
+    pub fn tokenize(&self, text: &str) -> Vec<u32> {
+        self.enc.tokenize(text)
+    }
+
+    /// The language model as a writer with the magic prompt's LoRA on its projections and its own bfloat16 head (the adapter
+    /// folder's, `lm_head.safetensors` at `head`): both on this card until the writer is dropped
+    pub fn writer(&self, adapter_dir: &Path, head: &Path, log: &mut dyn FnMut(String)) -> Result<Writer> {
+        let lora = Lora::load(adapter_dir, self.enc.layers(), &self.gpu, log)?;
+        Writer::new_with(&self.enc, Some(head), Some(lora))
+    }
+
+    /// `ids` read, then written to (`each` is given the text as it grows; false stops)
+    pub fn write(&self, w: &Writer, ids: &[u32], o: &WriteOptions, each: &mut dyn FnMut(&str) -> bool) -> Result<Written> {
+        w.write(&self.enc, &self.nsd, ids, &[], o, None, each)
+    }
+
+    /// Bytes the magic prompt takes on the card while it writes: the adapter's side paths, the head, the key / value caches of a
+    /// writing of `rows` tokens and the prompt's work
+    pub fn magic_bytes(&self, adapter_dir: &Path, head: &Path, rows: usize) -> u64 {
+        Lora::plan_bytes(adapter_dir) + std::fs::metadata(head).map_or(0, |m| m.len()) + Writer::cache_bytes(&self.enc, rows) + (256 << 20)
     }
 
     /// The prompt's taps: float32 [L, 53248]

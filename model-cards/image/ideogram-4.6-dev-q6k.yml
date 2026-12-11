@@ -16,9 +16,9 @@ commercial: false
 license_note: 'Ideogram 4.6 Non-Commercial License (huggingface.co/ideogram-ai/Ideogram-4.6-dev/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL): research and personal use, not commercial; the weights are gated (accept the terms on Hugging Face); the Qwen3-VL-8B text encoder inside is Apache-2.0, the FLUX.2 VAE Apache-2.0'
 title: 'Ideogram-4.6-dev Q6_K (text and lettering in pictures, edits with reference pictures; 12 steps; non-commercial; Rust + SYCL)'
 summary: 'Ideogram AI''s 4.6 dev model at Q6_K (8.0 GB DiT, cosine 0.9998 against bf16): typography-strong text to image in 12 steps with no guidance, and edits that take reference pictures. Non-commercial license; its text encoder and VAE are gated on Hugging Face.'
-about: 'Ideogram AI''s Ideogram-4.6-dev: a 34-layer, 4608-wide single-stream DiT (SwiGLU, sandwich norms, interleaved 3-axis RoPE) conditioned on 13 hidden states of Qwen3-VL-8B (53,248 features a token), the FLUX.2 VAE, distilled to 12 Euler steps on its own logit-normal schedule with no guidance (one pass a step). References ride in the sequence between the text and the picture. Abiray''s Q6_K GGUF (204 matrices Q6_K, the rest bf16 / f32). The magic-prompt LoRA of its text encoder is not ported.'
+about: 'Ideogram AI''s Ideogram-4.6-dev: a 34-layer, 4608-wide single-stream DiT (SwiGLU, sandwich norms, interleaved 3-axis RoPE) conditioned on 13 hidden states of Qwen3-VL-8B (53,248 features a token), the FLUX.2 VAE, distilled to 12 Euler steps on its own logit-normal schedule with no guidance (one pass a step). References ride in the sequence between the text and the picture. Abiray''s Q6_K GGUF (204 matrices Q6_K, the rest bf16 / f32). Ideogram''s magic-prompt LoRA of its text encoder (rank 128, on every projection) rewrites a plain prompt into the JSON caption the DiT reads: two calls of the text encoder, about 30 s, then the picture.'
 gpus: '0|1'
-vram_gib: 14.0                   # estimate: 8.0 GiB DiT + the encoder (8.7 int8) + the VAE; replaced by the measured figure (docs/ports/ideogram-4.6.md)
+vram_gib: 21.0                   # measured 2026-12-11 on a B65, 1024 x 1024, NS_IDEO_EXPAND=0, sampled every 2 s: 17.8 GiB for a picture, 20.7 with the magic prompt (adapter, head, cache) beside it
 defaults:
   steps: 12
   cfg: 1.0
@@ -42,6 +42,42 @@ files:
     sha256: 868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3
     path: ideogram-4.6/flux2-vae.safetensors
   tokenizer: qwen-image-21-tokenizer
+  # the magic prompt (Ideogram's magic_prompt_lora/; their files under their license, fetched here and never kept in this repository)
+  magic-adapter:
+    key: ideogram-4.6-magic-adapter
+    url: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/resolve/3293483fef40536b15b2edbb9696ecb870432493/magic_prompt_lora/adapter_model.safetensors
+    gated: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev
+    size: 1679911936
+    sha256: a73f2f972b45270be668b60a94346869c9f9d57936a8e33961434390faf92f26
+    path: ideogram-4.6/magic_prompt_lora/adapter_model.safetensors
+  magic-config:
+    key: ideogram-4.6-magic-config
+    url: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/resolve/3293483fef40536b15b2edbb9696ecb870432493/magic_prompt_lora/adapter_config.json
+    gated: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev
+    size: 1309
+    sha256: aa5eafb6b5d0b05514ea83b27bd207ead404893c678de8062f3a26e425bfdad1
+    path: ideogram-4.6/magic_prompt_lora/adapter_config.json
+  magic-head:
+    key: ideogram-4.6-magic-head
+    url: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/resolve/3293483fef40536b15b2edbb9696ecb870432493/magic_prompt_lora/lm_head.safetensors
+    gated: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev
+    size: 1244659808
+    sha256: 5bc71a4e4ba78a9b820717c518cca0af6e94418e1fc018c239f60a8732a3e339
+    path: ideogram-4.6/magic_prompt_lora/lm_head.safetensors
+  magic-prompts:
+    key: ideogram-4.6-magic-prompts
+    url: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/resolve/3293483fef40536b15b2edbb9696ecb870432493/magic_prompt_lora/system_prompts.json
+    gated: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev
+    size: 3589
+    sha256: 470b1f690dbc569fe71ac3362267ba0eafbe6030bbde608d097586c0eac8fe71
+    path: ideogram-4.6/magic_prompt_lora/system_prompts.json
+  magic-sampling:
+    key: ideogram-4.6-magic-sampling
+    url: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/resolve/3293483fef40536b15b2edbb9696ecb870432493/magic_prompt_lora/generation_config.json
+    gated: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev
+    size: 241
+    sha256: e91b1b3b4218564247f8e446a130b1ffa5d8a8a998855d25a81d228be3046888
+    path: ideogram-4.6/magic_prompt_lora/generation_config.json
 guide: guides/ideogram-4.6.md
 encoder:                         # its text encoder (image.describe describer native: none - it reads no pictures here)
   name: Qwen3-VL-8B
@@ -68,6 +104,8 @@ controls:                        # its request rules (model-cards/README.md, Ima
     reference: true
     strength_with_reference: false
   transparent: false
+  options:                       # the engine's own: magic-prompt (Ideogram's, the text encoder with its LoRA writes the JSON caption the model was trained on)
+    - {name: magic-prompt, type: bool, default: true, help: 'rewrite the prompt into the JSON caption the model was trained on (Ideogram''s magic prompt, two calls of the text encoder with its LoRA, about 30 s; the answer''s revised_prompt is the caption). Off: the prompt goes in as written. A prompt that already is a JSON caption is never rewritten. Text to image only'}
   note: 'Ideogram 4.6 dev: 12 steps, no guidance; lettering, posters and typography; edits with reference pictures; non-commercial license'
 trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
   sizes: ['1024x1024']

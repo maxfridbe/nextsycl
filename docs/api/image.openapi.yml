@@ -1719,7 +1719,13 @@ components:
           - type: 'null'
         height:
           type: integer
+        magic_prompt:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'the model rewrote the prompt (magic prompt): `revised_prompt` is the rewrite'
         revised_prompt:
+          description: 'the prompt the model ran: the request''s, or the caption its own magic prompt wrote from it (Ideogram)'
           type: string
         seed:
           type: integer

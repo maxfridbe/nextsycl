@@ -13,8 +13,17 @@ work better than tag lists.
   in tall condensed white letters across the top third").
 - **No negative prompt and no guidance:** the dev model is distilled to run without them (12 steps, one pass each); a
   negative prompt or a cfg other than 1 is refused. Say what you want rather than what you do not.
-- **The magic prompt** (a LoRA on the text encoder that rewrites a short prompt into the long form the model was trained
-  on) is not part of this port: write the longer prompt yourself.
+- **The magic prompt** (a LoRA on the text encoder that rewrites a short prompt into the long JSON caption the model was trained
+  on) is on by default, as in Ideogram's own command line: two writings by the text encoder (the brief, then the caption), about
+  15 s to 1 min on a B65 (16-22 tg tok/s; a cold first run also loads the adapter, 1.9 GiB, and the head). The rewritten
+  prompt comes back as the answer's `revised_prompt` (the page folds it under "magic prompt (the caption the model read)").
+  Set `magic-prompt` to 0 (page: the select under the size row; `--opt-magic-prompt 0`; `NS_IDEO_MAGIC_PROMPT=0` for every
+  request) to send the prompt as written, and to 1 to make it explicit. It matters: a short prompt for a poster, flyer or cover
+  written as plain words is often drawn as a *picture of a printed poster* on a light-grey checkerboard (the model's
+  "transparent background" look), while the same prompt rewritten comes out as the full-frame design; photographs
+  are fine either way. A prompt that already is a JSON caption is never rewritten. The same seed and prompt give the same
+  rewrite (and it is cached). `magic-tokens` caps one writing (default 2048). Edits are not rewritten (an explicit
+  `magic-prompt 1` on an edit is an error: its instruction rewrite needs the vision tower, not ported).
 
 ## Edits
 

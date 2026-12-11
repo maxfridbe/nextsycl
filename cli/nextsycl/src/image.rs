@@ -323,7 +323,15 @@ fn gen_or_edit(cfg: &Config, args: &[String], editing: bool) -> Result<(), Strin
     let seed: u64 = opt(args, "--seed").map(|s| s.parse().map_err(|_| "--seed N")).transpose()?.unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_nanos() as u64 % 100_000).unwrap_or(0)
     });
+    // the engine's own options for this request (`--opt-NAME VALUE`), checked against what it declares
+    let opts = nextsycl_core::options::given(args);
+    let mut extra = nextsycl_image::Given::new();
+    if !opts.is_empty() {
+        nextsycl_core::options::resolve(&opts, e.options(), nextsycl_core::At::Request, m["id"].as_str().unwrap_or("image"))?;
+        extra = nextsycl_core::options::by_name(&opts, e.options());
+    }
     let req = ImageRequest {
+        extra,
         prompt: prompt.clone(),
         width: (!editing || given).then_some(width),
         height: (!editing || given).then_some(height),

@@ -13,9 +13,9 @@ commercial: false
 license_note: 'Ideogram 4.6 Non-Commercial License (huggingface.co/ideogram-ai/Ideogram-4.6-dev/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL): research and personal use, not commercial; the weights are gated (accept the terms on Hugging Face); the Qwen3-VL-8B text encoder inside is Apache-2.0, the FLUX.2 VAE Apache-2.0'
 title: 'Ideogram-4.6-dev Q4_K_M (text and lettering in pictures, edits with reference pictures; 12 steps; non-commercial; Rust + SYCL)'
 summary: 'Ideogram AI''s 4.6 dev model at Q4_K_M (6.2 GB DiT, cosine 0.9985 against bf16): typography-strong text to image in 12 steps with no guidance, and edits that take reference pictures. Non-commercial license; its text encoder and VAE are gated on Hugging Face.'
-about: 'Ideogram AI''s Ideogram-4.6-dev: a 34-layer, 4608-wide single-stream DiT (SwiGLU, sandwich norms, interleaved 3-axis RoPE) conditioned on 13 hidden states of Qwen3-VL-8B (53,248 features a token), the FLUX.2 VAE, distilled to 12 Euler steps on its own logit-normal schedule with no guidance (one pass a step). References ride in the sequence between the text and the picture. Abiray''s Q4_K_M GGUF (86 matrices Q6_K and 118 Q4_K, the rest bf16 / f32). The magic-prompt LoRA of its text encoder is not ported.'
+about: 'Ideogram AI''s Ideogram-4.6-dev: a 34-layer, 4608-wide single-stream DiT (SwiGLU, sandwich norms, interleaved 3-axis RoPE) conditioned on 13 hidden states of Qwen3-VL-8B (53,248 features a token), the FLUX.2 VAE, distilled to 12 Euler steps on its own logit-normal schedule with no guidance (one pass a step). References ride in the sequence between the text and the picture. Abiray''s Q4_K_M GGUF (86 matrices Q6_K and 118 Q4_K, the rest bf16 / f32). Ideogram''s magic-prompt LoRA of its text encoder (rank 128, on every projection) rewrites a plain prompt into the JSON caption the DiT reads: two calls of the text encoder, about 30 s, then the picture.'
 gpus: '0|1'
-vram_gib: 12.0                   # estimate: 6.2 GiB DiT + the encoder (8.7 int8) + the VAE; replaced by the measured figure (docs/ports/ideogram-4.6.md)
+vram_gib: 19.0                   # measured 2026-12-11 on a B65, 1024 x 1024, NS_IDEO_EXPAND=0, sampled every 2 s: 15.6 GiB for a picture, 18.9 with the magic prompt (adapter, head, cache) beside it
 defaults:
   steps: 12
   cfg: 1.0
@@ -33,6 +33,12 @@ files:
   text-encoder: qwen-image-21-te-int8
   vae: ideogram-4.6-vae
   tokenizer: qwen-image-21-tokenizer
+  # the magic prompt's files: ideogram-4.6-dev-q6k.yml's
+  magic-adapter: ideogram-4.6-magic-adapter
+  magic-config: ideogram-4.6-magic-config
+  magic-head: ideogram-4.6-magic-head
+  magic-prompts: ideogram-4.6-magic-prompts
+  magic-sampling: ideogram-4.6-magic-sampling
 guide: guides/ideogram-4.6.md
 encoder:                         # its text encoder (image.describe describer native: none - it reads no pictures here)
   name: Qwen3-VL-8B
@@ -59,6 +65,8 @@ controls:                        # its request rules (model-cards/README.md, Ima
     reference: true
     strength_with_reference: false
   transparent: false
+  options:                       # the engine's own: magic-prompt (Ideogram's, the text encoder with its LoRA writes the JSON caption the model was trained on)
+    - {name: magic-prompt, type: bool, default: true, help: 'rewrite the prompt into the JSON caption the model was trained on (Ideogram''s magic prompt, two calls of the text encoder with its LoRA, about 30 s; the answer''s revised_prompt is the caption). Off: the prompt goes in as written. A prompt that already is a JSON caption is never rewritten. Text to image only'}
   note: 'Ideogram 4.6 dev: 12 steps, no guidance; lettering, posters and typography; edits with reference pictures; non-commercial license'
 trained_resolution:              # what it was trained at or is best at (model-cards/README.md, Trained resolution)
   sizes: ['1024x1024']
