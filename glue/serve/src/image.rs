@@ -150,7 +150,7 @@ fn err(m: impl Into<String>) -> Value {
 }
 
 /// The pictures already in `dir` (an earlier session's), newest first, from the settings in their PNGs
-fn earlier(dir: &std::path::Path) -> VecDeque<Value> {
+fn earlier(dir: &std::path::Path, model: &str) -> VecDeque<Value> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
@@ -159,6 +159,10 @@ fn earlier(dir: &std::path::Path) -> VecDeque<Value> {
     files.truncate(200);
     files.into_iter().filter_map(|(t, p)| {
         let text: std::collections::BTreeMap<String, String> = nextsycl_image::Picture::png_text(&p).ok()?.into_iter().collect();
+        // a page shows its own model's pictures only (user 2026-12-11), not every image model's from the shared folder
+        if !made_by(&text, model) {
+            return None;
+        }
         let (w, h) = text.get("size")?.split_once('x')?;
         let num = |k: &str| text.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         Some(json!({"url": format!("/v1/images/files/{}", p.file_name()?.to_string_lossy()), "prompt": text.get("prompt")?,
@@ -169,6 +173,11 @@ fn earlier(dir: &std::path::Path) -> VecDeque<Value> {
                     "wh": text.get("wh").and_then(|v| v.parse::<f64>().ok()),
                     "created": t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)}))
     }).collect()
+}
+
+/// Whether a saved picture's text says `model` made it (older pictures without a model are nobody's)
+fn made_by(text: &std::collections::BTreeMap<String, String>, model: &str) -> bool {
+    text.get("model").is_some_and(|m| m == model)
 }
 
 /// The most pictures an edit takes (each is a block of the denoiser's prefix: memory and time grow with them)
@@ -277,7 +286,7 @@ impl ImageServer {
             }
         }
         let tele = Telemetry::start(std::slice::from_ref(&gpu.pci));
-        let history = Mutex::new(out_dir.as_deref().map(earlier).unwrap_or_default());
+        let history = Mutex::new(out_dir.as_deref().map(|d| earlier(d, &model)).unwrap_or_default());
         Ok(ImageServer { model, loras_known, out_dir, wfe, cors, gpu, tele, load, engine: Mutex::new(Some((e, loras))), progress: Mutex::new(json!({"busy": false})),
                          idle: None, loaded_at: crate::idle::wall(), waiting: AtomicUsize::new(0), history, cancel: Default::default() })
     }
@@ -1442,6 +1451,14 @@ impl ImageServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_is_the_pages_own_model() {
+        let t = |m: Option<&str>| m.map(|m| [("model".to_string(), m.to_string())].into_iter().collect()).unwrap_or_default();
+        assert!(made_by(&t(Some("ideogram-4.6-dev-q6k")), "ideogram-4.6-dev-q6k"));
+        assert!(!made_by(&t(Some("ideogram-4.6-dev-q6k")), "z-image-turbo"));
+        assert!(!made_by(&t(None), "z-image-turbo"));
+    }
 
     #[test]
     fn the_page_follows_what_the_engine_does() {
