@@ -18,7 +18,8 @@ defaults:
   size: 640x640
   layers: 4
   resolution: 640
-env: {}
+env:
+  NS_QIL_INT8: all              # the block matrices in int8 ConvRot: 1.8x a 640 x 4-layer run, 5 GiB less VRAM; docs/ports/qwen-image-layered.md, Speed
 trained_resolution:
   sizes: ['640x640']
   pixels: [409600, 1048576]

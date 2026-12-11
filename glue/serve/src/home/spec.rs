@@ -795,7 +795,7 @@ mod tests {
     fn layers_answer_its_run_as_run() {
         // a job's answer comes through jobs::neutral, which names the server's `nextsycl` block `run`: the schema (and
         // docs/api/image-layers.md) say what the caller gets
-        let v: serde_json::Value = serde_json::from_str(&super::LAYERS).unwrap();
+        let v: serde_json::Value = serde_json::from_str(super::LAYERS).unwrap();
         let p = &v["properties"];
         assert!(p.get("nextsycl").is_none(), "image.layers: /rpc answers `run`, not `nextsycl`");
         for k in ["seconds", "wh", "steps", "seed"] {
