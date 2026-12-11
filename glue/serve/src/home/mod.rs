@@ -74,7 +74,7 @@ pub fn api_files() -> Vec<(&'static str, String)> {
 pub fn route_tables() -> Vec<(&'static str, &'static str, Vec<rpcgen::RouteInfo>, Vec<&'static str>)> {
     vec![
         ("image", "nextsycl image server (nextsycl image serve)", crate::image::route_infos(),
-         vec!["wfe/image/src/gen/routes.ts", "wfe/ocr/src/gen/routes.ts", "wfe/svg/src/gen/routes.ts", "wfe/layers/src/gen/routes.ts", "wfe/ideogram/src/gen/routes.ts", "wfe/mingimage/src/gen/routes.ts", "wfe/mossimage/src/gen/routes.ts", "wfe/olmocr/src/gen/routes.ts", "wfe/minimaxh3/src/gen/routes.ts", "wfe/paddleocr/src/gen/routes.ts", "wfe/unlimitedocr/src/gen/routes.ts", "wfe/ph3image/src/gen/routes.ts", "wfe/starvector/src/gen/routes.ts", "wfe/unlimitedsvg/src/gen/routes.ts"]),
+         vec!["wfe/image/src/gen/routes.ts", "wfe/ocr/src/gen/routes.ts", "wfe/svg/src/gen/routes.ts", "wfe/layers/src/gen/routes.ts", "wfe/ideogram/src/gen/routes.ts", "wfe/mingimage/src/gen/routes.ts", "wfe/mossimage/src/gen/routes.ts", "wfe/olmocr/src/gen/routes.ts", "wfe/minimaxh3/src/gen/routes.ts", "wfe/paddleocr/src/gen/routes.ts", "wfe/unlimitedocr/src/gen/routes.ts", "wfe/ph3image/src/gen/routes.ts", "wfe/starvector/src/gen/routes.ts", "wfe/unlimitedsvg/src/gen/routes.ts", "wfe/janus/src/gen/routes.ts", "wfe/jeveration/src/gen/routes.ts"]),
         ("audio", "nextsycl audio server (nextsycl audio serve)", crate::audio::route_infos(), vec!["wfe/audio/src/gen/routes.ts", "wfe/cosyvoice3vc/src/gen/routes.ts", "wfe/seedvcsing/src/gen/routes.ts"]),
         ("model3d", "nextsycl 3D server (nextsycl model3d serve)", crate::model3d::route_infos(), vec!["wfe/model3d/src/gen/routes.ts"]),
         ("llm", "nextsycl chat server (nextsycl serve FILE)", crate::serve::route_infos(), vec![]),

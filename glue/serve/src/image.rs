@@ -126,6 +126,8 @@ fn rewrites_prompt(options: &[nextsycl_core::options::EngineOption]) -> bool {
 /// Ideogram page, the rest the image page
 fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrites: bool) -> &'static str {
     match arch {
+        "jeveration" => "jeveration",
+        "janus-pro" => "janus",
         "ming-image" => "mingimage",
         "moss-image" => "mossimage",
         "p-h3-image" => "ph3image",
@@ -1483,6 +1485,8 @@ mod tests {
         assert_eq!(page_app("olmocr2", true, false, false, false), "olmocr");
         // the image models with a page of their own
         assert_eq!(page_app("minimax-h3-image", false, false, false, false), "minimaxh3");
+        assert_eq!(page_app("jeveration", false, false, false, false), "jeveration");
+        assert_eq!(page_app("janus-pro", false, false, false, false), "janus");
         assert_eq!(page_app("ming-image", false, false, false, false), "mingimage");
         assert_eq!(page_app("moss-image", false, false, false, false), "mossimage");
         assert_eq!(page_app("paddleocr-vl", true, false, false, false), "paddleocr");

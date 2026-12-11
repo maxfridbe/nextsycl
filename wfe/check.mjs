@@ -44,6 +44,8 @@ for (const p of seen) {
 console.log(bad ? `${bad} modules failed to parse` : "all modules parse as ES modules");
 
 const OWN = {
+  jeveration: {"present": ["512 \u00d7 512", "seed"], "absent": ["also a negative", "LoRAs", "an edit", "strength", "sampler", "schedule", "shift", "transparent", "guidance (cfg)", "native"], "edit": false, "loras": false, "family": "natural", "native": false, "negative": false},
+  janus: {"present": ["guidance (cfg)", "384 \u00d7 384"], "absent": ["also a negative", "LoRAs", "an edit", "strength", "sampler", "schedule", "shift", "transparent", "native"], "edit": false, "loras": false, "family": "natural", "native": false, "negative": false},
   mingimage: {"present": ["guidance (cfg)", "trained at", "1024x1024", "2048x2048", "16:9"], "absent": ["also a negative", "LoRAs", "an edit", "strength", "sampler", "schedule", "shift", "transparent", "start-sigma", "native"], "edit": false, "loras": false, "family": "ming-image", "native": false, "negative": false},
   mossimage: {"present": ["negative prompt", "guidance (cfg)", "shift", "LoRAs", "steps", "also a negative prompt", "1:8"], "absent": ["an edit", "strength", "sampler", "schedule", "transparent", "magic", "start-sigma", "native"], "edit": false, "loras": true, "family": "moss-image", "native": false, "negative": true},
   ph3image: {"present": ["Pictures", "LoRAs", "8 (fixed)", "picture 1", "trained at"], "absent": ["strength", "start-sigma", "min-area", "shift", "negative", "sampler", "schedule", "transparent", "guidance (cfg)", "(changed)"], "edit": true, "strength": false, "loras": true, "family": "h3", "native": true, "negative": false},
