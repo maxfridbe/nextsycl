@@ -1,0 +1,132 @@
+//! Stage by stage against the reference (reference/qwenimagelayered/ref.py, run on the same GGUF): each stage prints how
+//! far the engine is from the reference's dump - relative L2 error, and the largest absolute difference.
+
+use std::path::Path;
+
+use nextsycl_image::{Error, Result};
+
+use crate::{pack_cl, QwenImageLayered};
+
+/// A float32 .npy: its shape and values
+pub fn read_npy(path: &Path) -> Result<(Vec<usize>, Vec<f32>)> {
+    let b = std::fs::read(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    if b.len() < 10 || &b[..6] != b"\x93NUMPY" {
+        return Err(Error(format!("{}: not an .npy", path.display())));
+    }
+    let hl = u16::from_le_bytes([b[8], b[9]]) as usize;
+    let head = String::from_utf8_lossy(&b[10..10 + hl]).to_string();
+    if !head.contains("'<f4'") {
+        return Err(Error(format!("{}: not float32 ({head})", path.display())));
+    }
+    let s = head.split("'shape': (").nth(1).and_then(|x| x.split(')').next()).unwrap_or("");
+    let shape: Vec<usize> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    let data: Vec<f32> = b[10 + hl..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    Ok((shape, data))
+}
+
+/// (relative L2 error, max absolute difference, rms of the reference)
+pub fn compare(a: &[f32], r: &[f32]) -> (f64, f64, f64) {
+    let (mut num, mut den, mut mx) = (0f64, 0f64, 0f64);
+    for (x, y) in a.iter().zip(r) {
+        let d = (*x as f64 - *y as f64).abs();
+        num += d * d;
+        den += (*y as f64) * (*y as f64);
+        mx = mx.max(d);
+    }
+    ((num / den.max(1e-30)).sqrt(), mx, (den / r.len().max(1) as f64).sqrt())
+}
+
+fn report(log: &mut dyn FnMut(String), name: &str, got: &[f32], want: &[f32]) -> f64 {
+    if got.len() != want.len() {
+        log(format!("{name}: {} values, the reference has {}", got.len(), want.len()));
+        return f64::INFINITY;
+    }
+    let (rel, mx, rms) = compare(got, want);
+    log(format!("{name}: rel L2 {rel:.2e}, max |diff| {mx:.3e} (reference rms {rms:.3e}, {} values)", got.len()));
+    rel
+}
+
+fn npy(dir: &Path, name: &str) -> Result<Vec<f32>> {
+    Ok(read_npy(&dir.join(format!("{name}.npy")))?.1)
+}
+
+fn ids_of(dir: &Path, name: &str) -> Result<Vec<u32>> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{name}-tokens.json"))).map_err(|e| Error(e.to_string()))?).map_err(|e| Error(e.to_string()))?;
+    Ok(v["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default())
+}
+
+/// Runs the named stages (te, vae, dit, noise) against the dumps in `dir`; the worst relative error
+pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn FnMut(String)) -> Result<f64> {
+    let mut worst = 0f64;
+    let want = |s: &str| stages.is_empty() || stages.iter().any(|x| x == s);
+    if want("te") {
+        for (name, prompt) in [("embeds", None), ("neg_embeds", Some(" "))] {
+            let ids = ids_of(dir, name)?;
+            let _ = prompt;
+            let r = e.te.encode(&e.nsd, &[ids.clone()])?;
+            let rows = r[0].len() / crate::te::HIDDEN;
+            let got = &r[0][crate::DROP * crate::te::HIDDEN..rows * crate::te::HIDDEN];
+            worst = worst.max(report(log, &format!("te {name}"), got, &npy(dir, name)?));
+        }
+    }
+    if want("vae") {
+        let rgba = npy(dir, "vae_in")?;
+        let (hh, ww) = {
+            let s = read_npy(&dir.join("vae_in.npy"))?.0;
+            (s[0], s[1])
+        };
+        let z = e.vae.encode(&e.nsd, &rgba, hh, ww)?;
+        worst = worst.max(report(log, "vae encode", &z, &npy(dir, "vae_latents")?));
+        // decode the REFERENCE latents (the encoder's own error out of the decoder's)
+        let zr = npy(dir, "vae_latents")?;
+        let img = e.vae.decode_f32(&e.nsd, &zr, hh / 8, ww / 8)?;
+        worst = worst.max(report(log, "vae decode", &img, &npy(dir, "vae_out")?));
+    }
+    if want("dit") {
+        let noise = npy(dir, "noise_packed")?;
+        let image = npy(dir, "image_latents_packed")?;
+        let cond = std::sync::Arc::new(npy(dir, "embeds")?);
+        let uncond = std::sync::Arc::new(npy(dir, "neg_embeds")?);
+        let sig = npy(dir, "sigmas")?;
+        let steps = sig.len() - 1;
+        let sz = read_npy(&dir.join("vae_in.npy"))?.0;
+        let (h, w) = (sz[0] / 8, sz[1] / 8);
+        let per = (h / 2) * (w / 2);
+        let layers = noise.len() / (per * 64) - 1;
+        // our sigmas against the scheduler's
+        let ours = crate::sched::sigmas(steps, crate::sched::mu(per));
+        worst = worst.max(report(log, "sigmas", &ours, &sig));
+        let job = crate::Job { layers, h, w, image_tokens: &image, noise_tokens: noise, cond, uncond: Some(uncond), steps, cfg: 4.0, cfg_normalize: false };
+        let mut errs = Vec::new();
+        let x = e.denoise(&job, &mut |i, v, x| {
+            let r = npy(dir, &format!("pred_{i}"))?;
+            errs.push((format!("dit pred step {i}"), report(&mut |s| eprintln!("{s}"), &format!("dit pred step {i}"), v, &r)));
+            let l = npy(dir, &format!("latents_{i}"))?;
+            errs.push((format!("dit latents step {i}"), report(&mut |s| eprintln!("{s}"), &format!("dit latents step {i}"), x, &l)));
+            Ok(())
+        })?;
+        for (n, r) in &errs {
+            log(format!("{n}: rel L2 {r:.2e}"));
+            worst = worst.max(*r);
+        }
+        // the layers decoded from the final latents
+        let per_f = per * 64;
+        let want = npy(dir, "layers")?;
+        let mut got = Vec::new();
+        for f in 1..=layers {
+            got.extend(e.vae.decode_f32(&e.nsd, &crate::unpack_cl(&x[f * per_f..(f + 1) * per_f], h, w), h, w)?);
+        }
+        worst = worst.max(report(log, "layers (final latents decoded)", &got, &want));
+    }
+    if want("noise") {
+        // the seeded noise against torch's: needs the dump's seed (ref.py run --seed 7, 256 px, 2 layers)
+        let noise = npy(dir, "noise_packed")?;
+        let sz = read_npy(&dir.join("vae_in.npy"))?.0;
+        let (h, w) = (sz[0] / 8, sz[1] / 8);
+        let layers = noise.len() / ((h / 2) * (w / 2) * 64) - 1;
+        let n = nextsycl_diffusion::torch_rng::Mt19937::new(7).randn((layers + 1) * 16 * h * w);
+        worst = worst.max(report(log, "noise (seed 7)", &crate::pack(&n, layers + 1, h, w), &noise));
+        let _ = pack_cl;
+    }
+    Ok(worst)
+}

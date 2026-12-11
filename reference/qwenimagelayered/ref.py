@@ -1,0 +1,241 @@
+"""reference/qwenimagelayered/ref.py: Qwen-Image-Layered on the CPU through diffusers' own modules (QwenImageLayeredPipeline's
+transformer / VAE / scheduler / pipeline helpers from diffusers main, transformers' Qwen2_5_VLForConditionalGeneration),
+dumping every stage the engine is checked against.
+
+    python ref.py mkimg --out DIR --size 256                   a synthetic RGBA test scene (input.png, no photo, no character)
+    python ref.py te    --cfg MODEL_DIR --prompt TEXT --out DIR [--name embeds]   text encoder: tokens, embeds [S, 3584]
+    python ref.py vae   --cfg MODEL_DIR --image PNG --size 256 --out DIR           VAE: RGBA -> latents (mean, normalized) -> RGBA
+    python ref.py caption --cfg MODEL_DIR --image PNG --size 256 --out DIR [--max-new 24]   greedy caption (vision tower + decode)
+    python ref.py run   --cfg MODEL_DIR --image PNG --size 256 --layers 2 --steps 2 --seed 7 --out DIR [--cfg-scale 4]
+                        the pipeline's denoising loop with embeds from DIR (te --name embeds / neg_embeds): noise, image latents,
+                        sigmas, block 0's output, every step's cond / uncond / combined prediction and latents, the decoded layers
+
+MODEL_DIR is the layout nextsycl pulls (diffusion_models/qwen-image-layered-Q8_0.gguf, text_encoder/, vae/, processor/,
+transformer-config.json, scheduler_config.json). The transformer is the SAME Q8_0 GGUF the engine reads: its matrices stay
+int8 + scale (BF16 ones bf16) and are expanded to float32 a layer at a time, so the weights are exact and the activations
+float32 - a difference from the engine is the engine's, not the reference's rounding. Text encoder and VAE: bf16 files read as float32.
+"""
+import argparse, json, math, os, sys
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+torch.set_grad_enabled(False)
+TEMPLATE = ("<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships "
+            "of the objects and background:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n")
+DROP = 34
+
+
+def save(out, name, a):
+    os.makedirs(out, exist_ok=True)
+    np.save(os.path.join(out, name + ".npy"), a.detach().float().cpu().numpy() if torch.is_tensor(a) else np.asarray(a))
+
+
+def mkimg(size):
+    """A made-up scene: a sky-to-ground gradient, a disc, a translucent rectangle, a stripe pattern; alpha < 1 at the corners"""
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) / size
+    img = np.zeros((size, size, 4), np.float32)
+    img[..., 0] = 0.3 + 0.4 * (1 - yy); img[..., 1] = 0.5 + 0.3 * (1 - yy); img[..., 2] = 0.9 - 0.5 * yy; img[..., 3] = 1
+    d = (xx - 0.35) ** 2 + (yy - 0.4) ** 2 < 0.04
+    img[d] = [0.9, 0.2, 0.15, 1]
+    r = (xx > 0.55) & (xx < 0.9) & (yy > 0.5) & (yy < 0.85)
+    img[r] = img[r] * 0.4 + np.array([0.1, 0.6, 0.2, 1]) * 0.6
+    st = (((xx * 12).astype(int) % 2) == 0) & (yy > 0.85)
+    img[st] = [0.95, 0.9, 0.2, 1]
+    img[..., 3] *= np.clip(1.6 - 1.2 * np.sqrt((xx - 0.5) ** 2 + (yy - 0.5) ** 2) * 1.2, 0, 1)
+    return (np.clip(img, 0, 1) * 255 + 0.5).astype(np.uint8)
+
+
+class QLin(nn.Module):
+    """A linear whose weight stays as stored (Q8_0 blocks: f16 scale + 32 int8; or bf16) and is expanded to float32 per call"""
+    def __init__(self, raw, ty, n, k, bias):
+        super().__init__()
+        self.raw, self.ty, self.n, self.k = raw, ty, n, k
+        self.bias = bias
+    def weight(self):
+        if self.ty == "Q8_0":
+            b = self.raw.view(self.n, self.k // 32, 34)
+            s = b[..., :2].contiguous().view(torch.float16).float()
+            q = b[..., 2:].contiguous().view(torch.int8).float()
+            return (q * s).reshape(self.n, self.k)
+        return self.raw.float()
+    def forward(self, x):
+        return F.linear(x, self.weight(), self.bias)
+
+
+def load_dit(cfg):
+    from gguf import GGUFReader
+    from diffusers import QwenImageTransformer2DModel
+    r = GGUFReader(os.path.join(cfg, "diffusion_models", "qwen-image-layered-Q8_0.gguf"))
+    T = {t.name: t for t in r.tensors}
+    with torch.device("meta"):
+        m = QwenImageTransformer2DModel.from_config(json.load(open(os.path.join(cfg, "transformer-config.json"))))
+    def tens(name, dtype=torch.float32):
+        t = T[name]; ty = t.tensor_type.name
+        d = torch.from_numpy(np.array(t.data))
+        if ty == "F32": return d.float().reshape([int(x) for x in reversed(t.shape)]).to(dtype)
+        if ty == "BF16": return d.view(torch.bfloat16).reshape([int(x) for x in reversed(t.shape)]).to(dtype)
+        raise ValueError(ty)
+    for name, mod in list(m.named_modules()):
+        for cn, child in list(mod.named_children()):
+            full = f"{name}.{cn}" if name else cn
+            if isinstance(child, nn.Linear):
+                t = T[full + ".weight"]; ty = t.tensor_type.name
+                n, k = child.out_features, child.in_features
+                raw = torch.from_numpy(np.array(t.data))
+                if ty == "BF16": raw = raw.view(torch.bfloat16).reshape(n, k)
+                else: raw = raw.reshape(n, -1)
+                setattr(mod, cn, QLin(raw, ty, n, k, tens(full + ".bias")))
+    for name, p in list(m.named_parameters()) + list(m.named_buffers()):
+        pass
+    sd = {}
+    for name, p in m.named_parameters():
+        if p.device.type == "meta": sd[name] = tens(name)
+    m.load_state_dict(sd, strict=False, assign=True)
+    left = [n for n, p in m.named_parameters() if p.device.type == "meta"]
+    assert not left, left[:5]
+    m.pos_embed = type(m.pos_embed)(theta=10000, axes_dim=[16, 56, 56], scale_rope=True)  # plain tensors, made on the meta device above
+    return m.eval()
+
+
+def tokenizer(cfg):
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(os.path.join(cfg, "processor"))
+
+
+def load_te(cfg):
+    from transformers import Qwen2_5_VLForConditionalGeneration
+    return Qwen2_5_VLForConditionalGeneration.from_pretrained(os.path.join(cfg, "text_encoder"), dtype=torch.float32, use_kernels=False).eval()
+
+
+def stage_te(a):
+    tok, te = tokenizer(a.cfg), load_te(a.cfg)
+    ids = tok([TEMPLATE.format(a.prompt)], return_tensors="pt")
+    hs = te(input_ids=ids.input_ids, attention_mask=ids.attention_mask, output_hidden_states=True).hidden_states[-1][0]
+    save(a.out, a.name, hs[DROP:])
+    json.dump({"prompt": a.prompt, "ids": ids.input_ids[0].tolist()}, open(os.path.join(a.out, a.name + "-tokens.json"), "w"))
+    print(a.name, tuple(hs[DROP:].shape))
+
+
+def load_vae(cfg):
+    from diffusers import AutoencoderKLQwenImage
+    return AutoencoderKLQwenImage.from_pretrained(os.path.join(cfg, "vae"), torch_dtype=torch.float32).eval()
+
+
+def pic(path, size):
+    from PIL import Image
+    im = Image.open(path).convert("RGBA")
+    if im.size != (size, size): im = im.resize((size, size), Image.BICUBIC)
+    return im
+
+
+def stage_vae(a):
+    vae = load_vae(a.cfg)
+    im = pic(a.image, a.size)
+    x = torch.from_numpy(np.asarray(im).astype(np.float32) / 127.5 - 1).permute(2, 0, 1)[None, :, None]  # [1, 4, 1, H, W]
+    save(a.out, "vae_in", x[0, :, 0].permute(1, 2, 0))
+    z = vae.encode(x).latent_dist.mode()
+    mean = torch.tensor(vae.config.latents_mean).view(1, 16, 1, 1, 1); std = torch.tensor(vae.config.latents_std).view(1, 16, 1, 1, 1)
+    zn = (z - mean) / std
+    save(a.out, "vae_latents", zn[0, :, 0].permute(1, 2, 0))        # [h, w, 16], normalized
+    y = vae.decode(z, return_dict=False)[0]                         # decode what the encoder made
+    save(a.out, "vae_out", y[0, :, 0].permute(1, 2, 0))             # [H, W, 4] in [-1, 1]
+    print("latents", tuple(zn.shape), "out", tuple(y.shape))
+
+
+def stage_caption(a):
+    from transformers import AutoProcessor
+    proc = AutoProcessor.from_pretrained(os.path.join(a.cfg, "processor"))
+    te = load_te(a.cfg)
+    from diffusers.pipelines.qwenimage.pipeline_qwenimage_layered import QwenImageLayeredPipeline as P
+    import inspect, re
+    src = inspect.getsource(P.__init__)
+    en = re.search(r'self.image_caption_prompt_en = """(.*?)"""', src, re.S).group(1).encode().decode("unicode_escape")
+    mi = proc(text=en, images=pic(a.image, a.size), padding=True, return_tensors="pt")
+    save(a.out, "caption_pixel_values", mi.pixel_values)
+    json.dump({"ids": mi.input_ids[0].tolist(), "grid": mi.image_grid_thw.tolist(), "prompt": en}, open(os.path.join(a.out, "caption-in.json"), "w"))
+    g = te.generate(**mi, max_new_tokens=a.max_new, do_sample=False, temperature=None, top_p=None, top_k=None, repetition_penalty=1.0)
+    new = g[0][mi.input_ids.shape[1]:]
+    json.dump({"tokens": new.tolist(), "text": proc.batch_decode([new], skip_special_tokens=True)[0]}, open(os.path.join(a.out, "caption-out.json"), "w"))
+    print(proc.batch_decode([new], skip_special_tokens=True)[0])
+
+
+def stage_run(a):
+    from diffusers import FlowMatchEulerDiscreteScheduler
+    from diffusers.pipelines.qwenimage.pipeline_qwenimage_layered import QwenImageLayeredPipeline as P
+    vae = load_vae(a.cfg)
+    sched = FlowMatchEulerDiscreteScheduler.from_config(json.load(open(os.path.join(a.cfg, "scheduler_config.json"))))
+    pipe = P.__new__(P)  # only its helpers: _pack_latents, _unpack_latents, prepare_latents (they read vae_scale_factor / latent_channels)
+    pipe.vae_scale_factor, pipe.latent_channels = 8, 16
+    pipe.vae = vae
+    from diffusers.image_processor import VaeImageProcessor
+    pipe.image_processor = VaeImageProcessor(vae_scale_factor=16)
+    size, L = a.size, a.layers
+    im = pic(a.image, size)
+    image = pipe.image_processor.preprocess(im, size, size).unsqueeze(2)   # [1, 4, 1, H, W] in [-1, 1]
+    pe = torch.from_numpy(np.load(os.path.join(a.out, "embeds.npy")))[None]
+    ne = torch.from_numpy(np.load(os.path.join(a.out, "neg_embeds.npy")))[None]
+    gen = torch.Generator(device="cpu").manual_seed(a.seed)
+    latents, image_latents = pipe.prepare_latents(image, 1, 16, size, size, L, torch.float32, torch.device("cpu"), gen)
+    save(a.out, "noise_packed", latents[0]); save(a.out, "image_latents_packed", image_latents[0])
+    img_shapes = [[*[(1, size // 16, size // 16) for _ in range(L + 1)], (1, size // 16, size // 16)]]
+    sigmas = np.linspace(1.0, 0, a.steps + 1)[:-1]
+    mu = (image_latents.shape[1] / (256 * 256 / 16 / 16)) ** 0.5
+    sched.set_timesteps(a.steps, device="cpu", sigmas=sigmas, mu=mu)
+    save(a.out, "sigmas", sched.sigmas); save(a.out, "timesteps", sched.timesteps)
+    sched.set_begin_index(0)
+    del vae
+    dit = load_dit(a.cfg)
+    cap = {}
+    def hook(m, i, o):  # records block 0's output; returns None (a returned value would replace the output)
+        if "b0" not in cap:
+            cap["b0"] = (o[0].clone(), o[1].clone())
+    dit.transformer_blocks[0].register_forward_hook(hook)
+    is_rgb = torch.tensor([0], dtype=torch.long)
+    for i, t in enumerate(sched.timesteps):
+        inp = torch.cat([latents, image_latents], dim=1)
+        ts = t.expand(1).to(torch.float32)
+        cap.clear()
+        c = dit(hidden_states=inp, timestep=ts / 1000, encoder_hidden_states=pe, encoder_hidden_states_mask=None, img_shapes=img_shapes, additional_t_cond=is_rgb, return_dict=False)[0][:, :latents.size(1)]
+        if i == 0:
+            save(a.out, "block0_txt", cap["b0"][0][0]); save(a.out, "block0_img", cap["b0"][1][0])
+        u = dit(hidden_states=inp, timestep=ts / 1000, encoder_hidden_states=ne, encoder_hidden_states_mask=None, img_shapes=img_shapes, additional_t_cond=is_rgb, return_dict=False)[0][:, :latents.size(1)]
+        comb = u + a.cfg_scale * (c - u)
+        if a.cfg_normalize:
+            comb = comb * (torch.norm(c, dim=-1, keepdim=True) / torch.norm(comb, dim=-1, keepdim=True))
+        save(a.out, f"pred_cond_{i}", c[0]); save(a.out, f"pred_uncond_{i}", u[0]); save(a.out, f"pred_{i}", comb[0])
+        latents = sched.step(comb, t, latents, return_dict=False)[0]
+        save(a.out, f"latents_{i}", latents[0])
+        print("step", i, "done", flush=True)
+    del dit
+    vae = load_vae(a.cfg)
+    lat = pipe._unpack_latents(latents, size, size, L, 8)
+    mean = torch.tensor(vae.config.latents_mean).view(1, 16, 1, 1, 1); std = 1.0 / torch.tensor(vae.config.latents_std).view(1, 16, 1, 1, 1)
+    lat = lat / std + mean
+    b, c, f, hh, ww = lat.shape
+    lat = lat[:, :, 1:].permute(0, 2, 1, 3, 4).reshape(-1, c, 1, hh, ww)
+    out = vae.decode(lat, return_dict=False)[0].squeeze(2)   # [L, 4, H, W] in [-1, 1]
+    save(a.out, "layers", out.permute(0, 2, 3, 1))
+    print("layers", tuple(out.shape))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("stage"); ap.add_argument("--cfg"); ap.add_argument("--out", required=True)
+    ap.add_argument("--prompt", default=""); ap.add_argument("--name", default="embeds")
+    ap.add_argument("--image"); ap.add_argument("--size", type=int, default=256)
+    ap.add_argument("--layers", type=int, default=2); ap.add_argument("--steps", type=int, default=2); ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--cfg-scale", type=float, default=4.0); ap.add_argument("--cfg-normalize", action="store_true")
+    ap.add_argument("--max-new", type=int, default=24)
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+    if a.stage == "mkimg":
+        from PIL import Image
+        Image.fromarray(mkimg(a.size), "RGBA").save(os.path.join(a.out, "input.png"))
+    else:
+        {"te": stage_te, "vae": stage_vae, "caption": stage_caption, "run": stage_run}[a.stage](a)
+
+
+if __name__ == "__main__":
+    main()
