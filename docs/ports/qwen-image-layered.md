@@ -27,14 +27,21 @@ input. The pipeline is diffusers' `QwenImageLayeredPipeline`.
 ## The engine
 
 - **bf16 compute, f32 residual streams**, weights as stored (BF16 and Q8_0 / Q4_K / Q5_K / Q6_K through the shared
-  `linear` / `linear_q`; no tuning of any shared kernel). Modulation is the same for every row and both guidance passes: computed
-  once per step on the card and read back.
+  `linear` / `linear_q`; no tuning of any shared kernel), or - `NS_QIL_INT8`, which the Q8_0 card sets to `all` - the block
+  matrices in **int8 ConvRot** (rotated by the 256 x 256 Hadamard matrix along their inputs and quantized per row at load, the
+  activations per row on the fly by the shared `int8_linear`: the card's int8 rate). Modulation is the same for every row and
+  both guidance passes: computed once per step on the card and read back.
+- **Joint attention on the engine's silo** (`kernels/image/qwenimagelayered/silo`, `dist/silo/libnextsycl-qwenimagelayered.so`)
+  from 8,192 tokens (every request): the shared form's SageAttention arithmetic and kernel (ARK's int8 one), with its own
+  streaming passes around the kernel over the float32 q | k | v. Without the silo (or `NS_QIL_SILO_SAGE=0`) the shared
+  kernels' attention.
 - **q | k | v are float32 between the projection and the attention**, v's weights 1/64 and the output projection's 64x (exact in
   bf16): see Gotchas.
 - **Text encoder streamed**: the DiT (21.0 GiB of the Q8_0 file) stays on the card; the 14 GiB bf16 text tower is read layer by
   layer from the page cache for all prompts at once (about 4-30 s a request, cached per prompt: the last 8 prompts' hidden
-  states, the prompt-cache rule). **Auto-caption** needs the whole model, so it frees the transformer, loads the Qwen2.5-VL
-  decoder + vision tower, writes the caption, frees them and reloads the transformer (about 20 s; a repeat of the same
+  states, the prompt-cache rule). **Auto-caption** needs the whole model beside the transformer, which does not fit: it parks the
+  transformer's last blocks in host memory (as many as the captioner needs: 18 of 60, 5.8 GiB, with int8), loads the Qwen2.5-VL
+  decoder + vision tower, writes the caption, frees them and copies the blocks back (0.9 s out, 0.5 s back; a repeat of the same
   picture, bucket and language comes from a 16-entry cache in 0 s). See "Caption".
 - Engine returns the **layers only, bottom first** (the background is item 0); the API, docs, spec and the page agree and an
   architecture test keeps it so.
@@ -145,10 +152,19 @@ dominated, 1024 x 8 layers is faster than estimated because the int8 kernel beat
 With no prompt (`caption` empty or blank) the engine writes one the way `get_image_caption` does: the pipeline's English
 (or, with `use_en_prompt` false, Chinese) annotator prompt with the picture, the whole Qwen2.5-VL (a float32 vision tower,
 14.1 GB of bf16 decoder) greedy until `<|im_end|>`, at most 512 tokens, special tokens dropped, text stripped; `captioned`
-is true in the answer. The transformer cannot stay resident beside the model (32 GB cards), so the request frees it, runs the
-captioner, frees that and reloads the transformer; if the caption fails the transformer is reloaded anyway. Measured on the
-B65: transformer off 0.1 s, captioner load 6.5-8.3 s (17 s cold), vision 0.4-1.1 s, prompt pass 0.7 s, 34.5 tokens/s, the
-transformer back 9-10 s: about 20 s a request. Captions the engine wrote, verbatim:
+is true in the answer. The transformer cannot stay resident beside the captioner on a 32 GB card (int8 transformer 19.5 GiB,
+captioner ~16 GiB with its pass, 1.5 GiB kept free), so the request **parks the transformer's last blocks in host memory**,
+one block at a time until the card has the captioner's room (`Dit::park`), runs the captioner, frees it and copies the blocks
+back (`Dit::unpark`); if a block cannot come back the transformer is loaded again from its file, and a request finding blocks
+still parked brings them back first. `NS_QIL_CAPTION_PARK=0` is the old way: the whole transformer freed and loaded again
+from its file after the caption.
+
+Measured on the B70 (int8 transformer, the made-up scene, 91 tokens; 2026-12-11): parked 18 blocks (5.8 GiB) in 0.9 s, back
+in 0.5 s; freed and reloaded instead: 0.1 s and 7.7 s with the GGUF in the page cache, 39.1 s when it was not (a 21 GB file
+on the 2 TB drive, read again each caption - which also pushes the text encoder's files out of the cache). The captioner's
+own load is the same either way and depends on the page cache alone: 7.0-36 s in these runs (the box shared with other
+work), vision 0.7 s, prompt 0.4 s, 35 tokens/s. Host memory: the parked blocks only, for the caption's length. Earlier
+(before parking, B65): transformer back 9-10 s. Captions the engine wrote, verbatim:
 
 - the made-up scene (640 x 640): "A bright, sunny day with a clear blue sky. A single white cloud floats near the top left,
   while a bright yellow sun shines in the upper right corner. Below, a red house with a brown triangular roof sits nestled

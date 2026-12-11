@@ -8,14 +8,16 @@
 //               sums a 128-row slice of 8 columns (32-byte loads), the slices added with atomics
 //   q, k, v     three launches of an element a work-item -> one launch, a work-group a (tensor, head, 64-row block),
 //               32-byte loads, the block's values kept in registers between the max and the quantization
-//   the result  half [H, S, D] -> the activations [S, H * D] bfloat16, 16 bytes a work-item
+//   the result  half [H, S, D] -> the activations [S, H * D]: written by the silo's own kernel as bfloat16 (ARK's: a pass
+//               of 16 bytes a work-item)
 // The arithmetic is the shared form's (the scale m / 127, round half away from zero, clamp to 127, from the same float32
 // values); only the order of the mean's sum differs.
 //
-// The kernel is ARK's from libnextsycl-flash.so (the shared form's) and a pass writing the result as bfloat16. This silo's own
-// (tla/sage.cpp -> libnextsycl-qwenimagelayered-tla.so beside this library, the MiniMax-H3-Image silo's copy: the scale folded
-// into the exponent, bfloat16 written by the kernel) only with NS_QIL_SAGE_TLA=1: it is 0.5 ms a call faster, but on this
-// model's logits it is not as close to the reference (docs/ports/qwen-image-layered.md, Speed).
+// The kernel is this silo's own when its sycl-tla part is built (tla/sage.cpp -> libnextsycl-qwenimagelayered-tla.so beside
+// this library, the MiniMax-H3-Image silo's copy: the scale folded into the exponent, bfloat16 written by the kernel - no
+// result pass); without that library, or with NS_QIL_SAGE_TLA=0, ARK's kernel from libnextsycl-flash.so (the shared form's)
+// and a pass writing bfloat16. Both are as close to the shared form as it is to itself run to run (1.2e-2 at 640 x 4 layers,
+// docs/ports/qwen-image-layered.md, Speed); the silo's own is 2.6 % faster a step.
 #include "ns.h"
 #include "ns_internal.hpp"
 #include "silo.h"
@@ -86,9 +88,7 @@ bool load_tla() {
     std::lock_guard<std::mutex> lk(flash_mu);
     if (tla.tried) return tla.sage != nullptr;
     tla.tried = true;
-    // opt-in (NS_QIL_SAGE_TLA=1): its scale folded into the exponent moves this model's output (logits to 4.5e4) 3.7e-2 from
-    // the shared form at 256 px against 1e-2 run to run; ARK's kernel with this silo's passes matches the shared form
-    if (const char* e = std::getenv("NS_QIL_SAGE_TLA"); !e || std::strcmp(e, "1") != 0) return false;
+    if (const char* e = std::getenv("NS_QIL_SAGE_TLA"); e && std::strcmp(e, "0") == 0) return false;
     Dl_info me;
     if (!dladdr((void*) &load_tla, &me) || !me.dli_fname) return false;
     std::string self = me.dli_fname;
