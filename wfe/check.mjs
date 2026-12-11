@@ -57,6 +57,19 @@ if (app === "audio") {
   const song = { url: "/v1/audio/files/x.wav", prompt: "Genre: folk", lyrics: "[verse]\nla la", seed: 7, steps: 30, cfg: 1.7, seconds: 30, took: 60, wh: 3.6, created: 0 };
   state.result = song;
   state.history = [song, { ...song, seed: 8 }];
+} else if (app === "cosyvoice3vc" || app === "seedvcsing") {
+  // a converter's own page: its Convert panel with its settings, its own history, and none of the generic audio page's panels
+  const sing = app === "seedvcsing";
+  state.info = { model: sing ? "seed-vc-sing" : "cosyvoice3-vc", converter: { max_source_seconds: 30, max_target_seconds: 30, rate: 24000 }, options: [] };
+  state.historyLoaded = true;
+  state.history = [{ url: "/v1/audio/files/x.wav", prompt: "styletransfer", model: state.info.model, seed: 1, seconds: 5, took: 2, created: 0 }];
+  const html = JSON.stringify(App());
+  for (const w of ["Convert", "the source", "the target voice", "Converted", ...(sing ? ["pitch shift", "guidance", "steps", "sung in the target voice"] : ["spoken in the target voice"])]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the", app, "page lacks", w); process.exit(1); }
+  }
+  for (const w of ["Create", "Songs", "Speech", "Conversation", "Isolate", "lyrics", ...(sing ? [] : ["pitch shift", "guidance"])]) {
+    if (html.includes(w)) { console.log("RENDER FAIL: the", app, "page shows", w); process.exit(1); }
+  }
 } else if (app === "ideogram") {
   // a run whose magic prompt wrote a caption, and a history item without one: the caption, its two buttons, the toggle and its edit note
   state.progress = { busy: true, picture: 1, pictures: 1, at: 0, of: 12, seconds: 4.2 };
@@ -101,7 +114,7 @@ let panels = 0, nodes = 0;
 const walkTree = (n) => { nodes++; if (n.sel?.startsWith("section") && n.data?.class?.panel) panels++; for (const c of n.children ?? []) if (typeof c === "object" && c) walkTree(c); };
 walkTree(App());
 console.log(`${app}: rendered ${nodes} nodes, ${panels} panels`);
-if (bad || panels < (app === "layers" ? 2 : 3)) process.exit(1);
+if (bad || panels < (app === "layers" || app === "cosyvoice3vc" || app === "seedvcsing" ? 2 : 3)) process.exit(1);
 
 // the image page's Describe panel: its rules (describe.ts) and the panel rendered from a made-up answer
 async function describeChecks(state) {

@@ -175,6 +175,16 @@ fn err(m: impl Into<String>) -> Value {
     json!({"error": {"message": m.into(), "type": "invalid_request_error"}})
 }
 
+/// The page's app (a directory of dist/wfe) for the loaded engine: one page a model (user 2026-12-11), each with that model's controls
+/// and nothing else - the two voice converters have their own; the rest share the generic audio page
+fn page_app(arch: &str, converts: bool) -> &'static str {
+    match (converts, arch) {
+        (true, "cosyvoice3") => "cosyvoice3vc",
+        (true, "seedvc") => "seedvcsing",
+        _ => "audio",
+    }
+}
+
 /// A song's history entry from its file: the description (INAM), lyrics (ILYR), settings (ICMT, JSON)
 fn entry(p: &std::path::Path, created: u64) -> Option<Value> {
     let (info, seconds) = nextsycl_audio::wav_info(p).ok()?;
@@ -318,11 +328,15 @@ impl AudioServer {
         }
     }
 
-    /// The page: index.html with the stylesheet inlined (H3's server does the same)
+    /// The page: index.html with the stylesheet inlined (H3's server does the same), of the app the loaded engine gets
     fn page(&self, s: &mut Conn, cors: &str) {
         let root = self.wfe.as_ref().expect("checked by the route");
-        let dir = root.join("audio");
-        match (crate::wfe::text(root, "audio/index.html"), crate::wfe::text(root, "audio/style.css")) {
+        let app = {
+            let e = self.engine.read().unwrap_or_else(|p| p.into_inner());
+            page_app(e.arch(), e.converter().is_some())
+        };
+        let dir = root.join(app);
+        match (crate::wfe::text(root, &format!("{app}/index.html")), crate::wfe::text(root, &format!("{app}/style.css"))) {
             (Some(h), Some(c)) => http::respond_bytes(s, 200, "text/html; charset=utf-8", h.replace("__CSS__", &c).as_bytes(),
                                                   &format!("{cors}Cache-Control: no-cache\r\n")),
             _ => http::respond_with(s, 500, &err(format!("{}: the page is not built (./build.sh wfe)", dir.display())), cors),
@@ -1512,6 +1526,14 @@ fn speakable_line(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_page_follows_the_model() {
+        assert_eq!(super::page_app("cosyvoice3", true), "cosyvoice3vc");
+        assert_eq!(super::page_app("seedvc", true), "seedvcsing");
+        assert_eq!(super::page_app("qwen3tts", false), "audio");
+        assert_eq!(super::page_app("cosyvoice3", false), "audio");
+    }
+
     #[test]
     fn speakable_says_symbols() {
         let s = super::speakable;
