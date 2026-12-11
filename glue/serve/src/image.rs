@@ -141,6 +141,7 @@ fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrite
         "qwen-image-2.1" => "qwenimage",
         "z-image" => "zimage",
         "realesrgan" | "waifu2x" | "seedvr2" | "flashvsr" => "upscale",
+        "birefnet" | "isnet" => "cutout",
         "qwen-image-layered" => "layers",
         "hunyuanimage-2.1" => "hunyuanimage",
         "qwen3vl-describe" => "qwen3vl",
@@ -1570,6 +1571,8 @@ mod tests {
         for a in ["realesrgan", "waifu2x", "seedvr2", "flashvsr"] {
             assert_eq!(page_app(a, false, false, false, false), "upscale", "{a}");
         }
+        assert_eq!(page_app("birefnet", false, false, false, false), "cutout");
+        assert_eq!(page_app("isnet", false, false, false, false), "cutout");
         let opt = |name: &'static str| nextsycl_core::options::EngineOption { name, env: "", value: "", help: "", at: nextsycl_core::options::At::Request };
         assert!(rewrites_prompt(&[opt("steps-x"), opt("magic-prompt")]) && !rewrites_prompt(&[opt("steps-x")]) && !rewrites_prompt(&[]));
     }
