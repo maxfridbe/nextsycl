@@ -1,0 +1,188 @@
+/** What the buttons do. */
+import { api, b64Bytes, fileUrl } from "./api.js";
+import type { RawLayer } from "./api.js";
+import { composite, flip } from "./layerkit/composite.js";
+import { blobToDataUrl, decodeRaster, fetchBlob, rasterToPng, saveBlob } from "./layerkit/decode.js";
+import { zipStore } from "./layerkit/zip.js";
+import { level, render, saveForm, state } from "./state.js";
+import type { Layer, Level, Picture, Result } from "./types.js";
+import { clamp, slug, stem } from "./util.js";
+
+/** A picture given (PNG, JPEG, WebP; a file chosen, dropped or pasted): the root of a new trail */
+export async function setPicture(files: FileList | File[]): Promise<void> {
+  const f = Array.from(files as ArrayLike<File>).find((x) => x.type.startsWith("image/"));
+  if (!f) {
+    state.error = "a picture is needed (PNG, JPEG, WebP)";
+    render();
+    return;
+  }
+  try {
+    const p = await pictureOf(f, f.name || "pasted");
+    state.trail.reset({ title: "picture", input: p, result: null });
+    state.selected = null;
+    state.error = null;
+  } catch (e) {
+    state.error = String(e instanceof Error ? e.message : e);
+  }
+  render();
+}
+
+async function pictureOf(b: Blob, name: string): Promise<Picture> {
+  const url = await blobToDataUrl(b);
+  const size = await new Promise<[number, number]>((ok) => {
+    const im = new Image();
+    im.onload = () => ok([im.naturalWidth, im.naturalHeight]);
+    im.onerror = () => ok([0, 0]);
+    im.src = url;
+  });
+  if (!size[0]) throw new Error("that file does not decode as a picture");
+  return { name, url, width: size[0], height: size[1] };
+}
+
+export function setForm<K extends keyof typeof state.form>(k: K, v: (typeof state.form)[K]): void {
+  state.form[k] = v;
+  saveForm();
+  render();
+}
+
+export const setNumber = (k: "layers" | "steps" | "cfg" | "seed", v: number, lo: number, hi: number, whole: boolean): void => {
+  if (Number.isFinite(v)) setForm(k, clamp(whole ? Math.floor(v) : v, lo, hi));
+};
+
+export function randomSeed(): void {
+  setForm("seed", Math.floor(Math.random() * 2 ** 31));
+}
+
+export function flipOrder(): void {
+  state.order = flip(state.order);
+  saveForm();
+  render();
+}
+
+/** An answered picture as a blob */
+async function bytesOf(l: RawLayer): Promise<Blob> {
+  if (l.b64_json) return new Blob([b64Bytes(l.b64_json)], { type: "image/png" });
+  if (l.url) return fetchBlob(fileUrl(l.url));
+  throw new Error("the server answered a layer with neither a link nor the picture");
+}
+
+async function layerOf(l: RawLayer, label: string, at: number): Promise<Layer> {
+  const blob = await bytesOf(l);
+  const raster = await decodeRaster(blob);
+  return { id: `${at}-${l.id ?? at}`, index: at, label, url: URL.createObjectURL(blob), blob, raster, width: raster.width, height: raster.height, visible: true };
+}
+
+/** Takes the level shown apart: the picture goes, the layers come back and are decoded here for the live recomposite */
+export async function run(): Promise<void> {
+  const lv = level();
+  if (!lv || state.busy) return;
+  const f = state.form;
+  state.busy = true;
+  state.error = null;
+  state.started = Date.now();
+  state.progress = null;
+  render();
+  try {
+    const t0 = performance.now();
+    const a = await api.layers({
+      image: lv.input.url, prompt: f.prompt.trim() || undefined, negative_prompt: f.negative.trim() || undefined, layers: f.layers, steps: f.steps, cfg: f.cfg,
+      resolution: f.resolution, seed: f.seed, cfg_normalize: f.cfgNormalize, use_en_prompt: f.useEn,
+    });
+    // data[0] is the model's read-back of the picture when the answer has one more than the layers asked for; the rest are
+    // the layers, the bottom one first
+    const asked = a.layers ?? f.layers;
+    const hasReadback = a.data.length === asked + 1;
+    const rest = hasReadback ? a.data.slice(1) : a.data;
+    const layers = await Promise.all(rest.map((l, i) => layerOf(l, `layer ${i + 1}`, i + 1)));
+    const readback = hasReadback && a.data[0] ? await layerOf(a.data[0], "read-back", 0) : null;
+    const first = layers[0];
+    const res: Result = {
+      layers, readback, caption: a.caption ?? "", captioned: !!a.captioned, width: a.width ?? first?.width ?? 0, height: a.height ?? first?.height ?? 0,
+      seed: a.seed ?? f.seed, steps: a.steps ?? f.steps, seconds: a.nextsycl?.seconds ?? 0, wh: a.nextsycl?.wh ?? null, took: (performance.now() - t0) / 1000,
+    };
+    lv.result = res;
+    state.selected = null;
+  } catch (e) {
+    state.error = String(e instanceof Error ? e.message : e);
+  }
+  state.busy = false;
+  render();
+}
+
+export async function stop(): Promise<void> {
+  try {
+    await api.cancel();
+  } catch {
+    /* the answer says it */
+  }
+}
+
+export function toggle(id: string): void {
+  const r = level()?.result;
+  const l = r?.layers.find((x) => x.id === id);
+  if (l) l.visible = !l.visible;
+  render();
+}
+
+export function showAll(on: boolean): void {
+  for (const l of level()?.result?.layers ?? []) l.visible = on;
+  render();
+}
+
+export function select(id: string | null): void {
+  state.selected = state.selected === id ? null : id;
+  render();
+}
+
+export function goTo(i: number): void {
+  if (state.busy) return;
+  if (state.trail.goTo(i)) state.selected = null;
+  render();
+}
+
+/** The layer sent back in as the input of a new level (same settings), and that level run */
+export async function decomposeAgain(l: Layer): Promise<void> {
+  if (state.busy) return;
+  try {
+    const p = await pictureOf(l.blob, `${l.label}.png`);
+    const parent = level();
+    const t: Level = { title: parent ? `${parent.title} > ${l.label}` : l.label, input: p, result: null };
+    state.trail.push(t);
+    state.selected = null;
+    state.form.prompt = ""; // a caption is about the picture it was written for
+  } catch (e) {
+    state.error = String(e instanceof Error ? e.message : e);
+    render();
+    return;
+  }
+  render();
+  await run();
+}
+
+const num = (i: number): string => String(i).padStart(2, "0");
+
+const baseName = (): string => slug(stem(level()?.input.name ?? "picture"));
+
+export const layerFile = (l: Layer): string => `${baseName()}-layer-${num(l.index)}.png`;
+
+export function downloadLayer(l: Layer): void {
+  saveBlob(l.blob, layerFile(l));
+}
+
+/** The visible layers as one PNG */
+export async function downloadComposite(): Promise<void> {
+  const r = level()?.result;
+  if (!r) return;
+  const out = composite(r.layers, r.width, r.height, state.order);
+  saveBlob(await rasterToPng(out), `${baseName()}-composite.png`);
+}
+
+/** Every layer (and the caption) in one zip, built here */
+export async function downloadAll(): Promise<void> {
+  const r = level()?.result;
+  if (!r) return;
+  const enc = new TextEncoder();
+  const files = await Promise.all(r.layers.map(async (l) => ({ name: layerFile(l), data: new Uint8Array(await l.blob.arrayBuffer()) })));
+  files.push({ name: "caption.txt", data: enc.encode(`${r.caption}\n`) });
+  saveBlob(new Blob([zipStore(files)], { type: "application/zip" }), `${baseName()}-layers.zip`);
+}

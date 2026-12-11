@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # The web front ends (H3's scheme): TSX on snabbdom, compiled offline - the TypeScript compiler and snabbdom are
-# vendored (vendor/), no node_modules, no network; node is only the build's. One app a kind (image/ - and ocr/, the page of an image model that reads -, audio/, video/);
+# vendored (vendor/), no node_modules, no network; node is only the build's. One app a kind (image/ - and ocr/, the page of an image model that reads; svg/, one that writes SVG; layers/, one that decomposes a picture into layers -, audio/, video/);
 # (home/: the box at a glance, `nextsycl serve`); the result is dist/wfe/: each app's ES modules + index.html + style.css, the shared vendor/ and static/, which the
 # kind's server serves as they are (/ui/..., the page at /).
 #   ./build.sh [app...]    type-check + compile (default: every app)
 #   ./build.sh --check     also a page's smoke test against a running server (NS_WFE=http://host:port: an image or audio one)
+#   ./build.sh --test      also the pure logic of the pages that have a test/ (layers/: the zip writer, the compositor, the trail), node --test
 # video/ is the H3 studio's front end as it was (its server: nextsycl video serve); roll/ is MovieRoll's page, the studio's too (/roll;
 # through the front door /open/<model>/roll), on the front door's generated client (home/src/gen).
 set -euo pipefail
@@ -13,9 +14,9 @@ NODE="${NODE:-$(command -v node || echo "$HOME/.local/bin/node")}"
 [ -x "$NODE" ] || { echo "need node on PATH or at \$NODE (only the build needs it)"; exit 1; }
 TSC="vendor/typescript/tsc.js"
 OUT=../dist/wfe
-check=0; apps=()
-for a in "$@"; do [ "$a" = "--check" ] && check=1 || apps+=("$a"); done
-[ ${#apps[@]} -eq 0 ] && apps=(home image ocr svg audio model3d video roll)
+check=0; test=0; apps=()
+for a in "$@"; do case "$a" in --check) check=1;; --test) test=1;; *) apps+=("$a");; esac; done
+[ ${#apps[@]} -eq 0 ] && apps=(home image ocr svg layers audio model3d video roll)
 mkdir -p "$OUT/vendor" "$OUT/static"
 rm -rf build
 for app in "${apps[@]}"; do
@@ -25,6 +26,13 @@ for app in "${apps[@]}"; do
   cp -r "build/$app/src" "$OUT/$app/"
   cp "$app/index.html" "$app/style.css" "$OUT/$app/"
 done
+if [ "$test" = 1 ]; then
+  echo "==> unit tests (node --test on the compiled pure modules)"
+  echo '{"type":"module"}' > build/package.json
+  for app in "${apps[@]}"; do
+    if [ -d "$app/test" ]; then "$NODE" --test "$app"/test/*.test.mjs; fi
+  done
+fi
 cp -r vendor/snabbdom "$OUT/vendor/"
 cp -r vendor/pdfjs "$OUT/vendor/"
 cp static/* "$OUT/static/"

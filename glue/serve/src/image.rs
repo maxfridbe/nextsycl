@@ -320,9 +320,9 @@ impl ImageServer {
 
     /// The page: index.html with the stylesheet inlined (H3's server does the same)
     fn page(&self, s: &mut Conn, cors: &str) {
-        // a model that reads pictures gets the OCR page, one that writes them as SVG the SVG page
-        let (reads, vectorizes) = self.engine.lock().map(|g| g.as_ref().map_or((false, false), |(e, _)| (e.reads(), e.vectorizes()))).unwrap_or((false, false));
-        let (root, app) = (self.wfe.as_ref().expect("checked by the route"), if reads { "ocr" } else if vectorizes { "svg" } else { "image" });
+        // a model that reads pictures gets the OCR page, one that writes them as SVG the SVG page, one that takes them apart into layers the layers page
+        let (reads, vectorizes, decomposes) = self.engine.lock().map(|g| g.as_ref().map_or((false, false, false), |(e, _)| (e.reads(), e.vectorizes(), e.decomposes()))).unwrap_or((false, false, false));
+        let (root, app) = (self.wfe.as_ref().expect("checked by the route"), if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else { "image" });
         let dir = root.join(app);
         match (crate::wfe::text(root, &format!("{app}/index.html")), crate::wfe::text(root, &format!("{app}/style.css"))) {
             (Some(h), Some(c)) => http::respond_bytes(s, 200, "text/html; charset=utf-8", h.replace("__CSS__", &c).as_bytes(),
