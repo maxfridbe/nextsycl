@@ -8,6 +8,7 @@ type M = *mut c_void;
 type P = *const c_void;
 
 pub struct Api {
+    pub quant_rows: unsafe extern "C" fn(G, *const f32, i64, i64, *mut i8, *mut f32) -> c_int,
     pub softmax_rows: unsafe extern "C" fn(G, *const f32, i64, i64, f32, M) -> c_int,
     pub silu: unsafe extern "C" fn(G, M, i64) -> c_int,
     pub to_half: unsafe extern "C" fn(G, *const f32, M, i64) -> c_int,
@@ -39,6 +40,7 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             }};
         }
         Ok(Api {
+            quant_rows: sym!("ns_image_qil_quant_rows"),
             softmax_rows: sym!("ns_image_qil_softmax_rows"),
             silu: sym!("ns_image_qil_silu"),
             to_half: sym!("ns_image_qil_to_half"),

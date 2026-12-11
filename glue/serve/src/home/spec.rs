@@ -69,7 +69,8 @@ const LAYERS: &str = r#"{"type": "object", "properties": {"created": {"type": "i
   "captioned": {"type": "boolean", "description": "true: the model wrote the caption (the request gave none)"},
   "layers": {"type": "integer", "description": "the layers made (data has one item each)"},
   "width": {"type": "integer"}, "height": {"type": "integer"}, "steps": {"type": "integer"}, "cfg": {"type": "number"}, "resolution": {"type": "integer"}, "seed": {"type": "integer"}, "model": {"type": "string"},
-  "nextsycl": {"type": "object", "properties": {"seconds": {"type": "number"}, "wh": {"type": "number", "nullable": true}, "steps": {"type": "integer"}, "seed": {"type": "integer"}}}}}"#;
+  "run": {"type": "object", "description": "how it ran (the image server's own route calls this nextsycl; /rpc names it run)", "properties": {"seconds": {"type": "number", "description": "the run, the caption included"},
+    "wh": {"type": "number", "nullable": true, "description": "the card's energy"}, "steps": {"type": "integer"}, "seed": {"type": "integer"}}}}}"#;
 
 /// image.describe's answer (docs/api/image-describe.md: the same shape on nextcuda)
 const DESCRIBED: &str = r#"{"type": "object", "properties": {
@@ -788,5 +789,19 @@ mod tests {
         }
         let w: serde_json::Value = serde_json::from_str(&super::result("video.wait").unwrap()).unwrap();
         assert!(w["properties"]["changed"].is_object() && w["required"][0] == "changed");
+    }
+
+    #[test]
+    fn layers_answer_its_run_as_run() {
+        // a job's answer comes through jobs::neutral, which names the server's `nextsycl` block `run`: the schema (and
+        // docs/api/image-layers.md) say what the caller gets
+        let v: serde_json::Value = serde_json::from_str(&super::LAYERS).unwrap();
+        let p = &v["properties"];
+        assert!(p.get("nextsycl").is_none(), "image.layers: /rpc answers `run`, not `nextsycl`");
+        for k in ["seconds", "wh", "steps", "seed"] {
+            assert!(p["run"]["properties"][k].is_object(), "image.layers run.{k}");
+        }
+        let doc = include_str!("../../../../docs/api/image-layers.md");
+        assert!(doc.contains(r#""run": {"seconds""#) && !doc.contains(r#""nextsycl": {"seconds""#), "docs/api/image-layers.md: the answer's run block");
     }
 }

@@ -814,5 +814,9 @@ mod tests {
         let r = neutral(json!({"data": [], "nextsycl": {"seed": 4}}));
         assert_eq!(r["run"]["seed"], 4);
         assert!(r.get("nextsycl").is_none());
+        // image.layers (the image server's answer, glue/serve/src/image.rs): its timing block whole, as `run`
+        let r = neutral(json!({"data": [], "caption": "c", "captioned": true, "layers": 4, "nextsycl": {"seconds": 71.3, "wh": 9.2, "steps": 50, "seed": 0}}));
+        assert_eq!(r["run"], json!({"seconds": 71.3, "wh": 9.2, "steps": 50, "seed": 0}));
+        assert!(r.get("nextsycl").is_none() && r["captioned"] == true);
     }
 }

@@ -14,6 +14,23 @@ using half = sycl::half;
 
 extern "C" {
 
+int ns_image_qil_quant_rows(ns_gpu* g, const float* w, int64_t N, int64_t K, int8_t* q, float* scale) {
+    NS_TRY
+    constexpr int WG = 256;
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) N * WG), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+        const size_t r = it.get_group(0);
+        const int64_t l = (int64_t) it.get_local_id(0);
+        const float* row = w + r * K;
+        float m = 0.0f;
+        for (int64_t i = l; i < K; i += WG) m = sycl::fmax(m, sycl::fabs(row[i]));
+        const float s = sycl::fmax(sycl::reduce_over_group(it.get_group(), m, sycl::maximum<float>()) / 127.0f, 1e-30f);
+        for (int64_t i = l; i < K; i += WG) q[r * K + i] = (int8_t) sycl::clamp(sycl::rint(row[i] / s), -127.0f, 127.0f);
+        if (l == 0) scale[r] = s;
+    });
+    return 0;
+    NS_CATCH
+}
+
 int ns_image_qil_softmax_rows(ns_gpu* g, const float* x, int64_t M, int64_t N, float scale, void* out) {
     NS_TRY
     constexpr int WG = 256;

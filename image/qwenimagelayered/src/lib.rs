@@ -23,6 +23,7 @@ pub mod check;
 pub mod dit;
 mod ffi;
 pub mod sched;
+pub mod silo;
 pub mod te;
 pub mod vae;
 pub mod vldec;
@@ -38,7 +39,8 @@ use nextsycl_core::{DevBuf, Gpu};
 use nextsycl_diffusion::kernels::Nsd;
 use nextsycl_diffusion::torch_rng::Mt19937;
 use nextsycl_gguf::Gguf;
-use nextsycl_image::{Defaults, Error, ImageEngine, ImageKind, ImageRequest, LayersOutput, LayersRequest, LoadOptions, ModelFiles, Picture, Result, Sampler, Schedule, Step};
+use nextsycl_image::{At, Defaults, EngineOption, Error, ImageEngine, ImageKind, ImageRequest, LayersOutput, LayersRequest, LoadOptions, ModelFiles, Picture, Result, Sampler, Schedule,
+                    Step};
 
 pub const ARCH: &str = "qwen-image-layered";
 /// transformer: the GGUF; text-encoder: the first safetensors shard (the others and model.safetensors.index.json beside
@@ -55,8 +57,13 @@ pub const DROP: usize = 34;
 const MAX_TEXT: usize = 512;
 const LATENT_CH: usize = 16;
 
+/// The engine's options (`--opt-NAME`, a request's `options`, a card's settings; docs/environment.md)
+pub const OPTIONS: &[EngineOption] = &[
+    EngineOption { name: "int8", env: "NS_QIL_INT8", value: "0|1|qkv,out,mlp,txt", help: "the DiT's block matrices in int8 ConvRot (the card's int8 rate): which ones", at: At::Load },
+];
+
 pub fn kind() -> ImageKind {
-    ImageKind { archs: &[ARCH], name: "Qwen-Image-Layered (20B MMDiT, Qwen2.5-VL text encoder, RGBA VAE): a picture into RGBA layers", roles: ROLES, load, options: &[] }
+    ImageKind { archs: &[ARCH], name: "Qwen-Image-Layered (20B MMDiT, Qwen2.5-VL text encoder, RGBA VAE): a picture into RGBA layers", roles: ROLES, load, options: OPTIONS }
 }
 
 fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn ImageEngine>> {
@@ -147,6 +154,8 @@ pub struct QwenImageLayered {
     load_s: f64,
     /// the DiT's and the VAE's bytes on the card
     resident: u64,
+    /// the DiT's block matrices: int8 or as stored (NS_QIL_INT8)
+    int8: dit::Int8,
 }
 
 /// Told each denoising step: its index, the velocity, the latents after it (may stop the run)
@@ -175,7 +184,7 @@ fn bf16_buf(gpu: &Arc<Gpu>, v: &[f32]) -> Result<DevBuf> {
 }
 
 impl QwenImageLayered {
-    pub fn load(files: &ModelFiles, gpu: &Arc<Gpu>, _o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<QwenImageLayered> {
+    pub fn load(files: &ModelFiles, gpu: &Arc<Gpu>, o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<QwenImageLayered> {
         let t0 = Instant::now();
         nextsycl_core::use_kind("image");
         let f = Gguf::open(role(files, "transformer")?).map_err(|e| Error(e.0))?;
@@ -188,9 +197,10 @@ impl QwenImageLayered {
         if need > free {
             return Err(Error::no_room(format!("{ARCH} needs about {:.1} GiB on {}; {:.1} GiB are free", need as f64 / GIB, gpu.name, free as f64 / GIB)));
         }
+        let int8 = dit::Int8::parse(&o.setting("NS_QIL_INT8").unwrap_or_else(|| dit::INT8_DEFAULT.to_string()))?;
         let nsd = Nsd::new(gpu)?;
         let te = te::TextEncoder::load(role(files, "text-encoder")?, role(files, "tokenizer")?, gpu)?;
-        let dit = dit::Dit::load(&f, &nsd, log)?;
+        let dit = dit::Dit::load(&f, &nsd, int8, log)?;
         let vae = vae::Vae::load(role(files, "vae")?, &nsd, log)?;
         let resident = dit.weight_bytes + size("vae")?;
         log(format!("{ARCH}: loaded on {} in {:.1} s", gpu.name, t0.elapsed().as_secs_f64()));
@@ -203,6 +213,7 @@ impl QwenImageLayered {
             vae,
             load_s: t0.elapsed().as_secs_f64(),
             resident,
+            int8,
         })
     }
 
@@ -210,6 +221,11 @@ impl QwenImageLayered {
     /// request: one request at a time has the card
     fn transformer(&self) -> Result<MutexGuard<'_, Option<dit::Dit>>> {
         let mut g = self.dit.lock().unwrap_or_else(|p| p.into_inner());
+        // blocks a caption parked whose way back failed: back now, or the transformer loaded again
+        if g.as_ref().is_some_and(|d| d.parked() > 0) && g.as_mut().map(|d| d.unpark()).is_some_and(|r| r.is_err()) {
+            drop(g.take());
+            self.nsd.trim()?;
+        }
         if g.is_none() {
             *g = Some(self.load_transformer()?);
         }
@@ -218,7 +234,7 @@ impl QwenImageLayered {
 
     fn load_transformer(&self) -> Result<dit::Dit> {
         let f = Gguf::open(&self.transformer).map_err(|e| Error(e.0))?;
-        dit::Dit::load(&f, &self.nsd, &mut |s| eprintln!("{s}"))
+        dit::Dit::load(&f, &self.nsd, self.int8, &mut |s| eprintln!("{s}"))
     }
 
     /// The caption the model writes for `pic` (the picture as given) at the `resolution` bucket, in English or Chinese, and
@@ -246,13 +262,33 @@ impl QwenImageLayered {
         let mut g = self.dit.lock().unwrap_or_else(|p| p.into_inner());
         let t0 = Instant::now();
         self.nsd.wait()?;
-        drop(g.take());
         self.nsd.trim()?;
+        let seen = vlprep::smart_resize(work.height, work.width);
+        let patches = (seen.0 / 14 * seen.1 / 14) as usize;
+        let need = caption::weight_bytes(&self.te) + caption::Captioner::pass_bytes(patches, patches / 4 + 300) + MARGIN;
+        // the room: as many of the transformer's last blocks as it takes parked in host memory (NS_QIL_CAPTION_PARK, the
+        // default: they come back by a copy), or the whole transformer freed and loaded again from its file after (=0)
+        let park = std::env::var("NS_QIL_CAPTION_PARK").map_or(true, |v| v != "0");
+        let free_now = || -> Result<u64> {
+            let (total, free) = gpu.memory()?;
+            Ok(free.unwrap_or(total))
+        };
+        let mut parked = None;
+        if park {
+            if let Some(d) = g.as_mut() {
+                match d.park(need, &free_now) {
+                    Ok(bytes) => parked = Some((d.parked(), bytes)),
+                    Err(e) => {
+                        eprintln!("{ARCH}: parking the transformer's blocks failed ({}); it is freed and loaded again after the caption", e.0);
+                    }
+                }
+            }
+        }
+        if parked.is_none() {
+            drop(g.take());
+        }
         let evict_s = t0.elapsed().as_secs_f64();
         let r = (|| -> Result<caption::Written> {
-            let seen = vlprep::smart_resize(work.height, work.width);
-            let patches = (seen.0 / 14 * seen.1 / 14) as usize;
-            let need = caption::weight_bytes(&self.te) + caption::Captioner::pass_bytes(patches, patches / 4 + 300) + MARGIN;
             let (total, free) = gpu.memory()?;
             let free = free.unwrap_or(total);
             if need > free {
@@ -272,10 +308,21 @@ impl QwenImageLayered {
             w
         })();
         let t2 = Instant::now();
-        let back = self.load_transformer();
+        // the parked blocks back by a copy; the transformer loaded again when it was freed (or a block could not come back)
+        let back = match g.as_mut().map(|d| d.unpark()) {
+            Some(Ok(())) => Ok(None),
+            Some(Err(e)) => {
+                eprintln!("{ARCH}: the parked blocks could not come back ({}); the transformer is loaded again", e.0);
+                drop(g.take());
+                self.nsd.trim()?;
+                self.load_transformer().map(Some)
+            }
+            None => self.load_transformer().map(Some),
+        };
         let reload_s = t2.elapsed().as_secs_f64();
         match back {
-            Ok(d) => *g = Some(d),
+            Ok(Some(d)) => *g = Some(d),
+            Ok(None) => {}
             Err(e) => {
                 let why = match &r {
                     Ok(_) => String::new(),
@@ -286,7 +333,11 @@ impl QwenImageLayered {
         }
         if let Ok(w) = &r {
             let c = &w.cost;
-            eprintln!("{ARCH}: caption of {} tokens: transformer off {evict_s:.1} s, captioner loaded {:.1} s, vision {:.2} s, prompt of {} tokens {:.2} s, \
+            let how = match parked {
+                Some((n, b)) => format!("{n} blocks ({:.1} GiB) parked in host memory", b as f64 / GIB),
+                None => "transformer freed".to_string(),
+            };
+            eprintln!("{ARCH}: caption of {} tokens: {how} {evict_s:.1} s, captioner loaded {:.1} s, vision {:.2} s, prompt of {} tokens {:.2} s, \
                        {} tokens written {:.2} s ({:.1} tok/s), transformer back {reload_s:.1} s",
                       c.tokens, c.load_s, c.vision_s, c.prompt_tokens, c.prompt_s, c.tokens, c.write_s, c.tokens as f64 / c.write_s.max(1e-9));
         }
@@ -415,6 +466,9 @@ impl ImageEngine for QwenImageLayered {
     }
     fn guidance(&self) -> bool {
         true
+    }
+    fn options(&self) -> &'static [EngineOption] {
+        OPTIONS
     }
     fn generate(&self, _req: &ImageRequest, _progress: &mut dyn FnMut(Step) -> Result<()>) -> Result<Vec<Picture>> {
         Err(Error("qwen-image-layered takes a picture apart (image.layers); it does not draw from a prompt".into()))

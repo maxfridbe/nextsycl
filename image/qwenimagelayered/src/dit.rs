@@ -200,11 +200,95 @@ pub fn upload(gpu: &Arc<Gpu>, raw: &[u8]) -> Result<DevBuf> {
     Ok(b)
 }
 
-/// A matrix [n, k] as stored: bf16, or Q8_0 blocks
+/// The ConvRot group of the int8 matrices: rotated by the normalized 256 x 256 Hadamard matrix along their inputs
+const GROUP: usize = 256;
+
+/// The normalized g x g Hadamard matrix (Sylvester-like, from the 4 x 4 regular one: the shared int8 linear's rotation)
+fn hadamard(g: usize) -> Vec<f32> {
+    const H4: [[i32; 4]; 4] = [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]];
+    let norm = 1.0 / (g as f32).sqrt();
+    let mut h = vec![0f32; g * g];
+    for i in 0..g {
+        for j in 0..g {
+            let (mut a, mut b, mut s, mut sign) = (i, j, 1, 1);
+            while s < g {
+                sign *= H4[a % 4][b % 4];
+                a /= 4;
+                b /= 4;
+                s *= 4;
+            }
+            h[i * g + j] = sign as f32 * norm;
+        }
+    }
+    h
+}
+
+/// `NS_QIL_INT8`: which block matrices are int8 ConvRot (each rotated by the 256 x 256 Hadamard matrix along its inputs and
+/// quantized per row at load, the activations per row on the fly: the card's int8 rate, twice its bf16 one) - the others
+/// stay as stored. `0` none; `1` / `all` every one; else a comma list of `qkv`, `out`, `mlp` (both of the MLP's), `txt`
+/// (the text stream's too: without it only the image stream's are int8)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Int8 {
+    pub qkv: bool,
+    pub out: bool,
+    pub mlp: bool,
+    pub txt: bool,
+}
+
+/// What NS_QIL_INT8 means when it is not set
+pub const INT8_DEFAULT: &str = "0";
+
+impl Int8 {
+    pub fn parse(v: &str) -> Result<Int8> {
+        let v = v.trim();
+        match v {
+            "" | "0" | "off" | "none" => return Ok(Int8::default()),
+            "1" | "all" | "on" => return Ok(Int8 { qkv: true, out: true, mlp: true, txt: true }),
+            _ => {}
+        }
+        let mut o = Int8::default();
+        for p in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            match p {
+                "qkv" => o.qkv = true,
+                "out" => o.out = true,
+                "mlp" => o.mlp = true,
+                "txt" => o.txt = true,
+                other => return Err(Error(format!("NS_QIL_INT8: {other:?} is not one of qkv, out, mlp, txt (or 0, 1, all)"))),
+            }
+        }
+        Ok(o)
+    }
+
+    pub fn from_env() -> Result<Int8> {
+        Int8::parse(&std::env::var("NS_QIL_INT8").unwrap_or_else(|_| INT8_DEFAULT.to_string()))
+    }
+
+    pub fn any(&self) -> bool {
+        self.qkv || self.out || self.mlp
+    }
+
+    /// The name the log and the answer give it
+    pub fn describe(&self) -> String {
+        if !self.any() {
+            return "as stored".into();
+        }
+        let mut p: Vec<&str> = Vec::new();
+        for (on, n) in [(self.qkv, "qkv"), (self.out, "out"), (self.mlp, "mlp")] {
+            if on {
+                p.push(n);
+            }
+        }
+        format!("int8 ConvRot ({}; {})", p.join(", "), if self.txt { "both streams" } else { "image stream" })
+    }
+}
+
+/// A matrix [n, k]: as stored (bf16, or GGUF-quantized blocks), or int8 ConvRot with a float32 scale per row
 struct Mat {
     w: DevBuf,
-    /// the GGUF type code of a quantized matrix (8: Q8_0); None: bf16
+    /// the GGUF type code of a quantized matrix (8: Q8_0); None: bf16 (or int8 with `scale`)
     q: Option<u32>,
+    /// int8 ConvRot: the row scales
+    scale: Option<DevBuf>,
     n: usize,
     k: usize,
 }
@@ -212,6 +296,9 @@ struct Mat {
 impl Mat {
     /// out [m, n] = x [m, k] (bf16) . W^T + bias
     fn apply(&self, nsd: &Nsd, x: *const std::ffi::c_void, m: usize, bias: *const std::ffi::c_void, out: *mut std::ffi::c_void, out_dt: Dt) -> Result<()> {
+        if let Some(s) = &self.scale {
+            return nsd.int8_linear(x, Dt::BF16, m, self.k, self.w.ptr(), self.n, s.ptr(), self.n, bias, out, out_dt, GROUP);
+        }
         match self.q {
             None => nsd.linear(x, Dt::BF16, m, self.k, self.w.ptr(), self.n, bias, out, out_dt),
             Some(c) => nsd.linear_q(x, Dt::BF16, m, self.k, self.w.ptr(), c, self.n, bias, out, out_dt, 0),
@@ -242,9 +329,63 @@ struct Block {
     txt: Stream,
 }
 
+/// A buffer's bytes in host memory (a parked block's)
+fn to_host(b: &DevBuf) -> Result<Vec<u8>> {
+    read_bytes(b, b.len)
+}
+
+/// A matrix in host memory while its block is parked (`Dit::park`)
+struct HostMat {
+    w: Vec<u8>,
+    q: Option<u32>,
+    scale: Option<Vec<u8>>,
+    n: usize,
+    k: usize,
+}
+
+impl Mat {
+    fn park(&self) -> Result<HostMat> {
+        Ok(HostMat { w: to_host(&self.w)?, q: self.q, scale: self.scale.as_ref().map(to_host).transpose()?, n: self.n, k: self.k })
+    }
+    fn back(gpu: &Arc<Gpu>, h: &HostMat) -> Result<Mat> {
+        Ok(Mat { w: upload(gpu, &h.w)?, q: h.q, scale: h.scale.as_ref().map(|s| upload(gpu, s)).transpose()?, n: h.n, k: h.k })
+    }
+}
+
+/// A stream's weights in host memory: the matrices, then the vectors in `Stream::vectors` order
+struct HostStream {
+    mats: [HostMat; 5],
+    vecs: [Vec<u8>; 7],
+}
+
+impl Stream {
+    fn vectors(&self) -> [&DevBuf; 7] {
+        [&self.qkv_b, &self.out_b, &self.mlp1_b, &self.mlp2_b, &self.norm_q, &self.norm_k, &self.mod_b]
+    }
+    fn park(&self) -> Result<HostStream> {
+        let v = self.vectors();
+        Ok(HostStream {
+            mats: [self.qkv.park()?, self.out.park()?, self.mlp1.park()?, self.mlp2.park()?, self.modm.park()?],
+            vecs: [to_host(v[0])?, to_host(v[1])?, to_host(v[2])?, to_host(v[3])?, to_host(v[4])?, to_host(v[5])?, to_host(v[6])?],
+        })
+    }
+    fn back(gpu: &Arc<Gpu>, h: &HostStream) -> Result<Stream> {
+        let m = |i: usize| Mat::back(gpu, &h.mats[i]);
+        let v = |i: usize| upload(gpu, &h.vecs[i]);
+        Ok(Stream { qkv: m(0)?, qkv_b: v(0)?, out: m(1)?, out_b: v(1)?, mlp1: m(2)?, mlp1_b: v(2)?, mlp2: m(3)?, mlp2_b: v(3)?, norm_q: v(4)?, norm_k: v(5)?, modm: m(4)?,
+                    mod_b: v(6)? })
+    }
+    fn bytes(&self) -> u64 {
+        [&self.qkv, &self.out, &self.mlp1, &self.mlp2, &self.modm].iter().map(|m| (m.w.len + m.scale.as_ref().map_or(0, |s| s.len)) as u64).sum::<u64>()
+            + self.vectors().iter().map(|b| b.len as u64).sum::<u64>()
+    }
+}
+
 pub struct Dit {
     gpu: Arc<Gpu>,
     blocks: Vec<Block>,
+    /// the last blocks, parked in host memory while a caption has their room (`park`); the last block first
+    parked: Vec<(HostStream, HostStream)>,
     img_in: Mat,
     img_in_b: DevBuf,
     txt_in: Mat,
@@ -263,6 +404,8 @@ pub struct Dit {
     add_t: Vec<f32>,
     /// the GGUF's bytes on the card
     pub weight_bytes: u64,
+    /// which block matrices are int8
+    pub int8: Int8,
 }
 
 /// A step's modulation, for every block and both streams
@@ -318,7 +461,7 @@ pub fn cos_sin(idx: &[[i64; 3]]) -> Vec<f32> {
 
 impl Dit {
     /// The model from its GGUF on `nsd`'s card
-    pub fn load(f: &Gguf, nsd: &Nsd, log: &mut dyn FnMut(String)) -> Result<Dit> {
+    pub fn load(f: &Gguf, nsd: &Nsd, int8: Int8, log: &mut dyn FnMut(String)) -> Result<Dit> {
         let gpu = nsd.gpu.clone();
         let t0 = std::time::Instant::now();
         let tensor = |name: &str| f.tensor(name).ok_or_else(|| Error(format!("{}: no tensor {name}", f.paths[0].display())));
@@ -369,9 +512,76 @@ impl Dit {
                 }
             }
             bytes.set(bytes.get() + raw.len() as u64);
-            Ok(Mat { w: upload(&gpu, &raw)?, q: keep, n, k })
+            Ok(Mat { w: upload(&gpu, &raw)?, q: keep, scale: None, n, k })
         };
         let mat = |names: &[&str], perm: &[bool]| -> Result<Mat> { mat_s(names, perm, &vec![1.0; names.len()]) };
+        // int8 ConvRot: the parts expanded to float32 on the card (rows permuted as stored bytes first), rotated along the inputs
+        // (W . H, a product on the matrix engine), quantized per row; a part's power-of-two scale goes into its rows' scales (exact)
+        let had = if int8.any() { Some(DevBuf::from_f32(&gpu, &hadamard(GROUP))?) } else { None };
+        let k8 = crate::ffi::api()?;
+        let mat8 = |names: &[&str], perm: &[bool], scales: &[f32]| -> Result<Mat> {
+            let mut parts = Vec::new();
+            for name in names {
+                let t = tensor(name)?;
+                parts.push((t.shape[0] as usize, t.shape[1] as usize));
+            }
+            let k = parts[0].1;
+            let n: usize = parts.iter().map(|p| p.0).sum();
+            if k % GROUP != 0 {
+                return Err(Error(format!("{}: {k} inputs are not whole groups of {GROUP}", names[0])));
+            }
+            let w = DevBuf::f32(&gpu, n * k)?;
+            let mut off = 0usize;
+            for ((name, p), (rows, _)) in names.iter().zip(perm).zip(&parts) {
+                let t = tensor(name)?;
+                let b = f.read(t).map_err(ge)?;
+                let rb = b.len() / rows;
+                let b = if *p {
+                    let mut o = Vec::with_capacity(b.len());
+                    for r in 0..*rows {
+                        let src = (r / HEAD) * HEAD + rope_perm(r % HEAD);
+                        o.extend_from_slice(&b[src * rb..(src + 1) * rb]);
+                    }
+                    o
+                } else {
+                    b
+                };
+                let dst = w.fp().wrapping_add(off * k);
+                match t.ty {
+                    GType::BF16 | GType::Q8_0 | GType::Q4K | GType::Q6K => {
+                        let src = upload(&gpu, &b)?;
+                        nsd.dequant(src.ptr(), t.ty.code(), rows * k, dst.cast(), Dt::F32)?;
+                        nsd.wait()?;
+                    }
+                    GType::Q5K => {
+                        let v = dequant_any(t.ty, &b);
+                        let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        w.write(off * k * 4, &raw)?;
+                    }
+                    other => return Err(Error(format!("{name}: {} weights are not read yet", other.name()))),
+                }
+                off += rows;
+            }
+            let rot = DevBuf::f32(&gpu, n * k)?;
+            let had = had.as_ref().ok_or_else(|| Error("no rotation matrix".into()))?;
+            nsd.linear(w.ptr(), Dt::F32, n * k / GROUP, GROUP, had.ptr(), GROUP, none(), rot.ptr(), Dt::F32)?;
+            let q = DevBuf::new(&gpu, n * k)?;
+            let scale = DevBuf::f32(&gpu, n)?;
+            // SAFETY: rot holds n x k floats, q n x k bytes, scale n floats.
+            crate::ffi::check(unsafe { (k8.quant_rows)(gpu.raw(), rot.fp(), n as i64, k as i64, q.ptr().cast(), scale.fp()) }, "int8 weights")?;
+            nsd.wait()?;
+            if scales.iter().any(|s| *s != 1.0) {
+                let mut sv = scale.to_f32()?;
+                let mut r0 = 0;
+                for ((rows, _), sc) in parts.iter().zip(scales) {
+                    sv[r0..r0 + rows].iter_mut().for_each(|x| *x *= sc);
+                    r0 += rows;
+                }
+                scale.write(0, &sv.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+            }
+            bytes.set(bytes.get() + (n * k + n * 4) as u64);
+            Ok(Mat { w: q, q: None, scale: Some(scale), n, k })
+        };
         let vec_s = |names: &[&str], perm: &[bool], scales: &[f32]| -> Result<DevBuf> {
             let mut v = Vec::new();
             for ((name, p), sc) in names.iter().zip(perm).zip(scales) {
@@ -395,14 +605,17 @@ impl Dit {
                 let (qw, kw, vw, ow) = (format!("{q}.weight"), format!("{k}.weight"), format!("{v}.weight"), format!("{o}.weight"));
                 let (qb, kb, vb, ob) = (format!("{q}.bias"), format!("{k}.bias"), format!("{v}.bias"), format!("{o}.bias"));
                 let m = |x: &str| n(&format!("{s}_{x}"));
+                // int8 for this stream's matrices of the kinds NS_QIL_INT8 names
+                let on = s == "img" || int8.txt;
+                let pick = |q8: bool, names: &[&str], perm: &[bool], sc: &[f32]| -> Result<Mat> { if on && q8 { mat8(names, perm, sc) } else { mat_s(names, perm, sc) } };
                 Ok(Stream {
-                    qkv: mat_s(&[&qw, &kw, &vw], &[true, true, false], &[1.0, 1.0, 1.0 / V_SCALE])?,
+                    qkv: pick(int8.qkv, &[&qw, &kw, &vw], &[true, true, false], &[1.0, 1.0, 1.0 / V_SCALE])?,
                     qkv_b: vec_s(&[&qb, &kb, &vb], &[true, true, false], &[1.0, 1.0, 1.0 / V_SCALE])?,
-                    out: mat_s(&[&ow], &[false], &[V_SCALE])?,
+                    out: pick(int8.out, &[&ow], &[false], &[V_SCALE])?,
                     out_b: vec_f32(&[&ob], &[false])?,
-                    mlp1: mat(&[&m("mlp.net.0.proj.weight")], &[false])?,
+                    mlp1: pick(int8.mlp, &[&m("mlp.net.0.proj.weight")], &[false], &[1.0])?,
                     mlp1_b: vec_f32(&[&m("mlp.net.0.proj.bias")], &[false])?,
-                    mlp2: mat(&[&m("mlp.net.2.weight")], &[false])?,
+                    mlp2: pick(int8.mlp, &[&m("mlp.net.2.weight")], &[false], &[1.0])?,
                     mlp2_b: vec_f32(&[&m("mlp.net.2.bias")], &[false])?,
                     norm_q: vec_f32(&[&n(&format!("attn.{nq}.weight"))], &[true])?,
                     norm_k: vec_f32(&[&n(&format!("attn.{nk}.weight"))], &[true])?,
@@ -422,6 +635,7 @@ impl Dit {
         let dit = Dit {
             gpu: gpu.clone(),
             blocks,
+            parked: Vec::new(),
             img_in: mat(&["img_in.weight"], &[false])?,
             img_in_b: vec_f32(&["img_in.bias"], &[false])?,
             txt_in: mat(&["txt_in.weight"], &[false])?,
@@ -437,15 +651,81 @@ impl Dit {
             t2_b: host_vec("time_text_embed.timestep_embedder.linear_2.bias")?,
             add_t: add[..DIM].to_vec(),
             weight_bytes: 0,
+            int8,
         };
         let weight_bytes = bytes.get();
         nsd.wait()?;
-        log(format!("qwen-image-layered: {n_blocks} blocks ({:.1} GiB as stored) on {} in {:.1} s", weight_bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64()));
+        log(format!("qwen-image-layered: {n_blocks} blocks ({:.1} GiB, block matrices {}) on {} in {:.1} s", weight_bytes as f64 / (1u64 << 30) as f64, int8.describe(), gpu.name,
+                    t0.elapsed().as_secs_f64()));
         Ok(Dit { weight_bytes, ..dit })
     }
 
     pub fn blocks(&self) -> usize {
-        self.blocks.len()
+        self.blocks.len() + self.parked.len()
+    }
+
+    /// Parks the last blocks in host memory, one at a time, until `free` (the card's free bytes, asked after each) reaches `need`
+    /// or every block is parked: a caption's room without loading the transformer again (`unpark` puts them back). The bytes
+    /// parked
+    pub fn park(&mut self, need: u64, free: &dyn Fn() -> Result<u64>) -> Result<u64> {
+        let mut moved = 0u64;
+        while free()? < need {
+            let Some(b) = self.blocks.pop() else { break };
+            let h = (b.img.park()?, b.txt.park()?);
+            moved += b.img.bytes() + b.txt.bytes();
+            drop(b);
+            self.parked.push(h);
+        }
+        Ok(moved)
+    }
+
+    /// The parked blocks back on the card (each one's host copy dropped once it is there)
+    pub fn unpark(&mut self) -> Result<()> {
+        while let Some((img, txt)) = self.parked.pop() {
+            match (Stream::back(&self.gpu, &img), Stream::back(&self.gpu, &txt)) {
+                (Ok(i), Ok(t)) => self.blocks.push(Block { img: i, txt: t }),
+                (Err(e), _) | (_, Err(e)) => {
+                    self.parked.push((img, txt));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn parked(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// The image stream's four products of block 0 timed at `m` rows and at 2 `m` rows (the two guidance passes as one
+    /// product): (name, seconds at m, seconds at 2 m), the median of `reps` runs each - whether batching the passes pays
+    pub fn bench_products(&self, nsd: &Nsd, m: usize, reps: usize) -> Result<Vec<(&'static str, f64, f64)>> {
+        let b = self.blocks.first().ok_or_else(|| Error("no blocks".into()))?;
+        let st = &b.img;
+        let mx = 2 * m;
+        let mut seed = 1u64;
+        let rnd: Vec<f32> = (0..mx * FFN).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed >> 40) as f32 / 8388608.0 - 1.0) * 0.5 }).collect();
+        let x = upload(&self.gpu, &to_bf16(&rnd))?;
+        let out = DevBuf::new(&self.gpu, mx * FFN * 4)?;
+        let mut r = Vec::new();
+        for (name, mat, bias, dt) in [("qkv", &st.qkv, &st.qkv_b, QKV_DT), ("out", &st.out, &st.out_b, Dt::BF16), ("mlp1", &st.mlp1, &st.mlp1_b, Dt::BF16), ("mlp2", &st.mlp2, &st.mlp2_b, Dt::BF16)] {
+            let mut t = [0f64; 2];
+            for (i, rows) in [m, mx].into_iter().enumerate() {
+                let mut v = Vec::new();
+                for _ in 0..reps + 1 {
+                    nsd.wait()?;
+                    let t0 = std::time::Instant::now();
+                    mat.apply(nsd, x.ptr(), rows, bias.fp().cast_const().cast(), out.ptr(), dt)?;
+                    nsd.wait()?;
+                    v.push(t0.elapsed().as_secs_f64());
+                }
+                v.remove(0);
+                v.sort_by(|a, b| a.total_cmp(b));
+                t[i] = v[v.len() / 2];
+            }
+            r.push((name, t[0], t[1]));
+        }
+        Ok(r)
     }
 
     /// silu(temb) for a timestep `t` (0..1000, the scheduler's): the sinusoid (cos then sin of t 10000^(-i/128)), the embedder's two
@@ -472,6 +752,9 @@ impl Dit {
 
     /// A step's modulation: every block's two streams' linears of silu(temb), and the final norm's
     pub fn modulation(&self, nsd: &Nsd, t: f32) -> Result<Mods> {
+        if !self.parked.is_empty() {
+            return Err(Error(format!("qwen-image-layered: {} blocks are parked in host memory", self.parked.len())));
+        }
         let gpu = &self.gpu;
         let st = DevBuf::new(gpu, DIM * 2)?;
         st.write(0, &to_bf16(&self.temb(t)))?;
@@ -523,6 +806,8 @@ impl Dit {
         let hid = DevBuf::new(gpu, mx * FFN * 2)?;
         let zeros = DevBuf::new(gpu, mx * 4)?;
         zeros.write(0, &vec![0u8; mx * 4])?;
+        // the joint attention: the silo's (float32 q | k | v read as they are) when it is there and takes the size
+        let sage = crate::silo::sage_for(gpu.raw(), tot, HEADS, HEAD)?;
         // inputs: img_in on the latents; txt_in on the rmsnormed prompt
         self.img_in.apply(nsd, lat.ptr(), n, self.img_in_b.fp().cast_const().cast(), xi.ptr(), Dt::F32)?;
         nsd.rms_norm_mod(txt.ptr(), Dt::F32, lt, TEXT_DIM, self.txt_norm.fp().cast_const().cast(), EPS, none(), none(), none(), h.ptr(), Dt::BF16)?;
@@ -543,7 +828,10 @@ impl Dit {
                     prof!(nsd, "rope", nsd.rms_rope(elq(row0 * 3 * DIM + part * DIM), QKV_DT, rows, HEADS, HEAD, 3 * DIM, w.fp().cast_const().cast(), EPS, cs.cast_const(), HEAD))?;
                 }
             }
-            prof!(nsd, "attention", nsd.attention(elq(0).cast_const(), elq(DIM).cast_const(), elq(2 * DIM).cast_const(), QKV_DT, tot, HEADS, HEAD, 3 * DIM, att.ptr(), Dt::BF16))?;
+            match sage {
+                Some(si) => prof!(nsd, "attention", crate::silo::sage(si, gpu.raw(), elq(0).cast_const().cast(), tot, HEADS, HEAD, 3 * DIM, att.ptr()))?,
+                None => prof!(nsd, "attention", nsd.attention(elq(0).cast_const(), elq(DIM).cast_const(), elq(2 * DIM).cast_const(), QKV_DT, tot, HEADS, HEAD, 3 * DIM, att.ptr(), Dt::BF16))?,
+            }
             dbg(nsd, bi, "att", &att, 0, tot * DIM)?;
             chk(nsd, bi, "attention", &att, 0, tot * DIM, true)?;
             for (s, st, x, rows, row0) in [(1usize, &b.txt, &xt, lt, 0usize), (0, &b.img, &xi, n, lt)] {

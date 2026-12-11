@@ -62,7 +62,7 @@ outside 10..100, `cfg` outside 1..20, a model that does not decompose (`invalid_
   "layers": 4,
   "width": 832, "height": 576,
   "steps": 50, "cfg": 4.0, "resolution": 640, "seed": 0,
-  "nextsycl": {"seconds": 71.3, "wh": 9.2, "steps": 50, "seed": 0},
+  "run": {"seconds": 71.3, "wh": 9.2, "steps": 50, "seed": 0},
   "job": {"id": "image-1796000000-3", "label": "poster-layers", "state": "done", "...": "image.status's view"}
 }
 ```
@@ -76,7 +76,9 @@ outside 10..100, `cfg` outside 1..20, a model that does not decompose (`invalid_
 - `data[].url` - the server's link (`/v1/images/files/<name>.png`, GET with the token): **deprecated**, kept beside `id`
   as every made file is (docs/api/blob.md, Answers). `data[].b64_json` only with `response_format: b64_json`.
 - `caption` - what the layers were made under: the request's `prompt`, or the one the model wrote (`captioned`).
-- `width` / `height` - the working size; `nextsycl.seconds` - the run (the caption included), `wh` the card's energy.
+- `width` / `height` - the working size; `run.seconds` - the run (the caption included), `run.wh` the card's energy (null
+  when the card has no energy sensor), `run.steps` and `run.seed` as run. (`run` is what every /rpc job answer calls its
+  run details; the image server's own route, which the front door calls, names the same block `nextsycl`.)
 - `rsvp_granted_s` when the request asked for `rsvp_s`.
 
 `wait: false` answers the job (`{"id", "label", "state": "queued", ...}`); `image.status {"label"}` gives it with the
