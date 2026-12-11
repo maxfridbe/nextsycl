@@ -187,6 +187,13 @@ impl Switch {
     /// `want` loaded, swapping if another model holds the server: an error to answer with, or none
     fn ensure(&self, want: &Model) -> Option<(u16, Value)> {
         let _g = self.swap.lock().unwrap_or_else(|p| p.into_inner());
+        // the server already answers as the model wanted: straight through. The studio says `starting` until its
+        // starter's next look (every 10 s before 2026-12-11) and its status is cached 5 s: waiting that out held the
+        // first follow-up after a load 3-8 s (2026-12-11, Qwen4-35B-A3B: 7 s with the model up and idle)
+        let models = (self.models)();
+        if self.loaded().as_deref().and_then(|c| self.served(c, &models)).as_deref() == Some(want.id.as_str()) {
+            return None;
+        }
         // a swap in progress (from anywhere) finishes first
         let t0 = Instant::now();
         while t0.elapsed() < self.wait {
@@ -195,7 +202,6 @@ impl Switch {
                 _ => break,
             }
         }
-        let models = (self.models)();
         let cur = self.loaded();
         let other = cur.as_deref().and_then(|c| self.served(c, &models));
         if other.as_deref() == Some(want.id.as_str()) {
@@ -387,6 +393,36 @@ mod tests {
         assert!(s.stays("pinned", &m) && s.stays("reserved", &m) && s.stays("kept", &m), "the idle timer leaves all three");
         assert!(!s.stays("plain", &m));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server on a free local port answering every request with `body` (200, JSON), for `n` requests
+    fn answers(body: &'static str, n: usize) -> Target {
+        use std::io::{Read, Write};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for c in l.incoming().take(n).flatten() {
+                let mut c = c;
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        Target::Tcp(addr)
+    }
+
+    #[test]
+    fn the_loaded_model_goes_straight_through_while_the_studio_still_says_starting() {
+        // the studio's starter has not looked again since the load: it says starting (2026-12-11: the first follow-up
+        // after a load waited for it, 7 s)
+        let studio = answers(r#"{"result": {"mode": "m", "starting": "m"}}"#, 64);
+        let up = answers(r#"{"object": "list", "data": [{"id": "m", "status": {"value": "loaded"}}]}"#, 64);
+        let mut s = Switch::new(Box::new(|| vec![model("m", false)]), HashMap::new(), up, "http://127.0.0.1:1/internal_api/studio/llm.mode",
+                                Duration::from_secs(60), Duration::from_secs(1)).unwrap();
+        s.studio.0 = studio;
+        let t0 = Instant::now();
+        assert!(s.ensure(&model("m", false)).is_none(), "the model asked for is the one up");
+        assert!(t0.elapsed() < Duration::from_secs(2), "no wait for the studio's starter: {:?}", t0.elapsed());
     }
 
     #[test]
