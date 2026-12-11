@@ -41,6 +41,9 @@ fn ge(e: nextsycl_gguf::Error) -> Error {
     Error(e.0)
 }
 
+/// the prompts seen last: their ids and hidden states
+type Kept = Vec<(Vec<u32>, Arc<Vec<f32>>)>;
+
 pub struct TextEncoder {
     shards: Vec<SafeTensors>,
     /// tensor name -> shard
@@ -48,7 +51,7 @@ pub struct TextEncoder {
     pub tok: Tokenizer,
     gpu: Arc<Gpu>,
     layers: usize,
-    cache: Mutex<Vec<(Vec<u32>, Arc<Vec<f32>>)>>,
+    cache: Mutex<Kept>,
     /// the file bytes the shards hold for the language model (what a request streams)
     pub stream_bytes: u64,
 }
@@ -99,12 +102,32 @@ impl TextEncoder {
         s.read(t).map_err(ge)
     }
 
+    /// A tensor as float32 on the host (the captioner's small weights, and the vision tower's)
+    pub(crate) fn f32s(&self, name: &str) -> Result<Vec<f32>> {
+        let (s, _) = self.tensor(name)?;
+        s.f32(name).map_err(ge)
+    }
+
+    /// A tensor's shape and its bf16 bytes as stored (a float32 one rounded to bf16)
+    pub(crate) fn bf16(&self, name: &str) -> Result<(Vec<u64>, Vec<u8>)> {
+        let (s, t) = self.tensor(name)?;
+        match t.dtype.as_str() {
+            "BF16" => Ok((t.shape.clone(), s.read(t).map_err(ge)?)),
+            _ => Ok((t.shape.clone(), crate::dit::to_bf16(&s.f32(name).map_err(ge)?))),
+        }
+    }
+
+    /// The elements of the tensors whose names start with `prefix`
+    pub(crate) fn elements(&self, prefix: &str) -> u64 {
+        self.at.iter().filter(|(n, _)| n.starts_with(prefix)).filter_map(|(n, i)| self.shards[*i].tensor(n)).map(|t| t.elements()).sum()
+    }
+
     pub fn tokenize(&self, text: &str) -> Vec<u32> {
         self.tok.encode(text)
     }
 
     /// The token embeddings, float32 [ids, 3584]
-    fn embed(&self, ids: &[u32]) -> Result<Vec<f32>> {
+    pub(crate) fn embed(&self, ids: &[u32]) -> Result<Vec<f32>> {
         let (s, t) = self.tensor("model.embed_tokens.weight")?;
         let mut out = vec![0f32; ids.len() * HIDDEN];
         let mut row = vec![0u8; HIDDEN * 2];

@@ -106,6 +106,12 @@ fn dbg(nsd: &Nsd, bi: usize, name: &str, b: &DevBuf, off: usize, n: usize) -> Re
 /// exact in bf16 - so the attention sees small v and the sum is unchanged
 const V_SCALE: f32 = 64.0;
 
+/// q | k | v are kept in float32, not bf16: the attention converts them to half itself (3 more bits than bf16, and only once, after the
+/// norm and the rotation) - this model's logits reach 4e4, where a bf16 rounding of q or k alone moves the output by tens of
+/// percent (docs/ports/qwen-image-layered.md). Half would overflow before the norm: the raw q and k reach 1e5
+const QKV_DT: Dt = Dt::F32;
+const QKV_BYTES: usize = 4;
+
 pub static PROF: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
 fn prof_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -487,7 +493,8 @@ impl Dit {
         let xi = DevBuf::f32(gpu, n * DIM)?;
         let xt = DevBuf::f32(gpu, lt * DIM)?;
         let h = DevBuf::new(gpu, mx * DIM * 2)?;
-        let qkv = DevBuf::new(gpu, tot * 3 * DIM * 2)?;
+        let qkv = DevBuf::new(gpu, tot * 3 * DIM * QKV_BYTES)?;
+        let elq = |off: usize| -> *mut std::ffi::c_void { qkv.ptr().cast::<u8>().wrapping_add(off * QKV_BYTES).cast() };
         let att = DevBuf::new(gpu, tot * DIM * 2)?;
         let tmp = DevBuf::new(gpu, mx * DIM * 2)?;
         let hid = DevBuf::new(gpu, mx * FFN * 2)?;
@@ -507,16 +514,13 @@ impl Dit {
                 chk(nsd, bi, &format!("{tag} x in"), x, 0, rows * DIM, false)?;
                 chk(nsd, bi, &format!("{tag} ln1"), &h, 0, rows * DIM, true)?;
                 dbg(nsd, bi, &format!("mod_{tag}"), &h, 0, rows * DIM)?;
-                prof!(nsd, "qkv", st.qkv.apply(nsd, h.ptr(), rows, st.qkv_b.fp().cast_const().cast(), el(&qkv, row0 * 3 * DIM), Dt::BF16))?;
-                dbg(nsd, bi, &format!("qkv_{tag}"), &qkv, row0 * 3 * DIM, rows * 3 * DIM)?;
-                chk(nsd, bi, &format!("{tag} qkv"), &qkv, row0 * 3 * DIM, rows * 3 * DIM, true)?;
+                prof!(nsd, "qkv", st.qkv.apply(nsd, h.ptr(), rows, st.qkv_b.fp().cast_const().cast(), elq(row0 * 3 * DIM), QKV_DT))?;
                 for (part, w) in [(0usize, &st.norm_q), (1, &st.norm_k)] {
                     let cs = if s == 0 { rope.img.ptr() } else { rope_txt.ptr() };
-                    prof!(nsd, "rope", nsd.rms_rope(el(&qkv, row0 * 3 * DIM + part * DIM), Dt::BF16, rows, HEADS, HEAD, 3 * DIM, w.fp().cast_const().cast(), EPS, cs.cast_const(), HEAD))?;
+                    prof!(nsd, "rope", nsd.rms_rope(elq(row0 * 3 * DIM + part * DIM), QKV_DT, rows, HEADS, HEAD, 3 * DIM, w.fp().cast_const().cast(), EPS, cs.cast_const(), HEAD))?;
                 }
             }
-            dbg(nsd, bi, "qkvr", &qkv, 0, tot * 3 * DIM)?;
-            prof!(nsd, "attention", nsd.attention(el(&qkv, 0).cast_const(), el(&qkv, DIM).cast_const(), el(&qkv, 2 * DIM).cast_const(), Dt::BF16, tot, HEADS, HEAD, 3 * DIM, att.ptr(), Dt::BF16))?;
+            prof!(nsd, "attention", nsd.attention(elq(0).cast_const(), elq(DIM).cast_const(), elq(2 * DIM).cast_const(), QKV_DT, tot, HEADS, HEAD, 3 * DIM, att.ptr(), Dt::BF16))?;
             dbg(nsd, bi, "att", &att, 0, tot * DIM)?;
             chk(nsd, bi, "attention", &att, 0, tot * DIM, true)?;
             for (s, st, x, rows, row0) in [(1usize, &b.txt, &xt, lt, 0usize), (0, &b.img, &xi, n, lt)] {

@@ -63,7 +63,7 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
         for (name, prompt) in [("embeds", None), ("neg_embeds", Some(" "))] {
             let ids = ids_of(dir, name)?;
             let _ = prompt;
-            let r = e.te.encode(&e.nsd, &[ids.clone()])?;
+            let r = e.te.encode(&e.nsd, std::slice::from_ref(&ids))?;
             let rows = r[0].len() / crate::te::HIDDEN;
             let got = &r[0][crate::DROP * crate::te::HIDDEN..rows * crate::te::HIDDEN];
             worst = worst.max(report(log, &format!("te {name}"), got, &npy(dir, name)?));
@@ -173,5 +173,71 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
         worst = worst.max(report(log, "noise (seed 7)", &crate::pack(&n, layers + 1, h, w), &noise));
         let _ = pack_cl;
     }
+    Ok(worst)
+}
+
+/// The automatic caption against the reference's `caption` stage (ref.py caption: caption_input.png, caption-in.json,
+/// caption_pixel_values, caption_vision, caption_logits0, caption-out.json in `dir`): the processor's values, the prompt's
+/// ids, the image tokens, the first logits, and how long the greedy tokens agree - at the first difference, the two
+/// candidates' logits on both sides (bf16 against float32 flips a near tie). `max_new`: the tokens to write (the pipeline's
+/// 512 for the whole caption); `exact`: the prompt read in float32, a row at a time (Captioner::write). The caption is written as the engine writes it: the transformer off the card and back.
+pub fn caption(e: &QwenImageLayered, dir: &Path, en: bool, max_new: usize, exact: bool, log: &mut dyn FnMut(String)) -> Result<f64> {
+    use crate::caption::{argmax, Captioner};
+    let mut worst = 0f64;
+    let rd = |n: &str| -> Result<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(n)).map_err(|e| Error(format!("{n}: {e}")))?).map_err(|e| Error(format!("{n}: {e}")))
+    };
+    let u32s = |v: &serde_json::Value| -> Vec<u32> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default() };
+    let pic = nextsycl_image::Picture::decode(&std::fs::read(dir.join("caption_input.png")).map_err(|e| Error(format!("caption_input.png: {e}")))?).map_err(Error)?;
+    log(format!("caption: the working-size picture {}x{} ({} channels)", pic.width, pic.height, pic.channels));
+    let seen = crate::vlprep::see(&pic);
+    worst = worst.max(report(log, "caption pixel values", &crate::vlprep::processor_rows(&seen), &npy(dir, "caption_pixel_values")?));
+    let cin = rd("caption-in.json")?;
+    let want_ids = u32s(&cin["ids"]);
+    let ids = Captioner::prompt_ids(&e.te, en, seen.gh / 2 * (seen.gw / 2));
+    log(format!("caption prompt ids: {} against the reference's {}: {}", ids.len(), want_ids.len(), if ids == want_ids { "the same" } else { "DIFFERENT" }));
+    if ids != want_ids {
+        worst = f64::INFINITY;
+    }
+    let cout = rd("caption-out.json")?;
+    let ref_tokens = u32s(&cout["tokens"]);
+    let ref_steps: Vec<(Vec<u32>, Vec<f64>)> = cout["steps"].as_array().map(|a| a.iter().map(|s| (u32s(&s["ids"]), s["logits"].as_array().map(|l| l.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default())).collect()).unwrap_or_default();
+    let want_vis = npy(dir, "caption_vision")?;
+    let want_l0 = npy(dir, "caption_logits0")?;
+    let mut vis_err = 0f64;
+    let mut l0_err = 0f64;
+    // each step: our logits of (our pick, the reference's pick), for the first difference
+    let mut ours: Vec<(u32, f32, f32)> = Vec::new();
+    let w = e.write_caption(&pic, en, max_new, exact, &mut |b| {
+        let got = b.to_f32()?;
+        vis_err = report(&mut |s| eprintln!("{s}"), "caption vision tokens", &got, &want_vis);
+        Ok(())
+    }, &mut |i, l| {
+        if i == 0 {
+            l0_err = report(&mut |s| eprintln!("{s}"), "caption first logits", l, &want_l0);
+            eprintln!("caption first token: ours {} the reference's {}", argmax(l), argmax(&want_l0));
+        }
+        let r = ref_tokens.get(i).copied().unwrap_or(0) as usize;
+        let a = argmax(l);
+        ours.push((a, l[a as usize], l.get(r).copied().unwrap_or(f32::NAN)));
+        Ok(())
+    })?;
+    worst = worst.max(vis_err).max(l0_err);
+    log(format!("caption vision tokens: rel L2 {vis_err:.2e}; first logits: rel L2 {l0_err:.2e}"));
+    let n = w.ids.len().min(ref_tokens.len());
+    let agree = (0..n).take_while(|&i| w.ids[i] == ref_tokens[i]).count();
+    if agree == n {
+        log(format!("caption tokens: all {n} the reference wrote agree (ours {}, the reference's {})", w.ids.len(), ref_tokens.len()));
+    } else {
+        let (a, la, lr) = ours[agree];
+        let (rids, rl) = ref_steps.get(agree).cloned().unwrap_or_default();
+        log(format!("caption tokens: the first {agree} agree; at {agree} ours {a} (logit {la:.3}; the reference's pick {} has {lr:.3}: gap {:.3}), the reference's top {:?} logits {:?}",
+                    ref_tokens[agree], la - lr, rids, rl.iter().map(|x| format!("{x:.3}")).collect::<Vec<_>>()));
+    }
+    let c = &w.cost;
+    log(format!("caption cost: captioner loaded {:.1} s, vision {:.2} s, prompt of {} tokens {:.2} s, {} tokens in {:.2} s ({:.1} tok/s)", c.load_s, c.vision_s, c.prompt_tokens,
+                c.prompt_s, c.tokens, c.write_s, c.tokens as f64 / c.write_s.max(1e-9)));
+    log(format!("caption (ours): {}", w.text));
+    log(format!("caption (the reference's first {} tokens): {}", ref_tokens.len(), cout["text"].as_str().unwrap_or("")));
     Ok(worst)
 }

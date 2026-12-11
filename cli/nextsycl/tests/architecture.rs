@@ -2,7 +2,9 @@
 //!
 //! 1. Every language model caches prompts: `every_llm_template_keeps_a_cacheable_prefix` (each engine's chat template
 //!    has a user-turn marker the server checkpoints at, and a later turn's prompt begins with the earlier one's up to
-//!    its last user turn) and `every_llm_engine_saves_checkpoints` (each served engine's save / restore / read).
+//!    its last user turn) and `every_llm_engine_saves_checkpoints` (each served engine's save / restore / read); a
+//!    language model inside another kind's engine too: `the_layered_caption_is_cached_and_gives_the_card_back` (the
+//!    Qwen-Image-Layered caption: the same picture is not captioned twice, and the transformer it moves off comes back).
 //! 2. SYCL is the only GPU runtime: `sycl_is_the_only_gpu_runtime` (no crate that brings another anywhere in
 //!    Cargo.lock) and `own_kernels_include_no_other_runtime` (kernels/ns, kernels/<kind>/<arch>); `./build.sh test`
 //!    checks the libraries link against no other runtime.
@@ -496,6 +498,24 @@ fn a_model_that_decomposes_declares_layers_and_resolution() {
         let src = std::fs::read_to_string(root().join("glue/serve/src/home").join(file)).unwrap();
         assert!(src.contains("\"image.layers\""), "{file}: {what} names image.layers");
     }
+}
+
+/// Rule 1 for a language model inside an image engine: Qwen-Image-Layered's automatic caption (its Qwen2.5-VL writes one when
+/// a request has none) answers a picture it captioned before from its cache - the request path asks the cache before it
+/// writes and keeps what it wrote (the cache's own behaviour: caption.rs's unit test) - and the transformer the caption
+/// takes off the card is loaded back whether the caption worked or not (the reload sits outside the fallible part)
+#[test]
+fn the_layered_caption_is_cached_and_gives_the_card_back() {
+    let lib = std::fs::read_to_string(root().join("image/qwenimagelayered/src/lib.rs")).unwrap();
+    let cap = fn_body(&lib, "caption");
+    let (get, write, put) = (cap.find(".get(k)"), cap.find("self.write_caption("), cap.find(".put(k,"));
+    assert!(matches!((get, write, put), (Some(g), Some(w), Some(p)) if g < w && w < p), "caption: the cache is asked before writing and given what was written");
+    assert!(fn_body(&lib, "decompose").contains("self.caption("), "decompose captions through the cached path");
+    let w = fn_body(&lib, "write_caption");
+    let (out, closure_end, back) = (w.find("drop(g.take())"), w.find("})();"), w.find("self.load_transformer()"));
+    assert!(matches!((out, closure_end, back), (Some(o), Some(c), Some(b)) if o < c && c < b), "write_caption: the transformer is loaded back after the caption, on every path");
+    let src = std::fs::read_to_string(root().join("image/qwenimagelayered/src/caption.rs")).unwrap();
+    assert!(src.contains("fn a_caption_seen_before_is_not_written_again"), "the caption cache's unit test is gone");
 }
 
 /// Rule 8: the two places a holder is chosen for room look at its pin and hold first

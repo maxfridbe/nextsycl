@@ -1226,6 +1226,15 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_Q4_REF_MODEL` | the UD-Q4_K_XL's first shard on hardac1 | reference/qwen4/q4-dump.sh: the model file the reference reads | reference/qwen4/q4-dump.sh |
 | `NS_Q4_REF_MEM` | 20g | reference/qwen4/q4-dump.sh: the reference container's memory cap | reference/qwen4/q4-dump.sh |
 | `NS_Q4_REF_THREADS` | 16 | reference/qwen4/q4-dump.sh: the reference's CPU threads | reference/qwen4/q4-dump.sh |
+| `NS_QIL_LOG` | off | 1: each denoising step's time on stderr | image qwen-image-layered |
+| `QIL_BENCH` | 640:4:2 | qilcheck bench: SIZE:LAYERS:STEPS of random tokens through the denoiser (s/step) | image qwen-image-layered (qilcheck) |
+| `QIL_DUMP_BLOCK` | off | qilcheck dit: keep block N's streams of the first pass for the block-0 comparison | image qwen-image-layered (qilcheck) |
+| `QIL_DUMP_DIR` | none | qilcheck dit: also write the kept block's streams there as raw float32 | image qwen-image-layered (qilcheck) |
+| `QIL_PIC`, `QIL_CAPTION_FILE`, `QIL_LAYERS`, `QIL_STEPS`, `QIL_RES`, `QIL_SEED`, `QIL_OUT` | -, none, 4, 50, 640, 7, /w/gen | qilcheck gen: a whole decomposition - the picture, a caption file (none or empty: the model captions), layers, steps, bucket, seed, the output directory | image qwen-image-layered (qilcheck) |
+| `QIL_CAPTION_MAX` | 512 | qilcheck caption: the tokens the automatic caption may write (the pipeline's 512; fewer for a quick parity look) | image qwen-image-layered (qilcheck) |
+| `QIL_CAPTION_LANG` | en | qilcheck caption: cn for the pipeline's Chinese caption prompt | image qwen-image-layered (qilcheck) |
+| `QIL_CAPTION_EXACT` | 0 | qilcheck caption: 1 reads the prompt a row at a time with float32 activations (the written tokens' pass) instead of the bf16 products - the parity check against the float32 reference | image qwen-image-layered (qilcheck) |
+| `QIL_CAPTION_CACHE` | off | qilcheck caption: then asks the engine twice for the same picture's caption (the second answered from the cache) | image qwen-image-layered (qilcheck) |
 | `NS_CHECK_COND` | the reference's cond_latents.npy | edit-dit check: a raw float32 file of condition latents to use instead | image qwenimage21 (check) |
 | `NS_CHECK_EMBEDS` | the reference's embeddings | edit-dit check: a raw float32 file of embeddings to use instead (the engine's own, to see their effect) | image qwenimage21 (check) |
 | `NS_GATE_HOST` | this machine | the merge gate's GPU box, over ssh; empty or `local`: this machine, no ssh (a contributor's own card) | tooling/gate.sh |

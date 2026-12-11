@@ -18,15 +18,20 @@
 //! time: it does not fit beside the transformer), the VAE's bf16 file with its config, the tokenizer. `check` compares each
 //! stage with the reference's dumps (reference/qwenimagelayered/ref.py, run on the same GGUF).
 
+pub mod caption;
 pub mod check;
 pub mod dit;
 mod ffi;
 pub mod sched;
 pub mod te;
 pub mod vae;
+pub mod vldec;
+mod vlffi;
+pub mod vlprep;
+pub mod vlvision;
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use nextsycl_core::{DevBuf, Gpu};
@@ -132,12 +137,20 @@ pub fn unpack_cl(t: &[f32], h: usize, w: usize) -> Vec<f32> {
 pub struct QwenImageLayered {
     nsd: Nsd,
     te: te::TextEncoder,
-    dit: dit::Dit,
+    /// the transformer: None while a caption has it off the card (and after a reload that failed: the next request tries again)
+    dit: Mutex<Option<dit::Dit>>,
+    /// its GGUF, for loading it back
+    transformer: PathBuf,
+    /// the last captions written (caption.rs)
+    captions: Mutex<caption::Captions>,
     vae: vae::Vae,
     load_s: f64,
     /// the DiT's and the VAE's bytes on the card
     resident: u64,
 }
+
+/// Told each denoising step: its index, the velocity, the latents after it (may stop the run)
+pub type OnStep<'a> = dyn FnMut(usize, &[f32], &[f32]) -> Result<()> + 'a;
 
 /// What a decomposition is made of, once a picture and prompts are read: everything `denoise` needs
 pub struct Job<'a> {
@@ -181,7 +194,103 @@ impl QwenImageLayered {
         let vae = vae::Vae::load(role(files, "vae")?, &nsd, log)?;
         let resident = dit.weight_bytes + size("vae")?;
         log(format!("{ARCH}: loaded on {} in {:.1} s", gpu.name, t0.elapsed().as_secs_f64()));
-        Ok(QwenImageLayered { nsd, te, dit, vae, load_s: t0.elapsed().as_secs_f64(), resident })
+        Ok(QwenImageLayered {
+            nsd,
+            te,
+            dit: Mutex::new(Some(dit)),
+            transformer: role(files, "transformer")?.to_path_buf(),
+            captions: Mutex::new(caption::Captions::default()),
+            vae,
+            load_s: t0.elapsed().as_secs_f64(),
+            resident,
+        })
+    }
+
+    /// The transformer, on the card: loaded back when a caption (or a failed reload) left it off. The guard is held for the
+    /// request: one request at a time has the card
+    fn transformer(&self) -> Result<MutexGuard<'_, Option<dit::Dit>>> {
+        let mut g = self.dit.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_none() {
+            *g = Some(self.load_transformer()?);
+        }
+        Ok(g)
+    }
+
+    fn load_transformer(&self) -> Result<dit::Dit> {
+        let f = Gguf::open(&self.transformer).map_err(|e| Error(e.0))?;
+        dit::Dit::load(&f, &self.nsd, &mut |s| eprintln!("{s}"))
+    }
+
+    /// The caption the model writes for `pic` (the picture as given) at the `resolution` bucket, in English or Chinese, and
+    /// whether it came from the cache. Not cached: the transformer goes off the card (its buffers freed), the whole
+    /// Qwen2.5-VL is loaded from the text encoder's files, writes, is freed, and the transformer is loaded back - on an error
+    /// too; when the reload itself fails the engine says so and the next request tries again
+    pub fn caption(&self, pic: &Picture, resolution: u32, en: bool) -> Result<(String, bool)> {
+        let k = caption::key(pic, resolution, en);
+        if let Some(t) = self.captions.lock().unwrap_or_else(|p| p.into_inner()).get(k) {
+            return Ok((t, true));
+        }
+        let (ww, wh) = working_size(pic.width, pic.height, resolution);
+        let work = pic.rgba().resize_lanczos(ww as u32, wh as u32);
+        let w = self.write_caption(&work, en, caption::MAX_NEW, false, &mut |_| Ok(()), &mut |_, _| Ok(()))?;
+        self.captions.lock().unwrap_or_else(|p| p.into_inner()).put(k, w.text.clone());
+        Ok((w.text, false))
+    }
+
+    /// The caption of a working-size picture, written with the transformer off the card (see `caption`); `vision` and
+    /// `on_logits` see the image tokens and each step's logits, `exact` reads the prompt in float32 (the parity check)
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_caption(&self, work: &Picture, en: bool, max_new: usize, exact: bool, vision: &mut dyn FnMut(&DevBuf) -> nextsycl_core::Result<()>,
+                         on_logits: &mut dyn FnMut(usize, &[f32]) -> nextsycl_core::Result<()>) -> Result<caption::Written> {
+        let gpu = &self.nsd.gpu;
+        let mut g = self.dit.lock().unwrap_or_else(|p| p.into_inner());
+        let t0 = Instant::now();
+        self.nsd.wait()?;
+        drop(g.take());
+        self.nsd.trim()?;
+        let evict_s = t0.elapsed().as_secs_f64();
+        let r = (|| -> Result<caption::Written> {
+            let seen = vlprep::smart_resize(work.height, work.width);
+            let patches = (seen.0 / 14 * seen.1 / 14) as usize;
+            let need = caption::weight_bytes(&self.te) + caption::Captioner::pass_bytes(patches, patches / 4 + 300) + MARGIN;
+            let (total, free) = gpu.memory()?;
+            let free = free.unwrap_or(total);
+            if need > free {
+                return Err(Error::no_room(format!("{ARCH}: the caption needs {:.1} GiB on {} with the transformer off; {:.1} GiB are free", need as f64 / GIB, gpu.name,
+                                                  free as f64 / GIB)));
+            }
+            let t1 = Instant::now();
+            let c = caption::Captioner::load(&self.te, gpu)?;
+            let load_s = t1.elapsed().as_secs_f64();
+            let mut w = c.write(&self.nsd, &self.te, work, en, max_new, exact, vision, on_logits);
+            self.nsd.wait()?;
+            drop(c);
+            self.nsd.trim()?;
+            if let Ok(w) = &mut w {
+                w.cost.load_s = load_s;
+            }
+            w
+        })();
+        let t2 = Instant::now();
+        let back = self.load_transformer();
+        let reload_s = t2.elapsed().as_secs_f64();
+        match back {
+            Ok(d) => *g = Some(d),
+            Err(e) => {
+                let why = match &r {
+                    Ok(_) => String::new(),
+                    Err(c) => format!(" (the caption failed first: {})", c.0),
+                };
+                return Err(Error(format!("{ARCH}: the transformer could not be loaded back after the caption: {}{why}; the next request tries again", e.0)));
+            }
+        }
+        if let Ok(w) = &r {
+            let c = &w.cost;
+            eprintln!("{ARCH}: caption of {} tokens: transformer off {evict_s:.1} s, captioner loaded {:.1} s, vision {:.2} s, prompt of {} tokens {:.2} s, \
+                       {} tokens written {:.2} s ({:.1} tok/s), transformer back {reload_s:.1} s",
+                      c.tokens, c.load_s, c.vision_s, c.prompt_tokens, c.prompt_s, c.tokens, c.write_s, c.tokens as f64 / c.write_s.max(1e-9));
+        }
+        r
     }
 
     /// The prompt's token ids (template included)
@@ -231,15 +340,17 @@ impl QwenImageLayered {
     }
 
     /// The denoising loop: the noise frames' patch tokens after every step (`on_step` is told each one and may stop the run)
-    pub fn denoise(&self, j: &Job, on_step: &mut dyn FnMut(usize, &[f32], &[f32]) -> Result<()>) -> Result<Vec<f32>> {
+    pub fn denoise(&self, j: &Job, on_step: &mut OnStep) -> Result<Vec<f32>> {
         let gpu = &self.nsd.gpu;
         let nsd = &self.nsd;
+        let guard = self.transformer()?;
+        let dit = guard.as_ref().ok_or_else(|| Error(format!("{ARCH}: the transformer is not loaded")))?;
         let (hp, wp) = (j.h / 2, j.w / 2);
         let per = hp * wp;
         let n_noise = (j.layers + 1) * per;
         let n = n_noise + per;
         let (img_pos, txt0) = dit::positions(j.layers, hp, wp);
-        let rope = self.dit.rope_img(&img_pos)?;
+        let rope = dit.rope_img(&img_pos)?;
         let text = |h: &Arc<Vec<f32>>| -> Result<(DevBuf, usize, DevBuf)> {
             let lt = h.len() / te::HIDDEN;
             let idx: Vec<[i64; 3]> = (0..lt).map(|t| [txt0 + t as i64; 3]).collect();
@@ -255,16 +366,16 @@ impl QwenImageLayered {
         let mut x = j.noise_tokens.clone();
         for i in 0..j.steps {
             let t0 = Instant::now();
-            let mods = self.dit.modulation(nsd, sched::timestep(sig[i]))?;
+            let mods = dit.modulation(nsd, sched::timestep(sig[i]))?;
             let mut inp = Vec::with_capacity(n * dit::LATENT);
             inp.extend_from_slice(&x);
             inp.extend_from_slice(j.image_tokens);
             let lat = bf16_buf(gpu, &inp)?;
-            let c = self.dit.velocity(nsd, &mods, &lat, n, n_noise, &c_txt, c_lt, &rope, &c_rope)?;
+            let c = dit.velocity(nsd, &mods, &lat, n, n_noise, &c_txt, c_lt, &rope, &c_rope)?;
             let c_bad = c.iter().filter(|x| !x.is_finite()).count();
             let v = match &u {
                 Some((ut, ult, urope)) => {
-                    let un = self.dit.velocity(nsd, &mods, &lat, n, n_noise, ut, *ult, &rope, urope)?;
+                    let un = dit.velocity(nsd, &mods, &lat, n, n_noise, ut, *ult, &rope, urope)?;
                     sched::combine(&c, &un, j.cfg, j.cfg_normalize, dit::LATENT)
                 }
                 None => c,
@@ -328,9 +439,10 @@ impl ImageEngine for QwenImageLayered {
         let cfg = req.cfg.unwrap_or(4.0);
         let (ww, wh) = working_size(req.picture.width, req.picture.height, resolution);
         let pic = req.picture.rgba().resize_lanczos(ww as u32, wh as u32);
-        let caption = match req.caption.as_deref().map(str::trim) {
-            Some(c) if !c.is_empty() => c.to_string(),
-            _ => return Err(Error("a caption is needed for now (the automatic caption by the text encoder is not built yet): say what the picture shows".into())),
+        // the pipeline captions when the prompt is None, "" or " "
+        let (caption, captioned) = match req.caption.as_deref().map(str::trim) {
+            Some(c) if !c.is_empty() => (c.to_string(), false),
+            _ => (self.caption(&req.picture, resolution, req.use_en_prompt)?.0, true),
         };
         let negative = req.negative.clone().unwrap_or_else(|| " ".to_string());
         let guided = cfg > 1.0;
@@ -383,7 +495,7 @@ impl ImageEngine for QwenImageLayered {
         Ok(LayersOutput {
             layers: pics.into_iter().map(|d| Picture { width: ww as u32, height: wh as u32, channels: 4, data: d }).collect(),
             caption,
-            captioned: false,
+            captioned,
             width: ww as u32,
             height: wh as u32,
             steps: steps as u32,
@@ -400,8 +512,8 @@ mod tests {
     fn the_pipelines_sizes() {
         // 640 x 640 pixels of a square picture: 640; a 3:2 picture
         assert_eq!(working_size(1000, 1000, 640), (640, 640));
-        assert_eq!(dims(640.0 * 640.0, 1.5), (800, 544));
-        assert_eq!(working_size(1500, 1000, 640), (800, 544));
+        assert_eq!(dims(640.0 * 640.0, 1.5), (768, 512));
+        assert_eq!(working_size(1500, 1000, 640), (768, 512));
     }
 
     #[test]

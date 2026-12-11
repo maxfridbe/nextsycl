@@ -6,7 +6,7 @@ use std::path::PathBuf;
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a.len() < 2 {
-        eprintln!("usage: qilcheck MODEL_DIR REF_DIR [GPU] [te|vae|dit|noise ...]");
+        eprintln!("usage: qilcheck MODEL_DIR REF_DIR [GPU] [te|vae|dit|noise|bench|gen|caption ...]");
         std::process::exit(2);
     }
     let (m, r) = (PathBuf::from(&a[0]), PathBuf::from(&a[1]));
@@ -66,6 +66,32 @@ fn main() {
             Err(e) => {
                 eprintln!("gen: {}", e.0);
                 std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if stages.iter().any(|x| x == "caption") {
+        // the automatic caption against ref.py's caption dumps in REF_DIR; QIL_CAPTION_MAX tokens (512: the whole caption),
+        // QIL_CAPTION_LANG en|cn; QIL_CAPTION_EXACT=1 reads the prompt in float32 a row at a time; QIL_CAPTION_CACHE=1 then asks the engine twice for the caption of the same picture (the
+        // second from the cache)
+        let max_new = std::env::var("QIL_CAPTION_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        let en = std::env::var("QIL_CAPTION_LANG").map_or(true, |v| v != "cn");
+        let exact = std::env::var("QIL_CAPTION_EXACT").is_ok_and(|v| v == "1");
+        match nextsycl_image_qwenimagelayered::check::caption(&e, &r, en, max_new, exact, &mut log) {
+            Ok(w) => println!("worst relative error {w:.3e}"),
+            Err(e) => {
+                eprintln!("caption: {}", e.0);
+                std::process::exit(1);
+            }
+        }
+        if std::env::var("QIL_CAPTION_CACHE").is_ok() {
+            let pic = nextsycl_image::Picture::decode(&std::fs::read(r.join("caption_input.png")).expect("caption_input.png")).expect("decode");
+            for i in 0..2 {
+                let t = std::time::Instant::now();
+                match e.caption(&pic, 640, en) {
+                    Ok((text, cached)) => eprintln!("caption call {}: {:.1} s, cached {cached}: {text}", i + 1, t.elapsed().as_secs_f64()),
+                    Err(e) => eprintln!("caption call {}: {}", i + 1, e.0),
+                }
             }
         }
         return;
