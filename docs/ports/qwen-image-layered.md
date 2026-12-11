@@ -119,7 +119,7 @@ and 50 % for attention:
 Memory: the weights as stored 21.0 GiB (Q8_0) plus activations (q|k|v in f32 is 3 x 4 B per channel and token: 1.4 GB at 24k
 tokens, 2.3 GB at 41k; the f32 residuals 0.5 and 0.7 GB; the FFN hidden 1 GB) and the pool the kernels keep.
 
-**Measured** (`qilcheck bench`, random tokens through the real denoiser, the dumped prompts' hidden states, seconds per step
+**Measured at the port, before the speed round** (`qilcheck bench`, random tokens through the real denoiser, the dumped prompts' hidden states, seconds per step
 for both passes; whole-run VRAM from the card after the run; host RAM peak resident 0.65 GB):
 
 | size, layers | tokens | estimate s/step | B70 s/step | B65 s/step | B70 / B65 card used (GiB) | 50 steps B70 / B65 |
@@ -200,9 +200,18 @@ and more at 1024 for the products, less for the attention (its kernel grows as S
 
 **Measured after** (`qilcheck bench`, seconds a step for both passes, the second of two steps - the first carries the
 primitives' warm-up; before = as stored and the shared attention, after = the defaults: int8 all and the silo; card memory
-after the run; @GRIDDATE@):
+after the run; 2026-12-11, both cards in the same hour, each pair back to back):
 
-@GRID@
+| size, layers | tokens | B70 before | B70 after | | B65 before | B65 after | | card used before / after (GiB) |
+|---|---|---|---|---|---|---|---|---|
+| 640, 4 | 9,600 | 5.21 | **3.33** | 1.56x | 7.89 | **4.97** | 1.59x | 25.7 / 20.3 |
+| 640, 8 | 16,000 | 9.24 | **6.19** | 1.49x | 14.20 | **9.45** | 1.50x | 26.1 / 20.4 |
+| 1024, 4 | 24,576 | 16.09 | **11.44** | 1.41x | 26.08 | **18.72** | 1.39x | 26.6 / 20.5 |
+| 1024, 8 | 40,960 | 33.69 | **25.50** | 1.32x | 52.06 | **39.38** | 1.32x | 27.7 / 20.7 |
+
+50 steps after: B70 2.8 / 5.2 / 9.5 / 21.3 min, B65 4.1 / 7.9 / 15.6 / 32.8 min (the four rows; the steps only). The gain
+shrinks with the size because the attention's kernel (unchanged arithmetic, S^2) takes a larger share; the card memory is
+the same on both cards.
 
 Whole run, 640 x 640, 4 layers, 50 steps, the made-up scene with its caption given, B70 (qilcheck gen, the text encoder and
 VAE included): before 291.7 s, after **172.6 s** (1.69x; 197.8 s in a second run while other work held the box). The layers

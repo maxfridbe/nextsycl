@@ -471,6 +471,8 @@ impl Dit {
             Ok(match t.ty {
                 GType::BF16 => from_bf16(&b),
                 GType::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                // the Q4_K_M file quantizes the timestep embedder's matrices too
+                GType::Q8_0 | GType::Q4K | GType::Q5K | GType::Q6K => dequant_any(t.ty, &b),
                 other => return Err(Error(format!("{name}: a {} vector", other.name()))),
             })
         };
@@ -496,6 +498,8 @@ impl Dit {
                     GType::BF16 => b,
                     _ if all_q8 => b,
                     GType::Q8_0 | GType::Q4K | GType::Q5K | GType::Q6K => to_bf16(&dequant_any(ty, &b)),
+                    // the Q4_K_M file keeps a few small matrices (norm_out.linear) in float32
+                    GType::F32 => to_bf16(&b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>()),
                     other => return Err(Error(format!("{name}: {} weights are not read yet", other.name()))),
                 };
                 // a power-of-two scale is exact in bf16 (the attention's v is kept small enough for half: see `V_SCALE`)
@@ -558,6 +562,7 @@ impl Dit {
                         let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                         w.write(off * k * 4, &raw)?;
                     }
+                    GType::F32 => w.write(off * k * 4, &b)?,
                     other => return Err(Error(format!("{name}: {} weights are not read yet", other.name()))),
                 }
                 off += rows;
