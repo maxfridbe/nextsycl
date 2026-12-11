@@ -9,8 +9,7 @@ whole contract; docs/ports/qwen-image-layered.md has the engine's checks.
 
 ## Design
 
-- **A new method, not a mode of image.edit**: the answer is several pictures that belong together (an ordered stack, one
-  composite plus the layers), the model takes a layer count and a caption instead of an instruction, and only a model
+- **A new method, not a mode of image.edit**: the answer is several pictures that belong together (an ordered stack of layers), the model takes a layer count and a caption instead of an instruction, and only a model
   that decomposes can run it. `image.generate` / `image.edit` refuse such a model, `image.layers` refuses every other.
 - **A job in the image queue**, like `image.upscale` / `image.remove_background`: `label`, `reentrant_id`, `wait`,
   `image.status`, `image.cancel`, priority and holds. Progress is the denoising step (`image.progress`: `at` of `of`).
@@ -29,7 +28,7 @@ whole contract; docs/ports/qwen-image-layered.md has the engine's checks.
 | `model` | string | the loaded one, else the first enabled | an image model that decomposes (`qwen-image-layered-q8`, `qwen-image-layered-q4km`). Another model: `invalid_params` 400 `"<id> does not decompose pictures into layers (qwen-image-layered-q8 does)"` |
 | `prompt` | string | none | what the picture shows (the caption). Empty or absent: the model's own text encoder describes the picture (the answer's `caption`, `captioned: true`) |
 | `negative_prompt` | string | `" "` (one space) | what not to show |
-| `layers` | integer 2-10 | 4 | the layers to make besides the composite (the model was trained on 3 to 8: outside that it is less sure) |
+| `layers` | integer 2-10 | 4 | the layers to make (the model was trained on 3 to 8: outside that it is less sure) |
 | `steps` | integer 10-100 | 50 | denoising steps |
 | `cfg` | number 1-20 | 4.0 | true guidance against the negative prompt: 1 = off (one pass a step), above 1 two passes a step |
 | `resolution` | integer, 640 or 1024 | 640 | the working size's bucket: the picture is scaled to about `resolution` x `resolution` pixels (its aspect kept); the layers come back at that size. 640 is what it was trained at |
@@ -68,9 +67,10 @@ outside 10..100, `cfg` outside 1..20, a model that does not decompose (`invalid_
 }
 ```
 
-- `data[]` - **`layers + 1` items**: the stack as the model returns it. Item 0 is the composite (the picture as the model
-  reads it back), items 1 .. `layers` are the layers, the bottom one first. Each is an RGBA PNG (straight alpha, not
-  premultiplied) at the working size, `width` x `height` (the same for all).
+- `data[]` - **`layers` items**: the layers, **the bottom one first** (item 0 is the background, the last item the topmost).
+  The model's own read-back of the picture (its frame 0, which the diffusers pipeline drops too) is not returned: the
+  picture you sent is the composite, and alpha-over of the layers bottom to top gives it back. Each is an RGBA PNG
+  (straight alpha, not premultiplied) at the working size, `width` x `height` (the same for all).
 - `data[].id` - the layer's blob id: `POST /rpc/blob.download {id}` is the PNG; `blob:<id>` is a valid `image` for
   `image.layers` again (recursive decomposition), `image.edit`, `image.remove_background`, ...
 - `data[].url` - the server's link (`/v1/images/files/<name>.png`, GET with the token): **deprecated**, kept beside `id`

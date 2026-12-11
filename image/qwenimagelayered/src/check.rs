@@ -101,6 +101,9 @@ pub fn run(e: &QwenImageLayered, dir: &Path, stages: &[String], log: &mut dyn Fn
         let t = std::time::Instant::now();
         let mut last = std::time::Instant::now();
         e.denoise(&job, &mut |i, _, _| { log(format!("bench step {}/{steps}: {:.2} s", i + 1, last.elapsed().as_secs_f64())); last = std::time::Instant::now(); Ok(()) })?;
+        if std::env::var("QIL_PROF").is_ok() {
+            log(format!("op groups (waits around each, so the total is a little over the wall time):\n{}", crate::dit::prof_report()));
+        }
         log(format!("bench {size} px, {layers} layers, {} tokens/pass: {steps} steps in {:.1} s", (layers + 2) * per, t.elapsed().as_secs_f64()));
     }
     if want("dit") && !stages.iter().any(|x| x == "bench") {

@@ -99,6 +99,68 @@ fn dbg(nsd: &Nsd, bi: usize, name: &str, b: &DevBuf, off: usize, n: usize) -> Re
     Ok(())
 }
 
+
+/// QIL_PROF=1: time every op group of the blocks (a wait around each): the table `prof_report` prints
+/// The attention runs in half (the shared kernel converts q, k, v to it): v values beyond 65504 would overflow it, and this model's
+/// reach 1e5 in the later blocks. v's weights (and bias) are made 1/64 as large and the output projection's 64 times as large - both
+/// exact in bf16 - so the attention sees small v and the sum is unchanged
+const V_SCALE: f32 = 64.0;
+
+pub static PROF: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
+fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QIL_PROF").is_ok())
+}
+macro_rules! prof {
+    ($nsd:expr, $name:expr, $e:expr) => {{
+        if prof_on() {
+            $nsd.wait()?;
+            let t = std::time::Instant::now();
+            let r = $e;
+            $nsd.wait()?;
+            let dt = t.elapsed().as_secs_f64();
+            let mut p = PROF.lock().unwrap();
+            match p.iter_mut().find(|x| x.0 == $name) {
+                Some(x) => x.1 += dt,
+                None => p.push(($name, dt)),
+            }
+            r
+        } else {
+            $e
+        }
+    }};
+}
+pub fn prof_report() -> String {
+    let p = PROF.lock().unwrap();
+    let tot: f64 = p.iter().map(|x| x.1).sum();
+    p.iter().map(|(n, t)| format!("  {n:10} {t:8.2} s {:5.1} %", 100.0 * t / tot)).collect::<Vec<_>>().join("\n")
+}
+
+/// QIL_NAN_FROM=N: from block N on, report the first op whose output has a non-finite value or a huge one
+fn chk(nsd: &Nsd, bi: usize, what: &str, b: &DevBuf, off: usize, n: usize, bf16: bool) -> Result<()> {
+    let from: usize = match std::env::var("QIL_NAN_FROM").ok().and_then(|v| v.parse().ok()) {
+        Some(f) => f,
+        None => return Ok(()),
+    };
+    if bi < from {
+        return Ok(());
+    }
+    nsd.wait()?;
+    let v: Vec<f32> = if bf16 {
+        let mut raw = vec![0u8; n * 2];
+        b.read(off * 2, &mut raw)?;
+        from_bf16(&raw)
+    } else {
+        let mut raw = vec![0u8; n * 4];
+        b.read(off * 4, &mut raw)?;
+        raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    };
+    let bad = v.iter().filter(|x| !x.is_finite()).count();
+    let mx = v.iter().filter(|x| x.is_finite()).fold(0f32, |a, x| a.max(x.abs()));
+    eprintln!("block {bi} {what}: {bad} non-finite of {n}, max |x| {mx:.3e}");
+    Ok(())
+}
+
 fn read_bytes(b: &DevBuf, n: usize) -> Result<Vec<u8>> {
     let mut v = vec![0u8; n];
     b.read(0, &mut v)?;
@@ -244,7 +306,7 @@ impl Dit {
         };
         let bytes = std::cell::Cell::new(0u64);
         // a matrix from stored matrices stacked by rows; `perm`: per part, whether its rows are RoPE-permuted
-        let mat = |names: &[&str], perm: &[bool]| -> Result<Mat> {
+        let mat_s = |names: &[&str], perm: &[bool], scales: &[f32]| -> Result<Mat> {
             // the parts as stored; a fused matrix whose parts differ in type (the file quantizes some q / k / v and not others) is
             // made bf16 whole: its Q8_0 parts expanded here
             let mut parts: Vec<(Vec<u8>, GType, usize)> = Vec::new();
@@ -254,16 +316,18 @@ impl Dit {
                 k = t.shape[1] as usize;
                 parts.push((f.read(t).map_err(ge)?, t.ty, t.shape[0] as usize));
             }
-            let all_q8 = parts.iter().all(|p| p.1 == GType::Q8_0);
+            let all_q8 = parts.iter().all(|p| p.1 == GType::Q8_0) && scales.iter().all(|s| *s == 1.0);
             let mut raw = Vec::new();
             let mut n = 0usize;
-            for ((b, ty, rows), (name, p)) in parts.into_iter().zip(names.iter().zip(perm)) {
+            for (((b, ty, rows), (name, p)), sc) in parts.into_iter().zip(names.iter().zip(perm)).zip(scales) {
                 let b = match ty {
                     GType::BF16 => b,
                     GType::Q8_0 if all_q8 => b,
                     GType::Q8_0 => q8_to_bf16(&b),
                     other => return Err(Error(format!("{name}: {} weights are not read yet", other.name()))),
                 };
+                // a power-of-two scale is exact in bf16 (the attention's v is kept small enough for half: see `V_SCALE`)
+                let b = if *sc == 1.0 { b } else { to_bf16(&from_bf16(&b).iter().map(|x| x * sc).collect::<Vec<_>>()) };
                 n += rows;
                 if *p {
                     let rb = b.len() / rows;
@@ -278,10 +342,11 @@ impl Dit {
             bytes.set(bytes.get() + raw.len() as u64);
             Ok(Mat { w: upload(&gpu, &raw)?, q: if all_q8 { Some(8) } else { None }, n, k })
         };
-        let vec_f32 = |names: &[&str], perm: &[bool]| -> Result<DevBuf> {
+        let mat = |names: &[&str], perm: &[bool]| -> Result<Mat> { mat_s(names, perm, &vec![1.0; names.len()]) };
+        let vec_s = |names: &[&str], perm: &[bool], scales: &[f32]| -> Result<DevBuf> {
             let mut v = Vec::new();
-            for (name, p) in names.iter().zip(perm) {
-                let x = host_vec(name)?;
+            for ((name, p), sc) in names.iter().zip(perm).zip(scales) {
+                let x: Vec<f32> = host_vec(name)?.into_iter().map(|x| x * sc).collect();
                 if *p {
                     v.extend((0..x.len()).map(|j| x[(j / HEAD) * HEAD + rope_perm(j % HEAD)]));
                 } else {
@@ -290,6 +355,7 @@ impl Dit {
             }
             DevBuf::from_f32(&gpu, &v)
         };
+        let vec_f32 = |names: &[&str], perm: &[bool]| -> Result<DevBuf> { vec_s(names, perm, &vec![1.0; names.len()]) };
         let n_blocks = (0..).take_while(|i| f.tensor(&format!("transformer_blocks.{i}.attn.to_q.weight")).is_some()).count();
         let mut blocks = Vec::with_capacity(n_blocks);
         for i in 0..n_blocks {
@@ -301,9 +367,9 @@ impl Dit {
                 let (qb, kb, vb, ob) = (format!("{q}.bias"), format!("{k}.bias"), format!("{v}.bias"), format!("{o}.bias"));
                 let m = |x: &str| n(&format!("{s}_{x}"));
                 Ok(Stream {
-                    qkv: mat(&[&qw, &kw, &vw], &[true, true, false])?,
-                    qkv_b: vec_f32(&[&qb, &kb, &vb], &[true, true, false])?,
-                    out: mat(&[&ow], &[false])?,
+                    qkv: mat_s(&[&qw, &kw, &vw], &[true, true, false], &[1.0, 1.0, 1.0 / V_SCALE])?,
+                    qkv_b: vec_s(&[&qb, &kb, &vb], &[true, true, false], &[1.0, 1.0, 1.0 / V_SCALE])?,
+                    out: mat_s(&[&ow], &[false], &[V_SCALE])?,
                     out_b: vec_f32(&[&ob], &[false])?,
                     mlp1: mat(&[&m("mlp.net.0.proj.weight")], &[false])?,
                     mlp1_b: vec_f32(&[&m("mlp.net.0.proj.bias")], &[false])?,
@@ -436,21 +502,25 @@ impl Dit {
             let m = |s: usize, part: usize| -> *const std::ffi::c_void { mods.all.fp().wrapping_add(((bi * 2 + s) * 6 + part) * DIM).cast_const().cast() };
             // the two streams' q | k | v rows, side by side in one [text | image] sequence
             for (s, st, x, rows, row0) in [(1usize, &b.txt, &xt, lt, 0usize), (0, &b.img, &xi, n, lt)] {
-                nsd.layer_norm(x.ptr(), Dt::F32, rows, DIM, m(s, 1), m(s, 0), EPS, h.ptr(), Dt::BF16)?;
+                prof!(nsd, "ln1", nsd.layer_norm(x.ptr(), Dt::F32, rows, DIM, m(s, 1), m(s, 0), EPS, h.ptr(), Dt::BF16))?;
                 let tag = if s == 0 { "img" } else { "txt" };
+                chk(nsd, bi, &format!("{tag} x in"), x, 0, rows * DIM, false)?;
+                chk(nsd, bi, &format!("{tag} ln1"), &h, 0, rows * DIM, true)?;
                 dbg(nsd, bi, &format!("mod_{tag}"), &h, 0, rows * DIM)?;
-                st.qkv.apply(nsd, h.ptr(), rows, st.qkv_b.fp().cast_const().cast(), el(&qkv, row0 * 3 * DIM), Dt::BF16)?;
+                prof!(nsd, "qkv", st.qkv.apply(nsd, h.ptr(), rows, st.qkv_b.fp().cast_const().cast(), el(&qkv, row0 * 3 * DIM), Dt::BF16))?;
                 dbg(nsd, bi, &format!("qkv_{tag}"), &qkv, row0 * 3 * DIM, rows * 3 * DIM)?;
+                chk(nsd, bi, &format!("{tag} qkv"), &qkv, row0 * 3 * DIM, rows * 3 * DIM, true)?;
                 for (part, w) in [(0usize, &st.norm_q), (1, &st.norm_k)] {
                     let cs = if s == 0 { rope.img.ptr() } else { rope_txt.ptr() };
-                    nsd.rms_rope(el(&qkv, row0 * 3 * DIM + part * DIM), Dt::BF16, rows, HEADS, HEAD, 3 * DIM, w.fp().cast_const().cast(), EPS, cs.cast_const(), HEAD)?;
+                    prof!(nsd, "rope", nsd.rms_rope(el(&qkv, row0 * 3 * DIM + part * DIM), Dt::BF16, rows, HEADS, HEAD, 3 * DIM, w.fp().cast_const().cast(), EPS, cs.cast_const(), HEAD))?;
                 }
             }
             dbg(nsd, bi, "qkvr", &qkv, 0, tot * 3 * DIM)?;
-            nsd.attention(el(&qkv, 0).cast_const(), el(&qkv, DIM).cast_const(), el(&qkv, 2 * DIM).cast_const(), Dt::BF16, tot, HEADS, HEAD, 3 * DIM, att.ptr(), Dt::BF16)?;
+            prof!(nsd, "attention", nsd.attention(el(&qkv, 0).cast_const(), el(&qkv, DIM).cast_const(), el(&qkv, 2 * DIM).cast_const(), Dt::BF16, tot, HEADS, HEAD, 3 * DIM, att.ptr(), Dt::BF16))?;
             dbg(nsd, bi, "att", &att, 0, tot * DIM)?;
+            chk(nsd, bi, "attention", &att, 0, tot * DIM, true)?;
             for (s, st, x, rows, row0) in [(1usize, &b.txt, &xt, lt, 0usize), (0, &b.img, &xi, n, lt)] {
-                st.out.apply(nsd, el(&att, row0 * DIM).cast_const(), rows, st.out_b.fp().cast_const().cast(), tmp.ptr(), Dt::BF16)?;
+                prof!(nsd, "out", st.out.apply(nsd, el(&att, row0 * DIM).cast_const(), rows, st.out_b.fp().cast_const().cast(), tmp.ptr(), Dt::BF16))?;
                 if dump_block() == Some(bi) {
                     nsd.wait()?;
                     let mut d = DUMP.lock().unwrap();
@@ -459,11 +529,14 @@ impl Dit {
                         d.push((nm, from_bf16(&read_bytes(&tmp, rows * DIM * 2)?)));
                     }
                 }
-                nsd.gate_add(x.ptr(), Dt::F32, rows, DIM, tmp.ptr(), Dt::BF16, zeros.ptr().cast_const().cast(), m(s, 2).cast())?;
-                nsd.layer_norm(x.ptr(), Dt::F32, rows, DIM, m(s, 4), m(s, 3), EPS, h.ptr(), Dt::BF16)?;
-                st.mlp1.apply(nsd, h.ptr(), rows, st.mlp1_b.fp().cast_const().cast(), hid.ptr(), Dt::BF16)?;
-                nsd.gelu(hid.ptr(), Dt::BF16, rows * FFN, true)?;
-                st.mlp2.apply(nsd, hid.ptr(), rows, st.mlp2_b.fp().cast_const().cast(), tmp.ptr(), Dt::BF16)?;
+                chk(nsd, bi, "out proj", &tmp, 0, rows * DIM, true)?;
+                prof!(nsd, "gate_add", nsd.gate_add(x.ptr(), Dt::F32, rows, DIM, tmp.ptr(), Dt::BF16, zeros.ptr().cast_const().cast(), m(s, 2).cast()))?;
+                prof!(nsd, "ln2", nsd.layer_norm(x.ptr(), Dt::F32, rows, DIM, m(s, 4), m(s, 3), EPS, h.ptr(), Dt::BF16))?;
+                prof!(nsd, "mlp1", st.mlp1.apply(nsd, h.ptr(), rows, st.mlp1_b.fp().cast_const().cast(), hid.ptr(), Dt::BF16))?;
+                chk(nsd, bi, "mlp1", &hid, 0, rows * FFN, true)?;
+                prof!(nsd, "gelu", nsd.gelu(hid.ptr(), Dt::BF16, rows * FFN, true))?;
+                chk(nsd, bi, "gelu", &hid, 0, rows * FFN, true)?;
+                prof!(nsd, "mlp2", st.mlp2.apply(nsd, hid.ptr(), rows, st.mlp2_b.fp().cast_const().cast(), tmp.ptr(), Dt::BF16))?;
                 if dump_block() == Some(bi) {
                     nsd.wait()?;
                     let mut d = DUMP.lock().unwrap();
@@ -472,7 +545,19 @@ impl Dit {
                         d.push((nm, from_bf16(&read_bytes(&tmp, rows * DIM * 2)?)));
                     }
                 }
-                nsd.gate_add(x.ptr(), Dt::F32, rows, DIM, tmp.ptr(), Dt::BF16, zeros.ptr().cast_const().cast(), m(s, 5))?;
+                chk(nsd, bi, "mlp2", &tmp, 0, rows * DIM, true)?;
+                prof!(nsd, "gate_add", nsd.gate_add(x.ptr(), Dt::F32, rows, DIM, tmp.ptr(), Dt::BF16, zeros.ptr().cast_const().cast(), m(s, 5)))?;
+            }
+            if std::env::var("QIL_NAN").is_ok() {
+                nsd.wait()?;
+                for (nm, b) in [("txt", &xt), ("img", &xi)] {
+                    let v = b.to_f32()?;
+                    let bad = v.iter().filter(|x| !x.is_finite()).count();
+                    let mx = v.iter().filter(|x| x.is_finite()).fold(0f32, |a, x| a.max(x.abs()));
+                    if bad > 0 || bi % 10 == 0 {
+                        eprintln!("block {bi} {nm}: {bad} non-finite, max |x| {mx:.3e}");
+                    }
+                }
             }
             if dump_block() == Some(bi) {
                 nsd.wait()?;

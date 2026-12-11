@@ -17,7 +17,7 @@ it, and `image.layers` refuses every other model.
 
 - `image`: the picture - PNG, JPEG or WebP as base64, a data: URL, `upload:<name>` or `blob:<id>` (POST /rpc/blob.upload).
   Transparency in it is kept.
-- `layers` (2 to 10, default 4): how many layers besides the composite. The model was trained on 3 to 8; ask for fewer
+- `layers` (2 to 10, default 4): how many layers. The model was trained on 3 to 8; ask for fewer
   for a simple picture, more for a busy one. Every layer holds something: asking for more than the picture has splits
   objects into parts.
 - `prompt`: the caption - what the picture shows. A good caption helps the split (name the objects). Left out, the
@@ -28,7 +28,7 @@ it, and `image.layers` refuses every other model.
   more detail in small objects and text.
 - `steps` (50), `cfg` (4: true guidance, 1 = off), `cfg_normalize` (true), `seed`: as the model's own pipeline. Fewer
   steps (25 to 30) are faster and a little rougher at the edges.
-- The answer's `data[]` has one item per layer - the composite first, then the layers, bottom to top - each with its blob
+- The answer's `data[]` has one item per layer, bottom to top (the background first), each with its blob
   `id`: `POST /rpc/blob.download {"id": ...}` is the RGBA PNG (straight alpha).
 
 **Recursive decomposition**: a layer's `id` is a valid `image`. Send one back in (`{"image": "blob:<id>", "layers": 3}`)

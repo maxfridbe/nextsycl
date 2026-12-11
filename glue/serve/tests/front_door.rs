@@ -509,7 +509,7 @@ fn layers_go_to_a_model_that_decomposes_and_every_other_model_is_refused_in_one_
     assert!(doc.contains("image.layers"), "image.layers is in the document");
 }
 
-/// A stand-in image server holding a model that decomposes: it answers /internal_api/images/layers with `layers + 1` made
+/// A stand-in image server holding a model that decomposes: it answers /internal_api/images/layers with `layers` made
 /// files in `out` (each its own bytes) linked as the real server links them, and records the bodies it was sent
 fn fake_layers_server(model: &'static str, out: PathBuf) -> (u16, Arc<Mutex<Vec<Value>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -547,7 +547,7 @@ fn fake_layers_server(model: &'static str, out: PathBuf) -> (u16, Arc<Mutex<Vec<
                 "/internal_api/progress" => json!({"busy": false, "waiting": 0}),
                 "/internal_api/images/layers" => {
                     let b: Value = serde_json::from_slice(&raw[end..]).unwrap_or(Value::Null);
-                    let n = b["layers"].as_u64().unwrap_or(4) + 1;
+                    let n = b["layers"].as_u64().unwrap_or(4);
                     std::fs::create_dir_all(&out).unwrap();
                     let mut data = Vec::new();
                     for i in 0..n {
@@ -557,7 +557,7 @@ fn fake_layers_server(model: &'static str, out: PathBuf) -> (u16, Arc<Mutex<Vec<
                         data.push(json!({"index": i, "width": 2, "height": 2, "url": format!("http://127.0.0.1:{port}/v1/images/files/{name}")}));
                     }
                     seen.lock().unwrap().push(b);
-                    json!({"created": 1, "model": model, "data": data, "caption": "a barn", "captioned": true, "layers": n - 1, "width": 2, "height": 2, "steps": 50,
+                    json!({"created": 1, "model": model, "data": data, "caption": "a barn", "captioned": true, "layers": n, "width": 2, "height": 2, "steps": 50,
                            "cfg": 4.0, "resolution": 640, "seed": 0, "nextsycl": {"seconds": 1.5, "steps": 50, "seed": 0}})
                 }
                 _ => json!({}),
@@ -580,9 +580,9 @@ fn a_decomposition_answers_each_layer_as_a_blob_the_picture_going_in_by_file() {
     let (_, head, _) = raw(&a, "POST", "/rpc/blob.upload", Some(TOKEN), "Content-Type: image/png\r\n", &png);
     let id = header_of(&head, "x-blob-id").expect("X-Blob-Id");
     let r = ok(&a, "image.layers", json!({"image": format!("blob:{id}"), "layers": 3, "label": "barn-layers", "seed": 7}));
-    // layers + 1 items, each with its blob id: the bytes the server made
+    // `layers` items (the engine returns the layers only, bottom first), each with its blob id: the bytes the server made
     let data = r["data"].as_array().unwrap_or_else(|| panic!("no data: {r}"));
-    assert_eq!(data.len(), 4, "{r}");
+    assert_eq!(data.len(), 3, "{r}");
     let mut ids = std::collections::BTreeSet::new();
     for (i, d) in data.iter().enumerate() {
         assert_eq!(d["index"], json!(i), "{d}");
@@ -595,7 +595,7 @@ fn a_decomposition_answers_each_layer_as_a_blob_the_picture_going_in_by_file() {
         assert_eq!(bytes, want, "layer {i}: the blob is the file the server made");
         assert!(d.get("b64_json").is_none(), "no bytes inline unless asked: {d}");
     }
-    assert_eq!(ids.len(), 4, "four different layers, four ids");
+    assert_eq!(ids.len(), 3, "three different layers, three ids");
     assert_eq!((r["caption"].clone(), r["captioned"].clone()), (json!("a barn"), json!(true)), "{r}");
     // what the server was sent: the model, the picture as the blob's own file (no bytes on the hop), the links asked for
     let sent = bodies.lock().unwrap()[0].clone();

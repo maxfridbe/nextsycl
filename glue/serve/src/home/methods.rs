@@ -1129,7 +1129,7 @@ pub struct ImageLayersReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(max_length = 120)]
     pub label: Option<String>,
-    /// how many layers to make besides the picture's own composite: 2 to 10 (default 4; the model was trained on 3 to 8)
+    /// how many layers to make: 2 to 10 (default 4; the model was trained on 3 to 8)
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
     #[schema(min = 2, max = 10, default = 4)]
     pub layers: Option<i64>,

@@ -1,5 +1,5 @@
 /** The only module that talks to the server: the image server's typed client (src/gen/routes.ts). The layers call and its
- *  answer's shape (docs/api/image-layers.md: data[] = the model's read-back of the picture first, then the layers bottom
+ *  answer's shape (docs/api/image-layers.md: data[] = the layers, bottom
  *  first, each an RGBA PNG) are normalised here, so a change of the route is an edit of this file only. */
 import { routes } from "./gen/routes.js";
 import type { ImageLayersReq, Layers } from "./gen/routes.js";

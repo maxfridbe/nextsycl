@@ -261,6 +261,7 @@ impl QwenImageLayered {
             inp.extend_from_slice(j.image_tokens);
             let lat = bf16_buf(gpu, &inp)?;
             let c = self.dit.velocity(nsd, &mods, &lat, n, n_noise, &c_txt, c_lt, &rope, &c_rope)?;
+            let c_bad = c.iter().filter(|x| !x.is_finite()).count();
             let v = match &u {
                 Some((ut, ult, urope)) => {
                     let un = self.dit.velocity(nsd, &mods, &lat, n, n_noise, ut, *ult, &rope, urope)?;
@@ -268,6 +269,10 @@ impl QwenImageLayered {
                 }
                 None => c,
             };
+            if std::env::var("NS_QIL_LOG").is_ok() {
+                let bad = |v: &[f32]| v.iter().filter(|x| !x.is_finite()).count();
+                eprintln!("qwen-image-layered: step {} sigma {:.4} t {:.2}: non-finite cond {} guided {} x {}", i + 1, sig[i], sched::timestep(sig[i]), c_bad, bad(&v), bad(&x));
+            }
             let dt = sig[i + 1] - sig[i];
             for (a, b) in x.iter_mut().zip(&v) {
                 *a += dt * b;
@@ -336,6 +341,19 @@ impl ImageEngine for QwenImageLayered {
         let (lh, lw) = (wh / 8, ww / 8);
         let image_tokens = pack_cl(&lat, lh, lw);
         let noise = Mt19937::new(req.seed).randn((layers + 1) * LATENT_CH * lh * lw);
+        if std::env::var("NS_QIL_LOG").is_ok() {
+            let st = |n: &str, v: &[f32]| {
+                let bad = v.iter().filter(|x| !x.is_finite()).count();
+                let m = v.iter().filter(|x| x.is_finite()).fold(0f32, |a, x| a.max(x.abs()));
+                eprintln!("qwen-image-layered: {n}: {} values, {bad} non-finite, max |x| {m:.3}", v.len());
+            };
+            st("cond", &enc[0]);
+            if guided {
+                st("uncond", &enc[1]);
+            }
+            st("picture latents", &lat);
+            st("noise", &noise);
+        }
         let job = Job {
             layers,
             h: lh,
@@ -355,6 +373,12 @@ impl ImageEngine for QwenImageLayered {
             last = now;
             progress(s)
         })?;
+        if std::env::var("NS_QIL_LOG").is_ok() {
+            let bad = x.iter().filter(|v| !v.is_finite()).count();
+            let (lo, hi) = x.iter().filter(|v| v.is_finite()).fold((f32::MAX, f32::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
+            let rms = (x.iter().filter(|v| v.is_finite()).map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+            eprintln!("qwen-image-layered: final latents: {bad} non-finite of {}, min {lo:.3}, max {hi:.3}, rms {rms:.3}", x.len());
+        }
         let pics = self.decode_layers(&x, layers, lh, lw)?;
         Ok(LayersOutput {
             layers: pics.into_iter().map(|d| Picture { width: ww as u32, height: wh as u32, channels: 4, data: d }).collect(),

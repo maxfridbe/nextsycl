@@ -1416,3 +1416,22 @@ fn the_layers_page_logic_has_its_tests() {
         assert!(t.contains(&format!("test(\"{name}")), "wfe/layers/test: no test of {name}");
     }
 }
+
+/// The layers answer is one contract everywhere: `data[]` holds the layers only (the engine drops the model's frame 0, the
+/// read-back of the picture), the bottom one first. The engine's doc, the API doc, the OpenAPI text, the model guide and the
+/// page's adapter all say so, and none speaks of a composite item.
+#[test]
+fn the_layers_answer_is_the_layers_only_bottom_first_in_every_place_that_describes_it() {
+    let r = root();
+    let read = |p: &str| std::fs::read_to_string(r.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let api = read("docs/api/image-layers.md");
+    assert!(api.contains("**`layers` items**") && api.contains("the bottom one first"), "docs/api/image-layers.md states it");
+    for p in ["docs/api/image-layers.md", "glue/serve/src/home/spec.rs", "model-cards/guides/qwen-image-layered.md", "glue/serve/src/home/methods.rs", "wfe/layers/src/api.ts"] {
+        let t = read(p);
+        assert!(!t.contains("layers + 1") && !t.contains("composite first") && !t.contains("read-back of the picture first"), "{p} describes a composite item the engine does not return");
+    }
+    let spec = read("glue/serve/src/home/spec.rs");
+    assert!(spec.contains("the bottom one first"), "the OpenAPI text says the order");
+    let engine = read("image/qwenimagelayered/src/lib.rs");
+    assert!(engine.contains("frame 0 is the combined picture"), "the engine says it drops the model's frame 0");
+}

@@ -59,7 +59,7 @@ const CUT_OUT: &str = r#"{"type": "object", "properties": {"created": {"type": "
 
 /// image.layers's answer (docs/api/image-layers.md): the layers as RGBA PNG files, each a blob
 const LAYERS: &str = r#"{"type": "object", "properties": {"created": {"type": "integer"},
-  "data": {"type": "array", "description": "the layers, the bottom one first as the model returns them: layer 0 is the picture's own composite, the rest the layers asked for (layers + 1 items)", "items": {"type": "object", "properties": {
+  "data": {"type": "array", "description": "the layers, the bottom one first (the background is item 0): `layers` items", "items": {"type": "object", "properties": {
     "index": {"type": "integer", "description": "0-based place in the stack"},
     "id": {"type": "string", "description": "the layer's blob id: POST /rpc/blob.download {id} is the RGBA PNG (straight alpha); also what image / blob:<id> take to decompose the layer again"},
     "width": {"type": "integer", "description": "the working size (the picture scaled to the resolution's bucket, its aspect kept)"}, "height": {"type": "integer"},
@@ -67,7 +67,7 @@ const LAYERS: &str = r#"{"type": "object", "properties": {"created": {"type": "i
     "b64_json": {"type": "string", "description": "response_format b64_json: the PNG as base64 (deprecated)"}}}},
   "caption": {"type": "string", "description": "what the layers were made under: the request's prompt, or the one the model's text encoder wrote"},
   "captioned": {"type": "boolean", "description": "true: the model wrote the caption (the request gave none)"},
-  "layers": {"type": "integer", "description": "the layers asked for (data has one more: the composite)"},
+  "layers": {"type": "integer", "description": "the layers made (data has one item each)"},
   "width": {"type": "integer"}, "height": {"type": "integer"}, "steps": {"type": "integer"}, "cfg": {"type": "number"}, "resolution": {"type": "integer"}, "seed": {"type": "integer"}, "model": {"type": "string"},
   "nextsycl": {"type": "object", "properties": {"seconds": {"type": "number"}, "wh": {"type": "number", "nullable": true}, "steps": {"type": "integer"}, "seed": {"type": "integer"}}}}}"#;
 
