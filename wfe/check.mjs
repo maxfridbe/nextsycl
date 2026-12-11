@@ -57,6 +57,22 @@ if (app === "audio") {
   const song = { url: "/v1/audio/files/x.wav", prompt: "Genre: folk", lyrics: "[verse]\nla la", seed: 7, steps: 30, cfg: 1.7, seconds: 30, took: 60, wh: 3.6, created: 0 };
   state.result = song;
   state.history = [song, { ...song, seed: 8 }];
+} else if (app === "ideogram") {
+  // a run whose magic prompt wrote a caption, and a history item without one: the caption, its two buttons, the toggle and its edit note
+  state.progress = { busy: true, picture: 1, pictures: 1, at: 0, of: 12, seconds: 4.2 };
+  const pic = { url: "/v1/images/files/x.png", prompt: "a poster", caption: '{"subject":"a poster"}', seed: 7, steps: 12, width: 1024, height: 1024, seconds: 40, wh: 2.1, created: 0 };
+  state.results = [pic];
+  state.history = [pic, { ...pic, caption: null }];
+  const text2image = JSON.stringify(App());
+  if (!text2image.includes("writing the caption")) { console.log("RENDER FAIL: the ideogram page does not say the magic prompt is running"); process.exit(1); }
+  state.pictures = [{ url: "data:image/png;base64,AA==", name: "a.png", w: 64, h: 64 }];
+  const html = JSON.stringify(App());
+  for (const w of ["magic prompt", "use as prompt", "copy", "edits run the instruction as written", "Reference pictures"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the ideogram page lacks", w); process.exit(1); }
+  }
+  for (const w of ["sampler", "schedule", "LoRA", "guidance"]) {
+    if (html.includes(w)) { console.log("RENDER FAIL: the ideogram page shows", w); process.exit(1); }
+  }
 } else if (app === "layers") {
   // a trail of two levels, the second with a made-up answer: the breadcrumb, caption, preview and layer list render
   const px = (r, g, b, a) => ({ width: 1, height: 1, data: new Uint8ClampedArray([r, g, b, a]) });

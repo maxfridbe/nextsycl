@@ -41,7 +41,7 @@
 //!   GET  /internal_api/progress            the request running: its picture, step, seconds; requests waiting
 //!   GET  /internal_api/history             the pictures made since the server started, newest first
 //!   GET  /internal_api/gpu                 the card: VRAM, power, temperatures
-//!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, wfe/ocr for a model that reads, wfe/svg for one that writes SVG, built into
+//!   GET  /, /ui/..., /static/...  the web front end (--wfe: wfe/image, wfe/ocr for a model that reads, wfe/svg for one that writes SVG, wfe/ideogram for one that rewrites its prompt, built into
 //!                                 dist/wfe - TSX on snabbdom, H3's scheme; the page's CSS inlined at __CSS__ as H3's
 //!                                 server does)
 //! ```
@@ -113,6 +113,17 @@ pub struct ImageServer {
     pub idle: Option<&'static crate::idle::Idle>,
     /// when its model finished loading (Unix seconds): /api/info's `loaded_at`
     loaded_at: f64,
+}
+
+/// Whether an engine's options include Ideogram's `magic-prompt` (it rewrites the prompt: its page, and the `magic_prompt` field)
+fn rewrites_prompt(options: &[nextsycl_core::options::EngineOption]) -> bool {
+    options.iter().any(|o| o.name == "magic-prompt")
+}
+
+/// The page's app (a directory of dist/wfe) for what the loaded engine does: one that reads pictures gets the OCR page, one that writes
+/// SVG the SVG page, one that takes them apart the layers page, one that rewrites its prompt the Ideogram page, the rest the image page
+fn page_app(reads: bool, vectorizes: bool, decomposes: bool, rewrites: bool) -> &'static str {
+    if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else if rewrites { "ideogram" } else { "image" }
 }
 
 fn now() -> u64 {
@@ -327,9 +338,11 @@ impl ImageServer {
 
     /// The page: index.html with the stylesheet inlined (H3's server does the same)
     fn page(&self, s: &mut Conn, cors: &str) {
-        // a model that reads pictures gets the OCR page, one that writes them as SVG the SVG page, one that takes them apart into layers the layers page
-        let (reads, vectorizes, decomposes) = self.engine.lock().map(|g| g.as_ref().map_or((false, false, false), |(e, _)| (e.reads(), e.vectorizes(), e.decomposes()))).unwrap_or((false, false, false));
-        let (root, app) = (self.wfe.as_ref().expect("checked by the route"), if reads { "ocr" } else if vectorizes { "svg" } else if decomposes { "layers" } else { "image" });
+        // a model that reads pictures gets the OCR page, one that writes them as SVG the SVG page, one that takes them apart into layers the layers
+        // page, one that rewrites its prompt (Ideogram's magic prompt) its own page; the rest the generic one
+        let (reads, vectorizes, decomposes, rewrites) = self.engine.lock().map(|g| g.as_ref().map_or((false, false, false, false), |(e, _)| (e.reads(), e.vectorizes(), e.decomposes(), rewrites_prompt(e.options()))))
+            .unwrap_or((false, false, false, false));
+        let (root, app) = (self.wfe.as_ref().expect("checked by the route"), page_app(reads, vectorizes, decomposes, rewrites));
         let dir = root.join(app);
         match (crate::wfe::text(root, &format!("{app}/index.html")), crate::wfe::text(root, &format!("{app}/style.css"))) {
             (Some(h), Some(c)) => http::respond_bytes(s, 200, "text/html; charset=utf-8", h.replace("__CSS__", &c).as_bytes(),
@@ -1302,7 +1315,7 @@ impl ImageServer {
             .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect();
         // `magic_prompt`: the rewrite switch as a field of its own (the engine's `magic-prompt` option; options wins)
         if let Some(on) = b["magic_prompt"].as_bool() {
-            let rewrites = self.engine.lock().map(|g| g.as_ref().is_some_and(|(e, _)| e.options().iter().any(|o| o.name == "magic-prompt"))).unwrap_or(false);
+            let rewrites = self.engine.lock().map(|g| g.as_ref().is_some_and(|(e, _)| rewrites_prompt(e.options()))).unwrap_or(false);
             if rewrites {
                 given.entry("magic-prompt".to_string()).or_insert_with(|| if on { "1" } else { "0" }.to_string());
             } else if on {
@@ -1429,6 +1442,17 @@ impl ImageServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_page_follows_what_the_engine_does() {
+        assert_eq!(page_app(false, false, false, true), "ideogram");
+        assert_eq!(page_app(false, false, false, false), "image");
+        assert_eq!(page_app(true, false, false, true), "ocr", "a reader keeps its page");
+        assert_eq!(page_app(false, true, false, false), "svg");
+        assert_eq!(page_app(false, false, true, false), "layers");
+        let opt = |name: &'static str| nextsycl_core::options::EngineOption { name, env: "", value: "", help: "", at: nextsycl_core::options::At::Request };
+        assert!(rewrites_prompt(&[opt("steps-x"), opt("magic-prompt")]) && !rewrites_prompt(&[opt("steps-x")]) && !rewrites_prompt(&[]));
+    }
 
     #[test]
     fn two_requests_in_one_second_get_their_own_files() {
