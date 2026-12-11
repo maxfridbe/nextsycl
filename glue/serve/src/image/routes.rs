@@ -41,6 +41,10 @@ pub struct ImageGenerationsBody {
     /// what not to draw (true guidance: cfg above 1)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
+    /// a model that rewrites prompts (Ideogram's magic prompt): false keeps the prompt as written, true rewrites it
+    /// (absent: the model's default, on for Ideogram); the rewrite comes back as each picture's `modified_prompt`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_prompt: Option<bool>,
     /// sampling steps (also as num_inference_steps); a few-step model runs its own count
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
     pub steps: Option<i64>,
@@ -108,6 +112,10 @@ pub struct ImageEditsBody {
     pub response_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
+    /// a model that rewrites prompts (Ideogram's magic prompt): false keeps the prompt as written, true rewrites it
+    /// (absent: the model's default, on for Ideogram); the rewrite comes back as each picture's `modified_prompt`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_prompt: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
     pub steps: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -271,6 +279,10 @@ pub struct PictureMade {
     /// the model rewrote the prompt (magic prompt): `revised_prompt` is the rewrite
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub magic_prompt: Option<bool>,
+    /// the prompt as the model rewrote it (magic prompt on), for the caller to read or reuse; absent when the prompt ran
+    /// as written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_prompt: Option<String>,
     pub seed: i64,
     pub width: i64,
     pub height: i64,

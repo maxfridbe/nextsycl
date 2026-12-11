@@ -1298,8 +1298,17 @@ impl ImageServer {
             extra: Default::default(),
         };
         // the engine's own options for this request ("options": {NAME: value}), checked against what it declares
-        let given: nextsycl_core::options::Given = b["options"].as_object().into_iter().flatten()
+        let mut given: nextsycl_core::options::Given = b["options"].as_object().into_iter().flatten()
             .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_string))).collect();
+        // `magic_prompt`: the rewrite switch as a field of its own (the engine's `magic-prompt` option; options wins)
+        if let Some(on) = b["magic_prompt"].as_bool() {
+            let rewrites = self.engine.lock().map(|g| g.as_ref().is_some_and(|(e, _)| e.options().iter().any(|o| o.name == "magic-prompt"))).unwrap_or(false);
+            if rewrites {
+                given.entry("magic-prompt".to_string()).or_insert_with(|| if on { "1" } else { "0" }.to_string());
+            } else if on {
+                return Err(bad(format!("magic_prompt: {} does not rewrite prompts", self.model)));
+            }
+        }
         let url = b["response_format"].as_str() == Some("url");
         if url && self.out_dir.is_none() {
             return Err(bad("response_format url: this server keeps no files (start it with an output directory)".into()));
@@ -1391,15 +1400,16 @@ impl ImageServer {
             }
             let png = pic.png_bytes(&meta).map_err(|e| (500u16, e))?;
             let mut item = json!({"revised_prompt": revised.as_deref().unwrap_or(&prompt), "seed": s, "width": pic.width, "height": pic.height});
-            if revised.is_some() {
+            if let Some(r) = &revised {
                 item["magic_prompt"] = json!(true);
+                item["modified_prompt"] = json!(r);
             }
             if let Some(dir) = &self.out_dir {
                 let name = format!("{}-{}-{s}.png", unique(), self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
                 std::fs::write(dir.join(&name), &png).map_err(|e| (500u16, format!("{}: {e}", dir.display())))?;
                 let link = format!("{base}/v1/images/files/{name}");
                 let mut h = self.history.lock().unwrap();
-                h.push_front(json!({"url": format!("/v1/images/files/{name}"), "prompt": prompt, "revised_prompt": revised, "seed": s, "steps": steps,
+                h.push_front(json!({"url": format!("/v1/images/files/{name}"), "prompt": prompt, "revised_prompt": revised, "modified_prompt": revised, "seed": s, "steps": steps,
                                     "width": pic.width, "height": pic.height, "loras": lora_txt, "seconds": seconds,
                                     "wh": wh.map(|w| w / pics.len() as f64), "pictures": n_pics, "created": now()}));
                 h.truncate(200);

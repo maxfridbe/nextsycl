@@ -128,7 +128,7 @@ pictures for edits (the pictures ride in the DiT's sequence; no mask, no strengt
 cfg (another is refused), no LoRAs; sides are multiples of 16 from 256 to 4096 (at most 4 MP, refused when the card has no room), the page
 offering 1:6 to 6:1 ratios. The DiT is Abiray's Q6_K (or Q4_K_M) GGUF; the text encoder is Qwen-Image 2.1's file (the same bytes as Ideogram's own).
 A 1024 x 1024 picture, the whole request: B70 13.2 s (0.84 s a step with every block half on the card), B65 about 16 s; an edit with one 1 MP
-reference 16.4 s. Its magic prompt (a LoRA on the text encoder that writes the JSON caption; on by default, `magic-prompt 0` to skip, the caption in `revised_prompt`) is in for text-to-image, not for edits. 1024 x 1024 needs about 21 GiB of card with it (Q6_K, 18 without; Q4_K_M 19 / 16). Port notes, parity and speed:
+reference 16.4 s. Its magic prompt (a LoRA on the text encoder that writes the JSON caption; on by default; the request field `magic_prompt: false` (or the option `magic-prompt 0`) skips it; each picture's `modified_prompt` (also `revised_prompt`) is the caption it wrote) is in for text-to-image, not for edits. 1024 x 1024 needs about 21 GiB of card with it (Q6_K, 18 without; Q4_K_M 19 / 16). Port notes, parity and speed:
 [ports/ideogram-4.6.md](ports/ideogram-4.6.md).
 
 ## HunyuanImage 2.1

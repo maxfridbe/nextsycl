@@ -165,6 +165,8 @@ export interface ImageEditsBody {
   /** url or b64_json */
   response_format?: string | null;
   negative_prompt?: string | null;
+  /** a model that rewrites prompts (Ideogram's magic prompt): false keeps the prompt as written, true rewrites it (absent: the model's default, on for Ideogram); the rewrite comes back as each picture's `modified_prompt` */
+  magic_prompt?: boolean | null;
   steps?: number | null;
   cfg?: number | null;
   /**
@@ -205,6 +207,8 @@ export interface ImageGenerationsBody {
   background?: string | null;
   /** what not to draw (true guidance: cfg above 1) */
   negative_prompt?: string | null;
+  /** a model that rewrites prompts (Ideogram's magic prompt): false keeps the prompt as written, true rewrites it (absent: the model's default, on for Ideogram); the rewrite comes back as each picture's `modified_prompt` */
+  magic_prompt?: boolean | null;
   /** sampling steps (also as num_inference_steps); a few-step model runs its own count */
   steps?: number | null;
   /** the guidance scale (also as guidance_scale, true_cfg_scale) */
@@ -801,6 +805,8 @@ export interface PictureMade {
   revised_prompt: string;
   /** the model rewrote the prompt (magic prompt): `revised_prompt` is the rewrite */
   magic_prompt?: boolean | null;
+  /** the prompt as the model rewrote it (magic prompt on), for the caller to read or reuse; absent when the prompt ran as written */
+  modified_prompt?: string | null;
   seed: number;
   width: number;
   height: number;

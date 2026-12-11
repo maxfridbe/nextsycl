@@ -869,6 +869,11 @@ components:
               required:
               - name
               type: object
+        magic_prompt:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'a model that rewrites prompts (Ideogram''s magic prompt): false keeps the prompt as written, true rewrites it (absent: the model''s default, on for Ideogram); the rewrite comes back as each picture''s `modified_prompt`'
         model:
           anyOf:
           - type: string
@@ -973,6 +978,11 @@ components:
               required:
               - name
               type: object
+        magic_prompt:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: 'a model that rewrites prompts (Ideogram''s magic prompt): false keeps the prompt as written, true rewrites it (absent: the model''s default, on for Ideogram); the rewrite comes back as each picture''s `modified_prompt`'
         model:
           anyOf:
           - type: string
@@ -1057,6 +1067,11 @@ components:
           - type: boolean
           - type: 'null'
           description: 'the model rewrote the prompt (magic prompt): `revised_prompt` is the rewrite'
+        modified_prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: the prompt as the model rewrote it (magic prompt on), for the caller to read or reuse; absent when the prompt ran as written
         revised_prompt:
           description: 'the prompt the model ran: the request''s, or the caption its own magic prompt wrote from it (Ideogram)'
           type: string
