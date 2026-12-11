@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The web front ends (H3's scheme): TSX on snabbdom, compiled offline - the TypeScript compiler and snabbdom are
-# vendored (vendor/), no node_modules, no network; node is only the build's. One app a kind (image/ - and ocr/, the page of an image model that reads; svg/, one that writes SVG; layers/, one that decomposes a picture into layers; ideogram/, one that rewrites its prompt; olmocr/, olmOCR-2 -, audio/ - and cosyvoice3vc/, seedvcsing/, the pages of the two voice converters -, video/);
+# vendored (vendor/), no node_modules, no network; node is only the build's. One app a kind (image/ - and ocr/, the page of an image model that reads; svg/, one that writes SVG; layers/, one that decomposes a picture into layers; ideogram/, one that rewrites its prompt; olmocr/, olmOCR-2; paddleocr/, PaddleOCR-VL -, audio/ - and cosyvoice3vc/, seedvcsing/, the pages of the two voice converters -, video/);
 # (home/: the box at a glance, `nextsycl serve`); the result is dist/wfe/: each app's ES modules + index.html + style.css, the shared vendor/ and static/, which the
 # kind's server serves as they are (/ui/..., the page at /).
 #   ./build.sh [app...]    type-check + compile (default: every app)
@@ -16,7 +16,7 @@ TSC="vendor/typescript/tsc.js"
 OUT=../dist/wfe
 check=0; test=0; apps=()
 for a in "$@"; do case "$a" in --check) check=1;; --test) test=1;; *) apps+=("$a");; esac; done
-[ ${#apps[@]} -eq 0 ] && apps=(home image ocr svg layers ideogram minimaxh3 olmocr audio cosyvoice3vc seedvcsing model3d video roll)
+[ ${#apps[@]} -eq 0 ] && apps=(home image ocr svg layers ideogram minimaxh3 olmocr paddleocr audio cosyvoice3vc seedvcsing model3d video roll)
 mkdir -p "$OUT/vendor" "$OUT/static"
 rm -rf build
 for app in "${apps[@]}"; do

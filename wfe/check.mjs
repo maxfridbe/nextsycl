@@ -90,6 +90,30 @@ if (app === "audio") {
   for (const w of ["tiles", "read inside pictures", "repetition guard", "each page on its own", "Boxes", "Your own"]) {
     if (html.includes(w)) { console.log("RENDER FAIL: the olmocr page shows", w); process.exit(1); }
   }
+} else if (app === "paddleocr") {
+  // PaddleOCR-VL's page: its six elements, the crop tool, a formula and a spotted reading; no tiles, figures or custom instruction
+  state.info = { model: "paddleocr-vl-1.6", arch: "paddleocr-vl", reads: true, max_pages: 24, prompts: [
+    { id: "ocr", prompt: "OCR:", title: "Text (the model's own)" }, { id: "table", prompt: "Table Recognition:", title: "A table" },
+    { id: "formula", prompt: "Formula Recognition:", title: "A formula → LaTeX" }, { id: "chart", prompt: "Chart Recognition:", title: "A chart → its table" },
+    { id: "seal", prompt: "Seal Recognition:", title: "A seal or stamp" }, { id: "spotting", prompt: "Spotting:", title: "Text with its place" }] };
+  state.historyLoaded = true;
+  state.pages = [{ name: "a.png", url: "data:image/png;base64,AA==", width: 64, height: 64 }];
+  state.resultPages = state.pages;
+  state.crop = { page: 0, x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5, drawing: false };
+  state.result = { text: "<|det|>text [10, 10, 500, 60]<|/det|>hello\n<|det|>text [10, 80, 500, 120]<|/det|>world", prompt: "Spotting:", pages: 1, tokens: 40, prompt_tokens: 900, seconds: 1, tok_s: 200, read_tok_s: 2000 };
+  state.view = "boxes";
+  state.history = [state.result, { ...state.result, prompt: "Formula Recognition:", text: "x^2 + y^2 = z^2" }];
+  state.progress = { busy: true, reading: true, pages: 1, text: "", tokens: 0, seconds: 0 };
+  const html = JSON.stringify(App());
+  for (const w of ["A table", "A formula", "A chart", "A seal", "Text with its place", "split columns", "repetition guard", "max tokens", "crop", "Drag a box around the element", "On the page", "Elements read"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the paddleocr page lacks", w); process.exit(1); }
+  }
+  state.result = { ...state.result, prompt: "Formula Recognition:", text: "x^2 + y^2 = z^2" };
+  state.view = "doc";
+  if (!JSON.stringify(App()).includes("copy LaTeX")) { console.log("RENDER FAIL: a formula has no copy LaTeX"); process.exit(1); }
+  for (const w of ["tiles", "read inside pictures", "each page on its own", "Your own"]) {
+    if (html.includes(w)) { console.log("RENDER FAIL: the paddleocr page shows", w); process.exit(1); }
+  }
 } else if (app === "ideogram") {
   // a run whose magic prompt wrote a caption, and a history item without one: the caption, its two buttons, the toggle and its edit note
   state.progress = { busy: true, picture: 1, pictures: 1, at: 0, of: 12, seconds: 4.2 };
