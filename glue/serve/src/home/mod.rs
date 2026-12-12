@@ -39,6 +39,7 @@ mod maint;
 pub(crate) mod methods;
 mod precheck;
 mod restart;
+mod splash;
 mod pulls;
 mod spec;
 pub(crate) mod stats;
@@ -275,6 +276,8 @@ pub struct Home {
     next: Mutex<u64>,
     /// models loading now (from here), and since when
     loading: Mutex<BTreeMap<String, f64>>,
+    /// the last failed load per model (when, why), for the page's splash; cleared when a load starts
+    load_failed: Mutex<BTreeMap<String, (f64, String)>>,
     /// one load or swap at a time per kind
     kind_lock: BTreeMap<&'static str, Mutex<()>>,
     /// per kind: a request matched to a server of its model loaded and idle, and counted there (never across a load)
@@ -460,7 +463,7 @@ impl Home {
         let stats = stats::Stats::open(state_file.with_file_name("statistics.db"));
         let h = Arc::new(Home {
             o, token, state_file, jobs,
-            cards: Mutex::new(json!([])), runs: Mutex::new(Vec::new()), next: Mutex::new(1), loading: Mutex::new(BTreeMap::new()),
+            cards: Mutex::new(json!([])), runs: Mutex::new(Vec::new()), next: Mutex::new(1), loading: Mutex::new(BTreeMap::new()), load_failed: Mutex::new(BTreeMap::new()),
             kind_lock: ["llm", "image", "audio", "model3d", "video"].into_iter().map(|k| (k, Mutex::new(()))).collect(),
             hot_lock: ["llm", "image", "audio", "model3d", "video"].into_iter().map(|k| (k, Mutex::new(()))).collect(),
             seen: Mutex::new(seen), inflight: Mutex::new(BTreeMap::new()), answers: Mutex::new(BTreeMap::new()), server_times: Mutex::new(BTreeMap::new()), usage: Mutex::new(BTreeMap::new()), stages: Mutex::new(BTreeMap::new()),
@@ -724,6 +727,18 @@ impl Home {
                     let to = format!("/open/{id}/{query}");
                     return http::respond_bytes(s, 302, "text/plain; charset=utf-8", b"", &format!("Location: {to}\r\nCache-Control: no-cache\r\n"));
                 };
+                // the page itself while the model is not up: the splash at once (and the load started), not a blank
+                // tab for the whole load; it asks internal_api/ready below and reloads when the model answers
+                let page = req.method == "GET" && (sub.is_empty() || sub == "index.html") && !http::is_upgrade(&req.head);
+                if page && !self.servers(kind).iter().any(|x| x.model.as_deref() == Some(id) && !x.loading) {
+                    let _ = self.load_async(id);
+                    let body = splash::page(id, m["description"].as_str().unwrap_or(""));
+                    return http::respond_bytes(s, 200, "text/html; charset=utf-8", body.as_bytes(), "Cache-Control: no-store\r\n");
+                }
+                // the splash's question: up, loading, or why not (GET); start the load (POST)
+                if sub == "internal_api/ready" {
+                    return http::respond(s, 200, &self.ready(id, kind, req.method == "POST"));
+                }
                 // a saved voice enrolled for Voxtral: this door's job (enroll.rs), not the page's server
                 if sub == "internal_api/voices/enroll" {
                     return self.open_enroll(s, req);
@@ -776,6 +791,22 @@ impl Home {
         let host = req.host.as_deref().unwrap_or("localhost").rsplit_once(':').map_or_else(|| req.host.clone().unwrap_or_default(), |(h, _)| h.to_string());
         let host = if host.is_empty() { "localhost".to_string() } else { host };
         http::respond_bytes(s, 302, "text/plain; charset=utf-8", b"", &format!("Location: http://{host}:{port}/\r\nCache-Control: no-cache\r\n"));
+    }
+
+    /// `/open/<id>/internal_api/ready`, the splash's question: `up` (its server answers with it), `loading`, else the last
+    /// failed load's `error` or why it waits (`waiting`). `start`: a load started first (the splash's POST).
+    fn ready(self: &Arc<Self>, id: &str, kind: &str, start: bool) -> Value {
+        let mut waiting = None;
+        if start {
+            if let Err((_, e)) = self.load_async(id) {
+                waiting = Some(e);
+            }
+        }
+        let slot = self.servers(kind).into_iter().find(|x| x.model.as_deref() == Some(id));
+        let up = slot.as_ref().is_some_and(|x| !x.loading);
+        let loading = !up && (slot.is_some() || self.loading.lock().unwrap().contains_key(id));
+        let error = if up || loading { None } else { self.load_failed.lock().unwrap().get(id).map(|(_, e)| e.clone()) };
+        json!({"model": id, "up": up, "loading": loading, "error": error, "waiting": waiting})
     }
 
     /// An audio page's enrolments (`internal_api/voices/enroll` under /open/<id>/): GET - the models that speak enrolled voices

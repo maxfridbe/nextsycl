@@ -1203,12 +1203,14 @@ impl Home {
         if self.loading.lock().unwrap().insert(id.to_string(), now()).is_some() {
             return Ok(());
         }
+        self.load_failed.lock().unwrap().remove(id);
         let (me, id) = (self.clone(), id.to_string());
         std::thread::spawn(move || {
             if let Err((_, e)) = me.load(&id) {
                 let (rid, log) = me.new_run(format!("load {id}"));
                 let _ = std::fs::write(log, &e);
                 me.finish(rid, 1);
+                me.load_failed.lock().unwrap().insert(id.clone(), (now(), e));
             }
             me.loading.lock().unwrap().remove(&id);
         });

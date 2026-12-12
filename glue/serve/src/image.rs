@@ -176,12 +176,17 @@ fn err(m: impl Into<String>) -> Value {
 /// The pictures already in `dir` (an earlier session's), newest first, from the settings in their PNGs
 fn earlier(dir: &std::path::Path, model: &str) -> VecDeque<Value> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+        .filter(|e| e.path().extension().is_some_and(|x| x == "png" || x == "json"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files.truncate(200);
     files.into_iter().filter_map(|(t, p)| {
+        // a reading kept as text (keep_entry): its entry as it was, this model's only
+        if p.extension().is_some_and(|x| x == "json") {
+            let e: Value = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
+            return (e["model"] == model && e["kind"].is_string()).then_some(e);
+        }
         let text: std::collections::BTreeMap<String, String> = nextsycl_image::Picture::png_text(&p).ok()?.into_iter().collect();
         // a page shows its own model's pictures only (user 2026-12-11), not every image model's from the shared folder
         if !made_by(&text, model) {
@@ -600,12 +605,27 @@ impl ImageServer {
         };
         let tok_s = out.tokens as f64 / out.seconds.max(1e-9);
         let read_tok_s = out.prompt_tokens as f64 / out.prompt_seconds.max(1e-9);
+        let entry = json!({"kind": "ocr", "prompt": out.prompt, "pages": n_pages, "text": out.text, "tokens": out.tokens, "prompt_tokens": out.prompt_tokens,
+                           "seconds": seconds, "tok_s": tok_s, "wh": wh, "created": now()});
+        self.keep_entry(&entry);
         let mut h = self.history.lock().unwrap();
-        h.push_front(json!({"kind": "ocr", "prompt": out.prompt, "pages": n_pages, "text": out.text, "tokens": out.tokens, "prompt_tokens": out.prompt_tokens,
-                            "seconds": seconds, "tok_s": tok_s, "wh": wh, "created": now()}));
+        h.push_front(entry);
         h.truncate(50);
         Ok(json!({"created": now(), "model": self.model, "text": out.text, "prompt": out.prompt, "pages": n_pages, "tokens": out.tokens, "prompt_tokens": out.prompt_tokens,
                   "prompt_seconds": out.prompt_seconds, "read_tok_s": read_tok_s, "write_seconds": out.seconds, "tok_s": tok_s, "seconds": seconds, "wh": wh}))
+    }
+
+    /// A history entry with no picture (a reading) kept beside the pictures as `<unique>-<model>-<kind>.json`, so the page's
+    /// history outlives the engine (OCR pages lost theirs at every reload, 2026-12-12); `earlier` reads it back
+    fn keep_entry(&self, e: &Value) {
+        let Some(d) = &self.out_dir else { return };
+        let mut e = e.clone();
+        e["model"] = json!(self.model);
+        let kind = e["kind"].as_str().unwrap_or("entry").to_string();
+        let name = format!("{}-{}-{kind}.json", unique(), self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
+        if let Err(x) = std::fs::write(d.join(&name), serde_json::to_vec(&e).unwrap_or_default()) {
+            eprintln!("{}: the reading is not kept for the history: {x}", d.join(&name).display());
+        }
     }
 
     /// POST /internal_api/images/vectorize (and POST /internal_api/svg, the same): {image (base64 / data URL), max_length, max_tokens, beams,
@@ -1575,6 +1595,20 @@ mod tests {
         assert!(made_by(&t(Some("ideogram-4.6-dev-q6k")), "ideogram-4.6-dev-q6k"));
         assert!(!made_by(&t(Some("ideogram-4.6-dev-q6k")), "z-image-turbo"));
         assert!(!made_by(&t(None), "z-image-turbo"));
+    }
+
+    #[test]
+    fn readings_come_back_for_their_own_model() {
+        let d = std::env::temp_dir().join(format!("ns-earlier-{}", unique()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("1-a-ocr.json"), br#"{"kind":"ocr","model":"olmocr2","text":"hello","created":5}"#).unwrap();
+        std::fs::write(d.join("2-b-ocr.json"), br#"{"kind":"ocr","model":"paddleocr-vl","text":"other","created":6}"#).unwrap();
+        std::fs::write(d.join("3-c.json"), b"not json").unwrap();
+        let h = earlier(&d, "olmocr2");
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0]["text"], "hello");
+        assert_eq!(h[0]["kind"], "ocr");
     }
 
     #[test]
