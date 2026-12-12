@@ -57,6 +57,8 @@ export interface Info {
   speech?: Speech | null;
   /** whether it hands its sound out as it is made */
   streams?: boolean;
+  /** whether it makes a song from a recording (a cover, a repaint ...: `audio` in the request) */
+  sources?: boolean;
 }
 
 export interface Progress {
@@ -99,6 +101,8 @@ export interface Song {
   language?: string | null;
   instructions?: string | null;
   cloned?: boolean;
+  /** the score (ABC) a song was sung over (YuE2) */
+  score?: string | null;
 }
 
 export interface GenAnswer {

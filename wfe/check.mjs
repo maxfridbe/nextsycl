@@ -100,6 +100,59 @@ if (app === "audio") {
     if (!html.includes(w)) { console.log("RENDER FAIL: the minimaxmusic3 page lacks", w); process.exit(1); }
   }
   for (const w of ["saved voice", "Isolate", "Conversation", "[sigh]", "record"]) if (html.includes(w)) { console.log("RENDER FAIL: the minimaxmusic3 page shows", w); process.exit(1); }
+} else if (app === "acestep") {
+  // ACE-Step's page: each checkpoint shows its own controls (the turbo: the planner, no guidance, no lego; the base: guidance and lego, no planner); no voices
+  const names = ["bpm", "key", "time-signature", "language", "task", "track", "source-lyrics", "edit-n-min", "edit-n-max", "edit-n-avg", "cover-strength", "cover-noise", "repaint-start", "repaint-end", "repaint-mode", "repaint-strength", "planner", "shift", "dcw", "normalize"];
+  const options = names.map((name) => ({ name, value: "1", help: name }));
+  const turbo = { model: "acestep-1.5", arch: "acestep", lyrics: true, speech: null, sources: true, defaults: { seconds: 30, max_seconds: 600, steps: 8, cfg: 1, max_steps: 100, max_cfg: 20, rate: 48000 }, options };
+  const baseInfo = { ...turbo, model: "acestep-1.5-base", defaults: { ...turbo.defaults, steps: 50, cfg: 7 } };
+  state.historyLoaded = true;
+  state.busy = false;
+  state.progress = { busy: true, phase: "codes", at: 40, of: 750, seconds: 9 };
+  state.panels = { advanced: true };
+  const song = { url: "/v1/audio/files/x.wav", prompt: "indie pop", lyrics: "[Verse]\nla", seed: 7, steps: 8, cfg: 1, seconds: 30, took: 5, created: 0 };
+  state.result = song;
+  state.history = [song];
+  const cases = [
+    ["acestep-1.5", turbo, "text2music", ["caption", "lyrics", "[Chorus]", "[Pre-Chorus]", "tempo (bpm)", "time signature", "lyrics language", "off: faster, less structured", "length", "seed", "cover", "repaint", "edit", "planning: the song"], ["guidance", "Ogg or M4A", "track", "from (s)", "saved voice", "[sigh]"]],
+    ["acestep-1.5", turbo, "repaint", ["Ogg or M4A", "from (s)", "to (s)", "keep the rest", "strength"], ["guidance", "off: faster, less structured", "length", "new lyrics", "track"]],
+    ["acestep-1.5", turbo, "edit", ["Ogg or M4A", "new lyrics", "the words it sings now", "edit from", "draws averaged"], ["guidance", "off: faster, less structured", "length", "from (s)"]],
+    ["acestep-1.5-base", baseInfo, "lego", ["Ogg or M4A", "guidance", "track", "vocals", "drums", "tempo (bpm)"], ["off: faster, less structured", "length", "from (s)", "new lyrics", "text2music"]],
+  ];
+  for (const [model, info, task, present, absent] of cases) {
+    state.info = { ...info, model };
+    state.form = { ...state.form, task, source: "", sourceName: "", options: {} };
+    const html = JSON.stringify(App());
+    for (const w of ["Create", "Songs", "Advanced", ...present]) if (!html.includes(w)) { console.log("RENDER FAIL: the", model, task, "page lacks", w); process.exit(1); }
+    for (const w of ["Isolate", "Conversation", "saved voice", ...absent]) if (html.includes(w)) { console.log("RENDER FAIL: the", model, task, "page shows", w); process.exit(1); }
+  }
+} else if (app === "yue2") {
+  // YuE2's page: style, lyrics with the section tags, the most it may run; the score and a cover only when the engine can; no voices, language or tempo
+  const options = ["cot", "abc", "sing-lead", "instrumental", "score-tokens", "score-only"].map((name) => ({ name, value: "x", help: name }));
+  const info = { model: "yue2-3b-q8", arch: "yue2", lyrics: true, speech: null, sources: true, defaults: { seconds: 360, max_seconds: 600, steps: 32, cfg: 1, max_steps: 100, max_cfg: 20, rate: 48000 }, options };
+  state.historyLoaded = true;
+  state.busy = false;
+  state.progress = { busy: true, phase: "score", at: 300, of: 4096, seconds: 12 };
+  state.panels = { advanced: true };
+  const song = { url: "/v1/audio/files/x.wav", prompt: "Indie folk", lyrics: "[Verse]\nla", seed: 7, steps: 32, cfg: 1, seconds: 90, took: 40, created: 0, score: "X:1\nK:C\n" };
+  state.result = song;
+  state.history = [song];
+  state.info = info;
+  state.form = { ...state.form, source: "", sourceName: "" };
+  let html = JSON.stringify(App());
+  for (const w of ["style", "lyrics", "[Intro]", "[Interlude]", "[Chorus]", "10:00", "seed", "a recording to cover", "score", "steps (flow)", "guidance", "writing the score", "the score it was sung over", "sing this score again", "a score to sing over"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the yue2 page lacks", w); process.exit(1); }
+  }
+  for (const w of ["saved voice", "Isolate", "Conversation", "[sigh]", "tempo (bpm)", "lyrics language", "instrumental recording"]) if (html.includes(w)) { console.log("RENDER FAIL: the yue2 page shows", w); process.exit(1); }
+  // without SheetSage2 (no `sources`) there is no cover; with a recording the cover's own controls show and the score to sing over goes
+  state.info = { ...info, sources: false };
+  html = JSON.stringify(App());
+  for (const w of ["a recording to cover", "score only"]) if (html.includes(w)) { console.log("RENDER FAIL: the yue2 page without SheetSage2 shows", w); process.exit(1); }
+  state.info = info;
+  state.form = { ...state.form, source: "data:audio/wav;base64,AAAA", sourceName: "a.wav" };
+  html = JSON.stringify(App());
+  for (const w of ["score only", "instrumental", "instrumental recording", "Make the cover"]) if (!html.includes(w)) { console.log("RENDER FAIL: the yue2 cover page lacks", w); process.exit(1); }
+  if (html.includes("a score to sing over")) { console.log("RENDER FAIL: the yue2 cover page shows a score to sing over"); process.exit(1); }
 } else if (app === "cosyvoice3vc" || app === "seedvcsing") {
   // a converter's own page: its Convert panel with its settings, its own history, and none of the generic audio page's panels
   const sing = app === "seedvcsing";

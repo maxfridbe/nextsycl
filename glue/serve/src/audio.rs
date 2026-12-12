@@ -184,6 +184,8 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (true, "seedvc") => "seedvcsing",
         (false, "qwen3-tts") => "qwen3tts",
         (false, "minimax-music3") => "minimaxmusic3",
+        (false, "acestep") => "acestep",
+        (false, "yue2") => "yue2",
         _ => "audio",
     }
 }
@@ -394,6 +396,7 @@ impl AudioServer {
             "report": e.report(),
             "saves": self.out_dir.is_some(),
             "streams": e.streams(),
+            "sources": e.sources(),
             "converter": e.converter().map(|c| json!({"max_source_seconds": c.max_source_seconds, "max_target_seconds": c.max_target_seconds, "rate": c.rate})),
             "isolator": e.isolator().map(|i| json!({"lookahead_ms": i.lookahead_ms, "default_lookahead_ms": i.default_lookahead_ms,
                                                    "chunk_seconds": i.chunk_seconds, "overlap_seconds": i.overlap_seconds})),
@@ -1545,7 +1548,8 @@ mod tests {
         assert_eq!(super::page_app("minimax-music3", false), "minimaxmusic3");
         // an arch without a page of its own yet keeps the generic one
         assert_eq!(super::page_app("cosyvoice3", false), "audio");
-        assert_eq!(super::page_app("acestep", false), "audio");
+        assert_eq!(super::page_app("acestep", false), "acestep");
+        assert_eq!(super::page_app("yue2", false), "yue2");
         assert_eq!(super::page_app("some-new-engine", false), "audio");
         // the archs the table names are the ones the cards carry (a card's arch is what the engine reports)
         let arch = |card: &str| -> String {
@@ -1553,7 +1557,8 @@ mod tests {
             t.lines().find_map(|l| l.strip_prefix("arch: ")).unwrap().trim().to_string()
         };
         for (card, page) in [("qwen3-tts-custom", "qwen3tts"), ("qwen3-tts-design", "qwen3tts"), ("qwen3-tts-base", "qwen3tts"),
-                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("acestep-1.5", "audio")] {
+                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("acestep-1.5", "acestep"),
+                             ("acestep-1.5-base", "acestep"), ("yue2-3b-q8", "yue2")] {
             assert_eq!(super::page_app(&arch(card), false), page, "{card}");
         }
     }
