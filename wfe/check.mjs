@@ -282,8 +282,12 @@ if (app === "audio") {
     width: 1, height: 1, seed: 7, steps: 50, seconds: 71.3, wh: 9.2, took: 75 } });
   state.progress = { busy: true, at: 12, of: 50, seconds: 8.4 };
   state.selected = "3-x";
+  state.history = [{ id: "1-2-3-aaaa-m", caption: "A wolf howling", seed: 777, steps: 50, seconds: 168, created: 1797032381, width: 640, height: 640, layers: [{ index: 0, url: "/v1/images/files/1-2-3-aaaa-m-layer0.png" }, { index: 1, url: "/v1/images/files/1-2-3-aaaa-m-layer1.png" }] }];
+  state.viewer = { run: state.history[0], layers: [layer(1, [0, 128, 0, 255]), layer(2, [255, 0, 0, 128])], at: 1, error: null };
   const html = JSON.stringify(App());
-  for (const w of ["Working", "decompose again", "Download all (zip)", "A red barn", "written by the model", "denoising: step 12/50"]) {
+  for (const w of ["Working", "decompose again", "Download all (zip)", "A red barn", "written by the model", "denoising: step 12/50",
+                   "History", "1 run of this model", "A wolf howling", "seed 777 · 50 steps", "internal_api/files/1-2-3-aaaa-m-layer0.png",
+                   "Open in editor", "composite of the visible layers", "layer 2 (2/2)", "previous layer", "next layer", "show layer 1 in the composite"]) {
     if (!html.includes(w)) { console.log("RENDER FAIL: the layers page lacks", w); process.exit(1); }
   }
 } else {

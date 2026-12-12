@@ -3,6 +3,7 @@
  *  first, each an RGBA PNG) are normalised here, so a change of the route is an edit of this file only. */
 import { routes } from "./gen/routes.js";
 import type { ImageLayersReq, Layers } from "./gen/routes.js";
+import type { HistoryEntry } from "./history.js";
 import type { Gpu, Info, Progress } from "./types.js";
 
 const r = routes();
@@ -30,6 +31,7 @@ export type RawLayers = Layers;
 export const api = {
   info: (): Promise<Info> => r.info() as unknown as Promise<Info>,
   progress: (): Promise<Progress> => r.progress(),
+  history: (): Promise<{ data?: HistoryEntry[] }> => r.history() as Promise<{ data?: HistoryEntry[] }>,
   gpu: (): Promise<Gpu> => r.gpu() as unknown as Promise<Gpu>,
 
   /** A picture taken apart. The links come back as files of this server (response_format url), so the PNGs are not

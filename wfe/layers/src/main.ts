@@ -7,7 +7,7 @@ import { eventListenersModule } from "../../vendor/snabbdom/modules/eventlistene
 import { propsModule } from "../../vendor/snabbdom/modules/props.js";
 import { styleModule } from "../../vendor/snabbdom/modules/style.js";
 import type { VNode } from "../../vendor/snabbdom/vnode.js";
-import { setPicture } from "./actions.js";
+import { closeViewer, loadHistory, setPicture, viewerStep } from "./actions.js";
 import { api } from "./api.js";
 import { App } from "./components/App.js";
 import { onRender, render, restorePreferences, state } from "./state.js";
@@ -28,6 +28,8 @@ function paint(): void {
 
 onRender(paint);
 
+let historyAsked = false;
+
 async function pollInfo(): Promise<void> {
   try {
     state.info = await api.info();
@@ -35,6 +37,10 @@ async function pollInfo(): Promise<void> {
     state.error = `the server does not answer (${String(e)})`;
   }
   render();
+  if (state.info && !historyAsked) {
+    historyAsked = true;
+    void loadHistory();
+  }
   setTimeout(() => void pollInfo(), state.info && !state.info.loading ? 30000 : 1500);
 }
 
@@ -63,6 +69,16 @@ async function pollGpu(): Promise<void> {
 document.addEventListener("paste", (e) => {
   const files = Array.from(e.clipboardData?.files ?? ([] as File[]));
   if (files.length) void setPicture(files);
+});
+
+/** The viewer's keys: arrows step through the layers, Esc closes */
+document.addEventListener("keydown", (e) => {
+  if (!state.viewer) return;
+  if (e.key === "ArrowRight") viewerStep(1);
+  else if (e.key === "ArrowLeft") viewerStep(-1);
+  else if (e.key === "Escape") closeViewer();
+  else return;
+  e.preventDefault();
 });
 
 restorePreferences();

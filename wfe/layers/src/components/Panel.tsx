@@ -17,7 +17,7 @@ export interface PanelProps {
   children?: Child | Child[];
 }
 
-type Child = VNode | string;
+type Child = VNode | string | null;
 
 const kids = (c: Child | Child[] | undefined): Child[] =>
   c === undefined ? [] : Array.isArray(c) ? c : [c];

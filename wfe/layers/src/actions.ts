@@ -7,6 +7,8 @@ import { zipStore } from "./layerkit/zip.js";
 import { level, render, saveForm, state } from "./state.js";
 import type { Layer, Level, Picture, Result } from "./types.js";
 import { clamp, slug, stem } from "./util.js";
+import { errorText, groupRuns, splitAnswer } from "./history.js";
+import type { HistoryRun } from "./history.js";
 
 /** A picture given (PNG, JPEG, WebP; a file chosen, dropped or pasted): the root of a new trail */
 export async function setPicture(files: FileList | File[]): Promise<void> {
@@ -22,7 +24,7 @@ export async function setPicture(files: FileList | File[]): Promise<void> {
     state.selected = null;
     state.error = null;
   } catch (e) {
-    state.error = String(e instanceof Error ? e.message : e);
+    state.error = errorText(e);
   }
   render();
 }
@@ -90,11 +92,9 @@ export async function run(): Promise<void> {
     });
     // data[0] is the model's read-back of the picture when the answer has one more than the layers asked for; the rest are
     // the layers, the bottom one first
-    const asked = a.layers ?? f.layers;
-    const hasReadback = a.data.length === asked + 1;
-    const rest = hasReadback ? a.data.slice(1) : a.data;
-    const layers = await Promise.all(rest.map((l, i) => layerOf(l, `layer ${i + 1}`, i + 1)));
-    const readback = hasReadback && a.data[0] ? await layerOf(a.data[0], "read-back", 0) : null;
+    const sp = splitAnswer(a, f.layers);
+    const layers = await Promise.all(sp.layers.map((l, i) => stage(`layer ${i + 1}`, () => layerOf(l, `layer ${i + 1}`, i + 1))));
+    const readback = sp.readback ? await stage("the read-back", () => layerOf(sp.readback as RawLayer, "read-back", 0)) : null;
     const first = layers[0];
     const res: Result = {
       layers, readback, caption: a.caption ?? "", captioned: !!a.captioned, width: a.width ?? first?.width ?? 0, height: a.height ?? first?.height ?? 0,
@@ -103,9 +103,101 @@ export async function run(): Promise<void> {
     lv.result = res;
     state.selected = null;
   } catch (e) {
-    state.error = String(e instanceof Error ? e.message : e);
+    state.error = errorText(e);
   }
   state.busy = false;
+  render();
+  void loadHistory(); // the run is on the server whatever the page made of its answer
+}
+
+/** A step of taking the answer in, named in its error: the server finished, so which step failed here is what the user needs */
+async function stage<T>(what: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    throw new Error(`the server answered, but this page could not take in ${what}: ${errorText(e)}`);
+  }
+}
+
+/** The server's history of this model's decompositions, grouped by run */
+export async function loadHistory(): Promise<void> {
+  try {
+    const h = await api.history();
+    state.history = groupRuns(h.data, state.info?.model);
+    state.historyError = null;
+  } catch (e) {
+    state.historyError = errorText(e);
+  }
+  render();
+}
+
+/** A past run opened in the viewer: its layers fetched from the server and decoded here */
+export async function openRun(run: HistoryRun): Promise<void> {
+  state.viewer = { run, layers: null, at: 0, error: null };
+  render();
+  try {
+    const layers = await Promise.all(run.layers.map((l, i) => layerOf({ index: l.index, url: l.url } as RawLayer, `layer ${i + 1}`, i + 1)));
+    if (state.viewer?.run !== run) return;
+    state.viewer.layers = layers;
+  } catch (e) {
+    if (state.viewer?.run === run) state.viewer.error = errorText(e);
+  }
+  render();
+}
+
+export function closeViewer(): void {
+  state.viewer = null;
+  render();
+}
+
+export function viewerStep(d: number): void {
+  const v = state.viewer;
+  if (!v?.layers?.length) return;
+  v.at = (v.at + d + v.layers.length) % v.layers.length;
+  render();
+}
+
+export function viewerToggle(i: number): void {
+  const l = state.viewer?.layers?.[i];
+  if (l) l.visible = !l.visible;
+  render();
+}
+
+const viewerBase = (r: HistoryRun): string => slug(r.id.split("-").slice(-4).join("-"));
+
+export function downloadViewerLayer(i: number): void {
+  const v = state.viewer;
+  const l = v?.layers?.[i];
+  if (v && l) saveBlob(l.blob, `${viewerBase(v.run)}-layer-${num(l.index)}.png`);
+}
+
+export async function downloadViewerAll(): Promise<void> {
+  const v = state.viewer;
+  if (!v?.layers) return;
+  const enc = new TextEncoder();
+  const files = await Promise.all(v.layers.map(async (l) => ({ name: `${viewerBase(v.run)}-layer-${num(l.index)}.png`, data: new Uint8Array(await l.blob.arrayBuffer()) })));
+  files.push({ name: "caption.txt", data: enc.encode(`${v.run.caption}\n`) });
+  saveBlob(new Blob([zipStore(files)], { type: "application/zip" }), `${viewerBase(v.run)}-layers.zip`);
+}
+
+/** The run in the viewer loaded into the editor as if just run: a new level whose input is the composite of its layers */
+export async function openInEditor(): Promise<void> {
+  const v = state.viewer;
+  if (!v?.layers || state.busy) return;
+  try {
+    const first = v.layers[0];
+    const w = first?.width || v.run.width, h = first?.height || v.run.height;
+    const png = await rasterToPng(composite(v.layers, w, h, state.order));
+    const p = await pictureOf(png, `${slug(v.run.caption.slice(0, 30))}.png`);
+    const layers = v.layers.map((l) => ({ ...l, visible: true }));
+    const res: Result = { layers, readback: null, caption: v.run.caption, captioned: true, width: w, height: h, seed: v.run.seed, steps: v.run.steps, seconds: v.run.seconds, wh: null, took: 0 };
+    state.trail.reset({ title: "from history", input: p, result: res });
+    state.selected = null;
+    state.error = null;
+    state.viewer = null;
+  } catch (e) {
+    state.error = errorText(e);
+  }
   render();
 }
 
@@ -151,7 +243,7 @@ export async function decomposeAgain(l: Layer): Promise<void> {
     state.selected = null;
     state.form.prompt = ""; // a caption is about the picture it was written for
   } catch (e) {
-    state.error = String(e instanceof Error ? e.message : e);
+    state.error = errorText(e);
     render();
     return;
   }

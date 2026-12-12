@@ -3,6 +3,7 @@
 import { jsx } from "../jsx.js";
 import { level, state } from "../state.js";
 import { fmtT } from "../util.js";
+import { History, Viewer } from "./History.js";
 import { Panel } from "./Panel.js";
 import { Progress } from "./Progress.js";
 import { Results } from "./Results.js";
@@ -68,6 +69,8 @@ export function App() {
       {lv?.result
         ? <Panel id="layers" icon="&#xf24d;" title="Layers" hint={`${lv.result.layers.length} layers`}><Results /></Panel>
         : null}
+      <History />
+      <Viewer />
     </div>
   );
 }

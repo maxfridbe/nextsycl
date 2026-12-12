@@ -1,11 +1,26 @@
 /** The whole client state in one object (H3's scheme). Components read it; actions mutate it and call render(). */
 import { Trail } from "./layerkit/trail.js";
 import type { Order } from "./layerkit/composite.js";
-import type { Form, Gpu, Info, Level, Progress } from "./types.js";
+import type { HistoryRun } from "./history.js";
+import type { Form, Gpu, Info, Layer, Level, Progress } from "./types.js";
 
 export type Compare = "side" | "slider";
 
+/** A past run opened in the viewer: its layers are fetched and decoded when it opens */
+export interface Viewer {
+  run: HistoryRun;
+  layers: Layer[] | null;
+  /** the layer shown large (an index into layers) */
+  at: number;
+  error: string | null;
+  /** the viewer's own layer visibility is on its layers (visible) */
+}
+
 export interface AppState {
+  /** past decompositions of this model (the server's history, grouped by run) */
+  history: HistoryRun[];
+  historyError: string | null;
+  viewer: Viewer | null;
   info: Info | null;
   progress: Progress | null;
   gpu: Gpu | null;
@@ -27,6 +42,9 @@ export interface AppState {
 }
 
 export const state: AppState = {
+  history: [],
+  historyError: null,
+  viewer: null,
   info: null,
   progress: null,
   gpu: null,
