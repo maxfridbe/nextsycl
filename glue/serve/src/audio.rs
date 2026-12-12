@@ -176,11 +176,14 @@ fn err(m: impl Into<String>) -> Value {
 }
 
 /// The page's app (a directory of dist/wfe) for the loaded engine: one page a model (user 2026-12-11), each with that model's controls
-/// and nothing else - the two voice converters have their own; the rest share the generic audio page
+/// and nothing else - picked by the engine's arch (the two voice converters by arch and by converting); an arch without a page of its
+/// own yet keeps the generic audio page (wfe/audio)
 fn page_app(arch: &str, converts: bool) -> &'static str {
     match (converts, arch) {
         (true, "cosyvoice3") => "cosyvoice3vc",
         (true, "seedvc") => "seedvcsing",
+        (false, "qwen3-tts") => "qwen3tts",
+        (false, "minimax-music3") => "minimaxmusic3",
         _ => "audio",
     }
 }
@@ -200,15 +203,22 @@ fn entry(p: &std::path::Path, created: u64) -> Option<Value> {
     Some(e)
 }
 
-/// The songs already in `dir`, newest first
-fn earlier(dir: &std::path::Path) -> VecDeque<Value> {
+/// Whether a history entry (its ICMT settings) says `model` made it: a page shows its own model's sound only (user 2026-12-11),
+/// not every audio model's from the shared folder; older files without a model are nobody's
+fn made_by(e: &Value, model: &str) -> bool {
+    e.get("model").and_then(Value::as_str) == Some(model)
+}
+
+/// The songs already in `dir` made by `model`, newest first
+fn earlier(dir: &std::path::Path, model: &str) -> VecDeque<Value> {
     let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "wav"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files.truncate(200);
-    files.into_iter().filter_map(|(t, p)| entry(&p, t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))).collect()
+    files.into_iter().filter_map(|(t, p)| entry(&p, t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)))
+        .filter(|e| made_by(e, model)).collect()
 }
 
 /// A Range header's first span ("bytes=a-b", "bytes=a-", "bytes=-n") within `len` bytes
@@ -242,7 +252,7 @@ impl AudioServer {
             }
         }
         let tele = Telemetry::start(std::slice::from_ref(&gpu.pci));
-        let history = Mutex::new(out_dir.as_deref().map(earlier).unwrap_or_default());
+        let history = Mutex::new(out_dir.as_deref().map(|d| earlier(d, &model)).unwrap_or_default());
         Ok(AudioServer { model, card: CardDefaults::default(), out_dir, wfe, cors, gpu, tele, engine: RwLock::new(engine), slots: Default::default(), progress: Mutex::new(json!({"busy": false})),
                          idle: None, loaded_at: crate::idle::wall(), waiting: AtomicUsize::new(0), cancel: Default::default(), history,
                          vram_loaded: AtomicU64::new(own_vram_mb()), retire: AtomicBool::new(false), sessions: AtomicUsize::new(0) })
@@ -1528,10 +1538,52 @@ fn speakable_line(text: &str) -> String {
 mod tests {
     #[test]
     fn the_page_follows_the_model() {
+        // the converters by arch and by converting; a speech or song engine by its arch (user 2026-12-11: one page a model)
         assert_eq!(super::page_app("cosyvoice3", true), "cosyvoice3vc");
         assert_eq!(super::page_app("seedvc", true), "seedvcsing");
-        assert_eq!(super::page_app("qwen3tts", false), "audio");
+        assert_eq!(super::page_app("qwen3-tts", false), "qwen3tts");
+        assert_eq!(super::page_app("minimax-music3", false), "minimaxmusic3");
+        // an arch without a page of its own yet keeps the generic one
         assert_eq!(super::page_app("cosyvoice3", false), "audio");
+        assert_eq!(super::page_app("acestep", false), "audio");
+        assert_eq!(super::page_app("some-new-engine", false), "audio");
+        // the archs the table names are the ones the cards carry (a card's arch is what the engine reports)
+        let arch = |card: &str| -> String {
+            let t = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../model-cards/audio/{card}.yml"))).unwrap();
+            t.lines().find_map(|l| l.strip_prefix("arch: ")).unwrap().trim().to_string()
+        };
+        for (card, page) in [("qwen3-tts-custom", "qwen3tts"), ("qwen3-tts-design", "qwen3tts"), ("qwen3-tts-base", "qwen3tts"),
+                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("acestep-1.5", "audio")] {
+            assert_eq!(super::page_app(&arch(card), false), page, "{card}");
+        }
+    }
+
+    /// A page shows its own model's sound only (user 2026-12-11), not every audio model's from the shared folder: files that
+    /// say another model made them, and older ones that say none, are nobody's
+    #[test]
+    fn the_history_is_this_models_own() {
+        use nextsycl_audio::Audio;
+        let dir = std::env::temp_dir().join(format!("ns-audio-earlier-{}-{}", std::process::id(), super::now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sound = Audio { rate: 8000, channels: 1, samples: vec![0.0; 800] };
+        let put = |name: &str, meta: &str| std::fs::write(dir.join(name), sound.wav(&[("INAM", name), ("ICMT", meta)])).unwrap();
+        put("a.wav", r#"{"model":"qwen3-tts-custom","seed":1}"#);
+        put("b.wav", r#"{"model":"qwen3-tts-design","seed":2}"#);
+        put("c.wav", r#"{"seed":3}"#);
+        put("d.wav", "not json");
+        put("e.wav", r#"{"model":"qwen3-tts-custom","seed":5}"#);
+        let mine = |m: &str| -> Vec<String> {
+            let mut v: Vec<String> = super::earlier(&dir, m).iter().map(|e| e["prompt"].as_str().unwrap().to_string()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(mine("qwen3-tts-custom"), ["a.wav", "e.wav"]);
+        assert_eq!(mine("qwen3-tts-design"), ["b.wav"]);
+        assert!(mine("minimax-music3").is_empty(), "a model that made nothing here sees nothing");
+        assert!(super::made_by(&serde_json::json!({"model": "m"}), "m"));
+        assert!(!super::made_by(&serde_json::json!({"model": "m"}), "n"));
+        assert!(!super::made_by(&serde_json::json!({}), "m"), "older files without a model are nobody's");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

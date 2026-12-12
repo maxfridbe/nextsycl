@@ -56,7 +56,9 @@ globalThis.document = { getElementById: () => null, baseURI: "http://localhost/"
 // the app the page loads: /ui/<app>/src/main.js
 const app = entry.split("/")[2];
 const { App } = await import(join(root, `${app}/src/components/App.js`));
-const { state } = await import(join(root, `${app}/src/state.js`));
+const stateModule = await import(join(root, `${app}/src/state.js`));
+// a page built on the kit (wfe/kit, docs/wfe-audio-pages.md) keeps its state in a Page object
+const state = stateModule.state ?? stateModule.page;
 state.info = await (await fetch(base + "/api/info")).json();
 state.gpu = await (await fetch(base + "/api/gpu")).json();
 state.busy = true;
@@ -65,6 +67,39 @@ if (app === "audio") {
   const song = { url: "/v1/audio/files/x.wav", prompt: "Genre: folk", lyrics: "[verse]\nla la", seed: 7, steps: 30, cfg: 1.7, seconds: 30, took: 60, wh: 3.6, created: 0 };
   state.result = song;
   state.history = [song, { ...song, seed: 8 }];
+} else if (app === "qwen3tts") {
+  // Qwen3-TTS's page: each checkpoint shows its own controls only (what info.speech says it takes), no tag palette, no steps or guidance
+  const spec = (o) => ({ voices: [], languages: ["english", "german"], instructions: false, design: false, clone: false, clone_needs_text: false, clone_takes_text: false, requires: null, ...o });
+  const base = { arch: "qwen3-tts", streams: true, defaults: { seconds: 60, max_seconds: 600, steps: 0, cfg: 1, rate: 24000 }, options: [{ name: "temperature", value: "0.9", help: "t" }, { name: "greedy", value: "0|1", help: "g" }] };
+  const modes = {
+    "qwen3-tts-custom": { sp: spec({ voices: ["vivian", "ryan"], instructions: true, requires: "voice" }), present: ["Vivian", "Ryan", "how to say it", "language", "seed"], absent: ["the voice to clone", "what the recording says", "x-vector", "record from"] },
+    "qwen3-tts-design": { sp: spec({ instructions: true, design: true, requires: "instructions" }), present: ["the voice", "A calm elderly woman", "seed"], absent: ["Vivian", "the voice to clone", "how to say it", "record from"] },
+    "qwen3-tts-base": { sp: spec({ clone: true, clone_takes_text: true, requires: "reference" }), present: ["the voice to clone", "record", "what the recording says", "x-vector clone"], absent: ["Vivian", "how to say it", "A calm elderly woman"] },
+  };
+  state.historyLoaded = true;
+  state.progress = { busy: false };
+  state.busy = false;
+  for (const [model, m] of Object.entries(modes)) {
+    state.info = { ...base, model, speech: m.sp };
+    state.history = [{ url: "/v1/audio/files/x.wav", prompt: "hello", lyrics: "", seed: 7, seconds: 3, took: 1, created: 0, model }];
+    state.result = state.history[0];
+    const html = JSON.stringify(App());
+    for (const w of ["Speak", "at most (s)", "Advanced", ...m.present]) if (!html.includes(w)) { console.log("RENDER FAIL: the", model, "page lacks", w); process.exit(1); }
+    for (const w of ["steps", "guidance", "[sigh]", "lyrics", "Isolate", "Conversation", ...m.absent]) if (html.includes(w)) { console.log("RENDER FAIL: the", model, "page shows", w); process.exit(1); }
+  }
+} else if (app === "minimaxmusic3") {
+  // MiniMax Music 3's page: description, lyrics with the structure tags, length, seed, steps and guidance; no voices, language or recording
+  state.info = { model: "minimax-music3", arch: "minimax-music3", lyrics: true, speech: null, defaults: { seconds: 60, max_seconds: 360, steps: 30, cfg: 1.7, max_steps: 100, max_cfg: 20, rate: 44100 }, options: [] };
+  state.historyLoaded = true;
+  state.progress = { busy: true, phase: "flow", at: 12, of: 30, seconds: 40 };
+  const song = { url: "/v1/audio/files/x.wav", prompt: "Genre: folk", lyrics: "[verse]\nla la", seed: 7, steps: 30, cfg: 1.7, seconds: 30, took: 60, wh: 3.6, created: 0, model: "minimax-music3" };
+  state.result = song;
+  state.history = [song];
+  const html = JSON.stringify(App());
+  for (const w of ["description", "lyrics", "[chorus]", "[pre-chorus]", "[instrumental]", "steps", "guidance", "6:00", "seed", "rendering the sound"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the minimaxmusic3 page lacks", w); process.exit(1); }
+  }
+  for (const w of ["saved voice", "Isolate", "Conversation", "[sigh]", "record"]) if (html.includes(w)) { console.log("RENDER FAIL: the minimaxmusic3 page shows", w); process.exit(1); }
 } else if (app === "cosyvoice3vc" || app === "seedvcsing") {
   // a converter's own page: its Convert panel with its settings, its own history, and none of the generic audio page's panels
   const sing = app === "seedvcsing";

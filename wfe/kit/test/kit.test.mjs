@@ -1,0 +1,69 @@
+// The kit's pure logic, run on the compiled modules: ./build.sh --test (node --test; no DOM).
+import test from "node:test";
+import assert from "node:assert/strict";
+
+const root = new URL("../../build/kit/", import.meta.url);
+const { insertAtCursor } = await import(new URL("tags.js", root));
+const { encodeWav } = await import(new URL("wav.js", root));
+const { here } = await import(new URL("api.js", root));
+const { fmtT, mss, pretty, clamp } = await import(new URL("fmt.js", root));
+
+test("an inline tag lands at the caret with a space on each side", () => {
+  // a blank on the far side already: not doubled
+  const r = insertAtCursor("Hello there", 5, 5, "[sigh]");
+  assert.equal(r.text, "Hello [sigh] there");
+  assert.equal(r.text.slice(0, r.caret), "Hello [sigh]");
+  // mid-word: a space each side
+  assert.equal(insertAtCursor("abcd", 2, 2, "[x]").text, "ab [x] cd");
+});
+
+test("an inline tag at the end gets a trailing space, at the start none before it", () => {
+  assert.equal(insertAtCursor("Hello", 5, 5, "(laugh)").text, "Hello (laugh) ");
+  assert.equal(insertAtCursor("Hello", 0, 0, "(laugh)").text, "(laugh) Hello");
+  assert.equal(insertAtCursor("", 0, 0, "[sigh]").text, "[sigh] ");
+});
+
+test("a selection is replaced by the tag", () => {
+  const r = insertAtCursor("one two three", 4, 7, "[pause]");
+  assert.equal(r.text, "one [pause] three");
+});
+
+test("a structure tag goes on a line of its own", () => {
+  assert.equal(insertAtCursor("", 0, 0, "[verse]", true).text, "[verse]\n");
+  assert.equal(insertAtCursor("la la", 5, 5, "[chorus]", true).text, "la la\n[chorus]\n");
+  assert.equal(insertAtCursor("la la\n", 6, 6, "[bridge]", true).text, "la la\n[bridge]\n");
+  // in the middle of a line: the rest of the text follows on the next line
+  const r = insertAtCursor("ab\ncd", 3, 3, "[x]", true);
+  assert.equal(r.text, "ab\n[x]\ncd");
+  assert.equal(r.text.slice(r.caret), "cd");
+});
+
+test("a caret out of range is held inside the text", () => {
+  assert.equal(insertAtCursor("ab", 99, 99, "[t]").text, "ab [t] ");
+  assert.equal(insertAtCursor("ab", -3, -3, "[t]").text, "[t] ab");
+});
+
+test("a recording becomes a 16-bit mono WAV", () => {
+  const buf = encodeWav([new Float32Array([0, 1, -1, 0.5])], 16000);
+  const v = new DataView(buf);
+  assert.equal(buf.byteLength, 44 + 8);
+  assert.equal(String.fromCharCode(v.getUint8(0), v.getUint8(1), v.getUint8(2), v.getUint8(3)), "RIFF");
+  assert.equal(v.getUint32(24, true), 16000);
+  assert.equal(v.getInt16(46, true), 32767);
+  assert.equal(v.getInt16(48, true), -32768);
+});
+
+test("links the server gives are made relative to the page", () => {
+  assert.equal(here("/v1/audio/files/a.wav"), "internal_api/files/a.wav");
+  assert.equal(here("http://x:8000/v1/audio/files/a.wav"), "internal_api/files/a.wav");
+  assert.equal(here("/v1/audio/voices/ann.wav"), "internal_api/voices/ann.wav");
+  assert.equal(here("data:audio/wav;base64,AA=="), "data:audio/wav;base64,AA==");
+});
+
+test("small formatting", () => {
+  assert.equal(mss(75), "1:15");
+  assert.equal(fmtT(4.26), "4.3s");
+  assert.equal(fmtT(125), "2m 05s");
+  assert.equal(pretty("uncle_fu"), "Uncle Fu");
+  assert.equal(clamp(9, 1, 5), 5);
+});
