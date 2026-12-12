@@ -184,6 +184,10 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (true, "seedvc") => "seedvcsing",
         (false, "qwen3-tts") => "qwen3tts",
         (false, "minimax-music3") => "minimaxmusic3",
+        (false, "whisper") => "whisper",
+        (false, "voice-isolator") => "voiceisolator",
+        (false, "haru") => "haru",
+        (false, "sophon-realtime") => "sophonrealtime",
         _ => "audio",
     }
 }
@@ -1543,6 +1547,10 @@ mod tests {
         assert_eq!(super::page_app("seedvc", true), "seedvcsing");
         assert_eq!(super::page_app("qwen3-tts", false), "qwen3tts");
         assert_eq!(super::page_app("minimax-music3", false), "minimaxmusic3");
+        assert_eq!(super::page_app("whisper", false), "whisper");
+        assert_eq!(super::page_app("voice-isolator", false), "voiceisolator");
+        assert_eq!(super::page_app("haru", false), "haru");
+        assert_eq!(super::page_app("sophon-realtime", false), "sophonrealtime");
         // an arch without a page of its own yet keeps the generic one
         assert_eq!(super::page_app("cosyvoice3", false), "audio");
         assert_eq!(super::page_app("acestep", false), "audio");
@@ -1553,7 +1561,9 @@ mod tests {
             t.lines().find_map(|l| l.strip_prefix("arch: ")).unwrap().trim().to_string()
         };
         for (card, page) in [("qwen3-tts-custom", "qwen3tts"), ("qwen3-tts-design", "qwen3tts"), ("qwen3-tts-base", "qwen3tts"),
-                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("acestep-1.5", "audio")] {
+                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("acestep-1.5", "audio"),
+                             ("whisper-large-v3-turbo", "whisper"), ("voice-isolator", "voiceisolator"), ("voice-isolator-realtime", "voiceisolator"),
+                             ("haru-4b", "haru"), ("sophon-realtime-32b-flash", "sophonrealtime"), ("sophon-realtime-32b-flash-tags", "sophonrealtime")] {
             assert_eq!(super::page_app(&arch(card), false), page, "{card}");
         }
     }

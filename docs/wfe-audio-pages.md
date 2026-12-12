@@ -36,6 +36,8 @@ app whose sources import the kit. Its logic is tested by `kit/test/kit.test.mjs`
 | `Fields.tsx` | `NumberField` (range, clamped, nullable), `SliderField`, `SelectField`, `SeedField`, `ChipSelect`, `OptionFields` (the engine's own `info.options`), `GoRow` (Go + Cancel) |
 | `Voices.tsx` | `VoicePresets` (built-in voices), `SavedVoices` (the library, with delete and a preview), `RefAudio` (file or record-from-microphone, made into a WAV in the page) |
 | `History.tsx` | `History`, `SoundCard`: player, meta, download, "use again", optional "save voice...", the text toggle |
+| `Isolate.tsx` | `IsolateSettings` (what `info.isolator` says the checkpoint has: a streaming model's look-ahead chips, an offline model's chunk and crossfade, the answer's rate, the background file), `IsolateResult` (before / voice / background players with downloads) - lifted from `wfe/audio`'s Isolate panel; the page owns the values and `request.ts` |
+| `converse.ts`, `Converse.tsx`, `realtime.ts` | a live full-duplex conversation, lifted from `wfe/audio`'s converse: `Conversation` (a class a page makes: microphone to `internal_api/v1/realtime`, answers played, lockstep jitter buffer, barge-in, transcript lines, `say(text)`), `StartBar` + `Transcript` (the views), and the pure protocol in `realtime.ts` (`SessionCfg`, `sessionUpdate`, `textTurn`, `filledCard`, `performedTags`) which a page's `request.ts` fills from its form |
 | `options.ts`, `tags.ts`, `wav.ts`, `fmt.ts`, `store.ts` | the pure parts: `chosenOptions`, `insertAtCursor`, `encodeWav`/`MicRecorder`, formatting, localStorage with try/catch |
 
 ## Adding a page for an engine (checklist)
@@ -83,20 +85,23 @@ From the code and the cards (`speech:` capabilities; options = request-level `En
 | `dotstts` | dots-tts, dots-tts-mf, -mf-1step, -mf-2steps | speech: clone + transcript; options eos, speaker-scale; no tags |
 | `fireredtts3` | fireredtts3 | speech: clone + transcript; options stop, cross-fade-ms, split |
 | `gepard` | gepard | speech: 42 preset voices + clone; streams; options temperature, top-k, stop, repetition-penalty, cfg-frames, split, gap-ms, stream-first, stream-every |
-| `haru` | haru-4b | realtime speech-to-speech conversation (WebSocket, not /v1/audio/speech); options top-k, speak-first, dry; see docs for the Haru todo |
 | `libra-tts` | libra-tts | speech: voices (cloning off by decision); tags `<laugh> <chuckle> <giggle> <snicker>...` (card, unverified) |
 | `ming3` | ming3-tts, ming3-tts-int8 | speech: voices + design + clone + instructions; tags `[Breathing] [Cough] [Sigh] [Laughter]...`; options task, emotion, speed, pitch, volume, dialect, split, trim |
 | `omnivoice` | omnivoice | speech: clone + design + direction + transcript; tags `[laughter] [sigh] [confirmation-en] [question-en|ah|oh|ei|yi]...`; options t-shift, layer-penalty, denoise, postprocess |
 | `s2-pro` | s2-pro | speech: clone + direction + transcript; tags free-form `[whisper] [laughing] [pause] [excited tone]` and `<|speaker:N|>`; options temperature, top-p, top-k |
-| `sophon-realtime` | sophon-realtime-32b-flash, ...-flash-tags | speech: clone (+ realtime); the -tags card reads `[laughter] [breath] [sigh] [cough]...` |
 | `vibevoice` | vibevoice-1.5b | multi-speaker scripts `Speaker 1: ...` (up to 4), each a saved voice; clone without transcript |
 | `voxcpm2` | voxcpm2, voxcpm2-int8 | speech: design + clone; load-time options only |
 | `voxtral-tts` | voxtral-4b-tts | speech: preset voices + enrolled saved voices (experimental enrolment through the front door) |
 | `yue2` | yue2-3b-q8 | a song from lyrics: options cot, abc, sing-lead, instrumental, score-tokens, score-only (+ the score it returns) |
 | `zonos3` | zonos3-mini | speech: voices + clone + edit (`/internal_api/audio/edit`); tags `[pause 0.25|0.5|1|2] [start] [ipa ...] [steer ID=DOSE]...`; options speaker-mode, controls, speaking-rate, loudness, fmax, decoder, temperature, top-k, top-p, repetition-penalty, normalize, laci |
-| `whisper` | whisper-large-v3-turbo | recogniser (speech to text), not a generator |
-| `voice-isolator` | voice-isolator, ...-realtime | `audio.isolate` (a recording in, voice and background out), not a generator |
 | `cosyvoice3` / `seedvc` | cosyvoice3-vc, seed-vc-sing | converters: already have `cosyvoice3vc` / `seedvcsing` |
 
-Pages that are not generators (whisper, the isolator, haru's conversation) need their own panels (`wfe/audio`'s `Isolate` and
-`Converse` are the starting points to lift into kit components when their page is made).
+Done (2026-12-12), the engines that are not plain generators: `wfe/whisper` (speech to text: language, transcribe / translate,
+word times, prompt, spoken stretches, the engine's options; the transcript as text, timed lines and words, .txt / .srt / .vtt / .json;
+the server keeps no transcripts, so "this session" lives in the page), `wfe/voiceisolator` (`audio.isolate`: the checkpoint's own
+look-ahead or chunk and crossfade, rate, background, options; before / after players; its own history), `wfe/haru` (lockstep
+conversation: the required saved voice, the character card, language, temperature, seed, its options less the offline-only
+`stereo`) and `wfe/sophonrealtime` (turn-taking conversation: voice, language, instructions, longest pause, answer length,
+temperature, seed, options, a typed turn; the sound-tag legend only where `info.speech.events` lists tags, so the -tags card).
+Not offered by the Sophon page: `tools` (functions the page would have to run). The generic `wfe/audio` page keeps its own copies of
+Isolate / Converse (it still serves an arch without a page).

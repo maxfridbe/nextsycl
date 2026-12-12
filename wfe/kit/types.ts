@@ -57,6 +57,70 @@ export interface Info {
   speech?: Speech | null;
   /** whether it hands its sound out as it is made */
   streams?: boolean;
+  /** a speech recogniser (whisper): what it writes down (none: it does not transcribe) */
+  recogniser?: Recogniser | null;
+  /** a voice isolator: its look-ahead positions (a streaming model's) or its chunks (an offline one's) */
+  isolator?: Isolator | null;
+  /** a full-duplex speech model: a live conversation over /v1/realtime (none: it does not converse) */
+  realtime?: Realtime | null;
+}
+
+/** what a recogniser takes (info.recogniser) */
+export interface Recogniser {
+  languages: string[];
+  /** it times each word */
+  words: boolean;
+  /** it can write English whatever is spoken */
+  translate: boolean;
+}
+
+export interface Isolator {
+  lookahead_ms: number[];
+  default_lookahead_ms: number | null;
+  chunk_seconds: number | null;
+  overlap_seconds: number | null;
+}
+
+/** POST internal_api/audio/isolate's answer */
+export interface IsolateAnswer {
+  created: number;
+  data: { url: string; role: string; seconds?: number; rate?: number; format?: string }[];
+  nextsycl: { took: number; seconds: number; rate: number; lookahead_ms: number | null };
+}
+
+/** what a live conversation model says of itself (info.realtime) */
+export interface Realtime {
+  input_rate: number;
+  output_rate: number;
+  /** a lockstep model's frame (one in, one out every frame_ms); 0: it answers when the user has finished */
+  frame_ms: number;
+  voices: string[];
+  /** whether a saved voice can be spoken (cloned) */
+  clone: boolean;
+  languages: string[];
+  tools: boolean;
+}
+
+/** A stretch or a word of a transcript, timed */
+export interface Timed {
+  start: number;
+  end: number;
+  text: string;
+  probability?: number | null;
+}
+
+/** POST internal_api/v1/audio/transcriptions' answer */
+export interface Transcript {
+  model: string;
+  text: string;
+  language: string;
+  duration: number;
+  segments: Timed[];
+  words: Timed[];
+  created: number;
+  nextsycl: { took: number; wh?: number | null; seconds: number };
+  /** gap_s: the spoken stretches */
+  spoken?: { start: number; end: number }[] | null;
 }
 
 export interface Progress {
