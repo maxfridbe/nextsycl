@@ -228,6 +228,44 @@ if (app === "audio") {
     if (!html.includes(w)) { console.log("RENDER FAIL: the vibevoice page lacks", w); process.exit(1); }
   }
   for (const w of ["[sigh]", "how to say it", "what the recording says", "Isolate", "Conversation"]) if (html.includes(w)) { console.log("RENDER FAIL: the vibevoice page shows", w); process.exit(1); }
+} else if (app === "auk" || app === "dotstts" || app === "fireredtts3" || app === "voxcpm2") {
+  // the voice-cloning speech pages (docs/wfe-audio-pages.md): each card shows its own settings, never a tag palette or a built-in voice
+  const lang = ["english", "german"];
+  const sp = (o) => ({ voices: [], languages: [], instructions: false, design: false, clone: false, clone_needs_text: false, clone_takes_text: true, requires: null, ...o });
+  const dflt = (seconds, max_seconds, steps, cfg, rate) => ({ seconds, max_seconds, steps, cfg, max_steps: 100, max_cfg: 10, rate });
+  const opt = (name, value) => ({ name, value, help: name });
+  const none = ["describe a voice", "the model's pick", "[sigh]", "Vivian", "Isolate", "Conversation", "how to say it"];
+  const dots = (model, steps, cfg, present, absent) => ({ model, arch: "dotstts", speech: sp({ clone: true, languages: lang, requires: "reference" }), defaults: dflt(60, 80, steps, cfg, 48000),
+                                                          options: [opt("eos", "0.8"), opt("speaker-scale", "1.5")],
+                                                          present: ["the voice to clone", "what the recording says", "language", "at most (s)", "eos", "speaker-scale", ...present], absent });
+  const cases = {
+    auk: [{ model: "auk", arch: "auk", speech: sp({ design: true, clone: true }), defaults: dflt(0, 60, 32, 2, 24000), options: [opt("sway", "-1"), opt("speed", "1.0")],
+            present: ["clone a recording", "describe a voice", "the model's pick", "the voice to clone", "what the recording says", "length (s)", "32 steps", "guidance (cfg)", "sway", "speed", "seed"],
+            absent: ["language", "at most (s)", "[sigh]", "Vivian", "Isolate", "Conversation", "how to say it"] }],
+    voxcpm2: [{ model: "voxcpm2", arch: "voxcpm2", speech: sp({ design: true, clone: true }), defaults: dflt(60, 320, 10, 2, 48000), options: [opt("max-ratio", "6")],
+                present: ["describe a voice", "clone a recording", "the model's pick", "the voice", "at most (s)", "10 steps", "guidance (cfg)", "max-ratio", "seed"],
+                absent: ["what the recording says", "[sigh]", "Vivian", "Isolate", "Conversation"] }],
+    dotstts: [dots("dots-tts", 10, 1.2, ["10 flow steps", "guidance (cfg)", "for each patch"], [...none, "fused into its weights"]),
+              dots("dots-tts-mf", 4, 0, ["4 flow steps", "for each patch", "fused into its weights"], [...none, "guidance (cfg)"]),
+              dots("dots-tts-mf-1step", 1, 0, ["fixed 1 flow step"], [...none, "guidance (cfg)", "for each patch"]),
+              dots("dots-tts-mf-2steps", 2, 0, ["fixed 2 flow steps"], [...none, "guidance (cfg)", "for each patch"])],
+    fireredtts3: [{ model: "fireredtts3", arch: "fireredtts3", speech: sp({ clone: true, clone_needs_text: true, languages: [...lang, "sichuanese"], requires: "reference" }), defaults: dflt(60, 64, 10, 2, 24000),
+                    options: [opt("stop", "0.5"), opt("cross-fade-ms", "50"), opt("split", "0|1")],
+                    present: ["the voice to clone", "required: the model continues", "language", "at most (s)", "10 steps", "guidance (cfg)", "stop", "cross-fade-ms", "split", "seed"],
+                    absent: [...none] }],
+  };
+  state.historyLoaded = true;
+  state.progress = { busy: false };
+  state.busy = false;
+  state.panels.advanced = true;
+  for (const c of cases[app]) {
+    state.info = { model: c.model, arch: c.arch, speech: c.speech, defaults: c.defaults, options: c.options };
+    state.history = [{ url: "/v1/audio/files/x.wav", prompt: "hello", lyrics: "", seed: 7, seconds: 3, took: 1, created: 0, model: c.model }];
+    state.result = state.history[0];
+    const html = JSON.stringify(App());
+    for (const w of ["Speak", "Advanced", ...c.present]) if (!html.includes(w)) { console.log("RENDER FAIL: the", c.model, "page lacks", w); process.exit(1); }
+    for (const w of ["lyrics", ...c.absent]) if (html.includes(w)) { console.log("RENDER FAIL: the", c.model, "page shows", w); process.exit(1); }
+  }
 } else if (app === "cosyvoice3vc" || app === "seedvcsing") {
   // a converter's own page: its Convert panel with its settings, its own history, and none of the generic audio page's panels
   const sing = app === "seedvcsing";

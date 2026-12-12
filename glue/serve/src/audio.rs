@@ -192,6 +192,10 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (false, "gepard") => "gepard",
         (false, "voxtral-tts") => "voxtraltts",
         (false, "vibevoice") => "vibevoice",
+        (false, "auk") => "auk",
+        (false, "dotstts") => "dotstts",
+        (false, "fireredtts3") => "fireredtts3",
+        (false, "voxcpm2") => "voxcpm2",
         _ => "audio",
     }
 }
@@ -1571,7 +1575,10 @@ mod tests {
         for (card, page) in [("qwen3-tts-custom", "qwen3tts"), ("qwen3-tts-design", "qwen3tts"), ("qwen3-tts-base", "qwen3tts"),
                              ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("breeze-tts-2", "breezetts2"), ("breeze-tts-2-q4", "breezetts2"),
                              ("omnivoice", "omnivoice"), ("s2-pro", "s2pro"), ("acestep-1.5", "acestep"), ("acestep-1.5-base", "acestep"),
-                             ("yue2-3b-q8", "yue2"), ("gepard", "gepard"), ("voxtral-4b-tts", "voxtraltts"), ("vibevoice-1.5b", "vibevoice")] {
+                             ("yue2-3b-q8", "yue2"), ("gepard", "gepard"), ("voxtral-4b-tts", "voxtraltts"), ("vibevoice-1.5b", "vibevoice"),
+                             ("auk", "auk"), ("auk-int8", "auk"), ("dots-tts", "dotstts"), ("dots-tts-mf", "dotstts"),
+                             ("dots-tts-mf-1step", "dotstts"), ("dots-tts-mf-2steps", "dotstts"), ("fireredtts3", "fireredtts3"), ("voxcpm2", "voxcpm2"),
+                             ("voxcpm2-int8", "voxcpm2")] {
             assert_eq!(super::page_app(&arch(card), false), page, "{card}");
         }
     }
