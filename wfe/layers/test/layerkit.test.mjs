@@ -136,3 +136,36 @@ test("Trail: push, go back, push drops what was ahead, reset starts over", () =>
   assert.equal(new Trail().current, undefined);
   assert.equal(new Trail().back(), false);
 });
+
+const { writePsd, coverage } = await import(new URL("psd.js", kit));
+
+test("psd: coverage is the box of the pixels with alpha, all zero when none", () => {
+  assert.deepEqual(coverage(raster(3, 2, [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [9, 9, 9, 1], [0, 0, 0, 0])), [1, 1, 2, 2]);
+  assert.deepEqual(coverage(raster(1, 1, [5, 5, 5, 0])), [0, 0, 0, 0]);
+});
+
+test("psd: header, negative layer count (merged alpha), each layer in place, merged planes at the end", () => {
+  const W = 4, H = 3;
+  const bg = { width: W, height: H, data: new Uint8ClampedArray(W * H * 4).fill(255) };
+  const dot = { width: W, height: H, data: new Uint8ClampedArray(W * H * 4) };
+  dot.data.set([1, 2, 3, 200], (1 * W + 2) * 4);
+  const f = writePsd(W, H, [{ name: "bg", raster: bg, visible: true }, { name: "dot", raster: dot, visible: false }], bg);
+  const v = new DataView(f.buffer, f.byteOffset, f.byteLength);
+  assert.equal(String.fromCharCode(...f.slice(0, 4)), "8BPS");
+  assert.deepEqual([v.getUint16(4), v.getUint16(12), v.getUint32(14), v.getUint32(18), v.getUint16(22), v.getUint16(24)], [1, 4, H, W, 8, 3]);
+  const lm = 26 + 4 + 4; // after color mode data and image resources (both empty)
+  const info = lm + 4 + 4;
+  assert.equal(v.getUint32(lm), v.getUint32(lm + 4) + 8);
+  assert.equal(v.getUint32(lm + 4) % 2, 0);
+  assert.equal(v.getInt16(info), -2);
+  // second record: the dot's box (top, left, bottom, right) and hidden flag
+  let at = info + 2;
+  const skipRecord = () => { at += 16; const n = v.getUint16(at); at += 2 + n * 6 + 12; at += 4 + v.getUint32(at); };
+  skipRecord();
+  assert.deepEqual([v.getInt32(at), v.getInt32(at + 4), v.getInt32(at + 8), v.getInt32(at + 12)], [1, 2, 2, 3]);
+  assert.equal(f[at + 18 + 4 * 6 + 10], 2, "hidden");
+  // the merged picture: raw, planar R G B A, the file's last W*H*4 bytes
+  assert.equal(v.getUint16(f.length - W * H * 4 - 2), 0);
+  assert.ok(f.slice(f.length - W * H * 4).every((b) => b === 255));
+  assert.throws(() => writePsd(W, H, [{ name: "x", raster: { width: 2, height: 2, data: new Uint8ClampedArray(16) }, visible: true }], bg));
+});

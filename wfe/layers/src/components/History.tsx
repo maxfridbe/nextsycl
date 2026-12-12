@@ -1,7 +1,7 @@
 /** Past decompositions of this model (the server's history, grouped by run) and the viewer that opens one. The server keeps
  *  them, so a run survives a failed page and a reload. */
 import { jsx } from "../jsx.js";
-import { closeViewer, downloadViewerAll, downloadViewerLayer, loadHistory, openInEditor, openRun, viewerStep, viewerToggle } from "../actions.js";
+import { closeViewer, downloadViewerAll, downloadViewerPsd, downloadViewerLayer, loadHistory, openInEditor, openRun, viewerStep, viewerToggle } from "../actions.js";
 import { Checkerboard } from "../layerkit/Checkerboard.js";
 import { Compositor } from "../layerkit/Compositor.js";
 import { fileUrl } from "../api.js";
@@ -89,6 +89,7 @@ export function Viewer() {
           : null}
         <div class="row tight">
           <button type="button" attrs={{ disabled: !ls }} on={{ click: () => void downloadViewerAll() }}>Download all (zip)</button>
+          <button type="button" attrs={{ disabled: !ls, title: "every layer in place, as Photoshop layers (hidden ones hidden)" }} on={{ click: () => downloadViewerPsd() }}>Download PSD</button>
           <button type="button" class="tbtn" attrs={{ disabled: !ls || state.busy }} on={{ click: () => void openInEditor() }}>Open in editor</button>
         </div>
       </div>

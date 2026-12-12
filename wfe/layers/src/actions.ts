@@ -1,9 +1,10 @@
 /** What the buttons do. */
 import { api, b64Bytes, fileUrl } from "./api.js";
 import type { RawLayer } from "./api.js";
-import { composite, flip } from "./layerkit/composite.js";
+import { composite, fits, flip } from "./layerkit/composite.js";
 import { blobToDataUrl, decodeRaster, fetchBlob, rasterToPng, saveBlob } from "./layerkit/decode.js";
 import { zipStore } from "./layerkit/zip.js";
+import { writePsd } from "./layerkit/psd.js";
 import { level, render, saveForm, state } from "./state.js";
 import type { Layer, Level, Picture, Result } from "./types.js";
 import { clamp, slug, stem } from "./util.js";
@@ -180,6 +181,28 @@ export async function downloadViewerAll(): Promise<void> {
   saveBlob(new Blob([zipStore(files)], { type: "application/zip" }), `${viewerBase(v.run)}-layers.zip`);
 }
 
+/** Layers as one Photoshop document, each in its place (bottom first however the page lists them), hidden ones hidden */
+function psdOf(layers: readonly Layer[], width: number, height: number): Blob {
+  const usable = layers.filter((l) => fits(l.raster, width, height));
+  if (!usable.length) throw new Error("no layer of the picture's size to put in a PSD");
+  const bottomFirst = state.order === "bottom-first" ? usable : [...usable].reverse();
+  const merged = composite(usable, width, height, state.order);
+  const bytes = writePsd(width, height, bottomFirst.map((l) => ({ name: l.label, raster: l.raster, visible: l.visible })), merged);
+  return new Blob([bytes], { type: "image/vnd.adobe.photoshop" });
+}
+
+export function downloadViewerPsd(): void {
+  const v = state.viewer;
+  const first = v?.layers?.[0];
+  if (!v?.layers || !first) return;
+  try {
+    saveBlob(psdOf(v.layers, first.width || v.run.width, first.height || v.run.height), `${viewerBase(v.run)}-layers.psd`);
+  } catch (e) {
+    v.error = errorText(e);
+    render();
+  }
+}
+
 /** The run in the viewer loaded into the editor as if just run: a new level whose input is the composite of its layers */
 export async function openInEditor(): Promise<void> {
   const v = state.viewer;
@@ -267,6 +290,18 @@ export async function downloadComposite(): Promise<void> {
   if (!r) return;
   const out = composite(r.layers, r.width, r.height, state.order);
   saveBlob(await rasterToPng(out), `${baseName()}-composite.png`);
+}
+
+/** Every layer in one PSD, in place, built here */
+export function downloadPsd(): void {
+  const r = level()?.result;
+  if (!r) return;
+  try {
+    saveBlob(psdOf(r.layers, r.width, r.height), `${baseName()}-layers.psd`);
+  } catch (e) {
+    state.error = errorText(e);
+    render();
+  }
 }
 
 /** Every layer (and the caption) in one zip, built here */

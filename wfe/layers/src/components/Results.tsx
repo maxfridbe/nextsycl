@@ -1,7 +1,7 @@
 /** The result of the level shown: the breadcrumb of levels, the caption, the preview (the original beside the composite of
  *  the visible layers, or a slider between them), the layer list with its actions. */
 import { jsx } from "../jsx.js";
-import { decomposeAgain, downloadAll, downloadComposite, downloadLayer, flipOrder, goTo, select, showAll, toggle } from "../actions.js";
+import { decomposeAgain, downloadAll, downloadComposite, downloadLayer, downloadPsd, flipOrder, goTo, select, showAll, toggle } from "../actions.js";
 import { Checkerboard } from "../layerkit/Checkerboard.js";
 import { Compositor } from "../layerkit/Compositor.js";
 import type { CompositorLayer } from "../layerkit/Compositor.js";
@@ -106,6 +106,7 @@ export function Results() {
           <LayerStack layers={stack} order={state.order} selected={state.selected} onToggle={toggle} onSelect={select} actions={actions} />
           <div class="row tight">
             <button type="button" attrs={{ id: "zip" }} on={{ click: () => void downloadAll() }}>Download all (zip)</button>
+            <button type="button" attrs={{ id: "psd", title: "every layer in place, as Photoshop layers (hidden ones hidden)" }} on={{ click: () => downloadPsd() }}>Download PSD</button>
             <button type="button" class="tbtn" on={{ click: () => void downloadComposite() }}>composite PNG</button>
           </div>
         </div>
