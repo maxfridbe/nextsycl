@@ -1,0 +1,11 @@
+
+/* --- the kit's own rules (wfe/kit: appended to a page's style.css by build.sh when the page imports the kit) -------- */
+.tagtext .tagbar{margin:4px 0 0}
+.chip.tag{font-family:ui-monospace,monospace}
+.errbox{border:1px solid #7f1d1d;background:#1c1214;border-radius:8px;padding:8px 12px;margin:8px 0;color:#fca5a5}
+.errbox pre.err{background:transparent;padding:4px 0 0;margin:0}
+.slide{display:flex;align-items:center;gap:8px}
+.slide input[type=range]{width:180px}
+.tbtn.rec{background:#7f1d1d;border-color:#b91c1c}
+.modeline{color:#9ca3af;font-size:13px;margin:6px 0}
+.modeline b{color:#e6e6e6}
