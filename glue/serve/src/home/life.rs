@@ -1318,6 +1318,15 @@ impl Home {
         if m["enabled"] == false {
             return Err((409, format!("{id} is disabled (enable it on :8000 or nextsycl models enable {id})")));
         }
+        // what is not a request (a page's scripts, its polling, its files) to a server that already holds the model goes
+        // straight there: the scheduler's look at the box (every card sampled) cost ~80 ms a request, and a page's
+        // scripts and history thumbnails came one 80 ms after another (2026-12-11 the layers page took seconds to show)
+        if !request && job.is_none() {
+            if let Some(x) = self.servers(kind).into_iter().find(|x| x.model.as_deref() == Some(id) && !x.loading) {
+                self.request_on(id);
+                return Ok(Lease { target: Target::Tcp(format!("127.0.0.1:{}", x.port)), port: x.port, home: self, request: None });
+            }
+        }
         // (the caller's max_willing_to_wait_s replaces these and enforces itself: Host::give_up)
         let default = if super::backplane::has_limit() { Duration::MAX } else { Duration::from_secs(if job.is_some() { JOB_ROOM_WAIT_S } else { ROOM_WAIT_S }) };
         let mut info = self.model_info(&m);
