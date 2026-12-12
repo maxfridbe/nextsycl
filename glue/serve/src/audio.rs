@@ -184,6 +184,9 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (true, "seedvc") => "seedvcsing",
         (false, "qwen3-tts") => "qwen3tts",
         (false, "minimax-music3") => "minimaxmusic3",
+        (false, "ming3") => "ming3",
+        (false, "zonos3") => "zonos3",
+        (false, "libra-tts") => "libratts",
         _ => "audio",
     }
 }
@@ -394,6 +397,7 @@ impl AudioServer {
             "report": e.report(),
             "saves": self.out_dir.is_some(),
             "streams": e.streams(),
+            "edits": e.edits(),
             "converter": e.converter().map(|c| json!({"max_source_seconds": c.max_source_seconds, "max_target_seconds": c.max_target_seconds, "rate": c.rate})),
             "isolator": e.isolator().map(|i| json!({"lookahead_ms": i.lookahead_ms, "default_lookahead_ms": i.default_lookahead_ms,
                                                    "chunk_seconds": i.chunk_seconds, "overlap_seconds": i.overlap_seconds})),
@@ -1543,6 +1547,9 @@ mod tests {
         assert_eq!(super::page_app("seedvc", true), "seedvcsing");
         assert_eq!(super::page_app("qwen3-tts", false), "qwen3tts");
         assert_eq!(super::page_app("minimax-music3", false), "minimaxmusic3");
+        assert_eq!(super::page_app("ming3", false), "ming3");
+        assert_eq!(super::page_app("zonos3", false), "zonos3");
+        assert_eq!(super::page_app("libra-tts", false), "libratts");
         // an arch without a page of its own yet keeps the generic one
         assert_eq!(super::page_app("cosyvoice3", false), "audio");
         assert_eq!(super::page_app("acestep", false), "audio");
@@ -1553,7 +1560,8 @@ mod tests {
             t.lines().find_map(|l| l.strip_prefix("arch: ")).unwrap().trim().to_string()
         };
         for (card, page) in [("qwen3-tts-custom", "qwen3tts"), ("qwen3-tts-design", "qwen3tts"), ("qwen3-tts-base", "qwen3tts"),
-                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("acestep-1.5", "audio")] {
+                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"),
+                             ("ming3-tts", "ming3"), ("ming3-tts-int8", "ming3"), ("zonos3-mini", "zonos3"), ("libra-tts", "libratts"), ("acestep-1.5", "audio")] {
             assert_eq!(super::page_app(&arch(card), false), page, "{card}");
         }
     }

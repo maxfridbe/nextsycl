@@ -100,6 +100,38 @@ if (app === "audio") {
     if (!html.includes(w)) { console.log("RENDER FAIL: the minimaxmusic3 page lacks", w); process.exit(1); }
   }
   for (const w of ["saved voice", "Isolate", "Conversation", "[sigh]", "record"]) if (html.includes(w)) { console.log("RENDER FAIL: the minimaxmusic3 page shows", w); process.exit(1); }
+} else if (app === "ming3" || app === "zonos3" || app === "libratts") {
+  // Ming-3.0-tts, ZONOS3-Mini and Libra-TTS: each page shows its own model's controls and tags only
+  const spec = (o) => ({ voices: [], languages: ["en", "de"], instructions: false, design: false, clone: false, clone_needs_text: false, clone_takes_text: false, requires: null, ...o });
+  const opt = (name, value) => ({ name, value, help: name });
+  const models = {
+    ming3: { arch: "ming3", model: "ming3-tts", sp: spec({ voices: ["US_Emma", "UK_George"], instructions: true, design: true, clone: true, clone_needs_text: true, clone_takes_text: true }),
+             options: [opt("task", "tts|design|freeform|ip|basic|emotion|dialect"), opt("emotion", "a|b"), opt("speed", "a|b"), opt("pitch", "a|b"), opt("volume", "a|b"), opt("dialect", "cantonese|chuanyu dialect"), opt("split", "24"), opt("trim", "0|1")],
+             defaults: { seconds: 30, max_seconds: 100, steps: 10, cfg: 2, max_steps: 100, max_cfg: 20, rate: 44100 },
+             present: ["ask for", "built-in voice", "voice design", "voice cloning", "delivery instruction", "[Breathing]", "[Question-huh]", "US Emma", "steps", "guidance (cfg)", "language"],
+             absent: ["[pause", "<laugh>", "[steer", "what the recording says", "direction", "saved voice", "Isolate", "Conversation"] },
+    zonos3: { arch: "zonos3", model: "zonos3-mini", sp: spec({ voices: ["savannah", "rupert", "none"], clone: true }), edits: true,
+              options: [opt("speaker-mode", "reference|embedding"), opt("controls", "ID=DOSE,..."), opt("speaking-rate", "BYTES/S"), opt("loudness", "LUFS"), opt("fmax", "HZ"), opt("decoder", "keep2|full"), opt("temperature", "0.75"), opt("top-k", "80"), opt("top-p", "0.69"), opt("repetition-penalty", "2.4"), opt("normalize", "on|off"), opt("laci", "on|off"), opt("short-text", "auto|off"), opt("level", "on|off"), opt("silence", "0..30")],
+              defaults: { seconds: 60, max_seconds: 600, steps: 0, cfg: 1, max_cfg: 20, rate: 44100 },
+              present: ["[pause 0.25]", "[pause 2]", "[start]", "[ipa", "[steer] around the selection", "steer the whole take", "Savannah", "a recording", "speaker guidance (cfg)", "edit a recording", "temperature", "LACI", "short text"],
+              absent: ["[Sigh]", "<laugh>", "how to say it", "what the recording says", "steps", "Isolate", "Conversation"] },
+    libratts: { arch: "libra-tts", model: "libra-tts", sp: spec({ voices: ["nina", "omar"], instructions: true, clone_takes_text: true }),
+                options: [opt("greedy", "0|1"), opt("temperature", "0.5"), opt("top-k", "50"), opt("pace", "slow|fast"), opt("enrolled", "FILE.npy"), opt("in-context", "0|1"), opt("clone-scale", "1.0")],
+                defaults: { seconds: 600, max_seconds: 3600, steps: 0, cfg: 1, max_cfg: 20, rate: 24000 },
+                present: ["<laugh>", "<throat-clearing>", "unverified", "Nina", "style", "documentary", "language", "temperature", "top-k", "greedy"],
+                absent: ["[Sigh]", "[pause", "the voice to clone", "record", "saved voice", "enrolled", "in-context", "clone-scale", "steps", "guidance", "Isolate", "Conversation"] },
+  };
+  const m = models[app];
+  state.historyLoaded = true;
+  state.progress = { busy: false };
+  state.busy = false;
+  state.info = { model: m.model, arch: m.arch, streams: true, speech: m.sp, options: m.options, defaults: m.defaults, edits: m.edits };
+  state.history = [{ url: "/v1/audio/files/x.wav", prompt: "hello", lyrics: "", seed: 7, seconds: 3, took: 1, created: 0, model: m.model }];
+  state.result = state.history[0];
+  state.panels = { advanced: true, voicing: true };
+  const html = JSON.stringify(App());
+  for (const w of ["Speak", ...m.present]) if (!html.includes(w)) { console.log("RENDER FAIL: the", app, "page lacks", w); process.exit(1); }
+  for (const w of m.absent) if (html.includes(w)) { console.log("RENDER FAIL: the", app, "page shows", w); process.exit(1); }
 } else if (app === "cosyvoice3vc" || app === "seedvcsing") {
   // a converter's own page: its Convert panel with its settings, its own history, and none of the generic audio page's panels
   const sing = app === "seedvcsing";
