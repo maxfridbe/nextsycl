@@ -67,3 +67,19 @@ test("small formatting", () => {
   assert.equal(pretty("uncle_fu"), "Uncle Fu");
   assert.equal(clamp(9, 1, 5), 5);
 });
+
+// the live conversation's session (kit/realtime.ts)
+const { sessionUpdate, emptySession, textTurn, performedTags } = await import(new URL("realtime.js", root));
+
+test("a session sends only what was set", () => {
+  const s = sessionUpdate({ ...emptySession(), rate: 24000, language: "de" });
+  assert.deepEqual(s.nextsycl, { input_sample_rate: 24000, language: "de" });
+  assert.deepEqual(s.turn_detection, { type: "server_vad" });
+  for (const k of ["voice", "instructions", "temperature", "max_response_output_tokens"]) assert.equal(k in s, false, k);
+});
+
+test("a typed turn is an item and a request to answer; the tags a card performs are its events", () => {
+  assert.equal(textTurn(" hi ")[0].item.content[0].text, "hi");
+  assert.deepEqual(performedTags(["[sigh]", " "]), ["[sigh]"]);
+  assert.deepEqual(performedTags(undefined), []);
+});

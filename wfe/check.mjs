@@ -298,6 +298,64 @@ if (app === "audio") {
   const html = JSON.stringify(App());
   for (const w of ["Speak", ...m.present]) if (!html.includes(w)) { console.log("RENDER FAIL: the", app, "page lacks", w); process.exit(1); }
   for (const w of m.absent) if (html.includes(w)) { console.log("RENDER FAIL: the", app, "page shows", w); process.exit(1); }
+} else if (app === "whisper") {
+  // Whisper's page: a recording, language, task, word times, prompt, spoken stretches; its transcript timed; no voice, seed, steps, tags or sound history
+  state.info = { model: "whisper-large-v3-turbo", arch: "whisper", recogniser: { languages: ["en", "de"], words: true, translate: true }, speech: null,
+                 options: [{ name: "condition", value: "0|1", help: "c" }, { name: "no-speech", value: "0.6", help: "n" }, { name: "fallback", value: "0|1", help: "f" }] };
+  state.busy = false;
+  state.progress = { busy: false };
+  stateModule.session.push({ name: "a.wav", t: { model: "w", text: " Hello there.", language: "en", duration: 5, segments: [{ start: 0, end: 2, text: " Hello there." }],
+                                                 words: [{ start: 0, end: 1, text: "Hello", probability: 0.9 }], created: 0, nextsycl: { took: 1, seconds: 5 }, spoken: [{ start: 0, end: 2 }] } });
+  const html = JSON.stringify(App());
+  for (const w of ["Transcribe", "the recording", "language", "translate to English", "word times", "prompt", "spoken stretches", "Advanced", "copy", ".srt", "Timed lines", "Timed words", "Hello there."]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the whisper page lacks", w); process.exit(1); }
+  }
+  for (const w of ["seed", "voice", "steps", "guidance", "lyrics", "Isolate", "Conversation", "[sigh]", "Speech"]) if (html.includes(w)) { console.log("RENDER FAIL: the whisper page shows", w); process.exit(1); }
+} else if (app === "voiceisolator") {
+  // the isolator's page: a streaming checkpoint shows the look-ahead, an offline one the chunk and crossfade; never text, voice, seed or steps
+  state.historyLoaded = true;
+  state.progress = { busy: false };
+  state.busy = false;
+  state.history = [{ url: "/v1/audio/files/x.wav", prompt: "voice", role: "voice", lookahead_ms: 20, seed: 0, seconds: 5, took: 1, created: 0, model: "voice-isolator-realtime" }];
+  const common = { arch: "voice-isolator", speech: null, options: [{ name: "precision", value: "fp32|bf16x2|bf16", help: "p" }] };
+  const modes = {
+    "voice-isolator-realtime": { iso: { lookahead_ms: [0, 20, 40], default_lookahead_ms: 20, chunk_seconds: null, overlap_seconds: null }, present: ["look-ahead", "40 ms"], absent: ["chunk (s)", "crossfade (s)"] },
+    "voice-isolator": { iso: { lookahead_ms: [], default_lookahead_ms: null, chunk_seconds: 8, overlap_seconds: 2 }, present: ["chunk (s)", "crossfade (s)", "offline"], absent: ["look-ahead", "40 ms"] },
+  };
+  for (const [model, m] of Object.entries(modes)) {
+    state.info = { ...common, model, isolator: m.iso };
+    state.history = [{ ...state.history[0], model, lookahead_ms: m.iso.lookahead_ms.length ? 20 : null }];
+    const html = JSON.stringify(App());
+    for (const w of ["Isolate", "the recording", "answer rate", "background", "Advanced", "Isolated here", ...m.present]) if (!html.includes(w)) { console.log("RENDER FAIL: the", model, "page lacks", w); process.exit(1); }
+    for (const w of ["seed", "steps", "guidance", "lyrics", "Conversation", "[sigh]", ...m.absent]) if (html.includes(w)) { console.log("RENDER FAIL: the", model, "page shows", w); process.exit(1); }
+  }
+} else if (app === "haru") {
+  // Haru's page: the voice (required), the card, the language, temperature, seed and its options; no instructions, tools, pause or tags
+  state.info = { model: "haru-4b", arch: "haru", speech: null, realtime: { input_rate: 24000, output_rate: 24000, frame_ms: 133, voices: [], clone: true, languages: ["en", "ja"], tools: false },
+                 options: [{ name: "top-k", value: "25", help: "k" }, { name: "speak-first", value: "0|1", help: "s" }, { name: "dry", value: "1|0", help: "d" }, { name: "stereo", value: "0|1", help: "offline" }] };
+  state.busy = false;
+  state.voices = [{ name: "ann", kind: "clone", seconds: 9, created: 0 }];
+  const html = JSON.stringify(App());
+  for (const w of ["Conversation", "Start talking", "its voice", "ann", "character card", "persona", "back-channels", "language", "temperature", "seed", "Advanced", "transcript"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the haru page lacks", w); process.exit(1); }
+  }
+  for (const w of ["instructions", "longest pause", "[sigh]", "stereo", "Isolate", "Transcribe", "lyrics", "steps"]) if (html.includes(w)) { console.log("RENDER FAIL: the haru page shows", w); process.exit(1); }
+} else if (app === "sophonrealtime") {
+  // Sophon's page: voice, language, instructions, pause, answer length, temperature, seed, options, a typed turn; the tag legend only on the card that performs tags (from info)
+  const rt = { input_rate: 16000, output_rate: 24000, frame_ms: 0, voices: ["chelsie", "brand"], clone: true, languages: ["en", "zh"], tools: true };
+  state.busy = false;
+  state.voices = [];
+  const options = [{ name: "greedy", value: "0|1", help: "g" }, { name: "turn-checks", value: "0.2,0.35", help: "t" }];
+  for (const [model, events] of [["sophon-realtime-32b-flash", []], ["sophon-realtime-32b-flash-tags", ["[laughter]", "[sigh]"]]]) {
+    state.info = { model, arch: "sophon-realtime", realtime: rt, speech: { voices: [], languages: [], instructions: false, design: false, clone: true, clone_needs_text: false, events }, options };
+    const html = JSON.stringify(App());
+    for (const w of ["Conversation", "Start talking", "Chelsie", "Brand", "language", "instructions", "longest pause", "answer at most", "temperature", "seed", "Advanced", "transcript", "type a turn"]) {
+      if (!html.includes(w)) { console.log("RENDER FAIL: the", model, "page lacks", w); process.exit(1); }
+    }
+    const tags = events.length > 0;
+    if (html.includes("sound tags it performs") !== tags || html.includes("[laughter]") !== tags) { console.log("RENDER FAIL: the", model, "page's tag legend is", !tags ? "shown" : "missing"); process.exit(1); }
+    for (const w of ["character card", "back-channels", "Isolate", "Transcribe", "lyrics", "steps"]) if (html.includes(w)) { console.log("RENDER FAIL: the", model, "page shows", w); process.exit(1); }
+  }
 } else if (app === "cosyvoice3vc" || app === "seedvcsing") {
   // a converter's own page: its Convert panel with its settings, its own history, and none of the generic audio page's panels
   const sing = app === "seedvcsing";

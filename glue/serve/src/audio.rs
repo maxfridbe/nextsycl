@@ -199,6 +199,10 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (false, "ming3") => "ming3",
         (false, "zonos3") => "zonos3",
         (false, "libra-tts") => "libratts",
+        (false, "whisper") => "whisper",
+        (false, "voice-isolator") => "voiceisolator",
+        (false, "haru") => "haru",
+        (false, "sophon-realtime") => "sophonrealtime",
         _ => "audio",
     }
 }
@@ -1569,6 +1573,10 @@ mod tests {
         assert_eq!(super::page_app("ming3", false), "ming3");
         assert_eq!(super::page_app("zonos3", false), "zonos3");
         assert_eq!(super::page_app("libra-tts", false), "libratts");
+        assert_eq!(super::page_app("whisper", false), "whisper");
+        assert_eq!(super::page_app("voice-isolator", false), "voiceisolator");
+        assert_eq!(super::page_app("haru", false), "haru");
+        assert_eq!(super::page_app("sophon-realtime", false), "sophonrealtime");
         // an arch without a page of its own yet keeps the generic one
         assert_eq!(super::page_app("cosyvoice3", false), "audio");
         assert_eq!(super::page_app("acestep", false), "acestep");
@@ -1586,7 +1594,8 @@ mod tests {
                              ("auk", "auk"), ("auk-int8", "auk"), ("dots-tts", "dotstts"), ("dots-tts-mf", "dotstts"),
                              ("dots-tts-mf-1step", "dotstts"), ("dots-tts-mf-2steps", "dotstts"), ("fireredtts3", "fireredtts3"), ("voxcpm2", "voxcpm2"),
                              ("voxcpm2-int8", "voxcpm2"), ("ming3-tts", "ming3"), ("ming3-tts-int8", "ming3"), ("zonos3-mini", "zonos3"),
-                             ("libra-tts", "libratts")] {
+                             ("libra-tts", "libratts"), ("whisper-large-v3-turbo", "whisper"), ("voice-isolator", "voiceisolator"), ("voice-isolator-realtime", "voiceisolator"),
+                             ("haru-4b", "haru"), ("sophon-realtime-32b-flash", "sophonrealtime"), ("sophon-realtime-32b-flash-tags", "sophonrealtime")] {
             assert_eq!(super::page_app(&arch(card), false), page, "{card}");
         }
     }

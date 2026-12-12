@@ -9,3 +9,14 @@
 .tbtn.rec{background:#7f1d1d;border-color:#b91c1c}
 .modeline{color:#9ca3af;font-size:13px;margin:6px 0}
 .modeline b{color:#e6e6e6}
+/* a transcript's timed lines and words (whisper), a voice isolator's answer, the legend of a model's sound tags */
+.tlines{display:flex;flex-direction:column;gap:2px;max-height:420px;overflow-y:auto;background:#11141a;border:1px solid #23272f;border-radius:8px;padding:6px 8px}
+.tline{display:flex;gap:10px;font-size:14px;line-height:1.45}
+.tline .at{flex:0 0 auto;min-width:92px;color:#94a3b8;font:12px ui-monospace,monospace;padding-top:2px}
+.twords{display:flex;flex-wrap:wrap;gap:2px 6px;font-size:14px}
+.twords .w{padding:0 2px;border-radius:3px}
+.twords .w.low{background:#3b2f0b;color:#fbbf24}
+.bigtext{white-space:pre-wrap;font:15px/1.55 system-ui,sans-serif;background:#11141a;border:1px solid #23272f;border-radius:8px;padding:10px 12px;margin:6px 0}
+.isoresult .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0}
+.legend{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0}
+.legend .tg{font-family:ui-monospace,monospace;font-size:13px;background:#181b22;border:1px solid #2a2f3a;border-radius:6px;padding:2px 8px}
