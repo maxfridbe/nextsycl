@@ -37,7 +37,9 @@ async function pollInfo(): Promise<void> {
     state.error = `the server does not answer (${String(e)})`;
   }
   render();
-  if (state.info && !historyAsked) {
+  // asked once the model is up (an engine still loading has not read its folder yet), and again when the page is shown
+  // after being away (the browser may keep the old page, with what it had then)
+  if (state.info && !state.info.loading && !historyAsked) {
     historyAsked = true;
     void loadHistory();
   }
@@ -64,6 +66,13 @@ async function pollGpu(): Promise<void> {
   render();
   setTimeout(() => void pollGpu(), 3000);
 }
+
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) void loadHistory();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && historyAsked) void loadHistory();
+});
 
 /** A picture pasted anywhere on the page is the one to decompose */
 document.addEventListener("paste", (e) => {

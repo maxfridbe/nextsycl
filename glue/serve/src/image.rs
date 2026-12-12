@@ -189,14 +189,46 @@ fn earlier(dir: &std::path::Path, model: &str) -> VecDeque<Value> {
         }
         let (w, h) = text.get("size")?.split_once('x')?;
         let num = |k: &str| text.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        Some(json!({"url": format!("/v1/images/files/{}", p.file_name()?.to_string_lossy()), "prompt": text.get("prompt")?,
+        let file = p.file_name()?.to_string_lossy().into_owned();
+        let (kind, layer) = kind_of_file(&file);
+        let mut v = json!({"url": format!("/v1/images/files/{file}"), "prompt": text.get("prompt")?,
                     "seed": num("seed"), "steps": num("steps"), "width": w.parse::<u32>().ok()?, "height": h.parse::<u32>().ok()?,
                     "loras": text.get("loras").map(|l| l.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>()).unwrap_or_default(),
                     "seconds": text.get("seconds").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
                     "pictures": num("pictures"),
                     "wh": text.get("wh").and_then(|v| v.parse::<f64>().ok()),
-                    "created": t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)}))
+                    "created": t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)});
+        // what the entry was when it was made (its page shows only its own kind: a layers page lost its whole history to
+        // every reload of the engine without it, 2026-12-11)
+        if let Some(k) = kind {
+            v["kind"] = json!(k);
+        }
+        if let Some(i) = layer {
+            v["layer"] = json!(i);
+        }
+        Some(v)
     }).collect()
+}
+
+/// A saved picture's history kind from its file name (as the writers below name them): `<stem>-layer<i>.png` a layer (and
+/// its place), `-cutout.png`, `-depth.png`, `-x<scale>.png` an upscale; anything else a picture made (no kind)
+fn kind_of_file(name: &str) -> (Option<&'static str>, Option<u32>) {
+    let Some(stem) = name.strip_suffix(".png") else { return (None, None) };
+    if let Some((_, i)) = stem.rsplit_once("-layer") {
+        if let Ok(i) = i.parse::<u32>() {
+            return (Some("layer"), Some(i));
+        }
+    }
+    if stem.ends_with("-cutout") {
+        return (Some("cutout"), None);
+    }
+    if stem.ends_with("-depth") {
+        return (Some("depth"), None);
+    }
+    if stem.rsplit_once("-x").is_some_and(|(_, x)| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())) {
+        return (Some("upscale"), None);
+    }
+    (None, None)
 }
 
 /// Whether a saved picture's text says `model` made it (older pictures without a model are nobody's)
@@ -1543,6 +1575,17 @@ mod tests {
         assert!(made_by(&t(Some("ideogram-4.6-dev-q6k")), "ideogram-4.6-dev-q6k"));
         assert!(!made_by(&t(Some("ideogram-4.6-dev-q6k")), "z-image-turbo"));
         assert!(!made_by(&t(None), "z-image-turbo"));
+    }
+
+    #[test]
+    fn saved_pictures_keep_their_kind() {
+        assert_eq!(kind_of_file("1797037297-2-2-21f171c1-qwen-image-layered-q8-layer3.png"), (Some("layer"), Some(3)));
+        assert_eq!(kind_of_file("17970-1-birefnet-cutout.png"), (Some("cutout"), None));
+        assert_eq!(kind_of_file("17970-1-birefnet-cutout-mask.png"), (None, None));
+        assert_eq!(kind_of_file("17970-1-depth-anything-depth.png"), (Some("depth"), None));
+        assert_eq!(kind_of_file("17970-1-seedvr2-x4.png"), (Some("upscale"), None));
+        assert_eq!(kind_of_file("17970-1-z-image-turbo-int8.png"), (None, None));
+        assert_eq!(kind_of_file("17970-1-qwen-image-x.png"), (None, None));
     }
 
     #[test]
