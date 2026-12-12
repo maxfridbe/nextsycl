@@ -189,6 +189,9 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (false, "s2-pro") => "s2pro",
         (false, "acestep") => "acestep",
         (false, "yue2") => "yue2",
+        (false, "gepard") => "gepard",
+        (false, "voxtral-tts") => "voxtraltts",
+        (false, "vibevoice") => "vibevoice",
         _ => "audio",
     }
 }
@@ -1552,6 +1555,9 @@ mod tests {
         assert_eq!(super::page_app("breeze-tts-2", false), "breezetts2");
         assert_eq!(super::page_app("omnivoice", false), "omnivoice");
         assert_eq!(super::page_app("s2-pro", false), "s2pro");
+        assert_eq!(super::page_app("gepard", false), "gepard");
+        assert_eq!(super::page_app("voxtral-tts", false), "voxtraltts");
+        assert_eq!(super::page_app("vibevoice", false), "vibevoice");
         // an arch without a page of its own yet keeps the generic one
         assert_eq!(super::page_app("cosyvoice3", false), "audio");
         assert_eq!(super::page_app("acestep", false), "acestep");
@@ -1563,8 +1569,9 @@ mod tests {
             t.lines().find_map(|l| l.strip_prefix("arch: ")).unwrap().trim().to_string()
         };
         for (card, page) in [("qwen3-tts-custom", "qwen3tts"), ("qwen3-tts-design", "qwen3tts"), ("qwen3-tts-base", "qwen3tts"),
-                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("breeze-tts-2", "breezetts2"), ("breeze-tts-2-q4", "breezetts2"), ("omnivoice", "omnivoice"), ("s2-pro", "s2pro"), ("acestep-1.5", "acestep"),
-                             ("acestep-1.5-base", "acestep"), ("yue2-3b-q8", "yue2")] {
+                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("breeze-tts-2", "breezetts2"), ("breeze-tts-2-q4", "breezetts2"),
+                             ("omnivoice", "omnivoice"), ("s2-pro", "s2pro"), ("acestep-1.5", "acestep"), ("acestep-1.5-base", "acestep"),
+                             ("yue2-3b-q8", "yue2"), ("gepard", "gepard"), ("voxtral-4b-tts", "voxtraltts"), ("vibevoice-1.5b", "vibevoice")] {
             assert_eq!(super::page_app(&arch(card), false), page, "{card}");
         }
     }

@@ -180,6 +180,54 @@ if (app === "audio") {
   html = JSON.stringify(App());
   for (const w of ["score only", "instrumental", "instrumental recording", "Make the cover"]) if (!html.includes(w)) { console.log("RENDER FAIL: the yue2 cover page lacks", w); process.exit(1); }
   if (html.includes("a score to sing over")) { console.log("RENDER FAIL: the yue2 cover page shows a score to sing over"); process.exit(1); }
+} else if (app === "gepard") {
+  // Gepard's page: presets by language, a clone, guidance and its sampling options; no tags, steps, how-to-say-it box or transcript
+  state.info = { model: "gepard", arch: "gepard", streams: true, speech: { voices: ["tara_bay_area_f", "matt_boston_m", "emily_posh_london_f", "sophie_amsterdam_f"], languages: ["English", "Spanish"], instructions: false, design: false, clone: true, clone_needs_text: false, clone_takes_text: false, requires: null },
+                 defaults: { seconds: 60, max_seconds: 600, steps: 0, cfg: 1, max_steps: 100, max_cfg: 20, rate: 22050 }, options: [{ name: "temperature", value: "0.3", help: "t" }, { name: "stream-first", value: "8", help: "s" }] };
+  state.historyLoaded = true;
+  state.panels.advanced = true;
+  state.progress = { busy: true, phase: "tokens", at: 100, of: 1290, seconds: 3 };
+  const clip = { url: "/v1/audio/files/x.wav", prompt: "hello", lyrics: "", seed: 7, seconds: 3, took: 1, created: 0, model: "gepard" };
+  state.result = clip;
+  state.history = [clip];
+  const html = JSON.stringify(App());
+  for (const w of ["Speak", "English (US)", "English (UK)", "Dutch", "Tara", "or clone a voice", "guidance", "temperature", "stream-first", "seed", "at most (s)", "speaking:"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the gepard page lacks", w); process.exit(1); }
+  }
+  for (const w of ["[sigh]", "steps", "how to say it", "what the recording says", "Isolate", "Conversation", "lyrics"]) if (html.includes(w)) { console.log("RENDER FAIL: the gepard page shows", w); process.exit(1); }
+} else if (app === "voxtraltts") {
+  // Voxtral's page: presets by language, saved voices with their enrolment, steps and guidance; no recording, tags, how-to-say-it box or options
+  state.info = { model: "voxtral-4b-tts", arch: "voxtral-tts", speech: { voices: ["neutral_female", "casual_male", "fr_female", "hi_male"], languages: ["english", "french", "hindi"], instructions: false, design: false, clone: false, clone_needs_text: false, enrolled: true, requires: null },
+                 defaults: { seconds: 60, max_seconds: 160, steps: 7, cfg: 1.2, max_steps: 100, max_cfg: 20, rate: 24000 }, options: [{ name: "steps", value: "7", help: "s" }, { name: "enrolled", value: "FILE.npy", help: "e" }] };
+  state.historyLoaded = true;
+  state.panels.advanced = true;
+  state.progress = { busy: true, phase: "tokens", at: 50, of: 750, seconds: 3 };
+  state.voices = [{ name: "ann", kind: "clone", seconds: 5, created: 0 }];
+  const clip = { url: "/v1/audio/files/x.wav", prompt: "bonjour", lyrics: "", seed: 7, seconds: 3, took: 1, created: 0, model: "voxtral-4b-tts", voice: "fr_female" };
+  state.result = clip;
+  state.history = [clip];
+  const html = JSON.stringify(App());
+  for (const w of ["Speak", "Neutral Female", "French", "Hindi", "a saved voice", "language", "steps (each frame)", "guidance", "seed", "speaking:"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the voxtraltts page lacks", w); process.exit(1); }
+  }
+  for (const w of ["[sigh]", "or clone a voice", "what the recording says", "how to say it", "FILE.npy", "Isolate", "Conversation", "lyrics", "record"]) if (html.includes(w)) { console.log("RENDER FAIL: the voxtraltts page shows", w); process.exit(1); }
+} else if (app === "vibevoice") {
+  // VibeVoice's page: the script with its Speaker buttons, a voice a speaker, steps and guidance; no presets, language box, how-to-say-it box or tags
+  state.info = { model: "vibevoice-1.5b", arch: "vibevoice", speech: { voices: [], languages: ["chinese", "english"], instructions: false, design: false, clone: true, clone_needs_text: false, clone_takes_text: false, requires: null, speakers: 4 },
+                 defaults: { seconds: 600, max_seconds: 5400, steps: 10, cfg: 1.3, max_steps: 100, max_cfg: 20, rate: 24000 }, options: [] };
+  state.historyLoaded = true;
+  state.panels.advanced = true;
+  state.progress = { busy: true, phase: "tokens", at: 75, of: 4500, seconds: 3 };
+  state.voices = [{ name: "ann", kind: "clone", seconds: 5, created: 0 }];
+  state.form.text = "Speaker 1: Hi.\nSpeaker 2: Hello.";
+  const clip = { url: "/v1/audio/files/x.wav", prompt: "Speaker 1: Hi.", lyrics: "", seed: 7, seconds: 3, took: 1, created: 0, model: "vibevoice-1.5b" };
+  state.result = clip;
+  state.history = [clip];
+  const html = JSON.stringify(App());
+  for (const w of ["script", "Speaker 1:", "Speaker 4:", "next speaker", "saved voice", "record", "2 speakers in the script", "steps (each frame)", "guidance", "seed", "speaking:"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the vibevoice page lacks", w); process.exit(1); }
+  }
+  for (const w of ["[sigh]", "how to say it", "what the recording says", "Isolate", "Conversation"]) if (html.includes(w)) { console.log("RENDER FAIL: the vibevoice page shows", w); process.exit(1); }
 } else if (app === "cosyvoice3vc" || app === "seedvcsing") {
   // a converter's own page: its Convert panel with its settings, its own history, and none of the generic audio page's panels
   const sing = app === "seedvcsing";
