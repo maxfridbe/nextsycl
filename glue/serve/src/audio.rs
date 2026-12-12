@@ -196,6 +196,9 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (false, "dotstts") => "dotstts",
         (false, "fireredtts3") => "fireredtts3",
         (false, "voxcpm2") => "voxcpm2",
+        (false, "ming3") => "ming3",
+        (false, "zonos3") => "zonos3",
+        (false, "libra-tts") => "libratts",
         _ => "audio",
     }
 }
@@ -407,6 +410,7 @@ impl AudioServer {
             "saves": self.out_dir.is_some(),
             "streams": e.streams(),
             "sources": e.sources(),
+            "edits": e.edits(),
             "converter": e.converter().map(|c| json!({"max_source_seconds": c.max_source_seconds, "max_target_seconds": c.max_target_seconds, "rate": c.rate})),
             "isolator": e.isolator().map(|i| json!({"lookahead_ms": i.lookahead_ms, "default_lookahead_ms": i.default_lookahead_ms,
                                                    "chunk_seconds": i.chunk_seconds, "overlap_seconds": i.overlap_seconds})),
@@ -1562,6 +1566,9 @@ mod tests {
         assert_eq!(super::page_app("gepard", false), "gepard");
         assert_eq!(super::page_app("voxtral-tts", false), "voxtraltts");
         assert_eq!(super::page_app("vibevoice", false), "vibevoice");
+        assert_eq!(super::page_app("ming3", false), "ming3");
+        assert_eq!(super::page_app("zonos3", false), "zonos3");
+        assert_eq!(super::page_app("libra-tts", false), "libratts");
         // an arch without a page of its own yet keeps the generic one
         assert_eq!(super::page_app("cosyvoice3", false), "audio");
         assert_eq!(super::page_app("acestep", false), "acestep");
@@ -1578,7 +1585,8 @@ mod tests {
                              ("yue2-3b-q8", "yue2"), ("gepard", "gepard"), ("voxtral-4b-tts", "voxtraltts"), ("vibevoice-1.5b", "vibevoice"),
                              ("auk", "auk"), ("auk-int8", "auk"), ("dots-tts", "dotstts"), ("dots-tts-mf", "dotstts"),
                              ("dots-tts-mf-1step", "dotstts"), ("dots-tts-mf-2steps", "dotstts"), ("fireredtts3", "fireredtts3"), ("voxcpm2", "voxcpm2"),
-                             ("voxcpm2-int8", "voxcpm2")] {
+                             ("voxcpm2-int8", "voxcpm2"), ("ming3-tts", "ming3"), ("ming3-tts-int8", "ming3"), ("zonos3-mini", "zonos3"),
+                             ("libra-tts", "libratts")] {
             assert_eq!(super::page_app(&arch(card), false), page, "{card}");
         }
     }
