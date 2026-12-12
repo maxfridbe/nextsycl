@@ -87,6 +87,33 @@ if (app === "audio") {
     for (const w of ["Speak", "at most (s)", "Advanced", ...m.present]) if (!html.includes(w)) { console.log("RENDER FAIL: the", model, "page lacks", w); process.exit(1); }
     for (const w of ["steps", "guidance", "[sigh]", "lyrics", "Isolate", "Conversation", ...m.absent]) if (html.includes(w)) { console.log("RENDER FAIL: the", model, "page shows", w); process.exit(1); }
   }
+} else if (app === "breezetts2" || app === "omnivoice" || app === "s2pro") {
+  // the three tag-reading speech models: each its own palette and controls (the engines' speech()/options(); docs/wfe-audio-pages.md)
+  const sp = { voices: [], languages: ["english", "chinese"], instructions: true, clone: true, clone_needs_text: true, clone_takes_text: true, direction: true, requires: null };
+  const own = {
+    breezetts2: { model: "breeze-tts-2", arch: "breeze-tts-2", sp: { ...sp, design: true }, defaults: { seconds: 60, max_seconds: 120, steps: 0, cfg: 4, max_steps: 100, max_cfg: 20, rate: 24000 },
+                  options: [{ name: "temperature", value: "0.9", help: "t" }, { name: "top-k", value: "50", help: "k" }],
+                  present: ["(laugh)", "(clears throat)", "[笑]", "design from a description", "guidance (cfg)", "temperature", "top-k"],
+                  absent: ["[laughter]", "[whisper]", "<|speaker", "steps", "language", "[sigh]"] },
+    omnivoice: { model: "omnivoice", arch: "omnivoice", sp: { ...sp, design: true }, defaults: { seconds: 15, max_seconds: 600, steps: 32, cfg: 2, max_steps: 100, max_cfg: 20, rate: 24000 },
+                 options: [{ name: "t-shift", value: "0.1", help: "t" }, { name: "denoise", value: "1|0", help: "d" }],
+                 present: ["[laughter]", "[sigh]", "[question-en]", "[dissatisfaction-hnn]", "design from attributes", "English accent", "Chinese dialect", "language", "steps", "guidance (cfg)", "t-shift", "denoise"],
+                 absent: ["(laugh)", "[whisper]", "<|speaker", "[笑]"] },
+    s2pro: { model: "s2-pro", arch: "s2-pro", sp: { ...sp, design: false }, defaults: { seconds: 60, max_seconds: 120, steps: 0, cfg: 1, max_steps: 100, max_cfg: 20, rate: 44100 },
+             options: [{ name: "temperature", value: "0.7", help: "t" }, { name: "top-p", value: "0.7", help: "p" }, { name: "top-k", value: "30", help: "k" }],
+             present: ["[whisper]", "[laughing]", "[pause]", "[excited tone]", "<|speaker:0|>", "short description", "own voice", "top-p", "direction"],
+             absent: ["(laugh)", "[laughter]", "[笑]", "design from", "guidance", "steps", "language"] },
+  }[app];
+  state.panels.advanced = true;
+  state.info = { arch: own.arch, model: own.model, speech: own.sp, defaults: own.defaults, options: own.options };
+  state.historyLoaded = true;
+  state.progress = { busy: false };
+  state.busy = false;
+  state.history = [{ url: "/v1/audio/files/x.wav", prompt: "hello", lyrics: "", seed: 7, seconds: 3, took: 1, created: 0, model: own.model }];
+  state.result = state.history[0];
+  const html = JSON.stringify(App());
+  for (const w of ["Speak", "at most (s)", "seed", "Advanced", ...own.present]) if (!html.includes(w)) { console.log("RENDER FAIL: the", app, "page lacks", w); process.exit(1); }
+  for (const w of ["lyrics", "Isolate", "Conversation", "x-vector", ...own.absent]) if (html.includes(w)) { console.log("RENDER FAIL: the", app, "page shows", w); process.exit(1); }
 } else if (app === "minimaxmusic3") {
   // MiniMax Music 3's page: description, lyrics with the structure tags, length, seed, steps and guidance; no voices, language or recording
   state.info = { model: "minimax-music3", arch: "minimax-music3", lyrics: true, speech: null, defaults: { seconds: 60, max_seconds: 360, steps: 30, cfg: 1.7, max_steps: 100, max_cfg: 20, rate: 44100 }, options: [] };

@@ -184,6 +184,9 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (true, "seedvc") => "seedvcsing",
         (false, "qwen3-tts") => "qwen3tts",
         (false, "minimax-music3") => "minimaxmusic3",
+        (false, "breeze-tts-2") => "breezetts2",
+        (false, "omnivoice") => "omnivoice",
+        (false, "s2-pro") => "s2pro",
         _ => "audio",
     }
 }
@@ -1543,6 +1546,9 @@ mod tests {
         assert_eq!(super::page_app("seedvc", true), "seedvcsing");
         assert_eq!(super::page_app("qwen3-tts", false), "qwen3tts");
         assert_eq!(super::page_app("minimax-music3", false), "minimaxmusic3");
+        assert_eq!(super::page_app("breeze-tts-2", false), "breezetts2");
+        assert_eq!(super::page_app("omnivoice", false), "omnivoice");
+        assert_eq!(super::page_app("s2-pro", false), "s2pro");
         // an arch without a page of its own yet keeps the generic one
         assert_eq!(super::page_app("cosyvoice3", false), "audio");
         assert_eq!(super::page_app("acestep", false), "audio");
@@ -1553,7 +1559,7 @@ mod tests {
             t.lines().find_map(|l| l.strip_prefix("arch: ")).unwrap().trim().to_string()
         };
         for (card, page) in [("qwen3-tts-custom", "qwen3tts"), ("qwen3-tts-design", "qwen3tts"), ("qwen3-tts-base", "qwen3tts"),
-                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("acestep-1.5", "audio")] {
+                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("breeze-tts-2", "breezetts2"), ("breeze-tts-2-q4", "breezetts2"), ("omnivoice", "omnivoice"), ("s2-pro", "s2pro"), ("acestep-1.5", "audio")] {
             assert_eq!(super::page_app(&arch(card), false), page, "{card}");
         }
     }
