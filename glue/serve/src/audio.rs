@@ -184,6 +184,10 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (true, "seedvc") => "seedvcsing",
         (false, "qwen3-tts") => "qwen3tts",
         (false, "minimax-music3") => "minimaxmusic3",
+        (false, "auk") => "auk",
+        (false, "dotstts") => "dotstts",
+        (false, "fireredtts3") => "fireredtts3",
+        (false, "voxcpm2") => "voxcpm2",
         _ => "audio",
     }
 }
@@ -1553,7 +1557,9 @@ mod tests {
             t.lines().find_map(|l| l.strip_prefix("arch: ")).unwrap().trim().to_string()
         };
         for (card, page) in [("qwen3-tts-custom", "qwen3tts"), ("qwen3-tts-design", "qwen3tts"), ("qwen3-tts-base", "qwen3tts"),
-                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("acestep-1.5", "audio")] {
+                             ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("acestep-1.5", "audio"),
+                             ("auk", "auk"), ("auk-int8", "auk"), ("dots-tts", "dotstts"), ("dots-tts-mf", "dotstts"), ("dots-tts-mf-1step", "dotstts"), ("dots-tts-mf-2steps", "dotstts"),
+                             ("fireredtts3", "fireredtts3"), ("voxcpm2", "voxcpm2"), ("voxcpm2-int8", "voxcpm2")] {
             assert_eq!(super::page_app(&arch(card), false), page, "{card}");
         }
     }
