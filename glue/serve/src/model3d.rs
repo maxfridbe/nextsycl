@@ -71,6 +71,8 @@ pub struct Model3dServer {
     gpu: Arc<Gpu>,
     tele: Arc<Telemetry>,
     engine: Mutex<Box<dyn Model3dEngine>>,
+    /// the loaded engine's arch, read once: the engine is locked for a whole request and the page must not wait for it
+    arch: &'static str,
     progress: Mutex<Value>,
     waiting: AtomicUsize,
     cancel: crate::cancel::Cancel,
@@ -153,15 +155,57 @@ pub fn entry(glb: &Path) -> Option<Value> {
     Some(e)
 }
 
-/// The meshes and splats already in `dir`, newest first
-pub fn earlier(dir: &Path) -> VecDeque<Value> {
+/// The results (meshes and splats) in `dir` that `keep` accepts, newest first (200 at most: the filter runs before the cut, so a
+/// model's own are not pushed out by other models' files in the shared directory)
+fn earlier_by(dir: &Path, keep: &dyn Fn(&Value) -> bool) -> VecDeque<Value> {
     let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
         .filter(|e| result_kind(&e.path()).is_some())
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(200);
-    files.into_iter().filter_map(|(_, p)| entry(&p)).collect()
+    files.into_iter().filter_map(|(_, p)| entry(&p)).filter(|e| keep(e)).take(200).collect()
+}
+
+/// The meshes and splats already in `dir`, newest first
+pub fn earlier(dir: &Path) -> VecDeque<Value> {
+    earlier_by(dir, &|_| true)
+}
+
+/// Whether a result's settings say `model` made it (older files say none: nobody's)
+fn made_by(e: &Value, model: &str) -> bool {
+    e.get("model").and_then(Value::as_str) == Some(model)
+}
+
+/// The results in `dir` made by `model`, newest first: a model's page shows its own history only (user 2026-12-11), not every 3D
+/// model's from the shared folder
+pub fn earlier_of(dir: &Path, model: &str) -> VecDeque<Value> {
+    earlier_by(dir, &|e| made_by(e, model))
+}
+
+/// Every mesh in `dir`, whoever made it, newest first: what a page's mesh input (a rigger's, a painter's, a refiner's, an animator's)
+/// picks from
+pub fn meshes_in(dir: &Path) -> VecDeque<Value> {
+    earlier_by(dir, &|e| e["kind"] == "mesh")
+}
+
+/// The page's app (a directory of dist/wfe) for the loaded engine's arch: one page a model (user 2026-12-11), each with that model's
+/// controls and nothing else; an arch without a page of its own gets the generic one
+fn page_app(arch: &str) -> &'static str {
+    match arch {
+        "trellis2" => "trellis2",
+        "pixal3d" => "pixal3d",
+        // 2.1 and 2mini-turbo take the same inputs (the shape's; 2.1 with its paint model also the texture's, and a mesh to paint)
+        "hunyuan3d-2.1" | "hunyuan3d-2mini" => "hunyuan3d",
+        "hunyuan3d-2.1-paint" => "hunyuan3dpaint",
+        "budget3d-idol" => "budget3d",
+        "hi3d" => "hi3d",
+        "rignet" => "rignet",
+        "unirig" => "unirig",
+        "skintokens" => "skintokens",
+        "animateanymesh" => "animateanymesh",
+        "unimate" => "unimate",
+        _ => "model3d",
+    }
 }
 
 impl Model3dServer {
@@ -177,8 +221,9 @@ impl Model3dServer {
             }
         }
         let tele = Telemetry::start(std::slice::from_ref(&gpu.pci));
-        let history = Mutex::new(out_dir.as_deref().map(earlier).unwrap_or_default());
-        Ok(Model3dServer { model, out_dir, wfe, cors, gpu, tele, engine: Mutex::new(engine), progress: Mutex::new(json!({"busy": false})),
+        let history = Mutex::new(out_dir.as_deref().map(|d| earlier_of(d, &model)).unwrap_or_default());
+        let arch = engine.arch();
+        Ok(Model3dServer { model, out_dir, wfe, cors, gpu, tele, arch, engine: Mutex::new(engine), progress: Mutex::new(json!({"busy": false})),
                            idle: None, loaded_at: crate::idle::wall(), waiting: AtomicUsize::new(0), cancel: Default::default(), history })
     }
 
@@ -237,8 +282,10 @@ impl Model3dServer {
 
     fn page(&self, s: &mut Conn, cors: &str) {
         let root = self.wfe.as_ref().expect("checked by the route");
-        let dir = root.join("model3d");
-        match (crate::wfe::text(root, "model3d/index.html"), crate::wfe::text(root, "model3d/style.css")) {
+        // the model's own page; a build without it (an older dist/wfe) gets the generic one
+        let app = Some(page_app(self.arch)).filter(|a| crate::wfe::exists(root, &format!("{a}/index.html"))).unwrap_or("model3d");
+        let dir = root.join(app);
+        match (crate::wfe::text(root, &format!("{app}/index.html")), crate::wfe::text(root, &format!("{app}/style.css"))) {
             (Some(h), Some(c)) => http::respond_bytes(s, 200, "text/html; charset=utf-8", h.replace("__CSS__", &c).as_bytes(),
                                                   &format!("{cors}Cache-Control: no-cache\r\n")),
             _ => http::respond_with(s, 500, &err(format!("{}: the page is not built (./build.sh wfe)", dir.display())), cors),
@@ -569,6 +616,76 @@ mod tests {
         assert!(kinds.contains(&"mesh") && kinds.contains(&"splats"));
         let ply = h.iter().find(|e| e["kind"] == "splats").unwrap();
         assert_eq!(ply["picture"], "/v1/model3d/files/2-b-1.png");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// One page a 3D model (user 2026-12-11): the arch picks the app, the archs the table names are those the cards carry, every card
+    /// has a page of its own, and every page named is built from a directory of wfe
+    #[test]
+    fn the_page_follows_the_model() {
+        assert_eq!(page_app("trellis2"), "trellis2");
+        assert_eq!(page_app("pixal3d"), "pixal3d");
+        assert_eq!(page_app("hunyuan3d-2.1"), "hunyuan3d");
+        assert_eq!(page_app("hunyuan3d-2mini"), "hunyuan3d");
+        assert_eq!(page_app("hunyuan3d-2.1-paint"), "hunyuan3dpaint");
+        assert_eq!(page_app("budget3d-idol"), "budget3d");
+        assert_eq!(page_app("hi3d"), "hi3d");
+        assert_eq!(page_app("rignet"), "rignet");
+        assert_eq!(page_app("unirig"), "unirig");
+        assert_eq!(page_app("skintokens"), "skintokens");
+        assert_eq!(page_app("animateanymesh"), "animateanymesh");
+        assert_eq!(page_app("unimate"), "unimate");
+        // an arch without a page of its own keeps the generic one
+        assert_eq!(page_app("some-new-engine"), "model3d");
+        assert_eq!(page_app(""), "model3d");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let arch = |card: &str| -> String {
+            let t = std::fs::read_to_string(root.join(format!("model-cards/model3d/{card}.yml"))).unwrap();
+            t.lines().find_map(|l| l.strip_prefix("arch: ")).unwrap().trim().to_string()
+        };
+        let cards = [("trellis2", "trellis2"), ("trellis2-512", "trellis2"), ("pixal3d", "pixal3d"), ("hunyuan3d-2.1", "hunyuan3d"), ("hunyuan3d-2mini-turbo", "hunyuan3d"),
+                     ("hunyuan3d-2.1-paint", "hunyuan3dpaint"), ("budget3d-idol", "budget3d"), ("budget3d-idol-turbo", "budget3d"), ("hi3d-1.0", "hi3d"),
+                     ("hi3d-1.0-512", "hi3d"), ("rignet", "rignet"), ("unirig", "unirig"), ("skintokens", "skintokens"), ("animateanymesh", "animateanymesh"),
+                     ("unimate", "unimate")];
+        for (card, page) in cards {
+            assert_eq!(page_app(&arch(card)), page, "{card}");
+            assert!(root.join(format!("wfe/{page}/index.html")).is_file(), "wfe/{page} is not a page");
+        }
+        // no 3D card is left on the generic page
+        let n = std::fs::read_dir(root.join("model-cards/model3d")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "yml")).count();
+        assert_eq!(n, cards.len(), "a 3D card without a page of its own: add it to page_app and this test");
+    }
+
+    /// A page shows its own model's results only (user 2026-12-11), not every 3D model's from the shared folder: files whose settings
+    /// say another model made them, and older ones that say none, are nobody's; the mesh inputs list every mesh
+    #[test]
+    fn the_history_is_this_models_own() {
+        let d = std::env::temp_dir().join(format!("ns-m3d-own-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&d).unwrap();
+        let put = |name: &str, meta: &str| {
+            std::fs::write(d.join(name), b"glTF").unwrap();
+            if !meta.is_empty() {
+                std::fs::write(d.join(name).with_extension("json"), meta).unwrap();
+            }
+        };
+        put("1-a.glb", r#"{"model":"unirig","seed":1}"#);
+        put("2-b.glb", r#"{"model":"rignet","seed":2}"#);
+        put("3-c.glb", r#"{"model":"unirig","seed":3}"#);
+        put("4-old.glb", "");
+        std::fs::write(d.join("5-s.ply"), nextsycl_model3d::Splats::default().to_ply()).unwrap();
+        std::fs::write(d.join("5-s.json"), r#"{"model":"unirig"}"#).unwrap();
+        let mine = earlier_of(&d, "unirig");
+        let seeds: Vec<Option<u64>> = mine.iter().map(|e| e["seed"].as_u64()).collect();
+        assert_eq!(mine.len(), 3, "its two meshes and its splats: {seeds:?}");
+        assert!(mine.iter().all(|e| e["model"] == "unirig"));
+        assert_eq!(earlier_of(&d, "rignet").len(), 1);
+        assert_eq!(earlier_of(&d, "nobody").len(), 0, "a file that says no model, and another model's, are nobody's");
+        // the mesh inputs: every mesh whoever made it (the older file too), not the splats
+        let meshes = meshes_in(&d);
+        assert_eq!(meshes.len(), 4);
+        assert!(meshes.iter().all(|e| e["kind"] == "mesh"));
+        // the other models' files do not push this model's out of the cut
+        assert_eq!(earlier(&d).len(), 5);
         let _ = std::fs::remove_dir_all(&d);
     }
 

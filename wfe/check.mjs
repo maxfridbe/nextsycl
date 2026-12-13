@@ -59,8 +59,11 @@ const { App } = await import(join(root, `${app}/src/components/App.js`));
 const stateModule = await import(join(root, `${app}/src/state.js`));
 // a page built on the kit (wfe/kit, docs/wfe-audio-pages.md) keeps its state in a Page object
 const state = stateModule.state ?? stateModule.page;
-state.info = await (await fetch(base + "/api/info")).json();
-state.gpu = await (await fetch(base + "/api/gpu")).json();
+// the 3D pages (wfe/kit3d, docs/wfe-3d-pages.md): the model3d server's own routes
+const THREED = ["trellis2", "pixal3d", "hunyuan3d", "hunyuan3dpaint", "budget3d", "hi3d", "rignet", "unirig", "skintokens", "animateanymesh", "unimate"];
+const three = THREED.includes(app);
+state.info = await (await fetch(base + (three ? "/internal_api/info" : "/api/info"))).json();
+state.gpu = await (await fetch(base + (three ? "/internal_api/gpu" : "/api/gpu"))).json();
 state.busy = true;
 if (app === "audio") {
   state.progress = { busy: true, phase: "tokens", at: 300, of: 750, seconds: 15.2 };
@@ -581,6 +584,15 @@ if (app === "audio") {
                    "Open in editor", "composite of the visible layers", "layer 2 (2/2)", "previous layer", "next layer", "show layer 1 in the composite"]) {
     if (!html.includes(w)) { console.log("RENDER FAIL: the layers page lacks", w); process.exit(1); }
   }
+} else if (three) {
+  // a 3D page: what one made here looks like (a mesh with its picture), the request running; each page's own words are checked below
+  state.historyLoaded = true;
+  state.progress = { busy: true, phase: "shape", at: 3, of: 12, seconds: 4.2 };
+  state.busy = true;
+  const made = { url: "internal_api/files/x.glb", picture: "internal_api/files/x.png", model: "m", seed: 7, triangles: 120000, textured: false, took: 41, wh: 2.1, created: 0, kind: "mesh" };
+  state.history = [made, { ...made, url: "internal_api/files/y.glb", seed: 8 }];
+  state.meshes = [made, { ...made, url: "internal_api/files/r.glb", rigged: 22 }];
+  state.shown = made;
 } else {
   state.progress = { busy: true, picture: 1, pictures: 2, at: 12, of: 40, seconds: 8.4 };
   state.form.loras = { [state.info.loras?.[0]?.id ?? "x"]: 1 };
@@ -591,7 +603,7 @@ if (app === "audio") {
   await describeChecks(state);
 }
 // the pages of one model each (user 2026-12-11): their controls present, the other models' absent
-const modelPages = { qwenimage: modelCheckQwen, zimage: modelCheckZimage, hunyuanimage: modelCheckHunyuan };
+const modelPages = { qwenimage: modelCheckQwen, zimage: modelCheckZimage, hunyuanimage: modelCheckHunyuan, ...Object.fromEntries(THREED.map((a) => [a, modelCheck3d])) };
 if (modelPages[app]) await modelPages[app](state);
 let panels = 0, nodes = 0;
 const walkTree = (n) => { nodes++; if (n.sel?.startsWith("section") && n.data?.class?.panel) panels++; for (const c of n.children ?? []) if (typeof c === "object" && c) walkTree(c); };
@@ -721,4 +733,60 @@ async function modelCheckHunyuan(state) {
   html = JSON.stringify(App());
   for (const w of ["No negative prompt", "guidance (cfg)", "8 steps, embedded guidance"]) if (!html.includes(w)) { console.log("RENDER FAIL: the HunyuanImage distilled page lacks", w); process.exit(1); }
   if (html.includes("apg|cfg") || html.includes("int8")) { console.log("RENDER FAIL: the distilled page shows the base card's guidance mode"); process.exit(1); }
+}
+
+// The 3D pages (one a model, user 2026-12-11): each shows its model's controls and none of the other models'. A case is a made-up
+// info (what /internal_api/info says), the form's changes, and the words that must / must not be on the page.
+async function modelCheck3d(state) {
+  const ab = (o) => ({ generate: true, texture: false, views: 1, rig: false, animate: false, splats: false, refine: false, ...o });
+  const dflt = (o) => ({ steps: 0, cfg: 0, resolution: 0, faces: 0, texture_size: 0, frames: 0, fps: 0, ...o });
+  const opts = (...n) => n.map((name) => ({ name, value: "", help: `${name} help` }));
+  const tr = (arch, res, o = []) => ({ model: arch, arch, abilities: ab({ texture: true }), defaults: dflt({ steps: 12, cfg: 7.5, resolution: res, faces: 300000, texture_size: 2048 }),
+                                        options: opts("max-tokens", "remesh", "bake-push", ...o) });
+  const hy21 = { model: "hunyuan3d-2.1", arch: "hunyuan3d-2.1", abilities: ab({ texture: true }), defaults: dflt({ steps: 50, cfg: 5, resolution: 384, faces: 40000, texture_size: 2048 }),
+                 options: opts("tokens", "decode", "chunk", "paint-steps") };
+  const hymini = { ...hy21, model: "hunyuan3d-2mini-turbo", arch: "hunyuan3d-2mini", abilities: ab(), defaults: dflt({ steps: 5, cfg: 5, resolution: 380, faces: 40000, texture_size: 2048 }), options: opts("tokens", "decode", "chunk") };
+  const rig = (arch, o) => ({ model: arch, arch, abilities: ab({ generate: false, rig: true, views: 0 }), defaults: dflt(), options: opts(...o) });
+  const anim = (arch, d, o) => ({ model: arch, arch, abilities: ab({ generate: false, animate: true, views: 0 }), defaults: dflt(d), options: opts(...o) });
+  const hi = (res) => ({ model: "hi3d-1.0", arch: "hi3d", abilities: ab({ generate: false, refine: true }), defaults: dflt({ steps: 25, resolution: res, faces: 1000000 }), options: opts("euler") });
+  const b3 = (steps, cfg) => ({ model: "budget3d-idol", arch: "budget3d-idol", abilities: ab({ splats: true }), defaults: dflt({ steps, cfg }), options: opts("budget", "gaussians", "mode", "crop-margin") });
+  const cases = {
+    trellis2: [[tr("trellis2", 1024), {}, ["Make", "textured", "cut out the background", "shape resolution", "triangles", "texture size", "guidance (cfg)", "token budget", "remesh before decimating", "bake push", "seed"],
+                ["field of view", "paint a mesh", "the mesh to", "the motion", "Gaussians", "Rig"]],
+               [tr("trellis2", 512), {}, ["shape resolution"], ['"value":"1024"']]],
+    pixal3d: [[tr("pixal3d", 1024, ["fov"]), {}, ["Make", "picture field of view", "textured", "shape resolution", "bake push"], ["paint a mesh", "the mesh to", "the motion", "Gaussians"]]],
+    hunyuan3d: [[hy21, {}, ["make from a picture", "paint a mesh", "textured", "latent tokens", "grid decode", "points a query", "paint steps", "grid resolution", "guidance (cfg)", "texture size", "Make"],
+                 ["the mesh to paint", "token budget", "the motion"]],
+                [hymini, {}, ["latent tokens", "grid decode", "grid resolution"], ["textured", "paint a mesh", "paint steps", "texture size"]],
+                [hy21, { mode: "paint" }, ["the mesh to paint", "what to paint it like", "paint steps", "texture size", "Paint"], ["latent tokens", "grid decode", "grid resolution", "guidance (cfg)", "cut out the background"]]],
+    hunyuan3dpaint: [[{ model: "hunyuan3d-2.1-paint", arch: "hunyuan3d-2.1-paint", abilities: ab({ generate: false, texture: true }), defaults: dflt({ steps: 15, faces: 40000, texture_size: 2048 }),
+                        options: opts("tokens", "decode", "chunk", "paint-steps") }, {},
+                      ["the mesh to paint", "what to paint it like", "texture size", "triangles", "paint steps", "Paint"],
+                      ["guidance (cfg)", "grid resolution", "cut out the background", "textured", "latent tokens", "grid decode", "shape resolution"]]],
+    budget3d: [[b3(50, 3), {}, ["Make splats", "token budget", "Gaussians", "picture is", "crop margin", "guidance (cfg)", "steps"], ["triangles", "texture size", "textured", "grid resolution", "shape resolution"]],
+               [b3(5, 0), {}, ["token budget", "unguided"], ["guidance (cfg)", "triangles", "texture size"]]],
+    hi3d: [[hi(1024), {}, ["the coarse mesh", "a picture of the same object", "resolution", "steps a pass", "triangles", "Euler", "Refine"], ["guidance", "textured", "texture size", "the motion"]],
+           [hi(512), {}, ["steps a pass"], ['"value":"1024"', '"value":"1536"']]],
+    rignet: [[rig("rignet", ["faces", "bandwidth", "threshold"]), {}, ["the mesh to rig", "triangles before rigging", "joint bandwidth", "joint density threshold", "Rig"],
+              ["decoder beams", "the motion", "a picture of", "steps", "guidance"]]],
+    unirig: [[rig("unirig", ["beams"]), {}, ["the mesh to rig", "decoder beams", "Rig"], ["skin tokens end", "joint bandwidth", "the motion", "steps"]]],
+    skintokens: [[rig("skintokens", ["beams", "skin-end"]), {}, ["the mesh to rig", "decoder beams", "skin tokens end", "Rig"], ["joint bandwidth", "the motion", "steps"]]],
+    animateanymesh: [[anim("animateanymesh", { steps: 63, cfg: 3, frames: 16, fps: 10 }, ["traj"]), {}, ["the mesh", "the motion", "frames", "fps", "steps", "guidance (cfg)", "trajectory tokens", "Animate"],
+                      ["the rig faces", "joint names", "a picture of", "triangles"]]],
+    unimate: [[anim("unimate", { cfg: 3, frames: 60, fps: 30 }, ["facing", "names"]), {}, ["the rigged mesh", "the motion", "frames", "fps", "guidance (cfg)", "the rig faces", "joint names", "Animate"],
+               ["steps", "trajectory tokens", "a picture of", "triangles"]]],
+  };
+  const { App } = await import(join(root, `${app}/src/components/App.js`));
+  state.panels = { advanced: true };
+  // idle (so the Go button says its word), the progress bar still shows a request from elsewhere
+  state.busy = false;
+  const keep = state.form;
+  for (const [info, form, present, absent] of cases[app]) {
+    state.info = info;
+    state.form = { ...keep, ...form };
+    const html = JSON.stringify(App());
+    for (const w of ["Made by", "newest first", "View", ...present]) if (!html.includes(w)) { console.log("RENDER FAIL: the", app, info.model, "page lacks", w); process.exit(1); }
+    for (const w of absent) if (html.includes(w)) { console.log("RENDER FAIL: the", app, info.model, "page shows", w); process.exit(1); }
+  }
+  state.form = keep;
 }

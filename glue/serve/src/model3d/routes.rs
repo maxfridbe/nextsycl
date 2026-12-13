@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use rpcgen::{route, routes, Checked, Sent, Untyped};
 use serde_json::{json, Value};
 
-use super::{earlier, err, Model3dServer};
+use super::{earlier_of, err, meshes_in, Model3dServer};
 use crate::home::methods::{Model3dGenerateReq, Model3dRigReq};
 use crate::page::{CancelReq, Cancelled, Cx, Fail, FileName, Given, Gpu, Health, ModelList};
 
@@ -53,10 +53,14 @@ fn progress(s: &Model3dServer, _cx: &mut Cx) -> Result<Untyped, Fail> {
 #[route(get = "/internal_api/history", tags = "page")]
 fn history(s: &Model3dServer, _cx: &mut Cx) -> Result<Untyped, Fail> {
     let mut h = s.history.lock().unwrap();
+    // data: this model's own results (a page shows its model's history only); meshes: every mesh in the directory, whoever made it,
+    // for the pages whose input is a mesh (a rigger, a painter, a refiner, an animator)
+    let mut meshes: Vec<Value> = Vec::new();
     if let Some(d) = &s.out_dir {
-        *h = earlier(d);
+        *h = earlier_of(d, &s.model);
+        meshes = meshes_in(d).into_iter().collect();
     }
-    Ok(Untyped(json!({"data": h.iter().collect::<Vec<_>>()})))
+    Ok(Untyped(json!({"data": h.iter().collect::<Vec<_>>(), "meshes": meshes})))
 }
 
 /// Stops a request (between steps): the one named (the front door's job, running or waiting), else the one running

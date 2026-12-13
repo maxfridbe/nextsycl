@@ -2,7 +2,7 @@
  *  shown mesh loaded when it changes; its toggles over it. */
 import { jsx } from "../jsx.js";
 import { render, saveForm, state } from "../state.js";
-import { Viewer } from "../viewer.js";
+import { Viewer } from "../../../kit3d/viewer.js";
 import { kilo } from "../util.js";
 import type { VNode } from "../../../vendor/snabbdom/vnode.js";
 
