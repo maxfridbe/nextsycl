@@ -8,6 +8,7 @@
 import { generateStreamed, here, Player } from "./api.js";
 import type { AudioRoutes } from "./api.js";
 import { load, save } from "./store.js";
+import { setRepaint } from "./More.js";
 import type { GenAnswer, Gpu, Info, Progress, SavedVoice, Song, StepError } from "./types.js";
 
 export interface PageOptions {
@@ -48,6 +49,7 @@ export class Page<F extends object> {
 
   onRender(fn: () => void): void {
     this.paint = fn;
+    setRepaint(fn);
   }
   render(): void {
     this.paint();

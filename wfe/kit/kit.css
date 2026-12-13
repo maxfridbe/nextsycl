@@ -20,3 +20,4 @@
 .isoresult .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0}
 .legend{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0}
 .legend .tg{font-family:ui-monospace,monospace;font-size:13px;background:#181b22;border:1px solid #2a2f3a;border-radius:6px;padding:2px 8px}
+.more{display:flex;gap:8px;align-items:center;margin:8px 0}

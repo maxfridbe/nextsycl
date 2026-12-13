@@ -83,3 +83,29 @@ test("a typed turn is an item and a request to answer; the tags a card performs 
   assert.deepEqual(performedTags(["[sigh]", " "]), ["[sigh]"]);
   assert.deepEqual(performedTags(undefined), []);
 });
+
+test("a long history shows a page at a time; show more adds the next page and repaints", async () => {
+  const { More, setRepaint, showMore, shownCount } = await import(new URL("More.js", root));
+  const { h } = await import(new URL("../vendor/snabbdom/h.js", root));
+  let painted = 0;
+  setRepaint(() => { painted++; });
+  const items = Array.from({ length: 30 }, (_, i) => i);
+  const each = (i) => h("div.song", {}, String(i));
+  let v = More({ items, name: "t-history", step: 12, each });
+  const songs = (n) => n.children.filter((c) => c.sel === "div.song").length;
+  assert.equal(songs(v), 12);
+  assert.ok(v.children.some((c) => c.sel === "div.more"), "a show-more row under a long list");
+  showMore("t-history", 12);
+  assert.equal(painted, 1);
+  assert.equal(shownCount("t-history", 12), 24);
+  v = More({ items, name: "t-history", step: 12, each });
+  assert.equal(songs(v), 24);
+  showMore("t-history", 12, 6);
+  v = More({ items, name: "t-history", step: 12, each });
+  assert.equal(songs(v), 30);
+  assert.ok(!v.children.some((c) => c.sel === "div.more"), "no row once everything is shown");
+  // a short list: everything, no row
+  const short = More({ items: [1, 2], name: "t-short", step: 12, each });
+  assert.equal(songs(short), 2);
+  assert.ok(!short.children.some((c) => c.sel === "div.more"));
+});

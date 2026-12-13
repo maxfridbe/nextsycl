@@ -11,6 +11,7 @@ import { refreshHistory, refreshVoices } from "./actions.js";
 import { api } from "./api.js";
 import { App } from "./components/App.js";
 import { onRender, render, restorePreferences, state } from "./state.js";
+import { setRepaint } from "../../kit/More.js";
 
 const patch = init([
   attributesModule, propsModule, classModule, styleModule, datasetModule, eventListenersModule,
@@ -29,6 +30,7 @@ function paint(): void {
 }
 
 onRender(paint);
+setRepaint(render);
 
 /** The model and its options; until the server has answered them (it does not while a song runs), again soon. */
 async function pollInfo(): Promise<void> {

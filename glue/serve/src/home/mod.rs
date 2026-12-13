@@ -707,7 +707,16 @@ impl Home {
         let (id, sub) = rest.split_once('/').map_or((rest, None), |(i, r)| (i, Some(r)));
         let m = match registry::find(&self.o.cfg, id) {
             Ok(Some(m)) => m,
-            _ => return http::respond(s, 404, &err(format!("no model {id}"))),
+            _ => {
+                // a browser gets a page that says so; an API client the JSON error
+                if req.method == "GET" && http::header(&req.head, "accept").is_some_and(|a| a.contains("text/html")) {
+                    let cards = self.o.cfg.cards();
+                    let card = cards.iter().find(|c| c["id"] == id).map(|c| c["title"].as_str().unwrap_or(id).to_string());
+                    let body = splash::missing(id, card.as_deref());
+                    return http::respond_bytes(s, 404, "text/html; charset=utf-8", body.as_bytes(), "Cache-Control: no-store\r\n");
+                }
+                return http::respond(s, 404, &err(format!("no model {id}")));
+            }
         };
         if m["enabled"] == false {
             return http::respond(s, 409, &err(format!("{id} is disabled: enable it to open its page")));

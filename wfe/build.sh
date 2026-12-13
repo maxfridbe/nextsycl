@@ -36,6 +36,8 @@ cp build/kit/*.js "$OUT/kit/"
 if [ "$test" = 1 ]; then
   echo "==> unit tests (node --test on the compiled pure modules)"
   echo '{"type":"module"}' > build/package.json
+  # the components a test renders import snabbdom from beside the compiled modules
+  mkdir -p build/vendor && cp -r vendor/snabbdom build/vendor/
   "$NODE" --test kit/test/*.test.mjs
   for app in "${apps[@]}"; do
     if [ -d "$app/test" ]; then "$NODE" --test "$app"/test/*.test.mjs; fi

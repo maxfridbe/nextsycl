@@ -8,6 +8,7 @@ import { Panel, Section } from "../../../kit/Panel.js";
 import { ErrorBox, ProgressBar, Stats, Top, usualCards } from "../../../kit/Status.js";
 import type { PhaseSpec } from "../../../kit/Status.js";
 import { Spinner } from "../../../kit/Spinner.js";
+import { More } from "../../../kit/More.js";
 import { IsolateResult, IsolateSettings } from "../../../kit/Isolate.js";
 import { Labelled } from "../../../kit/TagText.js";
 import { RefAudio } from "../../../kit/Voices.js";
@@ -86,7 +87,7 @@ export function App() {
         {!page.historyLoaded
           ? <Spinner label="Loading what was made…" />
           : page.history.length
-            ? <div class="songs">{page.history.map((s) => <Earlier s={s} />)}</div>
+            ? <More items={page.history} name="history" each={(s) => <Earlier s={s} />} />
             : <div class="hint">Nothing isolated yet.</div>}
       </Panel>
     </div>

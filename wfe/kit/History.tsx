@@ -3,6 +3,7 @@
 import { jsx } from "./jsx.js";
 import { baseName, fmtT, mss } from "./fmt.js";
 import { Spinner } from "./Spinner.js";
+import { More } from "./More.js";
 import type { Song } from "./types.js";
 
 export interface HistoryActions {
@@ -53,5 +54,5 @@ export function SoundCard(props: { s: Song; big: boolean; act: HistoryActions })
 export function History(props: { items: Song[]; loaded: boolean; act: HistoryActions; empty?: string }) {
   if (!props.loaded) return <Spinner label="Loading what was made…" />;
   if (!props.items.length) return <div class="hint">{props.empty ?? "Nothing made yet. Ctrl+Enter in a text box generates."}</div>;
-  return <div class="songs">{props.items.map((s) => <SoundCard s={s} big={false} act={props.act} />)}</div>;
+  return <More items={props.items} name="history" each={(s: Song) => <SoundCard s={s} big={false} act={props.act} />} />;
 }

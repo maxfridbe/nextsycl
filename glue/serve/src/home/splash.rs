@@ -14,6 +14,44 @@ pub(super) fn page(id: &str, about: &str) -> String {
     PAGE.replace("{ID}", &esc(id)).replace("{ABOUT}", &esc(about))
 }
 
+/// The page for /open/<id>/ when no registered model has that id, for a browser (an API client still gets the JSON
+/// error): says so plainly instead of a raw `{"error": ...}`. `card`: the card's title when a model card has that id
+/// but it was never registered (2026-12-12: auk-int8, breeze-tts-2-q4, ming3-tts-int8 had cards, no entry) - the
+/// command that adds it is shown.
+pub(super) fn missing(id: &str, card: Option<&str>) -> String {
+    let what = match card {
+        Some(title) => format!(
+            "<p>{} has a model card ({}) but is not registered on this box, so it has no page yet.</p><p class=\"about\">To add it: <code>nextsycl models pull {}</code></p>",
+            esc(id),
+            esc(title),
+            esc(id)
+        ),
+        None => format!("<p>No model called {} is registered here.</p>", esc(id)),
+    };
+    MISSING.replace("{ID}", &esc(id)).replace("{WHAT}", &what)
+}
+
+const MISSING: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{ID}: not registered</title>
+<style>
+:root { --bg: #f6f7f9; --fg: #1b1f24; --muted: #5b6470; --accent: #1f6feb; --card: #fff; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0f1115; --fg: #e6e8eb; --muted: #9aa3ad; --accent: #4c8dff; --card: #171a20; } }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg);
+       font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 16px; box-sizing: border-box; }
+main { background: var(--card); border-radius: 12px; padding: 32px 28px; max-width: 520px; width: 100%; text-align: center;
+       box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+h1 { font-size: 18px; margin: 0 0 12px; word-break: break-all; }
+.about { color: var(--muted); font-size: 13px; }
+code { font-size: 13px; }
+a { color: var(--accent); }
+</style></head><body><main>
+<h1>{ID}</h1>
+{WHAT}
+<p><a href="/">Back to the models</a></p>
+</main></body></html>
+"#;
+
 const PAGE: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{ID}: loading</title>
@@ -102,5 +140,14 @@ mod tests {
         assert!(p.contains("x &amp; y"));
         assert!(p.contains("Please wait while the model is loaded"));
         assert!(p.contains(r#"fetch("internal_api/ready""#), "relative: under /open/<id>/");
+    }
+
+    #[test]
+    fn an_unregistered_id_gets_a_page_that_says_so() {
+        let p = super::missing("auk-int8", Some("AuK <int8>"));
+        assert!(p.contains("not registered") && p.contains("nextsycl models pull auk-int8"));
+        assert!(p.contains("AuK &lt;int8&gt;") && !p.contains("<int8>"));
+        let q = super::missing("x<y", None);
+        assert!(q.contains("x&lt;y") && !q.contains("x<y") && q.contains("No model called"));
     }
 }
