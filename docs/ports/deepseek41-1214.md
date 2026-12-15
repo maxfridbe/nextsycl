@@ -301,3 +301,67 @@ A second window (`-fast`, one run each unless n given; float32 -> XMX): doc3k st
 so that is the box (three agents' runs and reads), not the change - not measured apart.
 Not looked at: the other `-fast` products - the router pair and the next layer's guess are float32 `gemv2` (not q4_K), the
 experts the split-Q8 / IQ2 kernels; neither has a q4_K form to move onto this kernel.
+
+### Speed round 3: card balance and host routing
+
+Harness: round 2's (`batch.sh`, `sum.py`) in `/var/mnt/4TBSSD/ds1214-r3-decode-work` on hardac1, the cards' env plus the
+replica (share 30) and the installed profile, doc3k steady = decode ms a token over steps 256-511; runs of one window
+interleaved. Labels: `s1-*` the split sweep, `p1-*`..`p5-*` the host turn.
+
+**1. Card balance (`NS_SPLIT`, the layers on the B70).** The B70's larger share of a token (29.6 against 18.8 ms of card
+span) is not a critical path one card waits on: one decode token runs the layers in order, the B70's 0-23 and then the
+B65's 24-39, so the token is the sum of the two spans and moving layers only moves their cost. A layer costs about the same
+on either card (attention half 0.47 ms a layer on both - latency, not the B70's 256 against 160 units; the experts' part
+follows the layer's expert size and its misses). What a split does change is each card's VRAM a layer, so the misses.
+Every legal cut near the middle (a part begins at a kv source 14 / 20 or an index source 24 / 28), exact doc3k 512:
+
+| split (B70 layers) | steady ms (n) | file reads a token | md5 |
+|---|---|---|---|
+| 14 | 56.00 (1 clean of 2) | 7.75 | 68cbbbe1 |
+| 20 | 50.82 / 50.88 / 51.04 | 6.44 | 9b83daca |
+| **24 (default)** | **50.10 / 50.38** (a third disturbed) | **6.15** | **32930ba1** |
+| 28 | 54.15 / 54.21 | 8.29 | 76c6eb09 |
+
+Breakdown at 20 (`NS_DS41_BREAKDOWN`, steps 256-511): spans B70 21.7 / B65 26.5 ms (24: 29.4 / 18.6), the sum 48.2 against
+48.0; the B65's 20 layers hold a smaller share of their (larger) experts and read more. 24 stays the default; nothing to
+take to p8k / long32k. Every other split also changes the exact card's text (first at the 4th token, "a section-by-section"
+against "a detailed, section-by-section"): a layer computed on the other card rounds differently (and at 24 the second card
+reads kv source 20's mirrored keys) - a split change is a text change, which the exact card's md5s rule out anyway.
+The pinned tier shared by the parts' expert bytes instead of their layer counts (`NS_DS41_PIN_BY=bytes`, built and
+measured, removed): 50.38 / 50.48 / 50.81 ms against 50.08 / 49.94, reads 6.59 against 6.15. Dropped.
+
+**2. The host turn.** What the host does a decode layer, per card (host counters, steady doc3k): the routing is the GPU's
+(`route1`, its VRAM experts' products queued before the read back; the host's part 0.02 ms a token); the turn is the
+misses - waiting for the reads ahead it takes (2.40 experts a token, 1.8 ms), the staged file reads (3.77 a token, 6.3 ms),
+then the swaps' submission (24.2 copies up from the pinned tier, 6.2 from staging, 0.43 ms) - and the products then wait
+on the device for the last copy up (copy wait 4.16 / 1.06 ms). No sync or lookup is left to move to the GPU: the waits are
+the drives'. What could overlap: the misses were swapped in only after the layer's last file read, so the pinned tier's
+copies up (which need no drive) and every file expert's copy waited for the slowest read.
+
+`NS_DS41_PIPE_UP` (now default on; 0 the old order): a decode layer's misses from the pinned tier are copied up first (their copies run while the drives
+read), the staged reads start at once and the reads ahead are waited for meanwhile, and each file expert's copy up is
+queued as soon as its own read is in. Each expert's VRAM slot is fixed up front in the misses' order, so the placement does
+not follow the reads' timing. Same experts, same products: md5s unchanged.
+
+| | base | `NS_DS41_PIPE_UP=1` |
+|---|---|---|
+| exact doc3k steady, 3 windows (n = 3 each) | 50.08 / 50.05 (p1, p3) | 49.31 / 49.38; p2 49.57 (n = 2) |
+| exact doc3k tg | 18.41 | 18.72 |
+| exact p8k steady (n = 2), tg | 56.05, 14.98 | 55.08, 14.98 |
+| exact long32k steady (n = 2), tg | 55.03, 14.39 | 53.88, 15.28 |
+| `-fast` doc3k steady (n = 3), tg | 35.89, 26.46 | 35.85, 26.51 |
+| `-draft` code tg (n = 1) | 17.83 | 18.51 |
+
+md5s with it: doc3k 32930ba1, short 7d43a759, code d7c3082b, p8k ad8a2e49, long32k 82d64dcd, `-fast` doc3k 4a58fe56, `-draft`
+code d7c3082b (the plain card's) - all the baselines'. Breakdown (doc3k): copy wait B70 4.16 -> 3.61, B65 1.06 -> 0.94 ms;
+the host turn the same (4.8 / 2.0 ms: the drives). `-fast` reads 1.57 experts a token (cold-skip), so it has little to
+overlap. pp is the prompt pass's, which it does not touch: p8k prompt-only 479.0 against 479.2 tok/s (medians of 4, interleaved).
+
+Measured and not kept, with it on: the copies up alternating over both copy lanes (`NS_DS41_UP_LANES=2`, the downs' lane 0
+too, a 16-byte join copy for the products' one ticket): 49.42 against 49.38 ms, copy wait 3.61 the same - the copies are not
+one queue's limit. The pinned tier's prefetch from the guess (`NS_PREFETCH_P` 0.4 / 0.5 / 0.8 against 0.6, `NS_PREFETCH=16`):
+49.73 / 49.84 / 49.29 / 49.67 against 49.57 (n = 2 each), within the noise. Left as they are.
+
+Bound: what is left of the host turn is the drives' time for ~6.2 file experts a token (~10 MB each over the two drives);
+fewer misses (more VRAM or host room a layer) or earlier reads (the guess's reads ahead, measured in round 1) are the
+only levers, and the copy wait left (3.6 + 0.9 ms) is the copies' own time after the misses are known.
