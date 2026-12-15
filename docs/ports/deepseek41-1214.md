@@ -115,3 +115,126 @@ glm5next and deepseek4 sort the same way (`as u64`); their profiles are raw coun
   of chunks) stays open: at long32k 20,774 experts were read from the drive in the run (prompt and 128 decode tokens);
   if about half are the second chunk re-reading the first's (not measured apart), the bound is roughly pp 630 -> ~850 at 29K
   tokens, more on longer prompts, nothing below 16K.
+
+## Speed round 2 (2026-12-15): the fourteen tricks
+
+The user's list, each implemented or bounded and timed, kept only if faster beyond the run-to-run spread and exact.
+Harness as above (`ds1214-work`: `batch.sh`, and `batch2.sh` / `batch3.sh` with `SPEC=` (spec-check), `KERN=` (`llm kernels`),
+`CMD=` and `UT=` (unitrace) runs; `utdiff.py` subtracts two unitrace `-d` tables, a 64- and a 576-token run of one prompt,
+into device ms a decode token by kernel). The baseline is main (90f286ec) with the cards' env; every decode decision on
+doc3k steady (steps 256-511), interleaved with the baseline in one lock window. Undisturbed runs of one setting repeat to
+~0.1-0.3 ms steady here (a busy box adds windows of 70-130 ms: such runs are named and left out).
+
+**Where a steady token goes on 1214** (`NS_DS41_BREAKDOWN=1 NS_PROFILE=gpu`, doc3k, steps 256-511; ms a token):
+
+| | exact B70 | exact B65 | `-fast` B70 | `-fast` B65 |
+|---|---:|---:|---:|---:|
+| attention half | 11.18 | 7.50 | 8.95 | 6.62 |
+| router + VRAM experts + shared | 8.09 | 7.45 | 7.30 | 7.31 |
+| read back + host routing (idle) | 0.00 | 0.00 | 0.00 | 0.00 |
+| host turn: drive reads, swaps (idle) | 4.93 | 2.26 | 0.95 | 0.74 |
+| copy wait (idle) | 4.15 | 1.05 | 0.93 | 0.36 |
+| other products + combine | 1.07 | 0.41 | 0.38 | 0.19 |
+| card span | 29.57 | 18.77 | 18.64 | 15.31 |
+| wall (stamps on) | 52.11 | | 37.70 | |
+
+Kernel time a token from unitrace (both cards, 512 tokens' difference): exact 35.9 ms of kernels (and 30 copies up, 9.6 ms,
+30 down, 10.2 ms, on the copy lanes), against 35.8 ms of non-idle segments in the breakdown; `-fast` 31.6 ms against 30.9.
+So the compute segments hold no launch gaps worth a graph. Largest kernels, exact: Q8_0 dense products (q80_wide 5.6 ms,
+q80_multi 4.3), Q6_K (q6k_wide 4.3, q6k_multi 1.4), the routed experts' split-Q8 products ~10.5, attention 1.6, the routers'
+float32 gemv2 1.3; `-fast`: the q4_K dense products 10.7 ms (q4k_rows 8.8 + q4k_rows2 1.95), experts ~9.6.
+
+**The fourteen, in the user's order** (doc3k steady ms, median of n runs, against the baseline's runs of the same window):
+
+1. **Matrix-vector products on the tensor cores (the `-fast` card's q4_K).** Bound (`llm kernels`, `NS_DS41_MMV_BENCH`,
+   a layer's dense products at one column): this engine's float32 q4_K kernel is ALU-bound on both cards - cold (8 layers in
+   turn) q_b 221 GB/s B70 / 170 B65, Kv 86 / 63, q_a 108 / 122 - and a layer's eight q4_K products take longer than the file's
+   Q8_0 ones on the B65 (L20 473 against 422 us) and about as long on the B70 (355 / 342). Unitrace: the q4_K products are
+   10.7 ms of the `-fast` card's 31.6 ms of kernels a token. The int8 path that exists (`NS_DS41_Q4K=0`: Q8_1 activations and
+   the shared dp4a product, a launch per o_a group): `-fast` doc3k steady 35.95 -> 36.92 ms (n = 3 each), tg 26.42 -> 25.87;
+   perplexity score1 / score2 3.785 / 4.249 -> 3.793 / 4.193. Lost. Two more forms, measured end to end
+   (doc3k, n = 3 each, `-fast`): the dense matrices left in the file's Q8_0 / Q6_K (`NS_DS41_DENSE_Q4K=0`: the bench's faster
+   Q8_0 products, but twice the bytes) 39.11 ms against 35.97, o_a and o_b alone in q4_K 37.12; and the q4_K products on
+   this silo's split-Q8 dp4a kernel (mmvq.cpp's WideQ4K, one quantization for q_a + kv and gate + up, o_a's groups as one
+   launch's entries; built as `NS_DS41_DENSE_SQ8`, removed) 40.06 ms, without the shared down 42.62 - the one-big-entry table
+   spreads a matrix's rows worse than the q4_K kernel's sub-group a row. A DPAS (XMX) form would have to beat the float32
+   kernel's 10.7 ms on int8 or fp16 activations - both an approximation the card does not have; with the two int8 forms
+   losing, not built. Dropped; the open item stays (the bound: ~10.7 ms of q4_K a token at 120-340 GB/s, the cards' ~500).
+2. **A verify pass costing about one token.** The 1214 DSpark drafter exists (Unsloth's `dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`,
+   revision d84dcdef, sha256 adb95a4e...c887 checked; `/var/mnt/2TBSSD/ds1214-dspark/`). Timed: a 2-row pass 89.6 ms, a 3-row
+   pass 127.9 ms against 49.1 ms for one token (code, steady): each row brings its experts (reads a pass 11.8 / 28.1 against 6.5
+   a token). With item 14 the drafts give the served text exactly; 256 tokens, one run each:
+
+   | | code (1,634): tg, drafts kept | prose (short): tg, drafts kept |
+   |---|---|---|
+   | plain (served, no towers) | 16.47 | 19.16 |
+   | towers loaded, no drafts | 15.26 | 16.14 |
+   | 1 draft | 16.63, 122 / 134 | 15.53, 93 / 162 |
+   | 2 drafts | 17.69, 163 / 180 | 17.21, 118 / 223 |
+   | stop + adaptive, up to 4 (`NS_DS41_DRAFT_STOP=1 NS_DS41_DRAFTS=4`) | **17.89 (+8.6%)**, 158 / 171 | 17.94 (-6.4%), 97 / 167 |
+
+   Every one of these texts is the plain card's md5 (code d7c3082b, short 7d43a759). Not a default (prose loses; the towers take
+   6.7 GB of VRAM); a code card could take it (`NS_DS41_MTP=1 NS_DS41_DRAFTER=... NS_DS41_DRAFT_STOP=1 NS_DS41_DRAFTS=4`).
+3. **One graph per decode pass.** Bound: the breakdown's compute segments (35.8 ms a token exact, 30.9 `-fast`) equal the
+   kernels' own device time from unitrace (35.9 / 31.6 ms): there are no launch gaps for a graph to close, and the host submits
+   the attention half in 2.9 / 0.9 ms against its 11.2 / 7.5 ms on the cards. Not built.
+4. **Split attention for decode.** Already there (`NS_DS41_ATTN_SPLIT`, the XMX split form with a merge). The attention half
+   is flat with context - 18.7 ms (both cards) at 3.9K, 18.7 at 11.8K, 19.0 at 28.7K - and the attention kernel itself 1.6 ms a
+   token (unitrace): the indexer's top-k keys bound the cells, so nothing grows to split further. Not changed.
+5. **Greedy argmax on the GPU** (`NS_DS41_GPU_ARGMAX=1`): steady 50.16 / 50.21 / 50.24 / 50.21 / 49.81 / 49.91 against base
+   50.51 / 50.44 / 50.44 / 50.06 / 49.94 (two windows, five or six runs; one disturbed base run left out): -0.15 to -0.35 ms paired,
+   median -0.26 ms, under the 0.5 ms bar. Same text. Off.
+6. **A second stream / overlap.** The idle segments are the host turn (drive reads, 4.9 / 2.3 ms) and copy waits (4.2 /
+   1.1 ms); as on 1017, nothing routing-independent is left to put there (the routers and guesses already run before the read
+   back, which is 0.00 ms idle). Not built.
+7. **A pool of free VRAM slots for swaps.** Already there (`NS_DS41_SPARE`, 8 a store). Measured: `SPARE=0` 55.17 ms (+4.7),
+   16: 50.79 / 50.61 (+0.2, more reads: 6.26 against 6.15 a token). Kept at 8. The copy wait left (4.2 ms B70) is the up copies'
+   own time: 30 a token, 9.6 ms on the lanes.
+8. **Radix top-k for the indexer.** Already a radix select below 196K keys (two levels above). Bound: the top-k is 0.21 s of the
+   29K prompt's ~80 s of device time (unitrace), and at 32K keys 1.0 ms per 1,024 rows against 7.7 ms of scores (B70;
+   `NS_DS41_IDX_BENCH`, now runnable on the Unsloth form); decode 0.23 ms a token. Not changed.
+9. **The expert cache following decode.** Decode already swaps every miss into VRAM and the host tier is LRU. One more
+   change tried: a prompt pass's experts moved out of the lent slots kept in host memory and copied back up at decode
+   (`NS_DS41_RESTORE`): it found 4-8 experts a run to restore (a 16K-chunk pass takes back almost nothing that was in use),
+   steady 50.41 against 50.35 ms, `-fast` the same. Reverted.
+10. **Host experts copied up during prompts (the staging ring).** There, 24 slots. `NS_DS41_PROMPT_RING=48`: pp 309.7 / 297.2 /
+   274.7 against the base's 263-307 (pp spread ~8% run to run), decode slower (50.37 ms: the ring's VRAM is out of the stores,
+   reads 6.29 against 6.15); 12: pp 247. The waves are bound by the drive's reads (`NS_DS41_PIPE_LOG=2`: a layer's ~40 VRAM
+   experts 20 ms, its ~280 others in 24-28 waves 180-270 ms). Kept at 24.
+11. **Grouped tensor-core expert products for prompts.** The Unsloth form's experts are expanded to fp16 and multiplied by
+   oneMKL (the XMX product from indices is the VQ file's). Bound: leaving the expansion out (`NS_DS41_BOUND_NODEQ=1`, wrong
+   output; prompt only, two runs each) pp doc3k 288 -> 744, p8k 471 -> 749, long32k 626 -> 932. But the expansion is also what
+   waits for an expert's staged copy, so that bound holds the prompt's copy waits too. Split them: the expansion kernel
+   rewritten (`NS_DS41_DEQ_V=2`: a fixed grid of work-groups, the type's grid into local memory once a work-group instead of
+   once per 4 KB of output, 32-bit indices, 16-byte stores; the same values) is 1.8x faster on the device (unitrace at 29K:
+   11.0 -> 6.0 s summed over both cards) and moves pp only p8k 454.6 -> 462.3 (medians of 5 / 4), long32k 631 -> 639 (4 each),
+   doc3k within its noise: most of the bound is the copies, which the drive's reads set. Kept the faster expansion (exact,
+   every md5 the same); the product from the blocks (tricks item 20) not built - its prize is small next to the copies,
+   and it would change the prompt's sums (the exact card's text).
+12. **2048-row prompt passes** (`NS_PREFILL_CHUNK=2048`): doc3k pp 229 against ~280, p8k pp 271 against 473 (-43%). Dropped.
+   (The text differs too: chunking changes the prompt's sums.)
+13. **The two-launch mHC read** (`NS_DS41_FUSE2=8`): 50.23 / 50.17 / 50.41 / 49.99 / 49.95 / 49.89 against the base above:
+   median -0.25 ms; with the GPU argmax 49.80 / 49.85 / 49.79 (-0.3 against that window's base). Same text. Under the bar, off.
+14. **Exact verify rows.** Found and fixed (kept, `NS_DS41_ROW_EXACT`, default on): three things differed with the row
+   count - (a) an expert two rows share went to the float32 multi-column kernel instead of the split-Q8 one-column one, (b) the
+   router and the next layer's guess (float32) ran as per-row oneMKL GEMMs instead of the one-token `gemv2`, (c) the host's
+   routing took sqrt(softplus) from libm where one-token decode routes on the GPU. Now an expert's rows are one-column
+   entries, the router pair runs a row at a time on `gemv2`, and the host-routed rows' sqrt(softplus) comes from the GPU
+   (`ns_ds41_sqrt_softplus`, route1's expression). spec-check (short prompt, 40 tokens): 2-row passes max |diff| 1.0e-1 of the
+   logits and 8 of 78 top-1 flips before, **0 and 0** after; 3-row passes 0 of 114. Batches stay exact and as fast (batch-check
+   4 x 64: 18.26 against 18.18 tok/s together). Single-token decode is untouched (every plain md5 the same).
+
+**Kept this round:** `NS_DS41_ROW_EXACT` (item 14, default on; 72bac62c) and `NS_DS41_DEQ_V=2` (item 11's measurement,
+default on; 0e63d131). Neither changes a one-token decode or a prompt's numbers: every exact md5 is main's.
+
+| rung (tokens out) | exact, main (this window) | exact, round 2 | `-fast`, main | `-fast`, round 2 |
+|---|---|---|---|---|
+| short (256) | tg 19.16 | tg 19.19 (7d43a759) | tg 26.87 (round 1) | tg 26.87 |
+| code, 1,634 (256) | pp 196.9, tg 16.57 | pp 197.3, tg 16.48 (d7c3082b) | pp 291.1, tg 24.45 | pp 288.9, tg 24.41 |
+| doc3k, 3,924 (512) | pp 304.8, tg 18.34, steady 50.35 ms (n = 3) | pp 304.7, tg 18.37, steady 50.34 (n = 3; 32930ba1) | pp 405.6, tg 26.42, steady 35.95 (n = 3) | pp 369-407, tg 26.44, steady 35.98 |
+| p8k, 11,756 (128) | pp 454.5, tg 15.03 | pp 459.8, tg 15.04 (ad8a2e49) | pp 512.1, tg 22.96 (round 1) | pp 514.5, tg 22.82 |
+| long32k, 28,742 (128) | pp 632.6, tg 15.03 | pp 652.2, tg 14.99 (82d64dcd) | pp 639.4, tg 22.74 (round 1) | pp 676.8, tg 20.52 (one run) |
+
+(The long rungs' tg at 128 tokens moves by ~1 tok/s run to run with the box; the prompt-only medians above are the pp
+evidence. The `-fast` long32k tg is a single run beside the round-1 number; not a regression the code could cause - nothing
+on its decode path changed.) The drafting option (item 2) is exact now and +8.6% on code, -6.4% on prose.

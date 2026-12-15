@@ -198,6 +198,11 @@ The measured gains, so a trick can be weighed before it is copied. Before -> aft
 - 1214 (2026-12-15): the replica of shards 2-5 on the second drive (30%, split reads) and 1214's own expert profile:
   exact doc3k pp 243 -> 283, tg 15.8 -> 18.4; `-fast` tg 23.2 -> 26.4; long32k exact tg 11.2 -> 13.5 (ports/deepseek41-1214.md,
   Speed).
+- 1214 round 2 (2026-12-15): verify rows bit-identical to one-token rows (`NS_DS41_ROW_EXACT`: an expert's rows as one-column
+  split-Q8 entries, the router pair a row at a time, host routing's sqrt(softplus) from the GPU): spec-check 1e-1 -> 0, and with
+  it DSpark drafting gives the served text - code tg 16.47 -> 17.89 with the 1214 drafter (prose loses: 19.16 -> 17.94, so
+  not a default). The prompt's fp16 expansion of the experts with a fixed grid of work-groups (`NS_DS41_DEQ_V=2`): pp p8k
+  +1.7%, long32k +1.2%, the same values (ports/deepseek41-1214.md, Speed round 2).
 - Dense weights requantized to q4_K (`-fast`, approximate): tg ~+2 tok/s, perplexity +1.7% (deepseek41-unsloth.md:77-79).
 - On the VQ file (deepseek41.md:63-117): the indexer on XMX pp at 35K 476 -> 581 tok/s; 0.75 GiB free instead of
   1.5: tg +4-9%; next-layer file read-ahead tg 20.4 / 19.9 -> 22.9 / 21.0 tok/s (story / code); GPU routing tg 21.97
@@ -310,6 +315,14 @@ should be re-measured, not assumed.
   against ~23 sustained over a 12,000-token prose novel. The expert cache has to warm to the text; until it has, the
   drive's reads dominate (6-12 s of waits per 256 tokens; attention is ~2 ms of a ~70 ms token).
   deepseek41-unsloth.md:42-43; ladder `Reading it` (line 37); TODO.md:34-35.
+- **1214 round 2** (2026-12-15, ports/deepseek41-1214.md, Speed round 2; doc3k steady, medians of 3-6 runs): the GPU argmax
+  (-0.26 ms) and `NS_DS41_FUSE2=8` (-0.25 ms) again under the 0.5 ms bar; `NS_DS41_SPARE` 16 (+0.2 ms) and 0 (+4.7: the pool
+  is worth keeping); `NS_DS41_PROMPT_RING` 48 / 12 (pp in the noise, decode +0.4 ms with 48); 2,048-row prompt chunks (pp p8k
+  473 -> 271); the `-fast` card's q4_K products on int8 activations, shared (`NS_DS41_Q4K=0`, +1.0 ms) or the silo's split-Q8
+  (+4.1 ms), and the dense matrices left in Q8_0 (+3.1 ms); restoring the experts a prompt pass took out of the lent slots
+  (4-8 of them a run: nothing to gain). Bounded and not built: SYCL graphs (the breakdown's compute segments equal the
+  kernels' device time: no gaps), a second stream (nothing routing-independent for the idle segments), split attention
+  (there; flat with context), a radix top-k (there below 196K keys; 0.3% of a 29K prompt).
 
 ### glm5next
 
@@ -514,6 +527,8 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
 18. **deepseek41: SYCL graphs for the attention half of decode** (deepseek41.md:175-176): ~700 kernels a token a GPU,
     ~6 ms of gaps between them (deepseek41.md:119-120). qwen4exp and qwen3tts use graphs; on qwen35 they gave nothing
     because the host kept ahead (environment.md:201) - check device time against wall time first (lessons.md:33).
+    1214 (2026-12-15): checked - unitrace's kernel time a token (35.9 ms exact, 31.6 `-fast`) equals the breakdown's compute
+    segments (35.8 / 30.9): no gaps left. Closed.
 19. **deepseek41: a better guess than GUESS_HIT for read-ahead**, the profile from many more prompts (TODO.md:39); one
     recalibration already took tg 8.7 -> 14 (deepseek41-unsloth.md:63-65).
     1214 (2026-12-15): its hit rates are a little lower (0.93 0.85 0.76 0.64 0.52 0.38 ...), which moves only the 6th rank
@@ -523,6 +538,11 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
 20. **deepseek41: one decode for all of an expert's tokens in the prompt's XMX product** (local memory, many token tiles;
     deepseek41.md:180-181). glm5next's work-group-shared ESIMD decode is the model (TODO.md:140-146), and qwen4exp's
     int8 DPAS (pp +20-49% at 2K) another. Only worth it once item 1 stops the drive from bounding the prompt.
+    1214 (2026-12-15): the Unsloth form has no XMX product from its blocks at all - its experts are expanded to fp16 and
+    multiplied by oneMKL. Leaving the expansion out (`NS_DS41_BOUND_NODEQ=1`, wrong output) takes pp doc3k 288 -> 744,
+    p8k 471 -> 749, long32k 626 -> 932, but that also drops the GEMMs' waits for the staged copies; an expansion kernel 1.8x faster
+    (unitrace: 11.0 -> 6.0 s of device time at 29K) moved pp only 1-2%, so most of that bound is the copies, not the expansion. A product from the blocks also changes the
+    prompt's sums (the exact card's text): needs the user's word.
 21. **glm5next: the B65's prompt stage**: the B65's stage is the longer one (its MLA attention 4.2 s at
     36K; TODO.md:177), the ESIMD gate | up past 128 tokens on the B65 (TODO.md:151), the shares by need both ways
     (TODO.md:182).
