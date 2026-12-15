@@ -355,7 +355,7 @@ not follow the reads' timing. Same experts, same products: md5s unchanged.
 md5s with it: doc3k 32930ba1, short 7d43a759, code d7c3082b, p8k ad8a2e49, long32k 82d64dcd, `-fast` doc3k 4a58fe56, `-draft`
 code d7c3082b (the plain card's) - all the baselines'. Breakdown (doc3k): copy wait B70 4.16 -> 3.61, B65 1.06 -> 0.94 ms;
 the host turn the same (4.8 / 2.0 ms: the drives). `-fast` reads 1.57 experts a token (cold-skip), so it has little to
-overlap. pp is the prompt pass's, which it does not touch: p8k prompt-only 479.0 against 479.2 tok/s (medians of 4, interleaved).
+overlap. The committed build (18338431), default against `NS_DS41_PIPE_UP=0`: doc3k steady 49.48 / 49.48 against 50.17 / 50.09 ms, tg 18.69 against 18.38; short tg 19.49 (7d43a759). pp is the prompt pass's, which it does not touch: p8k prompt-only 479.0 against 479.2 tok/s (medians of 4, interleaved).
 
 Measured and not kept, with it on: the copies up alternating over both copy lanes (`NS_DS41_UP_LANES=2`, the downs' lane 0
 too, a 16-byte join copy for the products' one ticket): 49.42 against 49.38 ms, copy wait 3.61 the same - the copies are not
