@@ -818,29 +818,70 @@ pub fn tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
     if qwen { qwen_tool_calls(answer) } else { glm_tool_calls(answer) }
 }
 
-/// DeepSeek-V3 / R1's chat template (`tokenizer.chat_template`), its text-only, tool-free path: the BOS token, the
-/// system messages joined, `<｜User｜>` turns, assistant turns without their thinking (the template keeps what follows
-/// `</think>`) and closed by the end-of-sentence token, then `<｜Assistant｜>` to generate. R1 thinks without being
-/// asked (it opens with `<think>`); it has no effort levels.
+/// DeepSeek-V3 / R1's chat template (`tokenizer.chat_template`): the BOS token, the system messages joined, `<｜User｜>`
+/// turns, assistant turns without their thinking (the template keeps what follows `</think>`) and closed by the
+/// end-of-sentence token, then `<｜Assistant｜>` to generate. R1 thinks without being asked (it opens with `<think>`);
+/// it has no effort levels. The template's tool markers are written for a conversation that has them (an assistant's
+/// calls as `<｜tool▁calls▁begin｜>` ... json blocks, tool messages as `<｜tool▁outputs▁begin｜>` ...), quirks included (its
+/// `is_first` and `is_output_first` flags are never reset, so a second round of calls or outputs has no opening mark);
+/// the template lists no tool definitions, so a request's tools are not in the prompt (R1 was not trained to call tools).
 pub fn deepseek_chat(messages: &[Message], _effort: Effort, _tools: &[String]) -> String {
     let mut s = String::from("<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>");
     let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content).collect();
     s += &system.join("\n\n");
+    let (mut is_first, mut is_tool, mut output_first) = (false, false, true);
     for m in messages {
         match m.role {
             "user" => {
+                is_tool = false;
                 s += "<\u{ff5c}User\u{ff5c}>";
                 s += m.content;
             }
+            "assistant" if !m.calls.is_empty() => {
+                is_tool = false;
+                for c in m.calls {
+                    let call = format!("<\u{ff5c}tool\u{2581}call\u{2581}begin\u{ff5c}>function<\u{ff5c}tool\u{2581}sep\u{ff5c}>{}\n```json\n{}\n```<\u{ff5c}tool\u{2581}call\u{2581}end\u{ff5c}>", c.name, dsml::args_json(&c.args));
+                    if is_first {
+                        s += "\n";
+                    } else {
+                        s += "<\u{ff5c}Assistant\u{ff5c}>";
+                        s += m.content;
+                        s += "<\u{ff5c}tool\u{2581}calls\u{2581}begin\u{ff5c}>";
+                        is_first = true;
+                    }
+                    s += &call;
+                }
+                s += "<\u{ff5c}tool\u{2581}calls\u{2581}end\u{ff5c}><\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>";
+            }
             "assistant" => {
-                s += "<\u{ff5c}Assistant\u{ff5c}>";
-                s += m.content.rsplit("</think>").next().unwrap_or("");
+                if is_tool {
+                    s += "<\u{ff5c}tool\u{2581}outputs\u{2581}end\u{ff5c}>";
+                    s += m.content;
+                    is_tool = false;
+                } else {
+                    s += "<\u{ff5c}Assistant\u{ff5c}>";
+                    s += m.content.rsplit("</think>").next().unwrap_or("");
+                }
                 s += "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>";
+            }
+            "tool" => {
+                is_tool = true;
+                if output_first {
+                    s += "<\u{ff5c}tool\u{2581}outputs\u{2581}begin\u{ff5c}>";
+                    output_first = false;
+                }
+                s += "<\u{ff5c}tool\u{2581}output\u{2581}begin\u{ff5c}>";
+                s += m.content;
+                s += "<\u{ff5c}tool\u{2581}output\u{2581}end\u{ff5c}>";
             }
             _ => {}
         }
     }
-    s += "<\u{ff5c}Assistant\u{ff5c}>";
+    if is_tool {
+        s += "<\u{ff5c}tool\u{2581}outputs\u{2581}end\u{ff5c}>";
+    } else {
+        s += "<\u{ff5c}Assistant\u{ff5c}>";
+    }
     s
 }
 
@@ -2099,6 +2140,9 @@ mod dsml_tests_1017;
 
 #[cfg(test)]
 mod dsml_tests_v4;
+
+#[cfg(test)]
+mod dsml_tests_r1;
 
 #[cfg(test)]
 mod tests {

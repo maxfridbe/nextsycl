@@ -15,7 +15,7 @@ gpus: all
 streams: true                   # experts beyond VRAM and pinned memory read from the file while it serves: keep it on the fastest drive
 vram_gib: 30.0
 ctx: '32768'
-tools: false
+tools: false                    # R1's template has no tool definitions (only tool-call and output marks for a history), and R1 was not trained to call tools; the history marks are written if a client sends them (nextsycl_tok::deepseek_chat)
 tasks: false
 env: {}
 files:
