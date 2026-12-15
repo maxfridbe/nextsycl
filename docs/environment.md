@@ -1017,6 +1017,9 @@ engine's settings (NS_PREFETCH, NS_NGRAM, NS_PREFILL_CHUNK, NS_PROFILE, ...).
 | `NS_DS41_Q4K_R` | 4 | Experiment: rows a sub-group of decode's q4_K products (1, 2 or 4) | kernels:llm deepseek41 |
 | `NS_DS41_Q4K_COLS` | 2 | decode's q4_K products decode each weight once for all of a pass's columns from this many columns (a verify pass; the same arithmetic a column as the one-column kernel, so verify rows stay bit-identical); 1 one column too, 0 never | kernels:llm deepseek41 |
 | `NS_DS41_Q4K_MAGIC` | 0 | Experiment: 1: decode's q4_K products turn the nibbles into floats by their bits (1 + q/16, no conversion; the sums rounded differently) | kernels:llm deepseek41 |
+| `NS_DS41_Q4K_XMX` | 1 | decode's q4_K products (the `-fast` card's dense matrices, `NS_DS41_DENSE_Q4K`) on XMX: an ESIMD thread a tile of 16 rows, the nibbles in by transposed 2D loads as DPAS's packed fp16 B operand (1024 + q), x to half (rel. error ~3e-4 against float32's ~2e-7); a column's sums the same for any column count. 0: the float32 kernels (`-fast` doc3k steady 35.84 -> 33.55 ms; docs/ports/deepseek41-1214.md, Speed round 3) | kernels:llm deepseek41 |
+| `NS_DS41_Q4K_XMX_S` | 0 (by shape) | Experiment: threads a tile of the XMX q4_K products splits its blocks over (1..32; 0: three for five blocks or fewer, else about `NS_DS41_Q4K_XMX_TT` threads, a thread at least five blocks) | kernels:llm deepseek41 |
+| `NS_DS41_Q4K_XMX_TT` | 640 | Experiment: the threads the XMX q4_K products' split aims for | kernels:llm deepseek41 |
 | `NS_DS41_VQ_RPG` | 8 | Experiment: sub-groups a work-group of the VQ decode products | kernels:llm deepseek41 |
 | `NS_DS41_VQ_RPS` | 1 | Experiment: rows a sub-group of the VQ decode products takes in turn | kernels:llm deepseek41 |
 | `NS_DS41_Q4K` | on | 0: decode's q4_K products through the shared Q8_1 quantization and product (o_a a launch a group) instead of this engine's float32 kernel | llm deepseek41 |

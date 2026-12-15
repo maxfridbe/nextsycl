@@ -6,7 +6,10 @@
 #include "ds41.h"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
 #include <cstdint>
+#include <cstdlib>
+#include <algorithm>
 
 namespace {
 struct BlockQ4K {
@@ -251,6 +254,160 @@ void q4k_rows2(sycl::queue& q, const BlockQ4K* wb1, int64_t rows1, const BlockQ4
     });
 }
 
+// ---- The same products on XMX (NS_DS41_Q4K_XMX): an ESIMD thread takes 16 rows and a slice of the blocks; each 32-byte
+// quarter of a block's nibbles comes in by one transposed 2D load as 16 rows x 8 dwords, which is already DPAS's packed B
+// operand when each dword's bytes are read as the pairs (0, 2) and (1, 3): a nibble pair masked out of each dword and
+// OR'ed with 0x6400 is two halves 1024 + q, exact, with no conversion. x goes to half (even and odd values its two A
+// operands), the 1024 x sum(x) the bias added is taken off a sub-block at a time, the mins against x's float32 sums.
+// One DPAS a column (RepeatCount = columns): a column's sums the same for any column count. A work-group's threads split
+// a tile's blocks and add their partial sums through local memory in a fixed order.
+namespace xe = sycl::ext::intel::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
+using half = sycl::half;
+
+struct XArgs {
+    const uint32_t* w1;
+    const uint32_t* w2;
+    int tiles1, nb, rows1, rows2;
+    const float* x;
+    int64_t xcs, rpg, xgs, ycs;
+    float* y1;
+    float* y2;
+    int t;
+};
+
+// the 8 bytes of two packed dwords (a sub-block's 6-bit scales or mins, 4 a dword) as floats: byte j of lo for j < 4
+SYCL_ESIMD_FUNCTION inline xe::simd<float, 16> byte_f(xe::simd<uint32_t, 16> v, int j) {
+    xe::simd<uint32_t, 16> b = (v >> (8 * j)) & 0xFFu;
+    return xe::simd<float, 16>(b);
+}
+
+template <int MC>
+void q4k_xmx(sycl::queue& q, const XArgs& a, int tiles, int S) {
+    q.parallel_for(sycl::nd_range<1>((size_t) tiles * S, (size_t) S), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        using namespace sycl::ext::intel::esimd;
+        slm_init<32 * MC * 16 * 4>();
+        const int tile = (int) it.get_group(0), s = (int) it.get_local_id(0), ns = (int) it.get_local_range(0);
+        const bool second = tile >= a.tiles1;
+        const uint32_t* w = second ? a.w2 : a.w1;
+        const int r0 = (second ? tile - a.tiles1 : tile) * 16;
+        const int rows = second ? a.rows2 : a.rows1;
+        float* y = second ? a.y2 : a.y1;
+        const float* xr = a.x + (a.rpg > 0 ? (r0 / a.rpg) * a.xgs : 0);
+        const int nb = a.nb, t = a.t;
+        const unsigned pitch = (unsigned) nb * 144u - 1u, hgt = (unsigned) rows - 1u;
+        const int b0 = nb * s / ns, b1 = nb * (s + 1) / ns;
+        simd<float, 16 * MC> acc = 0.f;
+        constexpr uint32_t MAG = 0x64006400u, NIB = 0x000F000Fu;
+        for (int b = b0; b < b1; ++b) {
+            // the block's 16 rows: d, dmin and scales (4 dwords a row), and its nibbles' four 32-byte quarters transposed
+            const int xd = b * 36;
+            simd<uint32_t, 64> hdr = load_2d<uint32_t, 4, 16, 1, false, false>(w, pitch, hgt, pitch, xd, r0);
+            simd<uint32_t, 128> T0 = load_2d<uint32_t, 8, 16, 1, true, false>(w, pitch, hgt, pitch, xd + 4, r0);
+            simd<uint32_t, 128> T1 = load_2d<uint32_t, 8, 16, 1, true, false>(w, pitch, hgt, pitch, xd + 12, r0);
+            simd<uint32_t, 128> T2 = load_2d<uint32_t, 8, 16, 1, true, false>(w, pitch, hgt, pitch, xd + 20, r0);
+            simd<uint32_t, 128> T3 = load_2d<uint32_t, 8, 16, 1, true, false>(w, pitch, hgt, pitch, xd + 28, r0);
+            // the columns' x of this block: halves (A operands) and the sub-blocks' sums (float32, and of the halves)
+            simd<half, 256 * MC> xh;
+            simd<float, 8 * MC> sf, sh;
+#pragma unroll
+            for (int c = 0; c < MC; ++c) {
+                simd<float, 256> xf = 0.f;
+                if (c < t) xf = block_load<float, 256>(xr + c * a.xcs + b * 256, properties{alignment<16>});
+                simd<half, 256> h = xf;
+                xh.template select<256, 1>(256 * c) = h;
+                simd<float, 256> hf = h;
+                simd<float, 128> p = xf.template select<128, 2>(0) + xf.template select<128, 2>(1);
+                simd<float, 64> p2 = p.template select<64, 2>(0) + p.template select<64, 2>(1);
+                simd<float, 32> p3 = p2.template select<32, 2>(0) + p2.template select<32, 2>(1);
+                simd<float, 16> p4 = p3.template select<16, 2>(0) + p3.template select<16, 2>(1);
+                sf.template select<8, 1>(8 * c) = p4.template select<8, 2>(0) + p4.template select<8, 2>(1);
+                simd<float, 128> g = hf.template select<128, 2>(0) + hf.template select<128, 2>(1);
+                simd<float, 64> g2 = g.template select<64, 2>(0) + g.template select<64, 2>(1);
+                simd<float, 32> g3 = g2.template select<32, 2>(0) + g2.template select<32, 2>(1);
+                simd<float, 16> g4 = g3.template select<16, 2>(0) + g3.template select<16, 2>(1);
+                sh.template select<8, 1>(8 * c) = g4.template select<8, 2>(0) + g4.template select<8, 2>(1);
+            }
+            // the 16 rows' d, dmin and packed 6-bit scales / mins (q4_K's get_scale_min_k4, four bytes at a time)
+            simd<uint32_t, 16> h0 = hdr.template select<16, 4>(0), s0 = hdr.template select<16, 4>(1), s1 = hdr.template select<16, 4>(2),
+                               s2 = hdr.template select<16, 4>(3);
+            simd<uint16_t, 32> dh = h0.template bit_cast_view<uint16_t>();
+            simd<uint16_t, 16> dlo = dh.template select<16, 2>(0), dhi = dh.template select<16, 2>(1);
+            simd<float, 16> d = simd<half, 16>(dlo.template bit_cast_view<half>()), dmin = simd<half, 16>(dhi.template bit_cast_view<half>());
+            const simd<uint32_t, 16> scA = s0 & 0x3F3F3F3Fu, mA = s1 & 0x3F3F3F3Fu;
+            const simd<uint32_t, 16> scB = (s2 & 0x0F0F0F0Fu) | ((s0 >> 2) & 0x30303030u), mB = ((s2 >> 4) & 0x0F0F0F0Fu) | ((s1 >> 2) & 0x30303030u);
+            simd<float, 16 * MC> P = 0.f, M = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const simd<uint32_t, 128>& T = j < 2 ? T0 : j < 4 ? T1 : j < 6 ? T2 : T3;
+                const int sft = (j & 1) * 4;
+                simd<uint32_t, 128> be = ((T >> sft) & NIB) | MAG;
+                simd<uint32_t, 128> bo = ((T >> (sft + 8)) & NIB) | MAG;
+                simd<half, 16 * MC> ae, ao;
+#pragma unroll
+                for (int c = 0; c < MC; ++c) {
+                    ae.template select<16, 1>(16 * c) = xh.template select<16, 2>(256 * c + 32 * j);
+                    ao.template select<16, 1>(16 * c) = xh.template select<16, 2>(256 * c + 32 * j + 1);
+                }
+                simd<float, 16 * MC> D = xmx::dpas<8, MC, float, half, half>(simd<half, 256>(be.template bit_cast_view<half>()), ae);
+                D = xmx::dpas<8, MC, float, float, half, half>(D, simd<half, 256>(bo.template bit_cast_view<half>()), ao);
+                const simd<float, 16> sc = byte_f(j < 4 ? scA : scB, j & 3), mn = byte_f(j < 4 ? mA : mB, j & 3);
+#pragma unroll
+                for (int c = 0; c < MC; ++c) {
+                    const float shv = sh[8 * c + j], sfv = sf[8 * c + j];
+                    simd<float, 16> dc = D.template select<16, 1>(16 * c);
+                    dc -= 1024.f * shv;
+                    P.template select<16, 1>(16 * c) += sc * dc;
+                    M.template select<16, 1>(16 * c) += mn * sfv;
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < MC; ++c)
+                acc.template select<16, 1>(16 * c) += d * P.template select<16, 1>(16 * c) - dmin * M.template select<16, 1>(16 * c);
+        }
+        if (ns == 1) {
+#pragma unroll
+            for (int c = 0; c < MC; ++c)
+                if (c < t) block_store<float, 16>(y + c * a.ycs + r0, acc.template select<16, 1>(16 * c));
+            return;
+        }
+        slm_block_store<float, 16 * MC>((uint32_t) (s * MC * 64), acc);
+        barrier();
+        if (s == 0) {
+            simd<float, 16 * MC> sum = slm_block_load<float, 16 * MC>(0);
+            for (int k = 1; k < ns; ++k) sum += slm_block_load<float, 16 * MC>((uint32_t) (k * MC * 64));
+#pragma unroll
+            for (int c = 0; c < MC; ++c)
+                if (c < t) block_store<float, 16>(y + c * a.ycs + r0, sum.template select<16, 1>(16 * c));
+        }
+    });
+}
+
+// the XMX form for these matrices, or false (then the float32 kernels): rows of whole tiles, aligned surfaces and x
+bool q4k_xmx_go(sycl::queue& q, const void* w1, int64_t rows1, const void* w2, int64_t rows2, int64_t cols, const float* x, int64_t xcs, int64_t rpg,
+                int64_t xgs, float* y1, float* y2, int64_t ycs, int64_t t) {
+    static const int on = [] { const char* v = std::getenv("NS_DS41_Q4K_XMX"); return v ? std::atoi(v) : 1; }();
+    static const int fixed_s = [] { const char* v = std::getenv("NS_DS41_Q4K_XMX_S"); return v ? std::atoi(v) : 0; }();
+    static const int target = [] { const char* v = std::getenv("NS_DS41_Q4K_XMX_TT"); return v ? std::atoi(v) : 640; }();
+    if (!on || t < 1 || t > 8 || cols % 256 != 0 || rows1 % 16 != 0 || rows2 % 16 != 0 || (rpg > 0 && rpg % 16 != 0)) return false;
+    if (((uintptr_t) w1 & 63) || (w2 && ((uintptr_t) w2 & 63)) || ((uintptr_t) x & 15) || (t > 1 && (xcs % 4 != 0))) return false;
+    if (cols / 256 * 144 > (1 << 24) || rows1 > (1 << 24) || rows2 > (1 << 24)) return false;
+    XArgs a{static_cast<const uint32_t*>(w1), static_cast<const uint32_t*>(w2), (int) (rows1 / 16), (int) (cols / 256), (int) rows1, (int) rows2, x, xcs, rpg,
+            xgs, ycs, y1, y2, (int) t};
+    const int tiles = (int) ((rows1 + rows2) / 16);
+    if (tiles == 0) return true;
+    // a tile's blocks split over S threads (measured per shape on both cards, docs/ports/deepseek41-1214.md): q_b's five
+    // blocks three ways; otherwise ~640 threads, a thread at least 5 blocks (q_a + kv 4, o_a and o_b 2, gate + up 3, down 1)
+    int S = fixed_s;
+    if (S <= 0) S = a.nb <= 6 ? 3 : std::min((target + tiles - 1) / tiles, std::max(1, a.nb / 5));
+    S = std::max(1, std::min({S, a.nb, 32}));
+    if (t == 1) q4k_xmx<1>(q, a, tiles, S);
+    else if (t == 2) q4k_xmx<2>(q, a, tiles, S);
+    else if (t <= 4) q4k_xmx<4>(q, a, tiles, S);
+    else q4k_xmx<8>(q, a, tiles, S);
+    return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -259,6 +416,7 @@ int ns_ds41_q4k_mv(ns_gpu* g, const void* w, int64_t rows, int64_t cols, const f
                    int64_t t) {
     NS_TRY
     if (cols % 256 != 0 || t < 1 || t > 8) return ns_fail("ns_ds41_q4k_mv: cols a multiple of 256, 1..8 columns");
+    if (q4k_xmx_go(g->q, w, rows, nullptr, 0, cols, x, xcs, rpg, xgs, y, nullptr, ycs, t)) return 0;
     static const int rows_sg = [] { const char* v = std::getenv("NS_DS41_Q4K_R"); return v ? std::atoi(v) : 4; }();
     // several columns (a verify pass): each weight decoded once for all of them, the same arithmetic a column as the
     // one-column kernel's (NS_DS41_Q4K_COLS: 0 never, 1 one column too; default: from two)
@@ -343,6 +501,7 @@ int ns_ds41_q4k_mv(ns_gpu* g, const void* w, int64_t rows, int64_t cols, const f
 int ns_ds41_q4k_mv2(ns_gpu* g, const void* w1, int64_t rows1, const void* w2, int64_t rows2, int64_t cols, const float* x, float* y1, float* y2) {
     NS_TRY
     if (cols % 256 != 0 || rows1 % 4 != 0) return ns_fail("ns_ds41_q4k_mv2: cols a multiple of 256, the first matrix's rows of 4");
+    if (q4k_xmx_go(g->q, w1, rows1, w2, rows2, cols, x, 0, 0, 0, y1, y2, 0, 1)) return 0;
     q4k_rows2<4>(g->q, static_cast<const BlockQ4K*>(w1), rows1, static_cast<const BlockQ4K*>(w2), rows2, cols / 256, x, y1, y2);
     return 0;
     NS_CATCH

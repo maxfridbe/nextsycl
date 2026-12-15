@@ -185,7 +185,8 @@ int ns_ds41_mmvq_supported(int type, int64_t n_in);
 int ns_ds41_std_mmvq(ns_gpu* g, int type, const uint64_t* ptrs, const int32_t* meta, int64_t entries, const void* xs, int64_t ncols, float* y,
                      int64_t n_out, int64_t n_in);
 
-/* ---- q4k.cpp: y [t][ycs] = W . x for a q4_K W [rows][cols], t 1..8 columns of float32 x (column c at x + c xcs); with
+/* ---- q4k.cpp: y [t][ycs] = W . x for a q4_K W [rows][cols], t 1..8 columns of float32 x (column c at x + c xcs; on XMX with x in
+ * half unless NS_DS41_Q4K_XMX=0); with
  * rpg > 0, row r reads x + (r / rpg) xgs (o_a's groups: a row block its own input) */
 int ns_ds41_q4k_mv(ns_gpu* g, const void* w, int64_t rows, int64_t cols, const float* x, int64_t xcs, int64_t rpg, int64_t xgs, float* y, int64_t ycs,
                    int64_t t);

@@ -238,3 +238,58 @@ default on; 0e63d131). Neither changes a one-token decode or a prompt's numbers:
 (The long rungs' tg at 128 tokens moves by ~1 tok/s run to run with the box; the prompt-only medians above are the pp
 evidence. The `-fast` long32k tg is a single run beside the round-1 number; not a regression the code could cause - nothing
 on its decode path changed.) The drafting option (item 2) is exact now and +8.6% on code, -6.4% on prose.
+
+## Speed round 3: the -fast card's q4_K products on XMX
+
+Round 2's item 1, built (`kernels/llm/deepseek41/silo/q4k.cpp`, `q4k_xmx`; `NS_DS41_Q4K_XMX`, default on). The float32
+kernel was not short of bandwidth but of threads and instructions: a sub-group did 4 rows with 16 lanes over K, so q_a + kv
+(1,792 rows) launched 448 sub-groups for a card of 2,048 (B70) hardware threads, and q_b's 1,280 inputs (20 quarter-blocks)
+left lanes 4-15 idle half the time; every weight cost a shift, a mask, a conversion and an FMA.
+
+**The kernel.** An ESIMD thread takes 16 rows and a slice of the blocks. A block's 16 rows come in as five 2D block loads:
+d, dmin and the scales (4 dwords x 16 rows), and the 128 bytes of nibbles as four transposed loads of 8 dwords x 16 rows -
+which is already DPAS's packed B operand (a dword a row, 16 rows across), provided each dword's bytes are taken as the pairs
+(0, 2) and (1, 3): `(T >> s) & 0x000F000F | 0x64006400` is two halves 1024 + q, exact, for the cost of three vector ops a
+dword (no int-to-float conversion). x goes to half once a block (its even values one A operand, its odd the other); a
+sub-block is two fp16 DPAS (8 x 1 x 16, RepeatCount = columns), its 1024 x sum(x_half) taken off, times the row's 6-bit scale;
+the mins against x's float32 sums. A work-group's threads split a tile's blocks (S of them) and add their partial sums
+through local memory in a fixed order. With RepeatCount = the column count a column's sums are the same for 1..8 columns
+(checked bit for bit: column 0 of a 3-column product equals the 1-column one on every matrix, both cards), so the verify-row
+property `NS_DS41_ROW_EXACT` wants holds for these products too; the exact cards never run them (no `NS_DS41_DENSE_Q4K`).
+
+**Accuracy** (standalone bench on layer 1's q4_K cache files and random blocks, against a float64 product of the same q4_K
+weights): float32 kernel rel. rms error 1-3e-7, XMX 1-5e-4 (x's rounding to half; the int8 Q8_1 path of round 2 was ~4e-3,
+and q4_K itself against the file's Q8_0 ~4e-3). Splitting x into two halves (hi + lo, twice the DPAS) brought it to ~1-2e-5
+for 3-8% more time; not kept. Perplexity (`--score`, 700 tokens, teacher-forced) below.
+
+**Speed, one matrix, cold** (copies past the caches, us; float32 -> XMX at the chosen S):
+
+| product [rows x cols] | B70 float32 | B70 XMX | B65 float32 | B65 XMX |
+|---|---:|---:|---:|---:|
+| q_a + kv, one launch [1280 + 512 x 5120] | 23.2 | 12.7 (S 4) | 27.5 | 14.9 |
+| q_b [32768 x 1280] | 67.4 | 46.6 (S 3) | 99.6 | 49.1 |
+| o_a, 8 groups [8192 x 4096] | 44.1 | 42.2 (S 2) | 70.0 | 46.3 |
+| o_b [5120 x 8192] | 57.4 | 47.8 (S 2) | 72.9 | 45.5 |
+| shared gate + up, one launch [2304 + 2304 x 5120] | 34.8 | 27.6 (S 3) | 46.5 | 30.2 |
+| shared down [5120 x 2304] | 21.0 | 15.1 (S 1) | 27.4 | 16.1 |
+| a layer | 247.9 | 191.9 | 343.9 | 202.1 |
+
+The XMX form reads at 400-520 GB/s where the float32 one read 190-410. S (threads a tile) is by shape: three for q_b's five
+blocks, else ~640 threads with at least 5 blocks a thread (`NS_DS41_Q4K_XMX_S` / `_TT` to override); the sweep's best on
+each card is within ~2 us of it except o_a on the B65 (S 1: 42.9). Measured and not kept: the next block's loads issued
+before this block's arithmetic (no gain, 2-10% slower on the B65); the hi/lo split above.
+
+**End to end** (`-fast`, doc3k, 512 tokens, interleaved in one lock window, n = 3 each):
+
+| | float32 (`NS_DS41_Q4K_XMX=0`) | XMX |
+|---|---|---|
+| steady ms a token (steps 256-511) | 35.91 / 35.84 / 35.84 | 33.55 / 33.55 / 33.56 |
+| tg | 26.45 / 26.52 / 26.48 | 26.53 / 28.29 / 28.28 |
+| pp | 432.3 / 432.4 / 430.7 | 379.0 / 387.9 / 430.2 |
+
+Steady **35.84 -> 33.55 ms (-2.29 ms, -6.4%)**, tg 26.48 -> 28.28 (medians; the first XMX run's tg and the first two
+XMX runs' pp carry a disturbed first window, 91 ms, from the box). The kernel table's -56 us (B70) and -142 us (B65) a layer
+would be more; the rest of a layer's 31.6 ms of kernels and the copies did not move. Text: `-fast` doc3k md5 4a58fe56 ->
+7b35eb59 (an approximation's sums, expected). Perplexity, teacher-forced 700 tokens (`--score`, round 2's corpus):
+score1 3.7848 -> 3.7846, score2 4.2492 -> 4.2069 - no loss (the score passes' 8-row q4_K products are faster too: 263 ->
+210 ms a pass). The exact card (no q4_K) with the new silo: doc3k md5 32930ba1, unchanged.
