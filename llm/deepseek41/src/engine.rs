@@ -1236,7 +1236,9 @@ impl Store {
 type LoopPass<'a> = (usize, Option<&'a crate::looped::Looped>);
 
 /// the next layer's file experts a prompt pass already started: (layer, expert -> pinned slot and its reads)
-type PreReads = Option<(u64, HashMap<u64, (usize, Arc<RDone>)>)>;
+/// A layer's experts being read into the pinned prompt slots: expert -> its slot and its reads' completion
+type ReadMap = HashMap<u64, (usize, Arc<RDone>)>;
+type PreReads = Option<(u64, ReadMap)>;
 
 /// One GPU's share of the model.
 pub struct Part {
@@ -5971,7 +5973,7 @@ impl<'g> Ds41<'g> {
                 // the experts still to read, by their place in `away` (a wave's position wi * w ..)
                 // NS_DS41_PROMPT_AHEAD2: the layer after next's file experts (the same half of the slots), their reads started
                 // in the slots this layer's waves give up once its own are all started
-                let mut a2: Option<(Vec<u64>, usize, HashMap<u64, (usize, Arc<RDone>)>)> =
+                let mut a2: Option<(Vec<u64>, usize, ReadMap)> =
                     if refill && prompt_ahead2() && prompt_prefetch() && t >= prompt_prefetch_min() && p.layers.contains(&(l + 2)) && !p.stores_of(l + 2).is_empty() {
                         let v: Vec<u64> = (0..ne as u64).filter(|ex| !p.with_store(l + 2, *ex, |c| c.loc.contains_key(&(l + 2, *ex))).unwrap_or(true)).collect();
                         Some((v, 0, HashMap::new()))
