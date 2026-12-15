@@ -15,7 +15,7 @@ gpus: all
 streams: true                   # experts beyond VRAM and pinned memory read from the file while it serves: keep it on the fastest drive
 vram_gib: 30.0
 ctx: '131072'
-tools: false
+tools: true                     # V4-Flash prompt with DeepSeek's tools (DSML in the system turn; replies parsed into OpenAI tool_calls); checked against its reference encoder only, the files are archived
 tasks: false
 env: {}
 files:

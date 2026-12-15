@@ -883,7 +883,13 @@ pub fn janus_chat(messages: &[Message], _effort: Effort, _tools: &[String]) -> S
 /// turn as `<｜Assistant｜></think>` its answer `<｜end▁of▁sentence｜>` (earlier turns keep no thinking), then
 /// `<｜Assistant｜>` and `<think>` - or `</think>` at the low effort (V4's non-thinking mode).
 pub fn deepseek4_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
-    deepseek4_turns(messages, effort, tools, if matches!(effort.level(), Effort::Max) { DS4_EFFORT_HIGH } else { "" })
+    let pre = if matches!(effort.level(), Effort::Max) { DS4_EFFORT_HIGH } else { "" };
+    if dsml::needs_tools(messages, tools) {
+        if let Ok(p) = dsml::chat(messages, effort, tools, dsml::Dialect::V4, pre) {
+            return p;
+        }
+    }
+    deepseek4_turns(messages, effort, tools, pre)
 }
 
 /// DeepSeek-V4's "high" reasoning effort instruction (the preview's maximum)
@@ -900,6 +906,11 @@ pub fn deepseek4_0731_chat(messages: &[Message], effort: Effort, tools: &[String
         Effort::Max | Effort::Budget(_) => DS4_EFFORT_MAX,
         _ => "",
     };
+    if dsml::needs_tools(messages, tools) {
+        if let Ok(p) = dsml::chat(messages, effort, tools, dsml::Dialect::V4, pre) {
+            return p;
+        }
+    }
     deepseek4_turns(messages, effort, tools, pre)
 }
 
@@ -2085,6 +2096,9 @@ mod dsml_tests;
 
 #[cfg(test)]
 mod dsml_tests_1017;
+
+#[cfg(test)]
+mod dsml_tests_v4;
 
 #[cfg(test)]
 mod tests {
