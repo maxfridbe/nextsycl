@@ -13,7 +13,7 @@ summary: 'Meta''s dense agentic Muse Glimmer 30B, abliterated, at 8-bit (Q8_0) o
 about: 'Meta''s dense agentic Muse Glimmer 30B, abliterated (Blackfrost): 52 layers of gated attention (39 over a 2,048 sliding window, 13 full), a dense SwiGLU, logits soft-capped; it reasons on a to=self channel before its answer; its DFlash drafter (on the second GPU) drafts 15 tokens a step; 27.6 GiB + 1.5'
 gpus: all
 ctx: 131072,32768
-tools: false
+tools: true
 tasks: true
 env: {}
 silo:                   # its tuned kernels: kernels/llm/museglimmer/silo (dist/silo/libnextsycl-museglimmer.so)

@@ -747,6 +747,9 @@ pub fn json_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
 /// The tool calls in an answer, in whichever form its template asked for: Qwen's `<function=...>` blocks, Ripple's
 /// JSON objects, or GLM's `NAME<arg_key>...` (the first call's body tells which)
 pub fn tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
+    if answer.contains("<atem:function_calls>") {
+        return atem_tool_calls(answer);
+    }
     if answer.contains("[TOOL_CALLS]") && answer.contains("[ARGS]") {
         return mistral_tool_calls(answer);
     }
@@ -968,12 +971,19 @@ fn today() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Muse Glimmer's chat template (ATEM, the file's `tokenizer.chat_template`), its tool-free path: BOS; without a system
+/// Muse Glimmer's chat template (ATEM, the file's `tokenizer.chat_template`): BOS; without a system
 /// message the default persona with the knowledge cutoff, today's date, the reasoning strength and the recipients;
 /// `<|start|>ROLE<|message|>...<|eot|>` turns (an assistant turn's kept thinking as a `to=self` message closed by
 /// `<|eom|>`, its answer `to=user`), then `<|start|>assistant` to generate - the model writes ` to=self` and its
 /// reasoning, `<|eom|>`, then `<|start|>assistant to=user<|message|>` and the answer, `<|eot|>`.
-pub fn muse_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> String {
+///
+/// With tools the system block lists them after the reasoning line (the template's `render_tool_defs`: the call format,
+/// a namespace line per `NAME.` prefix, each function's schema, an example) and the valid recipients name each
+/// namespace (`"ns.*"`); an assistant turn's calls are one `<|start|>assistant to=NAME<|message|>` message each holding
+/// an `<atem:function_calls>` block (all but the last closed by `<|eom|>`; its content is dropped, as the template
+/// does); a `tool` message is `<|start|>tool NAME<|message|><tool_output name="NAME">\n...\n</tool_output><|eot|>`, NAME
+/// the call it answers (the results follow the calls in order).
+pub fn muse_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
     let strength = match effort {
         Effort::Low => "low",
         Effort::Medium => "medium",
@@ -981,7 +991,24 @@ pub fn muse_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Str
         Effort::Max => "xhigh",
     };
     let reasoning = format!("Reasoning strength: {strength}.");
-    let recipients = "# Valid recipients: \"self\", \"user\".";
+    let specs: Vec<serde_json::Value> = tools.iter().filter_map(|t| serde_json::from_str::<serde_json::Value>(t).ok()).collect();
+    let fname = |t: &serde_json::Value| -> String {
+        let f = if t.get("function").is_some() { &t["function"] } else { t };
+        f["name"].as_str().unwrap_or("").to_string()
+    };
+    let mut spaces: Vec<String> = Vec::new();
+    for t in &specs {
+        let ns = fname(t).split('.').next().unwrap_or("").to_string();
+        if !spaces.contains(&ns) {
+            spaces.push(ns);
+        }
+    }
+    let mut recipients = String::from("# Valid recipients: \"self\"");
+    for ns in &spaces {
+        recipients += &format!(", \"{ns}.*\"");
+    }
+    recipients += ", \"user\".";
+    let defs = if specs.is_empty() { String::new() } else { muse_tool_defs(&specs, &spaces) };
     let mut s = String::from("<|begin_of_text|>");
     if !messages.iter().any(|m| m.role == "system") {
         s += "<|start|>system<|message|>";
@@ -990,11 +1017,18 @@ pub fn muse_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Str
         s += &format!("\nCurrent date: {}.", today());
         s += "\n\n";
         s += &reasoning;
+        if !defs.is_empty() {
+            s += "\n\n";
+            s += &defs;
+        }
         s += "\n\n";
-        s += recipients;
+        s += &recipients;
         s += "<|eot|>";
     }
-    for m in messages {
+    // the names of the last assistant turn's calls, which the tool messages after it answer in order
+    let mut answering: Vec<String> = Vec::new();
+    let mut answered = 0;
+    for (i, m) in messages.iter().enumerate() {
         match m.role {
             "system" => {
                 let text = m.content.replace("Reasoning effort", "Reasoning strength").replace("Reasoning Effort", "Reasoning Strength")
@@ -1005,8 +1039,12 @@ pub fn muse_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Str
                     s += "\n\n";
                     s += &reasoning;
                 }
+                if !defs.is_empty() {
+                    s += "\n\n";
+                    s += &defs;
+                }
                 s += "\n\n";
-                s += recipients;
+                s += &recipients;
                 s += "<|eot|>";
             }
             "user" => {
@@ -1014,15 +1052,31 @@ pub fn muse_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Str
                 s += m.content;
                 s += "<|eot|>";
             }
+            "tool" => {
+                let name = answering.get(answered).cloned().unwrap_or_default();
+                answered += 1;
+                s += &format!("<|start|>tool {name}<|message|><tool_output name=\"{name}\">\n{}\n</tool_output><|eot|>", m.content);
+            }
             "assistant" => {
                 if let Some(r) = m.reasoning.filter(|r| !r.is_empty()) {
                     s += "<|start|>assistant to=self<|message|>";
                     s += r;
                     s += "<|eom|>";
                 }
-                s += "<|start|>assistant to=user<|message|>";
-                s += m.content;
-                s += "<|eot|>";
+                if m.calls.is_empty() {
+                    s += "<|start|>assistant to=user<|message|>";
+                    s += m.content;
+                    s += "<|eot|>";
+                } else {
+                    let end = if messages.get(i + 1).is_some_and(|n| n.role == "assistant") { "<|eom|>" } else { "<|eot|>" };
+                    for (k, c) in m.calls.iter().enumerate() {
+                        s += &format!("<|start|>assistant to={}<|message|>", c.name);
+                        s += &muse_atem(c);
+                        s += if k + 1 == m.calls.len() { end } else { "<|eom|>" };
+                    }
+                    answering = m.calls.iter().map(|c| c.name.clone()).collect();
+                    answered = 0;
+                }
             }
             _ => {}
         }
@@ -1031,30 +1085,133 @@ pub fn muse_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> Str
     s
 }
 
+/// The tool block of Muse's system message (the template's `render_tool_defs`): `specs` are the tools' JSON (the
+/// function inside, or the tool itself), `spaces` the first dotted part of each name, in order of appearance
+fn muse_tool_defs(specs: &[serde_json::Value], spaces: &[String]) -> String {
+    let js = |v: &serde_json::Value| py_json(v);
+    let mut s = String::from("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+    s += "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n";
+    s += "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n";
+    s += "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n";
+    s += "Here are the functions available in JSONSchema format:\n// Tool metadata\n";
+    for ns in spaces {
+        s += &format!("{{\"name\": {}, \"description\": \"\"}}\n", js(&serde_json::Value::String(ns.clone())));
+    }
+    s += "// Function schemas";
+    for t in specs {
+        let f = if t.get("function").is_some() { &t["function"] } else { t };
+        let desc = f.get("description").cloned().unwrap_or(serde_json::Value::String(String::new()));
+        let params = f.get("parameters").cloned().unwrap_or_else(|| serde_json::json!({}));
+        s += &format!("\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}", js(&f["name"]), js(&desc), js(&params));
+    }
+    s += "\n\nHere's an example of how to call a function in the tool set:\n";
+    s += "(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\n";
+    s += "to=example_tool_name.example_function_name\n\n";
+    s += "<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n";
+    s += "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n";
+    s += "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n";
+    s += "</atem:invoke>\n</atem:function_calls>";
+    s
+}
+
+/// One call as the template's `render_atem` writes it: a string value as is, a list or object as JSON (Python's
+/// json.dumps spacing), anything else (true, false, null, a number) as its text
+fn muse_atem(c: &ToolCall) -> String {
+    let mut s = format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", c.name);
+    for (k, v) in &c.args {
+        s += &format!("<atem:parameter name=\"{k}\">");
+        match serde_json::from_str::<serde_json::Value>(v) {
+            Ok(j) if j.is_array() || j.is_object() => s += &py_json(&j),
+            _ => s += v,
+        }
+        s += "</atem:parameter>\n";
+    }
+    s += "</atem:invoke>\n</atem:function_calls>";
+    s
+}
+
+/// The tool calls in a Muse answer: `<atem:function_calls>` blocks each holding `<atem:invoke name="NAME">` with
+/// `<atem:parameter name="K">V</atem:parameter>` (V raw: the template strips nothing). The text before the first call
+/// (a bare `to=NAME` line the model may write ahead of it is dropped) and each call's name and values.
+pub fn atem_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
+    const OPEN: &str = "<atem:function_calls>";
+    let Some(start) = answer.find(OPEN) else { return (answer.to_string(), Vec::new()) };
+    let mut calls = Vec::new();
+    let mut rest = &answer[start..];
+    while let Some(i) = rest.find(OPEN) {
+        let body_start = i + OPEN.len();
+        let end = rest[body_start..].find("</atem:function_calls>").map_or(rest.len(), |e| body_start + e);
+        let mut body = &rest[body_start..end];
+        while let Some(v) = body.find("<atem:invoke name=\"") {
+            let after = &body[v + "<atem:invoke name=\"".len()..];
+            let Some(q) = after.find('"') else { break };
+            let name = after[..q].trim().to_string();
+            let inner_end = after.find("</atem:invoke>").unwrap_or(after.len());
+            let mut p = &after[q..inner_end];
+            let mut args = Vec::new();
+            while let Some(a) = p.find("<atem:parameter name=\"") {
+                let k = &p[a + "<atem:parameter name=\"".len()..];
+                let Some(q) = k.find('"') else { break };
+                let key = k[..q].to_string();
+                let Some(gt) = k[q..].find('>') else { break };
+                let v = &k[q + gt + 1..];
+                let close = v.find("</atem:parameter>").unwrap_or(v.len());
+                args.push((key, v[..close].to_string()));
+                p = &v[(close + "</atem:parameter>".len()).min(v.len())..];
+            }
+            if !name.is_empty() {
+                calls.push(ToolCall { name, args });
+            }
+            body = &after[(inner_end + "</atem:invoke>".len()).min(after.len())..];
+        }
+        rest = &rest[(end + "</atem:function_calls>".len()).min(rest.len())..];
+    }
+    let text = answer[..start].trim_end();
+    let text = match text.rsplit_once('\n') {
+        Some((a, l)) if l.starts_with("to=") && !l.contains(' ') => a.trim_end(),
+        None if text.starts_with("to=") && !text.contains(' ') => "",
+        _ => text,
+    };
+    (text.to_string(), calls)
+}
+
 /// Muse Glimmer's answer as it streams (what the model writes after `<|start|>assistant`): its reasoning (the
 /// `to=self` message) and its answer (after `<|start|>assistant to=user<|message|>`; the reasoning may be skipped:
 /// ` to=user<|message|>` at once), each without the channel markers, and whether the answer has begun. The end of
 /// what is written so far that could still be the start of a marker is held back.
 pub fn muse_channels(raw: &str) -> (String, String, bool) {
-    const SELF: &str = "to=self<|message|>";
-    const USER: &str = "to=user<|message|>";
-    const NEXT: &str = "<|start|>assistant to=user<|message|>";
+    const HEAD: &str = "<|start|>assistant to=";
+    const MSG: &str = "<|message|>";
     let t = raw.trim_start();
-    // the channel line itself, still being written
-    if SELF.starts_with(t) || USER.starts_with(t) {
-        return (String::new(), String::new(), false);
+    // the channel line itself, still being written: ` to=RECIPIENT<|message|>`
+    let (recipient, body) = match t.strip_prefix("to=") {
+        Some(r) => match r.find(MSG) {
+            Some(i) => (&r[..i], &r[i + MSG.len()..]),
+            None => return (String::new(), String::new(), false),
+        },
+        None if "to=".starts_with(t) => return (String::new(), String::new(), false),
+        None => ("self", t),
+    };
+    if recipient != "self" {
+        return (String::new(), muse_answer(body), true);
     }
-    if let Some(rest) = t.strip_prefix(USER) {
-        return (String::new(), rest.to_string(), true);
-    }
-    let body = t.strip_prefix(SELF).unwrap_or(t);
-    if let Some(i) = body.find(NEXT) {
+    if let Some(i) = body.find(HEAD) {
         let r = body[..i].trim_end_matches("<|eom|>").to_string();
-        return (r, body[i + NEXT.len()..].to_string(), true);
+        let rest = &body[i + HEAD.len()..];
+        return match rest.find(MSG) {
+            // the next header is not written yet
+            None => (r, String::new(), false),
+            Some(m) if &rest[..m] == "self" => {
+                // another reasoning message: it goes on
+                let (r2, c, a) = muse_channels(&format!("to=self<|message|>{}", &rest[m + MSG.len()..]));
+                (format!("{r}{r2}"), c, a)
+            }
+            Some(m) => (r, muse_answer(&rest[m + MSG.len()..]), true),
+        };
     }
     // hold back a tail that may begin "<|eom|>" or the next message's header
     let mut keep = body.len();
-    for marker in ["<|eom|>", NEXT] {
+    for marker in ["<|eom|>", HEAD] {
         for k in (1..marker.len()).rev() {
             if body.ends_with(&marker[..k]) {
                 keep = keep.min(body.len() - k);
@@ -1064,6 +1221,37 @@ pub fn muse_channels(raw: &str) -> (String, String, bool) {
     }
     let r = body[..keep].strip_suffix("<|eom|>").unwrap_or(&body[..keep]);
     (r.to_string(), String::new(), false)
+}
+
+/// What the model writes to the user or to a tool, as the answer: further messages of the turn (a tool call each, or the
+/// text before them) are joined, their `<|eom|><|start|>assistant to=NAME<|message|>` headers dropped, and the closing
+/// `<|eot|>` / `<|eom|>` with them
+fn muse_answer(body: &str) -> String {
+    const HEAD: &str = "<|start|>assistant to=";
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(i) = rest.find(HEAD) {
+        out += rest[..i].strip_suffix("<|eom|>").unwrap_or(&rest[..i]);
+        let after = &rest[i + HEAD.len()..];
+        match after.find("<|message|>") {
+            Some(m) => rest = &after[m + "<|message|>".len()..],
+            // the header is still being written
+            None => return out,
+        }
+    }
+    // a tail that may be the start of a header or of the closing token is not the answer yet
+    let mut keep = rest.len();
+    for marker in ["<|eom|>", "<|eot|>", HEAD] {
+        for k in (1..marker.len()).rev() {
+            if rest.ends_with(&marker[..k]) {
+                keep = keep.min(rest.len() - k);
+                break;
+            }
+        }
+    }
+    let rest = &rest[..keep];
+    let rest = rest.strip_suffix("<|eom|>").or_else(|| rest.strip_suffix("<|eot|>")).unwrap_or(rest);
+    out + rest
 }
 
 /// Inkling 2's chat template (the file's `tokenizer.chat_template`): with tools a system message declaring them (each
@@ -2088,6 +2276,7 @@ mod tests {
 
 #[cfg(test)]
 mod hf_json_tests {
+    use crate::{Effort, Message, ToolCall};
     /// Whisper's tokenizer.json (a ByteLevel pre-tokenizer, GPT-2's split: NS_TEST_WHISPER_TOKENIZER); the ids are
     /// transformers' WhisperTokenizerFast's for the same text; skipped without the file
     #[test]
@@ -2139,6 +2328,101 @@ mod hf_json_tests {
         assert_eq!(crate::muse_channels(" to=self<|message|>Thinking<|eo"), ("Thinking".into(), String::new(), false));
         assert_eq!(crate::muse_channels(" to=self<|message|>Thinking<|eom|><|start|>assi"), ("Thinking".into(), String::new(), false));
         assert_eq!(crate::muse_channels(" to=user<|message|>Hi"), (String::new(), "Hi".into(), true));
+    }
+
+    /// Muse Glimmer's chat template, worked by hand from the GGUF's `tokenizer.chat_template` (ATEM): no tools, the
+    /// system message, thinking kept, as before the tools were added
+    #[test]
+    fn muse_chat_without_tools_is_unchanged() {
+        let m = [Message { role: "system", content: "Be brief.", ..Default::default() },
+                 Message { role: "user", content: "Hi", ..Default::default() },
+                 Message { role: "assistant", content: "Hello", reasoning: Some("greet"), ..Default::default() },
+                 Message { role: "user", content: "Bye", ..Default::default() }];
+        assert_eq!(crate::muse_chat(&m, Effort::High, &[]),
+            "<|begin_of_text|><|start|>system<|message|>Be brief.\n\nReasoning strength: high.\n\n# Valid recipients: \"self\", \"user\".<|eot|>\
+<|start|>user<|message|>Hi<|eot|><|start|>assistant to=self<|message|>greet<|eom|><|start|>assistant to=user<|message|>Hello<|eot|>\
+<|start|>user<|message|>Bye<|eot|><|start|>assistant");
+        // no system message: the persona, cutoff, date, strength and recipients
+        let m = [Message { role: "user", content: "Hi", ..Default::default() }];
+        let want = format!("<|begin_of_text|><|start|>system<|message|>{}\n\nKnowledge cutoff: 2026-01-04.\nCurrent date: {}.\n\nReasoning strength: xhigh.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi<|eot|><|start|>assistant",
+                           crate::MUSE_PERSONA, crate::today());
+        assert_eq!(crate::muse_chat(&m, Effort::Max, &[]), want);
+    }
+
+    const MUSE_WEATHER: &str = r#"{"function": {"description": "Get the weather", "name": "get_weather", "parameters": {"properties": {"city": {"type": "string"}}, "required": ["city"], "type": "object"}}, "type": "function"}"#;
+    const MUSE_DEFS: &str = "In this environment you have access to a set of tools you can use to answer the user's question.\n\n\
+You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n\
+<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n\
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n\
+Here are the functions available in JSONSchema format:\n// Tool metadata\n";
+    const MUSE_EXAMPLE: &str = "\n\nHere's an example of how to call a function in the tool set:\n\
+(If the tool namespace is not specified, invoke the function directly as `example_function_name` rather than `example_tool_name.example_function_name`)\n\n\
+to=example_tool_name.example_function_name\n\n\
+<atem:function_calls>\n<atem:invoke name=\"example_tool_name.example_function_name\">\n\
+<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n\
+<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n\
+</atem:invoke>\n</atem:function_calls>";
+
+    #[test]
+    fn muse_chat_with_tools_and_a_call() {
+        let calls = [ToolCall { name: "get_weather".into(), args: vec![("city".into(), "Paris".into())] }];
+        let m = [Message { role: "system", content: "Be brief.", ..Default::default() },
+                 Message { role: "user", content: "Weather in Paris?", ..Default::default() },
+                 Message { role: "assistant", content: "", reasoning: Some("need the tool"), calls: &calls },
+                 Message { role: "tool", content: "sunny", ..Default::default() }];
+        let want = format!("<|begin_of_text|><|start|>system<|message|>Be brief.\n\nReasoning strength: medium.\n\n{MUSE_DEFS}\
+{{\"name\": \"get_weather\", \"description\": \"\"}}\n// Function schemas\n\
+{{\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {{\"properties\": {{\"city\": {{\"type\": \"string\"}}}}, \"required\": [\"city\"], \"type\": \"object\"}}}}{MUSE_EXAMPLE}\
+\n\n# Valid recipients: \"self\", \"get_weather.*\", \"user\".<|eot|>\
+<|start|>user<|message|>Weather in Paris?<|eot|>\
+<|start|>assistant to=self<|message|>need the tool<|eom|>\
+<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>\
+<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\nsunny\n</tool_output><|eot|><|start|>assistant");
+        assert_eq!(crate::muse_chat(&m, Effort::Medium, &[MUSE_WEATHER.to_string()]), want);
+    }
+
+    #[test]
+    fn muse_chat_parallel_calls_namespaces_and_types() {
+        let calls = [ToolCall { name: "web.search".into(), args: vec![("q".into(), "rust".into()), ("n".into(), "5".into()), ("deep".into(), "true".into()),
+                                                                    ("tags".into(), "[\"a\",\"b\"]".into())] },
+                     ToolCall { name: "fs.read".into(), args: vec![("path".into(), "a\nb ".into())] }];
+        let m = [Message { role: "system", content: "S", ..Default::default() },
+                 Message { role: "assistant", content: "ignored", calls: &calls, ..Default::default() },
+                 Message { role: "tool", content: "r1", ..Default::default() },
+                 Message { role: "tool", content: "r2", ..Default::default() }];
+        let tools = [r#"{"name": "web.search", "description": "d", "parameters": {}}"#.to_string(), r#"{"name": "fs.read", "description": "e", "parameters": {}}"#.to_string(),
+                     r#"{"name": "web.open", "description": "f", "parameters": {}}"#.to_string()];
+        let s = crate::muse_chat(&m, Effort::Low, &tools);
+        assert!(s.contains("// Tool metadata\n{\"name\": \"web\", \"description\": \"\"}\n{\"name\": \"fs\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"web.search\""));
+        assert!(s.contains("\n\n# Valid recipients: \"self\", \"web.*\", \"fs.*\", \"user\".<|eot|>"));
+        assert!(s.ends_with("<|eot|><|start|>assistant to=web.search<|message|><atem:function_calls>\n<atem:invoke name=\"web.search\">\n\
+<atem:parameter name=\"q\">rust</atem:parameter>\n<atem:parameter name=\"n\">5</atem:parameter>\n<atem:parameter name=\"deep\">true</atem:parameter>\n\
+<atem:parameter name=\"tags\">[\"a\", \"b\"]</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>\
+<|start|>assistant to=fs.read<|message|><atem:function_calls>\n<atem:invoke name=\"fs.read\">\n<atem:parameter name=\"path\">a\nb </atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>\
+<|start|>tool web.search<|message|><tool_output name=\"web.search\">\nr1\n</tool_output><|eot|>\
+<|start|>tool fs.read<|message|><tool_output name=\"fs.read\">\nr2\n</tool_output><|eot|><|start|>assistant"), "{s}");
+    }
+
+    #[test]
+    fn muse_tool_calls_parse() {
+        let a = "Checking.\nto=web.search\n\n<atem:function_calls>\n<atem:invoke name=\"web.search\">\n<atem:parameter name=\"q\">a\nb</atem:parameter>\n<atem:parameter name=\"n\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n<atem:function_calls>\n<atem:invoke name=\"fs.read\">\n</atem:invoke>\n</atem:function_calls>";
+        let (text, calls) = crate::tool_calls(a);
+        assert_eq!(text, "Checking.");
+        assert_eq!(calls, vec![ToolCall { name: "web.search".into(), args: vec![("q".into(), "a\nb".into()), ("n".into(), "5".into())] },
+                               ToolCall { name: "fs.read".into(), args: vec![] }]);
+        assert_eq!(crate::tool_calls("plain"), ("plain".to_string(), vec![]));
+    }
+
+    #[test]
+    fn muse_channels_with_tool_calls() {
+        let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n</atem:invoke>\n</atem:function_calls>";
+        let raw = format!(" to=self<|message|>think<|eom|><|start|>assistant to=f<|message|>{call}<|eom|><|start|>assistant to=g<|message|>{call}<|eom|>");
+        assert_eq!(crate::muse_channels(&raw), ("think".into(), format!("{call}{call}"), true));
+        // straight to a tool, no thinking
+        assert_eq!(crate::muse_channels(&format!(" to=f<|message|>{call}")), (String::new(), call.to_string(), true));
+        // the next header still being written
+        assert_eq!(crate::muse_channels(" to=self<|message|>think<|eom|><|start|>assistant to=f"), ("think".into(), String::new(), false));
+        assert_eq!(crate::muse_channels(" to=user<|message|>Hi<|eot|>"), (String::new(), "Hi".into(), true));
     }
 
     /// Gemma's tokenizer.json shape (Breeze TTS 2's text encoder): spaces made "▁" by the normalizer, then a Split on
