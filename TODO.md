@@ -13,6 +13,8 @@ template that dropped tools the cause was the template ignoring its `tools` argu
   (V4-Flash IQ2_M, V4-0731 IQ2_M, the V4.1-1017 quants). Their files are on brainiac's HDD archive (`nextsycl models archive`), so
   check them only if one is unarchived. The template tests cover them until then.
 - Not applicable: janus-pro-7b-q4km, a plain chat model with no tool training.
+- Not applicable: deepseek-r1-iq1s. R1's template has marks for tool calls and tool outputs in a history, but no tool definitions, and the model was not trained to call tools. Its template now writes those marks when a client sends tool history.
+- Done 2026-12-14 on main (not deployed): Muse Glimmer x7 + describe (211c43c6); DeepSeek 1214 port + 1017 + V4/0731 tools (ds1214 merge).
 - After merge and deploy: a live tool call through :8000 on each served card that changed (1214, R1, a Muse card, the describe card).
 
 ## Port: Qwen-SVG when its weights are released (user asked 2026-12-11) - waiting on Qwen; check regularly
