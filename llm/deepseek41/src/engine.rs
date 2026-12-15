@@ -1958,7 +1958,9 @@ impl Part {
             }
         }
         c.prefetched.retain(|k, _| k.0 != l);
-        if !missing.is_empty() {
+        if !missing.is_empty() && promote && pipe_up() {
+            self.swap_pipelined(m, vq, c, l, &missing, tick, &mut reading, &mut pending, &mut last)?;
+        } else if !missing.is_empty() {
             let order = c.victims(tick, missing.len());
             // the file's experts read ahead (the layer before's guess): waited for, their slots taken as staged
             let mut pre: HashMap<u64, usize> = HashMap::new();
@@ -2411,6 +2413,107 @@ impl Part {
             n += 1;
         }
         Ok(n)
+    }
+
+    /// Decode's misses with the copies up started as early as each expert allows (NS_DS41_PIPE_UP, default on): the pinned host
+    /// tier's first (their copies run on the copy lane while the drives read the rest), then the file's - the staged
+    /// reads started at once, the reads ahead waited for meanwhile, and each expert's copy queued as soon as its own read
+    /// is in (not after the layer's last). The same experts in the same slots' worth of VRAM: placement and timing only.
+    #[allow(clippy::too_many_arguments)]
+    fn swap_pipelined(&self, m: &Model, vq: &LayerVq, c: &mut Store, l: u64, missing: &[u64], tick: u64, reading: &mut HashMap<usize, i64>,
+                      pending: &mut Vec<u64>, last: &mut Option<i64>) -> Result<()> {
+        // each expert's slot fixed now, in `missing`'s order (not by when its read ends: the placement stays the same run to run)
+        let slot_of: HashMap<u64, usize> = missing.iter().copied().zip(c.victims(tick, missing.len())).collect();
+        let none: HashMap<u64, usize> = HashMap::new();
+        let tw = Instant::now();
+        // one expert into its slot (`staged`: its staging slot, when read there)
+        let mut put = |this: &Self, c: &mut Store, ex: u64, staged: &HashMap<u64, usize>, reading: &mut HashMap<usize, i64>| -> Result<()> {
+            let s = *slot_of.get(&ex).ok_or_else(|| Error("swap_pipelined: a victim short".into()))?;
+            c.misses += 1;
+            if let Some(tk) = this.swap_in(m, vq, c, l, ex, s, reading, staged)? {
+                *last = Some(last.map_or(tk, |a| a.max(tk)));
+                pending.push(ex);
+            }
+            c.vused[s] = tick;
+            Ok(())
+        };
+        // 1. the host tier's: copies up now
+        let (host, file): (Vec<u64>, Vec<u64>) = missing.iter().copied().partition(|x| matches!(c.loc.get(&(l, *x)), Some(Loc::R(_))));
+        for &ex in &host {
+            put(self, c, ex, &none, reading)?;
+        }
+        ENS_SWAP_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        // 2. the file's: the reads ahead taken (their slots held, waited for below), the rest staged on threads now
+        let mut ahead: Vec<(u64, usize, Arc<RDone>)> = Vec::new();
+        let mut rest: Vec<u64> = Vec::new();
+        for &x in &file {
+            if c.loc.contains_key(&(l, x)) {
+                // (a host expert given back to the file above cannot be one of these: the needed host ones are up)
+                put(self, c, x, &none, reading)?;
+                continue;
+            }
+            match c.ahead.remove(&(l, x)) {
+                Some((k, done)) => {
+                    c.stage_rd[k] = None;
+                    c.stage_held[k] = true;
+                    ahead.push((x, k, done));
+                }
+                None => rest.push(x),
+            }
+        }
+        let free = c.stage_held.iter().filter(|h| !**h).count();
+        let staged: Vec<u64> = rest.iter().copied().take(free).collect();
+        let late: Vec<u64> = rest.iter().copied().skip(free).collect();
+        let ts = Instant::now();
+        let ks = if staged.is_empty() { Vec::new() } else { self.stage_slots(c, staged.len())? };
+        for &k in &ks {
+            c.stage_held[k] = true;
+        }
+        STAGED_READS.fetch_add(staged.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let sb = c.slot_bytes;
+        let base = c.stage.as_mut_slice().as_mut_ptr() as usize;
+        let mut failed: Option<String> = None;
+        std::thread::scope(|sc| {
+            let (tx, rx) = std::sync::mpsc::channel::<(u64, usize, std::result::Result<(), String>)>();
+            for (&x, &k) in staged.iter().zip(&ks) {
+                let tx = tx.clone();
+                sc.spawn(move || {
+                    // SAFETY: staging slot k is held for this read alone until its copy up is queued below
+                    let buf = unsafe { std::slice::from_raw_parts_mut((base + k * sb) as *mut u8, sb) };
+                    let _ = tx.send((x, k, read_expert_par(m, vq, x, buf, false, true).map_err(|e| e.0)));
+                });
+            }
+            drop(tx);
+            for (x, k, done) in ahead.drain(..) {
+                let ta = Instant::now();
+                let r = done.wait();
+                ENS_AHEAD_NS.fetch_add(ta.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                AHEAD_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if failed.is_none() {
+                    if let Err(e) = r.and_then(|_| put(self, c, x, &HashMap::from([(x, k)]), reading)) {
+                        failed = Some(e.0);
+                    }
+                }
+            }
+            for (x, k, r) in rx {
+                if failed.is_none() {
+                    if let Err(e) = r.map_err(Error).and_then(|_| put(self, c, x, &HashMap::from([(x, k)]), reading)) {
+                        failed = Some(e.0);
+                    }
+                }
+            }
+        });
+        if let Some(x) = failed {
+            return Err(Error(format!("reading experts: {x}")));
+        }
+        FILE_NS.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        ENS_STAGE_NS.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        // past the staging slots: read in turn by swap_in itself
+        for &x in &late {
+            put(self, c, x, &none, reading)?;
+        }
+        self.keep_spare(c, tick, reading)?;
+        Ok(())
     }
 
     /// The experts of `missing` held by neither VRAM nor host memory read from the file into staging slots, up to
@@ -6195,6 +6298,13 @@ fn fuse2(bit: u32) -> bool {
             _ => 15,
         },
     }) & bit != 0
+}
+/// Decode's misses copied up as early as each allows (NS_DS41_PIPE_UP, default on): the host tier's before the drive reads
+/// are waited for, each file expert's as soon as its own read is in - placement and timing only, the same numbers (1214
+/// exact doc3k steady 50.1 -> 49.3 ms a token, long32k 55.0 -> 53.9; 0: after the layer's last read, as before)
+fn pipe_up() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_PIPE_UP").as_deref() != Ok("0"))
 }
 /// An expert's copy up in two parts, gate | up then down (NS_DS41_COPY_SPLIT=1): the products of the experts arriving
 /// run their gate | up while the downs still copy - the same bytes and products
