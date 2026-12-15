@@ -3,6 +3,18 @@
 Paused 2026-10-06. State: GLM-5.3-Flash (ds4 IQ2 file) on B70 + B65, served as the box's chat mode `glm53`, MTP on
 by default (`--no-mtp` turns it off).
 
+## Tools on every LLM card (user asked 2026-12-14) - code in progress on branches, live checks partly blocked
+
+The user's rule: every LLM card that can call tools should serve them. On 2026-12-14, 27 cards said `tools: false`, and in every
+template that dropped tools the cause was the template ignoring its `tools` argument (`_tools`), not a decision.
+- In progress (agents, no GPU): DeepSeek V4.1-1214 (new port, branch ds1214), then V4.1-1017 (all deepseek41 cards), V4-Flash +
+  V4-0731 (deepseek4) and R1 (deepseek2) on the same branch; Muse Glimmer (7 cards) + qwen3.8-27b-q4-describe on branch tools-muse.
+- Left for later, because it would interfere with current work: a live GPU tool call on the archived quants
+  (V4-Flash IQ2_M, V4-0731 IQ2_M, the V4.1-1017 quants). Their files are on brainiac's HDD archive (`nextsycl models archive`), so
+  check them only if one is unarchived. The template tests cover them until then.
+- Not applicable: janus-pro-7b-q4km, a plain chat model with no tool training.
+- After merge and deploy: a live tool call through :8000 on each served card that changed (1214, R1, a Muse card, the describe card).
+
 ## Port: Qwen-SVG when its weights are released (user asked 2026-12-11) - waiting on Qwen; check regularly
 
 github.com/QwenLM/Qwen-SVG (Qwen-Image team, arXiv 2612.15631, 2026-12-09): one model writes images (CodeImage: paths +
