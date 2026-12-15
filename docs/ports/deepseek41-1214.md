@@ -293,3 +293,11 @@ would be more; the rest of a layer's 31.6 ms of kernels and the copies did not m
 7b35eb59 (an approximation's sums, expected). Perplexity, teacher-forced 700 tokens (`--score`, round 2's corpus):
 score1 3.7848 -> 3.7846, score2 4.2492 -> 4.2069 - no loss (the score passes' 8-row q4_K products are faster too: 263 ->
 210 ms a pass). The exact card (no q4_K) with the new silo: doc3k md5 32930ba1, unchanged.
+
+A second window (`-fast`, one run each unless n given; float32 -> XMX): doc3k steady 35.86 / 41.16 (a disturbed run: two
+56 ms windows) -> 33.58 / 33.51 ms, tg 26.47 -> 28.28 / 28.35; code tg 24.41 -> 26.44 (steady 37.23 -> 33.12); short tg
+26.81 -> 29.14 (33.15 -> 30.82 ms); p8k tg 22.67 -> 24.15 (37.50 -> 34.95 ms). pp moved both ways (doc3k 370-432 float32,
+348-430 XMX; code 304.8 -> 265.2; p8k 497.5 -> 531.7): a prompt's chunks of 64+ rows never call these kernels (fp16 GEMM),
+so that is the box (three agents' runs and reads), not the change - not measured apart.
+Not looked at: the other `-fast` products - the router pair and the next layer's guess are float32 `gemv2` (not q4_K), the
+experts the split-Q8 / IQ2 kernels; neither has a q4_K form to move onto this kernel.
