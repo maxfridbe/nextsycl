@@ -89,6 +89,15 @@ pub fn kind() -> EngineKind {
                  info: tools::info, kernels: Some(tools::kernels), chat: nextsycl_tok::deepseek41_chat, options: OPTIONS, prepare: None }
 }
 
+/// DeepSeek-V4.1-Flash-1214 (`general.version` 1214, `deepseek41.1214` to the runtime): the 1017 engine and file form; its
+/// prompt is the reference encoder with tools, parallel calls, a numeric effort, mid-conversation system messages and
+/// control markers in message text kept as text (`nextsycl_tok::deepseek41_1214_chat`).
+/// (As 0731's, it names only its own arch: no silo variant's settings apply to it until one is made for `deepseek41.1214`.)
+pub fn kind_1214() -> EngineKind {
+    EngineKind { archs: &["deepseek41.1214"], name: "DeepSeek-V4.1-Flash-1214 (the deepseek41 engine; its prompt: tools, protected markers)", load,
+                 info: tools::info, kernels: Some(tools::kernels), chat: nextsycl_tok::deepseek41_1214_chat, options: OPTIONS, prepare: None }
+}
+
 /// The DSpark drafter file beside an Unsloth model (NS_DS41_DRAFTER names it; else `dspark-*.gguf` in the model's folder or
 /// its parent's)
 fn drafter(f: &Gguf) -> Option<std::path::PathBuf> {

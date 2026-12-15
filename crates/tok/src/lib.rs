@@ -3,6 +3,9 @@
 //! regex, each piece's bytes mapped to GPT-2's printable alphabet, then - `ignore_merges` - taken whole when the
 //! vocabulary has it, else merged by rank. No BOS token.
 
+pub mod dsml;
+pub use dsml::{dsml_tool_calls, has_dsml_calls, literal as literal_text, ordered_args, ordered_tools, LIT_CLOSE, LIT_OPEN};
+
 use std::collections::HashMap;
 
 use fancy_regex::Regex;
@@ -409,25 +412,63 @@ impl Tokenizer {
         self
     }
 
-    /// Text to ids; special tokens in the text become their ids (as llama.cpp's parse_special).
+    /// Text to ids; special tokens in the text become their ids (as llama.cpp's parse_special). Text between
+    /// `LIT_OPEN` and `LIT_CLOSE` (a chat template's message text that looks like a control marker) is plain text:
+    /// no special token is read out of it, and the two marks are not text.
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        let mut out = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            // the earliest special token (longest at a position wins: the list is sorted longest first)
-            let next = self.special.iter().filter_map(|(s, id)| rest.find(s.as_str()).map(|p| (p, s.len(), *id))).min_by_key(|(p, l, _)| (*p, std::cmp::Reverse(*l)));
-            match next {
-                Some((p, l, id)) => {
-                    self.encode_plain(&rest[..p], &mut out);
-                    out.push(id);
-                    rest = &rest[p + l..];
+        if !text.contains(LIT_OPEN) {
+            return self.encode_marked(text, &[]);
+        }
+        // the text without the marks, and where the protected spans are in it
+        let mut clean = String::with_capacity(text.len());
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut open = None;
+        for c in text.chars() {
+            match c {
+                LIT_OPEN => open = Some(clean.len()),
+                LIT_CLOSE => {
+                    if let Some(o) = open.take() {
+                        spans.push((o, clean.len()));
+                    }
                 }
-                None => {
-                    self.encode_plain(rest, &mut out);
-                    break;
-                }
+                c => clean.push(c),
             }
         }
+        self.encode_marked(&clean, &spans)
+    }
+
+    /// `encode` of `text` with no special token read at a place that overlaps one of `spans`
+    fn encode_marked(&self, text: &str, spans: &[(usize, usize)]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        let mut plain_from = 0;
+        while at < text.len() {
+            let rest = &text[at..];
+            // the earliest special token (longest at a position wins: the list is sorted longest first)
+            let next = self.special.iter().filter_map(|(s, id)| {
+                let mut from = 0;
+                loop {
+                    let p = rest[from..].find(s.as_str())? + from;
+                    let (a, b) = (at + p, at + p + s.len());
+                    if spans.iter().any(|&(x, y)| a < y && b > x) {
+                        // inside a protected span: look further on
+                        from = p + text[a..].chars().next().map_or(1, char::len_utf8);
+                        continue;
+                    }
+                    return Some((p, s.len(), *id));
+                }
+            }).min_by_key(|(p, l, _)| (*p, std::cmp::Reverse(*l)));
+            match next {
+                Some((p, l, id)) => {
+                    self.encode_plain(&text[plain_from..at + p], &mut out);
+                    out.push(id);
+                    at += p + l;
+                    plain_from = at;
+                }
+                None => break,
+            }
+        }
+        self.encode_plain(&text[plain_from..], &mut out);
         out
     }
 
@@ -556,16 +597,30 @@ pub enum Effort {
     Medium,
     High,
     Max,
+    /// DeepSeek-V4.1-1214's numeric budget, 1 to 100 (the other templates take it as the nearest level: up to 50
+    /// medium, up to 75 high, else max)
+    Budget(u8),
 }
 
 impl Effort {
+    /// low, medium, high, max, or a budget 1-100
     pub fn parse(s: &str) -> Option<Effort> {
         match s {
             "low" => Some(Effort::Low),
             "medium" => Some(Effort::Medium),
             "high" => Some(Effort::High),
             "max" => Some(Effort::Max),
-            _ => None,
+            n => n.parse::<u8>().ok().filter(|n| (1..=100).contains(n)).map(Effort::Budget),
+        }
+    }
+
+    /// The named level a budget stands for in a template that has only the names
+    pub fn level(self) -> Effort {
+        match self {
+            Effort::Budget(n) if n <= 50 => Effort::Medium,
+            Effort::Budget(n) if n <= 75 => Effort::High,
+            Effort::Budget(_) => Effort::Max,
+            e => e,
         }
     }
 }
@@ -603,10 +658,10 @@ pub struct ToolCall {
 /// generate.
 pub fn glm_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
     let mut s = String::from("[gMASK]<sop>");
-    s += match effort {
+    s += match effort.level() {
         Effort::Low => "<|system|>Reasoning Effort: Low",
         Effort::Medium | Effort::High => "<|system|>Reasoning Effort: High",
-        Effort::Max => "<|system|>Reasoning Effort: Max",
+        Effort::Max | Effort::Budget(_) => "<|system|>Reasoning Effort: Max",
     };
     if !tools.is_empty() {
         s += "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within \
@@ -747,6 +802,9 @@ pub fn json_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
 /// The tool calls in an answer, in whichever form its template asked for: Qwen's `<function=...>` blocks, Ripple's
 /// JSON objects, or GLM's `NAME<arg_key>...` (the first call's body tells which)
 pub fn tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
+    if has_dsml_calls(answer) {
+        return dsml_tool_calls(answer);
+    }
     if answer.contains("<atem:function_calls>") {
         return atem_tool_calls(answer);
     }
@@ -825,7 +883,7 @@ pub fn janus_chat(messages: &[Message], _effort: Effort, _tools: &[String]) -> S
 /// turn as `<｜Assistant｜></think>` its answer `<｜end▁of▁sentence｜>` (earlier turns keep no thinking), then
 /// `<｜Assistant｜>` and `<think>` - or `</think>` at the low effort (V4's non-thinking mode).
 pub fn deepseek4_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
-    deepseek4_turns(messages, effort, tools, if matches!(effort, Effort::Max) { DS4_EFFORT_HIGH } else { "" })
+    deepseek4_turns(messages, effort, tools, if matches!(effort.level(), Effort::Max) { DS4_EFFORT_HIGH } else { "" })
 }
 
 /// DeepSeek-V4's "high" reasoning effort instruction (the preview's maximum)
@@ -837,9 +895,9 @@ const DS4_EFFORT_MAX: &str = "Reasoning Effort: Beyond maximum \u{2014} exhausti
 /// instruction ahead of the system messages - high the preview's maximum ("Absolute maximum ..."), max a stronger one
 /// ("Beyond maximum ..."); medium thinks without one, low is the chat mode (`</think>` at once).
 pub fn deepseek4_0731_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
-    let pre = match effort {
+    let pre = match effort.level() {
         Effort::High => DS4_EFFORT_HIGH,
-        Effort::Max => DS4_EFFORT_MAX,
+        Effort::Max | Effort::Budget(_) => DS4_EFFORT_MAX,
         _ => "",
     };
     deepseek4_turns(messages, effort, tools, pre)
@@ -875,15 +933,31 @@ fn deepseek4_turns(messages: &[Message], effort: Effort, _tools: &[String], pre:
     s
 }
 
-/// DeepSeek-V4.1's prompt (its `encoding/encoding.py`): V4's turns, the reasoning effort a numeric budget in a
-/// `<｜System｜>` block at the very start (thinking only: medium 50, high 75, max 100), which the first system message joins. Low is
-/// the chat mode (`</think>` at once). Earlier turns' thinking is dropped, as the reference does without tools.
+/// DeepSeek-V4.1-1017's prompt (its `encoding/encoding.py`): V4's turns, the reasoning effort a numeric budget in a
+/// `<｜System｜>` block at the very start (thinking only: medium 50, high 75, max 100, or a number), which the first system message joins. Low is
+/// the chat mode (`</think>` at once). Earlier turns' thinking is dropped, as the reference does without tools. A conversation with
+/// tools, tool calls or tool results is the reference's whole encoder (`dsml`: the tools' DSML block in the system turn, calls
+/// as DSML, results as `<tool_result>`); one without keeps this plain form, byte for byte.
 pub fn deepseek41_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> String {
+    deepseek41_plain(messages, effort)
+}
+
+/// DeepSeek-V4.1-1214's prompt: the reference encoder as it is (`dsml`), with a message's text that looks like a control
+/// marker kept plain text (`<｜User｜>` typed by a user is its characters, not the control token).
+pub fn deepseek41_1214_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    match dsml::chat(messages, effort, tools, dsml::Dialect::V41Protected, "") {
+        Ok(p) => p,
+        Err(_) => deepseek41_plain(messages, effort),
+    }
+}
+
+fn deepseek41_plain(messages: &[Message], effort: Effort) -> String {
     let budget = match effort {
         Effort::Low => None,
         Effort::Medium => Some(50),
         Effort::High => Some(75),
         Effort::Max => Some(100),
+        Effort::Budget(n) => Some(n.clamp(1, 100)),
     };
     let mut s = String::from("<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>");
     let system: Vec<&str> = messages.iter().filter(|m| m.role == "system").map(|m| m.content).collect();
@@ -984,11 +1058,11 @@ fn today() -> String {
 /// does); a `tool` message is `<|start|>tool NAME<|message|><tool_output name="NAME">\n...\n</tool_output><|eot|>`, NAME
 /// the call it answers (the results follow the calls in order).
 pub fn muse_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
-    let strength = match effort {
+    let strength = match effort.level() {
         Effort::Low => "low",
         Effort::Medium => "medium",
         Effort::High => "high",
-        Effort::Max => "xhigh",
+        Effort::Max | Effort::Budget(_) => "xhigh",
     };
     let reasoning = format!("Reasoning strength: {strength}.");
     let specs: Vec<serde_json::Value> = tools.iter().filter_map(|t| serde_json::from_str::<serde_json::Value>(t).ok()).collect();
@@ -1262,11 +1336,11 @@ fn muse_answer(body: &str) -> String {
 /// turn closed by `<|content_model_end_sampling|>`; a tool message is headed by its call's name. The template adds no
 /// generation prompt: the model opens its turn itself (`inkling_channels` reads what it writes).
 pub fn inkling_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
-    let level = match effort {
+    let level = match effort.level() {
         Effort::Low => "0.2",
         Effort::Medium => "0.7",
         Effort::High => "0.9",
-        Effort::Max => "0.99",
+        Effort::Max | Effort::Budget(_) => "0.99",
     };
     let effort_msg = format!("<|message_system|><|content_text|>Thinking effort level: {level}<|end_message|>");
     let mut s = String::new();
@@ -1624,9 +1698,9 @@ pub fn minimax_chat(messages: &[Message], effort: Effort, tools: &[String]) -> S
     const NS: &str = "]<]minimax[>[";
     const BOS: &str = "]~b]";
     const EOS: &str = "[e~[";
-    let mode = match effort {
+    let mode = match effort.level() {
         Effort::Low => "disabled",
-        Effort::High | Effort::Max => "enabled",
+        Effort::High | Effort::Max | Effort::Budget(_) => "enabled",
         Effort::Medium => "adaptive",
     };
     let (root, ms) = match messages.first() {
@@ -1806,11 +1880,11 @@ pub fn nemotron_chat(messages: &[Message], effort: Effort, tools: &[String]) -> 
 /// has an empty one), a tool message as its own `tool` turn, then `<|im_start|>assistant\n<think>` to generate (closed at
 /// once for effort off). Effort: Low is off, Medium low, High high, Max xhigh.
 pub fn qwen4_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
-    let level = match effort {
+    let level = match effort.level() {
         Effort::Low => "off",
         Effort::Medium => "low",
         Effort::High => "high",
-        Effort::Max => "xhigh",
+        Effort::Max | Effort::Budget(_) => "xhigh",
     };
     let mut s = String::from("<|im_start|>system\nReasoning effort is set to ");
     s += level;
@@ -1883,10 +1957,10 @@ const QWEN_TOOL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply 
 /// generated straight after the last `[/INST]` (or tool result): the template adds nothing for it
 pub fn mistral_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
     let mut s = String::from("<s>");
-    let effort = match effort {
+    let effort = match effort.level() {
         Effort::Low => "low",
         Effort::Medium => "medium",
-        Effort::High | Effort::Max => "high",
+        Effort::High | Effort::Max | Effort::Budget(_) => "high",
     };
     let settings = format!("[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS]");
     let mut emitted = false;
@@ -2000,6 +2074,9 @@ pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
     }
     (answer[..start].trim_end().to_string(), calls)
 }
+
+#[cfg(test)]
+mod dsml_tests;
 
 #[cfg(test)]
 mod tests {

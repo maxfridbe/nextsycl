@@ -141,6 +141,9 @@ struct Ask {
     messages: Vec<Msg>,
     /// OpenAI's `tools` (functions the model may call; none when `tool_choice` is "none")
     tools: Vec<Value>,
+    /// the same tools as the client wrote them, keys in its order (the request's JSON here has them sorted); the chat
+    /// template of a model trained on schemas in their written order gets these
+    tool_text: Option<Vec<String>>,
     effort: Effort,
     max: Option<usize>,
     temp: f32,
@@ -448,6 +451,10 @@ fn calls_of(v: &Value) -> Vec<ToolCall> {
     v.as_array().map_or_else(Vec::new, |a| a.iter().filter_map(|c| {
         let f = if c["function"].is_object() { &c["function"] } else { c };
         let name = f["name"].as_str()?.to_string();
+        // a JSON text of arguments keeps the order the client wrote
+        if let Some(ordered) = f["arguments"].as_str().and_then(nextsycl_tok::ordered_args) {
+            return Some(ToolCall { name, args: ordered });
+        }
         let args = match &f["arguments"] {
             Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
             x => x.clone(),
@@ -473,8 +480,9 @@ fn typed_args(tools: &[Value], c: &ToolCall) -> Value {
     Value::Object(o)
 }
 
-/// The marks that open a tool call in an answer: Qwen's / GLM's / Ripple's block, Mistral's token, Muse's ATEM block
-const CALL_MARKS: [&str; 3] = ["<tool_call>", "[TOOL_CALLS]", "<atem:function_calls>"];
+/// The marks that open a tool call in an answer: Qwen's / GLM's / Ripple's block, Mistral's token, Muse's ATEM block,
+/// DeepSeek's DSML blocks (V4.1's, V4's)
+const CALL_MARKS: [&str; 5] = ["<tool_call>", "[TOOL_CALLS]", "<atem:function_calls>", "<\u{ff5c}DSML\u{ff5c} calls>", "<\u{ff5c}DSML\u{ff5c}tool_calls>"];
 
 /// Where the answer's first tool call starts (any template's mark), if it has one
 fn call_start(text: &str) -> Option<usize> {
@@ -775,15 +783,18 @@ impl Server {
             _ => req["tools"].as_array().cloned().unwrap_or_default(),
         };
         let effort = match api {
-            Api::Lines => req["effort"].as_str(),
-            Api::OpenAi => req["reasoning_effort"].as_str().or_else(|| req["chat_template_kwargs"]["reasoning_effort"].as_str()),
+            Api::Lines => req["effort"].clone(),
+            Api::OpenAi => if req["reasoning_effort"].is_null() { req["chat_template_kwargs"]["reasoning_effort"].clone() } else { req["reasoning_effort"].clone() },
         };
-        let effort = match effort {
-            Some(e) => Effort::parse(e).ok_or(format!("effort {e:?}: low, medium, high or max"))?,
-            None => self.default_effort,
+        // a level's name, or a number 1-100 (DeepSeek-V4.1-1214's budget; the other templates take the nearest level)
+        let effort = match &effort {
+            Value::Null => self.default_effort,
+            Value::String(e) => Effort::parse(e).ok_or(format!("effort {e:?}: low, medium, high, max or 1-100"))?,
+            Value::Number(n) => Effort::parse(&n.to_string()).ok_or(format!("effort {n}: low, medium, high, max or 1-100"))?,
+            other => return Err(format!("effort {other}: low, medium, high, max or 1-100")),
         };
         let chain = req["logprob_chain"].as_bool().or_else(|| req["LogProbChain"].as_bool()).unwrap_or(false);
-        Ok(Ask { messages, tools, effort,
+        Ok(Ask { messages, tools, tool_text: None, effort,
                  max: req["max_tokens"].as_u64().or_else(|| req["max_completion_tokens"].as_u64()).map(|n| n as usize),
                  temp: req["temperature"].as_f64().unwrap_or(1.0) as f32,
                  top_p: req["top_p"].as_f64().unwrap_or(0.95) as f32,
@@ -1254,7 +1265,10 @@ impl Server {
     fn chat(&self, s: &mut Conn, ask: &Ask, api: Api, cors: &str, via: &str, rid_out: &mut u64) -> Result<(), String> {
         let messages: Vec<Message> = ask.messages.iter()
             .map(|m| Message { role: &m.role, content: &m.content, reasoning: m.reasoning.as_deref(), calls: &m.calls }).collect();
-        let tools: Vec<String> = ask.tools.iter().map(py_json).collect();
+        let tools: Vec<String> = match &ask.tool_text {
+            Some(t) if t.len() == ask.tools.len() => t.clone(),
+            _ => ask.tools.iter().map(py_json).collect(),
+        };
         let mut text = (self.chat)(&messages, ask.effort, &tools);
         // think_budget 0: a prompt that opens the thinking has it closed (`<think>\n\n</think>\n\n`, Qwen's non-thinking form)
         if ask.think == Some(0) && text.trim_end().ends_with("<think>") {
@@ -1304,10 +1318,11 @@ impl Server {
         let rid = self.next_id.fetch_add(1, Ordering::Relaxed);
         *rid_out = rid;
         let effort = match ask.effort {
-            Effort::Low => "low",
-            Effort::Medium => "medium",
-            Effort::High => "high",
-            Effort::Max => "max",
+            Effort::Low => "low".to_string(),
+            Effort::Medium => "medium".to_string(),
+            Effort::High => "high".to_string(),
+            Effort::Max => "max".to_string(),
+            Effort::Budget(n) => n.to_string(),
         };
         let last_user = ask.messages.iter().rev().find(|m| m.role == "user").map_or("", |m| m.content.as_str());
         self.running.lock().unwrap().insert(rid, json!({"id": rid, "via": via, "state": "waiting", "started": now(), "prompt_tokens": ids.len(),
@@ -1678,6 +1693,29 @@ mod tests {
         assert_eq!(c[0].name, "f");
         assert_eq!(c[0].args, vec![("city".to_string(), "Paris".to_string()), ("days".to_string(), "3".to_string())]);
         assert_eq!(py_json(&json!({"a": [1, "x"], "b": {"c": true}})), "{\"a\": [1, \"x\"], \"b\": {\"c\": true}}");
+    }
+
+    #[test]
+    fn deepseek_dsml_tool_calls_are_held_back_and_come_out_as_openai_calls() {
+        let d = "\u{ff5c}DSML\u{ff5c}";
+        // the block's mark opens a call (V4.1's spaced tag, V4's), and its start is held back while it could still be one
+        assert_eq!(call_start(&format!("Sure.\n\n<{d} calls>\n<{d} invoke")), Some(7));
+        assert_eq!(safe_end(&format!("Sure.\n\n<{d} cal"), 0), 5);
+        assert_eq!(call_start(&format!("x<{d}tool_calls>")), Some(1));
+        // two calls in one block, the second's number typed by the tool's schema
+        let answer = format!("<{d} calls>\n<{d} invoke name=\"weather\">\n<{d} parameter name=\"city\" string=\"true\">Paris</{d} parameter>\n<{d} parameter name=\"days\" string=\"false\">3</{d} parameter>\n</{d} invoke>\n<{d} invoke name=\"now\">\n\n</{d} invoke>\n</{d} calls>");
+        let (text, calls) = nextsycl_tok::tool_calls(&answer);
+        assert_eq!((text.as_str(), calls.len()), ("", 2));
+        let tools = [json!({"type": "function", "function": {"name": "weather", "parameters": {"properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}})];
+        assert_eq!(typed_args(&tools, &calls[0]), json!({"city": "Paris", "days": 3}));
+        assert_eq!(calls[1].name, "now");
+    }
+
+    #[test]
+    fn a_tool_calls_arguments_keep_the_order_the_client_wrote() {
+        let v = json!([{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"zebra\": 1, \"apple\": \"x\", \"mid\": {\"b\": 1, \"a\": 2}}"}}]);
+        let c = calls_of(&v);
+        assert_eq!(c[0].args, vec![("zebra".to_string(), "1".to_string()), ("apple".to_string(), "x".to_string()), ("mid".to_string(), "{\"b\": 1, \"a\": 2}".to_string())]);
     }
 
     #[test]

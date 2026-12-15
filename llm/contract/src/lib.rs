@@ -346,6 +346,9 @@ pub fn engine_arch(g: &Gguf) -> String {
         None if arch == "qwen4exp" && g.tensor("blk.0.hc_attn_down_inject.weight").is_some() => format!("{arch}.fused"),
         // DeepSeek-V4-Flash-0731 keeps the preview's form; its prompt's efforts differ (llm/deepseek4's kind_0731)
         None if arch == "deepseek4" && g.meta("general.version").and_then(|v| v.as_str()) == Some("0731") => format!("{arch}.0731"),
+        // DeepSeek-V4.1-Flash-1214 keeps the 1017 file form; its prompt has tools, protected markers and a numeric effort
+        // (llm/deepseek41's kind_1214)
+        None if arch == "deepseek41" && g.meta("general.version").and_then(|v| v.as_str()) == Some("1214") => format!("{arch}.1214"),
         None => arch.to_string(),
     }
 }

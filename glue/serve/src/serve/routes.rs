@@ -346,7 +346,12 @@ fn chat_lines(s: &Server, cx: &mut Cx, req: Given<ChatBody>) -> Result<Sent<Unty
 /// A chat on either route: the request read, made and recorded (an error after the answer began is in its row)
 fn chat_with(s: &Server, cx: &mut Cx, body: &Value, api: Api) {
     let ask = match s.ask(body, api) {
-        Ok(a) => a,
+        Ok(mut a) => {
+            if !a.tools.is_empty() {
+                a.tool_text = nextsycl_tok::ordered_tools(&cx.req.body);
+            }
+            a
+        }
         Err(e) => return cx.json(400, &json!({"error": {"message": e}})),
     };
     let via = if api == Api::Lines { "web" } else { cx.s.kind() };
