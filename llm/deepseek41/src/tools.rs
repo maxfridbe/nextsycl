@@ -599,6 +599,95 @@ fn kernels_std(f: &Gguf, m: &Model, g: &std::sync::Arc<nextsycl_core::Gpu>, o: &
         }
         return Ok(());
     }
+    // NS_DS41_GEMM_BENCH=N1,N2,..: a prompt's expert products at N tokens, per gate type (its first layer): the fp16
+    // expansion + oneMKL GEMMs as the engine runs them against ns_ds41_std_gemm straight from the blocks (8 experts in turn;
+    // the swiglu left out: the same in both), their agreement and time an expert
+    if let Ok(ns) = std::env::var("NS_DS41_GEMM_BENCH") {
+        let ns: Vec<usize> = ns.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for l in 0..gg.n_layer {
+            let ts: Vec<&nextsycl_gguf::Tensor> = [Role::ExpGate, Role::ExpUp, Role::ExpDown].iter().filter_map(|r| m.tensor(l, *r)).collect();
+            if ts.len() != 3 || !seen.insert((ts[0].ty.code(), ts[2].ty.code())) {
+                continue;
+            }
+            let (tg, tu, td) = (ts[0].ty.code(), ts[1].ty.code(), ts[2].ty.code());
+            if [tg, tu, td].iter().any(|t| crate::ops::std_block_bytes(*t).is_none()) {
+                println!("layer {l}: types {} / {} / {}: no std_gemm", ts[0].ty.name(), ts[1].ty.name(), ts[2].ty.name());
+                continue;
+            }
+            let mats: Vec<usize> = ts.iter().map(|t| t.bytes as usize / gg.n_expert as usize).collect();
+            let span: usize = mats.iter().sum::<usize>().next_multiple_of(256);
+            let nx = 8usize;
+            let src = DevBuf::new(g, span * nx).map_err(e)?;
+            for x in 0..nx {
+                let mut at = 0;
+                for (t, mt) in ts.iter().zip(&mats) {
+                    let mut b = vec![0u8; *mt];
+                    f.read_into(t, x as u64 * *mt as u64, &mut b).map_err(|x| x.0)?;
+                    src.write(x * span + at, &b).map_err(e)?;
+                    at += mt;
+                }
+            }
+            let (g0, u0, d0) = (0usize, mats[0], mats[0] + mats[1]);
+            let nmax = ns.iter().copied().max().unwrap_or(64).next_multiple_of(64);
+            let half = |v: f32| half_bits(v);
+            let xs: Vec<u16> = (0..nmax * d).map(|_| half(rnd() * 2.0)).collect();
+            let hs: Vec<u16> = (0..nmax * ff).map(|_| half(rnd() * 0.5)).collect();
+            let xh = DevBuf::new(g, nmax * d * 2).map_err(e)?;
+            xh.write(0, &xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(e)?;
+            let hh = DevBuf::new(g, nmax * ff * 2).map_err(e)?;
+            hh.write(0, &hs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(e)?;
+            let w16 = DevBuf::new(g, 2 * ff * d * 2).map_err(e)?;
+            let (gu1, gu2) = (DevBuf::f32(g, nmax * 2 * ff).map_err(e)?, DevBuf::f32(g, nmax * 2 * ff).map_err(e)?);
+            let (dn1, dn2) = (DevBuf::f32(g, nmax * d).map_err(e)?, DevBuf::f32(g, nmax * d).map_err(e)?);
+            for &n in &ns {
+                let reps = 4;
+                let deq = |x: usize| -> nextsycl_core::Result<()> {
+                    let b = src.view(x * span, span)?;
+                    o.std_dequant(tg, &b, g0, mats[0], ff, d, &w16.view(0, ff * d * 2)?, true)?;
+                    o.std_dequant(tu, &b, u0, mats[1], ff, d, &w16.view(ff * d * 2, ff * d * 2)?, true)?;
+                    o.gemm_f16(n, 2 * ff, d, (&xh, 0, d), (&w16, 0), (&gu1, 0, 2 * ff), false)?;
+                    o.std_dequant(td, &b, d0, mats[2], d, ff, &w16.view(0, d * ff * 2)?, true)?;
+                    o.gemm_f16(n, d, ff, (&hh, 0, ff), (&w16, 0), (&dn1, 0, d), false)
+                };
+                let blk = |x: usize| -> nextsycl_core::Result<()> {
+                    let b = src.view(x * span, span)?;
+                    if tg == tu {
+                        o.std_gemm(tg, (&b, g0), Some((&b, u0)), ff, 2 * ff, d, &xh, d, n, (&gu2, 0), 2 * ff)?;
+                    } else {
+                        o.std_gemm(tg, (&b, g0), None, ff, ff, d, &xh, d, n, (&gu2, 0), 2 * ff)?;
+                        o.std_gemm(tu, (&b, u0), None, ff, ff, d, &xh, d, n, (&gu2, ff), 2 * ff)?;
+                    }
+                    o.std_gemm(td, (&b, d0), None, d, d, ff, &hh, ff, n, (&dn2, 0), d)
+                };
+                let time = |f: &dyn Fn(usize) -> nextsycl_core::Result<()>| -> Result<f64, String> {
+                    f(0).map_err(e)?;
+                    g.sync().map_err(e)?;
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..reps {
+                        for x in 0..nx {
+                            f(x).map_err(e)?;
+                        }
+                    }
+                    g.sync().map_err(e)?;
+                    Ok(t0.elapsed().as_secs_f64() * 1e6 / (reps * nx) as f64)
+                };
+                let a = time(&deq)?;
+                let b = time(&blk)?;
+                // agreement on the last expert
+                deq(nx - 1).map_err(e)?;
+                blk(nx - 1).map_err(e)?;
+                g.sync().map_err(e)?;
+                let (r1, r2) = (gu1.to_f32().map_err(e)?, gu2.to_f32().map_err(e)?);
+                let (rg, _) = compare(&r2[..n * 2 * ff], &r1[..n * 2 * ff]);
+                let (r1, r2) = (dn1.to_f32().map_err(e)?, dn2.to_f32().map_err(e)?);
+                let (rd, _) = compare(&r2[..n * d], &r1[..n * d]);
+                println!("layer {l} {} / {} / {}, {n} tokens: expansion + GEMMs {a:.0} us an expert, from the blocks {b:.0} us ({:+.0}%); gate|up rel {rg:.1e}, down rel {rd:.1e}",
+                         ts[0].ty.name(), ts[1].ty.name(), ts[2].ty.name(), 100.0 * (b / a - 1.0));
+            }
+        }
+        return Ok(());
+    }
     // NS_DS41_MMV_BENCH=1: the decode product's rate per expert type, a layer's six experts a launch as decode runs it,
     // cycling over 8 sets of 6 different experts (more bytes than the GPU's cache holds)
     if std::env::var("NS_DS41_MMV_BENCH").is_ok() {
@@ -1299,6 +1388,26 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
         println!("{:<26} [{rows} x {cols}]: expanded rel err {rel:.2e}, 2-column product rel err {yrel:.2e} (first {n} rows)", t.name);
     }
     Ok(())
+}
+
+/// A float as fp16 bits (round to nearest even; the bench's inputs are small and finite)
+fn half_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let e = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    if e <= 0 {
+        return sign;
+    }
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    let m = b & 0x7f_ffff;
+    let mut h = ((e as u32) << 10) | (m >> 13);
+    let rest = m & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    sign | h as u16
 }
 
 #[cfg(test)]

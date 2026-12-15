@@ -174,6 +174,10 @@ int ns_ds41_std_mmv(ns_gpu* g, int type, const uint64_t* ptrs, const int32_t* me
                     int64_t ncmax);
 /* A matrix [rows][cols] in `type` expanded to out [rows][cols] as fp16 (f16 = 1) or float32 */
 int ns_ds41_std_dequant(ns_gpu* g, int type, const void* src, int64_t rows, int64_t cols, void* out, int f16);
+/* A prompt pass's expert product on XMX from the blocks: y [n][ldy] = x [n][cols] (fp16, rows ldx apart, readable to a
+ * multiple of 64 rows) . W^T, W of `rows` rows in `type`: rows < split from p0, the rest from p1 (null: right after p0's) */
+int ns_ds41_std_gemm(ns_gpu* g, int type, const void* p0, const void* p1, int64_t split, int64_t rows, int64_t cols, const void* x, int64_t ldx, int64_t n,
+                     float* y, int64_t ldy);
 
 /* ---- mmvq.cpp: the same decode products (one column an entry) against activations in a split Q8 layout, dp4a (the
  * deepseek4 silo's scheme): q8_bytes of ncols x n_in, quantize_q8 x [ncols][n_in] float32 into it */

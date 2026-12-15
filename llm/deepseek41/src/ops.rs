@@ -943,6 +943,32 @@ impl Ops {
         let rc = unsafe { (self.k.ds41_std_dequant)(self.raw(), ty as i32, src.ptr().cast::<u8>().add(at).cast(), rows as i64, cols as i64, dst.ptr(), f16 as i32) };
         self.ok(rc, "ds41_std_dequant")
     }
+    /// A prompt pass's expert product on XMX from the blocks: y [n][ldy] (from float y.1) = x [n][cols] (fp16, rows ldx apart,
+    /// its buffer readable to a multiple of 64 rows) . W^T, W [rows][cols] in type `ty`: rows < split from bytes `a.1..` of
+    /// a.0, the rest from b's (None: right after a's)
+    #[allow(clippy::too_many_arguments)]
+    pub fn std_gemm(&self, ty: u32, a: (&DevBuf, usize), b: Option<(&DevBuf, usize)>, split: usize, rows: usize, cols: usize, x: &DevBuf, ldx: usize, n: usize,
+                    y: (&DevBuf, usize), ldy: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let rb = (cols / 256) * std_block_bytes(ty).ok_or_else(|| Error(format!("std_gemm: type {ty}")))?;
+        match b {
+            Some((bb, at)) => {
+                a.0.bounds(a.1, split * rb)?;
+                bb.bounds(at, (rows - split) * rb)?;
+            }
+            None => a.0.bounds(a.1, rows * rb)?,
+        }
+        x.bounds(0, (n.next_multiple_of(64) - 1) * ldx * 2 + cols * 2)?;
+        need!(y.0, y.1 + (n - 1) * ldy + rows, "std_gemm y");
+        // SAFETY: the payloads, x and y checked against the shapes above.
+        let rc = unsafe {
+            (self.k.ds41_std_gemm)(self.raw(), ty as i32, a.0.ptr().cast::<u8>().add(a.1).cast(), b.map_or(std::ptr::null(), |(bb, at)| bb.ptr().cast::<u8>().add(at).cast()),
+                                   split as i64, rows as i64, cols as i64, x.ptr(), ldx as i64, n as i64, y.0.fp().add(y.1), ldy as i64)
+        };
+        self.ok(rc, "ds41_std_gemm")
+    }
     /// `vq_mmv`'s products for expert matrices in a ggml type: `table` = u64 matrix pointers [entries], then i32 meta
     /// [entries][10] ({ncol, y0, cols}); y [(y0 + c) * rows + r] (floats from `y.1`, `y_rows` rows of `rows` in all)
     #[allow(clippy::too_many_arguments)]
@@ -1222,4 +1248,20 @@ pub fn lut_lists(nx: usize, pairs: impl IntoIterator<Item = (usize, usize, usize
 pub fn qsim_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_QSIM").map_or(true, |v| v != "0"))
+}
+
+/// Bytes of 256 values of a ggml type std_gemm reads (None: not one of them)
+pub fn std_block_bytes(ty: u32) -> Option<usize> {
+    Some(match ty {
+        10 => 84,  // Q2_K
+        11 => 110, // Q3_K
+        16 => 66,  // IQ2_XXS
+        17 => 74,  // IQ2_XS
+        18 => 98,  // IQ3_XXS
+        19 => 50,  // IQ1_S
+        21 => 110, // IQ3_S
+        22 => 82,  // IQ2_S
+        39 => 136, // MXFP4
+        _ => return None,
+    })
 }

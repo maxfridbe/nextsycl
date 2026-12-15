@@ -475,6 +475,85 @@ void dequant2(sycl::queue& q, const uint8_t* src, int64_t rows, int64_t cols, vo
     });
 }
 
+
+// A prompt pass's expert product on XMX straight from the blocks (ns_ds41_std_gemm, NS_DS41_STD_GEMM): y [n][ldy] =
+// x [n][cols] (fp16) . W^T for W of `rows` rows in type T (rows < split from p0, the rest from p1: an expert's gate and up
+// as one matrix). vq.cpp's form (ns_ds41_vq_gemm, its "direct" variant): a sub-group takes 16 rows of W and 8 MT tokens;
+// lane n decodes 16 consecutive values of row n (two of the type's groups of 8, ggml's formulas, rounded to fp16 as the
+// expansion rounds them) straight into a packed 16 x 16 B tile, which meets the MT token tiles (A, fp16 rows of x) -
+// half x half -> float; KS sub-groups a work-group split the columns, their sums added in order. Nothing is expanded to
+// memory (the expansion wrote and read every expert's matrices in fp16 whatever its tokens). The sums' order is not
+// oneMKL's: the text of an exact card changes.
+namespace sjm = sycl::ext::oneapi::experimental::matrix;
+
+template <int T, int MT, int KS>
+void std_gemm_run(sycl::queue& q, const uint8_t* p0, const uint8_t* p1, int64_t split, int64_t rows, int64_t cols, const sycl::half* x, int64_t ldx,
+                  int64_t n, float* y, int64_t ldy) {
+    constexpr int SB = sb_bytes(T), N64 = Tabs<T>::N64, N32 = Tabs<T>::N32;
+    const int64_t rtiles = rows / 16, ttiles = (n + 8 * MT - 1) / (8 * MT), units = cols / 64, ups = (units + KS - 1) / KS, nb = cols / 256;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint64_t, 1> l64(sycl::range<1>(N64 > 0 ? N64 : 1), h);
+        sycl::local_accessor<uint32_t, 1> l32(sycl::range<1>(N32 > 0 ? N32 : 1), h);
+        sycl::local_accessor<float, 1> cs(sycl::range<1>(KS * MT * 128), h);
+        h.parallel_for(sycl::nd_range<1>(rtiles * ttiles * KS * 16, KS * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            for (int i = (int) it.get_local_linear_id(); i < N64; i += KS * 16) l64[i] = Tabs<T>::t64(i);
+            for (int i = (int) it.get_local_linear_id(); i < N32; i += KS * 16) l32[i] = Tabs<T>::t32(i);
+            if (N64 > 0 || N32 > 0) sycl::group_barrier(it.get_group());
+            const Lut L{l64.template get_multi_ptr<sycl::access::decorated::no>().get(), l32.template get_multi_ptr<sycl::access::decorated::no>().get()};
+            const auto sg = it.get_sub_group();
+            const int s = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
+            const int64_t gi = it.get_group(0), tt = gi % ttiles, rt = gi / ttiles;
+            const int64_t r = rt * 16 + lane;
+            const bool second = r >= split;
+            const uint8_t* row = (second ? p1 + (r - split) * nb * SB : p0 + r * nb * SB);
+            const int64_t tok0 = tt * 8 * MT;
+            sjm::joint_matrix<sycl::sub_group, float, sjm::use::accumulator, 8, 16> acc[MT];
+#pragma unroll
+            for (int mm = 0; mm < MT; ++mm) sjm::joint_matrix_fill(sg, acc[mm], 0.0f);
+            const int64_t ua = s * ups, ub = sycl::min<int64_t>(units, ua + ups);
+            for (int64_t u = ua; u < ub; ++u) {
+                const uint8_t* blk = row + (u >> 2) * SB;
+                const int g0 = (int) (u & 3) * 8;
+#pragma unroll
+                for (int kt = 0; kt < 4; ++kt) {
+                    float w0[8], w1[8];
+                    Deq<T>::group(blk, g0 + 2 * kt, w0, L);
+                    Deq<T>::group(blk, g0 + 2 * kt + 1, w1, L);
+                    // lane n holds column n of the B tile: 16 consecutive k of weight row n (vq_gemm's direct layout)
+                    sjm::joint_matrix<sycl::sub_group, sycl::half, sjm::use::b, 16, 16, sjm::layout::ext_intel_packed> bm;
+                    sjm::joint_matrix_fill(sg, bm, sycl::half(0));
+                    int e = 0;
+                    sjm::joint_matrix_apply(sg, bm, [&](sycl::half& hh) {
+                        hh = (sycl::half) (e < 8 ? w0[e & 7] : w1[e & 7]);
+                        ++e;
+                    });
+#pragma unroll
+                    for (int mm = 0; mm < MT; ++mm) {
+                        sjm::joint_matrix<sycl::sub_group, sycl::half, sjm::use::a, 8, 16, sjm::layout::row_major> am;
+                        sjm::joint_matrix_load(sg, am, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                                                   x + (tok0 + 8 * mm) * ldx + u * 64 + kt * 16), (size_t) ldx);
+                        sjm::joint_matrix_mad(sg, acc[mm], am, bm, acc[mm]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int mm = 0; mm < MT; ++mm)
+                sjm::joint_matrix_store(sg, acc[mm], sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(&cs[(s * MT + mm) * 128]),
+                                        (size_t) 16, sjm::layout::row_major);
+            sycl::group_barrier(it.get_group());
+            for (int o = (int) it.get_local_id(0); o < MT * 128; o += KS * 16) {
+                const int mm = o / 128, t = (o % 128) / 16, col = o % 16;
+                const int64_t tok = tok0 + 8 * mm + t;
+                if (tok >= n) continue;
+                float v = 0.f;
+                for (int k = 0; k < KS; ++k) v += cs[(k * MT + mm) * 128 + t * 16 + col];
+                y[tok * ldy + rt * 16 + col] = v;
+            }
+        });
+    });
+}
+
+
 }  // namespace
 
 extern "C" {
@@ -530,6 +609,27 @@ int ns_ds41_std_dequant(ns_gpu* g, int type, const void* src, int64_t rows, int6
         CASE(T_IQ4_NL) CASE(T_Q2_0) CASE(T_PTQ1_0)
 #undef CASE
         default: return ns_fail("ns_ds41_std_dequant: type");
+    }
+    NS_CATCH
+}
+
+
+int ns_ds41_std_gemm(ns_gpu* g, int type, const void* p0, const void* p1, int64_t split, int64_t rows, int64_t cols, const void* x, int64_t ldx, int64_t n,
+                     float* y, int64_t ldy) {
+    NS_TRY
+    if (sb_bytes(type) == 0 || cols % 256 != 0 || rows % 16 != 0 || split % 16 != 0 || n <= 0)
+        return ns_fail("ns_ds41_std_gemm: type " + std::to_string(type) + ", rows and the split multiples of 16, cols of 256");
+    const uint8_t* a = reinterpret_cast<const uint8_t*>(p0);
+    const uint8_t* b = p1 ? reinterpret_cast<const uint8_t*>(p1) : a + split * (cols / 256) * sb_bytes(type);
+    const sycl::half* xh = reinterpret_cast<const sycl::half*>(x);
+    // (a shared form - S sub-groups a work-group by the tokens, a unit decoded once into local memory for all of them - was
+    // flat past 64 tokens but at ~700 us an expert on the B70, twice the expansion's: removed)
+    switch (type) {
+#define CASE(T) case T: if (n <= 32) std_gemm_run<T, 4, 4>(g->q, a, b, split, rows, cols, xh, ldx, n, y, ldy); \
+                        else std_gemm_run<T, 8, 4>(g->q, a, b, split, rows, cols, xh, ldx, n, y, ldy); return 0;
+        CASE(T_Q2_K) CASE(T_Q3_K) CASE(T_IQ2_XXS) CASE(T_IQ2_XS) CASE(T_IQ3_XXS) CASE(T_IQ1_S) CASE(T_IQ3_S) CASE(T_IQ2_S) CASE(T_MXFP4)
+#undef CASE
+        default: return ns_fail("ns_ds41_std_gemm: type " + std::to_string(type));
     }
     NS_CATCH
 }

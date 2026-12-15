@@ -6277,6 +6277,26 @@ impl<'g> Ds41<'g> {
                 let buf = views[k].as_ref().ok_or("an expert not in place")?;
                 let tv = tb.view(first[k] * 4, n * 4)?;
                 o.gather_f16(x, &tv, &xh, n, d)?;
+                // NS_DS41_STD_GEMM: the Unsloth form's products on XMX straight from the blocks (no fp16 expansion)
+                let sg = if n <= std_gemm() && vq.std.is_some() {
+                    let ts: Option<Vec<(u32, usize)>> = (0..3).map(|i| vq.mat_of(exids[k], i).map(|(_, _, _, ty)| ty.code())
+                        .filter(|t| crate::ops::std_block_bytes(*t).is_some()).map(|t| (t, [vq.lay(exids[k]).0, vq.lay(exids[k]).1, vq.lay(exids[k]).2][i]))).collect();
+                    ts
+                } else {
+                    None
+                };
+                if let Some(ts) = sg {
+                    let ((tg, g0), (tu, u0), (td, d0)) = (ts[0], ts[1], ts[2]);
+                    if tg == tu {
+                        o.std_gemm(tg, (buf, g0), Some((buf, u0)), f, 2 * f, d, &xh, d, n, (&gu, 0), 2 * f)?;
+                    } else {
+                        o.std_gemm(tg, (buf, g0), None, f, f, d, &xh, d, n, (&gu, 0), 2 * f)?;
+                        o.std_gemm(tu, (buf, u0), None, f, f, d, &xh, d, n, (&gu, f), 2 * f)?;
+                    }
+                    o.swiglu_gu_f16(&gu, &hh, n, f, lim)?;
+                    o.std_gemm(td, (buf, d0), None, d, d, f, &hh, f, n, (dn, first[k] * d), d)?;
+                    continue;
+                }
                 match &w16 {
                     Some(w16) if n > gmax => {
                         // gate | up as rows [0, f) and [f, 2f) of w16, then the down
@@ -6535,6 +6555,13 @@ fn bound_nodeq() -> bool {
 fn deq_repeat() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_usize("NS_DS41_DEQ_REPEAT", 1).max(1))
+}
+/// A prompt pass's Unsloth-form experts of at most this many tokens multiplied on XMX straight from their blocks
+/// (ns_ds41_std_gemm: no fp16 expansion; the sums in another order than oneMKL's, so the exact card's text changes -
+/// NS_DS41_STD_GEMM=N; default 0: none)
+fn std_gemm() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_STD_GEMM", 0))
 }
 /// Rows of several tokens (verify passes, batches) multiply the std form's experts an entry a column on the split-Q8
 /// products, as a one-token pass does (NS_DS41_ROW_EXACT, default on; 0: an entry an expert with all its rows as columns
