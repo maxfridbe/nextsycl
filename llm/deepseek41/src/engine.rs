@@ -168,6 +168,38 @@ fn vq_gemm_max() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_usize("NS_DS41_VQ_GEMM_MAX", 100_000))
 }
+/// A prompt pass's file experts past its pinned slots read into the slots its waves gave up, on the reader pool
+/// (NS_DS41_PROMPT_REFILL, default 1; 0: read on the pass's thread a wave at a time)
+fn prompt_refill() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_PROMPT_REFILL", 1) != 0)
+}
+/// With NS_DS41_PROMPT_REFILL: the waves of the file's experts being read before those in host memory (NS_DS41_PROMPT_FILES_FIRST=1)
+fn prompt_files_first() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_PROMPT_FILES_FIRST", 0) != 0)
+}
+/// A part's first layer's file experts read before it runs: at a single-chunk prompt's start (the second GPU's while the
+/// first works), and during a part's last layer when another chunk follows (NS_DS41_PROMPT_EARLY=1; default 0: measured no
+/// gain - p8k pp 580 against 596 off, long32k 788 against 785 - the second GPU's early reads meet the first's and the Engram's)
+fn prompt_early() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_PROMPT_EARLY", 0) != 0)
+}
+/// With NS_DS41_PROMPT_REFILL: once a layer's own reads are all started, the slots its waves give up take the reads of the
+/// layer after next (the same half), so the drives work through the next layer's attention (NS_DS41_PROMPT_AHEAD2, default 1)
+fn prompt_ahead2() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_PROMPT_AHEAD2", 1) != 0)
+}
+/// The experts NS_DS41_PROMPT_AHEAD2 started reading
+pub static AHEAD2_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A prompt pass's experts read into pinned slots given up by earlier waves (NS_DS41_PROMPT_REFILL)
+pub static REFILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A prompt pass's thread waiting for the reads into its pinned slots; reading experts itself (past the slots) and how many
+pub static PSLOT_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PSYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PSYNC_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A prompt pass's pinned slots for the experts only the file holds (NS_DS41_PROMPT_FILE_SLOTS, default 320, two halves of 160 for two layers; 0: read a
 /// wave at a time on the host thread)
 fn prompt_file_slots() -> usize {
@@ -1226,6 +1258,10 @@ pub struct Part {
     oa_tab: Mutex<HashMap<u64, Arc<DevBuf>>>,
     /// the next layer's file experts a prompt pass already started reading (layer, expert -> pinned slot and its reads)
     pre_reads: Mutex<PreReads>,
+    /// a prompt pass's layer to read ahead after the part's last (its first, when another chunk follows: NS_DS41_PROMPT_EARLY)
+    wrap: Mutex<Option<u64>>,
+    /// the reads of the layer after next a prompt pass started in the slots its waves gave up (NS_DS41_PROMPT_AHEAD2)
+    pre2: Mutex<PreReads>,
     /// the last `ensure`'s last gate | up part copied up (Store::gu_last; NS_DS41_COPY_SPLIT)
     gu_ticket: Mutex<Option<i64>>,
     vq: HashMap<u64, LayerVq>,
@@ -1295,7 +1331,38 @@ struct GateSet {
 /// Decode's file reads ahead: a few threads with their own handles on the model's files, reading an expert's bytes into
 /// a pinned staging slot while the GPU works (the next layer's likely experts, from its router's guess)
 struct FileReader {
-    tx: Mutex<std::sync::mpsc::Sender<RJob>>,
+    q: Arc<RQueue>,
+}
+/// The readers' jobs: the urgent ones (a layer's own reads, decode's) before those for a later layer (a prompt's reads of the
+/// next layer started early: NS_DS41_PROMPT_PRIO), each in order; `closed` ends the threads
+struct RQueue {
+    jobs: Mutex<(std::collections::VecDeque<RJob>, std::collections::VecDeque<RJob>, bool)>,
+    cv: std::sync::Condvar,
+}
+impl FileReader {
+    /// Queues `job`; `later`: behind every urgent job (a read for a later layer)
+    fn send(&self, job: RJob, later: bool) -> Result<()> {
+        let mut g = self.q.jobs.lock().unwrap();
+        if g.2 {
+            return Err(Error("the expert readers ended".into()));
+        }
+        if later && prompt_prio() { g.1.push_back(job) } else { g.0.push_back(job) }
+        drop(g);
+        self.q.cv.notify_one();
+        Ok(())
+    }
+}
+impl Drop for FileReader {
+    fn drop(&mut self) {
+        self.q.jobs.lock().unwrap().2 = true;
+        self.q.cv.notify_all();
+    }
+}
+/// A prompt pass's reads for later layers (the next layer's, a part's first layer's) queued behind a layer's own
+/// (NS_DS41_PROMPT_PRIO, default 1; 0: one queue in order)
+fn prompt_prio() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_PROMPT_PRIO", 1) != 0)
 }
 struct RJob {
     /// what to read where (Seg): a VQ expert is one range of the file, a ggml-typed one three slabs or their parts (a job
@@ -1339,8 +1406,7 @@ impl FileReader {
     fn new(paths: &[std::path::PathBuf], threads: usize) -> Result<FileReader> {
         let files: Vec<Arc<std::fs::File>> = paths.iter().map(|p| std::fs::File::open(p).map(Arc::new).map_err(|e| Error(format!("{}: {e}", p.display()))))
             .collect::<Result<_>>()?;
-        let (tx, rx) = std::sync::mpsc::channel::<RJob>();
-        let rx = Arc::new(Mutex::new(rx));
+        let q = Arc::new(RQueue { jobs: Mutex::new((Default::default(), Default::default(), false)), cv: std::sync::Condvar::new() });
         // decode's reads as NS_DS41_ODIRECT says; a prompt's past the page cache (NS_DS41_PROMPT_ODIRECT): buffered, a
         // 2,561-token prompt's ~70 GB of XQ experts went through the page cache beside ~45 GiB of pinned memory, and its
         // reclaim stalled the readers for seconds (the same prompt 16 s or 35 s)
@@ -1348,11 +1414,19 @@ impl FileReader {
         let pdirect = if prompt_odirect() { direct_files(paths, true) } else { direct.clone() };
         let rep = replica(paths);
         for _ in 0..threads {
-            let (rx, files, direct, pdirect) = (rx.clone(), files.clone(), direct.clone(), pdirect.clone());
+            let (q, files, direct, pdirect) = (q.clone(), files.clone(), direct.clone(), pdirect.clone());
             std::thread::spawn(move || loop {
-                let job = match rx.lock().unwrap().recv() {
-                    Ok(j) => j,
-                    Err(_) => return,
+                let job = {
+                    let mut g = q.jobs.lock().unwrap();
+                    loop {
+                        if let Some(j) = g.0.pop_front().or_else(|| g.1.pop_front()) {
+                            break j;
+                        }
+                        if g.2 {
+                            return;
+                        }
+                        g = q.cv.wait(g).unwrap();
+                    }
                 };
                 use std::os::unix::fs::FileExt;
                 let (shard, at, len, dst, drive) = job.seg;
@@ -1371,7 +1445,7 @@ impl FileReader {
                 job.done.finish(r.map_err(|e| format!("reading an expert: {e}")));
             });
         }
-        Ok(FileReader { tx: Mutex::new(tx) })
+        Ok(FileReader { q })
     }
 }
 
@@ -2074,33 +2148,55 @@ impl Part {
     /// for an expert just before it copies it up, so a wave starts as soon as its own experts are in. At most as many as
     /// there are slots; the rest are left to stage_up. `from`: the half's slots already taken for this layer (the reads
     /// the layer before started for it: their experts would be read over - the same prompt's logits went to NaN)
-    fn start_file_reads(&self, l: u64, files: &[u64], from: usize) -> Result<HashMap<u64, (usize, Arc<RDone>)>> {
-        let (Some((buf, sb, tks)), Some(rd)) = (&self.pstage, &self.reader) else { return Ok(HashMap::new()) };
-        let vq = &self.vq[&l];
+    fn start_file_reads(&self, l: u64, files: &[u64], taken: &[usize], later: bool) -> Result<HashMap<u64, (usize, Arc<RDone>)>> {
+        let Some((_, _, tks)) = &self.pstage else { return Ok(HashMap::new()) };
         // the slots are two halves, a layer's parity picking its own (the next layer's reads start while this one's are used)
         let total = tks.lock().unwrap().len();
-        let (half, base_slot) = (total / 2, (l as usize % 2) * (total / 2) + from.min(total / 2));
-        let n = files.len().min(half.saturating_sub(from));
+        let (half, base_slot) = (total / 2, (l as usize % 2) * (total / 2));
+        let jobs: Vec<(u64, usize)> = (base_slot..base_slot + half).filter(|s| !taken.contains(s)).zip(files).map(|(s, ex)| (*ex, s)).collect();
+        self.start_reads_at(l, &jobs, later)
+    }
+
+    /// A prompt pass's reads of layer l's file experts started before the layer runs (a part's first layer: while the part
+    /// before it or its own attention runs), unless reads are already on their way (NS_DS41_PROMPT_EARLY)
+    fn read_first(&self, l: u64, ne: usize) -> Result<()> {
+        if !(prompt_early() && prompt_prefetch() && self.reader.is_some() && self.pstage.is_some() && self.layers.contains(&l)) || self.stores_of(l).is_empty() {
+            return Ok(());
+        }
+        let mut g = self.pre_reads.lock().unwrap();
+        if g.is_some() {
+            return Ok(());
+        }
+        let nxt: Vec<u64> = (0..ne as u64).filter(|ex| !self.with_store(l, *ex, |c| c.loc.contains_key(&(l, *ex))).unwrap_or(true)).collect();
+        if !nxt.is_empty() {
+            *g = Some((l, self.start_file_reads(l, &nxt, &[], true)?));
+        }
+        Ok(())
+    }
+
+    /// Experts of layer l read from the file into the pinned prompt slots named, (expert, slot) a job, each slot's last copy
+    /// up done first (`later`: queued behind the reads for the layer running now)
+    fn start_reads_at(&self, l: u64, jobs: &[(u64, usize)], later: bool) -> Result<HashMap<u64, (usize, Arc<RDone>)>> {
+        let (Some((buf, sb, tks)), Some(rd)) = (&self.pstage, &self.reader) else { return Ok(HashMap::new()) };
+        let vq = &self.vq[&l];
         {
             // a slot is read into again only after the copy up that last read it
             let mut t = tks.lock().unwrap();
-            for tk in t.iter_mut().skip(base_slot).take(n) {
-                if let Some(x) = tk.take() {
+            for &(_, s) in jobs {
+                if let Some(x) = t[s].take() {
                     self.ops.ticket_wait(x)?;
                 }
             }
         }
         let base = buf.lock().unwrap().as_mut_slice().as_mut_ptr() as usize;
-        let mut out = HashMap::with_capacity(n);
-        for (i, ex) in files.iter().take(n).enumerate() {
-            let segs = expert_segs(vq, *ex, base + (base_slot + i) * sb, false);
+        let mut out = HashMap::with_capacity(jobs.len());
+        for &(ex, s) in jobs {
+            let segs = expert_segs(vq, ex, base + s * sb, false);
             let done = Arc::new(RDone::new(segs.len()));
             for seg in segs {
-                if rd.tx.lock().unwrap().send(RJob { seg, done: done.clone(), direct: true }).is_err() {
-                    return Err(Error("the expert readers ended".into()));
-                }
+                rd.send(RJob { seg, done: done.clone(), direct: true }, later)?;
             }
-            out.insert(*ex, (base_slot + i, done));
+            out.insert(ex, (s, done));
         }
         Ok(out)
     }
@@ -2122,6 +2218,7 @@ impl Part {
                 let tw = Instant::now();
                 done.wait()?;
                 FILE_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                PSLOT_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 let i = *i;
                 let span = vq.lay(need[k]).3;
                 let v = buf.lock().unwrap().device_view(i * sb, span)?;
@@ -2139,7 +2236,10 @@ impl Part {
         let files: Vec<u64> = grp.iter().filter(|(k, _)| matches!(src[*k], Src::F)).map(|(k, _)| need[*k]).collect();
         let mut c = self.stores[si].lock().unwrap();
         let c = &mut *c;
+        let tsync = Instant::now();
         let staged = if files.is_empty() { HashMap::new() } else { self.stage_reads(m, vq, c, l, &files, true)? };
+        PSYNC_NS.fetch_add(tsync.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        PSYNC_N.fetch_add(files.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let sb = c.slot_bytes;
         // the staged ones first (their slots held until copied up)
         grp.sort_by_key(|(k, _)| !staged.contains_key(&need[*k]));
@@ -2404,9 +2504,7 @@ impl Part {
             let segs = expert_segs(vq, x, dst, dio_decode());
             let done = Arc::new(RDone::new(segs.len()));
             for seg in segs {
-                if rd.tx.lock().unwrap().send(RJob { seg, done: done.clone(), direct: false }).is_err() {
-                    return Err(Error("the expert readers ended".into()));
-                }
+                rd.send(RJob { seg, done: done.clone(), direct: false }, false)?;
             }
             c.stage_rd[k] = Some(done.clone());
             c.ahead.insert((l, x), (k, done));
@@ -3285,7 +3383,7 @@ impl Part {
         let ring = if ring_bytes > 0 { Some((DevBuf::new(gpu, ring_bytes)?, ring_slot)) } else { None };
         let nfs = prompt_file_slots();
         let pstage = if ring_bytes > 0 && nfs > 0 { Some((Mutex::new(HostBuf::new(gpu, nfs * ring_slot)?), ring_slot, Mutex::new(vec![None; nfs]))) } else { None };
-        Ok(Part { ops, arena, big, small, layers, mats, vecs, groups, scratch, q8, biases: Mutex::new(HashMap::new()), oa_tab: Mutex::new(HashMap::new()), pre_reads: Mutex::new(None), gu_ticket: Mutex::new(None), vq, cbs, cbf, cbh, vq_pick, stores, store_of, draft,
+        Ok(Part { ops, arena, big, small, layers, mats, vecs, groups, scratch, q8, biases: Mutex::new(HashMap::new()), oa_tab: Mutex::new(HashMap::new()), pre_reads: Mutex::new(None), wrap: Mutex::new(None), pre2: Mutex::new(None), gu_ticket: Mutex::new(None), vq, cbs, cbf, cbh, vq_pick, stores, store_of, draft,
                   hold: std::sync::atomic::AtomicBool::new(false), kv_reserve, x_due: std::sync::atomic::AtomicBool::new(lent && lend_extra()), x_first: std::sync::atomic::AtomicBool::new(true), relend: std::sync::atomic::AtomicBool::new(false), expert_slots: nv_all, host_slots: nr_all, weight_bytes: bytes,
                   up: Mutex::new((HostBuf::new(gpu, UP_BYTES)?, 0)), back: Mutex::new(HostBuf::new(gpu, BACK_BYTES)?), sel, cand, zeros, ring, ring_free: Mutex::new(None), pstage, devtab, xtags, xv: HashMap::new(), xbuf: None, exact_pass: std::sync::atomic::AtomicBool::new(false),
                   reader: if file_ahead() > 0 { Some(FileReader::new(&m.file.paths, env_usize("NS_DS41_READERS", 16).max(env_usize("NS_DS41_PROMPT_READERS", 32)))?) } else { None } })
@@ -4853,6 +4951,11 @@ impl<'g> Ds41<'g> {
                         return;
                     }
                     let t0 = Instant::now();
+                    let p0 = &self.parts[runs.0.0];
+                    *p0.wrap.lock().unwrap() = (i + 1 < chunks.len()).then_some(runs.0.1);
+                    if c.len() >= prompt_prefetch_min() {
+                        let _ = p0.read_first(runs.0.1, self.m.g.n_expert as usize);
+                    }
                     let eng = next.take().unwrap_or_default();
                     if let Some(n) = chunks.get(i + 1) {
                         next = Some(self.engram_start(&hist[..at + c.len() + n.len()], at + c.len()));
@@ -4875,8 +4978,12 @@ impl<'g> Ds41<'g> {
             let mut out = Ok(Vec::new());
             let mut at = start;
             let p1 = &self.parts[runs.1.0];
-            for c in chunks.iter() {
+            for (i, c) in chunks.iter().enumerate() {
                 let tw = Instant::now();
+                *p1.wrap.lock().unwrap() = (i + 1 < chunks.len()).then_some(runs.1.1);
+                if c.len() >= prompt_prefetch_min() {
+                    let _ = p1.read_first(runs.1.1, self.m.g.n_expert as usize);
+                }
                 let Ok(v) = rx.recv() else { break };
                 let waited = tw.elapsed().as_secs_f64();
                 let step = (|| -> Result<Vec<f32>> {
@@ -4912,6 +5019,9 @@ impl<'g> Ds41<'g> {
             out.map(|l| (at - start, l))
         });
         self.pipelining.store(false, std::sync::atomic::Ordering::Relaxed);
+        for p in &self.parts {
+            *p.wrap.lock().unwrap() = None;
+        }
         let done = done?;
         sess.pos += done.0;
         sess.hist.truncate(sess.pos);
@@ -4949,6 +5059,11 @@ impl<'g> Ds41<'g> {
         let mut x = self.streams(0, tokens, &mut *tap)?;
         WALL_STREAMS_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let tw = Instant::now();
+        if t >= prompt_prefetch_min() {
+            for run in self.runs() {
+                self.parts[run.0].read_first(run.1, self.m.g.n_expert as usize)?;
+            }
+        }
         let mut staging = Vec::new();
         for (k, run) in self.runs().into_iter().enumerate() {
             if k > 0 {
@@ -5815,7 +5930,6 @@ impl<'g> Ds41<'g> {
                 away.extend((0..need.len()).filter(|&k| matches!(src[k], Src::F) && !skip[k]));
                 let k_ring = p.ring.as_ref().map_or(0, |r| r.0.len / r.1);
                 let w = (k_ring / 2).max(1);
-                let waves: Vec<&[usize]> = away.chunks(w).collect();
                 let mut free: Vec<Option<i64>> = vec![*p.ring_free.lock().unwrap(); k_ring];
                 // the file's experts read on threads meanwhile (the reads end before the first wave holding one is copied)
                 let files: Vec<(usize, u64)> = away.iter().filter(|&&k| matches!(src[k], Src::F)).map(|&k| (k, need[k])).collect();
@@ -5826,23 +5940,71 @@ impl<'g> Ds41<'g> {
                 // (those the layer before already started are there; the rest start now)
                 let mut by_ex: HashMap<u64, (usize, Arc<RDone>)> = match p.pre_reads.lock().unwrap().take() {
                     Some((pl, m)) if pl == l => m,
-                    _ => HashMap::new(),
+                    Some((_, m)) => {
+                        // another layer's reads (a pass that ended early): done before their slots are read into again
+                        for (_, d) in m.values() {
+                            let _ = d.wait();
+                        }
+                        HashMap::new()
+                    }
+                    None => HashMap::new(),
                 };
                 let todo: Vec<u64> = files.iter().map(|f| f.1).filter(|ex| !by_ex.contains_key(ex)).collect();
                 if !todo.is_empty() {
-                    let from = by_ex.len();
-                    by_ex.extend(p.start_file_reads(l, &todo, from)?);
+                    let taken: Vec<usize> = by_ex.values().map(|v| v.0).collect();
+                    by_ex.extend(p.start_file_reads(l, &todo, &taken, false)?);
                 }
-                let read: HashMap<usize, (usize, Arc<RDone>)> = files.iter().filter_map(|(k, ex)| by_ex.get(ex).map(|v| (*k, v.clone()))).collect();
+                let mut read: HashMap<usize, (usize, Arc<RDone>)> = files.iter().filter_map(|(k, ex)| by_ex.get(ex).map(|v| (*k, v.clone()))).collect();
+                // NS_DS41_PROMPT_REFILL: the file experts past the pinned slots read into the slots the waves before gave up
+                // (their copies up done) instead of on this thread wave by wave; the waves in the order their experts are
+                // ready: those in host memory, the file's already being read (by slot), then the rest. Each expert's rows
+                // are its own (the order of the waves changes no sum)
+                let refill = prompt_refill() && p.pstage.is_some() && p.reader.is_some();
+                if refill {
+                    let (mut on, mut rest): (Vec<usize>, Vec<usize>) = away.iter().copied().filter(|&k| matches!(src[k], Src::F)).partition(|k| read.contains_key(k));
+                    on.sort_by_key(|k| read[k].0);
+                    rest.sort_by_key(|&k| need[k]);
+                    let host: Vec<usize> = away.iter().copied().filter(|&k| matches!(src[k], Src::R(_))).collect();
+                    away = if prompt_files_first() { on.into_iter().chain(host).chain(rest).collect() } else { host.into_iter().chain(on).chain(rest).collect() };
+                }
+                let waves: Vec<&[usize]> = away.chunks(w).collect();
+                // the experts still to read, by their place in `away` (a wave's position wi * w ..)
+                // NS_DS41_PROMPT_AHEAD2: the layer after next's file experts (the same half of the slots), their reads started
+                // in the slots this layer's waves give up once its own are all started
+                let mut a2: Option<(Vec<u64>, usize, HashMap<u64, (usize, Arc<RDone>)>)> =
+                    if refill && prompt_ahead2() && prompt_prefetch() && t >= prompt_prefetch_min() && p.layers.contains(&(l + 2)) && !p.stores_of(l + 2).is_empty() {
+                        let v: Vec<u64> = (0..ne as u64).filter(|ex| !p.with_store(l + 2, *ex, |c| c.loc.contains_key(&(l + 2, *ex))).unwrap_or(true)).collect();
+                        Some((v, 0, HashMap::new()))
+                    } else {
+                        None
+                    };
+                let mut left: std::collections::VecDeque<usize> = if refill { (0..away.len()).filter(|&i| matches!(src[away[i]], Src::F) && !read.contains_key(&away[i])).collect() } else { Default::default() };
                 // the next layer's file experts read meanwhile: a prompt of more than a few tokens uses nearly all of them
-                if prompt_prefetch() && t >= prompt_prefetch_min() && p.layers.contains(&(l + 1)) && p.reader.is_some()
-                    && !p.stores_of(l + 1).is_empty() {
-                        let nxt: Vec<u64> = (0..ne as u64).filter(|ex| !p.with_store(l + 1, *ex, |c| c.loc.contains_key(&(l + 1, *ex))).unwrap_or(true)).collect();
+                // (after the part's last layer, its first when another chunk follows - in the other half of the slots)
+                let nl = if p.layers.contains(&(l + 1)) { Some(l + 1) } else if prompt_early() { p.wrap.lock().unwrap().filter(|f| f % 2 != l % 2) } else { None };
+                if let (true, Some(nl)) = (prompt_prefetch() && t >= prompt_prefetch_min() && p.reader.is_some(), nl) {
+                    if !p.stores_of(nl).is_empty() {
+                        // (the reads the layer before started for it, NS_DS41_PROMPT_AHEAD2, kept: the rest into the other slots)
+                        let mut m = match p.pre2.lock().unwrap().take() {
+                            Some((l2, m)) if l2 == nl => m,
+                            Some((_, m)) => {
+                                for (_, d) in m.values() {
+                                    let _ = d.wait();
+                                }
+                                HashMap::new()
+                            }
+                            None => HashMap::new(),
+                        };
+                        let nxt: Vec<u64> = (0..ne as u64).filter(|ex| !m.contains_key(ex) && !p.with_store(nl, *ex, |c| c.loc.contains_key(&(nl, *ex))).unwrap_or(true)).collect();
                         if !nxt.is_empty() {
-                            let m = p.start_file_reads(l + 1, &nxt, 0)?;
-                            *p.pre_reads.lock().unwrap() = Some((l + 1, m));
+                            let taken: Vec<usize> = m.values().map(|v| v.0).collect();
+                            m.extend(p.start_file_reads(nl, &nxt, &taken, true)?);
+                        }
+                        if !m.is_empty() {
+                            *p.pre_reads.lock().unwrap() = Some((nl, m));
                         }
                     }
+                }
                 let mut pending: Option<Option<i64>> = None;
                 if let Some(w0) = waves.first() {
                     let slots: Vec<usize> = (0..w0.len()).collect();
@@ -5875,10 +6037,41 @@ impl<'g> Ds41<'g> {
                         }
                         pending = Some(tk);
                     }
+                    // the pinned slots wave wi - 1 copied from (copied up before wave wi - 1 was multiplied) take the next
+                    // experts still to read, of the waves after wi + 1 (those up to it are staged by now)
+                    if refill && wi >= 1 && (!left.is_empty() || a2.is_some()) {
+                        while left.front().is_some_and(|&i| i < (wi + 2) * w) {
+                            left.pop_front();
+                        }
+                        let mut gone: Vec<usize> = waves[wi - 1].iter().filter_map(|k| read.get(k).map(|r| r.0)).collect();
+                        let nleft = gone.len().min(left.len());
+                        let spare = gone.split_off(nleft);
+                        // the layer's own reads done: the slots left over take the layer after next's (NS_DS41_PROMPT_AHEAD2)
+                        if let (false, Some((todo2, at2, m2))) = (spare.is_empty(), a2.as_mut()) {
+                            let jobs: Vec<(u64, usize)> = todo2[*at2..].iter().copied().zip(spare).collect();
+                            if !jobs.is_empty() {
+                                *at2 += jobs.len();
+                                m2.extend(p.start_reads_at(l + 2, &jobs, true)?);
+                            }
+                        }
+                        let ks: Vec<(usize, usize)> = gone.into_iter().zip(std::iter::from_fn(|| left.pop_front())).map(|(s, i)| (away[i], s)).collect();
+                        if !ks.is_empty() {
+                            let jobs: Vec<(u64, usize)> = ks.iter().map(|&(k, s)| (need[k], s)).collect();
+                            let mut m = p.start_reads_at(l, &jobs, false)?;
+                            for &(k, _) in &ks {
+                                read.insert(k, m.remove(&need[k]).ok_or("refill: a read not started")?);
+                            }
+                            REFILLS.fetch_add(ks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                 }
                 if pipe_split() {
                     o.gpu.sync()?;
                     eprintln!("[layer {l}: {} waves of the others copied up and multiplied in {:.1} ms]", waves.len(), tw.elapsed().as_secs_f64() * 1e3);
+                }
+                if let Some((_, _, m2)) = a2.filter(|a| !a.2.is_empty()) {
+                    AHEAD2_READS.fetch_add(m2.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    *p.pre2.lock().unwrap() = Some((l + 2, m2));
                 }
                 // the ring's last readers: before the next layer's copies
                 *p.ring_free.lock().unwrap() = Some(o.mark()?);
@@ -6093,6 +6286,11 @@ impl<'g> Ds41<'g> {
                                     let (_, _, n, ty) = vq.mat_of(exids[k], which).ok_or("an expert's matrix")?;
                                     if bound_nodeq() {
                                         return Ok(());
+                                    }
+                                    // (NS_DS41_DEQ_REPEAT, a measurement: the expansion run again, the same values - the prompt's
+                                    // time against the expansion's)
+                                    for _ in 1..deq_repeat() {
+                                        o.std_dequant(ty.code(), buf, at, n.min(bytes), rows, cols, dst, true)?;
                                     }
                                     o.std_dequant(ty.code(), buf, at, n.min(bytes), rows, cols, dst, true)
                                 }
@@ -6329,6 +6527,12 @@ fn q6k_multi() -> bool {
 fn bound_nodeq() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_BOUND_NODEQ").is_ok_and(|v| v != "0"))
+}
+/// NS_DS41_DEQ_REPEAT=N (a measurement, default 1): a prompt pass's fp16 expansion of each Unsloth-form expert run N times
+/// (the same values) - how much of the prompt's time follows the expansion's
+fn deq_repeat() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_DEQ_REPEAT", 1).max(1))
 }
 /// Rows of several tokens (verify passes, batches) multiply the std form's experts an entry a column on the split-Q8
 /// products, as a one-token pass does (NS_DS41_ROW_EXACT, default on; 0: an entry an expert with all its rows as columns

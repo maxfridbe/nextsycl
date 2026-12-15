@@ -63,6 +63,16 @@ pub struct Fetch {
     done: Condvar,
     lock: Mutex<()>,
     err: Mutex<Option<String>>,
+    /// rows asked for again in the same fetch: (where the first one lands, where this one goes) in out, copied once read
+    dups: Vec<(usize, usize)>,
+    /// the rows asked for
+    n: usize,
+}
+
+/// A fetch reads each row once, its repeats copied (NS_DS41_ENGRAM_DEDUP, default 1; 0: every row asked for read)
+fn dedup() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_ENGRAM_DEDUP").map_or(true, |v| v != "0"))
 }
 
 impl Fetch {
@@ -76,7 +86,14 @@ impl Fetch {
         if let Some(e) = self.err.lock().unwrap().take() {
             return Err(Error(e));
         }
-        Ok(std::mem::take(&mut *self.out.lock().unwrap()))
+        let mut out = std::mem::take(&mut *self.out.lock().unwrap());
+        if !self.dups.is_empty() {
+            let rb = out.len() / self.n.max(1);
+            for &(a, b) in &self.dups {
+                out.copy_within(a..a + rb, b);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -111,6 +128,8 @@ pub struct Engram {
     /// rows read from disk, found in the cache; reads
     pub read_rows: AtomicU64,
     pub cached_rows: AtomicU64,
+    /// rows asked for again within a fetch (read once: NS_DS41_ENGRAM_DEDUP)
+    pub dup_rows: AtomicU64,
     pub pages: Arc<AtomicU64>,
     /// nanoseconds the passes waited for rows
     pub wait_ns: AtomicU64,
@@ -231,7 +250,7 @@ impl Engram {
         let (tx, workers, pages) = Self::spawn(&tables, hd, None)?;
         Ok(Engram { layers, token_map, mult: ints(f, "engram.multipliers")?, primes: ints(f, "engram.primes")?, offsets: ints(f, "engram.offsets")?, pad, ngram,
                     heads, hd, rb: row_bytes(hd), std: None, _tables: tables, jobs: Mutex::new(Some(tx)), workers,
-                    cache: Arc::new(Mutex::new((HashMap::new(), VecDeque::new()))), read_rows: AtomicU64::new(0), cached_rows: AtomicU64::new(0), pages,
+                    cache: Arc::new(Mutex::new((HashMap::new(), VecDeque::new()))), read_rows: AtomicU64::new(0), cached_rows: AtomicU64::new(0), dup_rows: AtomicU64::new(0), pages,
                     wait_ns: AtomicU64::new(0) })
     }
 
@@ -283,7 +302,7 @@ impl Engram {
         let tables = Arc::new(tables);
         let (tx, workers, pages) = Self::spawn(&tables, hd, None)?;
         Ok(Engram { layers, token_map, mult, primes, offsets, pad, ngram, heads, hd, rb: row_bytes(hd), std: None, _tables: tables, jobs: Mutex::new(Some(tx)), workers,
-                    cache: Arc::new(Mutex::new((HashMap::new(), VecDeque::new()))), read_rows: AtomicU64::new(0), cached_rows: AtomicU64::new(0), pages,
+                    cache: Arc::new(Mutex::new((HashMap::new(), VecDeque::new()))), read_rows: AtomicU64::new(0), cached_rows: AtomicU64::new(0), dup_rows: AtomicU64::new(0), pages,
                     wait_ns: AtomicU64::new(0) })
     }
 
@@ -319,7 +338,7 @@ impl Engram {
         // MXFP8 rows are put in the safetensors form (the GPU expands that); the other types go on as they are
         let rb = if t.ty == GType::MXFP8 { row_bytes(hd) } else { src };
         Ok(Engram { layers, token_map, mult, primes, offsets, pad, ngram, heads, hd, rb, std: Some(std), _tables: tables, jobs: Mutex::new(Some(tx)), workers,
-                    cache: Arc::new(Mutex::new((HashMap::new(), VecDeque::new()))), read_rows: AtomicU64::new(0), cached_rows: AtomicU64::new(0), pages,
+                    cache: Arc::new(Mutex::new((HashMap::new(), VecDeque::new()))), read_rows: AtomicU64::new(0), cached_rows: AtomicU64::new(0), dup_rows: AtomicU64::new(0), pages,
                     wait_ns: AtomicU64::new(0) })
     }
 
@@ -416,12 +435,16 @@ impl Engram {
         let per_row = if self.std.is_some() { 1 } else { 2 };
         let mut out = vec![0u8; rows.len() * rb];
         let mut todo = Vec::new();
+        let mut dups = Vec::new();
         {
             let c = self.cache.lock().unwrap();
+            let mut first: HashMap<u64, usize> = HashMap::new();
             for (k, &r) in rows.iter().enumerate() {
                 match c.0.get(&(li, r)) {
                     Some(v) => out[k * rb..(k + 1) * rb].copy_from_slice(v),
+                    None if dedup() && first.contains_key(&r) => dups.push((first[&r] * rb, k * rb)),
                     None => {
+                        first.insert(r, k);
                         todo.push((li, r, k * rb, false));
                         if per_row == 2 {
                             todo.push((li, r, k * rb, true));
@@ -430,9 +453,11 @@ impl Engram {
                 }
             }
         }
-        self.cached_rows.fetch_add((rows.len() - todo.len() / per_row) as u64, Ordering::Relaxed);
+        self.cached_rows.fetch_add((rows.len() - dups.len() - todo.len() / per_row) as u64, Ordering::Relaxed);
         self.read_rows.fetch_add((todo.len() / per_row) as u64, Ordering::Relaxed);
-        let fetch = Arc::new(Fetch { out: Mutex::new(out), left: AtomicUsize::new(todo.len()), done: Condvar::new(), lock: Mutex::new(()), err: Mutex::new(None) });
+        self.dup_rows.fetch_add(dups.len() as u64, Ordering::Relaxed);
+        let fetch = Arc::new(Fetch { out: Mutex::new(out), left: AtomicUsize::new(todo.len()), done: Condvar::new(), lock: Mutex::new(()), err: Mutex::new(None), dups,
+                                     n: rows.len() });
         if todo.is_empty() {
             return fetch;
         }

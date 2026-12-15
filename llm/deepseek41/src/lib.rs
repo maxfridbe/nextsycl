@@ -280,6 +280,9 @@ impl Engine for engine::Ds41<'_> {
         v.push(format!("[host waited {:.2} s for the routers' logits, chose the experts in {:.2} s; {} experts read from the file in {:.2} s; decode's turns from \
                         logits to products queued {:.2} s]", ld(&engine::ROUTER_WAIT_NS), ld(&engine::ROUTE_HOST_NS), self.file_reads(), ld(&engine::FILE_NS),
                        ld(&engine::TURN_NS)));
+        v.push(format!("[prompt file reads: waited {:.2} s for the pinned slots' reads, {:.2} s reading {} experts on the pass's thread; {} read into slots given up (NS_DS41_PROMPT_REFILL), {} of the layer after next (NS_DS41_PROMPT_AHEAD2)]",
+                       ld(&engine::PSLOT_WAIT_NS), ld(&engine::PSYNC_NS), engine::PSYNC_N.load(std::sync::atomic::Ordering::Relaxed),
+                       engine::REFILLS.load(std::sync::atomic::Ordering::Relaxed), engine::AHEAD2_READS.load(std::sync::atomic::Ordering::Relaxed)));
         v.push(format!("[expert misses: waited {:.2} s for read-aheads, {:.2} s in the staged reads (of it {:.2} s for a staging slot), {:.2} s submitting the swaps, \
                         {:.2} s for copies the products needed]", ld(&engine::ENS_AHEAD_NS), ld(&engine::ENS_STAGE_NS), ld(&engine::ENS_SLOT_NS), ld(&engine::ENS_SWAP_NS),
                        ld(&engine::ENS_COPY_NS)));
@@ -343,8 +346,9 @@ impl Engine for engine::Ds41<'_> {
                        ld(&engine::WALL_STREAMS_NS), ld(&engine::WALL_LAYERS_NS), ld(&engine::WALL_HEAD_NS), ld(&engine::WALL_SAMPLE_NS)));
         if let Some(en) = &self.engram {
             let (rows, cached, reads, bytes, mean, max, waited) = en.stats();
-            v.push(format!("[engram: {rows} rows read ({reads} reads, {:.1} MB, {mean:.0} us each on average, {max:.0} us the longest), {cached} from the cache, \
-                            the passes waited {waited:.2} s ({:.2} ms a pass token)]", bytes as f64 / 1e6, waited * 1e3 / (tokens + 1) as f64));
+            v.push(format!("[engram: {rows} rows read ({reads} reads, {:.1} MB, {mean:.0} us each on average, {max:.0} us the longest), {cached} from the cache, {} repeats \
+                            read once, the passes waited {waited:.2} s ({:.2} ms a pass token)]", bytes as f64 / 1e6, en.dup_rows.load(std::sync::atomic::Ordering::Relaxed),
+                           waited * 1e3 / (tokens + 1) as f64));
         }
         for (i, (peak, spills)) in engine::Ds41::arena_peaks(self).iter().enumerate() {
             v.push(format!("[arena {i}: peak {:.2} GiB, {spills} request(s) past it]", *peak as f64 / (1u64 << 30) as f64));
