@@ -920,9 +920,6 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
     if m.g.xq {
         return kernels_xq(&m, &g, &o);
     }
-    if m.g.std {
-        return kernels_std(&f, &m, &g, &o);
-    }
     // NS_DS41_IDX_BENCH=n1,n2,..: only the indexer's costs at a deep position - its scores for a prompt step's rows (as
     // many as select() takes at n keys), their top-k over all n, and the two-level form (blocks' maxima, the best
     // blocks, their keys scored again, the top-k among them) with whether its picks are the same
@@ -982,6 +979,9 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
                       rows with the same picks {same} of {t}");
         }
         return Ok(());
+    }
+    if m.g.std {
+        return kernels_std(&f, &m, &g, &o);
     }
     let (d, ff) = (m.g.n_embd as usize, m.g.ffn_expert as usize);
     let mut seed = 0x1234_5678u64;
