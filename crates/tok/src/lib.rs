@@ -938,7 +938,12 @@ fn deepseek4_turns(messages: &[Message], effort: Effort, _tools: &[String], pre:
 /// the chat mode (`</think>` at once). Earlier turns' thinking is dropped, as the reference does without tools. A conversation with
 /// tools, tool calls or tool results is the reference's whole encoder (`dsml`: the tools' DSML block in the system turn, calls
 /// as DSML, results as `<tool_result>`); one without keeps this plain form, byte for byte.
-pub fn deepseek41_chat(messages: &[Message], effort: Effort, _tools: &[String]) -> String {
+pub fn deepseek41_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    if dsml::needs_tools(messages, tools) {
+        if let Ok(p) = dsml::chat(messages, effort, tools, dsml::Dialect::V41, "") {
+            return p;
+        }
+    }
     deepseek41_plain(messages, effort)
 }
 
@@ -2077,6 +2082,9 @@ pub fn qwen_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
 
 #[cfg(test)]
 mod dsml_tests;
+
+#[cfg(test)]
+mod dsml_tests_1017;
 
 #[cfg(test)]
 mod tests {

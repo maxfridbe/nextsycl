@@ -15,7 +15,7 @@ gpus: all
 streams: true                   # the routed experts beyond VRAM and pinned memory (and the Engram table, inside the last shard) are read from the drive while it serves
 vram_gib: 30.0
 ctx: '131072'
-tools: false
+tools: true                     # 1017 prompt with DeepSeek's tools (DSML in the system turn, calls and results as the reference writes them; replies parsed into OpenAI tool_calls, several at once); a conversation without tools is unchanged
 tasks: false
 env: {NS_DS41_FREE_GIB: "1.5"}   # the box rule: 1.5 GiB of VRAM free
 silo:                           # its expert kernels (std.cpp) exist only there
