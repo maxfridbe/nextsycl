@@ -837,6 +837,13 @@ impl Ops {
         };
         self.ok(rc, "ds41_route1")
     }
+    /// z = sqrt(softplus(z)) for n values in place, as ns_ds41_route1 computes it
+    pub fn sqrt_softplus(&self, z: &DevBuf, n: usize) -> Result<()> {
+        need!(z, n, "sqrt_softplus");
+        // SAFETY: n floats inside z (checked above).
+        let rc = unsafe { (self.k.ds41_sqrt_softplus)(self.raw(), z.fp(), n as i64) };
+        self.ok(rc, "ds41_sqrt_softplus")
+    }
     /// dst (u64 words)[pairs[2i]] = pairs[2i + 1], n pairs (on the device)
     pub fn scatter_u64(&self, dst: &DevBuf, pairs: &DevBuf, n: usize) -> Result<()> {
         pairs.bounds(0, n * 16)?;

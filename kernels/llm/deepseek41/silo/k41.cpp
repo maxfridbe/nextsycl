@@ -709,6 +709,16 @@ int ns_ds41_route1(ns_gpu* g, const float* logits, const float* bias, int64_t ne
 }
 
 // dst[pairs[i].idx] = pairs[i].val, n pairs (i64 index, u64 value)
+int ns_ds41_sqrt_softplus(ns_gpu* g, float* z, int64_t n) {
+    NS_TRY
+    g->q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        const float v = z[i];
+        z[i] = sycl::sqrt(v > 20.f ? v : sycl::log1p(sycl::exp(v)));
+    });
+    return 0;
+    NS_CATCH
+}
+
 int ns_ds41_scatter_u64(ns_gpu* g, uint64_t* dst, const int64_t* pairs, int64_t n) {
     NS_TRY
     if (n <= 0) return 0;

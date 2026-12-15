@@ -117,6 +117,9 @@ int ns_ds41_route1(ns_gpu* g, const float* logits, const float* bias, int64_t ne
                    int64_t off_gate, int64_t off_up, int64_t off_down, uint8_t* gtab, uint8_t* dtab, int32_t* info, int32_t* ctab, const int32_t* tags);
 /* dst[pairs[2i]] = pairs[2i + 1], n pairs */
 int ns_ds41_scatter_u64(ns_gpu* g, uint64_t* dst, const int64_t* pairs, int64_t n);
+// z[i] = sqrt(softplus(z[i])) in place, ns_ds41_route1's expression: the host's routing of decode rows then picks and weighs
+// as the GPU's routing does (the same bits)
+int ns_ds41_sqrt_softplus(ns_gpu* g, float* z, int64_t n);
 
 /* The draft's Markov chain on the GPU: *tok = argmax(logits + bias) (the lowest index of a tie), n values */
 int ns_ds41_markov_step(ns_gpu* g, const float* logits, const float* bias, int64_t n, int32_t* tok, float* prob);  /* prob: the pick's softmax probability, or null */

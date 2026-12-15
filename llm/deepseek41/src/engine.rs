@@ -1830,6 +1830,16 @@ impl Part {
                 return Ok((y1, y2));
             }
         }
+        // rows of several tokens (verify passes, batches): the float32 pair (the router and the next layer's guess) a row
+        // at a time on the one-token kernel, so each row's logits are a one-token pass's (NS_DS41_ROW_EXACT)
+        if t > 1 && t <= MMVQ_COLS && row_exact() && fused() && w1.cols == w2.cols && w1.f32() && w2.f32() && w1.cols % 4 == 0 {
+            let (k, n1, n2) = (w1.cols, w1.rows, w2.rows);
+            let (y1, y2) = (self.arena.f32(t * n1)?, self.arena.f32(t * n2)?);
+            for r in 0..t {
+                self.ops.gemv2(&x.view(r * k * 4, k * 4)?, &w1.buf, n1, &w2.buf, n2, k, &y1.view(r * n1 * 4, n1 * 4)?, &y2.view(r * n2 * 4, n2 * 4)?)?;
+            }
+            return Ok((y1, y2));
+        }
         if self.q80_fusable(&[w1, w2], t) && w1.cols == w2.cols {
             // decode rows, both Q8_0 on the same input (q_a | kv, the shared gate | up): one quantization, one launch
             let (y1, y2) = (self.arena.f32(t * w1.rows)?, self.arena.f32(t * w2.rows)?);
@@ -5273,6 +5283,9 @@ impl<'g> Ds41<'g> {
         let groute = t == 1 && !exact_pass && gpu_route() && !self.mtp && !p.draft.contains_key(&l) && !p.stores_of(l).is_empty() && used <= 8 && !img_any;
         let mut early: Option<(DevBuf, DevBuf, DevBuf)> = None;
         let mut early_read = None;
+        // decode rows the host routes (verify passes, batches, drafting's one-token passes): their sqrt(softplus) on the
+        // GPU, route1's expression, so the picks and weights are the GPU routing's bits (NS_DS41_ROW_EXACT)
+        let pr_gpu = !groute && t <= MMVQ_COLS && row_exact() && gpu_route();
         if groute {
             let vq = &p.vq[&l];
             // the table names an expert only once its copy up landed (tab_set_after): nothing to wait for here
@@ -5312,6 +5325,9 @@ impl<'g> Ds41<'g> {
         let pending = match early_read {
             Some(r) => r,
             None => {
+                if pr_gpu {
+                    o.sqrt_softplus(&logits, t * ne)?;
+                }
                 let mut down: Vec<(&DevBuf, usize)> = vec![(&logits, t * ne)];
                 if let Some(gl) = &guess {
                     down.push((gl, t * ne));
@@ -5367,7 +5383,7 @@ impl<'g> Ds41<'g> {
         let bias_vl = if img_any { self.vision.as_ref().and_then(|v| v.bias_vl.get(&l).cloned()) } else { None };
         let th = Instant::now();
         let pick = |ti: usize| -> Vec<(usize, f32)> {
-            let pr: Vec<f32> = lv[ti * ne..(ti + 1) * ne].iter().map(|z| sqrt_softplus(*z)).collect();
+            let pr: Vec<f32> = lv[ti * ne..(ti + 1) * ne].iter().map(|z| if pr_gpu { *z } else { sqrt_softplus(*z) }).collect();
             let bias = match &bias_vl {
                 Some(b) if tokens.get(ti).is_some_and(|t| crate::vision::is_image(*t)) => b,
                 _ => &bias,
@@ -5403,7 +5419,7 @@ impl<'g> Ds41<'g> {
             let first: Vec<usize> = rows[0].iter().map(|x| x.0).collect();
             let here = |x: usize| first.contains(&x) || p.with_store(l, x as u64, |c| c.loc.contains_key(&(l, x as u64))).unwrap_or(true);
             for (ti, row) in rows.iter_mut().enumerate().skip(1) {
-                let key: Vec<f32> = lv[ti * ne..(ti + 1) * ne].iter().zip(bias.iter()).map(|(z, b)| sqrt_softplus(*z) + b).collect();
+                let key: Vec<f32> = lv[ti * ne..(ti + 1) * ne].iter().zip(bias.iter()).map(|(z, b)| if pr_gpu { *z + b } else { sqrt_softplus(*z) + b }).collect();
                 let mut ranked: Vec<usize> = (0..ne).collect();
                 ranked.sort_by(|a, c| key[*c].total_cmp(&key[*a]).then(a.cmp(c)));
                 let (sel, n) = substitute_row(row, &ranked, here, subst_keep());
@@ -5579,8 +5595,20 @@ impl<'g> Ds41<'g> {
                     let mut meta: Vec<i32> = Vec::new();
                     let mut dptr: Vec<u64> = Vec::new();
                     let mut dmeta: Vec<i32> = Vec::new();
+                    // rows of several tokens on the std form's split-Q8 products: an entry a column (an expert two rows
+                    // share is multiplied twice), so each row's sums are a one-token pass's (NS_DS41_ROW_EXACT)
+                    let one_col = t > 1 && row_exact() && p.vq[&l].std.is_some() && std_q8();
                     for which in 0..2 {
-                        for &k in set.iter() {
+                        for &k in set.iter().filter(|_| one_col) {
+                            let (g0, u0, _, _) = vq.lay(exids[k]);
+                            for (q, (ti, _)) in lists[k].iter().enumerate() {
+                                ptrs.push(slots_of[k].ptr() as u64 + if which == 0 { g0 } else { u0 } as u64);
+                                let mut m = vec![1 | vq.tag(exids[k]), (which * total + first[k] + q) as i32, *ti];
+                                m.resize(10, 0);
+                                meta.extend(m);
+                            }
+                        }
+                        for &k in set.iter().filter(|_| !one_col) {
                             let (g0, u0, _, _) = vq.lay(exids[k]);
                             ptrs.push(slots_of[k].ptr() as u64 + if which == 0 { g0 } else { u0 } as u64);
                             let mut m = vec![lists[k].len() as i32 | vq.tag(exids[k]), (which * total + first[k]) as i32];
@@ -5589,7 +5617,15 @@ impl<'g> Ds41<'g> {
                             meta.extend(m);
                         }
                     }
-                    for &k in set.iter() {
+                    for &k in set.iter().filter(|_| one_col) {
+                        for q in 0..lists[k].len() {
+                            dptr.push(slots_of[k].ptr() as u64 + vq.lay(exids[k]).2 as u64);
+                            let mut m = vec![1 | vq.tag(exids[k]), (first[k] + q) as i32, (first[k] + q) as i32];
+                            m.resize(10, 0);
+                            dmeta.extend(m);
+                        }
+                    }
+                    for &k in set.iter().filter(|_| !one_col) {
                         dptr.push(slots_of[k].ptr() as u64 + vq.lay(exids[k]).2 as u64);
                         let mut m = vec![lists[k].len() as i32 | vq.tag(exids[k]), first[k] as i32];
                         m.extend((0..lists[k].len()).map(|j| (first[k] + j) as i32));
@@ -5603,7 +5639,7 @@ impl<'g> Ds41<'g> {
                     let mut pick = p.vq_pick.get(&nbit).copied().unwrap_or([0, 0]);
                     // the lookup-table variant's lists: gate | up entries by token (the column of x), downs by their row of h
                     let (mut glut, mut dlut) = (None, None);
-                    if pick[0] == crate::ops::VQ_LUT {
+                    if pick[0] == crate::ops::VQ_LUT && !one_col {
                         let mut pairs = Vec::new();
                         for w in 0..2 {
                             for (i, &k) in set.iter().enumerate() {
@@ -5620,7 +5656,7 @@ impl<'g> Ds41<'g> {
                             None => pick[0] = 0,
                         }
                     }
-                    if pick[1] == crate::ops::VQ_LUT {
+                    if pick[1] == crate::ops::VQ_LUT && !one_col {
                         let mut pairs = Vec::new();
                         for (i, &k) in set.iter().enumerate() {
                             for q in 0..lists[k].len() {
@@ -5644,7 +5680,8 @@ impl<'g> Ds41<'g> {
                     p.upload(&gtab, &tb)?;
                     let dtab = p.arena.bytes(db.len())?;
                     p.upload(&dtab, &db)?;
-                    p.exp_mmv(l, false, &gtab, ptrs.len(), x, (&gu, 0), 2 * total, f, d, pick[0], glut, lists.iter().map(|v| v.len()).max().unwrap_or(1))?;
+                    let ncmax = if one_col { 1 } else { lists.iter().map(|v| v.len()).max().unwrap_or(1) };
+                    p.exp_mmv(l, false, &gtab, ptrs.len(), x, (&gu, 0), 2 * total, f, d, pick[0], glut, ncmax)?;
                     // h = silu(gate) up, in place of the gates (rows of the set only: the same op on the others is a no-op
                     // since they are computed once - the whole range is cheap and simplest)
                     let (gv, uv) = (gu.view(0, total * f * 4)?, gu.view(total * f * 4, total * f * 4)?);
@@ -5654,7 +5691,7 @@ impl<'g> Ds41<'g> {
                         // the downs' parts landed too
                         o.await_ticket(tk)?;
                     }
-                    p.exp_mmv(l, true, &dtab, dptr.len(), &hset, (&dn, 0), total, d, f, pick[1], dlut, lists.iter().map(|v| v.len()).max().unwrap_or(1))?;
+                    p.exp_mmv(l, true, &dtab, dptr.len(), &hset, (&dn, 0), total, d, f, pick[1], dlut, ncmax)?;
                     if !wait {
                         TURN_NS.fetch_add(turn.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -6173,6 +6210,13 @@ fn guess_early() -> bool {
 fn q6k_multi() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_Q6K_MULTI").map_or(true, |v| v != "0"))
+}
+/// Rows of several tokens (verify passes, batches) multiply the std form's experts an entry a column on the split-Q8
+/// products, as a one-token pass does (NS_DS41_ROW_EXACT, default on; 0: an entry an expert with all its rows as columns
+/// on the float32 kernel - other sums, so drafting changed the text)
+fn row_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_ROW_EXACT").map_or(true, |v| v != "0"))
 }
 fn fused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
