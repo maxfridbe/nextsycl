@@ -438,6 +438,43 @@ void dequant(sycl::queue& q, const uint8_t* src, int64_t rows, int64_t cols, voi
     });
 }
 
+// dequant's second form (NS_DS41_DEQ_V, default 2): the same values, but a fixed number of work-groups each doing
+// several groups a work-item (the type's grid is filled into local memory once a work-group, not once a 4 KB of output),
+// 32-bit index arithmetic (64-bit divisions are software routines) and a group's 8 values stored as one 16-byte vector
+template <int T, bool F16>
+void dequant2(sycl::queue& q, const uint8_t* src, int64_t rows, int64_t cols, void* out) {
+    constexpr int SB = sb_bytes(T), WG = 256, N64 = Tabs<T>::N64, N32 = Tabs<T>::N32;
+    const int64_t nb = cols / 256, n = rows * nb * 32;
+    static const int per = [] { const char* v = std::getenv("NS_DS41_DEQ_PER"); return v ? std::max(1, std::atoi(v)) : 8; }();
+    const int64_t groups = std::max<int64_t>(1, (n + (int64_t) WG * per - 1) / ((int64_t) WG * per));
+    const uint32_t n32 = (uint32_t) n, nbb = (uint32_t) nb, step = (uint32_t) (groups * WG);
+    q.submit([&](sycl::handler& h) {
+    sycl::local_accessor<uint64_t, 1> l64(sycl::range<1>(N64 > 0 ? N64 : 1), h);
+    sycl::local_accessor<uint32_t, 1> l32(sycl::range<1>(N32 > 0 ? N32 : 1), h);
+    h.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) {
+        for (int i = it.get_local_linear_id(); i < N64; i += WG) l64[i] = Tabs<T>::t64(i);
+        for (int i = it.get_local_linear_id(); i < N32; i += WG) l32[i] = Tabs<T>::t32(i);
+        if (N64 > 0 || N32 > 0) sycl::group_barrier(it.get_group());
+        const Lut L{l64.template get_multi_ptr<sycl::access::decorated::no>().get(), l32.template get_multi_ptr<sycl::access::decorated::no>().get()};
+        for (uint32_t i = (uint32_t) it.get_global_linear_id(); i < n32; i += step) {
+            const uint32_t gr = i & 31u, blk = i >> 5, k = blk % nbb, r = blk / nbb;
+            float w[8];
+            Deq<T>::group(src + ((int64_t) r * nbb + k) * SB, (int) gr, w, L);
+            const int64_t o = (int64_t) r * cols + (int64_t) k * 256 + gr * 8;
+            if (F16) {
+                sycl::vec<sycl::half, 8> v;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) v[j] = (sycl::half) w[j];
+                *reinterpret_cast<sycl::vec<sycl::half, 8>*>(reinterpret_cast<sycl::half*>(out) + o) = v;
+            } else {
+                float* f = reinterpret_cast<float*>(out) + o;
+                for (int j = 0; j < 8; ++j) f[j] = w[j];
+            }
+        }
+    });
+    });
+}
+
 }  // namespace
 
 extern "C" {
@@ -483,8 +520,12 @@ int ns_ds41_std_dequant(ns_gpu* g, int type, const void* src, int64_t rows, int6
     NS_TRY
     if (!ns_ds41_std_supported(type, cols)) return ns_fail("ns_ds41_std_dequant: type " + std::to_string(type) + " with cols " + std::to_string(cols));
     const uint8_t* s = reinterpret_cast<const uint8_t*>(src);
+    // NS_DS41_DEQ_V: 2 (default) dequant2, 1 the first form; the second needs 32-bit indices and a 16-byte aligned fp16 output
+    static const int dv = [] { const char* v = std::getenv("NS_DS41_DEQ_V"); return v ? std::atoi(v) : 2; }();
+    const bool two = dv == 2 && rows * (cols / 256) * 32 < (int64_t(1) << 31) && (!f16 || (reinterpret_cast<uintptr_t>(out) & 15) == 0);
     switch (type) {
-#define CASE(T) case T: if (f16) dequant<T, true>(g->q, s, rows, cols, out); else dequant<T, false>(g->q, s, rows, cols, out); return 0;
+#define CASE(T) case T: if (two) { if (f16) dequant2<T, true>(g->q, s, rows, cols, out); else dequant2<T, false>(g->q, s, rows, cols, out); } \
+        else if (f16) dequant<T, true>(g->q, s, rows, cols, out); else dequant<T, false>(g->q, s, rows, cols, out); return 0;
         CASE(T_Q8_0) CASE(T_Q2_K) CASE(T_Q3_K) CASE(T_Q5_K) CASE(T_Q6_K) CASE(T_IQ2_XXS) CASE(T_IQ2_XS) CASE(T_IQ3_XXS) CASE(T_IQ1_S) CASE(T_IQ3_S) CASE(T_IQ2_S) CASE(T_MXFP4)
         CASE(T_IQ4_NL) CASE(T_Q2_0) CASE(T_PTQ1_0)
 #undef CASE

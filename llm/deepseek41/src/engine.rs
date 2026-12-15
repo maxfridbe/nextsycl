@@ -5988,6 +5988,9 @@ impl<'g> Ds41<'g> {
                             match &vq.std {
                                 Some(_) => {
                                     let (_, _, n, ty) = vq.mat_of(exids[k], which).ok_or("an expert's matrix")?;
+                                    if bound_nodeq() {
+                                        return Ok(());
+                                    }
                                     o.std_dequant(ty.code(), buf, at, n.min(bytes), rows, cols, dst, true)
                                 }
                                 None => o.vq_dequant(buf, at, bytes, cb.ok_or("no codebook")?, rows, cols, nbit, dst, true),
@@ -6210,6 +6213,12 @@ fn guess_early() -> bool {
 fn q6k_multi() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_Q6K_MULTI").map_or(true, |v| v != "0"))
+}
+/// A measurement (wrong output): a prompt pass's std-form experts are not expanded to fp16 before their GEMMs
+/// (NS_DS41_BOUND_NODEQ=1) - the bound of a product straight from the blocks
+fn bound_nodeq() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_BOUND_NODEQ").is_ok_and(|v| v != "0"))
 }
 /// Rows of several tokens (verify passes, batches) multiply the std form's experts an entry a column on the split-Q8
 /// products, as a one-token pass does (NS_DS41_ROW_EXACT, default on; 0: an entry an expert with all its rows as columns
