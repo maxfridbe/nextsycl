@@ -195,6 +195,9 @@ The measured gains, so a trick can be weighed before it is copied. Before -> aft
 - Prompt chunks of 16,384: pp at 10K tokens 258 -> 391 tok/s, at 24K 311 -> 470; short prompts lose ~8%
   (deepseek41-unsloth.md:66-67).
 - Cold skip 0.2 (`-fast`, approximate): tg 12.5 -> 18 tok/s, perplexity +1.8% (deepseek41-unsloth.md:74-75).
+- 1214 (2026-12-15): the replica of shards 2-5 on the second drive (30%, split reads) and 1214's own expert profile:
+  exact doc3k pp 243 -> 283, tg 15.8 -> 18.4; `-fast` tg 23.2 -> 26.4; long32k exact tg 11.2 -> 13.5 (ports/deepseek41-1214.md,
+  Speed).
 - Dense weights requantized to q4_K (`-fast`, approximate): tg ~+2 tok/s, perplexity +1.7% (deepseek41-unsloth.md:77-79).
 - On the VQ file (deepseek41.md:63-117): the indexer on XMX pp at 35K 476 -> 581 tok/s; 0.75 GiB free instead of
   1.5: tg +4-9%; next-layer file read-ahead tg 20.4 / 19.9 -> 22.9 / 21.0 tok/s (story / code); GPU routing tg 21.97
@@ -414,7 +417,8 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
    layer at a time over spans of 4,096 tokens, every expert loaded once a span (architecture.md:240-243,
    `NS_DS2_SPAN`). deepseek41's prompt time is the non-resident experts' bytes over the drive, re-read every chunk
    (2,561 tokens read ~72 GB; deepseek41-unsloth.md:57-59). TODO.md:36-37 expects long prompts 2-4x; the group's
-   streams past 8K tokens need pinned host spill.
+   streams past 8K tokens need pinned host spill. Chunks of 32,768 (the one-pass bound at 29K) do not fit the B70 (1214,
+   2026-12-15: a 2.2 GiB allocation failed), so it has to be the grouped pass.
 2. **deepseek41: warm the tiers from the prompt's own routing.** tg is ~11-13 tok/s (`-fast`) for the first ~1K tokens
    after a technical prompt and ~23 sustained on prose once the cache has warmed (2026-10-21; TODO.md:34-35). The prompt
    passes already read those experts from the file. The LRU host tier did not do it (tg 12.2 against 12.9), so the
@@ -430,6 +434,7 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
    IQ2_S, IQ3_XXS and MXFP4 - the IQ2_XXS file's main types. On Xe2 the same IQ3_S kernel ran at 132 GB/s with small
    loads and 439 with aligned 16-byte loads (lessons.md:43). The prize: the expert products, ~8-13 ms of a ~72 ms token
    (TODO.md:25-27; deepseek41-unsloth.md:55-56) - a larger share once the cache is warm.
+   (Since done in the silo's `mmvq.cpp`, `NS_DS41_STD_Q8` default 1: split Q8, dp4a, IQ1_S / IQ2_XS / Q2_K added.)
 5. **deepseek41: fuse the small dense launches of a layer** (q_a | kv | compressor | indexer, the shared expert's gate |
    up): ~5 ms a token (TODO.md:38). The VQ file's fused chains took tg 22.05 -> 23.19 (deepseek41.md:108-112).
 6. **The q4_K requantization to glm5next and deepseek4's dense matrices.** deepseek41's `NS_DS41_DENSE_Q4K` halves
@@ -511,6 +516,10 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
     because the host kept ahead (environment.md:201) - check device time against wall time first (lessons.md:33).
 19. **deepseek41: a better guess than GUESS_HIT for read-ahead**, the profile from many more prompts (TODO.md:39); one
     recalibration already took tg 8.7 -> 14 (deepseek41-unsloth.md:63-65).
+    1214 (2026-12-15): its hit rates are a little lower (0.93 0.85 0.76 0.64 0.52 0.38 ...), which moves only the 6th rank
+    under the 0.4 bar; reading as recalibrated (`NS_DS41_FILE_AHEAD_P=0.45`) changed nothing. A profile from 14 varied prompts
+    lost to 1214's bring-up profile on steady reads (the tiers are LRU: a profile mostly sets each store's share).
+    ports/deepseek41-1214.md, Speed.
 20. **deepseek41: one decode for all of an expert's tokens in the prompt's XMX product** (local memory, many token tiles;
     deepseek41.md:180-181). glm5next's work-group-shared ESIMD decode is the model (TODO.md:140-146), and qwen4exp's
     int8 DPAS (pp +20-49% at 2K) another. Only worth it once item 1 stops the drive from bounding the prompt.
@@ -531,7 +540,7 @@ might carry. lessons.md:7 applies to all of it: bound the prize (make the cost f
 29. **trellis2: measure `--opt-sage`** and fix its help text, which quotes unmeasured numbers (TODO.md:470).
 30. **hunyuanimage21: fix or drop the int8 mode** (TODO.md:479).
 31. **deepseek41: the Level Zero v2 adapter in the cards** (+1-5% measured, the server not yet run with it;
-    deepseek41.md:121-122).
+    deepseek41.md:121-122). 1214 through `generate` (2026-12-15): tg 17.51 against 17.50, nothing.
 32. **ling3: the B65's projections and the cost of a silo launch in the decode stream.** Round 3 did the read-ahead
     (kept) and measured the projections alone: the B70's shared Q5_K kernel already reads them at 467-517 GB/s, the
     B65's at 267 (a bit-exact silo form 384), yet every silo form lost tg in the stream (+1.6 ms a token of read-back

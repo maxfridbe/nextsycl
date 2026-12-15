@@ -8,8 +8,8 @@ arch: deepseek41.1214            # the deepseek41 engine, 1214's prompt (llm::en
 license: mit
 commercial: true
 license_note: 'DeepSeek-V4.1-Flash-1214 (DeepSeek, MIT); unsloth''s GGUF inherits it.'
-title: DeepSeek-V4.1-Flash UD-IQ2_XXS · 165 GB + 135 GB Engram · fast, thinks up to 8K tokens (~24 tok/s; skips rarely-used experts) · 128K context (both GPUs, pinned memory and the NVMe)
-summary: 'The UD-IQ2_XXS quant of DeepSeek-V4.1-Flash with two approximations on: rarely used experts skipped and attention requantized to 4-bit. About tg 25 tok/s sustained against about 14 exact, and pp about 475 tok/s, for 3 to 5% higher perplexity.'
+title: DeepSeek-V4.1-Flash UD-IQ2_XXS · 165 GB + 135 GB Engram · fast, thinks up to 8K tokens (tg ~23-27; skips rarely-used experts) · 128K context (both GPUs, pinned memory and the NVMe)
+summary: 'The UD-IQ2_XXS quant of DeepSeek-V4.1-Flash with two approximations on: rarely used experts skipped and attention requantized to 4-bit. About tg 23-27 tok/s against about 17-19 exact, and pp about 475 tok/s, for 3 to 5% higher perplexity.'
 about: "The UD-IQ2_XXS of deepseek-v4.1-flash-1214-iq2xxs with two approximations on: a routed expert held by neither VRAM nor pinned memory whose share of the layer's routing weight is under 0.2 is left out (its read is a ~4 ms stall for a layer), and attention's and the shared expert's Q8_0 / Q6_K weights are requantized to q4_K when loaded (half the bytes a decode token reads, the fused q4_K kernels). tg ~25 tok/s sustained against ~14 (25.3 over a 12,000-token novel; 21.4 against 12.7 over 512 tokens after a short prompt; 11-13 against 7-9 in the first few hundred tokens after a long technical prompt); pp ~475 tok/s from 25K tokens; teacher-forced perplexity 3-5% higher (3.60 against 3.42 and 4.02 against 3.91 on two texts). Load takes ~20 s longer."
 gpus: all
 streams: true
@@ -17,7 +17,7 @@ vram_gib: 30.0
 ctx: '131072'
 tools: true                     # 1214's prompt carries the tools (DSML) and its replies' calls come back as OpenAI tool_calls, several at once
 tasks: false
-env: {NS_DS41_FREE_GIB: "1.5", NS_DS41_COLD_SKIP: "0.2", NS_DS41_DENSE_Q4K: "1", NS_PREFILL_CHUNK: "16384", NS_DS41_FILL_LENT: "1", NS_DS41_COLD_SKIP_PROMPT: "0.3", NS_DS41_COLD_SKIP_PROMPT_MAX: "8", NS_EFFORT: "high", NS_THINK_BUDGET: "8192", NS_DS41_PIN_GIB: "34", NS_DS41_ODIRECT: "1", NS_DS41_HOST_LRU: "1"}   # 2026-12-05 round 2: 16K prompt chunks again (a pass takes back only the lent slots it needs, the lent slots filled from the profile at load)   # 2026-12-05: decode reads O_DIRECT, the pinned tier an LRU   # no NS_DS41_REPLICA yet: 1017's copy of shards 2-5 on the 4 TB drive (NS_DS41_REPLICA, NS_DS41_REPLICA_SHARE 30) has no 1214 counterpart; make one at /var/mnt/4TBSSD/nextsycl-models/deepseek-v4.1-flash-1214-unsloth-iq2xxs/replica, then set both
+env: {NS_DS41_FREE_GIB: "1.5", NS_DS41_COLD_SKIP: "0.2", NS_DS41_DENSE_Q4K: "1", NS_PREFILL_CHUNK: "16384", NS_DS41_FILL_LENT: "1", NS_DS41_COLD_SKIP_PROMPT: "0.3", NS_DS41_COLD_SKIP_PROMPT_MAX: "8", NS_EFFORT: "high", NS_THINK_BUDGET: "8192", NS_DS41_PIN_GIB: "34", NS_DS41_ODIRECT: "1", NS_DS41_HOST_LRU: "1", NS_DS41_REPLICA: "/var/mnt/4TBSSD/nextsycl-models/deepseek-v4.1-flash-1214-unsloth-iq2xxs/replica", NS_DS41_REPLICA_SHARE: "30"}   # 2026-12-05 round 2: 16K prompt chunks again (a pass takes back only the lent slots it needs, the lent slots filled from the profile at load)   # 2026-12-05: decode reads O_DIRECT, the pinned tier an LRU   # 2026-12-15: the 4 TB copy of shards 2-5 (sha256-checked) as the second drive, 30% of the experts from it and every decode slab split 60/40 over both (NS_DS41_SPLIT_READ's default): exact doc3k tg 15.8 -> 17.5, pp 243 -> 278 (docs/ports/deepseek41-1214.md, Speed)
 silo:
   name: deepseek41
   required: true

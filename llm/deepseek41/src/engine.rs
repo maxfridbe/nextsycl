@@ -454,6 +454,13 @@ fn expert_profile() -> Option<&'static HashMap<(u64, u64), f64>> {
     V.get_or_init(|| std::env::var("NS_EXPERT_PROFILE").ok().and_then(|p| read_profile(std::path::Path::new(&p)))).as_ref()
 }
 
+/// An expert's profile weight, the order the stores fill in (most first; a stable sort keeps the expert-major order of
+/// equal ones). Compared as floats: truncating to integers ranked every expert under 1.0 alike, so a profile with small
+/// weights (a merged, normalized one: most entries 0.1-1) filled VRAM in layer order (2026-12-15, 1214)
+fn profile_w(prof: &HashMap<(u64, u64), f64>, k: &(u64, u64)) -> f64 {
+    prof.get(k).copied().unwrap_or(0.0)
+}
+
 fn read_profile(path: &std::path::Path) -> Option<HashMap<(u64, u64), f64>> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut m = HashMap::new();
@@ -2912,7 +2919,7 @@ impl Part {
         // them (VRAM first, then host memory); without, each the share of its bytes
         let ranked: Option<HashMap<usize, (usize, usize)>> = expert_profile().filter(|_| classes.len() > 1).map(|prof| {
             let mut all: Vec<(usize, (u64, u64))> = classes.iter().flat_map(|(sb, ks)| ks.iter().map(move |k| (*sb, *k))).collect();
-            all.sort_by_key(|(_, k)| std::cmp::Reverse(prof.get(k).copied().unwrap_or(0.0) as u64));
+            all.sort_by(|(_, a), (_, b)| profile_w(prof, b).total_cmp(&profile_w(prof, a)));
             let (mut out, mut used): (HashMap<usize, (usize, usize)>, usize) = (HashMap::new(), 0);
             for (sb, _) in all {
                 used += sb;
@@ -2962,7 +2969,7 @@ impl Part {
             }
             let mut all: Vec<(u64, u64)> = ks.clone();
             if let Some(prof) = expert_profile() {
-                all.sort_by_key(|k| std::cmp::Reverse(prof.get(k).copied().unwrap_or(0.0) as u64));
+                all.sort_by(|a, b| profile_w(prof, b).total_cmp(&profile_w(prof, a)));
             }
             let in_v: Vec<(u64, u64)> = all.iter().take(nv).copied().collect();
             let in_r: Vec<(u64, u64)> = all.iter().skip(nv).take(nr.saturating_sub(1)).copied().collect();
@@ -3078,7 +3085,7 @@ impl Part {
                         let mut keys: Vec<(u64, u64)> = (0..g.n_expert).flat_map(|x| layers.clone().map(move |l| (l, x)))
                             .filter(|k| vq[&k.0].slot_of(k.1) == sb && !c.loc.contains_key(k)).collect();
                         if let Some(prof) = expert_profile() {
-                            keys.sort_by_key(|k| std::cmp::Reverse(prof.get(k).copied().unwrap_or(0.0) as u64));
+                            keys.sort_by(|a, b| profile_w(prof, b).total_cmp(&profile_w(prof, a)));
                         }
                         keys.truncate(n);
                         let (sb, lc) = (c.slot_bytes, c.lend_chunk);
