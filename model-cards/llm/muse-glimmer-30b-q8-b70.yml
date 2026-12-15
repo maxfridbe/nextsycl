@@ -13,7 +13,7 @@ summary: 'Meta''s dense Muse Glimmer 30B, abliterated, at 8-bit (Q8_0) on the B7
 about: 'Meta''s dense agentic Muse Glimmer 30B, abliterated (Blackfrost), on the faster card alone: 52 layers of gated attention (39 over a 2,048 sliding window, 13 full), a dense SwiGLU, logits soft-capped; it reasons on a to=self channel before its answer; no DFlash drafter (it does not fit beside a 128K context on one card; the -draft card runs it at 64K + 16K), so one token a step; 27.6 GiB'
 gpus: '0'
 ctx: 131072,32768
-tools: false
+tools: true
 tasks: true
 env:
   NS_MG_DRAFTS: '0'     # no drafter: it does not fit beside 128K + 32K on one card (muse-glimmer-30b-q8-b70-draft: 64K + 16K with it)

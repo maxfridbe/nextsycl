@@ -14,7 +14,7 @@ about: 'The language model inside DeepSeek''s Janus-Pro-7B (30 layers of 4096, 3
 gpus: '0|1'
 vram_gib: 6.5                    # 3.7 GiB of weights, a 4096-token session 2 GiB, the work memory
 ctx: '4096'
-tools: false
+tools: false          # Janus-Pro has no tool training: it never writes a call
 tasks: false
 env: {}
 files:

@@ -14,7 +14,7 @@ about: 'Meta''s dense agentic Muse Glimmer 30B, abliterated (Blackfrost), 6-bit 
 gpus: '0|1'                     # one of the cards, the B70 preferred: the whole model on whichever has the room
 vram_gib: 27.2                   # measured 2026-11-14 with its sessions made, alone on each card: B70 27,788 MB, B65 27,788 MB used (the larger); llm start picks the card by it
 ctx: 131072,32768
-tools: false
+tools: true
 tasks: true
 env: {}
 silo:                   # its tuned kernels: kernels/llm/museglimmer/silo (dist/silo/libnextsycl-museglimmer.so; Q6_K on XMX: kq.cpp)

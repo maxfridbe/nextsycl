@@ -14,7 +14,7 @@ about: 'Meta''s dense agentic Muse Glimmer 30B, abliterated (Blackfrost), on the
 gpus: '0'
 vram_gib: 30.0                  # measured 2026-12-03 alone on the B70 with its sessions made at 64K + 16K: 30,698 MiB used (docs/ports/museglimmer.md)
 ctx: 65536,16384        # the most beside the drafter at prompt chunks of 512 (docs/ports/museglimmer.md: VRAM budget); 96K + 16K drops the drafter
-tools: false
+tools: true
 tasks: true
 env: {}
 silo:                   # its tuned kernels: kernels/llm/museglimmer/silo (dist/silo/libnextsycl-museglimmer.so); the drafter needs it

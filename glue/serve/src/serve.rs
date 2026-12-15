@@ -473,8 +473,8 @@ fn typed_args(tools: &[Value], c: &ToolCall) -> Value {
     Value::Object(o)
 }
 
-/// The marks that open a tool call in an answer: Qwen's / GLM's / Ripple's block, Mistral's token
-const CALL_MARKS: [&str; 2] = ["<tool_call>", "[TOOL_CALLS]"];
+/// The marks that open a tool call in an answer: Qwen's / GLM's / Ripple's block, Mistral's token, Muse's ATEM block
+const CALL_MARKS: [&str; 3] = ["<tool_call>", "[TOOL_CALLS]", "<atem:function_calls>"];
 
 /// Where the answer's first tool call starts (any template's mark), if it has one
 fn call_start(text: &str) -> Option<usize> {
