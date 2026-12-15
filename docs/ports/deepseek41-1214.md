@@ -365,3 +365,95 @@ one queue's limit. The pinned tier's prefetch from the guess (`NS_PREFETCH_P` 0.
 Bound: what is left of the host turn is the drives' time for ~6.2 file experts a token (~10 MB each over the two drives);
 fewer misses (more VRAM or host room a layer) or earlier reads (the guess's reads ahead, measured in round 1) are the
 only levers, and the copy wait left (3.6 + 0.9 ms) is the copies' own time after the misses are known.
+
+### Speed round 3: prompt passes
+
+Harness: `/var/mnt/4TBSSD/r3p-work` on hardac1 (`batch.sh JOBS`: round 2's form with the replica in both modes, plus a
+`/proc/diskstats` sample every 0.25 s of each run - `disk.py` gives each drive's read rate over the prompt; `pp.py` the waits
+below), build copy `/var/mnt/4TBSSD/nscopy-r3-prompt`. Prompt-only runs (`--max 1`), exact card unless named.
+
+**Where a prompt's time went** (main, p8k, 11,756 tokens, 24.5 s; the report's host counters): the pass thread waited
+8.7 s for the routers' logits (the GPU busy), **9.0 s for drive reads** and 1.6 s for the Engram's rows. The drives were not
+the limit: the P41 (6.6 GB/s) averaged 2.7 GB/s over the prompt, the P310 copy (5.1 GB/s) 1.2 GB/s (41% / 23%); long32k
+2.95 / 1.28 GB/s with 22.8 s of read waits in 45 s. Two things kept the reads late:
+
+- a layer has ~200-240 experts only the file holds, a half of the pinned prompt slots 160. The next layer's reads filled
+  the half; the rest were read on the pass's thread a wave at a time (12 experts, then the GPU's queue ran dry). The layers'
+  expert times in round 2's `NS_DS41_PIPE_LOG=2` log grow with that rest: ~210 ms at <= 200 file experts, ~300 at 230.
+- the next layer's 160 reads were queued at the start of a layer and in one FIFO, so a layer's own late reads waited behind
+  them.
+
+**Kept** (each the same numbers - order of reads and waves only; every exact md5 below unchanged):
+
+1. `NS_DS41_PROMPT_REFILL` (default 1): the rest are read on the reader pool into the pinned slots the layer's own waves
+   give up (their copies up done, two waves back), the waves ordered host experts, then the file's being read, then the rest.
+2. `NS_DS41_PROMPT_PRIO` (default 1): the reader pool takes a layer's own reads before reads for a later layer. Without it
+   the refill reads queue behind the next layer's: p8k 485 against ~575 (one run; refill off 474).
+3. `NS_DS41_PROMPT_AHEAD2` (default 1): once a layer's own reads are all started, the slots its waves give up take the
+   **layer after next's** reads (the same half), so the drives work through the next layer's attention: long32k pp 765 ->
+   788 (n = 4 each), p8k 589 -> 580 (n = 6 each: within the noise; it lowers p8k's read waits 3.1 -> 2.1 s, but p8k is mostly GPU-bound
+   by then). The switch is the round-3 build's; off it the other changes give long32k ~765.
+4. `NS_DS41_ENGRAM_DEDUP` (default 1): an Engram fetch reads each row once and copies the repeats - 17% / 29% / 31% of
+   doc3k's / p8k's / long32k's rows; the Engram wait at p8k 2.8 -> 1.3 s, pp 558 -> 580 (n = 5 / 6).
+5. The 1214 cards set `NS_DS41_PROMPT_PREFETCH_MIN=2048` (default 4096 stays for the other deepseek41 files): doc3k
+   (3,924 tokens) now reads the next layer while it computes - pp 293 -> 306 (n = 5 each, 1024 in that test), read waits
+   7.2 -> 3.1 s. Not lower: the code prompt (1,634 tokens) lost 16% with it (201 -> 168, n = 2, at 512) - a short prompt's
+   layer does not use every expert the next-layer read takes.
+
+| prompt (exact, pp; n = 3 each, base and new interleaved in one window) | main | round 3 | |
+|---|---|---|---|
+| doc3k, 3,924 | 287.5 | 319.1 | +11.0% |
+| p8k, 11,756 | 479.9 | 596.0 | +24.2% |
+| long32k, 28,742 | 635.3 | 792.6 | +24.8% |
+| code, 1,634 | 182.1 | 179.6 | within the noise (n = 9 / 11 over four windows; both builds take 8.2 or 9.2 s - bimodal; nothing on its path changed but a 28-expert refill) |
+
+`-fast` (its env, the same build; n = 2 each): p8k 508.6 -> 620.0 (+22%), long32k 694.1 -> 806.4 (+16%); doc3k 381.9 ->
+373.5 with the 2,048 prefetch bar, so the `-fast` card keeps 4096 (its prompt leaves cold experts out, so a next layer read
+whole is partly wasted). `-fast` doc3k's text is round 2's (4a58fe56, on this copy's float32 q4_K kernels).
+
+Read waits: p8k 9.0 -> 2.2 s, long32k 22.8 -> 7.1 s, doc3k 7.5 -> 3.1 s; the P41's mean read rate over the prompt p8k
+2.68 -> 3.36 GB/s, long32k 2.95 -> 3.71, doc3k 3.47 -> 4.66 (doc3k reads 68 -> 83 GB: the next layer is read whole).
+
+**Measured, not kept:** `NS_DS41_PROMPT_EARLY=1` (a part's first layer read before it runs: the second GPU's while the first
+works, a part's first during its last when another chunk follows): p8k 580 on against 596 off (n = 6 / 5), long32k 788 /
+785 - left in, default off. `NS_DS41_PROMPT_FILES_FIRST=1` (file waves before host ones): 578 (n = 1). 64 prompt readers
+(`NS_DS41_PROMPT_READERS`): 526, `NS_DS41_ENGRAM_READERS=128`: 544, `NS_DS41_REPLICA_SHARE=40`: 508 (each n = 1 against
+558-597). A larger pinned tier (`NS_DS41_PIN_GIB` 34 -> 36, ~260 more experts in host memory): p8k 578.5 (n = 2) against 596
+(n = 5), long32k 785.6 (n = 2) against 780.5 (n = 5) - no gain, and the memory rule leaves no room: MemAvailable's lowest point
+in a run is 11.0-13.5 GiB with the card's 34 GiB (sampled every 0.25 s), 9.0-10.8 GiB with 36.
+
+**What bounds it now:** the GPU. p8k under unitrace: 15.1 s of kernels in the 20.3 s prompt (attention 3.4 s, oneMKL's fp16
+GEMMs 4.6 s, the experts' fp16 expansion 2.65 s, 4.1 s other), the copies up 4.5 s on the copy lanes beside them. Running the
+expansion twice (`NS_DS41_DEQ_REPEAT=2`, a measurement switch) costs p8k 590 -> 549 (n = 1 / 2), long32k 764 -> 735: the
+expansion is on the critical path now, worth at most ~5-7% if it cost nothing.
+
+**Item 2, products from the blocks** (`ns_ds41_std_gemm` in `std.cpp`, `NS_DS41_STD_GEMM=N`: experts of at most N tokens;
+default 0). vq_gemm's direct form for the ggml types: a sub-group takes 16 rows of W, each lane decodes 16 values of its row
+(two of the type's groups, ggml's formulas, rounded to fp16 as the expansion rounds them) straight into a packed B tile and
+multiplies 4 or 8 token tiles of x with it; 4 K slices a work-group. Against the expansion + oneMKL (`llm kernels`,
+`NS_DS41_GEMM_BENCH=40,96,128,184,256,512`: an expert's gate|up and down, 8 experts in turn; agreement 2-3e-7 relative):
+
+| a layer's types (gate / up / down) | B70 at 40 tokens | B70 at 184 | B65 at 40 | B65 at 184 |
+|---|---|---|---|---|
+| IQ1_S / IQ1_S / Q2_K (layer 0) | 288 -> 208 us (-28%) | 304 -> 605 (+99%) | 335 -> 365 (+9%) | 357 -> 1094 (+207%) |
+| IQ2_XXS / IQ2_XXS / IQ2_S (10) | 393 -> 246 (-37%) | 404 -> 686 (+70%) | 547 -> 424 (-22%) | 563 -> 1306 (+132%) |
+| IQ2_S / IQ2_S / IQ3_XXS (25, the B65's) | 313 -> 263 (-16%) | 330 -> 728 (+121%) | 380 -> 449 (+18%) | 398 -> 1353 (+240%) |
+
+The decode is redone for every 64 tokens and costs more than the expansion's one pass plus oneMKL's GEMM past one tile; a
+shared form (S sub-groups by the tokens, a unit decoded once into local memory for all of them) was flat with tokens but
+~700 us an expert on the B70 at 96-256 tokens - twice the expansion - and was removed. So it can only pay for experts of a
+few tokens, on the B70: at p8k / long32k the mean expert has ~180 / ~260 tokens. End to end with `NS_DS41_STD_GEMM=64`
+(round 3's build, n = 2 each, interleaved): doc3k pp 309.4 against 321.2, p8k 581.3 / 585.9, code 181.5 / 200.4 (n = 1),
+long32k 808.1 (n = 1) against 754-803 - no gain. **Not a default** (`NS_DS41_STD_GEMM` stays 0; the kernel and
+`NS_DS41_GEMM_BENCH` are kept for the next try: the decode must be shared by more tokens without leaving the registers).
+
+Quality (the text changes: the sums' order is not oneMKL's): doc3k as the prompt (its 3,924 tokens through the prompt path,
+most experts under 64 tokens), then score1 / score2 teacher-forced after it (700 tokens each, `--score ... --ref` against the
+default's dump): perplexity 3.6719 / 3.9786 default, 3.6099 / 3.9229 with `NS_DS41_STD_GEMM=64`, 3.6353 / 3.9509 with every
+expert from the blocks; KL 0.010-0.011 a row, top-1 the same 94.4-95.9% - not worse. The default against its own dump: KL 0,
+the same perplexity. The exact doc3k text with `NS_DS41_STD_GEMM=64`: md5 f1d59849 (512 tokens; default 32930ba1).
+
+**Left:** at p8k the GPU is ~75% busy (15.1 s of kernels in 20.3 s); what remains of the read waits (2.2 s at p8k, 7.1 at
+long32k) is mostly the first layers of each part and chunk, where nothing ran ahead (`NS_DS41_PROMPT_EARLY` did not pay as
+built). The expansion is the next GPU item (~5-7% at most); an XMX product from the blocks only pays where an expert has
+under ~64 tokens unless its decode is shared across more tokens than a sub-group's registers hold.
