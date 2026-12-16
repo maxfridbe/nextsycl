@@ -525,6 +525,34 @@ the popcount and two multiplies a group. Slower everywhere: B70 IQ2_S down 79.0 
 (these blocks are 66 / 82 / 98 bytes, 2-byte aligned, and the dense kernels' 2-byte loads above lost badly).
 
 
+### Review fixes (reviewer-suggester, 40224db9)
+
+An outside review of 8d33ec45..40224db9 (source findings, nothing reproduced there) named eight correctness and cleanup
+items. Each was checked against the code first, reproduced by a test where real (CPU unit tests with latches and hooks, no
+sleeps, in `engine.rs`'s `reader_tests` / `store_tests` / `held_tests`, `lib.rs`'s `drafter_tests`, `ffi.rs`'s tests;
+the GPU where it had to be), then fixed. Harness: `/var/mnt/4TBSSD/fx-work` on hardac1 (`batch.sh JOBS`: the cards' env at
+40224db9, modes exact / fast / draft), build copy `/var/mnt/4TBSSD/nscopy-r4-fixes` (`dist-base` = 40224db9, `dist-fx` = the
+fixes).
+
+| # | finding | real? | test | fix |
+|---|---|---|---|---|
+| 1 | an unused prompt read (the next layer's guess its routing did not pick) still queued when its pinned slot is read into again | yes: nothing waited for it, and the readers take a layer's own reads before an older read for a later layer, so it could land after the newer one | `an_unused_later_read_never_lands_over_a_newer_one` (one reader held at a blocker; A later-queued into slot 0, B urgent into slot 0: without the fix the slot ends with A's bytes), `a_busy_slot_is_avoided_and_claimed_only_after_its_read` | the pinned prompt slots keep the read last writing each (`PStage`'s 4th part); `claim_slot` gives up its parts not started and waits for those under way (`RDone::quiesce`) before a new read is queued; free slots are taken first (`idle_first`); a failed submission ends every part (`send_all`) |
+| 2 | the reader threads not joined at teardown | yes: detached, popping queued jobs after the stop flag, writing into buffers the part frees | `dropping_the_readers_joins_them_and_fails_the_queued`: without the fix the queued job's waiter hangs (run alone) and the whole group aborts with `corrupted size vs. prev_size` (writes into freed memory) | `FileReader` keeps its `JoinHandle`s; drop closes the queue, ends queued jobs failed, joins; `Part::drop` drops the reader first, then drains the GPU before its buffers go |
+| 3 | a promotion's host source overwritten by its own copy down (`NS_DS41_HOST_LRU`, full tier, no spare slots) | yes (the cards run HOST_LRU=1; with 8 spare slots only layers with more misses than spares, e.g. verify rows, reach it) | `a_promotion_never_moves_its_victim_into_its_own_source`, `a_later_promotion_s_source_is_protected_too` (swap_in's bookkeeping in order: without the fix the VRAM slot gets the evicted expert's bytes); `places_ok` checks the loc / owner bijection | `protect_sources` marks every demanded host slot used this tick before any victim is chosen (ensure, prefetch); `host_victim` factored out; `NS_DS41_CHECK_PLACES=1` checks the store after each ensure. GPU: exact doc3k 256 and -draft code 128 with `NS_DS41_SPARE=0 NS_DS41_CHECK_PLACES=1` ran clean, text = the exact card's (prefix), drafts 79 of 85 |
+| 4 | a failed read leaves staging slots held | yes (decode: `swap_pipelined`'s held slots and the older path's reads ahead stayed held for good) | `a_failed_read_gives_its_slots_back` (CPU, the helper only: no fault injection on the GPU) | `release_held` on every error path, after every read into those slots has ended |
+| 5 | `NS_DS41_DRAFTER` naming a missing file ignored | yes: `is_file` filter, so the card loaded without drafts | five cases: unset (search), embedded towers / no drafts (ignored), a valid file, missing + dangling link + a folder (error naming it), unreadable (error; untestable as root - the build container skips it) | `pick_drafter`: set and wanted, it must open and be a file |
+| 6 | `ns_ds41_std_gemm` required at bind time | yes: **40224db9's binary with the deployed (8d33ec45) silo fails every 1214 card's load** ("no ns_ds41_std_gemm") though `NS_DS41_STD_GEMM` defaults to 0 | GPU: base binary + production silo: load error; fixed binary + production silo: loads and runs; + `NS_DS41_STD_GEMM=64`: "needs ns_ds41_std_gemm, which the deepseek41 silo library lacks"; `std_gemm_is_needed_only_when_asked_for` | optional symbol (`own_opt!`), `std_gemm_ready` at load; `split > rows` rejected in ops.rs and std.cpp |
+| 7 | decode's split attention: partials buffer fixed at 64 heads / 64 splits | yes: 72 heads at 8 rows (or `NS_DS41_ATTN_KB` small enough for past 64 splits) wrote past it | GPU, `llm kernels --gpu 1` with `NS_DS41_ATTN_CHECK=1` (8 rows x 4,096 cells, 64 splits, against a 9-row call): old silo 64 heads ok (2.4e-5), **72 heads `UR_RESULT_ERROR_DEVICE_LOST` and a B65 engine reset**; new silo 64 and 72 heads ok (2.36e-5 / 2.42e-5) | sized from the rows, heads and splits of the largest launch (`split_floats`), grown when needed (queue drained), keyed by GPU and context |
+| 8 | prompt sets upload the same token table each wave | redundant, yes (identical bytes each set of a layer) | counters: p8k 1,065 uploads / 40 ring wraps -> 40 / 5, long32k 2,205 / 114 -> 80 / 26 | measured, **dropped**: prompt-only pp, NS_DS41_TOKMAP_ONCE 1 vs 0 over two windows (n = 6 each): p8k median 566 vs 579, long32k 790 vs 783 - noise, no 2% gain; the drains land where the GPU is the limit anyway |
+
+Every exact md5 is the baseline's with the fixes (doc3k 32930ba1, short 7d43a759, code d7c3082b, p8k ad8a2e49, long32k
+82d64dcd; -fast doc3k 7b35eb59; -draft code d7c3082b, drafts 158 of 171). Speed, paired against 40224db9 in one window
+(n = 3, alternating): exact doc3k steady 49.69 -> 49.74 ms (tg 18.55 -> 18.54), pp 333.3 -> 333.8; p8k steady 55.60 -> 55.80 ms,
+pp 552 -> 591 (one cold base run at 422; the pairs 574 / 598, 552 / 574) - within noise (that build also had item 8's single upload, itself measured neutral). Not verified: fault-injected read
+failures on the GPU (finding 4 is tested on its helper), cancellation / unload with reads outstanding on the GPU (finding 2
+is tested on the reader alone), the process-static partials buffer across a real device teardown (no such path in the
+engine today).
+
 ## The same-weights agreement question (2026-12-16)
 
 The review's "same weights, 97-98% against a record made by another path" (docs/reviews/promethevs.md) re-measured on the 1214 UD-IQ2_XXS files, exact card env, B70 + B65,
