@@ -711,7 +711,8 @@ fn generate(args: &[String]) -> Result<(), String> {
         eprintln!("[warm-up read of the prompt: {:.1} s]", tw.elapsed().as_secs_f64());
     }
     let t0 = std::time::Instant::now();
-    let logits = if tap_dir.is_some() { eng.feed(&mut sess, &ids, &mut save) } else { eng.feed(&mut sess, &ids, &mut none) }.map_err(e)?;
+    let score_tap: Option<usize> = std::env::var("NS_SCORE_TAP_PASS").ok().and_then(|v| v.parse().ok());
+    let logits = if tap_dir.is_some() && score_tap.is_none() { eng.feed(&mut sess, &ids, &mut save) } else { eng.feed(&mut sess, &ids, &mut none) }.map_err(e)?;
     let prefill = t0.elapsed().as_secs_f64();
     // --logits-out PATH: the prompt's last position's logits as float32 (a check against a reference's)
     if let Some(p) = opt("--logits-out") {
@@ -738,8 +739,45 @@ fn generate(args: &[String]) -> Result<(), String> {
             // 8 rows a pass: the head reads every row (decode-width products; a wider pass would expand it to half);
             // NS_SCORE_ROWS=1: one row a pass, as decode runs (up to 64: above 8 the prompt path)
             let end = (at + std::env::var("NS_SCORE_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, 64)).min(sc.len() - 1);
-            rows.extend(eng.forward_rows(&mut sess, &sc[at..end], end - at, &mut none).map_err(e)?);
+            // NS_SCORE_TAP_PASS=N with NS_TAP_SAVE=DIR: pass N's named steps (a measurement: two paths' folders compared offline)
+            if score_tap == Some(passes) {
+                rows.extend(eng.forward_rows(&mut sess, &sc[at..end], end - at, &mut save).map_err(e)?);
+            } else {
+                rows.extend(eng.forward_rows(&mut sess, &sc[at..end], end - at, &mut none).map_err(e)?);
+            }
             at = end;
+        }
+        // NS_SCORE_PREFILL=K1,K2,..: row K again as a prompt pass's last row (the prompt and the text's first K tokens fed at
+        // once in a session of their own) against the decode-width rows above - prefill against decode, same weights; with
+        // NS_SCORE_PREFILL_TAP=DIR also the pass's named steps (DIR/K<k>/<name>.f32)
+        if let Ok(list) = std::env::var("NS_SCORE_PREFILL") {
+            for k in list.split(',').filter_map(|v| v.trim().parse::<usize>().ok()).filter(|k| *k < rows.len()) {
+                let mut s2 = eng.session(ctx).map_err(e)?;
+                let mut all = ids.clone();
+                all.extend_from_slice(&sc[..k]);
+                let tapd = std::env::var("NS_SCORE_PREFILL_TAP").ok().map(|d| format!("{d}/K{k}"));
+                if let Some(d) = &tapd {
+                    std::fs::create_dir_all(d).map_err(|x| format!("{d}: {x}"))?;
+                }
+                let mut sv = |name: &str, b: &nextsycl_core::DevBuf| -> nextsycl_core::Result<()> {
+                    if let Some(d) = &tapd {
+                        let v = b.to_f32()?;
+                        std::fs::write(Path::new(d).join(format!("{name}.f32")), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+                            .map_err(|x| nextsycl_core::Error(format!("{d}: {x}")))?;
+                    }
+                    Ok(())
+                };
+                let pl = eng.feed(&mut s2, &all, &mut sv).map_err(e)?;
+                let r = &rows[k];
+                let am = |v: &[f32]| v.iter().enumerate().fold(0, |b, (i, x)| if *x > v[b] { i } else { b });
+                let md = pl.iter().zip(r).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                let bits = pl.iter().zip(r).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                let mut srt: Vec<f32> = r.clone();
+                srt.sort_by(|a, b| b.total_cmp(a));
+                eprintln!("[prefill-vs-decode K={k}: prompt pass {} tokens; top-1 {} (decode margin {:.3}), max |dlogit| {md:.3e}, {bits} of {} logits differ]", all.len(),
+                          if am(&pl) == am(r) { "same" } else { "DIFFERENT" }, srt[0] - srt[1], pl.len());
+                drop(s2);
+            }
         }
         let lsm = |l: &[f32]| -> Vec<f64> {
             let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;

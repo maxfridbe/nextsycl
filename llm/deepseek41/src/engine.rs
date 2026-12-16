@@ -5690,6 +5690,14 @@ impl<'g> Ds41<'g> {
                 SUBSTITUTED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // NS_DS41_PICK_TAP=1 (a measurement; arithmetic untouched): the routing a layer used - each row's (expert id, weight)
+        // pairs in pick order - to the tap as ffn_picks-<l> (ids as float), for comparing two paths' expert sets and weights
+        if pick_tap() {
+            let v: Vec<f32> = rows.iter().flat_map(|r| r.iter().flat_map(|(i, w)| [*i as f32, *w])).collect();
+            if !v.is_empty() {
+                tap(&format!("ffn_picks-{l}"), &DevBuf::from_f32(&o.gpu, &v)?)?;
+            }
+        }
         let mut by: BTreeMap<usize, Vec<(i32, f32)>> = BTreeMap::new();
         for (ti, sel) in rows.into_iter().enumerate() {
             for (i, w) in sel {
@@ -6532,6 +6540,12 @@ fn gate_open(m: &Model, gate: f32, log: &mut dyn FnMut(String)) -> Result<Option
     let tok = if gate_near() > 0.0 { Some(nextsycl_tok::Tokenizer::from_gguf(m.file).map_err(Error)?) } else { None };
     log(format!("margin gate {gate}: tokens under it recomputed with the routed experts of {path}"));
     Ok(Some(GateSet { m: x, tok }))
+}
+
+/// NS_DS41_PICK_TAP=1: a layer's routing (ids and weights) goes to the tap (a measurement)
+fn pick_tap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_PICK_TAP").is_ok_and(|v| v != "0"))
 }
 
 fn idx_two_min() -> usize {
