@@ -523,3 +523,35 @@ the signs' byte masks from a table in local memory (IQ2_XXS / IQ2_S / IQ3_XXS, `
 the popcount and two multiplies a group. Slower everywhere: B70 IQ2_S down 79.0 -> 117.8 us, IQ3_XXS 74.7 -> 89.4, B65 IQ2_S
 131.9 -> 202.2; exact doc3k steady 51.49 against 49.83 ms (md5 32930ba1). Removed. Not tried: q4k.cpp's aligned 2D block loads
 (these blocks are 66 / 82 / 98 bytes, 2-byte aligned, and the dense kernels' 2-byte loads above lost badly).
+
+
+## The same-weights agreement question (2026-12-16)
+
+The review's "same weights, 97-98% against a record made by another path" (docs/reviews/promethevs.md) re-measured on the 1214 UD-IQ2_XXS files, exact card env, B70 + B65,
+`llm generate --score` of 300 tokens after a 16-token prompt, logits dumped and compared (main 40224db9 + the measurement switches `NS_SCORE_TAP_PASS`, `NS_SCORE_PREFILL`,
+`NS_SCORE_PREFILL_TAP`, `NS_DS41_PICK_TAP`). n = 1 text, so the percentages are noisy; the bit comparisons are not.
+
+**Bit-identical to the default (all 300 rows, `cmp`):** a repeat; 1, 2 and 8 rows a pass (`NS_DS41_ROW_EXACT` on); `NS_DS41_FILE_AHEAD=0` (the old "no reads ahead 97.7%" is gone);
+no replica + `NS_DS41_PIN_GIB=20` + `HOST_LRU=1` + `ODIRECT=0` together; `NS_DS41_FUSE2=1`; `FUSE=0`; `ATT_FUSE=0`; `Q4K=0`. Placement and read order change nothing, so no payload hash was needed.
+
+**Differs from the default:**
+
+| Arm | Result |
+|---|---|
+| `NS_DS41_GPU_ROUTE=0` (host libm sqrt(softplus)) | 299 of 300 rows differ, from row 1; 18 top-1 changes (94%), KL 1.5e-2 mean / 0.15 max, max logit difference 7.8; every changed row's margin under 0.44 |
+| `NS_DS41_ROW_EXACT=0`, 8 rows | 15 top-1 changes, KL 1.7e-2 |
+| `NS_DS41_KV_FUSE=0` | differs from row 1 (ULP-level at the start): the fused kv launches are not bit-identical to the separate ones; the "same numbers" claim is wrong for this switch |
+| `NS_DS41_STD_Q8=0` | differs (float32 products), as expected |
+| prefill against decode (69 prompt-pass rows against the decode rows) | every logit differs, max 1-7; 7 of 69 top-1s flip, all at decode margins <= 0.33; layer 0: `attn_norm-0` bit-identical, then kv and q differ (Q8_1 activations in decode, float GEMM in prefill); expert sets differ in 19 of 40 layers of a 19-token prompt |
+
+**Where it comes from (taps, `NS_SCORE_TAP_PASS`; picks, `NS_DS41_PICK_TAP`).** Host against GPU routing differs by 1 ULP in the router weights. Layers 0-21 stay at about 1e-7 relative.
+Layer 22: `ffn_norm`, `ffn_moe_logits` (8e-8), the shared expert, the expert set and the weights (1e-7) all agree, yet `ffn_out-22` is 1.7e-3 off: one Q8_1 activation rounding of the
+routed products flipped. From there l_out is 7e-4 -> 5.7e-3 -> 4e-2 by layer 39, attention a hundredfold more, and the top-k sets diverge late (layer 39). With `STD_Q8=0` the same pair
+holds 1e-7 to layer 11 and jumps at layer 12 in `kv-12` (8 of 512 elements off: the fp8 key simulation, then `attn_out-12` 1.2e-2). Class: kernel dispatch / arithmetic path. Not the
+expert set or order, the combine order, the indexer (not active at these contexts) or payload bytes. The sensitivity is the model's own coarse roundings (Q8_1 activations, fp8 / fp4 simulated keys): any
+ULP difference between two paths lands on a rounding boundary every ten or twenty layers, and the 1e-3 step it makes grows from there.
+
+**Fix cost.** (1) Host routing bit-equal to the GPU's expression for prompt rows: small, but it changes every prompt's expert weights by ULPs, so every exact md5 - needs the user's word - and it does not
+reconcile prefill with decode. (2) Prefill = decode: Q8_1 activations in the prompt GEMMs (llama.cpp's scheme) or float products in decode: a large kernel change, slower either way, and every md5 moves.
+**Recommendation: neither.** The 94-98% between two different arithmetic paths is the expected floor, not a defect; compare quants and routes teacher-forced on the same path. Reproduce: harness in
+/var/mnt/4TBSSD/nscopy-r4-agree-work (jobs-a..e.txt, cmp2.py, tapcmp.py, lout.py, picks.py).

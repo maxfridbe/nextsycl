@@ -75,7 +75,7 @@ is not a result. tg is the cost, in the same runs, over one pass; pp was 2.5-14 
 **The floor.** The same weights agree 97.3% with themselves when one kernel path changes. The IQ2_XXS records show the same: host routing 98.2%, float32 products 97.9-98.1%, no
 fused kernels 98.1%, no reads ahead 97.7%, while a repeat and another pinned size are identical to the bit (100%). So the file's agreement cannot pass about 97-98% against a record made by another
 path, and every word in the tables carries that. `gate inf` on the Q8 experts (97.0%) reaches it. The cause of the sensitivity is not found: residency is ruled out, `NS_DS41_QSIM=0` shrinks the
-logit differences but leaves 17 of 1,000 top tokens different. A decode row and its prompt-path row also differ. Worth finding before quoting any figure above the floor as a gain.
+logit differences but leaves 17 of 1,000 top tokens different. A decode row and its prompt-path row also differ. Worth finding before quoting any figure above the floor as a gain. (Explained 2026-12-16: docs/ports/deepseek41-1214.md, "The same-weights agreement question" - placement-only changes are bit-identical today; the rest is ULP differences amplified by Q8_1 / fp8 roundings.)
 
 **What a gate buys.** Against what the records say the same gate could reach if each redone token took the reference's word (IQ2_XXS: 94.2% at 0.45, 96.1% at 0.9, 97.6% at 2, 99.5% at 4; IQ1_M 91.9, 93.5, 97.5, 99.2),
 the measured gates give about a fifth to a half of it. The recomputation has the cheap model's dense weights and history around it. Most differences sit at wide margins: IQ2_XXS's 88 are 49 under 0.9 and 39 above it; none at 8 or above. A high gate is where the agreement is: no run between 0.9 and inf was made.
