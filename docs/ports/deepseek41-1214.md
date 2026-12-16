@@ -553,6 +553,203 @@ failures on the GPU (finding 4 is tested on its helper), cancellation / unload w
 is tested on the reader alone), the process-static partials buffer across a real device teardown (no such path in the
 engine today).
 
+### Timing round 5 (reviewer bounds)
+
+Measurement only (nothing in the engine's behaviour changed): the outside reviewer's three bounds asked for before any
+optimization is coded - exact single-user tg (A), exact pp (B), two-session sizing (C). Harness: `/var/mnt/4TBSSD/r5-bounds-work`
+on hardac1 (round 4's `batch.sh` / `sum.py` and the exact card's env; `replay.py`, `cost.py`, `layers.py`, `bd.py`, `utgap.py`,
+`pl2.py` added; tables in `tables/`, raw logs and traces in `out/`), build copy `/var/mnt/4TBSSD/nscopy-r5-bounds` (main ee19ba11 +
+the switches below; the deployed silo). Split 24, the installed 1214 profile (a fresh copy a run), replica share 30. Every run's
+text is the baseline's: doc3k 512 32930ba1 (n = 5), code 256 d7c3082b, code 512 a8d414ca (n = 5, its first 256 tokens d7c3082b's
+text), p8k 128 ad8a2e49, long32k 128 82d64dcd.
+
+Three measurement switches added (default off; docs/environment.md): `NS_DS41_TRACE_EXPERTS=path` (decode's expert placement, a
+JSON line an event - each store's state, each layer's demand with the tier each expert was found in and the moves, each prefetch
+and read ahead), `NS_DS41_BD_DUMP=path` (the breakdown a token a card), `NS_DS41_WAVE_TRACE=1` (a prompt's blocking waits for
+file reads, with the time another read of the layer was done and, with `NS_PROFILE=gpu`, the time the GPU had run dry - a stamp
+at each wait's start; the waits for a pinned slot's last copy likewise). The trace runs decode as fast as unstamped ones
+(doc3k steady 49.88 / code 50.31 ms against 49.81 / 50.35), and the wave trace's p8k pp is the plain one's (566-574 against 562-573).
+
+**A. Exact tg, 512 tokens.** Wall (unstamped, interleaved, n = 3 each; first = decode steps 0-255, steady = 256-511, ms a token):
+
+| prompt | first 256 ms (tg) | steady 256 ms (tg) | file reads a token first / steady | whole run tg |
+|---|---|---|---|---|
+| doc3k | 58.20 / 58.21 / 57.91 (17.2) | 49.88 / 49.81 / 49.70 (20.1) | 11.13 / 6.15 | 18.51 / 18.51 / 18.59 |
+| code | 59.90 / 59.88 / 59.99 (16.7) | 50.34 / 50.35 / 50.44 (19.9) | 12.50 / 6.36 | 18.14 / 18.14 / 18.11 |
+
+Where the expert demand lands (`NS_DS41_TRACE_EXPERTS` run, a token; ahead = file reads ahead taken, staged = read by the layer
+itself; file wait = the host's time waiting on the layer's file reads, ahead and staged - the demand wait, before the copies):
+
+| | demand | VRAM (by a prefetch) | host | file: ahead / staged | MB read | reads ahead started / used | prefetched / used | host slots given back | moves down | file wait ms |
+|---|---|---|---|---|---|---|---|---|---|---|
+| doc3k first, B70 | 144 | 127.45 (5.71) | 8.78 | 2.98 / 4.80 | 70.2 | 8.49 / 2.98 | 8.53 / 5.71 | 3.36 | 23.18 | 10.94 |
+| doc3k first, B65 | 96 | 90.73 (1.33) | 1.87 | 1.70 / 1.70 | 39.8 | 2.89 / 1.70 | 1.68 / 1.33 | 0.30 | 5.54 | 5.15 |
+| doc3k steady, B70 | 144 | 129.54 (6.28) | 10.07 | 1.57 / 2.82 | 39.4 | 5.38 / 1.57 | 9.96 / 6.28 | 4.39 | 24.43 | 5.89 |
+| doc3k steady, B65 | 96 | 92.21 (1.49) | 2.03 | 0.82 / 0.94 | 20.7 | 1.55 / 0.82 | 2.03 / 1.49 | 1.30 | 5.82 | 2.70 |
+| code first, B70 | 144 | 128.16 (3.87) | 7.59 | 3.16 / 5.09 | 75.7 | 8.43 / 3.16 | 6.50 / 3.87 | 4.89 | 21.50 | 11.45 |
+| code first, B65 | 96 | 89.65 (1.50) | 2.05 | 2.13 / 2.17 | 50.4 | 3.53 / 2.13 | 1.92 / 1.50 | 1.55 | 7.67 | 6.46 |
+| code steady, B70 | 144 | 129.25 (5.79) | 10.11 | 1.73 / 2.91 | 42.7 | 5.42 / 1.73 | 9.66 / 5.79 | 4.64 | 24.41 | 6.25 |
+| code steady, B65 | 96 | 91.90 (1.51) | 2.38 | 0.65 / 1.07 | 20.3 | 1.41 / 0.65 | 2.13 / 1.51 | 1.71 | 6.23 | 2.69 |
+
+Per layer, doc3k steady (the other three in `tables/layers-{doc3k,code}.txt`):
+
+| layer | VRAM (pf) | host | file ahead | file staged | MB | ahead started | given back | moves down | file wait ms |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | 4.50(0.00) | 1.348 | 0.000 | 0.148 | 1.26 | 0.000 | 0.15 | 1.50 | 0.232 |
+| 1 | 5.04(0.27) | 0.715 | 0.039 | 0.203 | 1.94 | 0.305 | 0.24 | 1.46 | 0.315 |
+| 2 | 5.23(0.46) | 0.555 | 0.070 | 0.141 | 1.61 | 0.398 | 0.21 | 1.47 | 0.257 |
+| 3 | 5.33(0.47) | 0.496 | 0.055 | 0.121 | 1.34 | 0.250 | 0.18 | 1.45 | 0.219 |
+| 4 | 5.12(0.36) | 0.594 | 0.109 | 0.172 | 2.15 | 0.258 | 0.28 | 1.46 | 0.325 |
+| 5 | 5.33(0.33) | 0.402 | 0.094 | 0.176 | 2.16 | 0.242 | 0.27 | 1.20 | 0.315 |
+| 6 | 5.41(0.18) | 0.340 | 0.129 | 0.121 | 2.00 | 0.348 | 0.25 | 1.00 | 0.274 |
+| 7 | 5.46(0.32) | 0.316 | 0.094 | 0.125 | 1.75 | 0.277 | 0.22 | 0.95 | 0.278 |
+| 8 | 5.43(0.25) | 0.379 | 0.078 | 0.113 | 1.53 | 0.297 | 0.19 | 0.96 | 0.214 |
+| 9 | 5.42(0.23) | 0.355 | 0.113 | 0.113 | 1.82 | 0.270 | 0.23 | 0.93 | 0.256 |
+| 10 | 5.41(0.24) | 0.316 | 0.105 | 0.164 | 2.66 | 0.242 | 0.27 | 0.98 | 0.382 |
+| 11 | 5.54(0.29) | 0.281 | 0.094 | 0.090 | 1.81 | 0.180 | 0.18 | 0.86 | 0.266 |
+| 12 | 5.44(0.32) | 0.352 | 0.070 | 0.137 | 2.04 | 0.117 | 0.21 | 0.95 | 0.300 |
+| 13 | 5.41(0.42) | 0.426 | 0.039 | 0.121 | 1.58 | 0.160 | 0.16 | 1.14 | 0.243 |
+| 14 | 5.61(0.24) | 0.234 | 0.086 | 0.066 | 1.50 | 0.387 | 0.15 | 0.81 | 0.166 |
+| 15 | 5.23(0.17) | 0.637 | 0.012 | 0.121 | 1.31 | 0.387 | 0.13 | 1.17 | 0.230 |
+| 16 | 5.64(0.16) | 0.227 | 0.031 | 0.102 | 1.31 | 0.309 | 0.13 | 0.74 | 0.211 |
+| 17 | 5.54(0.23) | 0.312 | 0.055 | 0.098 | 1.50 | 0.102 | 0.15 | 0.80 | 0.249 |
+| 18 | 5.62(0.21) | 0.230 | 0.059 | 0.086 | 1.43 | 0.129 | 0.14 | 0.66 | 0.209 |
+| 19 | 5.24(0.26) | 0.598 | 0.031 | 0.129 | 1.58 | 0.121 | 0.16 | 1.22 | 0.259 |
+| 20 | 5.75(0.25) | 0.152 | 0.055 | 0.039 | 0.99 | 0.301 | 0.09 | 0.72 | 0.117 |
+| 21 | 5.67(0.21) | 0.199 | 0.062 | 0.070 | 1.41 | 0.098 | 0.13 | 0.56 | 0.196 |
+| 22 | 5.65(0.15) | 0.238 | 0.043 | 0.070 | 1.20 | 0.086 | 0.11 | 0.61 | 0.166 |
+| 23 | 5.49(0.27) | 0.367 | 0.051 | 0.090 | 1.49 | 0.113 | 0.14 | 0.83 | 0.210 |
+| 24 | 5.85(0.00) | 0.047 | 0.000 | 0.105 | 1.12 | 0.000 | 0.00 | 0.15 | 0.199 |
+| 25 | 5.81(0.05) | 0.094 | 0.059 | 0.039 | 1.18 | 0.281 | 0.10 | 0.31 | 0.148 |
+| 26 | 5.82(0.04) | 0.078 | 0.031 | 0.074 | 1.27 | 0.051 | 0.11 | 0.23 | 0.176 |
+| 27 | 5.75(0.05) | 0.125 | 0.059 | 0.062 | 1.46 | 0.062 | 0.12 | 0.31 | 0.199 |
+| 28 | 5.83(0.07) | 0.066 | 0.051 | 0.055 | 1.27 | 0.172 | 0.11 | 0.30 | 0.157 |
+| 29 | 5.83(0.08) | 0.070 | 0.055 | 0.043 | 1.18 | 0.070 | 0.10 | 0.26 | 0.147 |
+| 30 | 5.80(0.07) | 0.094 | 0.047 | 0.055 | 1.23 | 0.066 | 0.10 | 0.28 | 0.158 |
+| 31 | 5.77(0.07) | 0.109 | 0.094 | 0.031 | 1.51 | 0.102 | 0.12 | 0.35 | 0.153 |
+| 32 | 5.74(0.04) | 0.121 | 0.059 | 0.082 | 1.70 | 0.070 | 0.14 | 0.32 | 0.228 |
+| 33 | 5.79(0.12) | 0.078 | 0.078 | 0.059 | 1.65 | 0.102 | 0.14 | 0.37 | 0.210 |
+| 34 | 5.79(0.05) | 0.102 | 0.062 | 0.051 | 1.37 | 0.105 | 0.11 | 0.30 | 0.167 |
+| 35 | 5.73(0.19) | 0.176 | 0.047 | 0.051 | 1.11 | 0.121 | 0.05 | 0.50 | 0.141 |
+| 36 | 5.73(0.12) | 0.207 | 0.027 | 0.031 | 0.66 | 0.090 | 0.02 | 0.44 | 0.078 |
+| 37 | 5.67(0.14) | 0.219 | 0.051 | 0.062 | 1.28 | 0.078 | 0.04 | 0.52 | 0.158 |
+| 38 | 5.70(0.21) | 0.184 | 0.039 | 0.082 | 1.37 | 0.055 | 0.04 | 0.56 | 0.192 |
+| 39 | 5.62(0.20) | 0.262 | 0.059 | 0.059 | 1.33 | 0.121 | 0.02 | 0.63 | 0.184 |
+
+A layer call's file wait by its misses (steady, mean over calls): one staged read 1.78 ms (doc3k, n = 800) / 1.78 (code), one
+read ahead taken 0.88 / 0.84, two staged 3.02 / 3.05, ahead + staged 2.06 / 2.10; least squares 0.32 + 0.62 x ahead + 1.41 x
+staged ms (host misses 0.00: their copies are queued, not waited for). The breakdown's idle host turn (B70 5.06 + B65 2.16 ms
+doc3k steady, `NS_DS41_BD_DUMP`) is 84% of the trace's file wait (8.59 ms); code 86%.
+
+The host tier first gives a slot back to the file at decode step 15-395 by store (one B65 store never, doc3k) (VRAM lent slots and free host slots fill
+first); before that the admission policy cannot matter.
+
+**Offline replay of the host tier** (`replay.py`: the stores' ensure / swap / keep_spare / prefetch / host_victim re-implemented in
+Python on the recorded demands and prefetch lists from each store's recorded state; its current policy reproduces **every one of
+the 122,640 recorded tiers, both prompts (100.000%)**). File reads a token, and (`cost.py`) the host file wait saved, from the
+measured per-call waits (the avoided reads taken from the staged first / from the reads ahead first):
+
+| host victim policy | doc3k first / steady reads | saved ms, first / steady | code first / steady reads | saved ms, first / steady |
+|---|---|---|---|---|
+| current (LRU by when moved down) | 11.176 / 6.148 | - | 12.553 / 6.363 | - |
+| least recently **demanded** first (an unused guess ranks by its last real demand), sources protected | 11.176 / 6.188 | 0 / -0.10..+0.02 | 12.553 / 6.367 | 0 / -0.05..+0.06 |
+| unused guesses first, then LRU | 11.318 / 6.773 | -0.29..-0.08 / -1.17..-0.38 | 12.694 / 6.801 | -0.27..-0.10 / -0.92..-0.11 |
+| fewest demands first (LFU) | 11.176 / 6.242 | 0 / -0.24..+0.02 | 12.553 / 6.363 | 0 / -0.05..+0.16 |
+| oldest second-last demand first (LRU-2) | 11.176 / 6.234 | 0 / -0.22..+0.02 | 12.553 / 6.367 | 0 / -0.05..+0.15 |
+| **oracle**: farthest next demand (Belady, host tier only) | 10.592 / 4.152 | 0.81..0.84 / 2.67..2.76 | 11.612 / 3.422 | 1.30..1.38 / 3.91..4.01 |
+| floor: Belady on the whole VRAM + host capacity, demand fetch | 10.592 / 4.152 | | 11.612 / 3.422 | |
+
+(The oracle equals the floor: VRAM keeps the recently used, so the farthest-next-use key is always a host one.) In wall time
+(x 0.84-0.86 exposed) the oracle is ~0.7 / 2.3 ms a token (doc3k first / steady) and ~1.1 / 3.4 (code). **No online policy tried
+recovers any of it**: the reviewer's (protect recently demanded keys over unused guesses, sources kept protected) moves -0.1 to
++0.06 ms a token; LFU and LRU-2 the same; putting unused guesses first loses 0.4-1.2 ms. The bar (> 1 ms a token recoverable) is
+not met by the proposed policy; only a future-knowing order clears it.
+
+So, the next bound asked for: **the experts' products against the cold bench** (unitrace `-d`, doc3k 576 minus 64 tokens over 512,
+both cards together - the table does not split devices; `llm kernels --gpu N` with `NS_DS41_MMV_BENCH=1`: 6 experts a launch,
+48 different experts cycled, split Q8 + its quantization):
+
+| kernel (type, n_in blocks) | layers (card) | MB a token | decode ms a token (launches) | from the cold bench | decode / bench |
+|---|---|---|---|---|---|
+| IQ1_S gate+up (5) | 0-9 (B70) | 276.5 | 1.092 (15.6) | 1.039 (266 GB/s) | 1.05 |
+| IQ2_XXS gate+up (5) | 10-23 (B70), 24 (B65) | 547.5 | 2.168 (21.4) | 2.153 (265 / 162) | 1.01 |
+| IQ2_S gate+up (5) | 25-39 (B65) | 680.1 | 3.069 (18.5) | 3.193 (213) | 0.96 |
+| Q2_K down (3) | 0 (B70) | 23.2 | 0.071 (1.8) | 0.061 (382) | 1.16 |
+| IQ2_XS down (3) | 1, 5-9 (B70) | 122.8 | 0.526 (9.0) | 0.462 (266) | 1.14 |
+| IQ2_XXS down (3) | 2-4 (B70) | 54.7 | 0.263 (4.8) | 0.230 (238) | 1.14 |
+| IQ2_S down (3) | 10-19 (B70), 35-39 (B65) | 340.1 | 1.651 (21.3) | 1.449 (287 / 172) | 1.14 |
+| IQ3_XXS down (3) | 20-23 (B70), 24-34 (B65) | 406.5 | 1.632 (18.6) | 1.589 (363 / 231) | 1.03 |
+| **all routed experts** | | 2,451 | **10.47** | **10.18** | **1.03** |
+
+The decode's expert products run at the cold bench's rates (0.29 ms a token apart in all: the downs 0.35 ms over, the gate+up 0.06 under); the bench
+itself is 160-380 GB/s against the cards' ~608 / ~456 GB/s (round 4: the IQ kernels are bound by their arithmetic). No gap of
+1 ms a token to target here.
+
+**B. Exact pp, prompt-only runs.** Plain: p8k 573.4 / 562.4 (n = 2), long32k 768.7 / 776.3. `NS_DS41_WAVE_TRACE=1 NS_PROFILE=gpu`
+(n = 3 each; the waits are the host blocking in a wave on a file expert's read, engine.rs `stage_up`):
+
+| | pp | blocked on reads, s (waits) | of it another read of the layer done | GPU dry | **both** | pinned-slot copy waits, s (GPU dry) |
+|---|---|---|---|---|---|---|
+| p8k | 573.8 / 571.7 / 566.3 | 2.106 (434) / 2.031 (444) / 1.958 (434) | 2.045 / 1.973 / 1.900 | 1.023 / 0.987 / 0.954 | **1.010 / 0.968 / 0.936** | 3.95 / 4.02 / 4.11 (0.016) |
+| long32k | 776.9 / 778.2 / 793.5 | 6.804 (860) / 6.930 (838) / 7.412 (928) | 6.570 / 6.755 / 7.213 | 4.365 / 4.504 / 4.815 | **4.267 / 4.428 / 4.713** | 8.08 / 7.99 / 7.77 (0.082) |
+
+By card (p8k run 1): B70 blocked 1.20 s, both 0.65; B65 0.91, 0.36. long32k run 1: B70 3.95 / 2.66, B65 2.86 / 1.61. The
+pinned-slot copy waits (a slot read into again only after its last copy up) are host waits on a busy GPU (dry 0.4% / 1% of them):
+not exposed. Without `NS_PROFILE=gpu` (the GPU's state unknown) p8k blocked 1.66 s, 1.58 with another read done.
+`NS_DS41_PIPE_LOG=2` (a GPU sync between a layer's parts; pp 573.0 / 772.5, the same as plain): p8k B70 attention 5.28 s, experts
+5.32 (VRAM experts 0.85, 636 waves 3.85), B65 5.03 / 3.94 (0.80, 390 waves 2.54); long32k (two chunks, the cards pipelined: the
+second waited 14.6 s for the first's chunk 0, 0 s for chunk 1) B70 attention 12.12 s, experts 14.51 (1,330 waves 10.94), B65
+11.84 / 10.53 (797 waves 6.96).
+
+Unitrace on p8k (`--chrome-device-logging`, pp 555 under it; `utgap.py`: the union of kernel intervals in each card's prompt window,
+copies apart): B70 9.18 s window, kernels busy 7.33 s (80%), idle 1.85 s - 1.46 s of it in gaps of 1 ms or more (256 gaps);
+B65 8.63 s, busy 7.46 (86%), idle 1.18 s, 0.95 s in gaps >= 1 ms (233). The copy engines ran 6.44 / 6.50 s of the windows. The
+wave counter's GPU-dry waits (~1.0 s) are about 40% of the long idle gaps (2.41 s); the rest is the routing read back and the
+part / layer starts.
+
+So the ready-but-blocked time with an idle GPU is **0.94-1.01 s at p8k (4.6-4.9% of 20.5 s)** and 4.3-4.7 s at long32k (12% of
+37 s): above the reviewer's 0.6 s bar **as an upper bound**. What part a ready-first order recovers is not measured: it fills a
+dry gap only with the ready experts' products (~0.5 ms an expert on the B70: 636 waves of up to 12 in 3.85 s at p8k), and a layer still ends after its slowest
+read, so where the drives set a layer's end the idle only moves.
+
+Attention by shape on long32k: only the aggregate (unitrace `-d`, prompt-only, pp 705 under it): `attend_xmx<8, false, 16>`
+8.31 s in 1,160 launches (mean 7.2 ms, shortest 0.17 ms), att_post 1.04 s, the indexer's scores 0.79 + 0.37 s (candidates), permute 0.84;
+oneMKL's fp16 GEMMs ~11 s, the experts' expansion (dequant2) ~5.9 s; the copies up 10.3 s (H2D) on the copy engines. Per shape
+(chunk 0 against chunk 1, a chunk's rows against its keys) not measured.
+
+**C. Two sessions pipelined across the cards (sizing only).** Stage times from `NS_DS41_BD_DUMP` (doc3k as session A, code as B,
+512 tokens each, per token; stamps on: the single session is 51.4 ms steady against 49.8 unstamped). `bd.py` replays A's and B's
+tokens alternating, one session per card at a time (a token's B65 stage after its B70 stage, a session's next token after its
+last). The stores shared by two sessions: the replay with both demand streams interleaved on one store (`replay.py A B`) reads
+8.25 file experts a session-token steady against 6.26 alone (B70 x 1.39, B65 x 1.14) and copies up x 1.30 / 1.34 - applied to the
+file and copy-wait parts of each stage. Drive contention: a file part overlapping the other card's stage slowed by the overlap
+x (factor - 1); the read bench (`NS_DS41_READ_BENCH`, one drive, no replica): one expert O_DIRECT 1.9 ms (5.16 GB/s), 4 in flight
+4.9 ms an expert (6.33 GB/s, buffered) - roughly 1.3-1.6 for two at once (an interpolation, not measured). First 256: the replay's
+factors are x 1.12 / 0.94 (reads) and 1.29 / 1.14 (copies).
+
+| steady 256 (first 256) | aggregate tg | x one session | per-user gap mean / p95 ms |
+|---|---|---|---|
+| ideal (stores not shared, drives not shared) | 33.4 (28.1) | 1.72 (1.69) | 59.8 / 75.9 (69.4 / 106.3) |
+| stores shared, drives x 1.0 | 30.2 (26.5) | 1.55 (1.60) | 66.1 / 86.7 (73.5 / 115.9) |
+| stores shared, drives x 1.5 | 27.4 (23.5) | 1.41 (1.42) | 72.9 / 98.4 (83.2 / 133.8) |
+| stores shared, drives x 2.0 (fully serialized) | 25.0 (21.1) | 1.29 (1.27) | 79.8 / 111.4 (93.1 / 158.4) |
+
+Residency: decode's free VRAM measured from the front door's per-card readings every second, five runs (doc3k, code, p8k, long32k
+decode): **B70 3.30-3.31 GiB, B65 2.94 GiB**, the same at every context (the session is allocated for the card's 131,072
+tokens). A session costs per card the raw rings (16,520 slots x 1 KiB x the card's layers: B70 0.378 GiB, B65 0.252) plus the
+compressed and indexer keys (B70 3.0 MiB, B65 1.2 MiB per 1K tokens): B70 0.39 / 0.41 / 0.46 / 0.77 GiB and B65 0.26 / 0.27 / 0.29 /
+0.41 GiB at doc3k (4.4K) / p8k (11.9K) / long32k (28.9K) / 128K. A second session at 128K leaves B70 2.53 GiB and B65 2.53 GiB
+free: above the 1.5 GiB rule at every context, with no expert slot given up. Decode needs no second arena (one session per card
+at a time); a second session's prompt pass beside the other's decode does - it takes the lent slots back (the big arena, ~1 MiB a
+prompt token) and shrinks both sessions' stores while it runs.
+
+**Against the reviewer's thresholds:** A - the proposed admission policy: no (-0.10 to +0.06 ms a token); the oracle bound 2.3-3.4
+ms steady is above 1 ms but no online policy tried reaches any of it; the expert products' gap to the cold bench is 0.29 ms a token:
+no. B - ready-but-blocked with the GPU dry 0.94-1.01 s at p8k: above 0.6 s as an upper bound (its realizable part not measured).
+C - 1.72x ideal, 1.55x with shared stores, 1.41x / 1.29x with the drives 1.5 / 2.0 times slower when overlapped: above 1.3x unless
+overlapping reads fully serialize. Not measured: the ready-first share of B's bound, attention by shape at long32k, the drives
+under two real concurrent decode streams (the factor is modelled), and C's host side (two host threads' routing, the hand-over).
+
 ## The same-weights agreement question (2026-12-16)
 
 The review's "same weights, 97-98% against a record made by another path" (docs/reviews/promethevs.md) re-measured on the 1214 UD-IQ2_XXS files, exact card env, B70 + B65,
