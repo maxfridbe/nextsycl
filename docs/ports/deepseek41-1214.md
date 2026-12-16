@@ -804,6 +804,60 @@ the noise or worse. The code is removed again (the pilot stays in 03cb02da for a
 waiting for the next read only while the GPU still has work queued). Not verified: a ready-first order without short waves (a
 full wave of ready experts or the listed order's), and anything on `-fast` / `-draft` (exact card only).
 
+### Timing round 7: two read streams
+
+Measurement only (no engine change): does the drives' contention under two decode sessions' expert reads eat round 5's
+section-C gain (which modelled it as x 1.5 / 2.0 from a one-drive bench)? Harness `/var/mnt/4TBSSD/r7-streams-work` on
+hardac1: `gguf_experts.py` (each layer's gate / up / down slab offsets), `plan.py` (round 5's `NS_DS41_TRACE_EXPERTS` and
+`NS_DS41_BD_DUMP` of doc3k and code, 512 tokens, turned into replay plans), `rreplay.rs` (std-only Rust), `ana.py`,
+`cmodel.py` (round 5's `bd.py` pipeline, unchanged, with the measured factor); raw outputs `out/*.ev`, `tables-cmodel.txt`.
+
+The replayer reissues each session's recorded file reads against the real files the way the cards' env reads them
+(`NS_DS41_ODIRECT=1`, replica share 30, `NS_DS41_SPLIT_READ` 0.4): every expert = three slabs, each split 60 / 40 at a 4 KiB
+boundary between the main file (the SK Hynix root drive) and the replica (the P310), O_DIRECT, 4 KiB-aligned; a layer's
+staged reads (tier F) each on a fresh thread, waited for at the layer with its reads ahead taken (tier A); the reads ahead
+("A" events, used or not) queued on the card's 32 reader threads; the card's compute between layers slept ((span - the
+trace's file waits) / its layers, from the dump). Two sessions run bd.py's schedule for real: one session per card at a time,
+strict alternation, B's first B70 stage after A's. "Shared sets": the experts that are file reads taken from round 5's
+shared-store replay (`replay.py A B`, policy cur: 8.31 / 8.30 file experts a session-token steady against 6.2 recorded), the
+copy-wait part of compute scaled by its x 1.30 / 1.34. Under the cards' lock "0,1" with production idle, n = 4 (solo sets) /
+3 (shared sets) per configuration, interleaved. The replay alone reads a little slower than the engine did: file wait a
+token steady 9.24 against the trace's 8.59 ms (doc3k), first 256 17.1 against 16.0.
+
+Exposed file wait a session-token (the layers' waits, mean of the sessions; run-to-run spread under 1%) and the factor:
+
+| read sets | half | alone (A, B mean) | two at once | **factor** | B70 / B65 factor |
+|---|---|---|---|---|---|
+| recorded (stores not shared) | steady 256 | 9.41 ms | 10.06 ms | **1.07** (1.061-1.077) | 1.05 / 1.11 |
+| recorded | first 256 | 18.25 | 21.62 | **1.19** (1.178-1.193) | 1.14 / 1.28 |
+| shared stores | steady 256 | 13.16 | 14.53 | **1.10** (1.103-1.105) | 1.09 / 1.15 |
+| shared stores | first 256 | 19.97 | 23.90 | **1.20** (1.187-1.202) | 1.15 / 1.31 |
+
+Per read part (end - issue, ms, staged / ahead), steady, recorded sets: alone mean 1.29 / 1.42, p50 1.15, p95 2.45, p99 3.2;
+two at once 1.37 / 1.53, p50 1.19, p95 2.74, p99 4.1 (main drive p95 1.76 -> 2.16, replica p95 2.78 -> 3.16, p99 3.5 -> 4.8).
+First 256: p95 2.9 -> 3.9, p99 4.3 -> 6.3. Exposed stall a token p95: steady 21.6 -> 22.1 ms (shared sets 25 -> 29), first
+42-53 -> 64. The drives moved 1.96 GB/s for one session, 3.35 GB/s for two (shared sets 2.30 / 3.74, first 256 4.8): far from
+their limits; the cost is the queueing of bursts that land together, not bandwidth.
+
+Round 5's model with the measured factor (`cmodel.py`, the same stage times as section C):
+
+| steady 256 (first 256) | aggregate tg | x one session | per-user gap mean / p95 ms |
+|---|---|---|---|
+| ideal | 33.4 (28.1) | 1.72 (1.69) | 59.8 / 75.9 (69.4 / 106.3) |
+| stores not shared, drives x 1.07 (x 1.19) measured | 33.0 (26.9) | 1.70 (1.62) | 60.5 / 77.1 (72.6 / 114.2) |
+| **stores shared, drives x 1.10 (x 1.20) measured** | **29.6 (25.3)** | **1.52 (1.52)** | 67.5 / 89.4 (77.3 / 123.9) |
+| stores shared, drives x 1.5 (round 5's guess) | 27.4 (23.5) | 1.41 (1.42) | 72.9 / 98.4 (83.2 / 133.8) |
+
+The replayer's own pipelined run (real reads, slept compute) agrees: steady aggregate tg 32.3 against one session's 19.0
+(1.70x; gaps 61.7 / p95 80.0 ms), shared sets 28.0 (1.47x; 71.2 / 96), first 256 26.6 (1.62x) / 24.5 (1.49x).
+
+**Against the reviewer's 1.3x bar: met** - the drives slow overlapped decode reads by ~1.07-1.10 steady and ~1.2 over the
+first 256, not 1.5-2.0; projected two-session aggregate 1.52x one session with shared stores (29.6 tg steady). Not measured:
+a real second session in the engine (none exists), the copies up on PCIe and the host threads (routing, hand-over) under two
+sessions (the copy factor is round 5's replay), reads ahead given up before they start (all are read here: slightly more
+traffic than the engine), shared stores' own reads-ahead choices (the solo ones replayed), a prompt pass beside the other
+session's decode, other prompt pairs, `-fast` / `-draft`.
+
 ## The same-weights agreement question (2026-12-16)
 
 The review's "same weights, 97-98% against a record made by another path" (docs/reviews/promethevs.md) re-measured on the 1214 UD-IQ2_XXS files, exact card env, B70 + B65,
