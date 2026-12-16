@@ -1127,7 +1127,7 @@ fn expert_segs(vq: &LayerVq, x: u64, dst: usize, direct: bool) -> Vec<Seg> {
 }
 
 /// Where an expert is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Loc {
     V(usize),
     R(usize),
@@ -1201,6 +1201,78 @@ struct Store {
 
 /// the file reads a layer takes at once (in parallel, into the staging slots)
 const STAGE: usize = 16;
+
+/// Every expert of `need` (layer l) in a host slot marked used this tick, before any victim is chosen: a copy down
+/// (NS_DS41_HOST_LRU, host_victim) never takes the slot a copy up of this call is still to read - with a full tier the
+/// least recently used slot could be the wanted expert's own, the copy down landing before the copy up read it (the VRAM
+/// slot given the moved-down expert's bytes, the host slot freed while it held it)
+fn protect_sources(loc: &HashMap<(u64, u64), Loc>, rused: &mut [u64], l: u64, need: &[u64], tick: u64) {
+    for &ex in need {
+        if let Some(Loc::R(r)) = loc.get(&(l, ex)) {
+            rused[*r] = tick;
+        }
+    }
+}
+
+/// A full host tier's slot to give back to the file (NS_DS41_HOST_LRU): the least recently used one not used this tick
+/// (the highest first among equals)
+fn host_victim(rowner: &[Option<(u64, u64)>], rused: &[u64], tick: u64) -> Option<usize> {
+    (0..rowner.len()).filter(|&i| rowner[i].is_some() && rused[i] != tick).min_by_key(|&i| (rused[i], std::cmp::Reverse(i)))
+}
+
+/// The store's places agree: every expert's place names it as its owner and every owner's expert is placed there (a
+/// bijection), no host slot both free and owned, none free twice (NS_DS41_CHECK_PLACES=1 checks after each ensure)
+fn places_ok(loc: &HashMap<(u64, u64), Loc>, vowner: &[Option<(u64, u64)>], rowner: &[Option<(u64, u64)>], rfree: &[usize]) -> std::result::Result<(), String> {
+    for (k, at) in loc {
+        let owner = match *at {
+            Loc::V(s) => vowner.get(s).copied().flatten(),
+            Loc::R(r) => rowner.get(r).copied().flatten(),
+        };
+        if owner != Some(*k) {
+            return Err(format!("expert {k:?} placed at {at:?}, whose owner is {owner:?}"));
+        }
+    }
+    for (s, o) in vowner.iter().enumerate() {
+        if let Some(k) = o {
+            if !matches!(loc.get(k), Some(Loc::V(x)) if *x == s) {
+                return Err(format!("VRAM slot {s} owned by {k:?}, placed at {:?}", loc.get(k)));
+            }
+        }
+    }
+    let mut free = vec![false; rowner.len()];
+    for &r in rfree {
+        if r >= rowner.len() || free[r] {
+            return Err(format!("host slot {r} free twice or out of range"));
+        }
+        free[r] = true;
+    }
+    for (r, o) in rowner.iter().enumerate() {
+        if let Some(k) = o {
+            if free[r] {
+                return Err(format!("host slot {r} free and owned by {k:?}"));
+            }
+            if !matches!(loc.get(k), Some(Loc::R(x)) if *x == r) {
+                return Err(format!("host slot {r} owned by {k:?}, placed at {:?}", loc.get(k)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Staging slots a step held for its reads whose copies up will not be queued (an error stopped the step) given back - the
+/// ones already copied up are free already. Every read into them has ended (waited for or joined), so none writes them
+/// after; without this each failed read kept its slot held for good, and a few failures took the whole staging pool
+fn release_held(held: &mut [bool], ks: impl IntoIterator<Item = usize>) {
+    for k in ks {
+        held[k] = false;
+    }
+}
+
+/// The expert stores' places checked after each ensure (NS_DS41_CHECK_PLACES=1; a test's switch, a pass over the store)
+fn check_places() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_CHECK_PLACES", 0) != 0)
+}
 
 impl Store {
     /// The `k` slots to fill next: empty ones first, then the least recently used (a partial selection: a store has
@@ -1332,8 +1404,49 @@ pub struct Part {
     exact_pass: std::sync::atomic::AtomicBool,
 }
 
-/// A prompt pass's pinned slots for the file's experts: the buffer, a slot's bytes, the copy last reading each
-type PStage = (Mutex<HostBuf>, usize, Mutex<Vec<Option<i64>>>);
+/// A part's teardown (a load that failed past the readers, an unload): the readers stopped and joined first (their reads
+/// write the stores' and the prompt slots' pinned buffers, dropped after this), then the GPU's queues drained (copies up
+/// still reading those buffers) - fields drop only after this
+impl Drop for Part {
+    fn drop(&mut self) {
+        drop(self.reader.take());
+        let _ = self.ops.gpu.sync();
+    }
+}
+
+/// A prompt pass's pinned slots for the file's experts: the buffer, a slot's bytes, the copy last reading each, and the read
+/// last writing each (claim_slot)
+type PStage = (Mutex<HostBuf>, usize, Mutex<Vec<Option<i64>>>, Mutex<Vec<Option<Arc<RDone>>>>);
+
+/// Before pinned slot s is read into again: the read last writing it given up or ended (RDone::quiesce). A read nobody
+/// waited for - the next layer's guess its routing did not pick, a pass that ended early - could otherwise still be queued
+/// (the readers take a layer's own reads before an older one for a later layer) and write over the slot's new expert
+fn claim_slot(rds: &mut [Option<Arc<RDone>>], s: usize) {
+    if let Some(r) = rds[s].take() {
+        r.quiesce();
+    }
+}
+
+/// The slots of `cand` in its order, the ones no read is writing first (a busy one is claimed only when the free run out)
+fn idle_first(rds: &[Option<Arc<RDone>>], cand: impl Iterator<Item = usize>) -> Vec<usize> {
+    let (mut idle, busy): (Vec<usize>, Vec<usize>) = cand.partition(|&s| rds[s].as_ref().is_none_or(|r| r.is_done()));
+    idle.extend(busy);
+    idle
+}
+
+/// Reads into pinned slots, (slot, the expert's parts) a job: each slot claimed (claim_slot) and its read registered
+/// before its parts are queued; their completions in `jobs`' order
+fn submit_slot_reads(rd: &FileReader, rds: &mut [Option<Arc<RDone>>], jobs: Vec<(usize, Vec<Seg>)>, later: bool) -> Result<Vec<Arc<RDone>>> {
+    let mut out = Vec::with_capacity(jobs.len());
+    for (s, segs) in jobs {
+        claim_slot(rds, s);
+        let done = Arc::new(RDone::new(segs.len()));
+        rds[s] = Some(done.clone());
+        rd.send_all(segs, &done, true, later)?;
+        out.push(done);
+    }
+    Ok(out)
+}
 
 /// The margin gate's second GGUF set: its model and every layer's experts' places in it (NS_DS41_GATE_EXPERTS)
 struct GateSet {
@@ -1342,21 +1455,30 @@ struct GateSet {
 }
 
 /// Decode's file reads ahead: a few threads with their own handles on the model's files, reading an expert's bytes into
-/// a pinned staging slot while the GPU works (the next layer's likely experts, from its router's guess)
+/// a pinned staging slot while the GPU works (the next layer's likely experts, from its router's guess). Dropping it
+/// stops the threads and waits for them: the jobs still queued end with an error (nothing waits on them forever), the
+/// reads under way end first (their buffers are the part's, alive until then - Part::drop drops the reader first)
 struct FileReader {
     q: Arc<RQueue>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
+/// A test's hook: called by a reader thread with a job's part just before it reads it
+type RHook = Arc<dyn Fn(Seg) + Send + Sync>;
 /// The readers' jobs: the urgent ones (a layer's own reads, decode's) before those for a later layer (a prompt's reads of the
 /// next layer started early: NS_DS41_PROMPT_PRIO), each in order; `closed` ends the threads
 struct RQueue {
     jobs: Mutex<(std::collections::VecDeque<RJob>, std::collections::VecDeque<RJob>, bool)>,
     cv: std::sync::Condvar,
+    hook: Option<RHook>,
 }
 impl FileReader {
-    /// Queues `job`; `later`: behind every urgent job (a read for a later layer)
+    /// Queues `job`; `later`: behind every urgent job (a read for a later layer). An error (the readers ended) ends the
+    /// job's part as failed, so its done count still reaches zero
     fn send(&self, job: RJob, later: bool) -> Result<()> {
         let mut g = self.q.jobs.lock().unwrap();
         if g.2 {
+            drop(g);
+            job.done.abandon("the expert readers ended");
             return Err(Error("the expert readers ended".into()));
         }
         if later && prompt_prio() { g.1.push_back(job) } else { g.0.push_back(job) }
@@ -1364,11 +1486,37 @@ impl FileReader {
         self.q.cv.notify_one();
         Ok(())
     }
+    /// An expert's parts queued, all for `done`; a part not queued (the readers ended) ends as failed with the rest
+    fn send_all(&self, segs: Vec<Seg>, done: &Arc<RDone>, direct: bool, later: bool) -> Result<()> {
+        let mut it = segs.into_iter();
+        while let Some(seg) = it.next() {
+            if let Err(e) = self.send(RJob { seg, done: done.clone(), direct }, later) {
+                for _ in it {
+                    done.abandon("the expert readers ended");
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
 }
 impl Drop for FileReader {
     fn drop(&mut self) {
-        self.q.jobs.lock().unwrap().2 = true;
+        // no new jobs; the queued ones end failed (their waiters see the error); then the threads, each after its read
+        let queued: Vec<RJob> = {
+            let mut g = self.q.jobs.lock().unwrap();
+            g.2 = true;
+            let mut v: Vec<RJob> = g.0.drain(..).collect();
+            v.extend(g.1.drain(..));
+            v
+        };
         self.q.cv.notify_all();
+        for j in queued {
+            j.done.abandon("the expert readers ended");
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
     }
 }
 /// A prompt pass's reads for later layers (the next layer's, a part's first layer's) queued behind a layer's own
@@ -1385,66 +1533,115 @@ struct RJob {
     direct: bool,
     done: Arc<RDone>,
 }
-/// The reads of one expert (a job each) done: the count left, and the first error
+/// The reads of one expert (a job each): the count left, the first error, the parts being read now, and whether the
+/// expert was given up (an unused read ahead whose slot is read into again: its parts not started are skipped)
 struct RDone {
-    state: Mutex<(usize, Option<String>)>,
+    state: Mutex<RState>,
     cv: std::sync::Condvar,
+}
+struct RState {
+    left: usize,
+    err: Option<String>,
+    active: usize,
+    cancelled: bool,
 }
 impl RDone {
     fn new(reads: usize) -> RDone {
-        RDone { state: Mutex::new((reads, None)), cv: std::sync::Condvar::new() }
+        RDone { state: Mutex::new(RState { left: reads, err: None, active: 0, cancelled: false }), cv: std::sync::Condvar::new() }
     }
+    /// A reader thread about to read a part: false (the part skipped, ended as failed) when the expert was given up
+    fn begin(&self) -> bool {
+        let mut g = self.state.lock().unwrap();
+        if g.cancelled {
+            drop(g);
+            self.abandon("an unused read given up");
+            return false;
+        }
+        g.active += 1;
+        true
+    }
+    /// A part `begin` started has ended
     fn finish(&self, r: std::result::Result<(), String>) {
         let mut g = self.state.lock().unwrap();
-        g.0 -= 1;
-        if let (Err(x), None) = (r, &g.1) {
-            g.1 = Some(x);
+        g.active -= 1;
+        g.left -= 1;
+        if let (Err(x), None) = (r, &g.err) {
+            g.err = Some(x);
         }
-        if g.0 == 0 {
-            self.cv.notify_all();
+        self.cv.notify_all();
+    }
+    /// A part that will not be read (never started) ended as failed
+    fn abandon(&self, why: &str) {
+        let mut g = self.state.lock().unwrap();
+        g.left -= 1;
+        if g.err.is_none() {
+            g.err = Some(why.into());
         }
+        self.cv.notify_all();
     }
     fn is_done(&self) -> bool {
-        self.state.lock().unwrap().0 == 0
+        self.state.lock().unwrap().left == 0
+    }
+    /// No part of it writes its slot any more once this returns: the parts not started are given up (they end failed), the
+    /// ones being read are waited for. For a read nobody will use (its slot about to be read into again)
+    fn quiesce(&self) {
+        let mut g = self.state.lock().unwrap();
+        if g.left == 0 {
+            return;
+        }
+        g.cancelled = true;
+        while g.active > 0 {
+            g = self.cv.wait(g).unwrap();
+        }
     }
     fn wait(&self) -> Result<()> {
         let mut g = self.state.lock().unwrap();
-        while g.0 > 0 {
+        while g.left > 0 {
             g = self.cv.wait(g).unwrap();
         }
-        g.1.clone().map_or(Ok(()), |x| Err(Error(x)))
+        g.err.clone().map_or(Ok(()), |x| Err(Error(x)))
     }
 }
 impl FileReader {
     fn new(paths: &[std::path::PathBuf], threads: usize) -> Result<FileReader> {
+        Self::with_hook(paths, threads, None)
+    }
+    fn with_hook(paths: &[std::path::PathBuf], threads: usize, hook: Option<RHook>) -> Result<FileReader> {
         let files: Vec<Arc<std::fs::File>> = paths.iter().map(|p| std::fs::File::open(p).map(Arc::new).map_err(|e| Error(format!("{}: {e}", p.display()))))
             .collect::<Result<_>>()?;
-        let q = Arc::new(RQueue { jobs: Mutex::new((Default::default(), Default::default(), false)), cv: std::sync::Condvar::new() });
+        let q = Arc::new(RQueue { jobs: Mutex::new((Default::default(), Default::default(), false)), cv: std::sync::Condvar::new(), hook });
         // decode's reads as NS_DS41_ODIRECT says; a prompt's past the page cache (NS_DS41_PROMPT_ODIRECT): buffered, a
         // 2,561-token prompt's ~70 GB of XQ experts went through the page cache beside ~45 GiB of pinned memory, and its
         // reclaim stalled the readers for seconds (the same prompt 16 s or 35 s)
         let direct = direct_files(paths, false);
         let pdirect = if prompt_odirect() { direct_files(paths, true) } else { direct.clone() };
         let rep = replica(paths);
+        let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             let (q, files, direct, pdirect) = (q.clone(), files.clone(), direct.clone(), pdirect.clone());
-            std::thread::spawn(move || loop {
+            handles.push(std::thread::spawn(move || loop {
                 let job = {
                     let mut g = q.jobs.lock().unwrap();
                     loop {
-                        if let Some(j) = g.0.pop_front().or_else(|| g.1.pop_front()) {
-                            break j;
-                        }
                         if g.2 {
                             return;
+                        }
+                        if let Some(j) = g.0.pop_front().or_else(|| g.1.pop_front()) {
+                            break j;
                         }
                         g = q.cv.wait(g).unwrap();
                     }
                 };
+                if !job.done.begin() {
+                    continue;
+                }
+                if let Some(h) = &q.hook {
+                    h(job.seg);
+                }
                 use std::os::unix::fs::FileExt;
                 let (shard, at, len, dst, drive) = job.seg;
-                // SAFETY: the job's staging slot is its own (read_ahead) until its done flag is set and waited for
-                // (stage_slot or ensure), the pinned buffer alive for the engine
+                // SAFETY: the job's staging slot is its own (read_ahead, start_reads_at) until its done flag is set and waited
+                // for or the read given up (quiesce waits for this part), the pinned buffer alive until the reader is dropped
                 let b = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, len) };
                 let d = if job.direct { &pdirect } else { &direct };
                 let r = match d {
@@ -1456,9 +1653,9 @@ impl FileReader {
                     },
                 };
                 job.done.finish(r.map_err(|e| format!("reading an expert: {e}")));
-            });
+            }));
         }
-        Ok(FileReader { q })
+        Ok(FileReader { q, threads: handles })
     }
 }
 
@@ -2028,6 +2225,7 @@ impl Part {
         let mut last: Option<i64> = None;
         let mut reading: HashMap<usize, i64> = HashMap::new();
         c.gu_last = None;
+        protect_sources(&c.loc, &mut c.rused, l, need, tick);
         for &ex in need {
             match c.loc.get(&(l, ex)).copied() {
                 Some(Loc::V(s)) => {
@@ -2040,7 +2238,7 @@ impl Part {
                         c.gu_last = Some(c.gu_last.map_or(tk, |a| a.max(tk)));
                     }
                 }
-                Some(Loc::R(r)) if !promote => c.rused[r] = tick,
+                Some(Loc::R(_)) if !promote => {}
                 _ => missing.push(ex),
             }
         }
@@ -2051,23 +2249,37 @@ impl Part {
             let order = c.victims(tick, missing.len());
             // the file's experts read ahead (the layer before's guess): waited for, their slots taken as staged
             let mut pre: HashMap<u64, usize> = HashMap::new();
+            let mut failed: Option<Error> = None;
             for x in &missing {
                 if c.loc.contains_key(&(l, *x)) {
                     continue;
                 }
                 if let Some((k, done)) = c.ahead.remove(&(l, *x)) {
                     let ta = Instant::now();
-                    done.wait()?;
+                    let r = done.wait();
                     ENS_AHEAD_NS.fetch_add(ta.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     AHEAD_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     c.stage_rd[k] = None;
                     c.stage_held[k] = true;
                     pre.insert(*x, k);
+                    if let Err(e) = r {
+                        failed.get_or_insert(e);
+                    }
                 }
             }
             let rest: Vec<u64> = missing.iter().copied().filter(|x| !pre.contains_key(x)).collect();
             let ts = Instant::now();
-            let mut staged = self.stage_reads(m, vq, c, l, &rest, false)?;
+            let staged = match failed {
+                Some(e) => Err(e),
+                None => self.stage_reads(m, vq, c, l, &rest, false),
+            };
+            let mut staged = match staged {
+                Ok(v) => v,
+                Err(e) => {
+                    release_held(&mut c.stage_held, pre.values().copied());
+                    return Err(e);
+                }
+            };
             ENS_STAGE_NS.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             staged.extend(pre);
             let tw = Instant::now();
@@ -2076,9 +2288,17 @@ impl Part {
             missing.sort_by_key(|x| !staged.contains_key(x));
             for (ex, &s) in missing.iter().zip(&order) {
                 c.misses += 1;
-                if let Some(tk) = self.swap_in(m, vq, c, l, *ex, s, &mut reading, &staged)? {
-                    last = Some(last.map_or(tk, |a| a.max(tk)));
-                    pending.push(*ex);
+                match self.swap_in(m, vq, c, l, *ex, s, &mut reading, &staged) {
+                    Ok(Some(tk)) => {
+                        last = Some(last.map_or(tk, |a| a.max(tk)));
+                        pending.push(*ex);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        // the staged experts not copied up: their slots given back (the ones copied are free already)
+                        release_held(&mut c.stage_held, staged.values().copied());
+                        return Err(e);
+                    }
                 }
                 c.vused[s] = tick;
             }
@@ -2101,6 +2321,9 @@ impl Part {
             }
         }).collect::<Result<Vec<_>>>()?;
         let arriving = need.iter().map(|ex| pending.contains(ex)).collect();
+        if check_places() {
+            places_ok(&c.loc, &c.vowner, &c.rowner, &c.rfree).map_err(|x| Error(format!("the expert store after layer {l}: {x}")))?;
+        }
         if !promote {
             if let Some(t) = c.down_any.take() {
                 self.ops.await_ticket(t)?;
@@ -2162,11 +2385,12 @@ impl Part {
     /// there are slots; the rest are left to stage_up. `from`: the half's slots already taken for this layer (the reads
     /// the layer before started for it: their experts would be read over - the same prompt's logits went to NaN)
     fn start_file_reads(&self, l: u64, files: &[u64], taken: &[usize], later: bool) -> Result<HashMap<u64, (usize, Arc<RDone>)>> {
-        let Some((_, _, tks)) = &self.pstage else { return Ok(HashMap::new()) };
+        let Some((_, _, tks, rds)) = &self.pstage else { return Ok(HashMap::new()) };
         // the slots are two halves, a layer's parity picking its own (the next layer's reads start while this one's are used)
         let total = tks.lock().unwrap().len();
         let (half, base_slot) = (total / 2, (l as usize % 2) * (total / 2));
-        let jobs: Vec<(u64, usize)> = (base_slot..base_slot + half).filter(|s| !taken.contains(s)).zip(files).map(|(s, ex)| (*ex, s)).collect();
+        let order = idle_first(&rds.lock().unwrap(), (base_slot..base_slot + half).filter(|s| !taken.contains(s)));
+        let jobs: Vec<(u64, usize)> = order.into_iter().zip(files).map(|(s, ex)| (*ex, s)).collect();
         self.start_reads_at(l, &jobs, later)
     }
 
@@ -2190,7 +2414,7 @@ impl Part {
     /// Experts of layer l read from the file into the pinned prompt slots named, (expert, slot) a job, each slot's last copy
     /// up done first (`later`: queued behind the reads for the layer running now)
     fn start_reads_at(&self, l: u64, jobs: &[(u64, usize)], later: bool) -> Result<HashMap<u64, (usize, Arc<RDone>)>> {
-        let (Some((buf, sb, tks)), Some(rd)) = (&self.pstage, &self.reader) else { return Ok(HashMap::new()) };
+        let (Some((buf, sb, tks, rds)), Some(rd)) = (&self.pstage, &self.reader) else { return Ok(HashMap::new()) };
         let vq = &self.vq[&l];
         {
             // a slot is read into again only after the copy up that last read it
@@ -2202,16 +2426,9 @@ impl Part {
             }
         }
         let base = buf.lock().unwrap().as_mut_slice().as_mut_ptr() as usize;
-        let mut out = HashMap::with_capacity(jobs.len());
-        for &(ex, s) in jobs {
-            let segs = expert_segs(vq, ex, base + s * sb, false);
-            let done = Arc::new(RDone::new(segs.len()));
-            for seg in segs {
-                rd.send(RJob { seg, done: done.clone(), direct: true }, later)?;
-            }
-            out.insert(ex, (s, done));
-        }
-        Ok(out)
+        let segs: Vec<(usize, Vec<Seg>)> = jobs.iter().map(|&(ex, s)| (s, expert_segs(vq, ex, base + s * sb, false))).collect();
+        let dones = submit_slot_reads(rd, &mut rds.lock().unwrap(), segs, later)?;
+        Ok(jobs.iter().zip(dones).map(|(&(ex, s), done)| (ex, (s, done))).collect())
     }
 
     /// Experts `ks` of layer l into the staging ring's slots `slots` (their sources `src`: host slots copied up, the
@@ -2227,7 +2444,7 @@ impl Part {
         // the file's experts read ahead (start_file_reads): waited for, copied up from their pinned slots
         let mut rest = Vec::new();
         for (&k, &s) in ks.iter().zip(slots) {
-            if let (Src::F, Some((i, done)), Some((buf, sb, tks))) = (&src[k], read.get(&k), &self.pstage) {
+            if let (Src::F, Some((i, done)), Some((buf, sb, tks, _))) = (&src[k], read.get(&k), &self.pstage) {
                 let tw = Instant::now();
                 done.wait()?;
                 FILE_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2386,9 +2603,7 @@ impl Part {
         if !host_lru() {
             return Ok(None);
         }
-        let tick = c.tick;
-        let Some(f) = (0..c.rowner.len()).filter(|&i| c.rowner[i].is_some() && c.rused[i] != tick)
-            .min_by_key(|&i| (c.rused[i], std::cmp::Reverse(i))) else { return Ok(None) };
+        let Some(f) = host_victim(&c.rowner, &c.rused, c.tick) else { return Ok(None) };
         let v = c.rowner[f].take().unwrap();
         c.loc.remove(&v);
         if c.rmark.is_none() {
@@ -2516,10 +2731,8 @@ impl Part {
             let dst = c.stage.as_mut_slice().as_mut_ptr() as usize + k * sb;
             let segs = expert_segs(vq, x, dst, dio_decode());
             let done = Arc::new(RDone::new(segs.len()));
-            for seg in segs {
-                rd.send(RJob { seg, done: done.clone(), direct: false }, false)?;
-            }
             c.stage_rd[k] = Some(done.clone());
+            rd.send_all(segs, &done, false, false)?;
             c.ahead.insert((l, x), (k, done));
             n += 1;
         }
@@ -2576,7 +2789,21 @@ impl Part {
         let staged: Vec<u64> = rest.iter().copied().take(free).collect();
         let late: Vec<u64> = rest.iter().copied().skip(free).collect();
         let ts = Instant::now();
-        let ks = if staged.is_empty() { Vec::new() } else { self.stage_slots(c, staged.len())? };
+        // the slots this step holds: given back on an error once every read into them has ended (release_held)
+        let mut held: Vec<usize> = ahead.iter().map(|a| a.1).collect();
+        let ks = if staged.is_empty() { Vec::new() } else {
+            match self.stage_slots(c, staged.len()) {
+                Ok(ks) => ks,
+                Err(e) => {
+                    for (_, _, done) in &ahead {
+                        let _ = done.wait();
+                    }
+                    release_held(&mut c.stage_held, held);
+                    return Err(e);
+                }
+            }
+        };
+        held.extend(&ks);
         for &k in &ks {
             c.stage_held[k] = true;
         }
@@ -2638,6 +2865,8 @@ impl Part {
             L_STAGE_NS[li].fetch_add(ts.elapsed().as_nanos() as u64, rel);
         }
         if let Some(x) = failed {
+            // (the scope joined the staged reads, and the reads ahead were each waited for)
+            release_held(&mut c.stage_held, held);
             return Err(Error(format!("reading experts: {x}")));
         }
         FILE_NS.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2710,6 +2939,7 @@ impl Part {
             return Ok(0);
         }
         let order = c.victims(tick, cand.len());
+        protect_sources(&c.loc, &mut c.rused, l, &cand, tick);
         let mut reading: HashMap<usize, i64> = HashMap::new();
         let none = HashMap::new();
         for (ex, &s) in cand.iter().zip(&order) {
@@ -2720,6 +2950,9 @@ impl Part {
             c.vused[s] = tick;
         }
         self.keep_spare(c, tick, &reading)?;
+        if check_places() {
+            places_ok(&c.loc, &c.vowner, &c.rowner, &c.rfree).map_err(|x| Error(format!("the expert store after a prefetch of layer {l}: {x}")))?;
+        }
         Ok(cand.len())
     }
 }
@@ -3418,7 +3651,7 @@ impl Part {
         let vq_pick = vq_pick(&ops, g, &vq, &cbs, (&cbf, &cbh), &stores, &store_of, &draft, mtp, log)?;
         let ring = if ring_bytes > 0 { Some((DevBuf::new(gpu, ring_bytes)?, ring_slot)) } else { None };
         let nfs = prompt_file_slots();
-        let pstage = if ring_bytes > 0 && nfs > 0 { Some((Mutex::new(HostBuf::new(gpu, nfs * ring_slot)?), ring_slot, Mutex::new(vec![None; nfs]))) } else { None };
+        let pstage = if ring_bytes > 0 && nfs > 0 { Some((Mutex::new(HostBuf::new(gpu, nfs * ring_slot)?), ring_slot, Mutex::new(vec![None; nfs]), Mutex::new(vec![None; nfs]))) } else { None };
         Ok(Part { ops, arena, big, small, layers, mats, vecs, groups, scratch, q8, biases: Mutex::new(HashMap::new()), oa_tab: Mutex::new(HashMap::new()), pre_reads: Mutex::new(None), wrap: Mutex::new(None), pre2: Mutex::new(None), gu_ticket: Mutex::new(None), vq, cbs, cbf, cbh, vq_pick, stores, store_of, draft,
                   hold: std::sync::atomic::AtomicBool::new(false), kv_reserve, x_due: std::sync::atomic::AtomicBool::new(lent && lend_extra()), x_first: std::sync::atomic::AtomicBool::new(true), relend: std::sync::atomic::AtomicBool::new(false), expert_slots: nv_all, host_slots: nr_all, weight_bytes: bytes,
                   up: Mutex::new((HostBuf::new(gpu, UP_BYTES)?, 0)), back: Mutex::new(HostBuf::new(gpu, BACK_BYTES)?), sel, cand, zeros, ring, ring_free: Mutex::new(None), pstage, devtab, xtags, xv: HashMap::new(), xbuf: None, exact_pass: std::sync::atomic::AtomicBool::new(false),
@@ -5994,9 +6227,10 @@ impl<'g> Ds41<'g> {
                 let mut by_ex: HashMap<u64, (usize, Arc<RDone>)> = match p.pre_reads.lock().unwrap().take() {
                     Some((pl, m)) if pl == l => m,
                     Some((_, m)) => {
-                        // another layer's reads (a pass that ended early): done before their slots are read into again
+                        // another layer's reads (a pass that ended early): given up before their slots are read into again
+                        // (claim_slot would too)
                         for (_, d) in m.values() {
-                            let _ = d.wait();
+                            d.quiesce();
                         }
                         HashMap::new()
                     }
@@ -6042,7 +6276,7 @@ impl<'g> Ds41<'g> {
                             Some((l2, m)) if l2 == nl => m,
                             Some((_, m)) => {
                                 for (_, d) in m.values() {
-                                    let _ = d.wait();
+                                    d.quiesce();
                                 }
                                 HashMap::new()
                             }
@@ -6705,5 +6939,298 @@ mod gate_tests {
         assert!("x1".chars().any(digit_or_operator));
         assert!(" +".chars().any(digit_or_operator));
         assert!(!" word".chars().any(digit_or_operator));
+    }
+}
+
+/// The expert readers' slot lifetimes (review of 40224db9): latches, no timing
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex};
+
+    /// A gate a reader thread waits at until opened
+    #[derive(Default)]
+    struct Latch {
+        open: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl Latch {
+        fn wait(&self) {
+            let mut g = self.open.lock().unwrap();
+            while !*g {
+                g = self.cv.wait(g).unwrap();
+            }
+        }
+        fn release(&self) {
+            *self.open.lock().unwrap() = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// A file of 4 regions of 4 KiB, region r filled with byte r + 1
+    fn regions(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("ds41-{name}-{}.bin", std::process::id()));
+        let mut v = Vec::new();
+        for r in 0..4u8 {
+            v.extend(std::iter::repeat_n(r + 1, 4096));
+        }
+        std::fs::write(&p, v).unwrap();
+        p
+    }
+    /// A read of region `region` into `dst` (the test reads dst only after the read has ended)
+    fn seg(region: u64, dst: &mut [u8]) -> Seg {
+        (0, region * 4096, 4096, dst.as_mut_ptr() as usize, 1)
+    }
+
+    /// Finding 1: an unused read for a later layer (queued behind urgent reads) must not land after a newer read into the
+    /// same slot. One reader thread held at a blocker; slot 0 gets A (later, unused), then B (urgent) through
+    /// submit_slot_reads: B's bytes must be the slot's when both have ended
+    #[test]
+    fn an_unused_later_read_never_lands_over_a_newer_one() {
+        let path = regions("unused");
+        let gate = Arc::new(Latch::default());
+        let mut scratch = vec![0u8; 4096];
+        let mut slot = vec![0u8; 4096];
+        let (sp, gt) = (scratch.as_mut_ptr() as usize, gate.clone());
+        let hook: RHook = Arc::new(move |s: Seg| if s.3 == sp { gt.wait() });
+        let rd = FileReader::with_hook(std::slice::from_ref(&path), 1, Some(hook)).unwrap();
+        // the blocker: the one thread holds it until the gate opens
+        let x = Arc::new(RDone::new(1));
+        rd.send_all(vec![seg(0, &mut scratch)], &x, false, false).unwrap();
+        let mut rds: Vec<Option<Arc<RDone>>> = vec![None, None];
+        // A: the next layer's guess into slot 0, queued behind the urgent reads, never used
+        let a = submit_slot_reads(&rd, &mut rds, vec![(0, vec![seg(1, &mut slot)])], true).unwrap().remove(0);
+        // B: a layer's own read into the same slot (urgent: ahead of A in the queue)
+        let b = submit_slot_reads(&rd, &mut rds, vec![(0, vec![seg(2, &mut slot)])], false).unwrap().remove(0);
+        gate.release();
+        b.wait().unwrap();
+        let _ = a.wait();
+        x.wait().unwrap();
+        assert!(slot.iter().all(|&v| v == 3), "slot 0 holds region {} - the unused read landed after the newer one", slot[0] as i32 - 1);
+        assert!(a.wait().is_err(), "the unused read was given up, not read");
+        drop(rd);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Finding 1, a read under way: idle_first prefers another slot, and claiming the busy one returns only after the read
+    /// in it has ended (its bytes then never change)
+    #[test]
+    fn a_busy_slot_is_avoided_and_claimed_only_after_its_read() {
+        let path = regions("busy");
+        let gate = Arc::new(Latch::default());
+        let mut slot = vec![0u8; 4096];
+        let (sp, gt) = (slot.as_mut_ptr() as usize, gate.clone());
+        let started = Arc::new(Latch::default());
+        let st = started.clone();
+        let hook: RHook = Arc::new(move |s: Seg| if s.3 == sp { st.release(); gt.wait() });
+        let rd = FileReader::with_hook(std::slice::from_ref(&path), 2, Some(hook)).unwrap();
+        let mut rds: Vec<Option<Arc<RDone>>> = vec![None, None];
+        let a = submit_slot_reads(&rd, &mut rds, vec![(0, vec![seg(1, &mut slot)])], true).unwrap().remove(0);
+        started.wait();
+        // A is being read: slot 1 first
+        assert_eq!(idle_first(&rds, 0..2), vec![1, 0]);
+        // claiming slot 0 waits for A's part under way: on another thread, the gate opened meanwhile
+        let a2 = a.clone();
+        let mut rds2 = rds.clone();
+        let t = std::thread::spawn(move || {
+            claim_slot(&mut rds2, 0);
+            a2.is_done()
+        });
+        gate.release();
+        assert!(t.join().unwrap(), "claim_slot returned while the read in the slot was still writing it");
+        assert!(slot.iter().all(|&v| v == 2));
+        a.wait().unwrap();
+        drop(rd);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Finding 2: dropping the readers with one read under way and one queued waits for the first (its bytes complete when
+    /// drop returns), ends the queued one with an error (no waiter stranded) and leaves no thread behind
+    #[test]
+    fn dropping_the_readers_joins_them_and_fails_the_queued() {
+        let path = regions("drop");
+        let gate = Arc::new(Latch::default());
+        let started = Arc::new(Latch::default());
+        let mut a_buf = vec![0u8; 4096];
+        let mut b_buf = vec![0u8; 4096];
+        let (ap, gt, st) = (a_buf.as_mut_ptr() as usize, gate.clone(), started.clone());
+        let hook: RHook = Arc::new(move |s: Seg| if s.3 == ap { st.release(); gt.wait() });
+        let rd = FileReader::with_hook(std::slice::from_ref(&path), 1, Some(hook)).unwrap();
+        let q = rd.q.clone();
+        let a = Arc::new(RDone::new(1));
+        rd.send_all(vec![seg(1, &mut a_buf)], &a, false, false).unwrap();
+        let b = Arc::new(RDone::new(1));
+        rd.send_all(vec![seg(2, &mut b_buf)], &b, false, false).unwrap();
+        started.wait();
+        // the drop on another thread (it waits for A, held at the gate); B's waiter released by the drop, before A ends
+        let t = std::thread::spawn(move || drop(rd));
+        assert!(b.wait().is_err(), "the queued read was not ended by the drop");
+        assert!(!a.is_done());
+        gate.release();
+        t.join().unwrap();
+        // the drop returned: A's read is complete, every thread gone (only this test holds the queue)
+        assert!(a.is_done());
+        a.wait().unwrap();
+        assert!(a_buf.iter().all(|&v| v == 2));
+        assert!(b_buf.iter().all(|&v| v == 0), "the queued read wrote after the drop");
+        assert_eq!(Arc::strong_count(&q), 1, "a reader thread outlived the drop");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A send after the readers ended fails and still ends every part of its expert (a waiter is not stranded)
+    #[test]
+    fn a_failed_submission_resolves_every_part() {
+        let path = regions("closed");
+        let rd = FileReader::new(std::slice::from_ref(&path), 1).unwrap();
+        rd.q.jobs.lock().unwrap().2 = true;
+        let mut buf = vec![0u8; 3 * 4096];
+        let d = Arc::new(RDone::new(3));
+        let segs = (0..3).map(|i| (0, i * 4096, 4096, buf.as_mut_ptr() as usize + i as usize * 4096, 1)).collect();
+        assert!(rd.send_all(segs, &d, false, false).is_err());
+        assert!(d.is_done());
+        assert!(d.wait().is_err());
+        drop(rd);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// The expert store's swap under a full host tier (review of 40224db9, finding 3): swap_in's bookkeeping in order, with
+/// the victim chosen by host_victim after ensure's protect_sources
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    struct Places {
+        loc: HashMap<(u64, u64), Loc>,
+        vowner: Vec<Option<(u64, u64)>>,
+        rowner: Vec<Option<(u64, u64)>>,
+        rused: Vec<u64>,
+        rfree: Vec<usize>,
+        /// what each host slot's bytes are (the copies' effect), and each VRAM slot's
+        rbytes: Vec<Option<(u64, u64)>>,
+        vbytes: Vec<Option<(u64, u64)>>,
+    }
+    impl Places {
+        /// swap_in(key, VRAM slot s), its map updates and copies in its order: the slot's expert down to host_slot's
+        /// pick (a free one, else host_victim's), then the wanted one up from where it was
+        fn swap_in(&mut self, key: (u64, u64), s: usize, tick: u64) {
+            let from = self.loc.get(&key).copied();
+            if let Some(v) = self.vowner[s].take() {
+                self.loc.remove(&v);
+                let f = self.rfree.pop().or_else(|| {
+                    let f = host_victim(&self.rowner, &self.rused, tick)?;
+                    let w = self.rowner[f].take().unwrap();
+                    self.loc.remove(&w);
+                    Some(f)
+                });
+                if let Some(f) = f {
+                    // the copy down
+                    self.rbytes[f] = self.vbytes[s];
+                    self.loc.insert(v, Loc::R(f));
+                    self.rowner[f] = Some(v);
+                    self.rused[f] = tick;
+                }
+            }
+            match from {
+                Some(Loc::R(r)) => {
+                    // the copy up (queued after the copy down: it reads what the slot holds then)
+                    self.vbytes[s] = self.rbytes[r];
+                    self.rfree.push(r);
+                    self.rowner[r] = None;
+                }
+                _ => self.vbytes[s] = Some(key),
+            }
+            self.vowner[s] = Some(key);
+            self.loc.insert(key, Loc::V(s));
+        }
+    }
+
+    /// One VRAM slot (expert V), a full host tier of two (the wanted expert E the least recently used, W after it), no
+    /// spare slots: promoting E must leave E's bytes in VRAM and the places a bijection
+    #[test]
+    fn a_promotion_never_moves_its_victim_into_its_own_source() {
+        let (e, w, v) = ((3, 10), (3, 11), (3, 12));
+        let mut p = Places {
+            loc: HashMap::from([(e, Loc::R(0)), (w, Loc::R(1)), (v, Loc::V(0))]),
+            vowner: vec![Some(v)],
+            rowner: vec![Some(e), Some(w)],
+            rused: vec![1, 5],
+            rfree: vec![],
+            rbytes: vec![Some(e), Some(w)],
+            vbytes: vec![Some(v)],
+        };
+        places_ok(&p.loc, &p.vowner, &p.rowner, &p.rfree).unwrap();
+        let tick = 6;
+        // ensure_in's first step for a decode layer wanting E
+        protect_sources(&p.loc, &mut p.rused, 3, &[e.1], tick);
+        p.swap_in(e, 0, tick);
+        assert_eq!(p.vbytes[0], Some(e), "the VRAM slot got another expert's bytes");
+        places_ok(&p.loc, &p.vowner, &p.rowner, &p.rfree).unwrap();
+        // V moved down into W's slot, W given back to the file, E's old slot free
+        assert!(matches!(p.loc.get(&v), Some(Loc::R(1))));
+        assert!(!p.loc.contains_key(&w));
+        assert_eq!(p.rfree, vec![0]);
+    }
+
+    /// Two promotions in one call (swap_pipelined's host tier first): the second's source is protected from the first's
+    /// copy down too
+    #[test]
+    fn a_later_promotion_s_source_is_protected_too() {
+        let (e1, e2, v1, v2) = ((4, 1), (4, 2), (4, 3), (4, 4));
+        let mut p = Places {
+            loc: HashMap::from([(e1, Loc::R(1)), (e2, Loc::R(0)), (v1, Loc::V(0)), (v2, Loc::V(1))]),
+            vowner: vec![Some(v1), Some(v2)],
+            rowner: vec![Some(e2), Some(e1)],
+            rused: vec![0, 0],
+            rfree: vec![],
+            rbytes: vec![Some(e2), Some(e1)],
+            vbytes: vec![Some(v1), Some(v2)],
+        };
+        let tick = 2;
+        protect_sources(&p.loc, &mut p.rused, 4, &[e1.1, e2.1], tick);
+        p.swap_in(e1, 0, tick);
+        p.swap_in(e2, 1, tick);
+        assert_eq!(p.vbytes, vec![Some(e1), Some(e2)]);
+        places_ok(&p.loc, &p.vowner, &p.rowner, &p.rfree).unwrap();
+    }
+
+    #[test]
+    fn places_ok_finds_a_broken_bijection() {
+        let k = (1, 1);
+        assert!(places_ok(&HashMap::from([(k, Loc::R(0))]), &[], &[None], &[]).is_err());
+        assert!(places_ok(&HashMap::from([(k, Loc::R(0))]), &[], &[Some(k)], &[0]).is_err());
+        assert!(places_ok(&HashMap::new(), &[Some(k)], &[None], &[]).is_err());
+        assert!(places_ok(&HashMap::new(), &[], &[None, None], &[1, 1]).is_err());
+        assert!(places_ok(&HashMap::from([(k, Loc::V(0))]), &[Some(k)], &[None], &[0]).is_ok());
+    }
+}
+
+/// A failed step's staging slots (review of 40224db9, finding 4)
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    /// A step holds three slots (two staged reads, one read ahead taken); its first expert is copied up (swap_in frees its
+    /// slot), the second read fails: release_held gives back the rest, and a retry finds the whole pool
+    #[test]
+    fn a_failed_read_gives_its_slots_back() {
+        let mut held = vec![false; STAGE];
+        let step: Vec<usize> = vec![3, 4, 9];
+        for &k in &step {
+            held[k] = true;
+        }
+        // the first expert's copy up queued
+        held[3] = false;
+        // the second's read failed: the step ends
+        release_held(&mut held, step.iter().copied());
+        assert_eq!(held.iter().filter(|h| !**h).count(), STAGE);
+        // the same failure ten times over: nothing accumulates
+        for _ in 0..10 {
+            for &k in &step {
+                held[k] = true;
+            }
+            release_held(&mut held, step.iter().copied());
+        }
+        assert!(held.iter().all(|h| !h));
     }
 }
