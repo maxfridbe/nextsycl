@@ -11,6 +11,56 @@ fn gib(b: u64) -> f64 {
     b as f64 / (1u64 << 30) as f64
 }
 
+/// NS_DS41_ATTN_CHECK: 8 rows (the split form: its partials sized from the heads and splits) against the same rows in a
+/// 9-row call (the form without splits), at 64 heads and at 72 (the split form's fixed 64-head buffer overflowed there)
+fn attn_check(g: &std::sync::Arc<nextsycl_core::Gpu>, o: &crate::ops::Ops) -> Result<(), String> {
+    use nextsycl_core::DevBuf;
+    let e = |x: nextsycl_core::Error| x.0;
+    const D: usize = 512;
+    let (w, pos0) = (4096usize, 5000usize);
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // fp16 cells of magnitude 1/8..1 (sign, exponent 12..15, mantissa random)
+    let raw: Vec<u8> = (0..w * D).flat_map(|_| {
+        let r = rnd();
+        ((((r >> 63) as u16) << 15) | ((12 + (r >> 8) % 4) as u16) << 10 | (r & 0x3ff) as u16).to_le_bytes()
+    }).collect();
+    let rawb = DevBuf::new(g, raw.len()).map_err(e)?;
+    rawb.write(0, &raw).map_err(e)?;
+    let mut bad = 0;
+    for h in [64usize, 72] {
+        let q: Vec<f32> = (0..9 * h * D).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+        let sinks: Vec<f32> = (0..h).map(|_| (rnd() % 1001) as f32 / 1000.0).collect();
+        let f32s = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let (qb, sb) = (DevBuf::new(g, q.len() * 4).map_err(e)?, DevBuf::new(g, h * 4).map_err(e)?);
+        sb.write(0, &f32s(&sinks)).map_err(e)?;
+        let mut outs = Vec::new();
+        for t in [8usize, 9] {
+            qb.write(0, &f32s(&q)).map_err(e)?;
+            let out = DevBuf::new(g, t * h * D * 4).map_err(e)?;
+            o.attend(&qb, &rawb, w, None, None, &sb, &out, t, h, pos0, w, 1.0 / (D as f32).sqrt()).map_err(e)?;
+            g.sync().map_err(e)?;
+            outs.push(out.to_f32().map_err(e)?);
+        }
+        let n = 8 * h * D;
+        let diff = outs[0][..n].iter().zip(&outs[1][..n]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let finite = outs[0][..n].iter().all(|x| x.is_finite());
+        let ok = finite && diff < 2e-2;
+        bad += usize::from(!ok);
+        println!("attention, 8 rows x {h} heads x {w} cells (split) against 9 rows (not split): max |diff| {diff:.2e}, finite {finite}: {}",
+                 if ok { "ok" } else { "WRONG" });
+    }
+    if bad > 0 {
+        return Err(format!("NS_DS41_ATTN_CHECK: {bad} case(s) wrong"));
+    }
+    Ok(())
+}
+
 /// `nextsycl info`: the geometry, every tensor checked by role, bytes by group
 pub fn info(f: &Gguf) -> Result<String, String> {
     let mut out = String::new();
@@ -1006,6 +1056,11 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
     let g = nextsycl_core::Gpu::open(gpu).map_err(e)?;
     let o = Ops::new(g.clone()).map_err(e)?;
     println!("gpu: {}", g.name);
+    // NS_DS41_ATTN_CHECK=1: the split attention (decode's, at most 8 rows) at 64 and 72 heads, 4,096 cells (64 splits)
+    // against the same rows of a 9-row call (not split)
+    if std::env::var("NS_DS41_ATTN_CHECK").is_ok() {
+        return attn_check(&g, &o);
+    }
     if m.g.xq {
         return kernels_xq(&m, &g, &o);
     }

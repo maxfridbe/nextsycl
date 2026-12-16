@@ -454,17 +454,46 @@ void attend_merge_post(sycl::queue& queue, const float* part, const float* sinks
     });
 }
 
-// the partials' memory, a GPU's: kept for the process (the most a decode pass asks: 8 rows x 64 splits x 64 heads)
+// the partials' memory, a GPU's: kept for the process, at least `floats` (8 rows x 64 splits x 64 heads to start with), grown
+// when a call needs more (the queue drained first: a launch before may still read it). Keyed by the GPU and its context: a
+// GPU opened later at a closed one's address gets memory of its own context (the old context, held here, frees the old)
 float* part_buf(ns_gpu* g, size_t floats) {
+    struct Buf {
+        ns_gpu* g;
+        sycl::context ctx;
+        float* p;
+        size_t cap;
+    };
     static std::mutex mu;
-    static std::vector<std::pair<ns_gpu*, std::pair<float*, size_t>>> bufs;
+    static std::vector<Buf> bufs;
     std::lock_guard<std::mutex> lk(mu);
-    for (auto& b : bufs)
-        if (b.first == g) return b.second.second >= floats ? b.second.first : nullptr;
     const size_t cap = std::max<size_t>(floats, (size_t) 8 * 64 * 64 * PS + (size_t) 8 * 64 * 512 / 2);
+    for (auto& b : bufs) {
+        if (b.g != g) continue;
+        if (b.ctx == g->ctx && b.cap >= floats) return b.p;
+        if (b.ctx == g->ctx) g->q.wait();
+        sycl::free(b.p, b.ctx);
+        b.ctx = g->ctx;
+        b.p = sycl::malloc_device<float>(cap, g->q);
+        b.cap = b.p ? cap : 0;
+        return b.p;
+    }
     float* p = sycl::malloc_device<float>(cap, g->q);
-    bufs.push_back({g, {p, cap}});
+    if (p) bufs.push_back({g, g->ctx, p, cap});
     return p;
+}
+
+// The split form's memory for T rows of H heads: the partials [rows][H][ns][PS] of its largest launch (`ns_of(r0, rows)`:
+// a launch's splits; one launch of T rows when `same`, else a row a launch), then the fp16 queries (T x H x 512, from `qoff`
+// floats): sized from H and the splits, not a fixed 64 heads / 64 splits (72 heads at 8 rows wrote past it)
+template <typename NS>
+size_t split_floats(int64_t T, int64_t H, bool same, NS ns_of, size_t& qoff) {
+    size_t most = 0;
+    if (same) most = (size_t) T * H * ns_of(0, T) * PS;
+    else
+        for (int64_t r = 0; r < T; ++r) most = std::max(most, (size_t) H * ns_of(r, 1) * PS);
+    qoff = (most + 63) / 64 * 64;
+    return qoff + (size_t) T * H * 512 / 2;
 }
 }  // namespace
 
@@ -499,13 +528,18 @@ int ns_ds41_attend_xmx(ns_gpu* g, const float* q, const uint16_t* raw, int64_t R
         };
         bool same = true;
         for (int64_t r = 1; r < T; ++r) same = same && kb_of(cells(pos0 + r)) == kb_of(cells(pos0));
+        auto ns_of = [&](int64_t r0, int64_t rows) {
+            const int64_t n = cells(pos0 + r0 + rows - 1);
+            return (n + kb_of(n) - 1) / kb_of(n);
+        };
         // one buffer: the partials, then the fp16 queries
-        float* part = part_buf(g, (size_t) 8 * 64 * 64 * PS + (size_t) 8 * 64 * 512 / 2);
-        if (!part) return ns_fail("ns_ds41_attend_xmx: the partials' buffer is too small");
-        half* qh = reinterpret_cast<half*>(part + (size_t) 8 * 64 * 64 * PS);
+        size_t qoff = 0;
+        float* part = part_buf(g, split_floats(T, H, same, ns_of, qoff));
+        if (!part) return ns_fail("ns_ds41_attend_xmx: no memory for the partials");
+        half* qh = reinterpret_cast<half*>(part + qoff);
         auto launch = [&](int64_t r0, int64_t rows) {
             const int64_t kb = kb_of(cells(pos0 + r0 + rows - 1));
-            const int64_t ns = (cells(pos0 + r0 + rows - 1) + kb - 1) / kb;
+            const int64_t ns = ns_of(r0, rows);
             const float* qr = q + r0 * H * 512;
             float* outr = out + r0 * H * 512;
             const int32_t* selr = sel ? sel + r0 * K : nullptr;
@@ -552,13 +586,18 @@ int ns_ds41_attend_dec(ns_gpu* g, float* q, const uint16_t* raw, int64_t R, cons
     };
     bool same = true;
     for (int64_t r = 1; r < T; ++r) same = same && kb_of(cells(pos0 + r)) == kb_of(cells(pos0));
-    float* part = part_buf(g, (size_t) 8 * 64 * 64 * PS + (size_t) 8 * 64 * 512 / 2);
-    if (!part) return ns_fail("ns_ds41_attend_dec: the partials' buffer is too small");
-    half* qh = reinterpret_cast<half*>(part + (size_t) 8 * 64 * 64 * PS);
+    auto ns_of = [&](int64_t r0, int64_t rows) {
+        const int64_t n = cells(pos0 + r0 + rows - 1);
+        return (n + kb_of(n) - 1) / kb_of(n);
+    };
+    size_t qoff = 0;
+    float* part = part_buf(g, split_floats(T, H, same, ns_of, qoff));
+    if (!part) return ns_fail("ns_ds41_attend_dec: no memory for the partials");
+    half* qh = reinterpret_cast<half*>(part + qoff);
     const DecRope rp{rd, freq_base, freq_scale, ext_factor, mscale, corr0, corr1};
     auto launch = [&](int64_t r0, int64_t rows) {
         const int64_t kb = kb_of(cells(pos0 + r0 + rows - 1));
-        const int64_t ns = (cells(pos0 + r0 + rows - 1) + kb - 1) / kb;
+        const int64_t ns = ns_of(r0, rows);
         float* qr = q + r0 * H * 512;
         float* outr = out + r0 * H * 512;
         const int32_t* selr = sel ? sel + r0 * K : nullptr;
