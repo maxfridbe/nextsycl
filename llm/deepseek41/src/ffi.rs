@@ -90,7 +90,9 @@ pub struct Api {
     pub ds41_std_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
     pub ds41_std_mmv: unsafe extern "C" fn(Gpu, c_int, *const u64, *const i32, i64, *const f32, *mut f32, i64, i64, i64) -> c_int,
     pub ds41_std_dequant: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, i64, *mut c_void, c_int) -> c_int,
-    pub ds41_std_gemm: unsafe extern "C" fn(Gpu, c_int, *const c_void, *const c_void, i64, i64, i64, *const c_void, i64, i64, *mut f32, i64) -> c_int,
+    /// optional (an experiment, NS_DS41_STD_GEMM; a6f3de46): a silo built before it still runs the engine with the option off
+    #[allow(clippy::type_complexity)]
+    pub ds41_std_gemm: Option<unsafe extern "C" fn(Gpu, c_int, *const c_void, *const c_void, i64, i64, i64, *const c_void, i64, i64, *mut f32, i64) -> c_int>,
     pub ds41_q8_bytes: unsafe extern "C" fn(i64, i64) -> usize,
     pub ds41_quantize_q8: unsafe extern "C" fn(Gpu, *const f32, *mut c_void, i64, i64) -> c_int,
     pub ds41_mmvq_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
@@ -152,6 +154,15 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                 unsafe {
                     std::mem::transmute::<*mut c_void, _>(p)
                 }
+            }};
+        }
+        // an experiment's kernel: None when the silo predates it (std_gemm_ready says so when the option asks for it)
+        macro_rules! own_opt {
+            ($name:literal) => {{
+                let p = silo.symbol($name);
+                // SAFETY: the symbol, when there, is declared in ds41.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, _>(p) })
             }};
         }
         Ok(Api {
@@ -221,7 +232,7 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             ds41_std_supported: own!("ns_ds41_std_supported"),
             ds41_std_mmv: own!("ns_ds41_std_mmv"),
             ds41_std_dequant: own!("ns_ds41_std_dequant"),
-            ds41_std_gemm: own!("ns_ds41_std_gemm"),
+            ds41_std_gemm: own_opt!("ns_ds41_std_gemm"),
             ds41_q8_bytes: own!("ns_ds41_q8_bytes"),
             ds41_quantize_q8: own!("ns_ds41_quantize_q8"),
             ds41_mmvq_supported: own!("ns_ds41_mmvq_supported"),
@@ -250,6 +261,16 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
     .map_err(|e| nextsycl_core::Error(e.clone()))
 }
 
+/// NS_DS41_STD_GEMM=`n` against the silo's kernels (`present`: it has ns_ds41_std_gemm): an error naming the mismatch when the
+/// option asks for a kernel the library lacks (a binary deployed without its silo), nothing to check with the option off
+pub fn std_gemm_ready(n: usize, present: bool) -> nextsycl_core::Result<()> {
+    if n > 0 && !present {
+        return Err(nextsycl_core::Error(format!(
+            "NS_DS41_STD_GEMM={n} needs ns_ds41_std_gemm, which the deepseek41 silo library lacks (built before a6f3de46: rebuild it with ./build.sh kernels, or set NS_DS41_STD_GEMM=0)")));
+    }
+    Ok(())
+}
+
 /// A call's return code as a result (the reason from the library)
 pub fn check(rc: c_int, what: &str) -> nextsycl_core::Result<()> {
     if rc == 0 {
@@ -257,4 +278,16 @@ pub fn check(rc: c_int, what: &str) -> nextsycl_core::Result<()> {
     }
     let why = nextsycl_core::api().map(|a| a.error()).unwrap_or_default();
     Err(nextsycl_core::Error(format!("{what}: {why}")))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn std_gemm_is_needed_only_when_asked_for() {
+        assert!(super::std_gemm_ready(0, false).is_ok());
+        assert!(super::std_gemm_ready(0, true).is_ok());
+        assert!(super::std_gemm_ready(64, true).is_ok());
+        let e = super::std_gemm_ready(64, false).unwrap_err().0;
+        assert!(e.contains("ns_ds41_std_gemm") && e.contains("NS_DS41_STD_GEMM=64"), "{e}");
+    }
 }

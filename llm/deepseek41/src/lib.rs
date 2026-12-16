@@ -98,12 +98,30 @@ pub fn kind_1214() -> EngineKind {
                  info: tools::info, kernels: Some(tools::kernels), chat: nextsycl_tok::deepseek41_1214_chat, options: OPTIONS, prepare: None }
 }
 
-/// The DSpark drafter file beside an Unsloth model (NS_DS41_DRAFTER names it; else `dspark-*.gguf` in the model's folder or
-/// its parent's)
-fn drafter(f: &Gguf) -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("NS_DS41_DRAFTER") {
-        return Some(p.into()).filter(|p: &std::path::PathBuf| p.is_file());
+/// The DSpark drafter file for an Unsloth model that wants one (`want`: drafts asked for, NS_DS41_MTP on, no towers in the
+/// model's own file): NS_DS41_DRAFTER's (`named`) when set - an error when it names nothing readable (missing, a dangling
+/// link, not a file, unreadable: the card asked for drafts from it, so loading without them would be silent) - else
+/// `search`'s find beside the model. Nothing when not wanted, whatever is set
+fn pick_drafter(want: bool, named: Option<std::ffi::OsString>, search: impl FnOnce() -> Option<std::path::PathBuf>) -> std::result::Result<Option<std::path::PathBuf>, String> {
+    if !want {
+        return Ok(None);
     }
+    match named.filter(|v| !v.is_empty()) {
+        Some(v) => {
+            let p = std::path::PathBuf::from(v);
+            let bad = |why: String| format!("NS_DS41_DRAFTER={}: {why}", p.display());
+            let file = std::fs::File::open(&p).map_err(|e| bad(format!("not readable ({e})")))?;
+            if !file.metadata().map_err(|e| bad(e.to_string()))?.is_file() {
+                return Err(bad("not a file".into()));
+            }
+            Ok(Some(p))
+        }
+        None => Ok(search()),
+    }
+}
+
+/// `dspark-*.gguf` in the model's folder or its parent's
+fn drafter_beside(f: &Gguf) -> Option<std::path::PathBuf> {
     let dir = f.paths.first()?.parent()?;
     [Some(dir), dir.parent()].into_iter().flatten().find_map(|d| {
         std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find(|p| {
@@ -113,14 +131,15 @@ fn drafter(f: &Gguf) -> Option<std::path::PathBuf> {
 }
 
 fn load<'g>(f: &'g Gguf, gpus: &[Arc<nextsycl_core::Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
-    // an Unsloth model with drafts asked for (NS_DS41_MTP=1) and its drafter file there: the model again with the drafter as
-    // a further shard, its tensors renamed to the towers' (held for the process)
-    let f: &'g Gguf = match (f.architecture() == "deepseek41" && o.draft && engine::mtp_on(), drafter(f)) {
-        (true, Some(d)) if f.tensor("mtp.0.attn_norm.weight").is_none() => {
+    // an Unsloth model with drafts asked for (NS_DS41_MTP=1), no towers of its own and its drafter file there: the model again
+    // with the drafter as a further shard, its tensors renamed to the towers' (held for the process)
+    let want = f.architecture() == "deepseek41" && o.draft && engine::mtp_on() && f.tensor("mtp.0.attn_norm.weight").is_none();
+    let f: &'g Gguf = match pick_drafter(want, std::env::var_os("NS_DS41_DRAFTER"), || drafter_beside(f)).map_err(nextsycl_core::Error)? {
+        Some(d) => {
             log(format!("deepseek41: the DSpark drafter from {}", d.display()));
             Box::leak(Box::new(Gguf::open_with_map(&f.paths[0], &[(d, model::dflash_name as fn(&str) -> String)]).map_err(|e| nextsycl_core::Error(e.0))?))
         }
-        _ => f,
+        None => f,
     };
     Ok(Box::new(engine::Ds41::load(f, gpus, o.expert_bytes, o.mirror_bytes, o.kv, o.draft, log)?))
 }
@@ -368,5 +387,72 @@ impl Engine for engine::Ds41<'_> {
             v.push(format!("[arena {i}: peak {:.2} GiB, {spills} request(s) past it]", *peak as f64 / (1u64 << 30) as f64));
         }
         v
+    }
+}
+
+/// NS_DS41_DRAFTER's cases (review of 40224db9)
+#[cfg(test)]
+mod drafter_tests {
+    use super::pick_drafter;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ds41-drafter-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn unset_searches_beside_the_model() {
+        let found = std::path::PathBuf::from("/m/dspark-x.gguf");
+        assert_eq!(pick_drafter(true, None, || Some(found.clone())), Ok(Some(found)));
+        assert_eq!(pick_drafter(true, Some("".into()), || None), Ok(None));
+    }
+
+    #[test]
+    fn embedded_towers_or_no_drafts_ignore_the_setting() {
+        // (the model has its towers, or drafts were not asked for: nothing is read, even a broken name)
+        assert_eq!(pick_drafter(false, Some("/nonexistent/dspark.gguf".into()), || panic!("searched")), Ok(None));
+    }
+
+    #[test]
+    fn a_valid_file_is_used() {
+        let d = dir("valid");
+        let p = d.join("dspark-1214.gguf");
+        std::fs::write(&p, b"GGUF").unwrap();
+        assert_eq!(pick_drafter(true, Some(p.clone().into()), || panic!("searched")), Ok(Some(p)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_missing_file_or_a_dangling_link_is_an_error_naming_it() {
+        let d = dir("dangling");
+        let missing = d.join("nope.gguf");
+        let e = pick_drafter(true, Some(missing.clone().into()), || None).unwrap_err();
+        assert!(e.contains(&missing.display().to_string()), "{e}");
+        let link = d.join("link.gguf");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        let e = pick_drafter(true, Some(link.clone().into()), || None).unwrap_err();
+        assert!(e.contains(&link.display().to_string()), "{e}");
+        // a folder is no file
+        assert!(pick_drafter(true, Some(d.clone().into()), || None).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("unreadable");
+        let p = d.join("dspark.gguf");
+        std::fs::write(&p, b"GGUF").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // (a process that reads it anyway - root, or the build container's root - cannot test this case)
+        if std::fs::File::open(&p).is_err() {
+            assert!(pick_drafter(true, Some(p.clone().into()), || None).is_err());
+        } else {
+            eprintln!("an_unreadable_file_is_an_error: this process reads mode-000 files (root): case not testable here");
+        }
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

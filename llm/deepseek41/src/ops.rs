@@ -952,6 +952,10 @@ impl Ops {
         if n == 0 {
             return Ok(());
         }
+        let k = self.k.ds41_std_gemm.ok_or_else(|| Error("std_gemm: the deepseek41 silo library has no ns_ds41_std_gemm (rebuild it: ./build.sh kernels)".into()))?;
+        if split > rows {
+            return Err(Error(format!("std_gemm: split {split} past the {rows} rows")));
+        }
         let rb = (cols / 256) * std_block_bytes(ty).ok_or_else(|| Error(format!("std_gemm: type {ty}")))?;
         match b {
             Some((bb, at)) => {
@@ -964,7 +968,7 @@ impl Ops {
         need!(y.0, y.1 + (n - 1) * ldy + rows, "std_gemm y");
         // SAFETY: the payloads, x and y checked against the shapes above.
         let rc = unsafe {
-            (self.k.ds41_std_gemm)(self.raw(), ty as i32, a.0.ptr().cast::<u8>().add(a.1).cast(), b.map_or(std::ptr::null(), |(bb, at)| bb.ptr().cast::<u8>().add(at).cast()),
+            k(self.raw(), ty as i32, a.0.ptr().cast::<u8>().add(a.1).cast(), b.map_or(std::ptr::null(), |(bb, at)| bb.ptr().cast::<u8>().add(at).cast()),
                                    split as i64, rows as i64, cols as i64, x.ptr(), ldx as i64, n as i64, y.0.fp().add(y.1), ldy as i64)
         };
         self.ok(rc, "ds41_std_gemm")

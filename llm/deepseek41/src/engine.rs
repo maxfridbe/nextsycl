@@ -3675,6 +3675,7 @@ impl<'g> Ds41<'g> {
         if gpus.is_empty() {
             return Err(Error("no GPU given".into()));
         }
+        crate::ffi::std_gemm_ready(std_gemm(), crate::ffi::api()?.ds41_std_gemm.is_some())?;
         let g = &m.g;
         let n = g.n_layer;
         let k = gpus.len();

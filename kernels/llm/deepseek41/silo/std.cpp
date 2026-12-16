@@ -619,6 +619,7 @@ int ns_ds41_std_gemm(ns_gpu* g, int type, const void* p0, const void* p1, int64_
     NS_TRY
     if (sb_bytes(type) == 0 || cols % 256 != 0 || rows % 16 != 0 || split % 16 != 0 || n <= 0)
         return ns_fail("ns_ds41_std_gemm: type " + std::to_string(type) + ", rows and the split multiples of 16, cols of 256");
+    if (split < 0 || split > rows) return ns_fail("ns_ds41_std_gemm: split " + std::to_string(split) + " outside the " + std::to_string(rows) + " rows");
     const uint8_t* a = reinterpret_cast<const uint8_t*>(p0);
     const uint8_t* b = p1 ? reinterpret_cast<const uint8_t*>(p1) : a + split * (cols / 256) * sb_bytes(type);
     const sycl::half* xh = reinterpret_cast<const sycl::half*>(x);
