@@ -307,6 +307,20 @@ impl Engine for engine::Ds41<'_> {
                 }
                 v.push(format!("[decode's ms a token by 32 steps: {}]", ms.join(" ")));
             }
+            if engine::trace_reads() {
+                let n = (ld(&engine::DEC_STEPS)).max(1) as f64;
+                let ns = |a: &std::sync::atomic::AtomicU64| ld(a) as f64 * 1e-6 / n;
+                v.push(format!("[decode's file reads a token (NS_DS41_TRACE_READS): reads done and waiting for their copy {:.3} ms (a layer's largest summed {:.3} ms)]",
+                               ns(&engine::STUCK_NS), ns(&engine::STUCK_MAX_NS)));
+                for li in 0..64 {
+                    if engine::L_STAGED[li].load(std::sync::atomic::Ordering::Relaxed) + engine::L_AHEAD[li].load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                        continue;
+                    }
+                    v.push(format!("[  layer {li:2}: staged {:.3} ahead taken {:.3} (done when taken {:.3}) a token; file wait {:.3} ms, of it reads ahead {:.3} ms]",
+                                   ld(&engine::L_STAGED[li]) as f64 / n, ld(&engine::L_AHEAD[li]) as f64 / n, ld(&engine::L_AHEAD_READY[li]) as f64 / n,
+                                   ns(&engine::L_STAGE_NS[li]), ns(&engine::L_AHEAD_NS[li])));
+                }
+            }
             v.push(format!("[cold experts (neither in VRAM nor host memory) of {} decode layers: {} layers have one, {} of them all under 0.1 of the routing weight; by share <0.05 / <0.1 / <0.15 / <0.2 / <0.3 / more: {}]",
                            ld(&engine::DEC_LAYERS), ld(&engine::COLD_LAYERS), ld(&engine::COLD_LAYERS_LOW),
                            engine::COLD_BINS.iter().map(ld).map(|x| x.to_string()).collect::<Vec<_>>().join(" / ")));

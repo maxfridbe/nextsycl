@@ -64,6 +64,17 @@ pub static AHEAD_NEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub static AHEAD_FAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static AHEAD_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static STAGED_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Decode's file misses waiting with their read done (NS_DS41_PIPE_UP's staged reads; NS_DS41_TRACE_READS=1): the time
+/// from a read's end to its copy up being queued summed, and summed over layers its largest (a layer's copies end at most
+/// that much later than they could); the per-layer counts and times of reads ahead taken (and those already done when
+/// taken) and staged
+pub static STUCK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static STUCK_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static L_STAGED: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+pub static L_STAGE_NS: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+pub static L_AHEAD: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+pub static L_AHEAD_READY: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+pub static L_AHEAD_NS: [std::sync::atomic::AtomicU64; 64] = [const { std::sync::atomic::AtomicU64::new(0) }; 64];
 /// decode steps, and the file reads (taken read-aheads + the layers' own) at every 32nd step's start
 pub static DEC_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static READ_TRACE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -114,7 +125,7 @@ pub fn bd_counters() -> Vec<(&'static str, &'static std::sync::atomic::AtomicU64
     vec![("ROUTER_WAIT_NS", &ROUTER_WAIT_NS), ("ROUTE_HOST_NS", &ROUTE_HOST_NS), ("TURN_NS", &TURN_NS), ("GUESS_NS", &GUESS_NS),
          ("ENS_AHEAD_NS", &ENS_AHEAD_NS), ("ENS_STAGE_NS", &ENS_STAGE_NS), ("ENS_SLOT_NS", &ENS_SLOT_NS), ("ENS_SWAP_NS", &ENS_SWAP_NS),
          ("ENS_COPY_NS", &ENS_COPY_NS), ("WALL_HEAD_NS", &WALL_HEAD_NS), ("WALL_STREAMS_NS", &WALL_STREAMS_NS), ("AHEAD_NEAR", &AHEAD_NEAR), ("AHEAD_TAKEN", &AHEAD_TAKEN),
-         ("STAGED_READS", &STAGED_READS), ("UP_HOST", &UP_HOST), ("UP_FILE", &UP_FILE), ("DIO_N", &DIO_N),
+         ("STAGED_READS", &STAGED_READS), ("STUCK_NS", &STUCK_NS), ("STUCK_MAX_NS", &STUCK_MAX_NS), ("UP_HOST", &UP_HOST), ("UP_FILE", &UP_FILE), ("DIO_N", &DIO_N),
          ("DIO_READ_NS", &DIO_READ_NS), ("DIO_COPY_NS", &DIO_COPY_NS)]
 }
 
@@ -2573,29 +2584,48 @@ impl Part {
         let sb = c.slot_bytes;
         let base = c.stage.as_mut_slice().as_mut_ptr() as usize;
         let mut failed: Option<String> = None;
+        let (tr, li) = (trace_reads(), (l as usize).min(63));
+        let rel = std::sync::atomic::Ordering::Relaxed;
+        if tr {
+            L_STAGED[li].fetch_add(staged.len() as u64, rel);
+            L_AHEAD[li].fetch_add(ahead.len() as u64, rel);
+            L_AHEAD_READY[li].fetch_add(ahead.iter().filter(|a| a.2.is_done()).count() as u64, rel);
+        }
+        let mut stuck_max = 0u64;
         std::thread::scope(|sc| {
-            let (tx, rx) = std::sync::mpsc::channel::<(u64, usize, std::result::Result<(), String>)>();
+            // (expert, staging slot, the read's result, when it ended)
+            let (tx, rx) = std::sync::mpsc::channel::<(u64, usize, std::result::Result<(), String>, Instant)>();
             for (&x, &k) in staged.iter().zip(&ks) {
                 let tx = tx.clone();
                 sc.spawn(move || {
                     // SAFETY: staging slot k is held for this read alone until its copy up is queued below
                     let buf = unsafe { std::slice::from_raw_parts_mut((base + k * sb) as *mut u8, sb) };
-                    let _ = tx.send((x, k, read_expert_par(m, vq, x, buf, false, true).map_err(|e| e.0)));
+                    let r = read_expert_par(m, vq, x, buf, false, true).map_err(|e| e.0);
+                    let _ = tx.send((x, k, r, Instant::now()));
                 });
             }
             drop(tx);
             for (x, k, done) in ahead.drain(..) {
                 let ta = Instant::now();
                 let r = done.wait();
-                ENS_AHEAD_NS.fetch_add(ta.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                AHEAD_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let w = ta.elapsed().as_nanos() as u64;
+                ENS_AHEAD_NS.fetch_add(w, rel);
+                if tr {
+                    L_AHEAD_NS[li].fetch_add(w, rel);
+                }
+                AHEAD_TAKEN.fetch_add(1, rel);
                 if failed.is_none() {
                     if let Err(e) = r.and_then(|_| put(self, c, x, &HashMap::from([(x, k)]), reading)) {
                         failed = Some(e.0);
                     }
                 }
             }
-            for (x, k, r) in rx {
+            for (x, k, r, at) in rx {
+                if tr {
+                    let w = at.elapsed().as_nanos() as u64;
+                    STUCK_NS.fetch_add(w, rel);
+                    stuck_max = stuck_max.max(w);
+                }
                 if failed.is_none() {
                     if let Err(e) = r.map_err(Error).and_then(|_| put(self, c, x, &HashMap::from([(x, k)]), reading)) {
                         failed = Some(e.0);
@@ -2603,6 +2633,10 @@ impl Part {
                 }
             }
         });
+        if tr {
+            STUCK_MAX_NS.fetch_add(stuck_max, rel);
+            L_STAGE_NS[li].fetch_add(ts.elapsed().as_nanos() as u64, rel);
+        }
         if let Some(x) = failed {
             return Err(Error(format!("reading experts: {x}")));
         }
@@ -4347,6 +4381,7 @@ impl<'g> Ds41<'g> {
         let raw = if pass == 0 { &st.raw } else { st.loops.get(pass - 1).ok_or("a loop pass without its raw ring")? };
         let lora = |site| lp.and_then(|lp| lp.lora(l, pass, site));
         let (qr, kv) = self.timed(p, "attention: q_a + kv", || p.mm2((l, Role::QA), (l, Role::Kv), x, t))?;
+        crate::breakdown::sub(o, t, crate::breakdown::Lab::AQaKv);
         if let Some(lr) = lora(crate::looped::Site::QA) {
             self.lora_add(p, lr, (x, 0, d), (&qr, 0, ql), t)?;
         }
@@ -4376,10 +4411,12 @@ impl<'g> Ds41<'g> {
             tap(&format!("kv-{l}"), &kv)?;
             o.ring_put(&kv, raw, t, pos0, rr, hd)?;
         }
+        crate::breakdown::sub(o, t, crate::breakdown::Lab::APost);
         // the compressed keys this layer reads: its source's
         let src = g.kv_source(l);
         if let Some(c) = &st.comp {
             self.timed(p, "attention: compressor", || self.compress(p, l, x, c, pos0, t, &mut *tap))?;
+            crate::breakdown::sub(o, t, crate::breakdown::Lab::AComp);
         }
         let comp = src.and_then(|s| {
             let a = &layers[s as usize];
@@ -4389,6 +4426,7 @@ impl<'g> Ds41<'g> {
             let c = comp.ok_or("an index source without its kv source's keys")?;
             let name = if g.cand_source == Some(l) { "attention: indexer (candidate source)" } else { "attention: indexer" };
             sh.sel = self.timed(p, name, || self.select(p, l, x, &qr, c, pos0, t, sh, &mut *tap))?;
+            crate::breakdown::sub(o, t, crate::breakdown::Lab::AIndex);
         }
         let kp = g.idx_top_k as usize;
         let rb = if t <= MMVQ_COLS { t } else { 1024.min(t) };
@@ -4411,6 +4449,7 @@ impl<'g> Ds41<'g> {
                 Some(q8b) => self.timed(p, "attention: q_b", || o.mmvq(qb.ty.code(), (&qb.buf, 0), qb.buf.len, q8b, (&q, 0), ql, qb.rows, tr))?,
                 None => self.timed(p, "attention: q_b", || p.matmul(qb, tr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), false))?,
             }
+            crate::breakdown::sub(o, t, crate::breakdown::Lab::AQb);
             if let Some(lr) = lora(crate::looped::Site::QB) {
                 self.lora_add(p, lr, (&qr, r0 * ql, ql), (&q, 0, nh * hd), tr)?;
             }
@@ -4421,10 +4460,12 @@ impl<'g> Ds41<'g> {
                 self.timed(p, "attention: attend", || {
                     o.attend_dec(&q, raw, rr, compv, sel.as_ref().map(|(s, k)| (s, *k)), sinks, &att, tr, nh, pos0 + r0, g.window as usize, scale, rd, rope, att_q8.as_ref())
                 })?;
+                crate::breakdown::sub(o, t, crate::breakdown::Lab::AAttend);
                 if r0 == 0 && tr == t {
                     tap(&format!("q-{l}"), &q)?;
                 }
                 self.timed(p, "attention: o_a", || self.out_a(p, l, &att, &q, &og, &oa, r0, tr, att_q8.as_ref()))?;
+                crate::breakdown::sub(o, t, crate::breakdown::Lab::AOa);
                 if let Some(lr) = lora(crate::looped::Site::OA) {
                     self.lora_add(p, lr, (&att, 0, nh * hd), (&oa, r0 * ng * ol, ng * ol), tr)?;
                 }
@@ -4453,6 +4494,7 @@ impl<'g> Ds41<'g> {
             }
         }
         let out = self.timed(p, "attention: o_b", || p.mm(l, Role::OutB, &oa, t))?;
+        crate::breakdown::sub(o, t, crate::breakdown::Lab::AOb);
         if let Some(lr) = lora(crate::looped::Site::OB) {
             self.lora_add(p, lr, (&oa, 0, ng * ol), (&out, 0, g.n_embd as usize), t)?;
         }
@@ -4772,6 +4814,7 @@ impl<'g> Ds41<'g> {
                              post_in.as_ref().map(|y| (y, &ring[(ix + 2) % 3])))
             })?;
             tap(&format!("attn_norm-{l}"), normed)?;
+            crate::breakdown::sub(o, t, crate::breakdown::Lab::AHc);
             let att = self.timed(p, "attention", || self.attention(p, l, normed, layers, pos0, t, &mut sh, (pass, self.looped.as_ref()), &mut *tap))?;
             if self.mirror_src == Some(l) {
                 self.timed(p, "mirror", || self.mirror_up(l, &layers[l as usize], pos0, t, sh.cand))?;
@@ -6525,6 +6568,11 @@ fn fuse2(bit: u32) -> bool {
 fn pipe_up() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NS_DS41_PIPE_UP").as_deref() != Ok("0"))
+}
+/// Decode's file reads traced per layer (NS_DS41_TRACE_READS=1; NS_PROFILE reports them)
+pub fn trace_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NS_DS41_TRACE_READS").is_ok_and(|v| v != "0"))
 }
 /// An expert's copy up in two parts, gate | up then down (NS_DS41_COPY_SPLIT=1): the products of the experts arriving
 /// run their gate | up while the downs still copy - the same bytes and products

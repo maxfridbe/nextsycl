@@ -29,11 +29,36 @@ pub enum Lab {
     Products = 6,
     /// the card's last layer to the end of the pass on it
     Tail = 7,
+    /// the attention half's parts (NS_DS41_BD_ATTN=1; the attention half is then what follows o_b: the mirror, the FFN
+    /// half's mixes): the Engram and the attention half's mixes, q_a + kv, their norms / rotation / ring (post), the
+    /// compressor, the indexer, q_b, the attention, o_a, o_b
+    AHc = 8,
+    AQaKv = 9,
+    APost = 10,
+    AComp = 11,
+    AIndex = 12,
+    AQb = 13,
+    AAttend = 14,
+    AOa = 15,
+    AOb = 16,
 }
-pub const NLAB: usize = 8;
+pub const NLAB: usize = 17;
 pub const NAMES: [&str; NLAB] = ["layer start (hc_post, guess work, Engram)", "attention half", "router + VRAM products + shared",
                                  "read back + host routing (idle)", "host turn: reads, swaps (idle)", "copy wait (idle)",
-                                 "other products + combine", "card tail"];
+                                 "other products + combine", "card tail", "attn: Engram + mixes", "attn: q_a + kv", "attn: post",
+                                 "attn: compressor", "attn: indexer", "attn: q_b", "attn: attend", "attn: o_a", "attn: o_b"];
+
+fn attn_parts() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_BD_ATTN").is_ok_and(|v| v != "0"))
+}
+
+/// A stamp inside the attention half (NS_DS41_BD_ATTN=1, one decode row)
+pub fn sub(ops: &crate::ops::Ops, t: usize, lab: Lab) {
+    if t == 1 && attn_parts() {
+        stamp(ops, lab);
+    }
+}
 
 pub fn on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -142,7 +167,7 @@ pub fn report(counters: &[(&str, &AtomicU64)]) -> Vec<String> {
     for ci in 0..2 {
         let tot: u64 = b.dev[ci].iter().sum();
         v.push(format!("[  GPU {ci}: device ms a token by segment (idle launch latency in it; host ms between the stamps): {} | sum {:.2}]",
-                       (0..NLAB).map(|li| format!("{} {:.2} ({:.2}; host {:.2})", NAMES[li], ms(b.dev[ci][li]), ms(b.lat[ci][li]), ms(b.host[ci][li])))
+                       (0..NLAB).filter(|&li| b.dev[ci][li] > 0).map(|li| format!("{} {:.2} ({:.2}; host {:.2})", NAMES[li], ms(b.dev[ci][li]), ms(b.lat[ci][li]), ms(b.host[ci][li])))
                            .collect::<Vec<_>>().join(", "), ms(tot)));
     }
     v.push(format!("[  host counters a token over the window: {}]",
