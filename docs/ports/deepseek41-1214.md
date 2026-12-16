@@ -457,3 +457,69 @@ the same perplexity. The exact doc3k text with `NS_DS41_STD_GEMM=64`: md5 f1d598
 long32k) is mostly the first layers of each part and chunk, where nothing ran ahead (`NS_DS41_PROMPT_EARLY` did not pay as
 built). The expansion is the next GPU item (~5-7% at most); an XMX product from the blocks only pays where an expert has
 under ~64 tokens unless its decode is shared across more tokens than a sub-group's registers hold.
+
+### Speed round 4: reviewer's experiments
+
+The external review's "Experiments in priority order" (items 1-3, 5) and its prompt item (4), each bounded before
+building; exact doc3k 512 tokens, steady = decode ms a token over steps 256-511, runs of one lock window interleaved.
+Harness: `/var/mnt/4TBSSD/r4-speed-work` on hardac1 (round 3's `batch.sh` / `sum.py`, the exact card's env including
+`NS_DS41_PROMPT_PREFETCH_MIN=2048`), build copy `/var/mnt/4TBSSD/nscopy-r4-speed`. Two measurement switches kept (884e5e25):
+`NS_DS41_TRACE_READS` and `NS_DS41_BD_ATTN` (docs/environment.md). Nothing else kept: every exact md5 is main's.
+
+**1. Finished reads stuck behind slower reads ahead.** `NS_DS41_PIPE_UP` waits for a layer's reads ahead in their listed
+order before taking the staged reads' completions. Bound (`NS_DS41_TRACE_READS`, each staged read stamped when it ends and
+again when its copy up is queued): **0.031 ms a token** waiting (the per-layer largest, summed: 0.028 ms) - the reads ahead
+are not done when taken (5-10% are) and end about when the staged ones do. Built anyway since it was a few lines (a single
+completion queue: each read ahead waited on its own thread into the staged reads' channel, `NS_DS41_ONE_QUEUE`): steady
+49.88 / 49.86 against 49.71 / 49.75 ms (n = 2 each), md5 32930ba1. Removed.
+
+**2. Lookahead across the card boundary.** The guess for layer l+1 runs only inside a part (`next_main` needs l+1 on the
+same card), so layer 24 (the B65's first) and layer 0 get no reads ahead or prefetch. Per layer (`NS_DS41_TRACE_READS`,
+a token over the whole 512-token run): layer 24 stages 0.143 file experts with 0.254 ms of file wait, against 0.06-0.10 staged
+and 0.20-0.33 ms on layers 25-39 that do get reads ahead; layer 0 0.264 staged, 0.389 ms. Even taking layer 24's whole file
+wait plus a share of the B65's copy wait (0.97 ms over 16 layers), the bound is ~0.3-0.4 ms a token, under the 0.5 ms bar,
+and the existing guesses show why it would be less: their reads are issued one layer (~1.2 ms) ahead and an expert's read
+takes about that long, so taken reads ahead still wait (0.06-0.15 ms a layer). Not built. Layer 0 has no input to guess
+from before the token is sampled.
+Sizing only, **sessions pipelined across the cards** (the B70 on session B's layers 0-23 while the B65 runs session A's
+24-39): with the breakdown's spans (B70 30.0, B65 19.0 ms of a 49.7 ms token) the aggregate is bounded by the B70's stage,
+~1.6x one session's tg (~30 against ~20 tok/s for two users), the drives' ~6 file experts a token a session fitting (7.2 ms
+of host-turn reads a token). It needs a host thread a part, a scheduler handing sessions between the cards, and the expert
+stores' tickets shared across two sessions in flight; batching rows already gives some of it (batch-check, 4 short
+conversations: 18.3 against 14.7 tok/s). Not built.
+
+**3. The exact attention path by shape** (`NS_DS41_BD_ATTN`, ms a token, the parts between stamps; with the stamps the
+token is ~3.5 ms slower):
+
+| card | Engram + mixes | q_a + kv | post | compressor | indexer | q_b | attend | o_a | o_b | rest (mirror, FFN mixes) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| B70 (24 layers) | 1.05 | 0.65 | 0.17 | 0.32 | 0.46 | 2.16 | 1.37 | 1.89 | 2.19 | 0.86 |
+| B65 (16 layers) | 0.37 | 0.54 | 0.13 | - | 0.48 | 1.81 | 0.98 | 1.36 | 1.43 | 0.40 |
+
+The most expensive shapes are the dense Q8_0 / Q6_K products q_b, o_b, o_a (B70: 90 / 91 / 79 us a layer = ~490 / 490 /
+450 GB/s). Cold kernel bench (`llm kernels`, 8 layers' matrices in turn): the shared wide kernels already read q_b and o_b at
+561 / 546 GB/s (B70); the B65 at 436 / 458 (Q8_0) and 294 / 395 (Q6_K, layers 27+). Two exact forms built and timed, both
+bit-identical (0 of every output differ; doc3k md5 32930ba1):
+- **R rows a sub-group** (the reviewer's paired rows; `ns_ds41_q80_multi` / `q6k_multi` with each lane's R rows' blocks
+  loaded before the products and the activation block loaded once; each row's lane sums and butterfly unchanged), the single
+  products (q_b, o_b, shared down) routed onto it: B70 cold q_b 79.5 (shared) / 85.4 (R 1) / 83.9 (R 2) / 89.1 (R 4) us,
+  o_b 81.7 / 85.6 / 98.4 / 84.8, Q6_K q_b 69.7 / 76.5 / 79.9 / 115.4; the B65 a few us better at R 2 on q_a and Q8_0 o_b only.
+  End to end, steady: base 49.75 / 49.69, R 1 50.11, R 2 50.30 / 50.34, R 4 52.02 / 52.02 ms. Removed.
+- **2-byte weight loads** instead of `load16_a2`'s two aligned loads and selects (the IQ3_XXS kernel's lesson): 3-6x slower
+  on every shape, both cards (q_b B70 297 against 79 us). Removed.
+The fused o_a / q_a + kv kernels (the silo's copy of the shared kernel's body) run 5-8% slower than the shared kernel on a
+single matrix in the bench; the fusion's saved launches were measured worth more in round 1. What is left is the attention
+kernel (attend 57 us a layer on the B70) and the B65's Q6_K products' arithmetic; no exact form found here.
+
+**4. Prompt: expanded fragments reused across 64-token tiles.** The products from the blocks change a prompt's sums (round 3:
+doc3k md5 f1d59849), so this is a `-fast`-only change behind the perplexity gate. Bound: the expansion on the critical path
+is ~5-7% of pp at p8k / long32k (round 3's `NS_DS41_DEQ_REPEAT=2`), and only the B70's 24 layers would take it - at most ~3-4%
+pp, from which the decode's own cost (now redone each 64 tokens: B70 IQ2_XXS layer at 184 tokens 686 us from the blocks
+against 404 expansion + oneMKL) must still be recovered; round 3 measured two forms with no end-to-end gain. Not built.
+
+**5. Exact IQ kernels.** The expert kernels already take two rows a sub-group and are bound by their arithmetic (the B65 / B70
+time ratio ~1.6 = their units). Only the integer values' construction may change (the int8 dots are exact in any order). Tried
+the signs' byte masks from a table in local memory (IQ2_XXS / IQ2_S / IQ3_XXS, `NS_DS41_SIGN_TAB`): a lookup instead of
+the popcount and two multiplies a group. Slower everywhere: B70 IQ2_S down 79.0 -> 117.8 us, IQ3_XXS 74.7 -> 89.4, B65 IQ2_S
+131.9 -> 202.2; exact doc3k steady 51.49 against 49.83 ms (md5 32930ba1). Removed. Aligned 2D loads as in q4k.cpp do not fit
+these blocks (66 / 82 / 98 bytes, 2-byte aligned; the transposed-load trick needs whole dwords a row).
