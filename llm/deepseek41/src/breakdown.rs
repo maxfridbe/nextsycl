@@ -118,6 +118,7 @@ pub fn step(n: u64, parts: &[&crate::ops::Ops], counters: &[&AtomicU64]) {
         let pend = std::mem::take(&mut b.pending);
         if !pend.is_empty() {
             b.tokens += 1;
+            let (dev0, span0, wall0) = (b.dev, b.span, b.wall_ns);
             if let Some(t0) = b.last_step {
                 b.wall_ns += now.duration_since(t0).as_nanos() as u64;
             }
@@ -144,6 +145,11 @@ pub fn step(n: u64, parts: &[&crate::ops::Ops], counters: &[&AtomicU64]) {
                 if let (Some(f), Some((pt, _))) = (first, prev) {
                     b.span[ci] += pt.2.saturating_sub(f);
                 }
+            }
+            // NS_DS41_BD_DUMP: this token's segments a card (device ns by label), spans and wall
+            if crate::xtrace::bd_dump_on() {
+                let d: Vec<Vec<u64>> = (0..2).map(|ci| (0..NLAB).map(|li| b.dev[ci][li] - dev0[ci][li]).collect()).collect();
+                crate::xtrace::bd(&serde_json::json!({"n": n - 1, "wall": b.wall_ns - wall0, "span": [b.span[0] - span0[0], b.span[1] - span0[1]], "dev": d}).to_string());
             }
         }
     } else if n >= from_step() {

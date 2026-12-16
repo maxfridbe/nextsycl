@@ -1197,6 +1197,10 @@ struct Store {
     /// a staging slot holding an expert read for this step whose copy up is not queued yet (a read ahead taken, or
     /// stage_reads'): no other read may take it until then
     stage_held: Vec<bool>,
+    /// NS_DS41_TRACE_EXPERTS: this call's moves, its file reads' time, and whether the store's state was written yet
+    xt: String,
+    xt_file: u64,
+    xt_snap: bool,
 }
 
 /// the file reads a layer takes at once (in parallel, into the staging slots)
@@ -1275,6 +1279,20 @@ fn check_places() -> bool {
 }
 
 impl Store {
+    /// NS_DS41_TRACE_EXPERTS: the store's state, once, before its first decode event
+    fn xt_snapshot(&mut self, gpu: usize, si: usize) {
+        if self.xt_snap {
+            return;
+        }
+        self.xt_snap = true;
+        let v: Vec<serde_json::Value> = (0..self.vowner.len()).filter_map(|s| self.vowner[s].map(|(l, x)| serde_json::json!([s, l, x, self.vused[s]]))).collect();
+        let r: Vec<serde_json::Value> = (0..self.rowner.len()).filter_map(|s| self.rowner[s].map(|(l, x)| serde_json::json!([s, l, x, self.rused[s]]))).collect();
+        let usable: String = (0..self.vowner.len()).map(|s| if self.usable(s) { '1' } else { '0' }).collect();
+        let pref: Vec<serde_json::Value> = self.prefetched.keys().map(|(l, x)| serde_json::json!([l, x])).collect();
+        crate::xtrace::experts(&serde_json::json!({"t": "S", "g": gpu, "si": si, "sb": self.slot_bytes, "nv": self.vowner.len(), "nr": self.rowner.len(),
+            "spare": spare_slots(), "lru": host_lru(), "tick": self.tick, "usable": usable, "v": v, "r": r, "rfree": self.rfree, "pref": pref,
+            "uv": self.vused.iter().filter(|&&u| u > 0).count()}).to_string());
+    }
     /// The `k` slots to fill next: empty ones first, then the least recently used (a partial selection: a store has
     /// thousands of slots, a layer's misses a few - sorting them all was the host's turn between router and products)
     fn victims(&self, tick: u64, k: usize) -> Vec<usize> {
@@ -1540,6 +1558,8 @@ struct RDone {
     cv: std::sync::Condvar,
 }
 struct RState {
+    /// when the last part ended (NS_DS41_WAVE_TRACE)
+    end: Option<Instant>,
     left: usize,
     err: Option<String>,
     active: usize,
@@ -1547,7 +1567,7 @@ struct RState {
 }
 impl RDone {
     fn new(reads: usize) -> RDone {
-        RDone { state: Mutex::new(RState { left: reads, err: None, active: 0, cancelled: false }), cv: std::sync::Condvar::new() }
+        RDone { state: Mutex::new(RState { end: None, left: reads, err: None, active: 0, cancelled: false }), cv: std::sync::Condvar::new() }
     }
     /// A reader thread about to read a part: false (the part skipped, ended as failed) when the expert was given up
     fn begin(&self) -> bool {
@@ -1565,6 +1585,9 @@ impl RDone {
         let mut g = self.state.lock().unwrap();
         g.active -= 1;
         g.left -= 1;
+        if g.left == 0 && crate::xtrace::wave_on() {
+            g.end = Some(Instant::now());
+        }
         if let (Err(x), None) = (r, &g.err) {
             g.err = Some(x);
         }
@@ -1574,6 +1597,9 @@ impl RDone {
     fn abandon(&self, why: &str) {
         let mut g = self.state.lock().unwrap();
         g.left -= 1;
+        if g.left == 0 && crate::xtrace::wave_on() {
+            g.end = Some(Instant::now());
+        }
         if g.err.is_none() {
             g.err = Some(why.into());
         }
@@ -1581,6 +1607,10 @@ impl RDone {
     }
     fn is_done(&self) -> bool {
         self.state.lock().unwrap().left == 0
+    }
+    /// when it ended (NS_DS41_WAVE_TRACE; None: not yet)
+    fn ended(&self) -> Option<Instant> {
+        self.state.lock().unwrap().end
     }
     /// No part of it writes its slot any more once this returns: the parts not started are given up (they end failed), the
     /// ones being read are waited for. For a read nobody will use (its slot about to be read into again)
@@ -2212,6 +2242,24 @@ impl Part {
         if c.vowner.len() < need.len() {
             return Err(Error(format!("the expert store has {} VRAM slots; one layer needs {}", c.vowner.len(), need.len())));
         }
+        let xt = promote && crate::xtrace::experts_on();
+        if xt {
+            c.xt_snapshot(self.ops.gpu.index, si);
+            c.xt.clear();
+            c.xt_file = 0;
+        }
+        let xt_t0 = Instant::now();
+        let xt_tier: String = if xt {
+            need.iter().map(|&x| match c.loc.get(&(l, x)) {
+                Some(Loc::V(_)) if c.prefetched.contains_key(&(l, x)) => 'P',
+                Some(Loc::V(_)) => 'V',
+                Some(Loc::R(_)) => 'R',
+                None if c.ahead.contains_key(&(l, x)) => 'A',
+                None => 'F',
+            }).collect()
+        } else {
+            String::new()
+        };
         c.tick += 1;
         c.rmark = None;
         let tick = c.tick;
@@ -2324,6 +2372,12 @@ impl Part {
         if check_places() {
             places_ok(&c.loc, &c.vowner, &c.rowner, &c.rfree).map_err(|x| Error(format!("the expert store after layer {l}: {x}")))?;
         }
+        if xt {
+            let n = DEC_STEPS.load(std::sync::atomic::Ordering::Relaxed);
+            crate::xtrace::experts(&serde_json::json!({"t": "E", "n": n, "g": self.ops.gpu.index, "si": si, "l": l, "tk": tick, "need": need, "tier": xt_tier,
+                "ns": xt_t0.elapsed().as_nanos() as u64, "nf": c.xt_file, "span": vq.span, "ops": c.xt.trim_end()}).to_string());
+            c.xt.clear();
+        }
         if !promote {
             if let Some(t) = c.down_any.take() {
                 self.ops.await_ticket(t)?;
@@ -2421,7 +2475,12 @@ impl Part {
             let mut t = tks.lock().unwrap();
             for &(_, s) in jobs {
                 if let Some(x) = t[s].take() {
+                    let tw = Instant::now();
+                    let stamp = if crate::xtrace::wave_on() && crate::xtrace::gpu_profile() { self.ops.stamp().ok() } else { None };
                     self.ops.ticket_wait(x)?;
+                    if crate::xtrace::wave_on() {
+                        crate::xtrace::slot_wait(self.ops.gpu.index, tw.elapsed().as_nanos() as u64, stamp);
+                    }
                 }
             }
         }
@@ -2443,10 +2502,27 @@ impl Part {
         let mut views = Vec::with_capacity(ks.len());
         // the file's experts read ahead (start_file_reads): waited for, copied up from their pinned slots
         let mut rest = Vec::new();
+        let (wtr, gi) = (crate::xtrace::wave_on(), self.ops.gpu.index);
+        let times = |t: i64| self.ops.stamp_times(t).ok();
+        if wtr {
+            crate::xtrace::wave_layer(gi, l, &times);
+        }
         for (&k, &s) in ks.iter().zip(slots) {
             if let (Src::F, Some((i, done)), Some((buf, sb, tks, _))) = (&src[k], read.get(&k), &self.pstage) {
                 let tw = Instant::now();
+                let blocked = wtr && !done.is_done();
+                let stamp = if blocked && crate::xtrace::gpu_profile() { self.ops.stamp().ok() } else { None };
                 done.wait()?;
+                if blocked {
+                    // another read of this layer, not copied up yet, done during the wait: from when
+                    let b1 = Instant::now();
+                    let ready = read.iter().filter(|(k2, _)| **k2 != k && !crate::xtrace::wave_is_consumed(gi, **k2))
+                        .filter_map(|(_, (_, d))| d.ended()).filter(|e| *e <= b1).map(|e| e.saturating_duration_since(tw).as_nanos() as u64).min();
+                    crate::xtrace::wave_block(gi, b1.duration_since(tw).as_nanos() as u64, ready, stamp);
+                }
+                if wtr {
+                    crate::xtrace::wave_consumed(gi, k);
+                }
                 FILE_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 PSLOT_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 let i = *i;
@@ -2530,6 +2606,17 @@ impl Part {
                 c.loc.insert(v, Loc::R(f));
                 c.rowner[f] = Some(v);
                 c.rused[f] = c.tick;
+                if crate::xtrace::experts_on() {
+                    c.xt.push_str(&format!("d:{s}:{}:{}:{f} ", v.0, v.1));
+                }
+            } else if crate::xtrace::experts_on() {
+                c.xt.push_str(&format!("d:{s}:{}:{}:- ", v.0, v.1));
+            }
+        }
+        if crate::xtrace::experts_on() {
+            match from {
+                Some(Loc::R(r)) => c.xt.push_str(&format!("u:{s}:{l}:{ex}:R{r} ")),
+                _ => c.xt.push_str(&format!("u:{s}:{l}:{ex}:F ")),
             }
         }
         let up = match from {
@@ -2606,6 +2693,9 @@ impl Part {
         let Some(f) = host_victim(&c.rowner, &c.rused, c.tick) else { return Ok(None) };
         let v = c.rowner[f].take().unwrap();
         c.loc.remove(&v);
+        if crate::xtrace::experts_on() {
+            c.xt.push_str(&format!("e:{f}:{}:{} ", v.0, v.1));
+        }
         if c.rmark.is_none() {
             c.rmark = Some(self.ops.mark()?);
         }
@@ -2648,6 +2738,11 @@ impl Part {
                 c.loc.insert(v, Loc::R(f));
                 c.rowner[f] = Some(v);
                 c.rused[f] = c.tick;
+                if crate::xtrace::experts_on() {
+                    c.xt.push_str(&format!("k:{sl}:{}:{}:{f} ", v.0, v.1));
+                }
+            } else if crate::xtrace::experts_on() {
+                c.xt.push_str(&format!("k:{sl}:{}:{}:- ", v.0, v.1));
             }
         }
         Ok(())
@@ -2724,6 +2819,10 @@ impl Part {
         let mut c = self.stores[si].lock().unwrap();
         let c = &mut *c;
         let xs: Vec<u64> = want.iter().copied().filter(|x| !c.loc.contains_key(&(l, *x)) && !c.ahead.contains_key(&(l, *x))).take(limit).collect();
+        if crate::xtrace::experts_on() {
+            let n = DEC_STEPS.load(std::sync::atomic::Ordering::Relaxed);
+            crate::xtrace::experts(&serde_json::json!({"t": "A", "n": n, "g": self.ops.gpu.index, "si": si, "l": l, "want": want, "limit": limit, "xs": xs}).to_string());
+        }
         let sb = c.slot_bytes;
         let mut n = 0;
         for x in xs {
@@ -2871,6 +2970,7 @@ impl Part {
         }
         FILE_NS.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         ENS_STAGE_NS.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        c.xt_file += ts.elapsed().as_nanos() as u64;
         // past the staging slots: read in turn by swap_in itself
         for &x in &late {
             put(self, c, x, &none, reading)?;
@@ -2935,7 +3035,21 @@ impl Part {
         let c = &mut *c;
         let tick = c.tick;
         let cand: Vec<u64> = want.iter().copied().filter(|ex| matches!(c.loc.get(&(l, *ex)), Some(Loc::R(_)))).take(limit).collect();
+        let xt = crate::xtrace::experts_on();
+        if xt {
+            c.xt_snapshot(self.ops.gpu.index, si);
+            c.xt.clear();
+        }
+        let xt_line = |c: &mut Store| {
+            if xt {
+                let n = DEC_STEPS.load(std::sync::atomic::Ordering::Relaxed);
+                crate::xtrace::experts(&serde_json::json!({"t": "P", "n": n, "g": self.ops.gpu.index, "si": si, "l": l, "tk": tick, "want": want, "limit": limit,
+                    "cand": cand, "ops": c.xt.trim_end()}).to_string());
+                c.xt.clear();
+            }
+        };
         if cand.is_empty() {
+            xt_line(c);
             return Ok(0);
         }
         let order = c.victims(tick, cand.len());
@@ -2953,6 +3067,7 @@ impl Part {
         if check_places() {
             places_ok(&c.loc, &c.vowner, &c.rowner, &c.rfree).map_err(|x| Error(format!("the expert store after a prefetch of layer {l}: {x}")))?;
         }
+        xt_line(c);
         Ok(cand.len())
     }
 }
@@ -3516,7 +3631,8 @@ impl Part {
                                            misses: 0, from_host: 0, from_file: 0, direct: 0, rwrite: HashMap::new(), down_any: None, vfill: HashMap::new(),
                                            last_up: None, gu_last: None, prefetched: HashMap::new(), usage: HashMap::new(), base: nv, lend: 0, lent: false, lend_at: 0, taken: 0, lend_chunk: 0, xlend: 0, x_chunk: 0, x_on: 0, pf_issued: 0,
                                            pf_used: 0, stage: HostBuf::new(gpu, STAGE * slot_bytes)?, stage_tk: vec![None; STAGE], stage_next: 0,
-                                           stage_rd: vec![None; STAGE], ahead: HashMap::new(), stage_held: vec![false; STAGE] }));
+                                           stage_rd: vec![None; STAGE], ahead: HashMap::new(), stage_held: vec![false; STAGE],
+                                           xt: String::new(), xt_file: 0, xt_snap: false }));
         }
         log(format!("{}: {:.2} GiB of weights, the experts loaded in {:.1} s", gpu.name, gib(bytes as usize), t0.elapsed().as_secs_f64()));
         let big = DevBuf::new(gpu, arena_bytes())?;
@@ -3912,6 +4028,13 @@ impl<'g> Ds41<'g> {
         x.0 += t0.elapsed().as_secs_f64();
         x.1 += 1;
         Ok(())
+    }
+
+    /// NS_DS41_WAVE_TRACE: the waits still pending booked (the report)
+    pub fn wave_end(&self) {
+        for p in &self.parts {
+            crate::xtrace::wave_end(p.ops.gpu.index, &|t| p.ops.stamp_times(t).ok());
+        }
     }
 
     pub fn profile(&self) -> Vec<(&'static str, f64, u64)> {
@@ -5577,6 +5700,7 @@ impl<'g> Ds41<'g> {
                 crate::breakdown::step(n, &ops, &cs.iter().map(|c| c.1).collect::<Vec<_>>());
             }
             if n.is_multiple_of(32) {
+                crate::xtrace::flush();
                 let r = AHEAD_TAKEN.load(std::sync::atomic::Ordering::Relaxed) + STAGED_READS.load(std::sync::atomic::Ordering::Relaxed);
                 READ_TRACE.lock().unwrap().push(r);
                 TIME_TRACE.lock().unwrap().push(Instant::now());

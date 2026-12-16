@@ -19,6 +19,7 @@ pub mod model;
 pub mod ops;
 pub mod tools;
 pub mod vision;
+pub mod xtrace;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -356,6 +357,11 @@ impl Engine for engine::Ds41<'_> {
         if breakdown::on() {
             v.extend(breakdown::report(&engine::bd_counters()));
         }
+        if xtrace::wave_on() {
+            engine::Ds41::wave_end(self);
+            v.extend(xtrace::wave_report());
+        }
+        xtrace::flush();
         if ops::launch_count() {
             // the launch census, per decode token a card (steps from NS_DS41_COUNT_FROM to the end)
             let steps = engine::DEC_STEPS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(engine::COUNT_FROM_STEP.load(std::sync::atomic::Ordering::Relaxed)).max(1) as f64;
