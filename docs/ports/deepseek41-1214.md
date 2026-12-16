@@ -750,6 +750,60 @@ C - 1.72x ideal, 1.55x with shared stores, 1.41x / 1.29x with the drives 1.5 / 2
 overlapping reads fully serialize. Not measured: the ready-first share of B's bound, attention by shape at long32k, the drives
 under two real concurrent decode streams (the factor is modelled), and C's host side (two host threads' routing, the hand-over).
 
+### Speed round 6: ready-first prompt waves
+
+The reviewer's pick after round 5's bound B (p8k ready-but-blocked with the GPU dry 0.94-1.01 s, long32k 4.3-4.7 s): with
+`NS_DS41_PROMPT_REFILL` the host / file waves of a layer (12 experts each) ran in a fixed listed order, so a wave whose next
+expert was still being read blocked the pass's thread while other experts of the layer were already read and not copied up.
+Pilot (03cb02da, `NS_DS41_PROMPT_READY_FIRST=1`, default 0): each wave picked as it is staged - the experts not staged yet
+whose bytes are ready (host memory, or their pinned slot's read done) first, in the listed order; a full wave of them, fewer
+only when the listed order's wave would wait on a read; none ready, the listed order's wave as before. Each expert's products
+land at its own rows of dn (the same scatter offsets), the combine runs after the layer's last wave in expert order, and the
+pinned slots given back to the refill are the waves' actual ones (`claim_slot` / `PStage` untouched, a slot reused only after its
+copy up, as before). Unit tests (`ready_first_tests`: the picks, short only when a full wave would wait, every expert in one wave
+and the combine's sums bit for bit over 200 random read orders) passed with the workspace's under `nstest.sh` (clippy clean).
+
+Harness `/var/mnt/4TBSSD/r6-ready-work` on hardac1 (round 5's `batch.sh` / `sum.py`; jobs `jobs-1.txt` .. `jobs-3.txt`, logs in
+`out/`), build copy `/var/mnt/4TBSSD/nscopy-r6-ready` (main 15942fd2 + the pilot; the deployed silo). Exact card env, one binary,
+the switch 0 / 1 alternating in one window (2026-12-16 14:05-14:32), unstamped, p8k / long32k at 128 tokens and code at 256 so
+each run's text is checked; pp is the prompt pass's (decode after it).
+
+| exact, unstamped | base pp (switch 0) | ready-first pp | wall s, base / ready-first (medians) | ready-first - base, per pair (s) |
+|---|---|---|---|---|
+| p8k, 11,756 (n = 5 pairs) | 558.0 / 595.8 / 572.7 / 599.6 / 595.3 | 597.0 / 575.4 / 576.1 / 556.0 / 578.9 | 19.75 / 20.41 | -1.38, +0.70, -0.12, +1.54, +0.56 (median +0.56) |
+| long32k, 28,742 (n = 3) | 797.3 / 798.8 / 772.3 | 801.5 / 780.9 / 787.6 | 36.05 / 36.49 | -0.19, +0.82, -0.72 (median -0.19) |
+| code, 1,634 (n = 3, control) | 140.0 / 180.4 / 181.8 | 196.8 / 176.2 / 179.5 | 9.06 / 9.10 | -3.37 (a cold base run), +0.22, +0.12 |
+
+Every run's text is the baseline's: p8k ad8a2e49 (10 runs), long32k 82d64dcd (6), code d7c3082b (6), and doc3k 512 with the
+switch on 32930ba1 (pp 314.9, steady 49.64 ms). Decode is untouched (steady p8k 55.50 / 55.55 ms, long32k 54.45 / 54.60, code
+48.77 / 48.77). No p95: 3-5 runs a side give only the spread above.
+
+Wave occupancy (the report's new prompt-waves line, 12-expert waves): p8k 1,026 waves, mean 11.77, 989 full -> 1,151-1,183 waves,
+mean 10.2-10.5, ~920 full, 192-228 short, ~810-850 experts taken ahead of one still being read; long32k 2,127 (11.80) -> 2,423-2,472
+(10.2-10.4), 438-493 short; code 726 (11.63) -> 920-943 (9.0-9.2); doc3k 1,028 waves (9.93). The host's waits for the pinned slots'
+reads fall (p8k 2.02-2.22 -> 1.35-1.64 s, long32k 6.74-7.23 -> 5.26-5.48, code 5.3-7.2 -> 4.9-5.3) but the wall does not.
+
+**Remaining GPU-dry blocked time** (separate runs, `NS_DS41_WAVE_TRACE=1 NS_PROFILE=gpu`, prompt only, n = 2 each, alternating):
+
+| | pp | blocked on reads, s (waits) | another read done | GPU dry | **both** |
+|---|---|---|---|---|---|
+| p8k base | 568.6 / 572.9 | 1.948 (396) / 1.945 (424) | 1.885 / 1.854 | 0.972 / 0.892 | **0.955 / 0.857** |
+| p8k ready-first | 561.2 / 574.8 | 1.559 (293) / 1.225 (275) | 1.284 / 0.997 | 1.068 / 0.826 | **0.952 / 0.755** |
+| long32k base | 769.3 / 757.4 | 6.798 (934) / 7.030 (880) | 6.574 / 6.817 | 4.396 / 4.635 | **4.298 / 4.521** |
+| long32k ready-first | 773.6 / 773.6 | 5.089 (638) / 5.112 (629) | 4.206 / 4.390 | 4.161 / 4.153 | **3.605 / 3.784** |
+
+The blocking waits fall by a fifth to a quarter, but the GPU-dry part barely moves (p8k ~0.9 s either way, long32k 4.5 -> 4.2 s
+dry): when the queue runs dry the layer's remaining experts are mostly not read yet, so reordering what is ready only moves the
+idle to the layer's last read (round 5's caveat: a layer still ends after its slowest read). Meanwhile the shorter waves cost
+launches and table uploads on a pass that is mostly GPU-bound, and the "another read done" time left (1.0-1.3 s p8k) is now
+mostly reads that ended during a wait for the first of them.
+
+**Dropped** against the reviewer's bar (keep at a p8k saving >= 0.6 s or long32k >= 1.5 s, no material regression): p8k
++0.66 s slower by medians (+0.56 s median pair), long32k +0.44 s by medians (-0.19 s median pair) - no saving on either, within
+the noise or worse. The code is removed again (the pilot stays in 03cb02da for a later try, e.g. a minimum wave size or
+waiting for the next read only while the GPU still has work queued). Not verified: a ready-first order without short waves (a
+full wave of ready experts or the listed order's), and anything on `-fast` / `-draft` (exact card only).
+
 ## The same-weights agreement question (2026-12-16)
 
 The review's "same weights, 97-98% against a record made by another path" (docs/reviews/promethevs.md) re-measured on the 1214 UD-IQ2_XXS files, exact card env, B70 + B65,
