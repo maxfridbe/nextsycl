@@ -521,5 +521,5 @@ against 404 expansion + oneMKL) must still be recovered; round 3 measured two fo
 time ratio ~1.6 = their units). Only the integer values' construction may change (the int8 dots are exact in any order). Tried
 the signs' byte masks from a table in local memory (IQ2_XXS / IQ2_S / IQ3_XXS, `NS_DS41_SIGN_TAB`): a lookup instead of
 the popcount and two multiplies a group. Slower everywhere: B70 IQ2_S down 79.0 -> 117.8 us, IQ3_XXS 74.7 -> 89.4, B65 IQ2_S
-131.9 -> 202.2; exact doc3k steady 51.49 against 49.83 ms (md5 32930ba1). Removed. Aligned 2D loads as in q4k.cpp do not fit
-these blocks (66 / 82 / 98 bytes, 2-byte aligned; the transposed-load trick needs whole dwords a row).
+131.9 -> 202.2; exact doc3k steady 51.49 against 49.83 ms (md5 32930ba1). Removed. Not tried: q4k.cpp's aligned 2D block loads
+(these blocks are 66 / 82 / 98 bytes, 2-byte aligned, and the dense kernels' 2-byte loads above lost badly).
