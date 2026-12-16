@@ -303,6 +303,12 @@ impl Engine for engine::Ds41<'_> {
         v.push(format!("[prompt file reads: waited {:.2} s for the pinned slots' reads, {:.2} s reading {} experts on the pass's thread; {} read into slots given up (NS_DS41_PROMPT_REFILL), {} of the layer after next (NS_DS41_PROMPT_AHEAD2)]",
                        ld(&engine::PSLOT_WAIT_NS), ld(&engine::PSYNC_NS), engine::PSYNC_N.load(std::sync::atomic::Ordering::Relaxed),
                        engine::REFILLS.load(std::sync::atomic::Ordering::Relaxed), engine::AHEAD2_READS.load(std::sync::atomic::Ordering::Relaxed)));
+        {
+            let ld = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+            let (nw, ne) = (ld(&engine::PWAVES), ld(&engine::PWAVE_EXPERTS));
+            v.push(format!("[prompt waves: {nw} waves of {ne} host / file experts (mean {:.2}), {} full, {} short by NS_DS41_PROMPT_READY_FIRST, {} experts taken ahead of one still being read]",
+                           ne as f64 / nw.max(1) as f64, ld(&engine::PWAVE_FULL), ld(&engine::PWAVE_SHORT), ld(&engine::PWAVE_JUMPS)));
+        }
         v.push(format!("[expert misses: waited {:.2} s for read-aheads, {:.2} s in the staged reads (of it {:.2} s for a staging slot), {:.2} s submitting the swaps, \
                         {:.2} s for copies the products needed]", ld(&engine::ENS_AHEAD_NS), ld(&engine::ENS_STAGE_NS), ld(&engine::ENS_SLOT_NS), ld(&engine::ENS_SWAP_NS),
                        ld(&engine::ENS_COPY_NS)));

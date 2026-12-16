@@ -203,6 +203,34 @@ fn prompt_ahead2() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| env_usize("NS_DS41_PROMPT_AHEAD2", 1) != 0)
 }
+/// With NS_DS41_PROMPT_REFILL: each wave picked when the one before is queued - the experts not staged yet that are ready
+/// (in host memory, or their read into a pinned slot done) first, in the listed order; a full wave of them, or fewer only when
+/// the listed order's next wave would wait on a read (NS_DS41_PROMPT_READY_FIRST=1; default 0: the waves in the listed order).
+/// Each expert's rows are its own (the same scatter offsets, the combine after the layer's last wave in expert order): the
+/// same numbers
+fn prompt_ready_first() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("NS_DS41_PROMPT_READY_FIRST", 0) != 0)
+}
+/// A prompt pass's next wave of at most `w` experts from `rem` (those not staged yet, in the listed order), NS_DS41_PROMPT_READY_FIRST:
+/// the ready ones in order, up to w; fewer than w ready (and more than they left) - a wave in the listed order would wait on a
+/// read - those only; none ready: the listed order's first w (as without the switch). The picks' places in `rem`, ascending
+fn ready_first_wave(rem: &[usize], w: usize, ready: impl Fn(usize) -> bool) -> Vec<usize> {
+    let w = w.max(1);
+    let r: Vec<usize> = (0..rem.len()).filter(|&i| ready(rem[i])).take(w).collect();
+    if r.is_empty() {
+        (0..rem.len().min(w)).collect()
+    } else {
+        r
+    }
+}
+/// A prompt pass's waves of host and file experts, the experts in them, the waves NS_DS41_PROMPT_READY_FIRST made short (fewer
+/// than a full wave with more left) and the experts it took ahead of an earlier one still being read
+pub static PWAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PWAVE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PWAVE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PWAVE_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PWAVE_JUMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The experts NS_DS41_PROMPT_AHEAD2 started reading
 pub static AHEAD2_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A prompt pass's experts read into pinned slots given up by earlier waves (NS_DS41_PROMPT_REFILL)
@@ -6379,7 +6407,48 @@ impl<'g> Ds41<'g> {
                     let host: Vec<usize> = away.iter().copied().filter(|&k| matches!(src[k], Src::R(_))).collect();
                     away = if prompt_files_first() { on.into_iter().chain(host).chain(rest).collect() } else { host.into_iter().chain(on).chain(rest).collect() };
                 }
-                let waves: Vec<&[usize]> = away.chunks(w).collect();
+                // the waves picked as they are staged (NS_DS41_PROMPT_READY_FIRST), else away's chunks of w in order;
+                // `staged` marks the experts already in one
+                let ready_first = refill && prompt_ready_first();
+                let mut rem: Vec<usize> = away.clone();
+                let mut staged = vec![false; need.len()];
+                let mut waves: Vec<Vec<usize>> = Vec::new();
+                let next_wave = |rem: &mut Vec<usize>, staged: &mut [bool], read: &HashMap<usize, (usize, Arc<RDone>)>| -> Option<Vec<usize>> {
+                    if rem.is_empty() {
+                        return None;
+                    }
+                    let pick: Vec<usize> = if ready_first {
+                        let pk = ready_first_wave(rem, w, |k| match src[k] {
+                            Src::R(_) => true,
+                            Src::F => read.get(&k).is_some_and(|r| r.1.is_done()),
+                            Src::V(_) => true,
+                        });
+                        // taken ahead of an earlier expert still to be read
+                        PWAVE_JUMPS.fetch_add(pk.iter().enumerate().filter(|&(j, &i)| i > j).count() as u64, std::sync::atomic::Ordering::Relaxed);
+                        if pk.len() < w && pk.len() < rem.len() {
+                            PWAVE_SHORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        pk
+                    } else {
+                        (0..rem.len().min(w)).collect()
+                    };
+                    let wave: Vec<usize> = pick.iter().map(|&i| rem[i]).collect();
+                    let mut j = 0;
+                    rem.retain(|_| {
+                        let keep = pick.binary_search(&j).is_err();
+                        j += 1;
+                        keep
+                    });
+                    for &k in &wave {
+                        staged[k] = true;
+                    }
+                    PWAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    PWAVE_EXPERTS.fetch_add(wave.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    if wave.len() == w {
+                        PWAVE_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Some(wave)
+                };
                 // the experts still to read, by their place in `away` (a wave's position wi * w ..)
                 // NS_DS41_PROMPT_AHEAD2: the layer after next's file experts (the same half of the slots), their reads started
                 // in the slots this layer's waves give up once its own are all started
@@ -6418,13 +6487,14 @@ impl<'g> Ds41<'g> {
                     }
                 }
                 let mut pending: Option<Option<i64>> = None;
-                if let Some(w0) = waves.first() {
+                if let Some(w0) = next_wave(&mut rem, &mut staged, &read) {
                     let slots: Vec<usize> = (0..w0.len()).collect();
-                    let (v, tk) = p.stage_up(&self.m, l, w0, &need, &src, &slots, &free, &read)?;
+                    let (v, tk) = p.stage_up(&self.m, l, &w0, &need, &src, &slots, &free, &read)?;
                     for (&k, b) in w0.iter().zip(v) {
                         views[k] = Some(b);
                     }
                     pending = Some(tk);
+                    waves.push(w0);
                 }
                 let ts = Instant::now();
                 self.prompt_set(p, l, x, &lists, &exids, &first, &views, &resident, &dn, total)?;
@@ -6433,28 +6503,29 @@ impl<'g> Ds41<'g> {
                     eprintln!("[layer {l}: the {} experts in VRAM multiplied in {:.1} ms]", resident.len(), ts.elapsed().as_secs_f64() * 1e3);
                 }
                 let tw = Instant::now();
-                for (wi, wave) in waves.iter().enumerate() {
+                let mut wi = 0;
+                while wi < waves.len() {
                     if let Some(Some(tk)) = pending.take() {
                         o.await_ticket(tk)?;
                     }
-                    self.prompt_set(p, l, x, &lists, &exids, &first, &views, wave, &dn, total)?;
+                    let wn = waves[wi].len();
+                    self.prompt_set(p, l, x, &lists, &exids, &first, &views, &waves[wi], &dn, total)?;
                     let done = Some(o.mark()?);
-                    free[(wi % 2) * w..(wi % 2) * w + wave.len()].fill(done);
-                    if let Some(next) = waves.get(wi + 1) {
+                    free[(wi % 2) * w..(wi % 2) * w + wn].fill(done);
+                    if let Some(next) = next_wave(&mut rem, &mut staged, &read) {
                         let h = (wi + 1) % 2;
                         let slots: Vec<usize> = (h * w..h * w + next.len()).collect();
-                        let (v, tk) = p.stage_up(&self.m, l, next, &need, &src, &slots, &free, &read)?;
+                        let (v, tk) = p.stage_up(&self.m, l, &next, &need, &src, &slots, &free, &read)?;
                         for (&k, b) in next.iter().zip(v) {
                             views[k] = Some(b);
                         }
                         pending = Some(tk);
+                        waves.push(next);
                     }
                     // the pinned slots wave wi - 1 copied from (copied up before wave wi - 1 was multiplied) take the next
-                    // experts still to read, of the waves after wi + 1 (those up to it are staged by now)
+                    // experts still to read, not staged yet (those of the waves up to wi + 1 are staged by now)
                     if refill && wi >= 1 && (!left.is_empty() || a2.is_some()) {
-                        while left.front().is_some_and(|&i| i < (wi + 2) * w) {
-                            left.pop_front();
-                        }
+                        left.retain(|&i| !staged[away[i]]);
                         let mut gone: Vec<usize> = waves[wi - 1].iter().filter_map(|k| read.get(k).map(|r| r.0)).collect();
                         let nleft = gone.len().min(left.len());
                         let spare = gone.split_off(nleft);
@@ -6476,6 +6547,7 @@ impl<'g> Ds41<'g> {
                             REFILLS.fetch_add(ks.len() as u64, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
+                    wi += 1;
                 }
                 if pipe_split() {
                     o.gpu.sync()?;
@@ -7357,5 +7429,97 @@ mod held_tests {
             release_held(&mut held, step.iter().copied());
         }
         assert!(held.iter().all(|h| !h));
+    }
+}
+
+/// NS_DS41_PROMPT_READY_FIRST's wave picks (speed round 6)
+#[cfg(test)]
+mod ready_first_tests {
+    use super::*;
+
+    #[test]
+    fn a_full_wave_of_ready_ones_in_the_listed_order() {
+        // 0..4 ready, 4 being read, 5..10 ready: the first 4 ready then 5..: 4 skipped, the wave stays full
+        let rem: Vec<usize> = (0..10).collect();
+        assert_eq!(ready_first_wave(&rem, 6, |k| k != 4), vec![0, 1, 2, 3, 5, 6]);
+        // everything ready: the listed order's first w (the wave without the switch)
+        assert_eq!(ready_first_wave(&rem, 6, |_| true), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn short_only_when_a_full_wave_would_wait() {
+        let rem: Vec<usize> = vec![7, 3, 9, 1, 8];
+        // two ready of five: those two only
+        assert_eq!(ready_first_wave(&rem, 4, |k| k == 9 || k == 8), vec![2, 4]);
+        // the last few, all ready: all of them (not short)
+        assert_eq!(ready_first_wave(&rem[3..], 4, |_| true), vec![0, 1]);
+        // none ready: the listed order's first w, as without the switch (the wait in stage_up)
+        assert_eq!(ready_first_wave(&rem, 4, |_| false), vec![0, 1, 2, 3]);
+        assert_eq!(ready_first_wave(&[], 4, |_| true), Vec::<usize>::new());
+    }
+
+    /// A layer's experts drained wave by wave while reads end at random: every expert in exactly one wave, a wave holds a
+    /// not-ready expert only when none was ready, and the scattered rows + the combine in expert order give the in-order
+    /// waves' sums bit for bit (each expert's rows at its own offsets; the combine after the last wave)
+    #[test]
+    fn every_expert_once_and_the_same_sums() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..200 {
+            let n = 1 + (rnd() % 60) as usize;
+            let w = 1 + (rnd() % 12) as usize;
+            // an expert's rows (2 a token, weights) and the time its read ends
+            let rows: Vec<Vec<f32>> = (0..n).map(|_| (0..2).map(|_| (rnd() % 1000) as f32 * 1e-3 + 1e-7).collect()).collect();
+            let ends: Vec<u64> = (0..n).map(|_| rnd() % 40).collect();
+            let combine = |dn: &[Option<Vec<f32>>]| -> f32 {
+                let mut y = 0f32;
+                for r in dn {
+                    for v in r.as_ref().unwrap() {
+                        y += v * 0.37;
+                    }
+                }
+                y
+            };
+            let mut base = vec![None; n];
+            for k in 0..n {
+                base[k] = Some(rows[k].clone());
+            }
+            let mut rem: Vec<usize> = (0..n).collect();
+            let mut dn: Vec<Option<Vec<f32>>> = vec![None; n];
+            let mut seen = vec![0; n];
+            let mut now = 0u64;
+            while !rem.is_empty() {
+                let pk = ready_first_wave(&rem, w, |k| ends[k] <= now);
+                assert!(!pk.is_empty() && pk.len() <= w, "case {case}");
+                assert!(pk.windows(2).all(|p| p[0] < p[1]));
+                let any_ready = rem.iter().any(|&k| ends[k] <= now);
+                let wave: Vec<usize> = pk.iter().map(|&i| rem[i]).collect();
+                if any_ready {
+                    assert!(wave.iter().all(|&k| ends[k] <= now), "case {case}: a not-ready expert beside a ready one");
+                    let nready = rem.iter().filter(|&&k| ends[k] <= now).count();
+                    assert_eq!(wave.len(), nready.min(w), "case {case}: a wave short with more ready");
+                } else {
+                    assert_eq!(pk, (0..rem.len().min(w)).collect::<Vec<_>>());
+                }
+                for &k in &wave {
+                    seen[k] += 1;
+                    dn[k] = Some(rows[k].clone());
+                }
+                let mut j = 0;
+                rem.retain(|_| {
+                    let keep = pk.binary_search(&j).is_err();
+                    j += 1;
+                    keep
+                });
+                now += 1 + rnd() % 5;
+            }
+            assert!(seen.iter().all(|&s| s == 1), "case {case}");
+            assert_eq!(combine(&dn).to_bits(), combine(&base).to_bits(), "case {case}");
+        }
     }
 }
