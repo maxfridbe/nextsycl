@@ -1030,6 +1030,185 @@ contexts past doc3k's 4.4K (p8k / long32k pairs not run), more than two conversa
 (unit-tested only) and a cancel arriving from another thread while a pass is in flight (unit-tested; the GPU runs cancel at a commit),
 the drives' p95/p99 per read under the pilot (round 7's replay has them; the engine's counters give means).
 
+### Speed round 9: two users served
+
+Round 8's pilot in the chat server: when two requests decode on the exact card and nothing else waits for the engine, the server
+runs them pipelined over the two cards instead of a batch pass of both (`forward_batch`). Opt-in: `NS_DS41_PAIR_SERVE=1`
+(environment.md), off by default; with it off (or on another engine) the server is what it was. Approved by the user for building
+and testing; not deployed.
+
+**Code.** The contract (`llm/contract`): `Engine::pairs()` (whether the engine pairs now) and `Engine::step_pair(lanes, pause, on)`
+- a round of two lanes, each `PairLane { sess, next, tag, cancel }` (its session, its committed token not fed yet, its request's
+id, its client's cancel); `on(lane, logits)` returns `PairFlow::Go(token)` or `Stop` (the server samples); each lane ends
+`PairEnd::Paused(next) | Done | Cancelled | Failed`. Defaults: no pairs. deepseek41 (`engine/pair.rs`): `run_ctl` is round 8's
+pipeline with the server's controls - the hands and their returns tagged (lane, request, position) and a return for another
+refused; `pause()` asked before each new pass (true: no new passes, the ones in flight land, the round returns with the lanes still
+running `Paused` and their committed token); `stop_on_end` (once a lane ends the other pauses). `Ds41::serve_pair` around it: the
+refusals, the free-VRAM guard, each part's arena made ready (`arena_for(1)`), `cand_q` cleared only with nothing in flight
+(before the round and after it has drained), `pipelining` / `FUSE_LIVE` set for the round only. `pair-check` keeps `decode_pair`
+(`run` = `run_ctl` with no pause and no stop-on-end). The server (`glue/serve/src/serve.rs`, `step_pair`).
+
+**Admission.** The engine thread decides each round, as before: prompts read first (a waiting request takes a free session and
+its prompt is read), then the decode step. Two requests decoding, none reading a prompt, no LogProbChain request stepping and the
+engine `pairs()` -> a pair round; one decoding -> `step_alone` (the solo path, the GPU argmax, unchanged); anything else ->
+`step_together` / `step_chain` as before. A third request waits in the queue as before (`--parallel 2`: both sessions are taken);
+with more sessions a waiting request pauses the round (it is then read and the requests step together, not paired).
+
+**A prompt beside a decode: pause and resume.** The round never runs beside a prompt: a request arriving while one decodes has its
+prompt read by the existing loop (a prompt of one chunk or less at once, longer ones in three-chunk groups shared by time with the
+decode), the decode paused meanwhile; once read, the two pair. So each part keeps one owner (no prompt pass and pipeline pass on a
+card at once), the big arena a prompt takes back from the lent slots is given back before the round (`arena_for(1)` at its start,
+as decode's first pass after a prompt does), and the prompt's numbers are its solo numbers (its chunks are the same). The cost is
+the running user's gap while the other's prompt is read: the whole prompt pass (measured below). Interleaving the prompt in pieces
+between the other's tokens was not built: smaller prompt pieces change the prompt's chunks (other numbers than solo) and read each
+piece's experts again (pp falls), and the pipelined prompt pass already uses both cards.
+
+**Rounds end** when a lane ends (the other then steps alone on the solo path, so a lone user keeps the solo speed and a waiting
+request is admitted), when `pause()` says so, or when the guard trips. Sampling in the round is the server's own (`sample` on the
+row: temperature, top-p, logprobs, a forced `</think>` of the think budget), as `step_together` does; a greedy request's token is the
+host argmax of its row, the solo path's the GPU argmax: the same tokens in every run below.
+
+**Fallback.** `pairs()` is false (the old paths) unless `NS_DS41_PAIR_SERVE=1`, and also with the margin gate, DRY, the towers (the
+-draft card), the Looped adapter, the vision sidecar, `NS_DS41_COLD_SKIP` or `NS_DS41_DENSE_Q4K` (the -fast card), a layout other than
+two parts in layer order, or once the guard tripped. Per request: LogProbChain requests step alone (`step_chain`), so a pair forms
+only of two others.
+
+**Cancellation and failure.** A client gone (its stream write fails, or its cancel flag) is seen at its next commit (`Stop`, its
+session clean) or, with a pass in flight, when that pass lands (`Cancelled`: the pass drained, its result dropped, the session left
+dirty: `live` cleared, so the next request in that session mounts a checkpoint or reads from the start). A failed pass (a GPU error)
+ends only its lane (`Failed`): its client gets the error - as the stream's last event when streaming (`data: {"error": ...}`, then
+`[DONE]`; before, a mid-stream failure wrote an HTTP 500 into the open stream) - its session dirty; the other lane is paused and
+goes on. An `Err` of the round itself (the pipeline's own fault) fails both, as a failed batch step did. The free-VRAM guard
+(`NS_DS41_FREE_GIB`, at least 1.5 GiB a card, at the round's start and every 32 tokens) pauses the round, and pairs stay off for the
+process.
+
+**Prompt caching (directive 1)** is the server's as before: checkpoints at the prompt's stops while it is read, the live prefix kept
+per session when a request ends clean (`live` = prompt + the tokens fed), dropped when it ends dirty.
+
+**Unit tests.** `engine::pair::tests` (14: round 8's 8 and `paused_rounds_resume_to_the_serial_tokens`, `a_pause_returns_the_committed_token_unfed`,
+`once_one_ends_the_other_pauses_and_resumes_exact`, `a_cancel_in_flight_discards_only_that_one_and_the_other_resumes_exact`,
+`a_failed_pass_fails_only_its_lane_in_rounds`, `the_server_pairs_only_the_exact_cards_plain_settings`). `serve::pair_tests` (8, the
+server's engine thread on a CPU engine whose tokens hash a session's whole history): `two_requests_decode_as_a_pair_and_each_gets_its_own_tokens`,
+`a_request_arriving_mid_generation_joins_and_both_stay_exact`, `a_cancelled_request_leaves_its_session_dirty_and_the_other_finishes_exact`
+(and the cancelled conversation's next turn exact), `a_failed_pass_fails_only_its_request`, `a_logprob_chain_request_is_not_paired`,
+`with_the_option_off_two_requests_batch_as_before`, `a_third_request_waits_and_each_is_exact`, `a_paired_conversations_next_turn_mounts_its_prefix`.
+Workspace clippy (-D warnings) clean, tests pass under `nstest.sh` (198 groups).
+
+**On the GPUs.** Harness `/var/mnt/4TBSSD/r9-serve-work` on hardac1 (`srv.sh`: one window under the cards' lock - the build copy's
+binary as a test chat server, container `r9-serve` on 127.0.0.1:8299 (never production's name or port), the exact card's env,
+`--gpu all` (production's order: the B65 first with layers 0-13, the B70 with 14-39 and the head), `--parallel 2`, `--ctx 131072`,
+the token log on; `cl.py` the streamed clients of a scenario (`scen/*.json`), `ana.py` / `spd.py` / `spd2.py` the tables; raw files
+in `out/`: `LABEL.log` the server, `LABEL.tok` its token log, `LABEL-SCENARIO-NAME.json` each client's chunks), build copy
+`/var/mnt/4TBSSD/nscopy-r9-serve` (`dist` = this round, `dist-main` = main 8d1825ce's binary, the deployed silo). Greedy
+(temperature 0), `reasoning_effort` low, 512 tokens, `--prompt-cache-mib 0` unless said (every prompt read whole, so runs compare);
+2026-12-16 21:25-23:11, production idle before each window.
+
+**Exactness: every paired request's ids are its solo request's** (the server's token log against the same window's solo request,
+all 512 or every token committed): doc3k + code started together in either order (`pair`, `pairrev`), code arriving at doc3k's
+100th token and doc3k arriving at code's (`mid`, `midrev`), the survivors and newcomers of three cancellations, a tool-call request
+beside code, code beside a LogProbChain request, the failure run's survivor - 22 conversations in windows c1, c2, f1, and the same
+in the B70-first window g1 against its own solo runs. By text (`reasoning|content`, md5 of the client's stream): doc3k e612e41a and
+code 24ab0e32 in every run of every window - main's binary solo and two users (its batch path), this build solo and paired.
+**The server's solo text is not `generate`'s**: doc3k differs from 32930ba1's ids at token 3, code from a8d414ca's at token 4, in
+main's binary the same as in this build (so not this change; the server's read is split at its prompt-cache stops, `generate`'s is
+not - the likely cause, not checked). The pair-check md5s therefore cannot be met through the chat API; the check is against the
+server's own solo ids. In the B70-first order (g1) the solo ids differ again from production's order from token 3 (another layer
+split: other partial sums).
+
+**Two users, production's order (B65 first)**: doc3k + code, 512 each, three windows of this build (p1-p3) against three of main's
+binary (m1-m3, its batch path: `forward_batch`), alternating (m1 p1 p2 m2 m3 p3); client-timed (each streamed chunk, ~a token).
+Aggregate tg while both decode (common), from the later one's 256th chunk to the first one's last (steady), the makespan from the
+first request's send to the last chunk; each user's gaps (ms, p50 / p95 / p99, max):
+
+| | common tg | steady tg | makespan s | A gaps (all) | steady gaps A / B |
+|---|---|---|---|---|---|
+| main (batch) m1 / m2 / m3 | 15.61 / 15.63 / 15.62 | 15.77 / 15.78 / 15.77 | 83.6 / 83.5 / 83.6 | 125 / 164 / 180, 7,756-7,800 | 124-125 / 162-164 / 172-175 (both) |
+| pair p1 / p2 / p3 | 20.50 / 20.46 / 20.47 | 20.68 / 20.66 / 20.66 | 68.1 / 68.2 / 68.2 | 95-96 / 133-135 / 149-150, 7,764-7,783 | 95 / 132-134 / 141-143, 92-93 / 130-131 / 148-149 |
+| **pair / batch** | **1.31x** | **1.31x** | 0.82 | | p95 -19% |
+
+One after the other (the solo runs of the same windows): doc3k tg 17.1-17.2, code 17.6-17.9 - the pair is 1.17x that. A's longest gap
+(~7.8 s) is code's prompt read after doc3k's first token in both binaries (the requests are sent 0.3 s apart; the second prompt is
+read before either decodes on). Each user's share: 10.3 tg steady each (c1), within 0.1%.
+
+**The other user's prompt beside a decode** (`midrev`: code streaming, doc3k sent at code's 100th chunk): the running user's gap
+while doc3k's 3,924-token prompt is read is the whole read - **10.77-10.81 s in both binaries** (main m1-m3 10,790-10,806 ms, pair
+10,765-10,800 ms; c1 10.80 s from the server's log; doc3k's own time to first token 10.5-10.7 s) - pause and resume as before, the
+same in both. After it the two pair: common 20.28-20.32 (main 15.53-15.56).
+
+**Two users, the B70 first** (`--gpu 0,1`, the pilot's order; one window each, g1 / gm / gp): common tg pair 26.04 / 26.09 against main's
+batch 17.17 (**1.52x**), steady gaps p95 101-103 ms (batch 143); midrev common 25.4 / 25.5 (batch 16.85). The solo runs of these windows:
+doc3k tg 18.3-18.4, code 18.7-18.9 (production's order 17.1-17.2 / 17.6-17.9) - the pair 1.40x one after the other. Production's order
+puts 26 layers and the head on the B70 (part 1) and 14 on the B65: the B70's stage (~47 ms) sets the pace and the B65 waits; the
+pilot's split (24 on the B70 first, 16 + the head on the B65) is the balanced one. The order changes every exact output (another
+split: doc3k / code differ from token 3), so it is the user's call, not this round's (below).
+
+**Cancel, failure, tools, fallback, caching** (production's order; every survivor and newcomer exact as above):
+
+- `cancel`: B (code) streaming beside A (doc3k), its client gone after 120 chunks - B ended at its 121st token (the server's log:
+  `Cancelled`, its pass in flight dropped; its 121 tokens the solo run's), A went on alone and finished exact; C (code 256), sent
+  at once, took B's session (read from the start: the session was dirty) and paired with A, exact. `cancelrev` the same with A
+  (doc3k) gone at 150. `cancelpre`: B's client gone 3 s into its doc3k prompt read: the read finishes, the first token's write fails,
+  B ends (one token); A (code, decoding beside it) paused for B's read and finished exact; C (doc3k) after it exact.
+- A slow reader (a client sleeping 50 ms a chunk, `tools`' B) holds nothing: the engine hands tokens to the request's thread through
+  its channel; B exact.
+- **Failure** (`NS_DS41_PAIR_FAIL_AT=300`, f1 / f2): the 301st served second stage, B's 151st token, failed: B's client got the error
+  as the stream's last event (`{"error": {"message": "pair: the injected failure of served pass 300 ...", "type": "server_error"}}`,
+  then `[DONE]`, f2; f1's build still wrote the old HTTP 500 into the stream), its 151 tokens the solo run's; A paused, then alone,
+  512 exact.
+- **Tool calls** beside a plain request: the tools request (315 prompt tokens, `get_weather`) paired with code: the same 110 tokens as
+  alone and the same two `tool_calls` (Paris, Oslo; `finish_reason` tool_calls); code exact.
+- **Fallback**: a LogProbChain request (`logprob_chain: true`) beside code: no pair round in that scenario (the token log), code exact
+  through `step_alone`; with `NS_DS41_PAIR_SERVE` unset the build is main (unit test); main's binary in m1-m3 is the old path.
+  -fast / -draft refuse by their settings (unit-tested `pair_refusal`; not run on the cards).
+- **Prompt caching** (k1, `--prompt-cache-mib 4096`): doc3k and code paired 128 tokens each, then each conversation's next turn
+  (its prompt, its answer, a new message) sent at once: both mounted their session's live prefix (doc3k turn 2: 4,051 of 4,072 tokens
+  `live`, 1.44 s; code: 1,761 of 1,778, 1.48 s) and the two turns paired.
+- **Temperature** (t1): a go prompt at 0.7 and a story at 1.0, 384 tokens each, one pair round of 766 tokens, both coherent (host
+  sampling, as the batch path; not reproducible by seed against solo, whose draws are on the GPU).
+
+**Free VRAM** (the token log's per-card reading every 64 tokens of a request, in decode; prompt passes not sampled): least B65 2.92
+GiB, B70 3.26 GiB (production's order, p1-p3; c2 / f1 / k1 3.03 / 3.26); B70-first g1 3.56 / 2.95. Above 1.5 everywhere; the guard
+never tripped.
+
+**Solo requests, this build against main's binary** (production's order, one request alone, client-timed): doc3k prompt-to-first-chunk
+pp over 8 pairs (m4 p4 p5 m5: four requests a window; window k's request i against window k's): main 330.8 368.5 368.9 368.4 / 308.2
+369.8 369.6 368.0, pair 309.3 369.1 369.7 368.4 / 335.1 368.1 368.3 367.8 - **ratio 1.0015, 95% CI [0.968, 1.036]**: the first request
+after each load scatters +-9% either way (331 -> 309, 308 -> 335); **the six warm pairs: 0.9992, CI [0.9963, 1.0021]**, above 0.98.
+doc3k tg 0.9995 [0.9979, 1.0011] (steady 0.9998 [0.9981, 1.0015]), n = 8. From the m1-m3 / p1-p3 windows (the server's log, 0.1 s
+resolution, n = 6): code pp 0.9978 [0.9874, 1.0084], code tg 1.0000, doc3k pp 1.011 [0.968, 1.055], doc3k tg 0.990 [0.964, 1.016] (one
+16.1 run). The solo path is the same code (`step_alone`; the pair round is reached only with two decoding).
+
+**Against the round's bars:**
+
+| item | measured | |
+|---|---|---|
+| exact outputs | every paired request = its solo request (22 conversations; g1's and gp's 8 in the B70-first order), texts e612e41a / 24ab0e32 in every run of both binaries | met (against the server's own solo; `generate`'s md5s are not the server's in main either) |
+| two users | aggregate 1.31x main's batch (20.47-20.50 against 15.61-15.63 tg), makespan 68 s against 84 | better than today |
+| per-user gaps | steady p95 130-134 ms (batch 162-164), p99 141-149 (172-175) | better than today; above round 8's 110 ms bar in this order |
+| prompt beside a decode | the running user waits the whole other prompt (doc3k: 10.8 s), as main does | unchanged |
+| cancel / failure / tools / fallback / caching | as above | met |
+| solo | doc3k pp 0.9992 [0.9963, 1.0021] warm (all 8: [0.968, 1.036]), tg 0.9995; code pp [0.987, 1.008], tg 1.000 | met |
+| free VRAM | >= 2.92 GiB a card | met |
+
+**Kept, and on in the repo's exact card** (`model-cards/llm/deepseek-v4.1-flash-1214-iq2xxs.yml`: `NS_DS41_PAIR_SERVE: "1"`; not deployed).
+In production's GPU order the pair is 1.31x the batch path for two users (1.17x one after the other), not the pilot's 1.53x: the
+order the card loads with (`--gpu all` = the weaker card first) puts 26 layers and the head on the B70 and 14 on the B65, and the B70's
+stage sets the pace. The pilot's order (the B70 first, 24 layers) gives 26.1 tg (1.52x batch, gaps p95 102 ms) and, in that one
+window, solo tg 18.3-18.9 against 17.1-17.9 - but every exact output changes with it (another split). **For the user**: load the
+exact card B70-first (`--gpu 0,1`, or a card `gpus` order) - a new baseline for every exact md5, and its solo pp / tg to measure at
+n >= 3 first.
+
+Not verified: more than two concurrent requests with `--parallel` above 2 (the pause for an admission is unit-tested only); a real
+GPU error (injected only); the -fast / -draft refusals on the cards; prompts past one chunk (16K) beside a pair (they are read in
+groups shared by time with the decode, as before; p8k / long32k not run); temperature > 0 against solo (host vs GPU draws differ);
+free VRAM during the prompt passes (sampled in decode only); the B70-first order's solo numbers at n >= 3; production itself
+(nothing deployed).
+
+**To deploy** (the user's word first): no silo or kernel change (Rust only: `llm/contract`, `llm/deepseek41`, `glue/serve`, `cli`), so
+the usual deploy of the program (`dist/nextsycl`) only; the exact card's registry entry refreshed from the card (its env gains
+`NS_DS41_PAIR_SERVE=1`; -fast and -draft untouched), then `dist/nextsycl serve restart-when-idle`. The option is per process: the card's
+server must be restarted to take it.
+
 ## The same-weights agreement question (2026-12-16)
 
 The review's "same weights, 97-98% against a record made by another path" (docs/reviews/promethevs.md) re-measured on the 1214 UD-IQ2_XXS files, exact card env, B70 + B65,
