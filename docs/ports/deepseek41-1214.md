@@ -858,6 +858,178 @@ sessions (the copy factor is round 5's replay), reads ahead given up before they
 traffic than the engine), shared stores' own reads-ahead choices (the solo ones replayed), a prompt pass beside the other
 session's decode, other prompt pairs, `-fast` / `-draft`.
 
+### Speed round 8: two sessions pipelined
+
+The pilot round 7 cleared for: two independent greedy conversations decoded together, each token's pass split where
+`forward_pass` hands the streams to the second card, so the B70 runs one conversation's layers 0-23 while the B65 finishes the
+other's 24-39 and the head. Approved by the user as an opt-in scratch pilot (exact card only, split 24, prompts read one after
+the other, no server integration, not `-fast` / `-draft`); the outside reviewer's spec is the design and the keep bar.
+
+**Reached only by its own command** (`nextsycl llm pair-check`, docs/checking.md; no variable, environment.md says so): `generate`,
+the server and every solo pass are untouched (`forward_pass` itself is not changed; `load_engine` split into `load_env` + the
+kind's load so the command can hold the engine itself, `nextsycl_llm_deepseek41::load_ds41`). Code: `llm/deepseek41/src/engine/pair.rs`
+(the pipeline, the engine's two stages, `Ds41::decode_pair`), `cli/nextsycl/src/pair_check.rs` (the command: `--mode pair`, and the
+same two jobs serially as `--mode batch` - `forward_batch`, both conversations a decode step at a time - or `--mode seq` - one after
+the other through `step`, as `generate`).
+
+- **Stages, one owner per part.** First stage (the calling thread, the B70's only driver): the embedding, the Engram's start, `run_layers`
+  on part 0, the streams read back through part 0's pinned ring into host floats. Second stage (one spawned thread, the B65's only
+  driver): the floats copied up through part 1's pinned ring, the pass's candidate blocks written into part 1's buffer, `run_layers` on
+  part 1, the head (and the towers' push, which the exact card does not load). The same calls in the same order on each card as
+  `forward_pass`; each arena made ready once (`arena_for(1)` on both parts) before either thread starts.
+- **Private per conversation**: its `Session` (raw rings, compressed and indexer keys, the mirrored source's copy on the B65, the
+  history, `gen_from`, the towers' state), its Engram fetches (carried in the hand), its sampler, its decoder state. The session moves
+  with its token by `&mut` (first stage -> hand -> second stage -> back): one token in flight per conversation, nothing of it shared.
+- **Handoff**: a channel of one hand (bounded), each tagged (conversation, position), the streams owned by the hand until the B65 has
+  copied them up; the second stage refuses a hand whose session's position is not the tag, the coordinator a pass it did not send.
+- **Shared**: the expert stores, arenas and pinned rings, each per part and driven by its single owner - two conversations' passes
+  reach a part one after the other. The one Part-level buffer a pass writes across cards - the candidate blocks the mirrored kv source
+  (20) keeps for the B65 - goes through the prompt pipeline's queue (`cand_q`, `pipelining` on) and is carried in the hand: the B65's
+  owner writes it just before that conversation's layers (written by the B70's thread directly, it would land while the B65 serves the
+  other conversation). The mirror's key uploads from the B70's thread go to the conversation's own buffers on the B65's queue, as the
+  prompt pipeline already does. No `unsafe`, no `Sync` impl: `Ds41` was already `Sync` (the prompt pipeline drives both parts from two
+  threads).
+- **Commit and failure**: the position is committed after the logits (the coordinator, then the token through the conversation's own
+  sampler - `step`'s plain path); a stage error or a cancel drains the conversation (its pass in flight waited for, its result
+  dropped), its session is discarded and the other finishes; a guard (free VRAM under `--min-free-gib`, 1.5, read every 32 commits)
+  aborts the run after draining everything.
+- **Unit tests** (`engine::pair::tests`, CPU, fake stages whose sessions hash their own history - a pass that saw another
+  conversation's state, a stale or out-of-order one, gives other tokens; latches with deadlines, no sleeps):
+  `two_conversations_get_their_serial_tokens_and_each_part_has_one_owner` (serial tokens, one thread per part, the B70 alternating,
+  positions in order, never two passes of a conversation at once), `the_first_part_runs_one_conversation_while_the_second_runs_the_other`
+  (latches: B's first stage only proceeds while A's second runs), `a_failed_second_stage_discards_that_conversation_and_the_other_finishes`,
+  `a_failed_first_stage_never_reaches_the_second_part`, `a_cancel_while_in_flight_drains_the_pass_then_discards_it`,
+  `an_early_stop_lets_the_other_run_alone_to_its_end`, `an_abort_drains_every_pass_and_fails_the_run`, `a_hand_whose_session_moved_is_refused`.
+  The workspace's clippy (-D warnings) clean and its tests pass under `nstest.sh` (198 groups; deepseek41's 42 with these 8).
+
+Harness `/var/mnt/4TBSSD/r8-pipe-work` on hardac1 (round 5's `batch.sh` with the lock on cards "0,1"; `ana.py` the tables, `check.py`
+every conversation's ids against its solo run, `sum.py` the solo runs; jobs `jobs-1.txt` .. `jobs-6.txt`, raw files in `out/`: per run
+`LABEL.json`, `LABEL-{a,b}.{txt,ids,ts,xfer}`, `LABEL.ticks`, the log), build copy `/var/mnt/4TBSSD/nscopy-r8-pipe` (`dist-main` = main
+e8fc4776, `dist` = the pilot; the deployed silo). Exact card env, `--ctx 131072` for each conversation, the engine loaded for two
+sessions (`kv` (131072, 2)), unstamped, the installed profile a fresh copy a run. 2026-12-16 19:19-20:20, six windows under the
+cards' lock (jobs-1 .. jobs-6).
+
+**Exactness: every conversation of every run is its solo run's, ids and text** (`check.py`, 24 pair-check runs): doc3k 512
+32930ba1 and code 512 a8d414ca in every doc3k + code run - `pair` (3 + 2 reverse), `batch` (3 + 2 reverse), `seq` (3), the early-EOS
+run's code, the cancel and failure runs' survivors and restarts; code 256 d7c3082b (round 5's solo text) beside doc3k 512 in `pair`
+(`p-pair256-1`); the unseen pair h2-go 512 91bc7c4d and h4-chat 320 fd862c3b (solo runs of this binary, `s-new-go-1`,
+`s-new-chat-1`) in `pair` (2), `batch`, `seq`; tiny, stopping at its EOS after 7 tokens, b1f484e8 (solo `s-eos-tiny-1`, no
+`--ignore-eos`). The solo runs of both binaries (below) kept 32930ba1 / a8d414ca.
+
+**doc3k (A, 3,924-token prompt) + code (B, 1,634), 512 tokens each, three alternating unstamped pairs** (`pair` / `batch` / `seq`
+in turn each window), plus the reverse start order (B's prompt and first pass first). Aggregate tg = tokens committed by both
+conversations in the interval, over it: common = while both decode, first 256 = from decode's start to the first conversation's
+256th token, steady = from the later conversation's 256th token to the first one's last; `seq` (no common interval) = the same
+tokens over the sum of each conversation's own interval. Makespan from the first prompt's start to the last token (the load apart):
+
+| run | steady tg | first 256 tg | common tg | makespan s (decode) |
+|---|---|---|---|---|
+| pair 1 / 2 / 3 | 26.53 / 26.45 / 26.47 | 22.65 / 22.67 / 22.70 | 24.44 / 24.41 / 24.44 | 62.1 / 62.0 / 63.0 (41.8) |
+| batch 1 / 2 / 3 | 17.28 / 17.27 / 17.32 | 14.82 / 15.53 / 15.55 | 15.97 / 16.37 / 16.40 | 84.7 / 82.8 / 84.8 (62.2-63.9) |
+| seq 1 / 2 / 3 | 19.81 / 19.77 / 19.79 | 17.31 / 17.32 / 17.33 | 18.47 / 18.46 / 18.48 | 74.2 / 74.3 / 74.8 (62.3, B's prompt inside) |
+| reverse: pair 1 / 2 | 26.58 / 26.57 | 22.71 / 22.76 | 24.49 / 24.52 | 61.8 / 62.6 |
+| reverse: batch 1 / 2 | 17.29 / 17.29 | 15.57 / 15.56 | 16.40 / 16.40 | 83.2 / 83.4 |
+| **pair / batch, per pair (median)** | **1.535 / 1.532 / 1.528 (1.532)** | 1.53 / 1.46 / 1.46 | 1.53 / 1.49 / 1.49 | 0.73 / 0.75 / 0.74 |
+| **pair / seq, per pair (median)** | **1.339 / 1.338 / 1.337 (1.338)** | 1.31 / 1.31 / 1.31 | 1.32 / 1.32 / 1.32 | 0.84 / 0.83 / 0.84 |
+
+Per user, the gaps between a conversation's tokens (ms, p50 / p95 / p99, max):
+
+| run | A first 256 | A steady | B first 256 | B steady |
+|---|---|---|---|---|
+| pair 1 / 2 / 3 | 80-81 / 134-136 / 163-164, 428-437 | 75 / 95-96 / 103-104, 117-121 | 82 / 127-130 / 179-181, 474-483 | 74-75 / 95-96 / 105-106, 115-117 |
+| reverse pair 1 / 2 | 83 / 134 / 166-168, 509-519 | 74 / 95 / 105-106, 116-118 | 81-82 / 131-133 / 175-178, 424-432 | 74 / 95-97 / 104, 114-117 |
+| batch (5 runs) | 121-122 / 170-178 / 235-388, 503-1,223 | 114-115 / 137-139 / 150-152, 159-161 | (the same: lockstep) | |
+| seq (3 runs) | 55 / 85 / 112-113, 470-479 | 49-50 / 65-66 / 74-75, 79-80 | 51 / 87-88 / 121-125, 129-131 | 49 / 63-64 / 74, 76-77 |
+
+No starvation: in the common interval each user gets 12.19-12.27 tg (the two within 0.3% in every run), steady max gap 121 ms.
+The first 256's longest gap (424-519 ms) is each conversation's first pass after the prompts (the decode's first pass: the
+reserve lent to the stores, cold experts - not split further); `seq`'s first conversation has it too (470-479 ms), batch 503-563
+(and in batch 1 two more, 596 and 1,223 ms, at tokens 143 and 145).
+
+Where the time goes (pair, from `LABEL.ticks` / `.xfer`; per pass): the B70's stage 37.7-37.9 ms mean (steady median 35.7-36.1,
+p95 53-54), the B65's 22.6-23.0 (steady median 21.6-21.8, p95 35); the B70's owner busy 99% of the decode, the B65's 62%: **the
+pipeline runs at the B70's pace** (a cycle of two of its stages, 75.6 ms, is 26.5 tg). Against the same work serially the B70's
+stage grew: `batch` takes 57.6 ms a pass for both cards' layers, `pair` 60.6 (37.8 + 22.8). The handoff itself is cheap: the hand
+waits 0.01 ms median (p95 0.03-0.41; the uneven pair 2.7-2.9) for the B65's owner; the streams' read back 0.42 ms (it waits for the tail of the B70's queue
+too), their copy up 0.03 ms to queue; a pass's logits wait 14.3-14.6 ms median for the coordinator, which is the B70's owner busy
+with the other conversation's first stage (it changes no gap: the next pass of that conversation needs the B70 anyway).
+
+Reads and waits, a token of all decode tokens (both cards summed; the engine's counters over decode):
+
+| | file reads | file wait ms | of it reads ahead ms | copies waited ms | least free VRAM GiB (B70 / B65) |
+|---|---|---|---|---|---|
+| pair (5) | 11.47-11.49 | 19.5-19.8 | 6.15-6.26 | 0.11 | 3.93-3.94 / 3.20 |
+| batch (5) | 11.47-11.49 | 15.7-16.0 | 4.58-4.64 | 0.09 | 3.93-3.94 / 3.20 |
+| seq (3) | 8.84 | 12.3 (staged; B's prompt reads apart) | 3.47-3.53 | 0.08 | 3.92 / 3.20 |
+
+The shared stores cost 30% more file reads a token than one conversation at a time (11.47 against 8.84: the two conversations'
+experts evict each other - batch pays it too, which is why batch is slower than seq), and overlapped on the drives each read waits
+longer (19.7 ms against batch's 15.8 for the same reads: x 1.25, round 7's replay measured x 1.10 steady). Free VRAM: the driver's,
+every 32 commits; never under 3.2 GiB (the decode lends the cards' reserve to the expert stores leaving the same margin in every
+mode).
+
+**The unseen uneven pair** (h2-go, A, 512 tokens, + h4-chat, B, 320; prompts of 43 / 46 tokens; pair n = 2 with both start orders,
+batch and seq n = 1): common tg pair 26.20 / 26.16, batch 17.11, seq 18.56 (pair / batch 1.53, pair / seq 1.41); its steady window
+(tokens 256-320, while both run) pair 26.60 / 26.76, batch 17.23, seq 20.52; makespan pair 38.6 / 39.7 s, batch 50.5, seq 49.6.
+B's steady gaps p95 97 / 93 ms; A, alone after B's end, runs at the solo pace (p50 52 ms).
+
+**Early EOS, cancel, failure** (doc3k + code unless said; every survivor and restart exact as above):
+
+- tiny + code without `--ignore-eos`: tiny ends at its EOS after 7 tokens, code goes on alone to 512 at the solo pace (steady p50 51 ms,
+  p95 67), both their solo runs' ids.
+- `--cancel-a 100 --restart`: A cancelled after 100 tokens (the solo run's first 100), B unaffected (a8d414ca); A's session dropped
+  first, a new one read A's prompt again and decoded it alone: 32930ba1.
+- `--fail-a 150 --restart`: an injected error in A's 151st second stage (the B65's): A's 151 committed tokens the solo run's, the session
+  discarded, B finished exact, A restarted exact.
+
+**Solo regression** (this binary, `generate`, the pilot unreached, against main e8fc4776's, alternating, unstamped, n = 3 each):
+
+| | main e8fc4776 | the pilot's binary | |
+|---|---|---|---|
+| doc3k 512, steady ms (tg whole run) | 49.74 / 49.77 / 49.79 (18.55 / 18.54 / 17.36) | 49.75 / 49.75 / 49.73 (18.54 / 18.55 / 18.54) | +0.0% |
+| code 512, steady ms (tg) | 50.34 / 50.26 / 50.29 (18.17 / 18.18 / 18.17) | 50.25 / 50.36 / 50.35 (18.19 / 18.13 / 18.14) | +0.1% |
+| doc3k pp in those runs | 336.1 / 308.0 / 335.1 | 309.3 / 304.3 / 319.2 | |
+| code pp in those runs | 176.7 / 179.0 / 180.8 | 200.7 / 178.7 / 175.6 | |
+| doc3k pp, prompt-only (`--max 16`), 10 pairs (5 main first, then 5 the pilot first) | 335.2 311.5 313.1 306.9 334.5 / 334.6 312.0 323.0 317.6 269.9: median 315.4, mean 315.8 | 311.3 270.4 318.3 312.5 312.4 / 309.9 279.6 294.3 313.8 318.7: median 311.9, mean 304.1 | -1.1% medians, -3.7% means |
+
+Decode: no change (every steady window the same to 0.1 ms, the same reads, every md5 the baseline's). pp: not separable from the
+noise at this n - main faster in 7 of the 10 prompt-only pairs, the paired differences' mean -11.7 tok/s (t = -1.4), the medians
+1.1% apart; window 4's three doc3k pairs all went to main, its code pairs split. The prompt path is the same source (`forward_pass`,
+`feed_pipelined` and the prompt waves untouched) and its hot functions compile to the same sizes in both binaries (`nm`: `moe`,
+`run_layers`, `forward_pass`, `prompt_set`, `attention`, `select`, `feed_until`; only small `Part` helpers moved by a few bytes - the
+crate's code split into codegen units differently); the per-run counters (reads, waits, the host's routing 0.12-0.13 s, the Engram) are
+the same. A 2% pp question needs ~40 pairs; not run.
+
+**Against the keep bar:**
+
+| item | bar | measured | |
+|---|---|---|---|
+| median steady aggregate against the same work serially | >= 1.3x | 1.532x against `forward_batch` (26.47 / 17.28 tg); 1.338x against one after the other (26.47 / 19.79) | met (against seq by 0.04) |
+| both users' steady p95 gap | <= 110 ms | 95-97 ms (doc3k + code, five runs, both orders); 93-97 the uneven pair | met |
+| no starvation | | each user 12.19-12.27 tg in the common interval, steady max gap 121 ms | met |
+| solo regression | <= 2% | decode 0.0% / +0.1% (steady ms, n = 3); pp -1.1% by medians, -3.7% by means of 10 prompt-only pairs, within its noise (t = -1.4) | met for decode; pp not resolved |
+| free VRAM a card | >= 1.5 GiB | 3.93 / 3.20 GiB least | met |
+| exact outputs | every md5 | every conversation's ids its solo run's (24 runs; doc3k 512 32930ba1, code 256 d7c3082b, code 512 a8d414ca, the unseen pair's) | met |
+
+**Kept** (default off, reachable only by `llm pair-check`): every item of the bar is met on what it measures - 1.53x the same work
+through `forward_batch`, 1.34x one conversation after the other, both users' steady p95 95-97 ms, no starvation, 3.2 GiB free at
+least, every output exact - with one open question on the solo side: decode is unchanged, but doc3k's pp came out 1.1% (medians) to
+3.7% (means) under main's in 10 prompt-only pairs, inside the noise, with no source change on that path. Further steps (the server, a
+prompt beside a decode, other splits) are the user's call.
+
+Measured against round 5 / 7's model (29.6 tg steady with shared stores, 1.52x one session): 26.5 (1.34x one conversation at a
+time). The model's cycle was 67.6 ms (two B70 stages of ~33.8 ms); the measured B70 stage is 37.8 ms mean, ~4 ms longer: the
+shared stores' extra reads (11.47 a token against 8.84) wait longer than the replay's x 1.10 when both cards read (x 1.25 against
+batch's same reads), and they land on the stage that sets the pace - the B65 idles 38%. What would move it (not tried here, each its own round): a split nearer the cards' pipelined balance (fewer
+layers on the B70 while two conversations run), stores kept per conversation for the hot experts (fewer evictions), the file reads of
+one conversation started during the other's stage.
+
+Not verified: a prompt read beside the other conversation's decode (excluded by the spec: prompts are read one after the other here),
+the server or any scheduling of real requests, `-fast` / `-draft` / the towers / DRY / the margin gate (the pilot refuses them),
+contexts past doc3k's 4.4K (p8k / long32k pairs not run), more than two conversations, a failure in the first (B70) stage on the GPU
+(unit-tested only) and a cancel arriving from another thread while a pass is in flight (unit-tested; the GPU runs cancel at a commit),
+the drives' p95/p99 per read under the pilot (round 7's replay has them; the engine's counters give means).
+
 ## The same-weights agreement question (2026-12-16)
 
 The review's "same weights, 97-98% against a record made by another path" (docs/reviews/promethevs.md) re-measured on the 1214 UD-IQ2_XXS files, exact card env, B70 + B65,
