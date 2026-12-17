@@ -581,6 +581,23 @@ components:
       required:
       - value
       type: object
+    PairFigures:
+      description: Two requests decoded pipelined over the cards
+      properties:
+        on:
+          description: the loaded engine can pair requests
+          type: boolean
+        rounds:
+          description: pair rounds run since it started
+          type: integer
+        tokens:
+          description: tokens decoded in pair rounds
+          type: integer
+      required:
+      - on
+      - rounds
+      - tokens
+      type: object
     RequestId:
       description: A request by its id
       properties:
@@ -615,6 +632,11 @@ components:
         mtp:
           description: a draft (multi-token prediction) is loaded
           type: boolean
+        pairs:
+          anyOf:
+          - $ref: '#/components/schemas/PairFigures'
+          - type: 'null'
+          description: two requests decoded pipelined over the cards (deepseek41 `NS_DS41_PAIR_SERVE`)
         parallel:
           description: requests made at once
           type: integer

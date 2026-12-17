@@ -124,8 +124,21 @@ pub struct ServerStatus {
     /// requests served since it started
     pub served: i64,
     pub prompt_cache: Option<CacheFigures>,
+    /// two requests decoded pipelined over the cards (deepseek41 `NS_DS41_PAIR_SERVE`)
+    pub pairs: Option<PairFigures>,
     /// shutting down once the requests running end
     pub stopping: bool,
+}
+
+/// Two requests decoded pipelined over the cards
+#[derive(Serialize, Deserialize, Rpc)]
+pub struct PairFigures {
+    /// the loaded engine can pair requests
+    pub on: bool,
+    /// pair rounds run since it started
+    pub rounds: i64,
+    /// tokens decoded in pair rounds
+    pub tokens: i64,
 }
 
 /// A request by its id

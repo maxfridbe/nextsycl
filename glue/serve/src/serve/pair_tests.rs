@@ -501,3 +501,22 @@ fn a_paired_conversations_next_turn_mounts_its_prefix() {
         idle(&srv);
     }
 }
+
+#[test]
+fn the_status_answer_is_the_declared_server_status_with_pairs_on_and_off() {
+    for on in [true, false] {
+        let (srv, _f) = server(Fake { pairs: on, ..Default::default() }, 2);
+        let (a, b) = (submit(&srv, prompt(30, 40), 30, false), submit(&srv, prompt(31, 40), 30, false));
+        std::thread::scope(|s| {
+            s.spawn(|| collect(&a, |_| {}));
+            s.spawn(|| collect(&b, |_| {}));
+        });
+        idle(&srv);
+        let v = srv.status_json();
+        if let Err(m) = rpcgen::conforms::<super::routes::ServerStatus>(&v) {
+            panic!("pairs {on}: the status is not a ServerStatus at `{}`", m.at);
+        }
+        assert_eq!(v["pairs"]["on"], json!(on));
+        assert_eq!(v["pairs"]["rounds"].as_i64().unwrap() > 0, on, "pair rounds with pairs {on}");
+    }
+}
