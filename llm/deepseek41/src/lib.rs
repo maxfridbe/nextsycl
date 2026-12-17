@@ -132,6 +132,11 @@ fn drafter_beside(f: &Gguf) -> Option<std::path::PathBuf> {
 }
 
 fn load<'g>(f: &'g Gguf, gpus: &[Arc<nextsycl_core::Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
+    Ok(Box::new(load_ds41(f, gpus, o, log)?))
+}
+
+/// The engine itself, as the registry's load makes it (`nextsycl llm pair-check` drives its pilot through this)
+pub fn load_ds41<'g>(f: &'g Gguf, gpus: &[Arc<nextsycl_core::Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<engine::Ds41<'g>> {
     // an Unsloth model with drafts asked for (NS_DS41_MTP=1), no towers of its own and its drafter file there: the model again
     // with the drafter as a further shard, its tensors renamed to the towers' (held for the process)
     let want = f.architecture() == "deepseek41" && o.draft && engine::mtp_on() && f.tensor("mtp.0.attn_norm.weight").is_none();
@@ -142,7 +147,7 @@ fn load<'g>(f: &'g Gguf, gpus: &[Arc<nextsycl_core::Gpu>], o: &LoadOptions, log:
         }
         None => f,
     };
-    Ok(Box::new(engine::Ds41::load(f, gpus, o.expert_bytes, o.mirror_bytes, o.kv, o.draft, log)?))
+    engine::Ds41::load(f, gpus, o.expert_bytes, o.mirror_bytes, o.kv, o.draft, log)
 }
 
 // ---- the contract's opaque handles over this engine's own types

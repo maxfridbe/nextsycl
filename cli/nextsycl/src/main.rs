@@ -23,6 +23,7 @@ mod image;
 mod video;
 mod service;
 mod served;
+mod pair_check;
 
 use nextsycl_llm::sampling::{dist_top_k, sample_top_k, Rng};
 use nextsycl_models::{config, registry as models};
@@ -187,6 +188,15 @@ pub(crate) fn engines() -> Vec<EngineKind> {
 fn load_engine<'g>(f: &'g Gguf, gpus: &[std::sync::Arc<nextsycl_core::Gpu>], o: LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>, String> {
     let kinds = engines();
     let k = nextsycl_llm::kind_for(&kinds, f)?;
+    load_env(f, gpus, log)?;
+    (k.load)(f, gpus, &o, log).map_err(|e| e.0)
+}
+
+/// The settings a load of `f` on `gpus` reads, set: the --opt-NAMEs, then the silo variant's (`load_engine`'s first half;
+/// `llm pair-check` loads its engine directly after it)
+fn load_env(f: &Gguf, gpus: &[std::sync::Arc<nextsycl_core::Gpu>], log: &mut dyn FnMut(String)) -> Result<(), String> {
+    let kinds = engines();
+    let k = nextsycl_llm::kind_for(&kinds, f)?;
     // the --opt-NAMEs: the variables the engine and its kernels read, set before it loads (no other thread reads the
     // environment yet: the server's start after the load)
     for (var, v) in opt_env(&llm_options(k), nextsycl_core::At::Load, k.name)? {
@@ -198,7 +208,7 @@ fn load_engine<'g>(f: &'g Gguf, gpus: &[std::sync::Arc<nextsycl_core::Gpu>], o: 
     for line in nextsycl_core::apply_variant_settings(k.archs, &on, &llm_options(k)).map_err(|e| e.0)? {
         log(line);
     }
-    (k.load)(f, gpus, &o, log).map_err(|e| e.0)
+    Ok(())
 }
 
 /// The chat template of the engine serving `f`
@@ -1232,6 +1242,8 @@ fn llm(cfg: &nextsycl_models::Config, args: &[String]) -> Result<(), String> {
         Some("generate") => generate(args),
         Some("spec-check") => spec_check(args),
         Some("batch-check") => batch_check(args),
+        // DeepSeek-V4.1's two-conversation pipelined decode pilot (speed round 8) against the same jobs serially
+        Some("pair-check") => pair_check::run(args),
         // no GPU: a DSpark drafter file's MXFP4 experts as Q2_K (DeepSeek's), MiniMax's Q8_0 drafter as q4_K / q5_K (--type), or Muse
         // Glimmer's DFlash drafter (no Markov head) as q4_K / q3_K / q2_K (--type)
         Some("requant-draft") if args.len() == 3 => nextsycl_llm_deepseek41::requant::draft_file(Path::new(&args[1]), Path::new(&args[2])),

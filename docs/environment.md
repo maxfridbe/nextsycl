@@ -1050,6 +1050,10 @@ engine's settings (NS_PREFETCH, NS_NGRAM, NS_PREFILL_CHUNK, NS_PROFILE, ...).
 | `NS_DS41_ATTN_KB` | 32 | Experiment: cells a decode attention split takes | kernels:llm deepseek41 |
 | `NS_DS41_ATTN_G` | 8 from 64 rows, else 2 | Experiment: groups of 8 heads an attention work-group takes | kernels:llm deepseek41 |
 
+deepseek41's two-conversation pipelined decode (speed round 8, docs/ports/deepseek41-1214.md) has no variable: it is reached only
+by its own command, `nextsycl llm pair-check` (docs/checking.md), and is off everywhere else - `generate`, the server and the
+solo path never run it.
+
 ### museglimmer
 
 Muse Glimmer 30B (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`).

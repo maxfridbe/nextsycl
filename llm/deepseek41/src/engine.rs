@@ -27,6 +27,10 @@ use nextsycl_gguf::{GType, Tensor};
 
 use nextsycl_llm::{GpuInfo, Sampler, Tap};
 
+/// speed round 8's pilot: two conversations' decode pipelined over the two parts (`nextsycl llm pair-check` only)
+mod pair;
+pub use pair::{End as PairEndKind, PairEnd, PairJob, PairOut, Tick as PairTick};
+
 /// float32 values expanded per matrix chunk (128 MiB)
 const SCRATCH: usize = 32 << 20;
 /// the decode kernels take up to this many rows (tokens) at once

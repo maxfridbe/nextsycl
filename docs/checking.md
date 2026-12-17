@@ -6,6 +6,12 @@
   step compared by cosine, the next token and the top logits.
 - `nextsycl batch-check <model> [--prompts "a|b"] [--n N]`: conversations decoded together against each decoded
   alone - the same greedy tokens, the logits exactly equal - and the speed of both.
+- `nextsycl llm pair-check <deepseek41 model> --prompt-file A --prompt-file-b B --max N [--max-b M] --mode pair|batch|seq
+  [--first b] [--ignore-eos] [--cancel-a K | --fail-a K] [--restart] --out PREFIX`: speed round 8's pilot (DeepSeek-V4.1 on
+  two cards, docs/ports/deepseek41-1214.md): two greedy conversations, prompts read one after the other, then decoded pipelined
+  over the cards (`pair`) or the same jobs serially (`batch`: `forward_batch`, both a step at a time; `seq`: one after the
+  other as `generate`); each conversation's text as `generate` prints it (its md5 the solo run's), ids, commit times, the
+  passes' stage times, free VRAM (under `--min-free-gib`, 1.5: aborted). Nothing else reaches the pilot.
 - `nextsycl spec-check <model> --prompt-file F [--rows 2..5]`: verify passes against one-token decode - must stay
   0 difference (greedy output with MTP equals greedy output without); `--layers [--at N] [--row k]` compares every
   named step of one row against a one-token pass, to find where they part. Check a long prompt too (past 2,048
