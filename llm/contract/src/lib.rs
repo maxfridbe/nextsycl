@@ -62,6 +62,36 @@ impl<F: FnMut(&[f32]) -> u32> Sampler for F {
     }
 }
 
+/// A conversation in `Engine::step_pair`: its session, the token committed and not fed yet, the request it belongs to
+/// (a pass that comes back tagged for another is refused), and its client's cancel
+pub struct PairLane<'a> {
+    pub sess: &'a mut Session,
+    pub next: u32,
+    pub tag: u64,
+    pub cancel: &'a std::sync::atomic::AtomicBool,
+}
+
+/// What the caller makes of a pair lane's logits
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PairFlow {
+    /// its next token (committed: fed by the lane's next pass)
+    Go(u32),
+    /// it ends here (a stop token, its length, its client gone)
+    Stop,
+}
+
+/// How a lane left a `step_pair` round
+#[derive(Debug, Clone, PartialEq)]
+pub enum PairEnd {
+    /// the round paused: this token is committed and not fed yet
+    Paused(u32),
+    Done,
+    /// cancelled: its session is dirty
+    Cancelled,
+    /// a pass failed: its session is dirty
+    Failed(String),
+}
+
 /// An engine's conversation state (its caches at a position), behind `Session`
 pub trait SessionState: Any + Send {
     /// tokens read so far
@@ -255,6 +285,21 @@ pub trait Engine: Send + Sync {
     /// the next committed token(s) of each conversation, each as `step` alone would commit them
     fn step_many(&self, _s: &mut [&mut Session], _d: &mut [&mut Decoder], _smp: &mut [&mut dyn Sampler], _tap: Tap) -> Result<Vec<Vec<u32>>> {
         Err(Error("this engine steps one conversation at a time".into()))
+    }
+    /// whether `step_pair` decodes two conversations pipelined over the cards now (the engine's option on, a layout and
+    /// settings it supports); the server asks before each round
+    fn pairs(&self) -> bool {
+        false
+    }
+    /// Two conversations decoded pipelined (one card runs one's token while the other card finishes the other's), each
+    /// token as its own plain one-token pass would make it: `on(lane, logits)` decides each lane's next token (the
+    /// caller samples), lanes alternate while both run. Before each new pass `pause()` is asked; true: no new passes,
+    /// the ones in flight finish, and the round returns. The round also returns once a lane ends (stopped, cancelled:
+    /// its `cancel` set, a pass in flight then dropped, or failed), the other paused. Each lane's end: `Paused(next)`
+    /// (its committed token not fed yet), `Done`, `Cancelled` or `Failed` (a session left cancelled or failed is
+    /// dirty: the caller reads its next prompt from scratch). An `Err` is the round's own failure (no lane state kept).
+    fn step_pair(&self, _lanes: Vec<PairLane<'_>>, _pause: &dyn Fn() -> bool, _on: &mut dyn FnMut(usize, &[f32]) -> PairFlow) -> Result<Vec<PairEnd>> {
+        Err(Error("this engine decodes no pairs".into()))
     }
 
     fn save(&self, s: &Session) -> Result<Checkpoint>;

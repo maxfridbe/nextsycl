@@ -249,6 +249,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                         PairEndKind::Done => "done".into(),
                         PairEndKind::Cancelled => "cancelled".into(),
                         PairEndKind::Failed(m) => format!("failed: {m}"),
+                        PairEndKind::Paused(t) => format!("paused at {t}"),
                     };
                 }
                 ticks = tk.into_iter().map(|t| (jobs[idx[t.sid]].name, t.pos, since(t.t0), since(t.t1), since(t.t2), since(t.t3), since(t.t4))).collect::<Vec<_>>();

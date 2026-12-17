@@ -44,7 +44,8 @@
 //! Up to `--parallel` requests (NS_PARALLEL, default 2) decode together: an engine thread owns that many sessions,
 //! reads a new request's prompt into a free one, and steps every active session at once (`Engine::forward_batch`: the
 //! weights read once for all of them; each row as its own pass would be) - one active request decodes alone, with
-//! the draft block. The rest wait in order. The prompt cache (cache.rs, --prompt-cache-mib) keeps the
+//! the draft block. An engine that decodes pairs (`Engine::pairs`: deepseek41 with NS_DS41_PAIR_SERVE=1) runs two requests
+//! decoding together pipelined over its two cards instead (`step_pair`, below). The rest wait in order. The prompt cache (cache.rs, --prompt-cache-mib) keeps the
 //! conversation state at three points of every prompt - the end of its first turn (a system prompt other
 //! conversations share), the start of its last user turn (an edited or regenerated message), its end (the next turn
 //! of the conversation) - and a request mounts the longest cached prefix of its tokens, or continues the live
@@ -72,6 +73,8 @@ use serde_json::{json, Value};
 use nextsycl_llm::sampling::{sample, Rng};
 
 pub mod routes;
+#[cfg(test)]
+mod pair_tests;
 
 /// The chat server's routes, described (`nextsycl gen-api`: docs/api/llm.openapi.yml)
 pub fn route_infos() -> Vec<rpcgen::RouteInfo> {
@@ -124,6 +127,12 @@ pub struct Server {
     tele: Arc<Telemetry>,
     /// origins beyond the loopback ones a browser may call from
     cors: Vec<String>,
+    /// pair rounds run (`step_pair`) and the tokens they committed, for status
+    pair_rounds: AtomicU64,
+    pair_tokens: AtomicU64,
+    /// NS_SERVE_TOKEN_LOG (a measurement): every committed token as a line `request n token seconds` (seconds since the
+    /// server started), and each pair round's start and end as `# pair ...` lines
+    token_log: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
 }
 
 /// A chat request, from either API.
@@ -320,6 +329,11 @@ struct Active {
     think: Option<usize>,
     /// the token its next draw must be (`</think>`: the budget spent)
     force: Option<u32>,
+    /// its session's state is not what it holds (a pair round cancelled or failed it with a pass in flight): the next
+    /// request in that session reads its prompt from the cache or from the start
+    dirty: bool,
+    /// a pair round's pass of it failed: its client gets this error
+    fail: Option<String>,
 }
 
 /// A prompt being read into its session: up to `at`, from `from` (`source`), the stops still ahead
@@ -393,6 +407,9 @@ fn fresh_seed(id: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
 }
+
+/// An error `chat` already sent in its stream (the route answers nothing more)
+pub(crate) const STREAMED: &str = "(sent in the stream) ";
 
 /// Prefixes shorter than this are read again rather than cached
 const MIN_CHECKPOINT: usize = 64;
@@ -608,7 +625,9 @@ impl Server {
         Ok(Server { engine, tok, chat, name, max_ctx, slot_ctx, default_effort, queue: Mutex::new(VecDeque::new()), wake: std::sync::Condvar::new(),
                     inflight: AtomicU64::new(0), parallel, default_max, think_budget, think_end, cache: Mutex::new(cache),
                     live_lens: Mutex::new(vec![0; parallel]), started: Instant::now(), loaded_at: crate::idle::wall(), last_end: Mutex::new(None), running: Mutex::new(Default::default()),
-                    done: Mutex::new(VecDeque::new()), next_id: AtomicU64::new(1), keep, tele, cors })
+                    done: Mutex::new(VecDeque::new()), next_id: AtomicU64::new(1), keep, tele, cors, pair_rounds: AtomicU64::new(0), pair_tokens: AtomicU64::new(0),
+                    token_log: std::env::var("NS_SERVE_TOKEN_LOG").ok().filter(|p| !p.is_empty())
+                        .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(|f| Mutex::new(std::io::BufWriter::new(f))) })
     }
 
     /// The checkpoint positions of a prompt: the end of its first turn and the start of its last user turn (each
@@ -725,6 +744,7 @@ impl Server {
                "context": self.max_ctx, "contexts": self.slot_ctx, "mtp": self.engine.has_draft(), "parallel": self.parallel, "gpus": gpus,
                "busy": !running.is_empty(), "running": running.first().cloned(), "active": running,
                "waiting": self.queue.lock().unwrap().len(), "served": self.next_id.load(Ordering::Relaxed) - 1,
+               "pairs": {"on": self.engine.pairs(), "rounds": self.pair_rounds.load(Ordering::Relaxed), "tokens": self.pair_tokens.load(Ordering::Relaxed)},
                "prompt_cache": cache, "stopping": STOP.load(Ordering::SeqCst)})
     }
 
@@ -855,9 +875,13 @@ impl Server {
                 job.max = job.max.min(slots[slot].sess.max_ctx() - job.ids.len() - 1);
                 match self.begin_read(&mut slots[slot], &job.ids) {
                     Ok(rd) => {
+                        if self.token_log.is_some() {
+                            self.log_line(&format!("read-begin {} {} slot {slot} from {} {}", job.id, job.ids.len(), rd.from, rd.source));
+                        }
                         let think = job.think;
                         active.push(Active { job, slot, dec: None, logits: None, pending: None, n: 0, committed: Vec::new(), accepted: 0,
-                                             drafted: 0, finish: None, turn: Vec::new(), reading: Some(rd), think, force: None });
+                                             drafted: 0, finish: None, turn: Vec::new(), reading: Some(rd), think, force: None, dirty: false,
+                                             fail: None });
                     }
                     Err(e) => {
                         let _ = job.tx.send(Ev::Fail(e));
@@ -901,6 +925,9 @@ impl Server {
                         decoding = true;
                         read_after = read_after.max(Instant::now() + last_group);
                         let rd = a.reading.take().unwrap();
+                        if self.token_log.is_some() {
+                            self.log_line(&format!("read-end {} {} {:.3}", a.job.id, a.job.ids.len(), rd.t0.elapsed().as_secs_f64()));
+                        }
                         slots[a.slot].live = a.job.ids.clone();
                         let _ = a.job.tx.send(Ev::Read { from: rd.from, source: rd.source, seconds: rd.t0.elapsed().as_secs_f64(), saved: rd.saved });
                         a.logits = Some(logits);
@@ -961,8 +988,13 @@ impl Server {
                 }
             }
             if r.is_ok() && rest.iter().any(|a| a.finish.is_none()) {
-                r = if rest.iter().filter(|a| a.finish.is_none()).count() == 1 {
+                let live = rest.iter().filter(|a| a.finish.is_none()).count();
+                // two requests and nothing else to serve (no prompt being read, no LogProbChain request stepping, no free
+                // session a waiting request could take): the engine's pair round, when it decodes pairs
+                r = if live == 1 {
                     self.step_alone(&mut slots, &mut rest, &mut rng, &mut none)
+                } else if live == 2 && rest.len() == 2 && active.is_empty() && readers.is_empty() && self.engine.pairs() {
+                    self.step_pair(&mut slots, &mut rest, &mut rng)
                 } else {
                     self.step_together(&mut slots, &mut rest, &mut rng, &mut none)
                 };
@@ -989,10 +1021,19 @@ impl Server {
                         a.drafted += dr;
                     }
                     let sl = &mut slots[a.slot];
-                    let fed = sl.sess.pos().saturating_sub(a.job.ids.len()).min(a.committed.len());
-                    sl.live = a.job.ids.clone();
-                    sl.live.extend_from_slice(&a.committed[..fed]);
-                    let _ = a.job.tx.send(Ev::End { finish, accepted: a.accepted, drafted: a.drafted });
+                    if a.dirty {
+                        // nothing of it is a prefix to continue from
+                        sl.live.clear();
+                    } else {
+                        let fed = sl.sess.pos().saturating_sub(a.job.ids.len()).min(a.committed.len());
+                        sl.live = a.job.ids.clone();
+                        sl.live.extend_from_slice(&a.committed[..fed]);
+                    }
+                    self.log_end(a.job.id, finish);
+                    let _ = match a.fail.take() {
+                        Some(e) => a.job.tx.send(Ev::Fail(e)),
+                        None => a.job.tx.send(Ev::End { finish, accepted: a.accepted, drafted: a.drafted }),
+                    };
                     self.inflight.fetch_sub(1, Ordering::SeqCst);
                 } else {
                     i += 1;
@@ -1079,6 +1120,14 @@ impl Server {
     /// A committed token of `a`'s: to its request (or the end, at a stop token or its limit)
     fn commit(&self, a: &mut Active, y: u32, lp: Option<Value>) {
         a.committed.push(y);
+        if let Some(l) = &self.token_log {
+            let _ = writeln!(l.lock().unwrap(), "{} {} {y} {:.6}", a.job.id, a.committed.len(), self.started.elapsed().as_secs_f64());
+            // each card's free VRAM every 64 tokens of a request (GiB, the cards in the engine's order)
+            if a.committed.len().is_multiple_of(64) {
+                let f: Vec<String> = self.engine.gpu_info().iter().map(|g| g.free.map_or("-1".into(), |b| format!("{:.3}", b as f64 / (1u64 << 30) as f64))).collect();
+                self.log_line(&format!("free {}", f.join(" ")));
+            }
+        }
         if a.finish.is_some() {
             return;
         }
@@ -1212,6 +1261,112 @@ impl Server {
                 self.commit(&mut active[i], y, lp);
             }
         }
+        Ok(())
+    }
+
+    /// A line in the token log (NS_SERVE_TOKEN_LOG), flushed
+    fn log_line(&self, line: &str) {
+        if let Some(l) = &self.token_log {
+            let mut w = l.lock().unwrap();
+            let _ = writeln!(w, "# {:.6} {line}", self.started.elapsed().as_secs_f64());
+            let _ = w.flush();
+        }
+    }
+
+    fn log_end(&self, rid: u64, finish: &str) {
+        if self.token_log.is_some() {
+            self.log_line(&format!("end {rid} {finish}"));
+        }
+    }
+
+    /// Two active and nothing else to serve, on an engine that decodes pairs: a round of `Engine::step_pair` - the two
+    /// decoded pipelined over the cards, each token drawn here from its own row (as `step_together` draws: temperature,
+    /// top-p, the logprobs, a forced `</think>`) - until one ends (the other then steps alone, with its own path's speed)
+    /// or a waiting request could take a free session (it is read first, as beside any decode). A request whose pass
+    /// failed gets the error, one cancelled (its client gone) ends; both leave their session dirty. The other goes on.
+    fn step_pair(&self, slots: &mut [Slot], active: &mut [Active], rng: &mut Rng) -> Result<(), String> {
+        // each one's committed token not fed yet: drawn from its prompt's logits, or what its own steps committed
+        for a in active.iter_mut() {
+            if a.finish.is_some() {
+                continue;
+            }
+            if let Some(mut d) = a.dec.take() {
+                let (dr, ac) = d.drafts();
+                a.accepted += ac;
+                a.drafted += dr;
+                a.pending = d.pending();
+            }
+            if let Some(l) = a.logits.take() {
+                let y = a.force.take().unwrap_or_else(|| sample(&l, a.job.temp, a.job.top_p, rng));
+                let lp = a.job.logprobs.map(|k| logprob_entry(&self.tok, &l, y, k));
+                self.commit(a, y, lp);
+                a.pending = Some(y);
+            }
+            if a.pending.is_none() {
+                return Err("a request without logits or a token to feed".into());
+            }
+        }
+        // the lanes in session order (active is sorted by slot)
+        let idx: Vec<usize> = (0..active.len()).filter(|i| active[*i].finish.is_none()).collect();
+        if idx.len() != 2 {
+            return Ok(()); // one ended at its first token: the other steps alone next round
+        }
+        let want: Vec<usize> = idx.iter().map(|i| active[*i].slot).collect();
+        let nexts: Vec<u32> = idx.iter().map(|i| active[*i].pending.unwrap_or_default()).collect();
+        let tags: Vec<u64> = idx.iter().map(|i| active[*i].job.id).collect();
+        let cancels: Vec<Arc<AtomicBool>> = idx.iter().map(|i| active[*i].job.cancel.clone()).collect();
+        let free_slot = self.parallel > 2;
+        let pause = || free_slot && !self.queue.lock().unwrap().is_empty();
+        let mut n_tok = 0u64;
+        self.log_line(&format!("pair start {} {}", tags[0], tags[1]));
+        let ends = {
+            let mut sess: Vec<&mut Session> = slots.iter_mut().enumerate().filter(|(si, _)| want.contains(si)).map(|(_, s)| &mut s.sess).collect();
+            let mut lanes = Vec::with_capacity(2);
+            for ((s, &next), (&tag, c)) in sess.iter_mut().zip(&nexts).zip(tags.iter().zip(&cancels)) {
+                lanes.push(nextsycl_llm::PairLane { sess: s, next, tag, cancel: c });
+            }
+            let mut on = |li: usize, l: &[f32]| -> nextsycl_llm::PairFlow {
+                let a = &mut active[idx[li]];
+                let y = a.force.take().unwrap_or_else(|| sample(l, a.job.temp, a.job.top_p, rng));
+                let lp = a.job.logprobs.map(|k| logprob_entry(&self.tok, l, y, k));
+                self.commit(a, y, lp);
+                n_tok += 1;
+                if a.finish.is_none() && a.job.cancel.load(Ordering::Relaxed) {
+                    a.finish = Some("client gone");
+                }
+                if a.finish.is_some() { nextsycl_llm::PairFlow::Stop } else { nextsycl_llm::PairFlow::Go(y) }
+            };
+            self.engine.step_pair(lanes, &pause, &mut on)
+        };
+        self.pair_rounds.fetch_add(1, Ordering::Relaxed);
+        self.pair_tokens.fetch_add(n_tok, Ordering::Relaxed);
+        let ends = ends.map_err(|e| e.0)?;
+        if ends.len() != 2 {
+            return Err(format!("a pair round returned {} lanes", ends.len()));
+        }
+        let mut said = Vec::new();
+        for (&i, e) in idx.iter().zip(ends) {
+            let a = &mut active[i];
+            a.pending = None;
+            said.push(format!("{}:{e:?}", a.job.id));
+            match e {
+                nextsycl_llm::PairEnd::Paused(y) => a.pending = Some(y),
+                nextsycl_llm::PairEnd::Done => {
+                    a.finish.get_or_insert("stop");
+                }
+                nextsycl_llm::PairEnd::Cancelled => {
+                    a.finish = Some("client gone");
+                    a.dirty = true;
+                }
+                nextsycl_llm::PairEnd::Failed(m) => {
+                    eprintln!("[request #{}: its pair pass failed: {m}]", a.job.id);
+                    a.finish = Some("error");
+                    a.fail = Some(m);
+                    a.dirty = true;
+                }
+            }
+        }
+        self.log_line(&format!("pair end {n_tok} {}", said.join(" ")));
         Ok(())
     }
 
@@ -1409,6 +1564,16 @@ impl Server {
             let (next, lp) = match rx.recv() {
                 Ok(Ev::Tok(y, lp)) => (y, lp),
                 Ok(Ev::End { finish, accepted, drafted }) => break (finish, accepted, drafted),
+                // a failure after the answer began streaming (a failed pass of a pair round): the error as the stream's
+                // last event - an HTTP error status cannot follow the 200 already sent
+                Ok(Ev::Fail(e)) if stream => {
+                    let _ = match api {
+                        Api::OpenAi => write!(s, "data: {}\n\ndata: [DONE]\n\n", json!({"error": {"message": e, "type": "server_error"}})),
+                        Api::Lines => writeln!(s, "{}", json!({"error": e, "done": true})),
+                    };
+                    let _ = s.flush();
+                    return Err(format!("{STREAMED}{e}"));
+                }
                 Ok(Ev::Fail(e)) => return Err(e),
                 Ok(Ev::Read { .. }) => continue,
                 Err(_) => return Err("the engine ended the request".into()),

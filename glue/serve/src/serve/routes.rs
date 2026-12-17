@@ -361,11 +361,13 @@ fn chat_with(s: &Server, cx: &mut Cx, body: &Value, api: Api) {
     // a request that ended on an error is still recorded
     if let Some(mut row) = s.running.lock().unwrap().remove(&rid) {
         row["state"] = json!("failed");
-        row["error"] = json!(r.as_ref().err());
+        row["error"] = json!(r.as_ref().err().map(|e| e.trim_start_matches(super::STREAMED)));
         s.remember(row);
     }
     if let Err(e) = r {
-        cx.json(500, &json!({"error": {"message": e}}));
+        if !e.starts_with(super::STREAMED) {
+            cx.json(500, &json!({"error": {"message": e}}));
+        }
     }
 }
 

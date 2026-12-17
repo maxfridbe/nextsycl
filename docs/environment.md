@@ -96,6 +96,7 @@ Settings the program turns into the chat server's flags and container; a registr
 | `NS_NAME` | glm-5.3-flash-uncensored | the model name the chat server answers as (--name) | cli (llm start) |
 | `NS_NO_MTP` | off | 1: decode without the draft block (--no-mtp) | cli (llm start) |
 | `NS_PARALLEL` | 2 | requests decoded together (--parallel) | cli (llm start) |
+| `NS_SERVE_TOKEN_LOG` | unset | a measurement: a file the chat server appends every committed token to (`request n token seconds`, seconds since the server started) and, as `# seconds ...` lines, each prompt read's begin and end (`read-begin R tokens slot S from F SOURCE`, `read-end R tokens seconds`), each pair round's start and end (`pair start A B`, `pair end tokens A:end B:end`) and each request's end (`end R finish`); unset: nothing written | serve (llm server) |
 | `NS_PROMPT_CACHE_MIB` | 4096 | host memory for the prompt cache, MiB (0: off) (--prompt-cache-mib) | cli (llm start) |
 | `NS_QW_*` | none | every NS_QW_ setting in nextsycl.conf or the environment is passed into the chat server's container (a registry entry's own value wins) | cli (llm start) |
 | `NS_DS2_*` | none | every NS_DS2_ setting (the deepseek2 engine's) is passed into the chat server's container the same way | cli (llm start) |
@@ -1050,9 +1051,11 @@ engine's settings (NS_PREFETCH, NS_NGRAM, NS_PREFILL_CHUNK, NS_PROFILE, ...).
 | `NS_DS41_ATTN_KB` | 32 | Experiment: cells a decode attention split takes | kernels:llm deepseek41 |
 | `NS_DS41_ATTN_G` | 8 from 64 rows, else 2 | Experiment: groups of 8 heads an attention work-group takes | kernels:llm deepseek41 |
 
-deepseek41's two-conversation pipelined decode (speed round 8, docs/ports/deepseek41-1214.md) has no variable: it is reached only
-by its own command, `nextsycl llm pair-check` (docs/checking.md), and is off everywhere else - `generate`, the server and the
-solo path never run it.
+| `NS_DS41_PAIR_SERVE` | 0 | 1 (set on the exact 1214 card only): the chat server decodes two requests pipelined over the two cards (speed round 9, docs/ports/deepseek41-1214.md) - when two decode and nothing else waits for the engine, a round of `step_pair` (one card runs one request's token while the other finishes the other's) instead of a batch pass of both; a request alone, a prompt being read, a LogProbChain request, a third waiting all keep the old paths. Refused (the old paths) with the margin gate, DRY, the towers, the Looped adapter, the vision sidecar, `NS_DS41_COLD_SKIP` or `NS_DS41_DENSE_Q4K` (the -fast card), and after the free-VRAM guard tripped (`NS_DS41_FREE_GIB`, at least 1.5 GiB a card, read at each round's start and every 32 tokens: the round pauses and pairs stay off for the process) | llm deepseek41 |
+| `NS_DS41_PAIR_FAIL_AT` | unset | a test hook: the server's pair rounds' Nth pass on the second card (from 0, counted over the process) fails as a GPU error would - that request gets the error, the other goes on | llm deepseek41 |
+
+The two-conversation pilot itself (speed round 8) is also reached by its own command, `nextsycl llm pair-check` (docs/checking.md),
+which needs no variable; `generate` and the solo path never run it.
 
 ### museglimmer
 

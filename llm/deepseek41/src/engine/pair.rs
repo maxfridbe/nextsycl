@@ -22,7 +22,7 @@ use std::time::Instant;
 use nextsycl_core::{DevBuf, Error, Result};
 use nextsycl_llm::Sampler;
 
-use super::{commit, engram, f32s, mtp_greedy, Ds41, Session, FUSE_LIVE};
+use super::{cold_skip, commit, dense_q4k, engram, f32s, keep_free, mtp_greedy, Ds41, Session, FUSE_LIVE};
 
 /// The two halves of a token's pass. `first` runs on the caller's thread only and `second` on one other thread only: each
 /// part has one owner. `Sync` because the second thread borrows it; nothing here needs more than that.
@@ -62,6 +62,8 @@ pub enum End {
     Cancelled,
     /// a stage failed (its session is dirty: discard it)
     Failed(String),
+    /// the round paused (`run_ctl`'s pause, or the other conversation ended): this token is committed and not fed yet
+    Paused(u32),
 }
 
 /// One pass's times: the first stage's start and end (the hand made), the second's start and end, the commit
@@ -78,6 +80,7 @@ pub struct Tick {
 
 struct Hand<'s, S: Stages> {
     sid: usize,
+    tag: u64,
     pos: usize,
     tok: u32,
     sess: &'s mut S::Sess,
@@ -88,6 +91,7 @@ struct Hand<'s, S: Stages> {
 
 struct Back<'s, S: Stages> {
     sid: usize,
+    tag: u64,
     pos: usize,
     sess: &'s mut S::Sess,
     out: Result<S::Out>,
@@ -104,11 +108,23 @@ enum Lane<'s, T> {
 /// order and the first part takes them first come, first served (alternating while both run). `cancel[i]` set: lane i is
 /// discarded at its next turn (a pass in flight is waited for first). An `Abort` or a stage panicking ends the run with an
 /// error after every pass in flight is back.
-pub(crate) fn run<'s, S: Stages>(st: &S, lanes: Vec<(&'s mut S::Sess, u32)>, cancel: &[AtomicBool], mut on_out: impl FnMut(usize, S::Out) -> Next)
+pub(crate) fn run<S: Stages>(st: &S, lanes: Vec<(&mut S::Sess, u32)>, cancel: &[AtomicBool], on_out: impl FnMut(usize, S::Out) -> Next)
                                  -> Result<(Vec<End>, Vec<Tick>)> {
+    let flags: Vec<&AtomicBool> = cancel.iter().collect();
+    let tags: Vec<u64> = (0..lanes.len() as u64).collect();
+    run_ctl(st, lanes, &tags, &flags, &|| false, false, on_out)
+}
+
+/// `run` with the server's controls (speed round 9): each lane's `tags` entry (its request; a pass that comes back tagged
+/// otherwise is refused), its client's cancel flag, `pause` (asked before each new pass: true, no new passes - the ones in
+/// flight land and the round returns, the lanes still running `Paused` with their committed token) and `stop_on_end` (once
+/// a lane ends, the others pause: the caller then runs a lone conversation its own way and takes new work).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_ctl<'s, S: Stages>(st: &S, lanes: Vec<(&'s mut S::Sess, u32)>, tags: &[u64], cancel: &[&AtomicBool], pause: &dyn Fn() -> bool, stop_on_end: bool,
+                                     mut on_out: impl FnMut(usize, S::Out) -> Next) -> Result<(Vec<End>, Vec<Tick>)> {
     let n = lanes.len();
-    if cancel.len() != n {
-        return Err(Error(format!("pair: {n} lanes, {} cancel flags", cancel.len())));
+    if cancel.len() != n || tags.len() != n {
+        return Err(Error(format!("pair: {n} lanes, {} cancel flags, {} tags", cancel.len(), tags.len())));
     }
     let mut lane: Vec<Lane<'s, S::Sess>> = Vec::with_capacity(n);
     let mut ready: VecDeque<usize> = VecDeque::new();
@@ -125,14 +141,14 @@ pub(crate) fn run<'s, S: Stages>(st: &S, lanes: Vec<(&'s mut S::Sess, u32)>, can
         let second = sc.spawn(move || {
             for h in hrx {
                 let t2 = Instant::now();
-                let Hand { sid, pos, tok, sess, act, t0, t1 } = h;
+                let Hand { sid, tag, pos, tok, sess, act, t0, t1 } = h;
                 let out = if S::pos(sess) != pos {
                     Err(Error(format!("pair: a hand tagged conversation {sid} at {pos} found its session at {}", S::pos(sess))))
                 } else {
                     st.second(sid, sess, tok, act)
                 };
                 let t3 = Instant::now();
-                if btx.send(Back { sid, pos, sess, out, t: [t0, t1, t2, t3] }).is_err() {
+                if btx.send(Back { sid, tag, pos, sess, out, t: [t0, t1, t2, t3] }).is_err() {
                     return;
                 }
             }
@@ -140,10 +156,10 @@ pub(crate) fn run<'s, S: Stages>(st: &S, lanes: Vec<(&'s mut S::Sess, u32)>, can
         let mut flying = 0usize;
         // a pass back: committed, or its conversation discarded
         let mut land = |b: Back<'s, S>, lane: &mut Vec<Lane<'s, S::Sess>>, ready: &mut VecDeque<usize>, ticks: &mut Vec<Tick>, abort: &mut Option<String>| -> Result<()> {
-            let Back { sid, pos, sess, out, t } = b;
+            let Back { sid, tag, pos, sess, out, t } = b;
             match lane.get(sid) {
-                Some(Lane::Flying(p)) if *p == pos => {}
-                _ => return Err(Error(format!("pair: conversation {sid}'s pass at {pos} came back unasked"))),
+                Some(Lane::Flying(p)) if *p == pos && tags.get(sid) == Some(&tag) => {}
+                _ => return Err(Error(format!("pair: conversation {sid}'s pass at {pos} (request {tag}) came back unasked"))),
             }
             if abort.is_some() {
                 lane[sid] = Lane::Ended(End::Failed(abort.clone().unwrap_or_default()));
@@ -193,7 +209,9 @@ pub(crate) fn run<'s, S: Stages>(st: &S, lanes: Vec<(&'s mut S::Sess, u32)>, can
                     }
                 }
             }
-            if fault.is_none() {
+            // a lane ended (stop_on_end) or the caller pauses: no new passes, the ones in flight land
+            let held = (stop_on_end && lane.iter().any(|l| matches!(l, Lane::Ended(_)))) || (!ready.is_empty() && pause());
+            if fault.is_none() && !held {
                 if let Some(sid) = ready.pop_front() {
                     let Lane::Ready(sess, tok) = std::mem::replace(&mut lane[sid], Lane::Ended(End::Done)) else { continue };
                     if cancel[sid].load(Ordering::Acquire) {
@@ -206,7 +224,7 @@ pub(crate) fn run<'s, S: Stages>(st: &S, lanes: Vec<(&'s mut S::Sess, u32)>, can
                         Ok(act) => {
                             lane[sid] = Lane::Flying(pos);
                             flying += 1;
-                            let h = Hand { sid, pos, tok, sess, act, t0, t1: Instant::now() };
+                            let h = Hand { sid, tag: tags[sid], pos, tok, sess, act, t0, t1: Instant::now() };
                             if htx.send(h).is_err() {
                                 flying -= 1;
                                 lane[sid] = Lane::Ended(End::Failed("pair: the second part's thread is gone".into()));
@@ -249,7 +267,8 @@ pub(crate) fn run<'s, S: Stages>(st: &S, lanes: Vec<(&'s mut S::Sess, u32)>, can
         }
         let ends = lane.into_iter().map(|l| match l {
             Lane::Ended(e) => e,
-            _ => End::Failed("pair: left unfinished".into()),
+            Lane::Ready(_, tok) => End::Paused(tok),
+            Lane::Flying(_) => End::Failed("pair: left unfinished".into()),
         }).collect();
         Ok((ends, std::mem::take(&mut ticks)))
     })
@@ -278,6 +297,63 @@ struct Two<'e, 'g> {
     /// a test hook: the second stage fails for (conversation, its nth pass)
     fail: Option<(usize, usize)>,
     passes: [std::sync::atomic::AtomicUsize; 2],
+    /// a test hook (the server's rounds, NS_DS41_PAIR_FAIL_AT): the process's nth served second stage fails
+    fail_at: Option<usize>,
+}
+
+/// The second stages the server's pair rounds ran since the process began (NS_DS41_PAIR_FAIL_AT counts them)
+static SERVED_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The free-VRAM guard tripped in a served round: the server's pair rounds stay off for the rest of the process
+static PAIR_TRIPPED: AtomicBool = AtomicBool::new(false);
+
+/// NS_DS41_PAIR_SERVE=1 (speed round 9; set on the exact card only): the server decodes two requests pipelined over the two
+/// cards (`serve_pair`) instead of a batch pass of both
+fn pair_serve_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_PAIR_SERVE").is_ok_and(|v| v == "1"))
+}
+
+/// NS_DS41_PAIR_FAIL_AT=N (a test hook): the server rounds' Nth second stage (from 0, counted over the process) fails, as a GPU
+/// error in that conversation's pass would
+fn pair_fail_at() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_PAIR_FAIL_AT").ok().and_then(|v| v.parse().ok()))
+}
+
+/// What decides whether the server's pair rounds may run on this engine
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PairFacts {
+    /// NS_DS41_PAIR_SERVE
+    pub on: bool,
+    /// two parts, the first one's layers first, the split where the pilot measured it (one run a part)
+    pub layout: bool,
+    pub gate: bool,
+    pub dry: bool,
+    /// the towers (the -draft card's MTP drafts)
+    pub towers: bool,
+    pub looped: bool,
+    pub vision: bool,
+    /// the -fast card's approximations
+    pub cold_skip: bool,
+    pub dense_q4k: bool,
+    /// the free-VRAM guard tripped before
+    pub tripped: bool,
+}
+
+/// Why the server's pair rounds cannot run (None: they can). Only what the pilot checked exact runs pipelined: plain one-token
+/// passes of the exact card's settings; everything else keeps the one-at-a-time / batch path
+pub(crate) fn pair_refusal(f: &PairFacts) -> Option<&'static str> {
+    if !f.on {
+        return Some("NS_DS41_PAIR_SERVE is not 1");
+    }
+    if f.tripped {
+        return Some("the free-VRAM guard tripped in an earlier round");
+    }
+    [(!f.layout, "not two parts in layer order"), (f.gate, "the margin gate (NS_DS41_GATE)"), (f.dry, "DRY (NS_DS41_DRY)"), (f.towers, "the towers (MTP drafts)"),
+     (f.looped, "the Looped adapter"), (f.vision, "the vision sidecar"), (f.cold_skip, "cold experts left out (NS_DS41_COLD_SKIP, the -fast card)"),
+     (f.dense_q4k, "dense q4_K weights (NS_DS41_DENSE_Q4K, the -fast card)")]
+        .into_iter().find(|(c, _)| *c).map(|(_, why)| why)
 }
 
 impl Stages for Two<'_, '_> {
@@ -316,6 +392,11 @@ impl Stages for Two<'_, '_> {
         let k = self.passes[sid.min(1)].fetch_add(1, Ordering::Relaxed);
         if self.fail == Some((sid, k)) {
             return Err(Error(format!("pair: the injected failure of conversation {sid}'s pass {k}")));
+        }
+        if let Some(at) = self.fail_at {
+            if SERVED_PASSES.fetch_add(1, Ordering::Relaxed) == at {
+                return Err(Error(format!("pair: the injected failure of served pass {at} (NS_DS41_PAIR_FAIL_AT)")));
+            }
         }
         let pos0 = s.pos;
         let mut none = |_: &str, _: &DevBuf| Ok(());
@@ -392,7 +473,7 @@ impl Ds41<'_> {
         for p in &self.parts {
             p.arena_for(1)?;
         }
-        let two = Two { e: self, runs: [runs[0], runs[1]], fail, passes: Default::default() };
+        let two = Two { e: self, runs: [runs[0], runs[1]], fail, passes: Default::default(), fail_at: None };
         let n = jobs.len();
         let mut smps: Vec<&mut dyn Sampler> = Vec::new();
         let mut lanes = Vec::new();
@@ -465,6 +546,84 @@ impl Ds41<'_> {
             t
         }).collect();
         Ok((out, ticks, min_seen))
+    }
+}
+
+impl Ds41<'_> {
+    fn pair_facts(&self) -> PairFacts {
+        let runs = self.runs();
+        PairFacts { on: pair_serve_on(), layout: self.parts.len() == 2 && runs.len() == 2 && runs[0].0 == 0 && runs[1].0 == 1, gate: self.gate_set.is_some(),
+                    dry: self.dry.is_some(), towers: self.mtp, looped: self.looped.is_some(), vision: self.vision.is_some(), cold_skip: cold_skip() > 0.0,
+                    dense_q4k: dense_q4k(), tripped: PAIR_TRIPPED.load(Ordering::Relaxed) }
+    }
+
+    /// Whether the server's pair rounds run now (`Engine::pairs`)
+    pub fn serve_pairs(&self) -> bool {
+        pair_refusal(&self.pair_facts()).is_none()
+    }
+
+    /// The server's round (`Engine::step_pair`, speed round 9): `lanes` = (session, its committed token not fed yet, its
+    /// request, its client's cancel), decoded pipelined over the two parts as `decode_pair` does - one token in flight a
+    /// conversation, the same two stages - until `pause` holds the new passes, a lane ends (the other pauses: the server runs
+    /// a lone request on the solo path) or the free-VRAM guard trips (`NS_DS41_FREE_GIB`, at least 1.5 GiB, read at the start
+    /// and every 32 commits: the round pauses and pairs stay off for the process). `on(lane, logits)` decides each token
+    /// (the server samples). Called only between passes: nothing of a prompt or a solo step is in flight on either part,
+    /// so each part keeps one owner, its arena is made ready here (a prompt pass may have grown it) and the candidate
+    /// blocks' queue is cleared only with no pass live.
+    pub fn serve_pair(&self, lanes: Vec<(&mut Session, u32, u64, &AtomicBool)>, pause: &dyn Fn() -> bool,
+                      on: &mut dyn FnMut(usize, &[f32]) -> nextsycl_llm::PairFlow) -> Result<Vec<End>> {
+        if let Some(why) = pair_refusal(&self.pair_facts()) {
+            return Err(Error(format!("pair: {why}")));
+        }
+        if lanes.is_empty() || lanes.len() > 2 || lanes.iter().any(|l| l.0.mtp.is_some()) {
+            return Err(Error("pair: one or two plain conversations".into()));
+        }
+        let min_free = keep_free().max(3 << 29) as u64;
+        let under = |f: &[u64]| f.iter().position(|v| *v < min_free);
+        let f = self.free_vram();
+        if let Some(c) = under(&f) {
+            PAIR_TRIPPED.store(true, Ordering::Relaxed);
+            eprintln!("[pair: card {c} has {:.2} GiB free before the round: pairs off for this process]", f[c] as f64 / (1u64 << 30) as f64);
+            return Ok(lanes.iter().map(|l| End::Paused(l.1)).collect());
+        }
+        let runs = self.runs();
+        for p in &self.parts {
+            p.arena_for(1)?;
+        }
+        let two = Two { e: self, runs: [runs[0], runs[1]], fail: None, passes: Default::default(), fail_at: pair_fail_at() };
+        let mut tags = Vec::new();
+        let mut flags = Vec::new();
+        let mut ls = Vec::new();
+        for (s, next, tag, cancel) in lanes {
+            tags.push(tag);
+            flags.push(cancel);
+            ls.push((s, next));
+        }
+        let tripped = std::cell::Cell::new(false);
+        let mut commits = 0usize;
+        self.cand_q.lock().unwrap().clear();
+        self.pipelining.store(true, Ordering::Relaxed);
+        FUSE_LIVE.store(true, Ordering::Relaxed);
+        let r = run_ctl(&two, ls, &tags, &flags, &|| tripped.get() || pause(), true, |li, o: PairOut| {
+            commits += 1;
+            if commits.is_multiple_of(32) {
+                let f = self.free_vram();
+                if let Some(c) = under(&f) {
+                    PAIR_TRIPPED.store(true, Ordering::Relaxed);
+                    tripped.set(true);
+                    eprintln!("[pair: card {c} has {:.2} GiB free: the round pauses, pairs off for this process]", f[c] as f64 / (1u64 << 30) as f64);
+                }
+            }
+            match on(li, &o.logits) {
+                nextsycl_llm::PairFlow::Go(y) => Next::Go(y),
+                nextsycl_llm::PairFlow::Stop => Next::Stop,
+            }
+        });
+        FUSE_LIVE.store(false, Ordering::Relaxed);
+        self.pipelining.store(false, Ordering::Relaxed);
+        // every pass has landed (run_ctl returns only then): nothing reads the queue
+        self.cand_q.lock().unwrap().clear();
+        Ok(r?.0)
     }
 }
 
@@ -767,5 +926,128 @@ mod tests {
         let lanes: Vec<(&mut FakeSess, u32)> = ss.iter_mut().map(|s| (s, 1u32)).collect();
         let (ends, _) = run(&bad, lanes, &flags(1), |_, (_, h): (usize, u64)| Next::Go(pick(h))).unwrap();
         assert!(matches!(&ends[0], End::Failed(m) if m.contains("tagged")), "{ends:?}");
+    }
+
+    /// the server's rounds over two conversations (`run_ctl`, stop_on_end): resumed from each pause until both end; `pause_every`
+    /// commits in a round, then the round pauses. Each conversation's tokens, how it ended, and the rounds run
+    fn rounds(fake: &Fake, lens: [usize; 2], firsts: [u32; 2], cancel: &[AtomicBool], stop_at: Option<(usize, usize)>, pause_every: usize)
+              -> (Vec<Vec<u32>>, Vec<End>, usize) {
+        let mut ss = sessions(2);
+        let mut out = vec![Vec::new(), Vec::new()];
+        let mut next: Vec<Option<u32>> = firsts.iter().map(|f| Some(*f)).collect();
+        let mut ends: Vec<End> = vec![End::Done, End::Done];
+        let mut n_rounds = 0;
+        while next.iter().any(Option::is_some) {
+            n_rounds += 1;
+            assert!(n_rounds < 1000, "the rounds never ended");
+            let live: Vec<usize> = (0..2).filter(|i| next[*i].is_some()).collect();
+            // the fake checks a pass's session by its lane: a conversation left alone is lane 0 of its round
+            for (li, i) in live.iter().enumerate() {
+                ss[*i].id = li;
+            }
+            let lanes: Vec<(&mut FakeSess, u32)> = ss.iter_mut().enumerate().filter(|(i, _)| next[*i].is_some()).map(|(i, s)| (s, next[i].unwrap())).collect();
+            let tags: Vec<u64> = live.iter().map(|i| 100 + *i as u64).collect();
+            let flags: Vec<&AtomicBool> = live.iter().map(|i| &cancel[*i]).collect();
+            let commits = std::cell::Cell::new(0usize);
+            let (e, _) = run_ctl(fake, lanes, &tags, &flags, &|| commits.get() >= pause_every, true, |li, (osid, h): (usize, u64)| {
+                let sid = live[li];
+                assert_eq!(li, osid, "a pass's result came back to another conversation");
+                commits.set(commits.get() + 1);
+                if stop_at == Some((sid, out[sid].len())) {
+                    return Next::Stop;
+                }
+                let y = pick(h);
+                out[sid].push(y);
+                if out[sid].len() >= lens[sid] { Next::Stop } else { Next::Go(y) }
+            }).unwrap();
+            assert_eq!(fake.now.load(Ordering::SeqCst), 0, "a round returned with a pass in flight");
+            for (li, en) in e.into_iter().enumerate() {
+                let sid = live[li];
+                match en {
+                    End::Paused(t) => next[sid] = Some(t),
+                    other => {
+                        next[sid] = None;
+                        ends[sid] = other;
+                    }
+                }
+            }
+        }
+        (out, ends, n_rounds)
+    }
+
+    #[test]
+    fn paused_rounds_resume_to_the_serial_tokens() {
+        let fake = Fake::default();
+        let (out, ends, n) = rounds(&fake, [37, 29], [11, 12], &flags(2), None, 5);
+        assert_eq!(out[0], serial(11, 37));
+        assert_eq!(out[1], serial(12, 29));
+        assert_eq!(ends, vec![End::Done, End::Done]);
+        assert!(n > 10, "the rounds never paused ({n})");
+        // still one owner a part over all the rounds' threads: the first part's is the caller's
+        assert_eq!(fake.first_threads.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_pause_returns_the_committed_token_unfed() {
+        let fake = Fake::default();
+        let mut ss = sessions(2);
+        let commits = std::cell::Cell::new(0usize);
+        let mut last = [0u32; 2];
+        let lanes: Vec<(&mut FakeSess, u32)> = ss.iter_mut().zip([1u32, 2]).collect();
+        let a = AtomicBool::new(false);
+        let (ends, _) = run_ctl(&fake, lanes, &[7, 8], &[&a, &a], &|| commits.get() >= 6, false, |sid, (_, h): (usize, u64)| {
+            commits.set(commits.get() + 1);
+            last[sid] = pick(h);
+            Next::Go(pick(h))
+        }).unwrap();
+        // each paused with the token its last commit made; its session holds the passes fed, not that token
+        assert_eq!(ends, vec![End::Paused(last[0]), End::Paused(last[1])]);
+        for s in &ss {
+            assert_eq!(s.pos, s.hist.len(), "a pass fed without its position committed");
+        }
+        assert!(commits.get() >= 6 && commits.get() <= 7, "the passes in flight at the pause: {}", commits.get());
+    }
+
+    #[test]
+    fn once_one_ends_the_other_pauses_and_resumes_exact() {
+        let fake = Fake::default();
+        let (out, ends, n) = rounds(&fake, [30, 30], [8, 9], &flags(2), Some((0, 4)), usize::MAX);
+        assert_eq!(out[0], serial(8, 4));
+        assert_eq!(out[1], serial(9, 30));
+        assert_eq!(ends, vec![End::Done, End::Done]);
+        // the first round ended when conversation 0 did; the other went on in a round of its own
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_cancel_in_flight_discards_only_that_one_and_the_other_resumes_exact() {
+        let cancel = Arc::new(flags(2));
+        let fake = Fake { cancel_in_flight: Some((0, 6)), cancel: Some(cancel.clone()), ..Default::default() };
+        let (out, ends, _) = rounds(&fake, [20, 20], [5, 6], &cancel, None, usize::MAX);
+        assert_eq!(ends, vec![End::Cancelled, End::Done]);
+        assert_eq!(out[0], serial(5, 6), "the pass in flight at the cancel was committed");
+        assert_eq!(out[1], serial(6, 20));
+    }
+
+    #[test]
+    fn a_failed_pass_fails_only_its_lane_in_rounds() {
+        let fake = Fake { fail_second: Some((1, 7)), ..Default::default() };
+        let (out, ends, _) = rounds(&fake, [20, 20], [5, 6], &flags(2), None, 9);
+        assert!(matches!(&ends[1], End::Failed(m) if m.contains("injected")), "{ends:?}");
+        assert_eq!(ends[0], End::Done);
+        assert_eq!(out[1], serial(6, 7));
+        assert_eq!(out[0], serial(5, 20));
+    }
+
+    #[test]
+    fn the_server_pairs_only_the_exact_cards_plain_settings() {
+        let ok = PairFacts { on: true, layout: true, ..Default::default() };
+        assert_eq!(pair_refusal(&ok), None);
+        assert!(pair_refusal(&PairFacts { on: false, ..ok }).is_some(), "on without the variable");
+        for f in [PairFacts { layout: false, ..ok }, PairFacts { gate: true, ..ok }, PairFacts { dry: true, ..ok }, PairFacts { towers: true, ..ok },
+                  PairFacts { looped: true, ..ok }, PairFacts { vision: true, ..ok }, PairFacts { cold_skip: true, ..ok }, PairFacts { dense_q4k: true, ..ok },
+                  PairFacts { tripped: true, ..ok }] {
+            assert!(pair_refusal(&f).is_some(), "{f:?} paired");
+        }
     }
 }

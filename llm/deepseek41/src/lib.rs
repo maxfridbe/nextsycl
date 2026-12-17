@@ -265,6 +265,23 @@ impl Engine for engine::Ds41<'_> {
         engine::Ds41::step(self, sess_mut(s)?, d, smp, tap)
     }
 
+    fn pairs(&self) -> bool {
+        engine::Ds41::serve_pairs(self)
+    }
+    fn step_pair(&self, lanes: Vec<nextsycl_llm::PairLane<'_>>, pause: &dyn Fn() -> bool, on: &mut dyn FnMut(usize, &[f32]) -> nextsycl_llm::PairFlow)
+                 -> Result<Vec<nextsycl_llm::PairEnd>> {
+        let mut own = Vec::with_capacity(lanes.len());
+        for l in lanes {
+            own.push((sess_mut(l.sess)?, l.next, l.tag, l.cancel));
+        }
+        Ok(engine::Ds41::serve_pair(self, own, pause, on)?.into_iter().map(|e| match e {
+            engine::PairEndKind::Paused(t) => nextsycl_llm::PairEnd::Paused(t),
+            engine::PairEndKind::Done => nextsycl_llm::PairEnd::Done,
+            engine::PairEndKind::Cancelled => nextsycl_llm::PairEnd::Cancelled,
+            engine::PairEndKind::Failed(m) => nextsycl_llm::PairEnd::Failed(m),
+        }).collect())
+    }
+
     fn save(&self, s: &Session) -> Result<Checkpoint> {
         Ok(Checkpoint::new(engine::Ds41::save(self, sess(s)?)?))
     }
