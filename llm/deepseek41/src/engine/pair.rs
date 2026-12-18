@@ -377,7 +377,7 @@ impl Stages for Two<'_, '_> {
         let eng = e.engram_start(&s.hist, pos0);
         let run = self.runs[0];
         let x = e.streams(run.0, &[tok], &mut none)?;
-        let x = e.run_layers(&s.layers, run, x, pos0, &[tok], &eng, None, &mut none)?;
+        let x = e.run_layers(&s.layers, run, x, pos0, &[tok], &eng, None, None, &mut none)?;
         // the mirrored source's blocks this pass queued (Ds41::pipelining on): the second part writes them before its layers
         let blocks = if e.mirror_src.is_some() { Some(e.cand_q.lock().unwrap().pop_front().ok_or("pair: the pass queued no candidate blocks")?) } else { None };
         let tb = Instant::now();
@@ -410,7 +410,7 @@ impl Stages for Two<'_, '_> {
         if let Some(b) = &a.blocks {
             e.cand_in(b)?;
         }
-        let x = e.run_layers(&s.layers, run, x, pos0, &[tok], &a.eng, s.mtp.as_mut(), &mut none)?;
+        let x = e.run_layers(&s.layers, run, x, pos0, &[tok], &a.eng, s.mtp.as_mut(), None, &mut none)?;
         let logits = e.head(&x, 1, 1, &mut none)?.pop().unwrap_or_default();
         if let Some(ms) = s.mtp.as_mut() {
             e.mtp_push(ms, pos0, 1, false)?;
@@ -550,7 +550,7 @@ impl Ds41<'_> {
 }
 
 impl Ds41<'_> {
-    fn pair_facts(&self) -> PairFacts {
+    pub(crate) fn pair_facts(&self) -> PairFacts {
         let runs = self.runs();
         PairFacts { on: pair_serve_on(), layout: self.parts.len() == 2 && runs.len() == 2 && runs[0].0 == 0 && runs[1].0 == 1, gate: self.gate_set.is_some(),
                     dry: self.dry.is_some(), towers: self.mtp, looped: self.looped.is_some(), vision: self.vision.is_some(), cold_skip: cold_skip() > 0.0,

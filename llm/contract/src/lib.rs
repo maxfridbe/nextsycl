@@ -262,6 +262,18 @@ pub trait Engine: Send + Sync {
     /// as `feed`, `stop(read)` asked between chunks with the tokens read so far (a server reports the progress): (tokens
     /// read, the last one's logits)
     fn feed_until(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> Result<(usize, Vec<f32>)>;
+    /// whether `feed_beside` stops a prompt's passes between layers now (bounded admission, speed round 10: the engine
+    /// supports it with its settings); false: `feed_beside` is `feed_until`
+    fn yields(&self) -> bool {
+        false
+    }
+    /// As `feed_until` - the same passes, the same numbers - but a pass stops between two of its layers once `due()` says
+    /// so, runs `between()` there (a server's decode steps of its other sessions; their passes must not touch this session)
+    /// and goes on. An `Err` of `between` ends the read with it (the session is then in between: read again from the start).
+    fn feed_beside(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), _due: &dyn Fn() -> bool,
+                   _between: &mut dyn FnMut() -> Result<()>, tap: Tap) -> Result<(usize, Vec<f32>)> {
+        self.feed_until(s, tokens, stop, tap)
+    }
     /// one forward pass of at most a chunk: the last token's logits
     fn forward(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<Vec<f32>>;
     /// one forward pass: the last `n_out` tokens' logits

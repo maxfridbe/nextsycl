@@ -3,7 +3,8 @@
 //! pair path does not take (LogProbChain), the option off, a third waiting - and a later turn still mounts its prefix
 //! (directive 1). The fake engine's tokens hash a session's whole history, so a pass that saw another request's state, a
 //! stale one, or a session a dropped pass left dirty gives other tokens than the reference. Bounded admission (speed round
-//! 10, `Admit`): a prompt read beside a decode in pieces, the decoders stepping between them.
+//! 10, `Admit`): a prompt read beside a decode with stops between its layers (`every`, the decoders stepping at each) or in
+//! pieces (`chunk`, the decoders stepping between them).
 
 use super::*;
 use nextsycl_llm::{Checkpoint, CheckpointState, DecoderState, GpuInfo, PairEnd, PairFlow, PairLane, Sampler, SessionState, Tap};
@@ -121,6 +122,10 @@ struct Fake {
     fail_at: Option<usize>,
     /// the prompt reads (`feed_until`, from 0) that fail
     fail_read_at: Option<usize>,
+    /// `feed_beside` stops a prompt's passes between its layers (8 of them a pass)
+    yields: bool,
+    /// the steps alone (from 0) that fail, as a GPU error would
+    fail_step_at: Option<usize>,
     st: Arc<Stats>,
 }
 
@@ -177,6 +182,26 @@ impl Engine for Fake {
         std::thread::sleep(PASS);
         Ok((tokens.len(), self.feed(s, tokens, tap)?))
     }
+    fn yields(&self) -> bool {
+        self.yields
+    }
+    /// a pass of 8 layers, `due` asked between two of them; the session's history grows only at the end (a step at a stop
+    /// that saw this session would see its old state, and the placeholder the server lends meanwhile is no `FakeSess`)
+    fn feed_beside(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), due: &dyn Fn() -> bool,
+                   between: &mut dyn FnMut() -> nextsycl_core::Result<()>, tap: Tap) -> nextsycl_core::Result<(usize, Vec<f32>)> {
+        if !self.yields {
+            return self.feed_until(s, tokens, stop, tap);
+        }
+        self.st.call('r', tokens.len());
+        for layer in 0..8 {
+            if layer > 0 && due() {
+                self.st.call('y', 0);
+                between()?;
+            }
+            std::thread::sleep(PASS / 4);
+        }
+        Ok((tokens.len(), self.feed(s, tokens, tap)?))
+    }
     fn forward(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> nextsycl_core::Result<Vec<f32>> {
         self.feed(s, tokens, tap)
     }
@@ -203,8 +228,11 @@ impl Engine for Fake {
         Decoder::new(FakeDec { logits: None, next: Some(next) })
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, _tap: Tap) -> nextsycl_core::Result<Vec<u32>> {
-        self.st.alone_steps.fetch_add(1, Ordering::Relaxed);
+        let k = self.st.alone_steps.fetch_add(1, Ordering::Relaxed);
         self.st.call('s', 1);
+        if self.fail_step_at == Some(k) {
+            return Err(nextsycl_core::Error("injected step failure".into()));
+        }
         std::thread::sleep(PASS);
         let d = d.get_mut::<FakeDec>().unwrap();
         let l = match (d.logits.take(), d.next.take()) {
@@ -555,6 +583,9 @@ fn pieces_after(st: &Stats, skip: usize) -> (Vec<usize>, Vec<usize>) {
     let calls = st.calls.lock().unwrap();
     let (mut reads, mut between, mut seen, mut n) = (Vec::new(), Vec::new(), 0, 0);
     for &(c, k) in calls.iter() {
+        if c == 'y' {
+            continue;
+        }
         if c == 'r' {
             seen += 1;
             if seen > skip {
@@ -574,7 +605,7 @@ fn pieces_after(st: &Stats, skip: usize) -> (Vec<usize>, Vec<usize>) {
 #[test]
 fn a_prompt_beside_a_decode_is_read_in_bounded_pieces_and_both_stay_exact() {
     for steps in [1, 3] {
-        let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 32, steps }));
+        let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: Some(32), every: None, steps }));
         let a = submit(&srv, prompt(40, 100), 200, false);
         let mut b: Option<Req> = None;
         let ga = collect(&a, |n| {
@@ -618,7 +649,7 @@ fn with_admission_off_a_prompt_beside_a_decode_is_read_at_once() {
 #[test]
 fn a_prompt_longer_than_a_chunk_beside_a_decode_goes_in_bounded_pieces_too() {
     // the fake's chunk is 1024: off, this prompt waits for its time share; on, it goes in pieces like any other
-    let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 256, steps: 1 }));
+    let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: Some(256), every: None, steps: 1 }));
     let a = submit(&srv, prompt(44, 80), 150, false);
     let mut b: Option<Req> = None;
     let ga = collect(&a, |n| {
@@ -638,7 +669,7 @@ fn a_prompt_longer_than_a_chunk_beside_a_decode_goes_in_bounded_pieces_too() {
 
 #[test]
 fn a_newcomer_cancelled_during_its_admission_ends_and_the_running_one_finishes_exact() {
-    let (srv, _f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 16, steps: 1 }));
+    let (srv, _f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: Some(16), every: None, steps: 1 }));
     let a = submit(&srv, prompt(46, 90), 200, false);
     let mut b: Option<Req> = None;
     let ga = collect(&a, |n| {
@@ -663,7 +694,7 @@ fn a_newcomer_cancelled_during_its_admission_ends_and_the_running_one_finishes_e
 
 #[test]
 fn the_running_one_cancelled_during_an_admission_leaves_the_newcomer_exact() {
-    let (srv, _f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 16, steps: 1 }));
+    let (srv, _f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: Some(16), every: None, steps: 1 }));
     let a = submit(&srv, prompt(49, 90), 300, false);
     let mut b: Option<Req> = None;
     let ga = collect(&a, |n| {
@@ -684,7 +715,7 @@ fn the_running_one_cancelled_during_an_admission_leaves_the_newcomer_exact() {
 #[test]
 fn a_failed_piece_fails_only_the_newcomer() {
     // reads: A's prompt (0), then B's pieces; the third of B's fails
-    let (srv, _f) = server_with(Fake { pairs: true, fail_read_at: Some(3), ..Default::default() }, 2, Some(Admit { chunk: 32, steps: 1 }));
+    let (srv, _f) = server_with(Fake { pairs: true, fail_read_at: Some(3), ..Default::default() }, 2, Some(Admit { chunk: Some(32), every: None, steps: 1 }));
     let a = submit(&srv, prompt(51, 90), 150, false);
     let mut b: Option<Req> = None;
     let ga = collect(&a, |n| {
@@ -703,7 +734,7 @@ fn a_failed_piece_fails_only_the_newcomer() {
 
 #[test]
 fn a_logprob_chain_request_decodes_between_the_pieces_exact() {
-    let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 32, steps: 1 }));
+    let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: Some(32), every: None, steps: 1 }));
     let a = submit(&srv, prompt(54, 90), 120, true);
     let mut b: Option<Req> = None;
     let ga = collect(&a, |n| {
@@ -719,4 +750,199 @@ fn a_logprob_chain_request_decodes_between_the_pieces_exact() {
     assert!(between.iter().all(|&n| n >= 1), "the chain request did not step between two pieces: {between:?}");
     assert_eq!(f.pair_passes.load(Ordering::Relaxed), 0, "a chain request was paired");
     idle(&srv);
+}
+
+/// the calls after the `skip`th prompt read: (stops, decode passes at the stops, reads)
+fn stops_after(st: &Stats, skip: usize) -> (usize, Vec<usize>, Vec<usize>) {
+    let calls = st.calls.lock().unwrap();
+    let (mut seen, mut stops, mut at, mut reads, mut n) = (0, 0, Vec::new(), Vec::new(), None::<usize>);
+    for &(c, k) in calls.iter() {
+        match c {
+            'r' => {
+                seen += 1;
+                if seen > skip {
+                    reads.push(k);
+                }
+            }
+            'y' if seen > skip => {
+                stops += 1;
+                if let Some(n) = n.take() {
+                    at.push(n);
+                }
+                n = Some(0);
+            }
+            _ => {
+                if let Some(n) = n.as_mut() {
+                    *n += 1;
+                }
+            }
+        }
+    }
+    (stops, at, reads)
+}
+
+fn yielding(steps: usize) -> Option<Admit> {
+    Some(Admit { chunk: None, every: Some(Duration::ZERO), steps })
+}
+
+#[test]
+fn a_prompt_beside_a_decode_stops_between_its_layers_and_both_stay_exact() {
+    for steps in [1, 2] {
+        let (srv, f) = server_with(Fake { pairs: true, yields: true, ..Default::default() }, 2, yielding(steps));
+        let a = submit(&srv, prompt(60, 100), 200, false);
+        let mut b: Option<Req> = None;
+        let ga = collect(&a, |n| {
+            if n == 30 {
+                b = Some(submit(&srv, prompt(61, 150), 60, false));
+            }
+        });
+        let gb = collect(b.as_ref().unwrap(), |_| {});
+        assert_eq!(ga.toks, reference(&a.ids, 200), "the running request (steps {steps})");
+        assert_eq!(gb.toks, reference(&b.as_ref().unwrap().ids, 60), "the newcomer (steps {steps})");
+        // B's prompt read whole in one read (its numbers are its solo ones), A stepping `steps` times at each of its 7 stops
+        let (stops, at, reads) = stops_after(&f, 1);
+        assert_eq!(reads.first(), Some(&150), "{reads:?}");
+        assert_eq!(stops, 7, "stops between B's 8 layers");
+        assert!(at.iter().all(|&n| n == steps), "decode passes at a stop: {at:?}");
+        assert!(f.pair_passes.load(Ordering::Relaxed) > 0, "the two never paired after the admission");
+        idle(&srv);
+    }
+}
+
+#[test]
+fn stops_wait_for_their_time_and_end_once_nobody_decodes() {
+    // a budget far above a pass: no stop at all
+    let (srv, f) = server_with(Fake { pairs: true, yields: true, ..Default::default() }, 2,
+                               Some(Admit { chunk: None, every: Some(Duration::from_secs(60)), steps: 1 }));
+    let a = submit(&srv, prompt(62, 100), 80, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 20 {
+            b = Some(submit(&srv, prompt(63, 150), 40, false));
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert_eq!((ga.toks, gb.toks), (reference(&a.ids, 80), reference(&b.as_ref().unwrap().ids, 40)));
+    assert_eq!(stops_after(&f, 1).0, 0);
+    idle(&srv);
+    // the running request ends at a stop (its last token): no stops after it, its end sent at once
+    let (srv, f) = server_with(Fake { pairs: true, yields: true, ..Default::default() }, 2, yielding(1));
+    let a = submit(&srv, prompt(64, 100), 33, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 30 {
+            b = Some(submit(&srv, prompt(65, 150), 40, false));
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert_eq!((ga.toks, ga.end), (reference(&a.ids, 33), Ok("length")));
+    assert_eq!(gb.toks, reference(&b.as_ref().unwrap().ids, 40));
+    let (stops, at, _) = stops_after(&f, 1);
+    assert!(stops <= 4, "stops after the running one ended: {stops} ({at:?})");
+    idle(&srv);
+}
+
+#[test]
+fn a_cancel_at_a_stop_ends_the_running_request_and_the_newcomer_stays_exact() {
+    let (srv, _f) = server_with(Fake { pairs: true, yields: true, ..Default::default() }, 2, yielding(1));
+    let a = submit(&srv, prompt(66, 100), 300, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 30 {
+            b = Some(submit(&srv, prompt(67, 150), 50, false));
+        }
+        if n == 32 {
+            a.cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert_eq!(ga.end, Ok("client gone"));
+    assert_eq!(ga.toks, reference(&a.ids, ga.toks.len()));
+    assert_eq!(gb.toks, reference(&b.as_ref().unwrap().ids, 50));
+    idle(&srv);
+    // its session serves the next turn exact
+    let mut ids = a.ids.clone();
+    ids.extend_from_slice(&ga.toks);
+    ids.extend(prompt(68, 20));
+    let c = submit(&srv, ids, 30, false);
+    assert_eq!(collect(&c, |_| {}).toks, reference(&c.ids, 30));
+    idle(&srv);
+}
+
+#[test]
+fn a_failed_step_at_a_stop_fails_only_the_running_request() {
+    // A's 35th step alone (from 0) fails: B arrives at A's 30th token and its read stops after each layer
+    let (srv, _f) = server_with(Fake { pairs: true, yields: true, fail_step_at: Some(34), ..Default::default() }, 2, yielding(1));
+    let a = submit(&srv, prompt(69, 100), 200, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 30 {
+            b = Some(submit(&srv, prompt(70, 150), 40, false));
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert!(matches!(&ga.end, Err(e) if e.contains("injected step failure")), "{:?}", ga.end);
+    assert_eq!(ga.toks, reference(&a.ids, ga.toks.len()));
+    assert_eq!(gb.toks, reference(&b.as_ref().unwrap().ids, 40));
+    idle(&srv);
+}
+
+#[test]
+fn a_logprob_chain_request_steps_at_the_stops_exact() {
+    let (srv, f) = server_with(Fake { pairs: true, yields: true, ..Default::default() }, 2, yielding(1));
+    let a = submit(&srv, prompt(71, 90), 100, true);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 10 {
+            b = Some(submit(&srv, prompt(72, 160), 40, false));
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert_eq!(ga.toks, reference(&a.ids, 100));
+    assert_eq!(gb.toks, reference(&b.as_ref().unwrap().ids, 40));
+    assert_eq!(stops_after(&f, 1).0, 7);
+    assert_eq!(f.pair_passes.load(Ordering::Relaxed), 0, "a chain request was paired");
+    idle(&srv);
+}
+
+#[test]
+fn an_engine_without_stops_reads_as_before() {
+    let (srv, f) = server_with(Fake { pairs: true, yields: false, ..Default::default() }, 2, yielding(1));
+    let a = submit(&srv, prompt(73, 100), 80, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 20 {
+            b = Some(submit(&srv, prompt(74, 150), 40, false));
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert_eq!((ga.toks, gb.toks), (reference(&a.ids, 80), reference(&b.as_ref().unwrap().ids, 40)));
+    assert_eq!(pieces_after(&f, 1).0, vec![150]);
+    assert_eq!(stops_after(&f, 1).0, 0);
+    idle(&srv);
+}
+
+#[test]
+fn a_paired_conversations_next_turn_after_a_stopped_read_mounts_its_prefix() {
+    let (srv, _f) = server_with(Fake { pairs: true, yields: true, ..Default::default() }, 2, yielding(1));
+    let a = submit(&srv, prompt(75, 100), 64, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 10 {
+            b = Some(submit(&srv, prompt(76, 150), 64, false));
+        }
+    });
+    let b = b.unwrap();
+    let gb = collect(&b, |_| {});
+    idle(&srv);
+    for (r, g, k) in [(&a, &ga, 77), (&b, &gb, 78)] {
+        let mut ids = r.ids.clone();
+        ids.extend_from_slice(&g.toks);
+        ids.extend(prompt(k, 30));
+        let n = submit(&srv, ids, 32, false);
+        let gn = collect(&n, |_| {});
+        assert_eq!(gn.toks, reference(&n.ids, 32));
+        assert!(gn.from >= r.ids.len(), "turn 2 read its prompt again from {} ({})", gn.from, gn.source);
+        idle(&srv);
+    }
 }

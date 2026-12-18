@@ -240,6 +240,13 @@ impl Engine for engine::Ds41<'_> {
     fn feed_until(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> Result<(usize, Vec<f32>)> {
         engine::Ds41::feed_until(self, sess_mut(s)?, tokens, stop, tap)
     }
+    fn yields(&self) -> bool {
+        engine::Ds41::serve_yields(self)
+    }
+    fn feed_beside(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), due: &dyn Fn() -> bool,
+                   between: &mut dyn FnMut() -> Result<()>, tap: Tap) -> Result<(usize, Vec<f32>)> {
+        engine::Ds41::feed_beside(self, sess_mut(s)?, tokens, stop, due, between, tap)
+    }
     fn forward(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> Result<Vec<f32>> {
         engine::Ds41::forward(self, sess_mut(s)?, tokens, tap)
     }

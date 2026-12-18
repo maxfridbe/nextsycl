@@ -138,22 +138,43 @@ pub struct Server {
     admit: Option<Admit>,
 }
 
-/// Bounded admission: while a request decodes, a newcomer's prompt is read `chunk` tokens at a time and the decoders step
-/// `steps` rounds between two pieces (the running user's longest wait is then about one piece's pass instead of the whole
-/// prompt). Off, a prompt of a chunk or less is read at once beside a decode and a longer one in three-chunk groups shared
-/// by time, as before.
+/// Bounded admission (speed round 10, default off): how a prompt is read while another request decodes. `every`
+/// (NS_SERVE_ADMIT_MS, an engine that `yields`): the prompt is read as alone - the same passes - but a pass stops between two
+/// of its layers once it has run `every` since the last stop, and the decoders step `steps` rounds there. `chunk`
+/// (NS_SERVE_ADMIT_CHUNK): the prompt is read `chunk` tokens at a time and the decoders step `steps` rounds between two
+/// pieces (smaller passes: other sums, and each piece reads its experts again). Neither: a prompt of a chunk or less is
+/// read at once beside a decode and a longer one in three-chunk groups shared by time, as before.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Admit {
-    pub chunk: usize,
+    pub chunk: Option<usize>,
+    pub every: Option<std::time::Duration>,
     pub steps: usize,
 }
 
 impl Admit {
-    /// from NS_SERVE_ADMIT_CHUNK (tokens a piece; unset or 0: off) and NS_SERVE_ADMIT_STEPS (decode rounds between
-    /// pieces, default 1)
+    /// from NS_SERVE_ADMIT_MS (milliseconds of prompt work between two stops), NS_SERVE_ADMIT_CHUNK (tokens a piece) and
+    /// NS_SERVE_ADMIT_STEPS (decode rounds at a stop or between pieces, default 1); unset or 0: off
     fn from_env() -> Option<Admit> {
-        let n = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok());
-        n("NS_SERVE_ADMIT_CHUNK").filter(|c| *c > 0).map(|chunk| Admit { chunk, steps: n("NS_SERVE_ADMIT_STEPS").unwrap_or(1).max(1) })
+        let n = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|v| *v > 0);
+        let (chunk, every) = (n("NS_SERVE_ADMIT_CHUNK"), n("NS_SERVE_ADMIT_MS").map(|ms| std::time::Duration::from_millis(ms as u64)));
+        (chunk.is_some() || every.is_some()).then(|| Admit { chunk, every, steps: n("NS_SERVE_ADMIT_STEPS").unwrap_or(1) })
+    }
+}
+
+/// A session's place while its own is lent out (a prompt read with stops: the steps between its layers own the others)
+struct Lent;
+impl nextsycl_llm::SessionState for Lent {
+    fn pos(&self) -> usize {
+        0
+    }
+    fn max_ctx(&self) -> usize {
+        0
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 }
 
@@ -924,11 +945,19 @@ impl Server {
             active.sort_by_key(|a| a.reading.as_ref().map_or(0, |r| a.job.ids.len() - r.at));
             let mut i = 0;
             while i < active.len() {
+                // bounded admission with stops between layers: the prompt read as alone, the decoders stepping at its stops
+                let every = self.admit.and_then(|ad| ad.every).filter(|_| decoding && active[i].reading.is_some() && self.engine.yields());
+                if let Some(every) = every {
+                    let a = active.remove(i);
+                    self.read_beside(a, every, &mut slots, &mut active, &mut rng);
+                    // (one such read a round: the others read on the next)
+                    break;
+                }
                 // the decode share holds back long reads only: a prompt of a chunk or less reads at once (a second
                 // short request waited out the first one's window - 11 s to its first token)
                 let left = active[i].reading.as_ref().map_or(0, |r| active[i].job.ids.len() - r.at);
                 // bounded admission: beside a decode, a piece once the decoders had their rounds (whatever the length)
-                let admit = self.admit.filter(|_| decoding);
+                let admit = self.admit.and_then(|ad| ad.chunk).filter(|_| decoding);
                 let held = match admit {
                     Some(_) => owed > 0,
                     None => decoding && left > self.engine.prefill_chunk() && Instant::now() < read_after,
@@ -940,7 +969,7 @@ impl Server {
                 let g0 = Instant::now();
                 let a = &mut active[i];
                 let limit = match admit {
-                    Some(ad) => ad.chunk,
+                    Some(c) => c,
                     None if others => read_group(self.engine.prefill_chunk()),
                     None => usize::MAX,
                 };
@@ -948,10 +977,10 @@ impl Server {
                 let r = if a.job.cancel.load(Ordering::Relaxed) {
                     Err("client gone".to_string())
                 } else {
-                    self.read_some(a.job.id, &mut slots[a.slot], &a.job.ids, a.reading.as_mut().unwrap(), limit, &mut none)
+                    self.read_some(a.job.id, &mut slots[a.slot].sess, &a.job.ids, a.reading.as_mut().unwrap(), limit, None, &mut none)
                 };
-                if let Some(ad) = admit {
-                    owed = ad.steps;
+                if admit.is_some() {
+                    owed = self.admit.map_or(1, |ad| ad.steps);
                     if self.token_log.is_some() {
                         let at = a.reading.as_ref().map_or(a.job.ids.len(), |r| r.at);
                         self.log_line(&format!("admit {} {} {} {:.3}", a.job.id, at0, at, g0.elapsed().as_secs_f64()));
@@ -1010,83 +1039,176 @@ impl Server {
                 continue;
             }
             owed = owed.saturating_sub(1);
-            active.sort_by_key(|a| a.slot);
-            for a in active.iter_mut() {
-                if a.job.cancel.load(Ordering::Relaxed) {
-                    a.finish = Some("client gone");
-                }
-            }
-            // LogProbChain requests step one at a time, their attention captured; the others alone or together
-            let mut r = Ok(());
-            for a in active.iter_mut() {
-                if a.job.chain && a.finish.is_none() && r.is_ok() {
-                    r = self.step_chain(&mut slots, a, &mut rng, &mut none);
-                }
-            }
-            let mut rest: Vec<Active> = Vec::new();
-            let mut i = 0;
-            while i < active.len() {
-                if active[i].job.chain {
-                    i += 1;
-                } else {
-                    rest.push(active.remove(i));
-                }
-            }
-            if r.is_ok() && rest.iter().any(|a| a.finish.is_none()) {
-                let live = rest.iter().filter(|a| a.finish.is_none()).count();
-                // two requests and nothing else to serve (no prompt being read, no LogProbChain request stepping, no free
-                // session a waiting request could take): the engine's pair round, when it decodes pairs
-                r = if live == 1 {
-                    self.step_alone(&mut slots, &mut rest, &mut rng, &mut none)
-                } else if live == 2 && rest.len() == 2 && active.is_empty() && readers.is_empty() && self.engine.pairs() {
-                    self.step_pair(&mut slots, &mut rest, &mut rng)
-                } else {
-                    self.step_together(&mut slots, &mut rest, &mut rng, &mut none)
-                };
-            }
-            active.extend(rest);
-            active.sort_by_key(|a| a.slot);
+            let r = self.decode_round(&mut slots, &mut active, &mut rng, &mut none, readers.is_empty());
             if let Err(e) = r {
-                for a in active.drain(..) {
-                    let _ = a.job.tx.send(Ev::Fail(e.clone()));
-                    self.inflight.fetch_sub(1, Ordering::SeqCst);
-                }
+                self.fail_all(&mut active, &e);
                 active.append(&mut readers);
                 self.lives(&slots);
                 continue;
             }
-            // the ended ones: what their sessions hold now, their end
-            let mut i = 0;
-            while i < active.len() {
-                if let Some(finish) = active[i].finish {
-                    let mut a = active.remove(i);
-                    if let Some(d) = a.dec.take() {
-                        let (dr, ac) = d.drafts();
-                        a.accepted += ac;
-                        a.drafted += dr;
-                    }
-                    let sl = &mut slots[a.slot];
-                    if a.dirty {
-                        // nothing of it is a prefix to continue from
-                        sl.live.clear();
-                    } else {
-                        let fed = sl.sess.pos().saturating_sub(a.job.ids.len()).min(a.committed.len());
-                        sl.live = a.job.ids.clone();
-                        sl.live.extend_from_slice(&a.committed[..fed]);
-                    }
-                    self.log_end(a.job.id, finish);
-                    let _ = match a.fail.take() {
-                        Some(e) => a.job.tx.send(Ev::Fail(e)),
-                        None => a.job.tx.send(Ev::End { finish, accepted: a.accepted, drafted: a.drafted }),
-                    };
-                    self.inflight.fetch_sub(1, Ordering::SeqCst);
-                } else {
-                    i += 1;
-                }
-            }
+            self.end_finished(&mut slots, &mut active);
             active.append(&mut readers);
             self.lives(&slots);
         }
+    }
+
+    /// A round of the decoders' steps (none of them reading a prompt): LogProbChain requests one at a time, the others alone,
+    /// paired (`may_pair`: nothing else waits for the engine) or together; a client gone ends its request first
+    fn decode_round(&self, slots: &mut [Slot], active: &mut Vec<Active>, rng: &mut Rng, none: nextsycl_llm::Tap, may_pair: bool) -> Result<(), String> {
+        active.sort_by_key(|a| a.slot);
+        for a in active.iter_mut() {
+            if a.job.cancel.load(Ordering::Relaxed) {
+                a.finish = Some("client gone");
+            }
+        }
+        // LogProbChain requests step one at a time, their attention captured; the others alone or together
+        let mut r = Ok(());
+        for a in active.iter_mut() {
+            if a.job.chain && a.finish.is_none() && r.is_ok() {
+                r = self.step_chain(slots, a, rng, &mut *none);
+            }
+        }
+        let mut rest: Vec<Active> = Vec::new();
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].job.chain {
+                i += 1;
+            } else {
+                rest.push(active.remove(i));
+            }
+        }
+        if r.is_ok() && rest.iter().any(|a| a.finish.is_none()) {
+            let live = rest.iter().filter(|a| a.finish.is_none()).count();
+            // two requests and nothing else to serve (no prompt being read, no LogProbChain request stepping, no free
+            // session a waiting request could take): the engine's pair round, when it decodes pairs
+            r = if live == 1 {
+                self.step_alone(slots, &mut rest, rng, &mut *none)
+            } else if live == 2 && rest.len() == 2 && active.is_empty() && may_pair && self.engine.pairs() {
+                self.step_pair(slots, &mut rest, rng)
+            } else {
+                self.step_together(slots, &mut rest, rng, &mut *none)
+            };
+        }
+        active.extend(rest);
+        active.sort_by_key(|a| a.slot);
+        r
+    }
+
+    /// A failed step: every one of them gets the error
+    fn fail_all(&self, active: &mut Vec<Active>, e: &str) {
+        for a in active.drain(..) {
+            let _ = a.job.tx.send(Ev::Fail(e.to_string()));
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The ended ones: what their sessions hold now, their end
+    fn end_finished(&self, slots: &mut [Slot], active: &mut Vec<Active>) {
+        let mut i = 0;
+        while i < active.len() {
+            if let Some(finish) = active[i].finish {
+                let mut a = active.remove(i);
+                if let Some(d) = a.dec.take() {
+                    let (dr, ac) = d.drafts();
+                    a.accepted += ac;
+                    a.drafted += dr;
+                }
+                let sl = &mut slots[a.slot];
+                if a.dirty {
+                    // nothing of it is a prefix to continue from
+                    sl.live.clear();
+                } else {
+                    let fed = sl.sess.pos().saturating_sub(a.job.ids.len()).min(a.committed.len());
+                    sl.live = a.job.ids.clone();
+                    sl.live.extend_from_slice(&a.committed[..fed]);
+                }
+                self.log_end(a.job.id, finish);
+                let _ = match a.fail.take() {
+                    Some(e) => a.job.tx.send(Ev::Fail(e)),
+                    None => a.job.tx.send(Ev::End { finish, accepted: a.accepted, drafted: a.drafted }),
+                };
+                self.inflight.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Bounded admission with stops (`Admit::every`): `a`'s prompt read to its end as alone, its passes stopping between
+    /// layers once `every` ran since the last stop; at a stop the requests decoding in `active` step `steps` rounds (a
+    /// failed step fails them, the read goes on; an ended one ends there). `a` goes back into `active` unless its read
+    /// failed. Its session is out of `slots` meanwhile (a placeholder in its place: nothing at a stop touches it).
+    fn read_beside(&self, mut a: Active, every: std::time::Duration, slots: &mut [Slot], active: &mut Vec<Active>, rng: &mut Rng) {
+        let steps = self.admit.map_or(1, |ad| ad.steps);
+        let mut none = |_: &str, _: &nextsycl_core::DevBuf| -> nextsycl_core::Result<()> { Ok(()) };
+        // the big arena stays with the prompt: decode at a stop lends nothing back
+        self.engine.hold_arena(true);
+        let mut sess = std::mem::replace(&mut slots[a.slot].sess, Session::new(Lent));
+        let resumed = std::cell::Cell::new(Instant::now());
+        let anyone = std::cell::Cell::new(true);
+        let due = || anyone.get() && resumed.get().elapsed() >= every;
+        let rid = a.job.id;
+        let r = {
+            let mut between = || -> nextsycl_core::Result<()> {
+                let t0 = Instant::now();
+                let ran = t0.duration_since(resumed.get());
+                let mut dec: Vec<Active> = Vec::new();
+                let mut i = 0;
+                while i < active.len() {
+                    if active[i].reading.is_none() {
+                        dec.push(active.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                let mut stepped = 0;
+                for _ in 0..steps {
+                    if !dec.iter().any(|d| d.finish.is_none()) {
+                        break;
+                    }
+                    let mut tap = |_: &str, _: &nextsycl_core::DevBuf| -> nextsycl_core::Result<()> { Ok(()) };
+                    if let Err(e) = self.decode_round(slots, &mut dec, rng, &mut tap, false) {
+                        self.fail_all(&mut dec, &e);
+                        break;
+                    }
+                    stepped += 1;
+                    self.end_finished(slots, &mut dec);
+                }
+                anyone.set(dec.iter().any(|d| d.finish.is_none()));
+                active.append(&mut dec);
+                self.lives(slots);
+                if self.token_log.is_some() {
+                    self.log_line(&format!("stop {rid} {:.3} {:.3} {stepped}", ran.as_secs_f64(), t0.elapsed().as_secs_f64()));
+                }
+                resumed.set(Instant::now());
+                Ok(())
+            };
+            if a.job.cancel.load(Ordering::Relaxed) {
+                Err("client gone".to_string())
+            } else {
+                let n = a.job.ids.len();
+                self.read_some(rid, &mut sess, &a.job.ids, a.reading.as_mut().unwrap(), n, Some((&due, &mut between)), &mut none)
+            }
+        };
+        slots[a.slot].sess = sess;
+        match r {
+            Ok(Some(logits)) => {
+                let rd = a.reading.take().unwrap();
+                if self.token_log.is_some() {
+                    self.log_line(&format!("read-end {} {} {:.3}", a.job.id, a.job.ids.len(), rd.t0.elapsed().as_secs_f64()));
+                }
+                slots[a.slot].live = a.job.ids.clone();
+                let _ = a.job.tx.send(Ev::Read { from: rd.from, source: rd.source, seconds: rd.t0.elapsed().as_secs_f64(), saved: rd.saved });
+                a.logits = Some(logits);
+                active.push(a);
+            }
+            Ok(None) => active.push(a),
+            Err(e) => {
+                let _ = a.job.tx.send(Ev::Fail(e));
+                self.inflight.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.lives(slots);
     }
 
     fn lives(&self, slots: &[Slot]) {
@@ -1118,7 +1240,10 @@ impl Server {
 
     /// Up to `limit` more of a prompt's tokens (a checkpoint saved at each stop passed): the last token's logits once
     /// it is read to its end
-    fn read_some(&self, rid: u64, sl: &mut Slot, ids: &[u32], rd: &mut Reading, limit: usize, none: nextsycl_llm::Tap) -> Result<Option<Vec<f32>>, String> {
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn read_some(&self, rid: u64, sess: &mut Session, ids: &[u32], rd: &mut Reading, limit: usize,
+                 mut beside: Option<(&dyn Fn() -> bool, &mut dyn FnMut() -> nextsycl_core::Result<()>)>, none: nextsycl_llm::Tap)
+                 -> Result<Option<Vec<f32>>, String> {
         let mut budget = limit;
         // its row, as it reads: the tokens read and their speed (the reused ones not counted)
         let (from, t0) = (rd.from, rd.t0);
@@ -1138,7 +1263,10 @@ impl Server {
                 progress(base + read);
                 limit == usize::MAX && !self.queue.lock().unwrap().is_empty()
             };
-            let (fed, logits) = self.engine.feed_until(&mut sl.sess, &ids[rd.at..end], &arrived, &mut *none).map_err(|e| e.0)?;
+            let (fed, logits) = match beside.as_mut() {
+                Some((due, between)) => self.engine.feed_beside(sess, &ids[rd.at..end], &arrived, *due, &mut **between, &mut *none),
+                None => self.engine.feed_until(sess, &ids[rd.at..end], &arrived, &mut *none),
+            }.map_err(|e| e.0)?;
             budget = budget.saturating_sub(fed);
             rd.at += fed;
             progress(rd.at);
@@ -1149,7 +1277,7 @@ impl Server {
                 rd.stops.remove(0);
                 let mut cache = self.cache.lock().unwrap();
                 if cache.enabled() && !cache.touch(&ids[..stop]) {
-                    let ck = self.engine.save(&sl.sess).map_err(|e| e.0)?;
+                    let ck = self.engine.save(sess).map_err(|e| e.0)?;
                     if cache.put(ids[..stop].to_vec(), ck) {
                         rd.saved += 1;
                     }

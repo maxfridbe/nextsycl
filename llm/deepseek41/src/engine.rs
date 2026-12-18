@@ -28,7 +28,9 @@ use nextsycl_gguf::{GType, Tensor};
 use nextsycl_llm::{GpuInfo, Sampler, Tap};
 
 /// speed round 8's pilot: two conversations' decode pipelined over the two parts (`nextsycl llm pair-check` only)
+mod admit;
 mod pair;
+pub use admit::Yielder;
 pub use pair::{End as PairEndKind, PairEnd, PairJob, PairOut, Tick as PairTick};
 
 /// float32 values expanded per matrix chunk (128 MiB)
@@ -5076,8 +5078,9 @@ impl<'g> Ds41<'g> {
     /// One run of layers (`run`: its part, first, end) over the carried state x ([t, 4, d] streams, [t, 4] mix) of the
     /// pass's `tokens` at pos0; the Engram's rows taken at its layers; the target layers' stream means kept for the towers
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn run_layers(&self, layers: &[Att], run: (usize, u64, u64), x: DevBuf, pos0: usize, tokens: &[u32], eng: &[(usize, Vec<u64>, Arc<engram::Fetch>)],
-                  mut mh: Option<&mut MtpS>, tap: Tap) -> Result<DevBuf> {
+                  mut mh: Option<&mut MtpS>, mut y: Option<&mut Yielder<'_>>, tap: Tap) -> Result<DevBuf> {
         let g = &self.m.g;
         let t = tokens.len();
         let d = g.n_embd as usize;
@@ -5123,6 +5126,12 @@ impl<'g> Ds41<'g> {
                     let j = (ix + 1) % 3;
                     self.timed(p, "loop: entry", || self.loop_entry(p, lp, anchor.as_ref().ok_or("the loop's anchor")?, &ring[ix], &ring[j], t, pass))?;
                     ix = j;
+                }
+            }
+            // bounded admission: a prompt pass stops between two layers once it is due (another session decodes meanwhile)
+            if si > 0 && pend.is_none() && lp.is_none() {
+                if let Some(y) = y.as_deref_mut() {
+                    self.yield_if_due(y)?;
                 }
             }
             let lt0 = Instant::now();
@@ -5366,7 +5375,7 @@ impl<'g> Ds41<'g> {
                     if let Some(n) = chunks.get(i + 1) {
                         next = Some(self.engram_start(&hist[..at + c.len() + n.len()], at + c.len()));
                     }
-                    let r = self.streams(runs.0.0, c, &mut none).and_then(|x| self.run_layers(layers, runs.0, x, at, c, &eng, None, &mut none)).and_then(|x| {
+                    let r = self.streams(runs.0.0, c, &mut none).and_then(|x| self.run_layers(layers, runs.0, x, at, c, &eng, None, None, &mut none)).and_then(|x| {
                         let mut v = vec![0u8; x.len];
                         x.read(0, &mut v)?;
                         Ok(v)
@@ -5401,7 +5410,7 @@ impl<'g> Ds41<'g> {
                     let x = DevBuf::new(&p1.ops.gpu, v.len())?;
                     x.write(0, &v)?;
                     let eng = Vec::new();
-                    let x = self.run_layers(layers, runs.1, x, at, c, &eng, mtp.as_mut(), &mut *tap)?;
+                    let x = self.run_layers(layers, runs.1, x, at, c, &eng, mtp.as_mut(), None, &mut *tap)?;
                     let l = self.head(&x, c.len(), 1, &mut *tap)?.pop().unwrap_or_default();
                     if let Some(ms) = mtp.as_mut() {
                         self.mtp_push(ms, at, c.len(), false)?;
@@ -5447,6 +5456,12 @@ impl<'g> Ds41<'g> {
 
     /// `forward_rows`; with `pick` (one token, one row) the token's argmax instead of its logits
     fn forward_pass(&self, sess: &mut Session, tokens: &[u32], n_out: usize, pick: bool, tap: Tap) -> Result<(Vec<Vec<f32>>, Option<u32>)> {
+        self.forward_pass_y(sess, tokens, n_out, pick, None, tap)
+    }
+
+    /// `forward_pass`, stopping between layers when `y` says it is due (bounded admission: the same kernels, the same sums)
+    fn forward_pass_y(&self, sess: &mut Session, tokens: &[u32], n_out: usize, pick: bool, mut y: Option<&mut Yielder<'_>>, tap: Tap)
+                      -> Result<(Vec<Vec<f32>>, Option<u32>)> {
         let t = tokens.len();
         if t == 0 || t > prefill_chunk() || n_out == 0 || n_out > t.min(MMVQ_COLS) {
             return Err(Error(format!("forward: {t} tokens, {n_out} outputs")));
@@ -5473,10 +5488,13 @@ impl<'g> Ds41<'g> {
         let mut staging = Vec::new();
         for (k, run) in self.runs().into_iter().enumerate() {
             if k > 0 {
+                if let Some(y) = y.as_deref_mut() {
+                    self.yield_if_due(y)?;
+                }
                 x = self.to_part(run.0, &x, &mut staging)?;
             }
             let last = k + 1 == self.parts.len();
-            x = self.run_layers(&sess.layers, run, x, pos0, tokens, &eng, if last { sess.mtp.as_mut() } else { None }, &mut *tap)?;
+            x = self.run_layers(&sess.layers, run, x, pos0, tokens, &eng, if last { sess.mtp.as_mut() } else { None }, y.as_deref_mut(), &mut *tap)?;
         }
         WALL_LAYERS_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let tw = Instant::now();
