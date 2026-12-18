@@ -5409,7 +5409,13 @@ impl<'g> Ds41<'g> {
                     }
                     let x = DevBuf::new(&p1.ops.gpu, v.len())?;
                     x.write(0, &v)?;
-                    let eng = Vec::new();
+                    // the Engram's rows for the layers this part holds (production's order puts one here: without them a
+                    // prompt of more than a chunk failed, "the Engram's rows were not fetched")
+                    let eng = if self.m.g.engram_layers.iter().any(|l| p1.layers.contains(l)) {
+                        self.engram_start(&hist[..at + c.len()], at)
+                    } else {
+                        Vec::new()
+                    };
                     let x = self.run_layers(layers, runs.1, x, at, c, &eng, mtp.as_mut(), None, &mut *tap)?;
                     let l = self.head(&x, c.len(), 1, &mut *tap)?.pop().unwrap_or_default();
                     if let Some(ms) = mtp.as_mut() {
