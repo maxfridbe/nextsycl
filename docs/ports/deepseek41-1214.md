@@ -1209,6 +1209,135 @@ the usual deploy of the program (`dist/nextsycl`) only; the exact card's registr
 `NS_DS41_PAIR_SERVE=1`; -fast and -draft untouched), then `dist/nextsycl serve restart-when-idle`. The option is per process: the card's
 server must be restarted to take it.
 
+### Speed round 10 (admission)
+
+Round 9 left one freeze: a request arriving while another decodes has its whole prompt read before the running user gets its
+next token (doc3k: 10.8 s). This round bounds that wait. Two designs, both behind switches of the chat server, both off by
+default; measured on the cards, the second kept.
+
+**1. Pieces (`NS_SERVE_ADMIT_CHUNK=<tokens>`, the reviewer's suggestion; measured, not recommended).** Beside a decode the
+prompt is read that many tokens at a time and the decoders step `NS_SERVE_ADMIT_STEPS` rounds (default 1) between two pieces
+(server only, commit 3911095f). It cannot meet the bound: a prompt pass's time is mostly its experts' reads, which barely
+shrink with the rows (a 512-token piece ~4.6 s, 128 tokens ~2.4 s, the whole 3,924 10.6 s), so the running user still waits
+seconds a token while the newcomer's time to first token multiplies; and smaller passes change the newcomer's sums - its
+output differs from its solo read at every size that splits the prompt (below).
+
+**2. Stops between layers (`NS_SERVE_ADMIT_MS=<ms>`, kept; commit f18c600e).** The newcomer's prompt is read as alone - the same
+chunks, the same kernels, the same sums - but its pass stops between two layers once it ran that long since the last stop,
+and the running request steps `NS_SERVE_ADMIT_STEPS` rounds there (its solo path: `step_alone`, the GPU argmax). The contract
+gains `Engine::yields` / `feed_beside` (default: `feed_until`, no stops). deepseek41 (`engine/admit.rs`): `run_layers` and
+`forward_pass_y` take an optional `Yielder` and ask `due()` before every layer after the first and before the second part;
+at a stop both cards are drained (no prompt kernel still reads an expert slot decode may swap), every part's index picks
+(`sel`) and candidate blocks (`cand`; the second part's were copied over at the mirror layer) are copied aside, the steps run,
+and they are copied back. Nothing else of the prompt's pass is shared with a decode step: its streams ring and workspaces are
+its own allocations, the arena is reset at each layer, its expert reads ahead (`pre_reads`, `pre2`, the pinned prompt slots)
+are prompt-only, decode's swaps are awaited by `locate` before a prompt product reads a slot, and the server holds the big arena
+(`hold_arena`) so decode lends nothing back meanwhile. A prompt of more than one chunk runs its chunks one after the other
+instead of pipelined over the two parts (the same sums: each part keeps the chunks' order). Refused (the old read) with the
+margin gate, DRY, the towers, the Looped adapter, the vision sidecar, cold skip, dense q4_K or another layout
+(`admit::yield_refusal`: the -fast and -draft cards read as before). The server (`read_beside`): with the option on, an engine
+that yields and someone decoding, a waiting prompt goes whole through `feed_beside`; its session is lent out of the slots
+(a placeholder in its place) and at each stop the decoders step (LogProbChain requests alone, the rest alone or together - never
+a pair round while a prompt is read); a failed step fails those requests and the read goes on, an ended one ends there (its
+`[DONE]` at once), and once nobody decodes the pass runs without stops. The engine loop's decode round, failing and ending
+were factored out for it (`decode_round`, `fail_all`, `end_finished`). The token log notes each stop (`stop R ran-seconds
+stop-seconds steps`) and piece (`admit R from to seconds`).
+
+**Unit tests.** `serve::pair_tests` +14 on the CPU engine (whose tokens hash a session's whole history; its `feed_beside` is a
+pass of 8 layers): stops with 1 and 2 steps (7 stops, the steps at each, both requests exact, the two pair after), a budget
+above a pass makes no stop, no stops once the running request ended, a cancel at a stop (its next turn exact), a failed step at
+a stop fails only its request, a LogProbChain request stepping at the stops, an engine without stops reads as before, a next
+turn after a stopped read mounts its prefix; pieces bounded with 1 and 3 steps, pieces off, a prompt over a chunk in pieces, the
+newcomer or the running one cancelled mid-admission, a failed piece. `engine::admit::tests` (the refusals).
+
+**On the GPUs.** Harness `/var/mnt/4TBSSD/r10-admit-work` on hardac1 (round 9's: `srv.sh` one window under the cards' lock
+<= 25 min, container `r10-admit` on 127.0.0.1:8297 from the build copy `/var/mnt/4TBSSD/nscopy-r10-admit`, the exact card's env,
+`--gpu all` (production's order), `--parallel 2`, `--ctx 131072`, `NS_DS41_PAIR_SERVE=1`, prompt cache 0 unless said, the
+production model idle-unloaded meanwhile; `cl.py` the clients, `adm.py` the admission table, `solo.py` the solo pairs; raw
+files in `out/`). `dist` = commit 3911095f (pieces), `dist-y` = f18c600e (stops), `dist-main` = the deployed binary
+(add85630). Greedy, `reasoning_effort` low, 512 tokens; 2026-12-17 19:15-21:30. Scenario `midrev`: code streaming, doc3k
+(3,924 tokens) sent at code's 100th chunk; `mid` the other way (code's 1,634 beside doc3k). The running user's gaps are its
+commit gaps that overlap the newcomer's read (server token log); the newcomer's time to first token is client-timed (sent ->
+first chunk); common tg = both users' tokens while both decode; exactness = ids against the same window's solo request.
+
+**The curve** (`midrev`, one row a run; off = this build with no admission, the round-9 behaviour):
+
+| admission | running user's worst gap ms | p95 | p50 | its tokens during the read | newcomer TTFT s | passes | common tg | newcomer's ids |
+|---|---|---|---|---|---|---|---|---|
+| off (n = 2) | 10,828 / 10,840 | = worst | = worst | 0 | 10.63 / 10.63 | 1 | 20.34 / 20.31 | exact |
+| pieces 2048 (n = 2) | 8,714 / 8,717 | = worst | 7,925 / 7,878 | 1 | 16.44 / 16.39 | 2 (7.6-8.6 s) | 21.27 / 21.36 | **differ at token 0** |
+| pieces 1024 (n = 2) | 6,604 / 6,505 | = worst | 6,016 / 5,903 | 3 | 24.37 / 23.90 | 4 (5.8-6.5 s) | 20.38 / 20.41 | differ at 15 |
+| pieces 512 (n = 2) | 5,082 / 4,984 | = worst | 4,635 / 4,539 | 7 | 37.29 / 36.61 | 8 (4.0-5.0 s) | 20.98 / 21.09 | differ at 3 |
+| pieces 256 (n = 2) | 3,730 / 3,657 | 3,726 / 3,648 | 3,425 / 3,340 | 15 | 53.98 / 52.54 | 16 (3.3-3.7 s) | 20.45 / 20.51 | differ at 15 |
+| pieces 128 (n = 1) | 2,974 | 2,568 | 2,424 | 30 | 75.20 | 31 (2.4-2.9 s) | 20.78 | differ at 15 |
+| stops 1000 ms (n = 3) | 1,633 / 1,598 / 1,603 | = worst | 1,316 / 1,306 / 1,304 | 8 | 11.87 / 11.74 / 11.79 | 8 stops | 20.37 / 20.32 / 19.96 | exact |
+| **stops 500 ms (n = 4)** | **993 / 1,008 / 1,010 / 1,012** | 983 / 989 / 991 / 1,004 | 838-840 | 14 | **12.25 / 12.11 / 12.16 / 12.28** | 14 stops (0.16-0.19 s) | 20.40-20.46 | exact |
+| stops 250 ms (n = 3) | 981 / 672 / 935 | 686 / 653 / 690 | 585-595 | 21-22 | 12.96 / 12.68 / 12.90 | 21-22 stops | 20.45-20.47 | exact |
+| stops 500 ms, 2 steps (n = 3) | 912 / 894 / 913 | 883 / 885 / 906 | 490-503 | 28 | 13.11 / 12.88 / 13.08 | 14 stops (0.25-0.27 s) | 20.40-20.46 | exact |
+
+`mid` (the newcomer code, 1,634 tokens, beside doc3k): off 7,512 ms, TTFT 7.44 s; pieces 2048 = one piece (7,607 ms, 7.51 s,
+exact); 1024 6,333 / 11.29 s (differs at 19); 512 5,038 / 16.89 s (at 3); 256 3,781 / 24.05 s (at 4); 128 4,166 / 36.94 s (at 17);
+stops 1000 1,312 / 1,286 ms, 8.17 / 7.92 s; **stops 500 841 / 796 ms (p95 822 / 796), 8.46 / 8.48 s**; stops 250 573 / 567 ms,
+9.02 / 8.98 s; 500 with 2 steps 778 ms (p50 301), 9.35 s - every stops run exact, the running user exact in every run of the
+table (pieces too: its own decode is its solo path).
+
+**Chosen: 500 ms, one step.** The running user's worst gap ~1.0 s (from 10.8 s; it gets a token about every 0.84 s while the
+other's prompt is read), the newcomer's time to first token +15% (doc3k 12.1-12.3 s against 10.6; code 8.5 against 7.4), both
+users' outputs their solo outputs. 250 ms buys p95 0.65-0.69 s for +5% more TTFT (12.7-13.0 s) with the same worst case (a
+long layer: ~0.95 s in two of three runs); 1000 ms costs the user 1.6 s for -4% TTFT. Each stop costs 0.07-0.30 s more than a
+plain token (the step itself is slower: the prompt holds the big arena, so the lent expert slots are not the running user's,
+and the drive serves the prompt's reads ahead) - most of the TTFT cost; the stops' count is what the budget sets. Two steps a
+stop halve the typical gap (p50 ~0.5 s) for +7% TTFT; not taken (the worst gap is the layer's, not the step's).
+
+**Long prompts beside a decode** (stops 500 ms; code decoding 1,024 / 1,536 tokens, the newcomer 128):
+
+| newcomer | worst gap ms | p95 | p50 | newcomer TTFT s | alone | ids |
+|---|---|---|---|---|---|---|
+| p8k (11,756 tokens, one chunk; n = 3) | 1,789 / 1,625 / 2,238 | 1,314 / 1,224 / 1,189 | 979-1,008 | 23.74 / 23.09 / 23.04 | 19.26-19.37 s (+20%) | exact (and = the deployed binary's) |
+| long32k (28,742, two chunks; n = 2) | 4,854 / 4,108 | 1,388 / 1,534 | 1,056 / 1,070 | 56.98 / 56.26 | 43.2 s pipelined, 44.6 s one chunk after the other (+27-31%) | exact (= both) |
+
+A p8k layer is longer (~0.2-0.6 s of rows), so its gaps are ~1-1.3 s typical, 1.6-2.2 s worst. long32k's worst gap is the first
+step after each 16K chunk began (2.8-3.8 s: that chunk took back ~13 GiB of lent expert slots a card, which the running user then
+reads again); p95 1.4-1.5 s. Its read runs the chunks one after the other (no cross-card overlap; 44.6 s alone that way, 43.2 s pipelined). Before this round the running user waited the whole read (p8k ~19 s; long32k: the three-chunk group).
+
+**The deployed binary fails every prompt over one chunk on the exact card in production's order** (found here, not caused by this
+round): `feed_pipelined` gave the second part no Engram rows (`let eng = Vec::new()`), and production's `--gpu all` puts an Engram
+layer on the second part (the B70), so long32k alone answered `500 {"error": "the Engram's rows were not fetched"}` in the deployed
+binary (window m8) and in this round's (L1). Rounds 5-7 measured long32k in the B70-first order, where both Engram layers sit on
+the first part. Fixed in commit 283620a1 (the second part starts the Engram's fetch for its own layers; window E1): long32k alone 43.1-43.2 s
+(pp 665) through the pipelined read, its ids those of the chunks read one after the other (L2: 63998e58), p8k's unchanged (5aa8ec29
+in the deployed binary, L2 and E1). The pipeline over the two parts gains only ~3% here (44.6 s one after the other).
+
+**Robustness** (stops 500 ms; window R1 unless said): a client gone at a stop (`abortdur`: code aborted at chunk 108 during
+doc3k's read: `client gone` at the stop, 108 tokens its solo ones; doc3k exact 512; the next code request in that session exact
+256); a LogProbChain request stepping at the stops (`chainmid`: 200 tokens, doc3k beside it exact 256, no pair round); a tool call
+admitted beside code (`toolsmid`: the same 110 tokens and the same two calls, Paris / Oslo, as alone; code exact); prompt caching
+on (window k1, 4096 MiB, `turnsadm`): code admitted with stops beside doc3k saved its 2 checkpoints, then both next turns mounted
+their live prefixes (doc3k 4,179 of 4,200, code 1,761 of 1,778) and a later doc3k / code mounted the cache (3,922 / 1,632). A failed
+step at a stop is unit-tested only (`NS_DS41_PAIR_FAIL_AT` injects in pair rounds, which do not run during a read).
+
+**Solo requests unchanged** (no one decoding: `feed_until` as before; windows m6 y6 y7 m7 alternating the deployed binary and this
+build with `NS_SERVE_ADMIT_MS=500`; four doc3k alone and code alone a window): every request's ids the same in all four windows
+(doc3k 471fffd7, code c1d0f680 by md5 of the token log's ids); doc3k pp this build / deployed, paired by place, all 8 0.9808
+[0.9475, 1.0140] (the first request after each load scatters: 313 / 286 against 333 / 319), **the six warm 1.0013 [0.9991,
+1.0035]**; doc3k tg 0.9994 [0.9987, 1.0001] (n = 8); code pp 1.0010 / 0.9995, tg 0.9997 / 1.0001.
+
+**The open item from round 9** (the chat API's text differs from `llm generate` from token 3-4): consistent with the split read,
+not proved - every split of doc3k's prompt changed its ids here (pieces of 512: from token 3, as the server's split at its
+prompt-cache stops does; 2048: from token 0), and a prompt read whole with stops (the same passes) is exact. Not chased further.
+
+**Free VRAM** (the token log's reading every 64 committed tokens, stops' tokens included; prompt passes not sampled): least B65 2.88,
+B70 3.10 GiB (k1; the other windows 2.92 / 3.26); the stash is two parts' `sel` + `cand` copies a card. Above 1.5 everywhere.
+
+Not verified: a real GPU failure at a stop (unit-tested only); more than two requests with stops (`--parallel` above 2: the
+decoders then step together at the stops; unit path only); the -fast / -draft cards (refused by their settings, unit-tested);
+temperature > 0 beside stops (host sampling as before); a prompt with images; the B70-first order; production itself.
+
+**To deploy** (the user's word first): Rust only (`llm/contract`, `llm/deepseek41`, `glue/serve`), the usual deploy of
+`dist/nextsycl`; add `NS_SERVE_ADMIT_MS: "500"` to the exact card's env (`model-cards/llm/deepseek-v4.1-flash-1214-iq2xxs.yml`;
+not done in this round: the card is the user's decision) and refresh its registry entry, then `dist/nextsycl serve
+restart-when-idle`. The Engram fix needs no switch.
+
 ## The same-weights agreement question (2026-12-16)
 
 The review's "same weights, 97-98% against a record made by another path" (docs/reviews/promethevs.md) re-measured on the 1214 UD-IQ2_XXS files, exact card env, B70 + B65,
