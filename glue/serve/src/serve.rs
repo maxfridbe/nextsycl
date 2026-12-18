@@ -133,6 +133,28 @@ pub struct Server {
     /// NS_SERVE_TOKEN_LOG (a measurement): every committed token as a line `request n token seconds` (seconds since the
     /// server started), and each pair round's start and end as `# pair ...` lines
     token_log: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
+    /// NS_SERVE_ADMIT_CHUNK / NS_SERVE_ADMIT_STEPS (speed round 10, default off): a prompt read while another request
+    /// decodes goes in pieces, the decoders stepping between them
+    admit: Option<Admit>,
+}
+
+/// Bounded admission: while a request decodes, a newcomer's prompt is read `chunk` tokens at a time and the decoders step
+/// `steps` rounds between two pieces (the running user's longest wait is then about one piece's pass instead of the whole
+/// prompt). Off, a prompt of a chunk or less is read at once beside a decode and a longer one in three-chunk groups shared
+/// by time, as before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Admit {
+    pub chunk: usize,
+    pub steps: usize,
+}
+
+impl Admit {
+    /// from NS_SERVE_ADMIT_CHUNK (tokens a piece; unset or 0: off) and NS_SERVE_ADMIT_STEPS (decode rounds between
+    /// pieces, default 1)
+    fn from_env() -> Option<Admit> {
+        let n = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok());
+        n("NS_SERVE_ADMIT_CHUNK").filter(|c| *c > 0).map(|chunk| Admit { chunk, steps: n("NS_SERVE_ADMIT_STEPS").unwrap_or(1).max(1) })
+    }
 }
 
 /// A chat request, from either API.
@@ -627,7 +649,8 @@ impl Server {
                     live_lens: Mutex::new(vec![0; parallel]), started: Instant::now(), loaded_at: crate::idle::wall(), last_end: Mutex::new(None), running: Mutex::new(Default::default()),
                     done: Mutex::new(VecDeque::new()), next_id: AtomicU64::new(1), keep, tele, cors, pair_rounds: AtomicU64::new(0), pair_tokens: AtomicU64::new(0),
                     token_log: std::env::var("NS_SERVE_TOKEN_LOG").ok().filter(|p| !p.is_empty())
-                        .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(|f| Mutex::new(std::io::BufWriter::new(f))) })
+                        .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(|f| Mutex::new(std::io::BufWriter::new(f))),
+                    admit: Admit::from_env() })
     }
 
     /// The checkpoint positions of a prompt: the end of its first turn and the start of its last user turn (each
@@ -858,6 +881,8 @@ impl Server {
         // decoding gets that long before the next group)
         let mut read_after = Instant::now();
         let mut last_group = std::time::Duration::from_secs(15); // ~a group on a B65 + B70 until one is timed
+        // bounded admission (`admit`): the decode rounds still owed before the next prompt piece
+        let mut owed = 0usize;
         loop {
             // take waiting requests while sessions are free
             while active.len() < self.parallel {
@@ -902,18 +927,36 @@ impl Server {
                 // the decode share holds back long reads only: a prompt of a chunk or less reads at once (a second
                 // short request waited out the first one's window - 11 s to its first token)
                 let left = active[i].reading.as_ref().map_or(0, |r| active[i].job.ids.len() - r.at);
-                if active[i].reading.is_none() || (decoding && left > self.engine.prefill_chunk() && Instant::now() < read_after) {
+                // bounded admission: beside a decode, a piece once the decoders had their rounds (whatever the length)
+                let admit = self.admit.filter(|_| decoding);
+                let held = match admit {
+                    Some(_) => owed > 0,
+                    None => decoding && left > self.engine.prefill_chunk() && Instant::now() < read_after,
+                };
+                if active[i].reading.is_none() || held {
                     i += 1;
                     continue;
                 }
                 let g0 = Instant::now();
                 let a = &mut active[i];
-                let limit = if others { read_group(self.engine.prefill_chunk()) } else { usize::MAX };
+                let limit = match admit {
+                    Some(ad) => ad.chunk,
+                    None if others => read_group(self.engine.prefill_chunk()),
+                    None => usize::MAX,
+                };
+                let at0 = a.reading.as_ref().map_or(0, |r| r.at);
                 let r = if a.job.cancel.load(Ordering::Relaxed) {
                     Err("client gone".to_string())
                 } else {
                     self.read_some(a.job.id, &mut slots[a.slot], &a.job.ids, a.reading.as_mut().unwrap(), limit, &mut none)
                 };
+                if let Some(ad) = admit {
+                    owed = ad.steps;
+                    if self.token_log.is_some() {
+                        let at = a.reading.as_ref().map_or(a.job.ids.len(), |r| r.at);
+                        self.log_line(&format!("admit {} {} {} {:.3}", a.job.id, at0, at, g0.elapsed().as_secs_f64()));
+                    }
+                }
                 // the round's reading in all (a short prompt read after a long group must not shorten the share)
                 read_after = read_after.max(Instant::now()) + g0.elapsed();
                 if others && limit == read_group(self.engine.prefill_chunk()) && g0.elapsed() > last_group / 2 {
@@ -962,9 +1005,11 @@ impl Server {
                 }
             }
             if active.is_empty() {
+                owed = 0;
                 active = readers;
                 continue;
             }
+            owed = owed.saturating_sub(1);
             active.sort_by_key(|a| a.slot);
             for a in active.iter_mut() {
                 if a.job.cancel.load(Ordering::Relaxed) {

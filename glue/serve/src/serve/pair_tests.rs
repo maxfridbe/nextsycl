@@ -2,7 +2,8 @@
 //! alone, whatever it was decoded beside - two at once, one arriving mid-generation, a cancel, a failed pass, a request the
 //! pair path does not take (LogProbChain), the option off, a third waiting - and a later turn still mounts its prefix
 //! (directive 1). The fake engine's tokens hash a session's whole history, so a pass that saw another request's state, a
-//! stale one, or a session a dropped pass left dirty gives other tokens than the reference.
+//! stale one, or a session a dropped pass left dirty gives other tokens than the reference. Bounded admission (speed round
+//! 10, `Admit`): a prompt read beside a decode in pieces, the decoders stepping between them.
 
 use super::*;
 use nextsycl_llm::{Checkpoint, CheckpointState, DecoderState, GpuInfo, PairEnd, PairFlow, PairLane, Sampler, SessionState, Tap};
@@ -102,6 +103,15 @@ struct Stats {
     batch_rows: AtomicUsize,
     alone_steps: AtomicUsize,
     rounds: AtomicUsize,
+    /// the engine's calls in order: `r` a prompt read (`feed_until`, its tokens), `s` a step alone, `p` a pair pass, `b` a
+    /// batch pass
+    calls: Mutex<Vec<(char, usize)>>,
+}
+
+impl Stats {
+    fn call(&self, c: char, n: usize) {
+        self.calls.lock().unwrap().push((c, n));
+    }
 }
 
 #[derive(Default)]
@@ -109,6 +119,8 @@ struct Fake {
     pairs: bool,
     /// the pair rounds' passes (from 0) that fail, as a GPU error would
     fail_at: Option<usize>,
+    /// the prompt reads (`feed_until`, from 0) that fail
+    fail_read_at: Option<usize>,
     st: Arc<Stats>,
 }
 
@@ -156,6 +168,13 @@ impl Engine for Fake {
         Ok(logits_of(h))
     }
     fn feed_until(&self, s: &mut Session, tokens: &[u32], _stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> nextsycl_core::Result<(usize, Vec<f32>)> {
+        let k = self.st.calls.lock().unwrap().iter().filter(|c| c.0 == 'r').count();
+        self.st.call('r', tokens.len());
+        if self.fail_read_at == Some(k) {
+            return Err(nextsycl_core::Error("injected read failure".into()));
+        }
+        // a prompt pass takes a while too (the decoders' steps between pieces must be seen to interleave)
+        std::thread::sleep(PASS);
         Ok((tokens.len(), self.feed(s, tokens, tap)?))
     }
     fn forward(&self, s: &mut Session, tokens: &[u32], tap: Tap) -> nextsycl_core::Result<Vec<f32>> {
@@ -169,6 +188,7 @@ impl Engine for Fake {
     }
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], _tap: Tap) -> nextsycl_core::Result<Vec<Vec<f32>>> {
         self.st.batch_rows.fetch_add(tokens.len(), Ordering::Relaxed);
+        self.st.call('b', tokens.len());
         std::thread::sleep(PASS);
         Ok(sessions.iter_mut().zip(tokens).map(|(s, t)| {
             let h = &mut fsm(s).hist;
@@ -184,6 +204,7 @@ impl Engine for Fake {
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, _tap: Tap) -> nextsycl_core::Result<Vec<u32>> {
         self.st.alone_steps.fetch_add(1, Ordering::Relaxed);
+        self.st.call('s', 1);
         std::thread::sleep(PASS);
         let d = d.get_mut::<FakeDec>().unwrap();
         let l = match (d.logits.take(), d.next.take()) {
@@ -232,6 +253,7 @@ impl Engine for Fake {
                     continue;
                 }
                 let k = self.st.pair_passes.fetch_add(1, Ordering::Relaxed);
+                self.st.call('p', 1);
                 std::thread::sleep(PASS / 2);
                 let h = &mut fsm(l.sess).hist;
                 h.push(l.next);
@@ -278,9 +300,16 @@ fn chat(m: &[Message], _e: Effort, _t: &[String]) -> String {
 }
 
 fn server(fake: Fake, parallel: usize) -> (Arc<Server>, Arc<Stats>) {
+    server_with(fake, parallel, None)
+}
+
+/// a server with bounded admission set (`None`: off, whatever the environment says)
+fn server_with(fake: Fake, parallel: usize, admit: Option<Admit>) -> (Arc<Server>, Arc<Stats>) {
     let st = fake.st.clone();
-    let srv = Arc::new(Server::new(Box::new(fake), byte_tokenizer(), chat, "fake".into(), vec![4096; parallel], Effort::Low, PromptCache::new(64 << 20),
-                                   Vec::new(), 10, None).unwrap());
+    let mut srv = Server::new(Box::new(fake), byte_tokenizer(), chat, "fake".into(), vec![4096; parallel], Effort::Low, PromptCache::new(64 << 20),
+                              Vec::new(), 10, None).unwrap();
+    srv.admit = admit;
+    let srv = Arc::new(srv);
     let me = srv.clone();
     std::thread::spawn(move || me.engine());
     (srv, st)
@@ -519,4 +548,175 @@ fn the_status_answer_is_the_declared_server_status_with_pairs_on_and_off() {
         assert_eq!(v["pairs"]["on"], json!(on));
         assert_eq!(v["pairs"]["rounds"].as_i64().unwrap() > 0, on, "pair rounds with pairs {on}");
     }
+}
+
+/// the prompt reads after the first `skip` and the decode passes (steps alone, pair passes, batch rows) between each two
+fn pieces_after(st: &Stats, skip: usize) -> (Vec<usize>, Vec<usize>) {
+    let calls = st.calls.lock().unwrap();
+    let (mut reads, mut between, mut seen, mut n) = (Vec::new(), Vec::new(), 0, 0);
+    for &(c, k) in calls.iter() {
+        if c == 'r' {
+            seen += 1;
+            if seen > skip {
+                if !reads.is_empty() {
+                    between.push(n);
+                }
+                reads.push(k);
+            }
+            n = 0;
+        } else {
+            n += 1;
+        }
+    }
+    (reads, between)
+}
+
+#[test]
+fn a_prompt_beside_a_decode_is_read_in_bounded_pieces_and_both_stay_exact() {
+    for steps in [1, 3] {
+        let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 32, steps }));
+        let a = submit(&srv, prompt(40, 100), 200, false);
+        let mut b: Option<Req> = None;
+        let ga = collect(&a, |n| {
+            if n == 30 {
+                b = Some(submit(&srv, prompt(41, 150), 60, false));
+            }
+        });
+        let b = b.unwrap();
+        let gb = collect(&b, |_| {});
+        assert_eq!(ga.toks, reference(&a.ids, 200), "the running request (steps {steps})");
+        assert_eq!(gb.toks, reference(&b.ids, 60), "the newcomer read in pieces (steps {steps})");
+        // A's prompt alone at once; B's in pieces of 32 at most, A stepping `steps` times between two
+        let (reads, between) = pieces_after(&f, 1);
+        assert!(reads.iter().all(|&k| k <= 32), "a piece over the bound: {reads:?}");
+        assert_eq!(reads.iter().sum::<usize>(), 150, "{reads:?}");
+        assert!(reads.len() >= 5, "{reads:?}");
+        assert!(between.iter().all(|&n| n >= steps), "fewer than {steps} decode passes between two pieces: {between:?}");
+        assert!(f.pair_passes.load(Ordering::Relaxed) > 0, "the two never paired after the admission");
+        idle(&srv);
+    }
+}
+
+#[test]
+fn with_admission_off_a_prompt_beside_a_decode_is_read_at_once() {
+    let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, None);
+    let a = submit(&srv, prompt(42, 100), 120, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 20 {
+            b = Some(submit(&srv, prompt(43, 150), 40, false));
+        }
+    });
+    let b = b.unwrap();
+    let gb = collect(&b, |_| {});
+    assert_eq!(ga.toks, reference(&a.ids, 120));
+    assert_eq!(gb.toks, reference(&b.ids, 40));
+    assert_eq!(pieces_after(&f, 1).0, vec![150], "the old path reads a short prompt whole");
+    idle(&srv);
+}
+
+#[test]
+fn a_prompt_longer_than_a_chunk_beside_a_decode_goes_in_bounded_pieces_too() {
+    // the fake's chunk is 1024: off, this prompt waits for its time share; on, it goes in pieces like any other
+    let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 256, steps: 1 }));
+    let a = submit(&srv, prompt(44, 80), 150, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 10 {
+            b = Some(submit(&srv, prompt(45, 1500), 30, false));
+        }
+    });
+    let b = b.unwrap();
+    let gb = collect(&b, |_| {});
+    assert_eq!(ga.toks, reference(&a.ids, 150));
+    assert_eq!(gb.toks, reference(&b.ids, 30));
+    let (reads, between) = pieces_after(&f, 1);
+    assert!(reads.iter().all(|&k| k <= 256) && reads.iter().sum::<usize>() == 1500, "{reads:?}");
+    assert!(between.iter().all(|&n| n >= 1), "{between:?}");
+    idle(&srv);
+}
+
+#[test]
+fn a_newcomer_cancelled_during_its_admission_ends_and_the_running_one_finishes_exact() {
+    let (srv, _f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 16, steps: 1 }));
+    let a = submit(&srv, prompt(46, 90), 200, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 20 {
+            b = Some(submit(&srv, prompt(47, 400), 50, false));
+        }
+        if n == 24 {
+            // B's prompt is still being read (25 pieces, a decode step between each two)
+            b.as_ref().unwrap().cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert_eq!(ga.toks, reference(&a.ids, 200));
+    assert!(matches!(&gb.end, Err(e) if e.contains("client gone")), "{:?}", gb.end);
+    assert!(gb.toks.is_empty());
+    idle(&srv);
+    // the session it was read into serves the next request exact
+    let c = submit(&srv, prompt(48, 120), 40, false);
+    assert_eq!(collect(&c, |_| {}).toks, reference(&c.ids, 40));
+    idle(&srv);
+}
+
+#[test]
+fn the_running_one_cancelled_during_an_admission_leaves_the_newcomer_exact() {
+    let (srv, _f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 16, steps: 1 }));
+    let a = submit(&srv, prompt(49, 90), 300, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 20 {
+            b = Some(submit(&srv, prompt(50, 300), 50, false));
+        }
+        if n == 25 {
+            a.cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert_eq!(ga.end, Ok("client gone"));
+    assert_eq!(ga.toks, reference(&a.ids, ga.toks.len()));
+    assert_eq!(gb.toks, reference(&b.as_ref().unwrap().ids, 50));
+    idle(&srv);
+}
+
+#[test]
+fn a_failed_piece_fails_only_the_newcomer() {
+    // reads: A's prompt (0), then B's pieces; the third of B's fails
+    let (srv, _f) = server_with(Fake { pairs: true, fail_read_at: Some(3), ..Default::default() }, 2, Some(Admit { chunk: 32, steps: 1 }));
+    let a = submit(&srv, prompt(51, 90), 150, false);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 15 {
+            b = Some(submit(&srv, prompt(52, 200), 40, false));
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert_eq!(ga.toks, reference(&a.ids, 150));
+    assert!(matches!(&gb.end, Err(e) if e.contains("injected read failure")), "{:?}", gb.end);
+    idle(&srv);
+    let c = submit(&srv, prompt(53, 120), 40, false);
+    assert_eq!(collect(&c, |_| {}).toks, reference(&c.ids, 40), "the failed read's session served the next request");
+    idle(&srv);
+}
+
+#[test]
+fn a_logprob_chain_request_decodes_between_the_pieces_exact() {
+    let (srv, f) = server_with(Fake { pairs: true, ..Default::default() }, 2, Some(Admit { chunk: 32, steps: 1 }));
+    let a = submit(&srv, prompt(54, 90), 120, true);
+    let mut b: Option<Req> = None;
+    let ga = collect(&a, |n| {
+        if n == 10 {
+            b = Some(submit(&srv, prompt(55, 160), 40, false));
+        }
+    });
+    let gb = collect(b.as_ref().unwrap(), |_| {});
+    assert_eq!(ga.toks, reference(&a.ids, 120));
+    assert_eq!(gb.toks, reference(&b.as_ref().unwrap().ids, 40));
+    let (reads, between) = pieces_after(&f, 1);
+    assert!(reads.iter().all(|&k| k <= 32), "{reads:?}");
+    assert!(between.iter().all(|&n| n >= 1), "the chain request did not step between two pieces: {between:?}");
+    assert_eq!(f.pair_passes.load(Ordering::Relaxed), 0, "a chain request was paired");
+    idle(&srv);
 }
