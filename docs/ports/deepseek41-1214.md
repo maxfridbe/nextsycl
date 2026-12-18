@@ -1215,7 +1215,7 @@ Round 9 left one freeze: a request arriving while another decodes has its whole 
 next token (doc3k: 10.8 s). This round bounds that wait. Two designs, both behind switches of the chat server, both off by
 default; measured on the cards, the second kept.
 
-**1. Pieces (`NS_SERVE_ADMIT_CHUNK=<tokens>`, the reviewer's suggestion; measured, not recommended).** Beside a decode the
+**1. Pieces (`NS_SERVE_ADMIT_CHUNK=<tokens>`, the reviewer's suggestion; measured, dropped - the switch and its code were removed again before the deploy, 2026-12-17).** Beside a decode the
 prompt is read that many tokens at a time and the decoders step `NS_SERVE_ADMIT_STEPS` rounds (default 1) between two pieces
 (server only, commit 3911095f). It cannot meet the bound: a prompt pass's time is mostly its experts' reads, which barely
 shrink with the rows (a 512-token piece ~4.6 s, 128 tokens ~2.4 s, the whole 3,924 10.6 s), so the running user still waits

@@ -133,31 +133,29 @@ pub struct Server {
     /// NS_SERVE_TOKEN_LOG (a measurement): every committed token as a line `request n token seconds` (seconds since the
     /// server started), and each pair round's start and end as `# pair ...` lines
     token_log: Option<Mutex<std::io::BufWriter<std::fs::File>>>,
-    /// NS_SERVE_ADMIT_CHUNK / NS_SERVE_ADMIT_STEPS (speed round 10, default off): a prompt read while another request
-    /// decodes goes in pieces, the decoders stepping between them
+    /// NS_SERVE_ADMIT_MS / NS_SERVE_ADMIT_STEPS (speed round 10, default off): a prompt read while another request
+    /// decodes stops between its layers, the decoders stepping at the stops
     admit: Option<Admit>,
 }
 
 /// Bounded admission (speed round 10, default off): how a prompt is read while another request decodes. `every`
 /// (NS_SERVE_ADMIT_MS, an engine that `yields`): the prompt is read as alone - the same passes - but a pass stops between two
-/// of its layers once it has run `every` since the last stop, and the decoders step `steps` rounds there. `chunk`
-/// (NS_SERVE_ADMIT_CHUNK): the prompt is read `chunk` tokens at a time and the decoders step `steps` rounds between two
-/// pieces (smaller passes: other sums, and each piece reads its experts again). Neither: a prompt of a chunk or less is
-/// read at once beside a decode and a longer one in three-chunk groups shared by time, as before.
+/// of its layers once it has run `every` since the last stop, and the decoders step `steps` rounds there. Off (or an engine
+/// that does not yield): a prompt of a chunk or less is read at once beside a decode and a longer one in three-chunk
+/// groups shared by time, as before. (Reading the prompt in smaller pieces instead was measured in round 10 and dropped:
+/// other sums - the outputs change - and each piece reads its experts again, so the waits stayed 3-9 s.)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Admit {
-    pub chunk: Option<usize>,
-    pub every: Option<std::time::Duration>,
+    pub every: std::time::Duration,
     pub steps: usize,
 }
 
 impl Admit {
-    /// from NS_SERVE_ADMIT_MS (milliseconds of prompt work between two stops), NS_SERVE_ADMIT_CHUNK (tokens a piece) and
-    /// NS_SERVE_ADMIT_STEPS (decode rounds at a stop or between pieces, default 1); unset or 0: off
+    /// from NS_SERVE_ADMIT_MS (milliseconds of prompt work between two stops) and NS_SERVE_ADMIT_STEPS (decode rounds at
+    /// a stop, default 1); unset or 0: off
     fn from_env() -> Option<Admit> {
         let n = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|v| *v > 0);
-        let (chunk, every) = (n("NS_SERVE_ADMIT_CHUNK"), n("NS_SERVE_ADMIT_MS").map(|ms| std::time::Duration::from_millis(ms as u64)));
-        (chunk.is_some() || every.is_some()).then(|| Admit { chunk, every, steps: n("NS_SERVE_ADMIT_STEPS").unwrap_or(1) })
+        n("NS_SERVE_ADMIT_MS").map(|ms| Admit { every: std::time::Duration::from_millis(ms as u64), steps: n("NS_SERVE_ADMIT_STEPS").unwrap_or(1) })
     }
 }
 
@@ -902,8 +900,6 @@ impl Server {
         // decoding gets that long before the next group)
         let mut read_after = Instant::now();
         let mut last_group = std::time::Duration::from_secs(15); // ~a group on a B65 + B70 until one is timed
-        // bounded admission (`admit`): the decode rounds still owed before the next prompt piece
-        let mut owed = 0usize;
         loop {
             // take waiting requests while sessions are free
             while active.len() < self.parallel {
@@ -946,7 +942,7 @@ impl Server {
             let mut i = 0;
             while i < active.len() {
                 // bounded admission with stops between layers: the prompt read as alone, the decoders stepping at its stops
-                let every = self.admit.and_then(|ad| ad.every).filter(|_| decoding && active[i].reading.is_some() && self.engine.yields());
+                let every = self.admit.map(|ad| ad.every).filter(|_| decoding && active[i].reading.is_some() && self.engine.yields());
                 if let Some(every) = every {
                     let a = active.remove(i);
                     self.read_beside(a, every, &mut slots, &mut active, &mut rng);
@@ -956,36 +952,18 @@ impl Server {
                 // the decode share holds back long reads only: a prompt of a chunk or less reads at once (a second
                 // short request waited out the first one's window - 11 s to its first token)
                 let left = active[i].reading.as_ref().map_or(0, |r| active[i].job.ids.len() - r.at);
-                // bounded admission: beside a decode, a piece once the decoders had their rounds (whatever the length)
-                let admit = self.admit.and_then(|ad| ad.chunk).filter(|_| decoding);
-                let held = match admit {
-                    Some(_) => owed > 0,
-                    None => decoding && left > self.engine.prefill_chunk() && Instant::now() < read_after,
-                };
-                if active[i].reading.is_none() || held {
+                if active[i].reading.is_none() || (decoding && left > self.engine.prefill_chunk() && Instant::now() < read_after) {
                     i += 1;
                     continue;
                 }
                 let g0 = Instant::now();
                 let a = &mut active[i];
-                let limit = match admit {
-                    Some(c) => c,
-                    None if others => read_group(self.engine.prefill_chunk()),
-                    None => usize::MAX,
-                };
-                let at0 = a.reading.as_ref().map_or(0, |r| r.at);
+                let limit = if others { read_group(self.engine.prefill_chunk()) } else { usize::MAX };
                 let r = if a.job.cancel.load(Ordering::Relaxed) {
                     Err("client gone".to_string())
                 } else {
                     self.read_some(a.job.id, &mut slots[a.slot].sess, &a.job.ids, a.reading.as_mut().unwrap(), limit, None, &mut none)
                 };
-                if admit.is_some() {
-                    owed = self.admit.map_or(1, |ad| ad.steps);
-                    if self.token_log.is_some() {
-                        let at = a.reading.as_ref().map_or(a.job.ids.len(), |r| r.at);
-                        self.log_line(&format!("admit {} {} {} {:.3}", a.job.id, at0, at, g0.elapsed().as_secs_f64()));
-                    }
-                }
                 // the round's reading in all (a short prompt read after a long group must not shorten the share)
                 read_after = read_after.max(Instant::now()) + g0.elapsed();
                 if others && limit == read_group(self.engine.prefill_chunk()) && g0.elapsed() > last_group / 2 {
@@ -1034,11 +1012,9 @@ impl Server {
                 }
             }
             if active.is_empty() {
-                owed = 0;
                 active = readers;
                 continue;
             }
-            owed = owed.saturating_sub(1);
             let r = self.decode_round(&mut slots, &mut active, &mut rng, &mut none, readers.is_empty());
             if let Err(e) = r {
                 self.fail_all(&mut active, &e);
