@@ -1,0 +1,33 @@
+# NemoChonk-Nano-95B-A7B Uncensored (aimlapi) Q3_K_M (Mistral 5 Nano Preview; text; the B70 alone, experts that do not fit in pinned host memory)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
+# Port notes, parity and the comparison: docs/ports/nemochonk.md. Not registered in production.
+id: nemochonk_nemochonk_95b_q3km_nemochonk-nano-95b-a7b-uncensored-b70
+kind: llm
+family: Mistral
+released: 2026-12-16             # Hugging Face createdAt of mistralai/NemoChonk-Nano-95B-A7B-Preview (the original model)
+tags: [uncensored]
+arch: nemochonk
+license: other
+license_note: 'Mistral 5 Ecosystem Open-Weight License (both GGUF repos carry it): MIT-like use, change and redistribution; a business offering the model as a service to third parties (Model-as-a-Service), or one above $1B revenue, needs a commercial licence from Mistral; running it on your own box is fine'
+commercial: true
+title: NemoChonk-Nano-95B-A7B Uncensored Q3_K_M (the B70 + host memory)
+summary: 'aimlapi''s uncensored edit of Mistral''s NemoChonk-Nano-95B-A7B Preview in Q3_K_M (44 GiB) on the B70 alone, the experts that do not fit kept in pinned host memory and read over PCIe. About tg 35-36 tok/s (at the PCIe link's bound) and pp 360-790 to 30K, needles found to 30K tokens; its licence asks a hosted-service business for a commercial licence.'
+about: 'aimlapi''s experimental uncensored edit of mistralai/NemoChonk-Nano-95B-A7B-Preview, Q3_K_M with an importance matrix (47.57 GB: Q3_K ups, Q4_K downs, Q4_K / Q5_K / Q6_K elsewhere). On the B70 alone: the MoE layers whose experts do not fit stay in pinned host memory (sized at load from MemAvailable, 8 GiB always left; the load is refused otherwise), read in place over PCIe. Text only'
+gpus: '0'
+vram_gib: 29.4                  # measured: 44.0 GiB loaded, 16.4 GiB of it pinned in host memory (11 MoE layers at 32K), 2.8 GiB free after the load, + 0.31 GiB of cache at 32K
+ram_gib: 17                     # measured: the pinned experts (16.4 GiB at 32K; 14.9 GiB / 10 layers at a smaller context) and the process
+ctx: '32768'
+tools: true
+tasks: true
+env: {}
+silo:
+  name: nemochonk
+  required: true
+files:
+  model:
+    key: nemochonk-nano-95b-a7b-uncensored-q3km
+    url: https://huggingface.co/aimlapi/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/resolve/3586e682bf4a1fc9d1f0c5cd4dbeb14efed72815/NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q3_K_M.gguf
+    size: 47567111936
+    sha256: 944f7dd8e0616d08b72fa7cca6713c8e7872d635db50ed809fb0e8bc8147df49
+    path: nemochonk-nano-95b-a7b-uncensored-q3km/NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q3_K_M.gguf
+guide: guides/chat.md

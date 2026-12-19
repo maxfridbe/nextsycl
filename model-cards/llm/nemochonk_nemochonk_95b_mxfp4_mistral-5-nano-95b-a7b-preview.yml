@@ -1,0 +1,37 @@
+# Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B) MXFP4_MOE (foobarbif; stock weights; text; both GPUs; MTP drafts)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
+# Port notes, parity and the comparison: docs/ports/nemochonk.md. Not registered in production.
+id: nemochonk_nemochonk_95b_mxfp4_mistral-5-nano-95b-a7b-preview
+kind: llm
+family: Mistral
+released: 2026-12-16             # Hugging Face createdAt of mistralai/NemoChonk-Nano-95B-A7B-Preview (the original model)
+arch: nemochonk
+license: other
+license_note: 'Mistral 5 Ecosystem Open-Weight License (both GGUF repos carry it): MIT-like use, change and redistribution; a business offering the model as a service to third parties (Model-as-a-Service), or one above $1B revenue, needs a commercial licence from Mistral; running it on your own box is fine'
+commercial: true
+title: Mistral 5 Nano Preview (NemoChonk-95B-A7B) MXFP4_MOE + MTP (both GPUs)
+summary: 'Mistral''s stock NemoChonk-Nano-95B-A7B Preview (Mistral 5 Nano) with its routed experts in Mistral''s own MXFP4 and the rest Q8_0 (51 GiB), all in VRAM over both cards, its MTP block drafting tokens. About tg 54-56 tok/s with the drafts on general prompts (up to 66-68 on code; about 50 without), pp 1,030-1,260 from 3K to 64K; its licence asks a hosted-service business for a commercial licence.'
+about: 'foobarbif''s GGUF of mistralai/NemoChonk-Nano-95B-A7B-Preview: 100% native MXFP4 routed experts (46 GiB), Q8_0 dense weights, F32 norms, and the MTP block (blk.40) the engine drafts with (NS_NC_DRAFTS; drafted text is the same as without). Same architecture as the aimlapi files (gated delta product + MQA with a DSA indexer + latent MoE over hyper-connection streams). Stock (not uncensored) weights. Text only'
+gpus: all
+vram_gib: 28.4                  # measured: 50.6 GiB with the MTP block over both cards, 6.1 / 3.7 GiB free on the B65 / B70 at 80K
+ctx: '131072'
+tools: true
+tasks: true
+env: {}
+silo:
+  name: nemochonk
+  required: true
+files:
+  model:
+    key: mistral-5-nano-95b-a7b-mxfp4-1
+    url: https://huggingface.co/foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF/resolve/512f6da9a563aac6b6c971389ceaeab951cfaa95/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf
+    size: 29966516064
+    sha256: f68ca8536d99eaef9fc338c91f900d55731f63b5a084c5879018afcffd335171
+    path: nemochonk-nano-95b-a7b-mxfp4/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf
+  shard-2:
+    key: mistral-5-nano-95b-a7b-mxfp4-2
+    url: https://huggingface.co/foobarbif/Mistral-5-Nano-NemoChonk-95B-A7B-B70-GGUF/resolve/512f6da9a563aac6b6c971389ceaeab951cfaa95/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf
+    size: 25216331296
+    sha256: 15be72308da10532688f91b726b6d49e985189652855eee30beb5e5908181dae
+    path: nemochonk-nano-95b-a7b-mxfp4/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf
+guide: guides/chat.md

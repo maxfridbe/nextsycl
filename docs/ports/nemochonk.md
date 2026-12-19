@@ -62,7 +62,16 @@ with MXFP4 added; `moe.cpp` the nemotronh silo's prompt-pass experts on XMX (a l
 decoded into local memory) with decoders for Q3_K / Q4_K / Q5_K / Q6_K / Q8_0 / MXFP4 and the relu clamp on the up's half
 output. Without the silo the engine refuses these files (no product for their types).
 
-Memory: weights 54.6 GiB (aimlapi) / 48.9 GiB (MXFP4_MOE trunk; 50.6 with the MTP block) over the two cards. A token of
+**Host tier** (one GPU without the room, the Q3_K_M on the B70): the MoE layers' routed experts from the last layer back
+go to pinned host memory, as few as let the smallest prompt chunk fit (NS_NC_HOST forces a count), sized at load: the
+pinned bytes plus 8 GiB must stay under MemAvailable, else the load is refused (no OOM). Decode reads the chosen experts
+in place over PCIe (the wide decode products stream them at the link's rate); prompt passes copy each group of 64 in-use
+experts into VRAM slots with one DMA copy an expert, then run the XMX products there - read in place, a block a lane, the
+XMX kernel ran at a few GB/s (8K prompt pp 46.5 -> 556 tok/s with the slots, the same greedy text).
+
+Memory: weights 54.6 GiB (aimlapi Q4_K_M) / 48.9 GiB (MXFP4_MOE trunk; 50.6 with the MTP block) over the two cards; the
+IQ2_XXS 26.1 GiB on the B70 (4.4 GiB free after the load, before any session); the Q3_K_M 44.0 GiB of which 14.9 GiB (10
+MoE layers' experts) in pinned host memory, 29.1 GiB on the B70 (1.8 GiB free after the load at prompt chunks of 1,024). A token of
 context costs **10 KiB** (8 attention layers x (256 + 256 keys and values + 128 indexer keys) x 2 bytes; + 1.25 KiB with the
 MTP block's caches); the delta-product state is fixed, 31.6 MB a session (32 x (3 x 16,896 conv inputs + 24 x 128 x 64
 state) x 4 bytes). So 128K of context is 1.25 GiB, 256K 2.5 GiB.
@@ -80,6 +89,29 @@ Three prompts in the model's template at effort low: `short` "What is the capita
 (27 tokens), `code` "Write a Python function that checks whether a number is prime, with a short docstring and one example."
 (36), `doc3k` the first 11 KB of docs/architecture.md and "Summarize the document above in three sentences." (2,808
 tokens: past 2,048, so the indexer picks the keys in both).
+
+## Parity (2026-12-19, hardac1)
+
+`nextsycl llm check` (every layer's streams against the dump), `llm generate --ids` (the reference's prompt ids, greedy)
+against the reference's greedy tokens, `llm spec-check`. Q4 / MXFP4 on B65 (layers 0-19 / 0-18) + B70; IQ2_XXS and Q3_K_M
+on the B70 alone (Q3_K_M with 10 MoE layers' experts in pinned host memory).
+
+| check | Q4_K_M (aimlapi) | MXFP4_MOE (foobarbif) | IQ2_XXS | Q3_K_M (host tier) |
+|---|---|---|---|---|
+| free-running, short: logits cosine / next token | 0.9973 (result_norm worst) / same | 0.9978 / same | 0.9936 / same | 0.9978 / same |
+| free-running, code: logits cosine | 0.9903 | 0.9937 | - | - |
+| **teacher-forced** (`NS_NC_FORCE`: each layer fed the reference's input), code | every l_out >= 0.99987 (mean 0.99997), logits 0.99971 | every l_out >= 0.99997 (mean 0.99999), logits 0.99990 | - | - |
+| doc3k (2,808 tokens: DSA picking keys in both), last chunk | l_out-39 0.981, same next token | - | - | - |
+| greedy, short (48 / 32 tokens) | same 30, then a reference near tie (gap 0.013) | same 11, then a tie (0.097) | same 44, then a tie (0.025) | **same 43 (to its end)** |
+| greedy, code (48) | **same 48** | same 23, then a tie (0.063) | **same 48** | **same 48** |
+| greedy, doc3k (48) | same 38 (gap 0.127 at the split); XMX experts: same 25 (tie 0.072) | **same 48** (both expert paths) | - | - |
+| decode rows = one-token passes (`spec-check`, 2-row passes) | 0 difference (row 1) | **0 difference in 46 of 46 rows** | - | - |
+| MTP drafts: greedy text with 2 / 3 / 4 drafts | - | **the same 256 tokens as without** | - | - |
+
+Every divergence is at one of the reference's own near ties (its top-1 / top-2 gap in brackets); before each one the
+smallest gap the run passed was larger. The free-running drift (cosine 0.99-0.998 by the last layer) is quantization
+noise, not a bug: fed the reference's own inputs every layer matches to 0.9999+. The CPU reference quantizes the
+activations to Q8_K / Q8_0 for its products, this engine to Q8_1 (decode) or half (prompt passes).
 
 ## Gotchas
 
