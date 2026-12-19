@@ -2013,12 +2013,29 @@ const QWEN_TOOL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply 
 /// call `[TOOL_CALLS]name[ARGS]{json}`, then `</s>`; tool results `[TOOL_RESULTS]...[/TOOL_RESULTS]`. The reply is
 /// generated straight after the last `[/INST]` (or tool result): the template adds nothing for it
 pub fn mistral_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
-    let mut s = String::from("<s>");
     let effort = match effort.level() {
         Effort::Low => "low",
         Effort::Medium => "medium",
         Effort::High | Effort::Max | Effort::Budget(_) => "high",
     };
+    mistral_turns(messages, effort, tools)
+}
+
+/// NemoChonk's (Mistral 5 Nano's) chat template (llama.cpp's models/templates/mistralai-NemoChonk.jinja, PR 35028; the
+/// aimlapi file embeds a text-only cut of it): Mistral-Large-4's form above with the efforts `low`, `high` and `max`
+/// (`reasoning_effort` low; medium and high -> high; max and a thinking budget -> max)
+pub fn nemochonk_chat(messages: &[Message], effort: Effort, tools: &[String]) -> String {
+    let effort = match effort.level() {
+        Effort::Low => "low",
+        Effort::Medium | Effort::High => "high",
+        Effort::Max | Effort::Budget(_) => "max",
+    };
+    mistral_turns(messages, effort, tools)
+}
+
+/// The Mistral template's turns with `effort` as the model settings' reasoning_effort
+fn mistral_turns(messages: &[Message], effort: &str, tools: &[String]) -> String {
+    let mut s = String::from("<s>");
     let settings = format!("[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS]");
     let mut emitted = false;
     let mut i = 0;
@@ -2206,6 +2223,17 @@ mod tests {
         assert_eq!(c, vec![ToolCall { name: "weather".into(), args: vec![("city".into(), "Paris".into()), ("days".into(), "3".into())] },
                            ToolCall { name: "time".into(), args: vec![] }]);
         assert!(USER_TURNS.contains(&"[INST]"));
+    }
+
+    #[test]
+    fn nemochonks_efforts_are_low_high_and_max() {
+        let m = [Message { role: "user", content: "Hi", ..Default::default() }];
+        let settings = |e| nemochonk_chat(&m, e, &[]).split("[MODEL_SETTINGS]").nth(1).unwrap_or_default().split("[/MODEL_SETTINGS]").next().unwrap_or_default().to_string();
+        assert_eq!(settings(Effort::Low), "{\"reasoning_effort\": \"low\"}");
+        assert_eq!(settings(Effort::Medium), "{\"reasoning_effort\": \"high\"}");
+        assert_eq!(settings(Effort::High), "{\"reasoning_effort\": \"high\"}");
+        assert_eq!(settings(Effort::Max), "{\"reasoning_effort\": \"max\"}");
+        assert_eq!(nemochonk_chat(&m, Effort::Low, &[]), "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST]");
     }
 
     #[test]

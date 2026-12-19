@@ -1,0 +1,12 @@
+[package]
+name = "nextsycl-llm-nemochonk"
+description = "NemoChonk (Mistral 5 Nano: nemochonk): hyper-connection streams, gated delta-product layers, MQA attention with a DSA indexer, latent MoE - its model description and its engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-llm.workspace = true
+nextsycl-tok.workspace = true

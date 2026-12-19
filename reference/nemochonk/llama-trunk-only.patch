@@ -1,0 +1,63 @@
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -88,10 +88,9 @@
+ 
+     tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
+     output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+-    const bool draft = n_layer_nextn > 0;
+-    if (draft && !ml.load_mtp) {
+-        throw std::runtime_error("load the NemoChonk MTP head as a draft model");
+-    }
++    // a file with its MTP block loaded as the trunk alone (nextsycl's reference patch): the block's tensors skipped
++    const bool skip_mtp = n_layer_nextn > 0 && !ml.load_mtp;
++    const bool draft = n_layer_nextn > 0 && !skip_mtp;
+     if (!draft) {
+         output_norm  = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,  "weight"), {n_embd}, 0);
+         hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, 0);
+@@ -99,9 +98,14 @@
+ 
+     for (int i = draft ? n_layer : 0; i < n_layer_all; ++i) {
+         auto & l = layers[i];
++        const bool mtp_layer = i >= n_layer;
++        const int TENSOR_SKIP_MTP = skip_mtp && mtp_layer ? TENSOR_SKIP : 0;
++        auto create_tensor = [&](const LLM_TN_IMPL & name, const std::initializer_list<int64_t> & ne, int flags) {
++            return this->create_tensor(name, ne, flags | TENSOR_SKIP_MTP);
++        };
+ 
+         l.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,     "weight", i), {n_embd}, 0);
+-        if (draft) {
++        if (mtp_layer) {
+             l.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2*n_embd, n_embd}, 0);
+             l.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, 0);
+             l.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, 0);
+@@ -153,7 +157,7 @@
+         }
+ 
+         l.ffn_norm     = create_tensor(tn(LLM_TENSOR_FFN_NORM,     "weight", i), {n_embd}, 0);
+-        if (!draft) {
++        if (!mtp_layer) {
+             l.hc_ffn_read  = create_tensor(tn(LLM_TENSOR_HC_FFN_READ,  "weight", i), {n_stream}, 0);
+             l.hc_ffn_write = create_tensor(tn(LLM_TENSOR_HC_FFN_WRITE, "weight", i), {n_stream}, 0);
+             l.hc_ffn_mix   = create_tensor(tn(LLM_TENSOR_HC_FFN_MIX,   "weight", i), {n_stream, n_stream}, 0);
+@@ -166,10 +170,10 @@
+             const int64_t d = hparams.moe_latent_size;
+             const int64_t f = hparams.n_ff_exp(i);
+ 
+-            if (!draft) {
++            if (!mtp_layer) {
+                 l.hc_moe_read = create_tensor(tn(LLM_TENSOR_HC_MOE_READ, "weight", i), {n_stream}, 0);
+             }
+-            l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, draft ? TENSOR_NOT_REQUIRED : 0);
++            l.ffn_pre_exp_norm = create_tensor(tn(LLM_TENSOR_FFN_PRE_EXP_NORM, "weight", i), {n_embd}, mtp_layer ? TENSOR_NOT_REQUIRED : 0);
+             l.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
+             l.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, 0);
+             l.ffn_latent_down  = create_tensor(tn(LLM_TENSOR_FFN_LATENT_DOWN,  "weight", i), {n_embd, d}, 0);
+@@ -190,7 +194,7 @@
+ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
+     llm_build_delta_net_base(params) {
+     const bool draft = params.gtype == LLM_GRAPH_TYPE_DECODER_MTP;
+-    if (draft != (hparams.n_layer_nextn > 0)) {
++    if (draft && hparams.n_layer_nextn == 0) {
+         throw std::runtime_error("NemoChonk requires a separate --mtp draft GGUF");
+     }
+     auto * inp = build_inp_mem_hybrid();

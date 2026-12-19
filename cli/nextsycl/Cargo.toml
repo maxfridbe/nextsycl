@@ -22,6 +22,7 @@ nextsycl-llm-qwen4exp.workspace = true
 nextsycl-llm-qwen4.workspace = true
 nextsycl-llm-qwen35.workspace = true
 nextsycl-llm-nemotronh.workspace = true
+nextsycl-llm-nemochonk.workspace = true
 nextsycl-llm-ricursive.workspace = true
 nextsycl-llm-museglimmer.workspace = true
 nextsycl-llm-inkling2.workspace = true

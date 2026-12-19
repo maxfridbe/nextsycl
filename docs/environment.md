@@ -216,6 +216,10 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NH_HOST` | auto | MoE layers (from the last back) whose experts the nemotronh engine keeps in pinned host memory on one GPU (default: as few as fit; the draft block's first) | llm nemotronh |
 | `NS_NH_SCAN` | 1 | 0: the nemotronh engine's prompt rows through the Mamba scan row after row instead of in 64-row chunks | llm:nemotronh |
 | `NS_NH_SPEED` | units x clock | The nemotronh engine's relative speed of each GPU, in order ('1,1.6'): its layers split by it (as far as each GPU's memory goes) | llm nemotronh |
+| `NS_NC_CHUNK` | auto | A prompt pass's rows in the nemochonk engine (default the largest of 2048, 1024, 512 that fits) (--opt-chunk) | llm nemochonk |
+| `NS_NC_PIPELINE` | 1 | 0: a nemochonk prompt of several chunks over several GPUs chunk after chunk instead of as a pipeline (a thread a GPU) | llm nemochonk |
+| `NS_NC_PROFILE` | 0 | 1: the nemochonk engine waits for and times each kernel by name (the table after a run; the waits slow the run) | llm nemochonk |
+| `NS_NC_SPEED` | units x clock | The nemochonk engine's relative speed of each GPU, in order ('1,1.6'): its layers split by it (as far as each GPU's memory goes) | llm nemochonk |
 | `NS_NH_PIPELINE` | 1 | 0: a prompt of several chunks over several GPUs chunk after chunk, not as a pipeline (each GPU on its own chunk at once) | llm nemotronh |
 | `NS_NH_PROFILE` | off | Debug: 1 waits for each kernel of the nemotronh engine and times it by name (the wall time it costs, launch overhead included; the waits slow the pass), the table printed after a run | llm nemotronh |
 | `NS_NH_MULTI_GROUPS` | 1024 | Debug: the work-groups of a MoE layer's experts in one launch (the nemotronh silo) | kernels:nemotronh silo |

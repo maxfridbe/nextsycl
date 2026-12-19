@@ -1,0 +1,1606 @@
+//! NemoChonk (`nemochonk`, llama.cpp's src/models/nemochonk.cpp, PR 35028: Mistral 5 Nano Preview, 95B-A7B): 40 layers
+//! over three hyper-connection streams. Each layer reads the streams (a weighted sum, RMS-normed), runs its mixer - a
+//! gated delta-product layer (32 of them) or MQA attention with a DSA indexer (8) - and writes the result back through a
+//! 3 x 3 mix of the streams plus a weighted copy of the output; then, when it has one, its feed-forward the same way: a
+//! dense relu^2 FFN (layers 0, 1, 38, 39) or a latent MoE (a sigmoid router with a selection bias picks 10 of 512
+//! experts; the token projected to a 768-wide latent, each expert relu^2(up) then down there, the sum RMS-normed and
+//! projected back; plus a relu^2 shared expert on the full width). The MoE routes on a read of the streams taken before
+//! the layer's mixer (`hc_moe_read`, `ffn_pre_exp_norm`). relu^2 everywhere behind llama.cpp's soft cap,
+//! relu(16 tanh(x / 16))^2.
+//!
+//! ```text
+//!   X = [x, x, x]                                          x = embed(tokens)
+//!   per layer:  h = read(X, attn);  r = read(X, moe)
+//!               X = mix_attn X + w_attn * mixer(h)       mixer: gated delta product | MQA + DSA
+//!               X = mix_ffn X + w_ffn * ffn(read(X, ffn), r)
+//!   logits = output(read(X, head))                         read(X, w, n) = rms_norm(sum_s w_s X_s) * n
+//! ```
+//!
+//! The gated delta product (llama.cpp's build_gdp): q | k | v projections (24 heads; q 128, three k of 128 and three v of
+//! 64 a head) through a causal conv of 4 and SiLU, q and k L2-normed, beta = sigmoid(W x) (three a head), the decay
+//! exp(softplus(W_a x + dt_bias) * A) once a token, then three delta-rule updates of the state [128][64] a head, read
+//! with q after the last (scaled 1/sqrt(128)); the output rms_norm(o * silu(W_g x)) * w per head of 64, then W_o.
+//! The attention: 16 query heads of 256 on one key head, no positions, scale 1/16; past top_k (2,048) keys a row the
+//! DSA indexer's picks: its keys LayerNorm(W_k x) (128) cached beside the keys, its queries W_qb LayerNorm(x) (4 heads
+//! of 128), its head weights W_p x / sqrt(512); a key's score sum_h w_h relu(q_h . k), the top 2,048 of the row's
+//! causal keys attended (every causal key while there are no more).
+//!
+//! The weights stay in their GGUF blocks on the GPUs; decode rows go through the Q8_1 products (the silo's for Q3_K and
+//! MXFP4, which the shared ones lack), prompt passes through half GEMMs of the expanded matrices.
+
+use std::ffi::c_int;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use nextsycl_core::{Arena, DevBuf, Gpu};
+use nextsycl_gguf::{GType, Gguf, Tensor};
+use nextsycl_llm::{Error, GpuInfo, Result, Sampler, Tap};
+
+use crate::ffi;
+
+fn e(x: impl std::fmt::Display) -> Error {
+    Error(x.to_string())
+}
+
+/// What a layer's mixer is
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mixer {
+    Gdp,
+    Attn,
+}
+
+/// What a layer's feed-forward is
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ffn {
+    None,
+    Dense,
+    Moe,
+}
+
+/// llama.cpp's relu clamp for NemoChonk (hparams.relu_clamp): relu(16 tanh(x / 16))^2
+const RELU_CLAMP: f32 = 16.0;
+
+/// The model's shape, from the file's metadata
+#[derive(Clone, Debug)]
+pub struct Geometry {
+    pub layers: usize,
+    pub mixers: Vec<Mixer>,
+    pub ffns: Vec<Ffn>,
+    pub n_embd: usize,
+    pub vocab: usize,
+    pub ctx: usize,
+    /// the RMS norms' epsilon
+    pub eps: f32,
+    /// the indexer's LayerNorms' epsilon
+    pub eps_ln: f32,
+    pub heads: usize,
+    pub head: usize,
+    pub conv: usize,
+    pub state: usize,
+    /// delta-product heads (ssm.group_count)
+    pub gheads: usize,
+    /// a head's value width (inner / heads)
+    pub gdv: usize,
+    /// delta-rule updates a token (llama.cpp's householder count: 3)
+    pub updates: usize,
+    pub n_ff: usize,
+    pub experts: usize,
+    pub used: usize,
+    pub latent: usize,
+    pub n_ff_exp: usize,
+    pub w_scale: f32,
+    pub w_norm: bool,
+    pub idx_heads: usize,
+    pub idx_head: usize,
+    pub top_k: usize,
+    pub nextn: usize,
+}
+
+impl Geometry {
+    pub fn read(f: &Gguf) -> std::result::Result<Geometry, String> {
+        let arch = f.architecture();
+        let u = |k: &str| f.arch_meta(k).and_then(|v| v.as_u64()).map(|v| v as usize).ok_or_else(|| format!("no {arch}.{k}"));
+        let fl = |k: &str| f.arch_meta(k).and_then(|v| v.as_f64()).map(|v| v as f32).ok_or_else(|| format!("no {arch}.{k}"));
+        // a per-layer value: an array, or one value for every layer
+        let per = |k: &str, n: usize| -> std::result::Result<Vec<usize>, String> {
+            let v = f.arch_meta(k).ok_or_else(|| format!("no {arch}.{k}"))?;
+            match v.as_array() {
+                Some(a) => Ok(a.iter().map(|x| x.as_u64().unwrap_or(0) as usize).collect()),
+                None => Ok(vec![v.as_u64().unwrap_or(0) as usize; n]),
+            }
+        };
+        let nextn = u("nextn_predict_layers").unwrap_or(0);
+        let blocks = u("block_count")?;
+        let layers = blocks - nextn;
+        let kv = per("attention.head_count_kv", blocks)?;
+        let ff = per("feed_forward_length", blocks)?;
+        let ffe = per("expert_feed_forward_length", blocks)?;
+        if kv.len() < layers || ff.len() < layers || ffe.len() < layers {
+            return Err(format!("{arch}: per-layer head_count_kv / feed_forward_length / expert_feed_forward_length shorter than the {layers} layers"));
+        }
+        let mixers: Vec<Mixer> = (0..layers).map(|l| if kv[l] > 0 { Mixer::Attn } else { Mixer::Gdp }).collect();
+        let ffns: Vec<Ffn> = (0..layers).map(|l| if ffe[l] > 0 { Ffn::Moe } else if ff[l] > 0 { Ffn::Dense } else { Ffn::None }).collect();
+        let n_ff = ff.iter().take(layers).copied().max().unwrap_or(0);
+        let n_ff_exp = ffe.iter().take(layers).copied().max().unwrap_or(0);
+        if ffe.iter().take(layers).any(|v| *v != 0 && *v != n_ff_exp) || ff.iter().take(layers).any(|v| *v != 0 && *v != n_ff) {
+            return Err(format!("{arch}: feed-forward widths that differ between layers"));
+        }
+        let bias_space = f.arch_meta("router_bias_space").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        if bias_space != "score" {
+            return Err(format!("{arch}: router bias space {bias_space:?} (this engine adds the bias to the sigmoid scores: \"score\")"));
+        }
+        if u("hyper_connection.count")? != 3 {
+            return Err(format!("{arch}: {} hyper-connection streams (this engine has 3)", u("hyper_connection.count")?));
+        }
+        if u("expert_gating_func").unwrap_or(2) != 2 {
+            return Err(format!("{arch}: expert gating function {} (this engine's router is the sigmoid, 2)", u("expert_gating_func").unwrap_or(0)));
+        }
+        let gheads = u("ssm.group_count")?;
+        let inner = u("ssm.inner_size")?;
+        let g = Geometry {
+            layers,
+            mixers,
+            ffns,
+            n_embd: u("embedding_length")?,
+            vocab: f.tensor("token_embd.weight").map(|t| t.shape[0] as usize).ok_or("no token_embd.weight")?,
+            ctx: u("context_length").unwrap_or(262_144),
+            eps: fl("attention.layer_norm_rms_epsilon")?,
+            eps_ln: fl("attention.layer_norm_epsilon")?,
+            heads: u("attention.head_count")?,
+            head: u("attention.key_length")?,
+            conv: u("ssm.conv_kernel")?,
+            state: u("ssm.state_size")?,
+            gheads,
+            gdv: inner.checked_div(gheads).unwrap_or(0),
+            updates: f.tensor("blk.0.attn_k.weight").map(|t| t.shape[0] as usize / (gheads.max(1) * 128)).unwrap_or(0),
+            n_ff,
+            experts: u("expert_count")?,
+            used: u("expert_used_count")?,
+            latent: u("moe_latent_size")?,
+            n_ff_exp,
+            w_scale: fl("expert_weights_scale").unwrap_or(1.0),
+            w_norm: f.arch_meta("expert_weights_norm").and_then(|v| v.as_u64()).is_some_and(|v| v != 0),
+            idx_heads: u("attention.indexer.head_count")?,
+            idx_head: u("attention.indexer.key_length")?,
+            top_k: u("attention.indexer.top_k")?,
+            nextn,
+        };
+        if g.head != 256 || g.heads != 16 || kv.iter().take(layers).any(|v| *v > 1) {
+            return Err(format!("attention of {} heads of {} ({:?} key heads): this engine's is 16 heads of 256 on one key head", g.heads, g.head,
+                               kv.iter().take(layers).max()));
+        }
+        if g.state != 128 || g.gdv != 64 || g.updates == 0 || g.updates > 8 || g.conv != 4 || inner != g.gheads * 64 {
+            return Err(format!("delta-product layers of state {}, value {}, {} updates, conv {}: this engine's are 128 / 64 / 1-8 / 4", g.state, g.gdv,
+                               g.updates, g.conv));
+        }
+        if g.idx_head != 128 || g.idx_heads == 0 || g.idx_heads > 8 || g.top_k == 0 {
+            return Err(format!("an indexer of {} heads of {} (top {}): this engine's has 1-8 heads of 128", g.idx_heads, g.idx_head, g.top_k));
+        }
+        if g.used == 0 || g.used > g.experts || g.used > 64 || g.experts > 2048 {
+            return Err(format!("{} of {} experts a token", g.used, g.experts));
+        }
+        if !g.n_embd.is_multiple_of(256) {
+            return Err(format!("a width of {}: a multiple of 256", g.n_embd));
+        }
+        Ok(g)
+    }
+
+    /// q | k | v: the delta-product layer's conv channels
+    pub fn conv_dim(&self) -> usize {
+        self.gheads * 128 + self.updates * self.gheads * (128 + self.gdv)
+    }
+
+    pub fn count_mixer(&self, m: Mixer) -> usize {
+        self.mixers.iter().filter(|x| **x == m).count()
+    }
+
+    pub fn count_ffn(&self, f: Ffn) -> usize {
+        self.ffns.iter().filter(|x| **x == f).count()
+    }
+
+    /// The cache a token of an attention layer keeps: key and value (half), the indexer's key (half)
+    pub fn kv_token_bytes(&self) -> usize {
+        (2 * self.head + self.idx_head) * 2
+    }
+
+    /// A delta-product layer's state: its conv inputs and its scan state (float32)
+    pub fn gdp_state_bytes(&self) -> usize {
+        ((self.conv - 1) * self.conv_dim() + self.gheads * 128 * self.gdv) * 4
+    }
+}
+
+/// A matrix [rows (outputs), cols (inputs)]: its stored blocks, or float32 (small or unquantized tensors)
+pub struct Mat {
+    pub buf: DevBuf,
+    pub ty: GType,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// A layer's experts in one buffer: each [rows, cols] in its blocks, `stride` bytes apart
+struct Experts {
+    buf: DevBuf,
+    ty: GType,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+}
+
+/// A read of the streams: the weights of the three, the norm after
+struct Read {
+    w: DevBuf,
+    norm: DevBuf,
+}
+
+/// A write to the streams: the 3 x 3 mix and the output's weight a stream
+struct Write {
+    mix: DevBuf,
+    w: DevBuf,
+}
+
+struct Gdp {
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    z: Mat,
+    alpha: Mat,
+    beta: Mat,
+    conv_w: DevBuf,
+    a: DevBuf,
+    dt_b: DevBuf,
+    norm: DevBuf,
+    out: Mat,
+}
+
+struct Indexer {
+    q_norm: DevBuf,
+    q_norm_b: DevBuf,
+    k_norm: DevBuf,
+    k_norm_b: DevBuf,
+    q_b: Mat,
+    k: Mat,
+    proj: Mat,
+}
+
+struct Attn {
+    q: Mat,
+    k: Mat,
+    v: Mat,
+    o: Mat,
+    idx: Indexer,
+}
+
+enum Mix {
+    Gdp(Box<Gdp>),
+    Attn(Box<Attn>),
+}
+
+struct Moe {
+    /// the read the routing takes (before the layer's mixer)
+    route_read: Read,
+    /// float32 [experts, n_embd]
+    router: Mat,
+    bias: DevBuf,
+    to_latent: Mat,
+    from_latent: Mat,
+    routed_norm: DevBuf,
+    up: Experts,
+    down: Experts,
+    sh_up: Mat,
+    sh_down: Mat,
+}
+
+enum FfnW {
+    Dense { up: Mat, down: Mat },
+    Moe(Box<Moe>),
+}
+
+struct Layer {
+    attn_read: Read,
+    attn_write: Write,
+    mix: Mix,
+    ffn: Option<(Read, Write, FfnW)>,
+}
+
+/// A conversation: per delta-product layer its conv inputs ([conv-1][channels]) and its state ([heads][128][64])
+/// float32, per attention layer its caches ([max_ctx][256] keys and values, [max_ctx][128] the indexer's keys, half)
+pub struct Session {
+    pub pos: usize,
+    pub max_ctx: usize,
+    layers: Vec<LState>,
+    last_rows: usize,
+}
+
+enum LState {
+    Gdp { conv: DevBuf, s: DevBuf },
+    Attn { k: DevBuf, v: DevBuf, ik: DevBuf },
+}
+
+/// A conversation's state in host memory
+pub struct Checkpoint {
+    pub pos: usize,
+    bufs: Vec<Vec<u8>>,
+    pub bytes: usize,
+}
+
+impl Checkpoint {
+    pub fn write_to(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let u = |w: &mut dyn std::io::Write, x: usize| w.write_all(&(x as u64).to_le_bytes());
+        w.write_all(b"NSNCK")?;
+        u(w, self.pos)?;
+        u(w, self.bufs.len())?;
+        for b in &self.bufs {
+            u(w, b.len())?;
+            w.write_all(b)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_from(r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
+        let u = |r: &mut dyn std::io::Read| -> std::io::Result<usize> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b) as usize)
+        };
+        let mut magic = [0u8; 5];
+        r.read_exact(&mut magic)?;
+        if &magic != b"NSNCK" {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a nemochonk checkpoint"));
+        }
+        let pos = u(r)?;
+        let n = u(r)?;
+        let mut bufs = Vec::with_capacity(n);
+        let mut bytes = 0;
+        for _ in 0..n {
+            let len = u(r)?;
+            let mut v = vec![0u8; len];
+            r.read_exact(&mut v)?;
+            bytes += len;
+            bufs.push(v);
+        }
+        Ok(Checkpoint { pos, bufs, bytes })
+    }
+}
+
+/// Generation from a fed prompt: the logits to draw the next token from, or the committed token not fed yet
+pub struct Decoder {
+    logits: Option<Vec<f32>>,
+    next: Option<u32>,
+    pub drafted: u64,
+    pub accepted: u64,
+}
+
+impl Decoder {
+    pub fn new(logits: Vec<f32>) -> Decoder {
+        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0 }
+    }
+    pub fn after(next: u32) -> Decoder {
+        Decoder { logits: None, next: Some(next), drafted: 0, accepted: 0 }
+    }
+    pub fn pending(&mut self) -> Option<u32> {
+        self.next.take()
+    }
+}
+
+/// Decode rows quantized: their Q8_1 blocks (the shared mmvq's) and, with the silo, the split layout (its products')
+struct Q8 {
+    std: DevBuf,
+    split: Option<DevBuf>,
+}
+
+/// One GPU's share: its layers [lb, le) and a pass's work memory
+struct Dev {
+    gpu: Arc<Gpu>,
+    arena: Arena,
+    /// the MoE combine's fixed tables: row r's entries start at r * used ([chunk + 1]); entry j is row j of the experts'
+    /// outputs ([chunk * used]); entry j's row j / used ([DEC * used]: decode's expert products)
+    tp: DevBuf,
+    seq: DevBuf,
+    cols: DevBuf,
+    /// a prompt pass's matrix expanded to half (the largest dense one; an expert's fit too)
+    w16: DevBuf,
+    lb: usize,
+    le: usize,
+}
+
+thread_local! {
+    /// the GPU (an index into devs) this thread's kernels go to
+    static CUR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows the decode products take (the Q8_1 kernels' widest); a pass of more rows is a prompt pass (half products)
+const DEC: usize = 8;
+
+/// NS_NC_CHUNK: a prompt pass's rows (default: chosen at load)
+fn chunk_setting() -> Option<usize> {
+    std::env::var("NS_NC_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|v| *v >= DEC)
+}
+
+/// The indexer's scores a prompt pass holds at once (rows x keys float32): 64 MiB
+const SCORE_BYTES: usize = 64 << 20;
+
+pub struct NemoChonk<'g> {
+    pub g: Geometry,
+    file: &'g Gguf,
+    devs: Vec<Dev>,
+    layer_dev: Vec<usize>,
+    staging: Mutex<Vec<u8>>,
+    k: &'static ffi::Api,
+    silo: Option<&'static ffi::Silo>,
+    layers: Vec<Layer>,
+    head_read: Read,
+    output: Mat,
+    embd: Tensor,
+    work: Mutex<()>,
+    /// a prompt pass's rows
+    chunk: usize,
+    /// NS_NC_PROFILE=1: each kernel waited for and timed by name (seconds, calls)
+    prof: Option<Mutex<std::collections::BTreeMap<String, (f64, u64)>>>,
+    load_s: f64,
+    load_bytes: u64,
+}
+
+/// A pass's work memory for `t` rows: what lives through the pass (the streams, the head's rows) plus the most one layer
+/// takes (a layer's buffers go when it ends), a fifth more to spare
+fn arena_bytes(g: &Geometry, t: usize) -> usize {
+    let f = 4usize;
+    let n_e = t * g.used;
+    let keep = t * g.n_embd * f * 5 + DEC * g.vocab * f;
+    let half = t * g.n_ff.max(g.n_embd).max(g.n_ff_exp) * 2;
+    let reads = 2 * t * g.n_embd * f;
+    let gdp = t * (2 * g.conv_dim() + 4 * g.gheads * g.gdv + g.gheads * (2 + 2 * g.updates) + g.n_embd) * f + half;
+    let keys = (g.top_k.max(t)).div_ceil(512);
+    let attn = t * (2 * g.heads * g.head + 2 * g.head + g.n_embd * 2 + g.idx_heads * (g.idx_head + 1) + g.idx_head + g.top_k) * f
+        + t * keys.max(1) * g.heads * (g.head + 2) * f + SCORE_BYTES + half;
+    let dense = t * (g.n_ff + g.n_embd) * f + half;
+    let moe = n_e * (g.latent * 2 + g.n_ff_exp * f + g.n_ff_exp * 2 + g.latent * f + 16)
+        + t * (g.experts + 3 * g.latent + g.n_ff_exp + 2 * g.n_embd) * f + t * g.latent * 2 + half;
+    (keep + reads + gdp.max(attn).max(dense.max(moe))) * 6 / 5 + (64 << 20)
+}
+
+/// The half buffer a prompt pass's products expand a matrix into: the largest dense matrix (an expert's fit too)
+fn w16_bytes(g: &Geometry) -> usize {
+    let dense = [g.n_ff * g.n_embd, g.updates * g.gheads * 128 * g.n_embd, g.heads * g.head * g.n_embd, g.n_ff_exp * g.n_embd].into_iter().max().unwrap_or(0);
+    dense.max(g.n_ff_exp * g.latent) * 2
+}
+
+impl<'g> NemoChonk<'g> {
+    /// Loads the model over `gpus` in order, the layers split by each GPU's speed and room (NS_SPLIT: the first layer of
+    /// each GPU after the first); the head on the last. `kv`: the context the sessions reserve
+    pub fn load(f: &'g Gguf, gpus: &[Arc<Gpu>], _draft: bool, kv: (usize, usize), log: &mut dyn FnMut(String)) -> Result<NemoChonk<'g>> {
+        let t0 = Instant::now();
+        if gpus.is_empty() {
+            return Err(e("no GPU"));
+        }
+        let g = Geometry::read(f).map_err(e)?;
+        let k = ffi::api()?;
+        let silo = ffi::silo()?;
+        log(match silo {
+            Some(s) => format!("nemochonk: silo {}", s.path.display()),
+            None => "nemochonk: no silo - the shared kernels alone (Q3_K and MXFP4 need the silo)".into(),
+        });
+        // every quantized matrix must have a decode product and an expansion to half
+        for t in &f.tensors {
+            if matches!(t.ty, GType::F32 | GType::F16 | GType::BF16) || t.name == "token_embd.weight" {
+                continue;
+            }
+            let cols = *t.shape.last().unwrap_or(&0) as i64;
+            let code = t.ty.code() as c_int;
+            // SAFETY: arithmetic only.
+            let ok = unsafe {
+                let product = if t.name.contains("_exps.") {
+                    // the routed experts' decode products are the silo's alone
+                    silo.is_some_and(|s| (s.mmvq_ids_supported)(code, cols) != 0)
+                } else {
+                    silo.is_some_and(|s| (s.mmvq_supported)(code, cols) != 0) || (k.mmvq_supported)(code) != 0
+                };
+                let half = silo.is_some_and(|s| (s.dequant_f16_supported)(code) != 0) || (k.mmvq_supported)(code) != 0;
+                product && half
+            };
+            if !ok {
+                return Err(e(format!("{}: {} at {cols} inputs has no product here{}", t.name, t.ty.name(), if silo.is_none() { " (without the silo)" } else { "" })));
+            }
+        }
+        let embd = f.tensor("token_embd.weight").ok_or_else(|| e("no token_embd.weight"))?.clone();
+        let layer_w: Vec<u64> = (0..g.layers).map(|l| {
+            let p = format!("blk.{l}.");
+            f.tensors.iter().filter(|t| t.name.starts_with(&p)).map(|t| t.bytes).sum()
+        }).collect();
+        let head_w: u64 = ["output.weight", "output_norm.weight", "hc_head_read.weight"].iter().filter_map(|n| f.tensor(n)).map(|t| t.bytes).sum();
+        let mut free = Vec::with_capacity(gpus.len());
+        for gpu in gpus {
+            let (total, fr) = gpu.memory()?;
+            free.push(fr.unwrap_or(total));
+        }
+        let margin: u64 = 1536 << 20;
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let ctx = if kv.0 > 0 { kv.0 } else { 32768 };
+        let sessions = kv.1.max(1) as u64;
+        // a layer's cost where it lands: its weights, its sessions' caches (attention) or states (delta product)
+        let cost: Vec<u64> = (0..g.layers).map(|l| layer_w[l] + sessions * match g.mixers[l] {
+            Mixer::Attn => (ctx * g.kv_token_bytes()) as u64,
+            Mixer::Gdp => g.gdp_state_bytes() as u64,
+        }).collect();
+        let n = gpus.len();
+        // each GPU's speed: its compute units x clock (NS_NC_SPEED: one number a GPU, in order)
+        let speed: Vec<f64> = match std::env::var("NS_NC_SPEED").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect::<Vec<f64>>()) {
+            Some(v) if v.len() == gpus.len() => v,
+            _ => gpus.iter().map(|g| nextsycl_core::gpu_units(g.index).map_or(1.0, |(u, mhz)| (u as f64 * mhz as f64).max(1.0))).collect(),
+        };
+        let split_env: Option<Vec<usize>> = std::env::var("NS_SPLIT").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+        // the layers over the GPUs for a prompt chunk of `chunk` rows: each GPU's room after its spare, work memory and
+        // half buffer (the last's after the head too), the layers cut by speed as far as each GPU's room goes
+        let plan = |chunk: usize| -> std::result::Result<Vec<(usize, usize)>, String> {
+            let over = |i: usize| margin + (256 << 20) + arena_bytes(&g, chunk) as u64 + w16_bytes(&g) as u64 + if i + 1 == n { head_w } else { 0 };
+            let room: Vec<i64> = (0..n).map(|i| free[i] as i64 - over(i) as i64).collect();
+            let mut bounds = Vec::with_capacity(n);
+            if let Some(sp) = &split_env {
+                let mut lb = 0;
+                for i in 0..n {
+                    let le = if i + 1 == n { g.layers } else { *sp.get(i).ok_or("NS_SPLIT: a first layer for each GPU after the first")? };
+                    bounds.push((lb, le.min(g.layers)));
+                    lb = le.min(g.layers);
+                }
+            } else {
+                let total: u64 = cost.iter().sum();
+                let have: i64 = room.iter().sum();
+                if total as i64 > have {
+                    return Err(format!("its layers need {:.1} GiB at a {ctx}-token context; the GPUs have {:.1} GiB for them", gib(total), gib(have.max(0) as u64)));
+                }
+                // each GPU a share of the work by its speed, the last GPU first, as far as its room goes (nemotronh's plan)
+                let mut rev = Vec::with_capacity(n);
+                let mut le = g.layers;
+                let mut s_rem: f64 = speed.iter().sum();
+                for i in (0..n).rev() {
+                    if i == 0 {
+                        rev.push((0, le));
+                        break;
+                    }
+                    let w_rem: u64 = layer_w[..le].iter().sum();
+                    let target = w_rem as f64 * speed[i] / s_rem;
+                    let before: i64 = room[..i].iter().sum();
+                    let (mut lb, mut took, mut used) = (le, 0u64, 0i64);
+                    while lb > 0 {
+                        let c = cost[lb - 1] as i64;
+                        let rest: u64 = cost[..lb].iter().sum();
+                        let must = rest as i64 > before;
+                        if used + c > room[i] || (!must && took as f64 + layer_w[lb - 1] as f64 / 2.0 > target) {
+                            break;
+                        }
+                        used += c;
+                        took += layer_w[lb - 1];
+                        lb -= 1;
+                    }
+                    rev.push((lb, le));
+                    le = lb;
+                    s_rem -= speed[i];
+                }
+                rev.reverse();
+                bounds = rev;
+            }
+            for (i, &(lb, le)) in bounds.iter().enumerate() {
+                let need: u64 = cost[lb..le].iter().sum();
+                if need as i64 > room[i] {
+                    return Err(format!("layers {lb}-{} need {:.1} GiB on {}; {:.1} GiB are left for them", le.max(lb + 1) - 1, gib(need), gpus[i].name,
+                                       gib(room[i].max(0) as u64)));
+                }
+            }
+            Ok(bounds)
+        };
+        // the prompt chunk: NS_NC_CHUNK, else the largest of 2,048 / 1,024 / 512 rows that fits
+        let tries: Vec<usize> = chunk_setting().map_or_else(|| vec![2048, 1024, 512], |c| vec![c]);
+        let mut found = Err(String::new());
+        for &c in &tries {
+            match plan(c) {
+                Ok(b) => {
+                    found = Ok((c, b));
+                    break;
+                }
+                Err(x) => found = Err(x),
+            }
+        }
+        let (chunk, bounds) = found.map_err(|x| e(format!("{} over {} GPUs: {x}", f.architecture(), n)))?;
+        let (gpus, bounds): (Vec<Arc<Gpu>>, Vec<(usize, usize)>) = gpus.iter().cloned().zip(bounds).filter(|(_, b)| b.1 > b.0).unzip();
+        let mut layer_dev = vec![0usize; g.layers];
+        for (i, &(lb, le)) in bounds.iter().enumerate() {
+            for d in &mut layer_dev[lb..le] {
+                *d = i;
+            }
+        }
+        let lastg = gpus[gpus.len() - 1].clone();
+        let loaded = std::cell::Cell::new(0u64);
+        let mut layers = Vec::with_capacity(g.layers);
+        for l in 0..g.layers {
+            let gpu = &gpus[layer_dev[l]];
+            let w = |s: &str| format!("blk.{l}.{s}.weight");
+            let read = |name: &str| -> Result<Mat> { vec_mat(f, gpu, k, name, &loaded) };
+            let rd = |wn: &str, nn: &str| -> Result<Read> { Ok(Read { w: read(&w(wn))?.buf, norm: read(&w(nn))?.buf }) };
+            let wr = |mn: &str, wn: &str| -> Result<Write> { Ok(Write { mix: read(&w(mn))?.buf, w: read(&w(wn))?.buf }) };
+            let mix = match g.mixers[l] {
+                Mixer::Gdp => {
+                    let m = Gdp {
+                        q: read(&w("attn_q"))?,
+                        k: read(&w("attn_k"))?,
+                        v: read(&w("attn_v"))?,
+                        z: read(&w("attn_gate"))?,
+                        alpha: read(&w("ssm_alpha"))?,
+                        beta: read(&w("ssm_beta"))?,
+                        conv_w: read(&w("ssm_conv1d"))?.buf,
+                        a: read(&w("ssm_a"))?.buf,
+                        dt_b: read(&format!("blk.{l}.ssm_dt.bias"))?.buf,
+                        norm: read(&w("ssm_norm"))?.buf,
+                        out: read(&w("attn_output"))?,
+                    };
+                    let (dq, dk, dv) = (g.gheads * 128, g.updates * g.gheads * 128, g.updates * g.gheads * g.gdv);
+                    if m.q.rows != dq || m.k.rows != dk || m.v.rows != dv || m.beta.rows != g.updates * g.gheads || m.alpha.rows != g.gheads
+                        || m.out.cols != g.gheads * g.gdv {
+                        return Err(e(format!("layer {l}: delta-product projections of {} / {} / {} rows, beta {}, alpha {} (want {dq} / {dk} / {dv}, {}, {})",
+                                             m.q.rows, m.k.rows, m.v.rows, m.beta.rows, m.alpha.rows, g.updates * g.gheads, g.gheads)));
+                    }
+                    Mix::Gdp(Box::new(m))
+                }
+                Mixer::Attn => {
+                    let idx = Indexer {
+                        q_norm: read(&w("indexer.q_norm"))?.buf,
+                        q_norm_b: read(&format!("blk.{l}.indexer.q_norm.bias"))?.buf,
+                        k_norm: read(&w("indexer.k_norm"))?.buf,
+                        k_norm_b: read(&format!("blk.{l}.indexer.k_norm.bias"))?.buf,
+                        q_b: read(&w("indexer.attn_q_b"))?,
+                        k: read(&w("indexer.attn_k"))?,
+                        proj: read(&w("indexer.proj"))?,
+                    };
+                    let a = Attn { q: read(&w("attn_q"))?, k: read(&w("attn_k"))?, v: read(&w("attn_v"))?, o: read(&w("attn_output"))?, idx };
+                    if a.q.rows != g.heads * g.head || a.k.rows != g.head || a.v.rows != g.head || a.idx.q_b.rows != g.idx_heads * g.idx_head
+                        || a.idx.k.rows != g.idx_head || a.idx.proj.rows != g.idx_heads {
+                        return Err(e(format!("layer {l}: attention projections of {} / {} / {} rows, indexer {} / {} / {}", a.q.rows, a.k.rows, a.v.rows,
+                                             a.idx.q_b.rows, a.idx.k.rows, a.idx.proj.rows)));
+                    }
+                    Mix::Attn(Box::new(a))
+                }
+            };
+            let ffn = match g.ffns[l] {
+                Ffn::None => None,
+                Ffn::Dense => Some((rd("hc_ffn_read", "ffn_norm")?, wr("hc_ffn_mix", "hc_ffn_write")?, FfnW::Dense { up: read(&w("ffn_up"))?, down: read(&w("ffn_down"))? })),
+                Ffn::Moe => {
+                    let m = Moe {
+                        route_read: rd("hc_moe_read", "ffn_pre_exp_norm")?,
+                        router: read(&w("ffn_gate_inp"))?,
+                        bias: read(&format!("blk.{l}.exp_probs_b.bias"))?.buf,
+                        to_latent: read(&w("ffn_latent_down"))?,
+                        from_latent: read(&w("ffn_latent_up"))?,
+                        routed_norm: read(&w("ffn_routed_norm"))?.buf,
+                        up: experts(f, gpu, &w("ffn_up_exps"), &loaded)?,
+                        down: experts(f, gpu, &w("ffn_down_exps"), &loaded)?,
+                        sh_up: read(&w("ffn_up_shexp"))?,
+                        sh_down: read(&w("ffn_down_shexp"))?,
+                    };
+                    if m.router.rows != g.experts || m.router.ty != GType::F32 || m.up.rows != g.n_ff_exp || m.up.cols != g.latent || m.down.rows != g.latent
+                        || m.down.cols != g.n_ff_exp {
+                        return Err(e(format!("layer {l}: the experts' shapes ({} x {} up, {} x {} down, a router of {} {}) are not the metadata's", m.up.rows,
+                                             m.up.cols, m.down.rows, m.down.cols, m.router.rows, m.router.ty.name())));
+                    }
+                    Some((rd("hc_ffn_read", "ffn_norm")?, wr("hc_ffn_mix", "hc_ffn_write")?, FfnW::Moe(Box::new(m))))
+                }
+            };
+            layers.push(Layer { attn_read: rd("hc_attn_read", "attn_norm")?, attn_write: wr("hc_attn_mix", "hc_attn_write")?, mix, ffn });
+            if l % 10 == 9 {
+                log(format!("nemochonk: layer {} of {} ({:.1} GiB, {:.0} s)", l + 1, g.layers, gib(loaded.get()), t0.elapsed().as_secs_f64()));
+            }
+        }
+        let head_read = Read { w: vec_mat(f, &lastg, k, "hc_head_read.weight", &loaded)?.buf, norm: vec_mat(f, &lastg, k, "output_norm.weight", &loaded)?.buf };
+        let output = vec_mat(f, &lastg, k, if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, &loaded)?;
+        let mut devs = Vec::with_capacity(gpus.len());
+        for (gpu, &(lb, le)) in gpus.iter().zip(&bounds) {
+            gpu.sync()?;
+            let bytes = |v: Vec<i32>| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            let tp = DevBuf::new(gpu, (chunk + 1) * 4)?;
+            tp.write(0, &bytes((0..=chunk as i32).map(|r| r * g.used as i32).collect()))?;
+            let seq = DevBuf::new(gpu, chunk * g.used * 4)?;
+            seq.write(0, &bytes((0..(chunk * g.used) as i32).collect()))?;
+            let cols = DevBuf::new(gpu, DEC * g.used * 4)?;
+            cols.write(0, &bytes((0..(DEC * g.used) as i32).map(|j| j / g.used as i32).collect()))?;
+            devs.push(Dev { gpu: gpu.clone(), arena: Arena::new(gpu, arena_bytes(&g, chunk))?, w16: DevBuf::new(gpu, w16_bytes(&g))?, tp, seq, cols, lb, le });
+        }
+        let load_s = t0.elapsed().as_secs_f64();
+        let wh = devs.iter().map(|d| format!("{} (layers {}-{})", d.gpu.name, d.lb, d.le - 1)).collect::<Vec<_>>().join(", ");
+        log(format!("nemochonk: {} layers of {} ({} delta-product, {} attention; {} MoE of {} / {} experts, {} dense), {:.1} GiB on {wh} in {load_s:.0} s; \
+                     prompt chunks of {chunk}", g.layers, g.n_embd, g.count_mixer(Mixer::Gdp), g.count_mixer(Mixer::Attn), g.count_ffn(Ffn::Moe), g.used,
+                    g.experts, g.count_ffn(Ffn::Dense), gib(loaded.get())));
+        Ok(NemoChonk { g, file: f, devs, layer_dev, staging: Mutex::new(Vec::new()), k, silo, layers, head_read, output, embd, work: Mutex::new(()), chunk,
+                       prof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), load_s,
+                       load_bytes: loaded.get() })
+    }
+
+    fn op(&self, name: &str, f: impl FnOnce() -> c_int) -> Result<()> {
+        let Some(p) = &self.prof else { return ffi::check(f(), name) };
+        self.dev().gpu.sync()?;
+        let t0 = Instant::now();
+        ffi::check(f(), name)?;
+        self.dev().gpu.sync()?;
+        let mut m = p.lock().unwrap();
+        let e = m.entry(format!("{name} (GPU {})", CUR.with(|c| c.get()))).or_insert((0.0, 0));
+        e.0 += t0.elapsed().as_secs_f64();
+        e.1 += 1;
+        Ok(())
+    }
+
+    /// NS_NC_PROFILE's table: each kernel's share, the costliest first
+    pub fn profile_lines(&self) -> Vec<String> {
+        let Some(p) = &self.prof else { return Vec::new() };
+        let m = p.lock().unwrap();
+        let total: f64 = m.values().map(|v| v.0).sum();
+        let mut v: Vec<_> = m.iter().collect();
+        v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+        let mut out = vec![format!("profile: {total:.3} s in kernels (each waited for)")];
+        out.extend(v.iter().map(|(k, (s, n))| format!("  {k:<34} {s:>8.3} s {:>5.1}% {n:>8} calls {:>8.1} us/call", 100.0 * s / total.max(1e-9), 1e6 * s / *n as f64)));
+        out
+    }
+
+    pub fn load_seconds(&self) -> f64 {
+        self.load_s
+    }
+    pub fn load_bytes(&self) -> u64 {
+        self.load_bytes
+    }
+    pub fn prefill_chunk(&self) -> usize {
+        self.chunk
+    }
+
+    /// The GPU this thread's kernels go to now (a prompt's pipeline runs a thread a GPU)
+    fn dev(&self) -> &Dev {
+        &self.devs[CUR.with(|c| c.get())]
+    }
+
+    fn on(&self, i: usize) {
+        CUR.with(|c| c.set(i));
+    }
+
+    fn arena(&self) -> &Arena {
+        &self.dev().arena
+    }
+
+    fn raw(&self) -> *mut std::ffi::c_void {
+        self.dev().gpu.raw()
+    }
+
+    /// x [t, cols] -> its Q8_1 blocks and, with the silo, the split layout its products read - one launch for both
+    fn quantize(&self, x: *const f32, cols: usize, t: usize) -> Result<Q8> {
+        // SAFETY: arithmetic only.
+        let q8 = unsafe { (self.k.q8_1_bytes)(cols as i64, t as i64) };
+        let q = self.arena().bytes(q8)?;
+        if let Some(s) = self.silo {
+            // SAFETY: arithmetic only; then x [t, cols] -> both layouts.
+            let sp = self.arena().bytes(unsafe { (s.q8_split_bytes)(cols as i64, t as i64) })?;
+            self.op("quantize", || unsafe { (s.quantize_q8)(self.raw(), x, q.ptr(), sp.ptr(), cols as i64, t as i64) })?;
+            return Ok(Q8 { std: q, split: Some(sp) });
+        }
+        // SAFETY: x [t, cols] float32 -> its Q8_1 blocks.
+        self.op("quantize", || unsafe { (self.k.quantize_q8_1)(self.raw(), x, q.ptr(), cols as i64, t as i64) })?;
+        Ok(Q8 { std: q, split: None })
+    }
+
+    /// y [t, w.rows] = x [t, w.cols] . W^T (`xq`: x quantized when done already)
+    fn matmul(&self, w: &Mat, x: &DevBuf, xq: Option<&Q8>, t: usize, y: &DevBuf) -> Result<()> {
+        let k = self.k;
+        let (n, kk) = (w.rows as i64, w.cols as i64);
+        if w.ty == GType::F32 {
+            // SAFETY: x [t, cols], the matrix [rows, cols] float32, y [t, rows].
+            return self.op("gemm", || unsafe { (k.gemm)(self.raw(), t as i64, n, kk, x.fp(), kk, w.buf.fp(), y.fp(), n, 0) });
+        }
+        if t > DEC {
+            return self.matmul16(w, x, t, y);
+        }
+        let own;
+        let q = match xq {
+            Some(q) => q,
+            None => {
+                own = self.quantize(x.fp(), w.cols, t)?;
+                &own
+            }
+        };
+        let code = w.ty.code() as c_int;
+        // SAFETY: arithmetic only.
+        if let (Some(s), Some(sp)) = (self.silo, q.split.as_ref()) {
+            if unsafe { (s.mmvq_supported)(code, kk) } != 0 {
+                let name = if self.prof.is_some() { format!("mmvq {} {}x{} t{t}", w.ty.name(), w.rows, w.cols) } else { String::new() };
+                // SAFETY: the matrix in its blocks, x's two layouts, y [t, rows].
+                return self.op(&name, || unsafe { (s.mmvq)(self.raw(), code, w.buf.ptr(), q.std.ptr(), sp.ptr(), y.fp(), kk, n, t as i64) });
+            }
+        }
+        let name = if self.prof.is_some() { format!("mmvq shared {} {}x{} t{t}", w.ty.name(), w.rows, w.cols) } else { String::new() };
+        // SAFETY: the matrix in its blocks, x's Q8_1 blocks, y [t, rows].
+        self.op(&name, || unsafe { (k.mmvq)(self.raw(), code, w.buf.ptr(), q.std.ptr(), y.fp(), kk, n, t as i64) })
+    }
+
+    /// A stored matrix's `elems` values (from `src`) expanded to half into `dst`: the silo's expansion where it has the
+    /// type, else the shared one
+    fn to_half(&self, ty: GType, src: *const std::ffi::c_void, elems: usize, dst: *mut u16, name: &str) -> Result<()> {
+        let code = ty.code() as c_int;
+        // SAFETY: arithmetic only; then the blocks -> elems halfs.
+        unsafe {
+            if let Some(s) = self.silo.filter(|s| (s.dequant_f16_supported)(code) != 0) {
+                return self.op(name, || (s.dequant_f16)(self.raw(), code, src, elems as i64, dst));
+            }
+            self.op(name, || (self.k.dequant_f16)(self.raw(), code, src, elems as i64, dst))
+        }
+    }
+
+    /// The prompt pass's product: the matrix expanded to half, x to half, then the half GEMM
+    fn matmul16(&self, w: &Mat, x: &DevBuf, t: usize, y: &DevBuf) -> Result<()> {
+        let k = self.k;
+        let elems = w.rows * w.cols;
+        let w16 = &self.dev().w16;
+        if elems * 2 > w16.len {
+            return Err(e(format!("a {}x{} matrix past the half buffer", w.rows, w.cols)));
+        }
+        let key = if self.prof.is_some() { format!("{} {}x{}", w.ty.name(), w.rows, w.cols) } else { String::new() };
+        self.to_half(w.ty, w.buf.ptr(), elems, w16.ptr().cast(), &format!("dequant16 {key}"))?;
+        let xh = self.arena().bytes(t * w.cols * 2)?;
+        // SAFETY: x [t, cols] -> half; then y [t, rows] = xh . w16^T.
+        self.op("to half", || unsafe { (k.to_f16)(self.raw(), x.fp(), xh.ptr().cast(), (t * w.cols) as i64) })?;
+        self.op(&format!("gemm16 {key}"), || unsafe {
+            (k.gemm_f16)(self.raw(), t as i64, w.rows as i64, w.cols as i64, xh.ptr().cast(), w.cols as i64, w16.ptr().cast(), y.fp(), w.rows as i64, 0)
+        })
+    }
+
+    fn rms(&self, x: &DevBuf, w: &DevBuf, y: &DevBuf, rows: usize, c: usize) -> Result<()> {
+        // SAFETY: x and y [rows, c], w c floats.
+        self.op("rms norm", || unsafe { (self.k.rms_norm)(self.raw(), x.fp(), w.fp(), y.fp(), rows as i64, c as i64, self.g.eps) })
+    }
+
+    fn layer_norm(&self, x: &DevBuf, w: &DevBuf, b: &DevBuf, y: &DevBuf, rows: usize, c: usize) -> Result<()> {
+        // SAFETY: x and y [rows, c], w and b c floats.
+        self.op("layer norm", || unsafe { (self.k.layer_norm)(self.raw(), x.fp(), w.fp(), b.fp(), y.fp(), rows as i64, c as i64, self.g.eps_ln) })
+    }
+
+    fn add(&self, y: &DevBuf, x: &DevBuf, n: usize) -> Result<()> {
+        // SAFETY: n floats each.
+        self.op("add", || unsafe { (self.k.add)(self.raw(), y.fp(), x.fp(), n as i64) })
+    }
+
+    fn relu2(&self, x: &DevBuf, n: usize) -> Result<()> {
+        // SAFETY: n floats.
+        self.op("relu2", || unsafe { (self.k.relu2c)(self.raw(), x.fp(), n as i64, RELU_CLAMP) })
+    }
+
+    /// A read of the streams X [t][C][3]: rms_norm(sum_s w_s X_s) * norm, [t, C]
+    fn read(&self, r: &Read, xs: &DevBuf, t: usize) -> Result<DevBuf> {
+        let c = self.g.n_embd;
+        let y = self.arena().f32(t * c)?;
+        // SAFETY: X [t][C][3], 3 weights, C norm weights, y [t][C].
+        self.op("hc read", || unsafe { (self.k.hc_read)(self.raw(), xs.fp(), r.w.fp(), r.norm.fp(), y.fp(), t as i64, c as i64, self.g.eps) })?;
+        Ok(y)
+    }
+
+    /// A write to the streams: X = mix X + w u
+    fn write(&self, w: &Write, xs: &DevBuf, u: &DevBuf, t: usize) -> Result<()> {
+        // SAFETY: X [t][C][3], the 3 x 3 mix, 3 weights, u [t][C].
+        self.op("hc write", || unsafe { (self.k.hc_write)(self.raw(), xs.fp(), w.mix.fp(), w.w.fp(), u.fp(), t as i64, self.g.n_embd as i64) })
+    }
+
+    /// The tokens' streams [t][C][3] (their embedding rows read from the file, expanded on the GPU, copied to the three)
+    fn embed(&self, tokens: &[u32]) -> Result<DevBuf> {
+        let g = &self.g;
+        let row = self.embd.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
+        let mut raw = vec![0u8; tokens.len() * row];
+        for (i, t) in tokens.iter().enumerate() {
+            if *t as usize >= g.vocab {
+                return Err(e(format!("token {t} past the vocabulary ({})", g.vocab)));
+            }
+            self.file.read_into(&self.embd, *t as u64 * row as u64, &mut raw[i * row..(i + 1) * row]).map_err(|x| e(x.0))?;
+        }
+        let src = self.arena().bytes(raw.len())?;
+        src.write(0, &raw)?;
+        let x = self.arena().f32(tokens.len() * g.n_embd)?;
+        // SAFETY: the rows' blocks -> float32.
+        self.op("dequant", || unsafe { (self.k.dequant)(self.raw(), self.embd.ty.code() as i32, src.ptr(), tokens.len() * g.n_embd, x.fp()) })?;
+        let xs = self.arena().f32(tokens.len() * g.n_embd * 3)?;
+        // SAFETY: x [t][C] -> X [t][C][3].
+        self.op("hc init", || unsafe { (self.k.hc_init)(self.raw(), x.fp(), xs.fp(), tokens.len() as i64, g.n_embd as i64) })?;
+        Ok(xs)
+    }
+
+    /// A gated delta-product layer on h [t, n_embd]: its output [t, n_embd]
+    fn gdp(&self, m: &Gdp, conv: &DevBuf, s: &DevBuf, h: &DevBuf, t: usize) -> Result<DevBuf> {
+        let (g, k) = (&self.g, self.k);
+        let hq8 = if t <= DEC { Some(self.quantize(h.fp(), g.n_embd, t)?) } else { None };
+        let (dq, dk, dv) = (m.q.rows, m.k.rows, m.v.rows);
+        let cd = g.conv_dim();
+        let q = self.arena().f32(t * dq)?;
+        let kr = self.arena().f32(t * dk)?;
+        let vr = self.arena().f32(t * dv)?;
+        self.matmul(&m.q, h, hq8.as_ref(), t, &q)?;
+        self.matmul(&m.k, h, hq8.as_ref(), t, &kr)?;
+        self.matmul(&m.v, h, hq8.as_ref(), t, &vr)?;
+        let alpha = self.arena().f32(t * g.gheads)?;
+        let beta = self.arena().f32(t * g.updates * g.gheads)?;
+        self.matmul(&m.alpha, h, hq8.as_ref(), t, &alpha)?;
+        self.matmul(&m.beta, h, hq8.as_ref(), t, &beta)?;
+        let z = self.arena().f32(t * g.gheads * g.gdv)?;
+        self.matmul(&m.z, h, hq8.as_ref(), t, &z)?;
+        let co = self.arena().f32(t * cd)?;
+        let eg = self.arena().f32(t * g.gheads)?;
+        let o = self.arena().f32(t * g.gheads * g.gdv)?;
+        let (ti, hh) = (t as i64, g.gheads as i64);
+        // SAFETY: the buffers as named in nc.h.
+        unsafe {
+            self.op("gdp conv", || (k.gdp_conv)(self.raw(), q.fp(), kr.fp(), vr.fp(), dq as i64, dk as i64, dv as i64, conv.fp(), m.conv_w.fp(), co.fp(), ti,
+                                               g.conv as c_int, std::ptr::null_mut()))?;
+            // q and the k's: (1 + updates) heads' rows of 128 from the row's start, each L2-normed (eps 1e-6)
+            self.op("l2 norm", || (k.l2_rows)(self.raw(), co.fp(), ti, cd as i64, ((1 + g.updates) * g.gheads) as i64, 1e-6))?;
+            self.op("gdp gates", || (k.gdp_gates)(self.raw(), alpha.fp(), m.dt_b.fp(), m.a.fp(), eg.fp(), beta.fp(), ti, hh, (g.updates * g.gheads) as i64))?;
+            self.op("gdp scan", || (k.gdp_scan)(self.raw(), co.fp(), cd as i64, eg.fp(), beta.fp(), s.fp(), o.fp(), ti, hh, g.updates as i64, g.gdv as i64,
+                                               std::ptr::null_mut()))?;
+        }
+        let y = self.arena().f32(t * g.gheads * g.gdv)?;
+        // SAFETY: o, z, y [t][H][64], w [H 64].
+        self.op("gdp out", || unsafe { (k.gdp_out)(self.raw(), o.fp(), z.fp(), m.norm.fp(), y.fp(), ti, hh, g.gdv as i64, g.eps) })?;
+        let out = self.arena().f32(t * g.n_embd)?;
+        self.matmul(&m.out, &y, None, t, &out)?;
+        Ok(out)
+    }
+
+    /// An attention layer on h [t, n_embd] at positions p0..: its output [t, n_embd]; the keys, values and the indexer's
+    /// keys written to the caches first
+    #[allow(clippy::too_many_arguments)]
+    fn attention(&self, a: &Attn, kc: &DevBuf, vc: &DevBuf, ikc: &DevBuf, h: &DevBuf, t: usize, p0: usize) -> Result<DevBuf> {
+        let (g, k) = (&self.g, self.k);
+        let hq8 = if t <= DEC { Some(self.quantize(h.fp(), g.n_embd, t)?) } else { None };
+        let q = self.arena().f32(t * g.heads * g.head)?;
+        let kr = self.arena().f32(t * g.head)?;
+        let vr = self.arena().f32(t * g.head)?;
+        self.matmul(&a.q, h, hq8.as_ref(), t, &q)?;
+        self.matmul(&a.k, h, hq8.as_ref(), t, &kr)?;
+        self.matmul(&a.v, h, hq8.as_ref(), t, &vr)?;
+        let ik = self.arena().f32(t * g.idx_head)?;
+        self.matmul(&a.idx.k, h, hq8.as_ref(), t, &ik)?;
+        self.layer_norm(&ik, &a.idx.k_norm, &a.idx.k_norm_b, &ik, t, g.idx_head)?;
+        // SAFETY: the rows and caches as named in nc.h.
+        self.op("kv store", || unsafe {
+            (k.kv_store)(self.raw(), kr.fp(), vr.fp(), ik.fp(), kc.ptr(), vc.ptr(), ikc.ptr(), t as i64, g.head as i64, g.idx_head as i64, p0 as i64)
+        })?;
+        let n_kv = p0 + t;
+        // past top_k keys: the indexer's picks for each row (rows with fewer causal keys attend to all of theirs)
+        let sel = if n_kv > g.top_k {
+            let hn = self.arena().f32(t * g.n_embd)?;
+            self.layer_norm(h, &a.idx.q_norm, &a.idx.q_norm_b, &hn, t, g.n_embd)?;
+            let iq = self.arena().f32(t * g.idx_heads * g.idx_head)?;
+            self.matmul(&a.idx.q_b, &hn, None, t, &iq)?;
+            let iw = self.arena().f32(t * g.idx_heads)?;
+            self.matmul(&a.idx.proj, h, hq8.as_ref(), t, &iw)?;
+            let sel = self.arena().bytes(t * g.top_k * 4)?;
+            let rb = (SCORE_BYTES / (n_kv * 4)).clamp(1, t);
+            let score = self.arena().f32(rb * n_kv)?;
+            let wscale = 1.0 / ((g.idx_heads * g.idx_head) as f32).sqrt();
+            let mut r0 = 0;
+            while r0 < t {
+                let rr = rb.min(t - r0);
+                // SAFETY: the buffers as named in nc.h / glm.h; sel rows r0.. of top_k.
+                unsafe {
+                    self.op("idx score", || (k.idx_score)(self.raw(), iq.fp(), iw.fp(), ikc.ptr(), score.fp(), r0 as i64, rr as i64, g.idx_heads as i64, n_kv as i64,
+                                                          n_kv as i64, p0 as i64, wscale))?;
+                    self.op("top k", || (k.topk)(self.raw(), score.fp(), sel.ptr().cast::<i32>().add(r0 * g.top_k), rr as i64, n_kv as i64, n_kv as i64,
+                                                 g.top_k as i64))?;
+                }
+                r0 += rr;
+            }
+            Some(sel)
+        } else {
+            None
+        };
+        // the keys cut in runs of 512 for a prompt, 128 for decode rows (more work-groups a row)
+        let split = if t > DEC { 512 } else { 128 };
+        let most = if sel.is_some() { n_kv.min(g.top_k) } else { n_kv };
+        // SAFETY: arithmetic only.
+        let sc = unsafe { (k.attn_scratch)(t as i64, g.heads as i64, most as i64, split) } as usize;
+        let part = self.arena().f32(sc)?;
+        let att = self.arena().f32(t * g.heads * g.head)?;
+        // SAFETY: the rows, caches and selection as named in nc.h.
+        self.op("attention", || unsafe {
+            (k.attn)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), sel.as_ref().map_or(std::ptr::null(), |s| s.ptr().cast()), g.top_k as i64, t as i64, g.heads as i64,
+                     p0 as i64, split, att.fp(), part.fp())
+        })?;
+        let out = self.arena().f32(t * g.n_embd)?;
+        self.matmul(&a.o, &att, None, t, &out)?;
+        Ok(out)
+    }
+
+    /// A dense relu^2 FFN on h [t, n_embd]
+    fn dense(&self, up: &Mat, down: &Mat, h: &DevBuf, t: usize) -> Result<DevBuf> {
+        let u = self.arena().f32(t * up.rows)?;
+        self.matmul(up, h, None, t, &u)?;
+        self.relu2(&u, t * up.rows)?;
+        let out = self.arena().f32(t * down.rows)?;
+        self.matmul(down, &u, None, t, &out)?;
+        Ok(out)
+    }
+
+    /// A latent-MoE layer: routed on r [t, n_embd] (the read before the mixer), the routed experts in the latent, their
+    /// sum RMS-normed and projected back, plus the shared expert on h [t, n_embd]
+    #[allow(clippy::too_many_arguments)]
+    fn moe(&self, m: &Moe, h: &DevBuf, r: &DevBuf, t: usize, tap: Tap, l: usize) -> Result<DevBuf> {
+        let (g, k) = (&self.g, self.k);
+        let logits = self.arena().f32(t * g.experts)?;
+        self.matmul(&m.router, r, None, t, &logits)?;
+        tap(&format!("ffn_moe_logits-{l}"), &logits)?;
+        let lat = self.arena().f32(t * g.latent)?;
+        self.matmul(&m.to_latent, r, None, t, &lat)?;
+        let n_e = t * g.used;
+        let ids = self.arena().bytes(n_e * 4)?;
+        let ws = self.arena().f32(n_e)?;
+        // SAFETY: logits [t][E], the bias, ids / ws [t][used].
+        self.op("route", || unsafe {
+            (k.route)(self.raw(), logits.fp(), m.bias.fp(), t as i64, g.experts as i64, g.used as i64, g.w_norm as c_int, g.w_scale, ids.ptr().cast(), ws.fp())
+        })?;
+        let mo = if t > DEC { self.moe_prompt(m, &ids, &ws, &lat, t)? } else { self.moe_decode(m, &ids, &ws, &lat, t)? };
+        tap(&format!("ffn_moe_out-{l}"), &mo)?;
+        self.rms(&mo, &m.routed_norm, &mo, t, g.latent)?;
+        let out = self.arena().f32(t * g.n_embd)?;
+        self.matmul(&m.from_latent, &mo, None, t, &out)?;
+        // the shared expert on the full width
+        let su = self.arena().f32(t * m.sh_up.rows)?;
+        self.matmul(&m.sh_up, h, None, t, &su)?;
+        self.relu2(&su, t * m.sh_up.rows)?;
+        let sd = self.arena().f32(t * g.n_embd)?;
+        self.matmul(&m.sh_down, &su, None, t, &sd)?;
+        tap(&format!("ffn_shexp-{l}"), &sd)?;
+        self.add(&out, &sd, t * g.n_embd)?;
+        Ok(out)
+    }
+
+    /// A MoE layer's routed experts over decode rows (the silo's expert products: every chosen expert's up in one launch,
+    /// relu^2, every down in one, the weighted sum a row). The latent sum [t, latent]
+    fn moe_decode(&self, m: &Moe, ids: &DevBuf, ws: &DevBuf, lat: &DevBuf, t: usize) -> Result<DevBuf> {
+        let (g, k) = (&self.g, self.k);
+        let s = self.silo.ok_or_else(|| e("the routed experts' decode products are the silo's"))?;
+        let n_e = t * g.used;
+        let latq = self.quantize(lat.fp(), g.latent, t)?;
+        let lsp = latq.split.as_ref().ok_or_else(|| e("no split activations"))?;
+        let u = self.arena().f32(n_e * g.n_ff_exp)?;
+        let (seq, cols) = (&self.dev().seq, &self.dev().cols);
+        let un = if self.prof.is_some() { format!("experts up {}", m.up.ty.name()) } else { String::new() };
+        // SAFETY: the buffers as named in ncs.h: entry j = expert ids[j] against row j / used.
+        self.op(&un, || unsafe {
+            (s.mmvq_ids)(self.raw(), m.up.ty.code() as c_int, m.up.buf.ptr(), m.up.stride as i64, ids.ptr().cast(), cols.ptr().cast(), n_e as i64, lsp.ptr(),
+                         t as i64, u.fp(), g.latent as i64, g.n_ff_exp as i64)
+        })?;
+        self.relu2(&u, n_e * g.n_ff_exp)?;
+        let uq = self.quantize(u.fp(), g.n_ff_exp, n_e)?;
+        let usp = uq.split.as_ref().ok_or_else(|| e("no split activations"))?;
+        let dn = self.arena().f32(n_e * g.latent)?;
+        let dname = if self.prof.is_some() { format!("experts down {}", m.down.ty.name()) } else { String::new() };
+        // SAFETY: entry j = expert ids[j] against column j of the relu^2 rows.
+        self.op(&dname, || unsafe {
+            (s.mmvq_ids)(self.raw(), m.down.ty.code() as c_int, m.down.buf.ptr(), m.down.stride as i64, ids.ptr().cast(), seq.ptr().cast(), n_e as i64,
+                         usp.ptr(), n_e as i64, dn.fp(), g.n_ff_exp as i64, g.latent as i64)
+        })?;
+        let mo = self.arena().f32(t * g.latent)?;
+        mo.fill(0)?;
+        // SAFETY: mo [t, latent], dn [entries, latent], row r's entries r * used.., their weights.
+        self.op("moe combine", || unsafe {
+            (k.moe_combine)(self.raw(), mo.fp(), dn.fp(), self.dev().tp.ptr().cast(), seq.ptr().cast(), ws.fp(), t as i64, g.latent as i64)
+        })?;
+        Ok(mo)
+    }
+
+    /// A MoE layer's routed experts over a prompt pass's rows: the choice read back and grouped by expert; per expert in
+    /// use its rows gathered (half), its up and down expanded to half and multiplied over them, relu^2 between; the rows'
+    /// weighted sums. The latent sum [t, latent]
+    fn moe_prompt(&self, m: &Moe, ids: &DevBuf, ws: &DevBuf, lat: &DevBuf, t: usize) -> Result<DevBuf> {
+        let (g, k) = (&self.g, self.k);
+        let n_e = t * g.used;
+        let mut idb = vec![0u8; n_e * 4];
+        ids.read(0, &mut idb)?;
+        let chosen: Vec<usize> = idb.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize).collect();
+        if chosen.iter().any(|x| *x >= g.experts) {
+            return Err(e("the router chose an expert past the count"));
+        }
+        // the entries in expert order (stable: rows ascending within an expert); each entry's place there
+        let mut count = vec![0usize; g.experts + 1];
+        for x in &chosen {
+            count[x + 1] += 1;
+        }
+        for i in 0..g.experts {
+            count[i + 1] += count[i];
+        }
+        let mut fill = count.clone();
+        let mut rows = vec![0i32; n_e];
+        let mut place = vec![0i32; n_e];
+        for (j, x) in chosen.iter().enumerate() {
+            rows[fill[*x]] = (j / g.used) as i32;
+            place[j] = fill[*x] as i32;
+            fill[*x] += 1;
+        }
+        let bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let rowb = self.arena().bytes(n_e * 4)?;
+        rowb.write(0, &bytes(&rows))?;
+        let placeb = self.arena().bytes(n_e * 4)?;
+        placeb.write(0, &bytes(&place))?;
+        let lat16 = self.arena().bytes(t * g.latent * 2)?;
+        let xg = self.arena().bytes(n_e * g.latent * 2)?;
+        // SAFETY: the latent rows to half, then each entry's row gathered in expert order.
+        unsafe {
+            self.op("to half", || (k.to_f16)(self.raw(), lat.fp(), lat16.ptr().cast(), (t * g.latent) as i64))?;
+            self.op("gather", || (k.gather_h)(self.raw(), lat16.ptr().cast(), rowb.ptr().cast(), xg.ptr().cast(), n_e as i64, g.latent as i64))?;
+        }
+        let w16 = &self.dev().w16;
+        let u = self.arena().f32(n_e * g.n_ff_exp)?;
+        let u16 = self.arena().bytes(n_e * g.n_ff_exp * 2)?;
+        let dn = self.arena().f32(n_e * g.latent)?;
+        // one expert at a time: its matrix expanded to half, then multiplied over its rows while the half copy is warm
+        for (stage, mat) in [(0, &m.up), (1, &m.down)] {
+            if stage == 1 {
+                // SAFETY: relu^2 of n floats to half.
+                self.op("relu2 f16", || unsafe { (k.relu2c_f16)(self.raw(), u.fp(), u16.ptr().cast(), (n_e * g.n_ff_exp) as i64, RELU_CLAMP) })?;
+            }
+            let (rows, cols) = (mat.rows, mat.cols);
+            for x in 0..g.experts {
+                let (a, b) = (count[x], count[x + 1]);
+                if a == b {
+                    continue;
+                }
+                // SAFETY: expert x -> half [rows][cols] in w16; its rows (half) times it into their rows of the output.
+                unsafe {
+                    let src = mat.buf.ptr().cast::<u8>().add(x * mat.stride).cast();
+                    self.to_half(mat.ty, src, rows * cols, w16.ptr().cast(), if stage == 0 { "expert up f16" } else { "expert down f16" })?;
+                    let (xin, out) = if stage == 0 { (xg.ptr().cast::<u16>().add(a * cols), u.fp().add(a * rows)) } else { (u16.ptr().cast::<u16>().add(a * cols), dn.fp().add(a * rows)) };
+                    self.op(if stage == 0 { "expert up gemm16" } else { "expert down gemm16" }, || {
+                        (k.gemm_f16)(self.raw(), (b - a) as i64, rows as i64, cols as i64, xin, cols as i64, w16.ptr().cast(), out, rows as i64, 0)
+                    })?;
+                }
+            }
+        }
+        let mo = self.arena().f32(t * g.latent)?;
+        mo.fill(0)?;
+        // SAFETY: mo [t, latent], dn [entries, latent] in expert order, row r's entries r * used.. (their places), weights.
+        self.op("moe combine", || unsafe {
+            (k.moe_combine)(self.raw(), mo.fp(), dn.fp(), self.dev().tp.ptr().cast(), placeb.ptr().cast(), ws.fp(), t as i64, g.latent as i64)
+        })?;
+        Ok(mo)
+    }
+
+    /// One pass of at most a chunk's rows: the last `n_out` rows' logits
+    fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let _w = self.work.lock().unwrap();
+        self.pass_in(s, tokens, n_out, tap)
+    }
+
+    fn pass_in(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let t = tokens.len();
+        if t == 0 {
+            return Err(e("an empty pass"));
+        }
+        if t > self.chunk {
+            return Err(e(format!("a pass of {t} rows; it takes {}", self.chunk)));
+        }
+        if s.pos + t > s.max_ctx {
+            return Err(e(format!("the context is full ({} of {})", s.pos + t, s.max_ctx)));
+        }
+        let p0 = s.pos;
+        let mut x = None;
+        for i in 0..self.devs.len() {
+            self.on(i);
+            self.devs[i].arena.reset();
+            let xi = match x.take() {
+                None => self.embed(tokens)?,
+                Some(prev) => self.hop_here(&prev)?,
+            };
+            x = Some(self.dev_layers(i, s, xi, t, p0, &mut *tap)?);
+        }
+        let x = x.ok_or_else(|| e("no GPU"))?;
+        let out = self.head(&x, t, n_out.clamp(1, t), tap)?;
+        s.pos += t;
+        s.last_rows = t;
+        Ok(out)
+    }
+
+    /// x (rows of another GPU) onto this thread's GPU: a buffer of its arena (the copy waits for both)
+    fn hop_here(&self, x: &DevBuf) -> Result<DevBuf> {
+        let y = self.arena().bytes(x.len)?;
+        let mut st = self.staging.lock().unwrap();
+        if st.len() < x.len {
+            st.resize(x.len, 0);
+        }
+        y.copy_from_peer(x, &mut st)?;
+        Ok(y)
+    }
+
+    /// GPU i's layers over the streams X [t][C][3] (on GPU i, this thread's): X after them
+    fn dev_layers(&self, i: usize, s: &Session, xs: DevBuf, t: usize, p0: usize, tap: Tap) -> Result<DevBuf> {
+        let (lb, le) = (self.devs[i].lb, self.devs[i].le);
+        for l in lb..le {
+            let ly = &self.layers[l];
+            let mark = self.arena().mark();
+            let h = self.read(&ly.attn_read, &xs, t)?;
+            tap(&format!("attn_norm-{l}"), &h)?;
+            // the MoE's routing read, before the mixer writes the streams
+            let r = match &ly.ffn {
+                Some((_, _, FfnW::Moe(m))) => Some(self.read(&m.route_read, &xs, t)?),
+                _ => None,
+            };
+            let out = match (&ly.mix, &s.layers[l]) {
+                (Mix::Gdp(m), LState::Gdp { conv, s: ss }) => self.gdp(m, conv, ss, &h, t)?,
+                (Mix::Attn(a), LState::Attn { k, v, ik }) => self.attention(a, k, v, ik, &h, t, p0)?,
+                _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
+            };
+            tap(&format!("mixer_out-{l}"), &out)?;
+            self.write(&ly.attn_write, &xs, &out, t)?;
+            if let Some((rd, wr, ffn)) = &ly.ffn {
+                let h2 = self.read(rd, &xs, t)?;
+                tap(&format!("ffn_inp_norm-{l}"), &h2)?;
+                let o = match ffn {
+                    FfnW::Dense { up, down } => self.dense(up, down, &h2, t)?,
+                    FfnW::Moe(m) => self.moe(m, &h2, r.as_ref().ok_or_else(|| e("no routing read"))?, t, &mut *tap, l)?,
+                };
+                tap(&format!("ffn_out-{l}"), &o)?;
+                self.write(wr, &xs, &o, t)?;
+            }
+            tap(&format!("l_out-{l}"), &xs)?;
+            self.arena().rewind(mark);
+        }
+        Ok(xs)
+    }
+
+    /// After the last GPU's layers (on it): the last `n` rows' logits
+    fn head(&self, xs: &DevBuf, t: usize, n: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let c = self.g.n_embd;
+        let last = xs.view((t - n) * c * 3 * 4, n * c * 3 * 4)?;
+        let normed = self.read(&self.head_read, &last, n)?;
+        tap("result_norm", &normed)?;
+        let logits = self.arena().f32(n * self.output.rows)?;
+        self.matmul(&self.output, &normed, None, n, &logits)?;
+        tap("result_output", &logits)?;
+        let all = logits.to_f32()?;
+        Ok(all.chunks(self.output.rows).map(|c| c.to_vec()).collect())
+    }
+
+    /// A prompt of several chunks over several GPUs as a pipeline: a thread a GPU, each taking the chunks in turn through
+    /// its layers and handing them on (nemotronh's). The last chunk's logits; `stop` is asked before each chunk the first
+    /// GPU starts
+    fn feed_pipelined(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync)) -> Result<(usize, Vec<f32>)> {
+        use std::sync::mpsc;
+        let n = self.devs.len();
+        let p_start = s.pos;
+        let chunks: Vec<&[u32]> = tokens.chunks(self.chunk).collect();
+        let sess: &Session = s;
+        let (fed, logits) = std::thread::scope(|sc| -> Result<(usize, Vec<f32>)> {
+            let mut senders: Vec<mpsc::SyncSender<(usize, DevBuf)>> = Vec::new();
+            let mut receivers: Vec<Option<mpsc::Receiver<(usize, DevBuf)>>> = vec![None];
+            let mut acks_tx: Vec<mpsc::SyncSender<()>> = Vec::new();
+            let mut acks_rx: Vec<Option<mpsc::Receiver<()>>> = Vec::new();
+            for _ in 1..n {
+                let (tx, rx) = mpsc::sync_channel(0);
+                senders.push(tx);
+                receivers.push(Some(rx));
+                let (atx, arx) = mpsc::sync_channel(1);
+                acks_tx.push(atx);
+                acks_rx.push(Some(arx));
+            }
+            let mut handles = Vec::with_capacity(n);
+            for i in 0..n {
+                let rx = receivers[i].take();
+                let tx = if i + 1 < n { Some(senders[i].clone()) } else { None };
+                let ack_back = if i > 0 { Some(acks_tx[i - 1].clone()) } else { None };
+                let ack_in = if i + 1 < n { acks_rx[i].take() } else { None };
+                let chunks = &chunks;
+                handles.push(sc.spawn(move || -> Result<(usize, Vec<f32>)> {
+                    self.on(i);
+                    let mut fed = 0;
+                    let mut last = Vec::new();
+                    let mut none = |_: &str, _: &DevBuf| -> Result<()> { Ok(()) };
+                    let mut c = 0;
+                    loop {
+                        let (ci, x) = match &rx {
+                            None => {
+                                if c >= chunks.len() || (fed > 0 && stop(fed)) {
+                                    break;
+                                }
+                                self.dev().arena.reset();
+                                let x = self.embed(chunks[c])?;
+                                c += 1;
+                                (c - 1, x)
+                            }
+                            Some(rx) => {
+                                let Ok((ci, prev)) = rx.recv() else { break };
+                                self.dev().arena.reset();
+                                let x = self.hop_here(&prev)?;
+                                drop(prev);
+                                if let Some(a) = &ack_back {
+                                    let _ = a.send(());
+                                }
+                                (ci, x)
+                            }
+                        };
+                        let toks = chunks[ci];
+                        let p0 = p_start + ci * self.chunk;
+                        let x = self.dev_layers(i, sess, x, toks.len(), p0, &mut none)?;
+                        fed += toks.len();
+                        match (&tx, &ack_in) {
+                            (Some(tx), Some(ack)) => {
+                                if tx.send((ci, x)).is_err() {
+                                    break;
+                                }
+                                if ack.recv().is_err() {
+                                    break;
+                                }
+                            }
+                            _ => {
+                                if ci + 1 == chunks.len() {
+                                    last = self.head(&x, toks.len(), 1, &mut none)?.pop().unwrap_or_default();
+                                }
+                            }
+                        }
+                    }
+                    Ok((fed, last))
+                }));
+            }
+            drop(senders);
+            drop(acks_tx);
+            let mut out = (0, Vec::new());
+            let mut err = None;
+            for (i, h) in handles.into_iter().enumerate() {
+                match h.join().map_err(|_| e("a pipeline stage panicked")) {
+                    Ok(Ok(r)) => {
+                        if i + 1 == n {
+                            out = r;
+                        }
+                    }
+                    Ok(Err(x)) | Err(x) => {
+                        err.get_or_insert(x);
+                    }
+                }
+            }
+            match err {
+                Some(x) => Err(x),
+                None => Ok(out),
+            }
+        })?;
+        s.pos = p_start + fed;
+        s.last_rows = 0;
+        Ok((fed, logits))
+    }
+
+    pub fn session(&self, max_ctx: usize) -> Result<Session> {
+        let g = &self.g;
+        for d in &self.devs {
+            let need: u64 = (d.lb..d.le).map(|l| match g.mixers[l] {
+                Mixer::Attn => (max_ctx * g.kv_token_bytes()) as u64,
+                Mixer::Gdp => g.gdp_state_bytes() as u64,
+            }).sum();
+            let (total, free) = d.gpu.memory()?;
+            let free = free.unwrap_or(total);
+            if need + (1536 << 20) > free {
+                return Err(e(format!("a session of {max_ctx} tokens needs {:.2} GiB on {}; {:.2} GiB are free (1.5 GiB kept spare)", need as f64 / (1u64 << 30) as f64,
+                                     d.gpu.name, free as f64 / (1u64 << 30) as f64)));
+            }
+        }
+        let mut layers = Vec::with_capacity(g.layers);
+        for l in 0..g.layers {
+            let gpu = &self.devs[self.layer_dev[l]].gpu;
+            layers.push(match g.mixers[l] {
+                Mixer::Attn => LState::Attn { k: DevBuf::new(gpu, max_ctx * g.head * 2)?, v: DevBuf::new(gpu, max_ctx * g.head * 2)?,
+                                              ik: DevBuf::new(gpu, max_ctx * g.idx_head * 2)? },
+                Mixer::Gdp => {
+                    let conv = DevBuf::f32(gpu, (g.conv - 1) * g.conv_dim())?;
+                    let s = DevBuf::f32(gpu, g.gheads * 128 * g.gdv)?;
+                    conv.fill(0)?;
+                    s.fill(0)?;
+                    LState::Gdp { conv, s }
+                }
+            });
+        }
+        Ok(Session { pos: 0, max_ctx, layers, last_rows: 0 })
+    }
+
+    pub fn reset_session(&self, s: &mut Session) -> Result<()> {
+        for st in &s.layers {
+            if let LState::Gdp { conv, s } = st {
+                conv.fill(0)?;
+                s.fill(0)?;
+            }
+        }
+        s.pos = 0;
+        s.last_rows = 0;
+        Ok(())
+    }
+
+    pub fn copy_session(&self, dst: &mut Session, src: &Session) -> Result<()> {
+        if src.pos > dst.max_ctx {
+            return Err(e(format!("a session of {} tokens into one of {}", src.pos, dst.max_ctx)));
+        }
+        let g = &self.g;
+        for (d, s) in dst.layers.iter().zip(&src.layers) {
+            match (d, s) {
+                (LState::Attn { k: dk, v: dv, ik: di }, LState::Attn { k: sk, v: sv, ik: si }) => {
+                    dk.copy_within(0, sk, 0, src.pos * g.head * 2)?;
+                    dv.copy_within(0, sv, 0, src.pos * g.head * 2)?;
+                    di.copy_within(0, si, 0, src.pos * g.idx_head * 2)?;
+                }
+                (LState::Gdp { conv: dc, s: ds }, LState::Gdp { conv: sc, s: ss }) => {
+                    dc.copy_within(0, sc, 0, sc.len)?;
+                    ds.copy_within(0, ss, 0, ss.len)?;
+                }
+                _ => return Err(e("sessions of other shapes")),
+            }
+        }
+        dst.pos = src.pos;
+        dst.last_rows = 0;
+        Ok(())
+    }
+
+    pub fn feed_until(&self, s: &mut Session, tokens: &[u32], stop: &(dyn Fn(usize) -> bool + Sync), tap: Tap) -> Result<(usize, Vec<f32>)> {
+        // several chunks over several GPUs: the pipeline (NS_NC_PIPELINE=0: chunk after chunk)
+        if self.devs.len() > 1 && tokens.len() > self.chunk && std::env::var("NS_NC_PIPELINE").map_or(true, |v| v != "0") {
+            if s.pos + tokens.len() > s.max_ctx {
+                return Err(e(format!("the context is full ({} of {})", s.pos + tokens.len(), s.max_ctx)));
+            }
+            let _w = self.work.lock().unwrap();
+            return self.feed_pipelined(s, tokens, stop);
+        }
+        let mut logits = Vec::new();
+        let mut done = 0;
+        for c in tokens.chunks(self.chunk) {
+            if done > 0 && stop(done) {
+                break;
+            }
+            logits = self.pass(s, c, 1, &mut *tap)?.pop().unwrap_or_default();
+            done += c.len();
+        }
+        Ok((done, logits))
+    }
+
+    pub fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+        self.pass(s, tokens, n_out, tap)
+    }
+
+    /// Back to the first `keep` rows of the session's last pass: only the whole pass (the delta-product states keep no
+    /// snapshots without drafts)
+    pub fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
+        if keep == s.last_rows {
+            return Ok(());
+        }
+        Err(e(format!("nemochonk: a rollback to {keep} of a pass of {} rows (no drafts: passes are not rolled back)", s.last_rows)))
+    }
+
+    pub fn has_draft(&self) -> bool {
+        false
+    }
+
+    pub fn max_verify(&self) -> usize {
+        1
+    }
+
+    pub fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for (s, t) in sessions.iter_mut().zip(tokens) {
+            out.push(self.pass(s, &[*t], 1, &mut *tap)?.pop().unwrap_or_default());
+        }
+        Ok(out)
+    }
+
+    /// The next committed token
+    pub fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
+        let _w = self.work.lock().unwrap();
+        let out = match (d.logits.take(), d.next.take()) {
+            (Some(l), _) => vec![smp.sample(&l)],
+            (None, Some(x)) => {
+                let logits = self.pass_in(s, &[x], 1, tap)?;
+                vec![smp.sample(logits.last().ok_or_else(|| e("no logits"))?)]
+            }
+            (None, None) => return Err(e("a decoder with nothing to draw from")),
+        };
+        d.next = out.last().copied();
+        Ok(out)
+    }
+
+    pub fn save(&self, s: &Session) -> Result<Checkpoint> {
+        let g = &self.g;
+        let mut bufs = Vec::new();
+        for st in &s.layers {
+            match st {
+                LState::Attn { k, v, ik } => {
+                    for (c, w) in [(k, g.head), (v, g.head), (ik, g.idx_head)] {
+                        let mut b = vec![0u8; s.pos * w * 2];
+                        c.read(0, &mut b)?;
+                        bufs.push(b);
+                    }
+                }
+                LState::Gdp { conv, s: ss } => {
+                    for c in [conv, ss] {
+                        let mut b = vec![0u8; c.len];
+                        c.read(0, &mut b)?;
+                        bufs.push(b);
+                    }
+                }
+            }
+        }
+        let bytes = bufs.iter().map(|b| b.len()).sum();
+        Ok(Checkpoint { pos: s.pos, bufs, bytes })
+    }
+
+    pub fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()> {
+        let g = &self.g;
+        if ck.pos > s.max_ctx {
+            return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.max_ctx)));
+        }
+        let mut it = ck.bufs.iter();
+        for st in &s.layers {
+            match st {
+                LState::Attn { k, v, ik } => {
+                    for (c, w) in [(k, g.head), (v, g.head), (ik, g.idx_head)] {
+                        let b = it.next().ok_or_else(|| e("a short checkpoint"))?;
+                        if b.len() != ck.pos * w * 2 {
+                            return Err(e("a checkpoint of another shape"));
+                        }
+                        c.write(0, b)?;
+                    }
+                }
+                LState::Gdp { conv, s: ss } => {
+                    for c in [conv, ss] {
+                        let b = it.next().ok_or_else(|| e("a short checkpoint"))?;
+                        if b.len() != c.len {
+                            return Err(e("a checkpoint of another shape"));
+                        }
+                        c.write(0, b)?;
+                    }
+                }
+            }
+        }
+        s.pos = ck.pos;
+        s.last_rows = 0;
+        Ok(())
+    }
+
+    pub fn gpu_info(&self) -> Vec<GpuInfo> {
+        self.devs
+            .iter()
+            .map(|d| {
+                let (total, free) = d.gpu.memory().unwrap_or((0, None));
+                GpuInfo { index: d.gpu.index, name: d.gpu.name.clone(), pci: d.gpu.pci.clone(), total, free, layers: (d.lb as u64, d.le as u64), expert_slots: 0,
+                          host_slots: 0 }
+            })
+            .collect()
+    }
+}
+
+/// A tensor read onto the GPU: its blocks, or float32 for F32 / F16 / BF16
+fn vec_mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, loaded: &std::cell::Cell<u64>) -> Result<Mat> {
+    let t = f.tensor(name).ok_or_else(|| e(format!("no {name}")))?;
+    // outermost first: [rows (outputs), cols (inputs)]; a vector is one row
+    let (rows, cols) = match t.shape.len() {
+        1 => (1, t.shape[0] as usize),
+        _ => (t.shape[0] as usize, t.shape[1..].iter().product::<u64>() as usize),
+    };
+    let raw = f.read(t).map_err(|x| e(x.0))?;
+    loaded.set(loaded.get() + raw.len() as u64);
+    if matches!(t.ty, GType::F32 | GType::F16 | GType::BF16) {
+        let src = DevBuf::new(gpu, raw.len())?;
+        src.write(0, &raw)?;
+        let out = DevBuf::f32(gpu, rows * cols)?;
+        // SAFETY: src holds the tensor, out its elements as float32.
+        ffi::check(unsafe { (k.dequant)(gpu.raw(), t.ty.code() as i32, src.ptr(), rows * cols, out.fp()) }, name)?;
+        gpu.sync()?;
+        return Ok(Mat { buf: out, ty: GType::F32, rows, cols });
+    }
+    let buf = DevBuf::new(gpu, raw.len())?;
+    buf.write(0, &raw)?;
+    Ok(Mat { buf, ty: t.ty, rows, cols })
+}
+
+/// A layer's stacked experts [experts, rows, cols] onto the GPU in their blocks
+fn experts(f: &Gguf, gpu: &Arc<Gpu>, name: &str, loaded: &std::cell::Cell<u64>) -> Result<Experts> {
+    let t = f.tensor(name).ok_or_else(|| e(format!("no {name}")))?;
+    if t.shape.len() != 3 {
+        return Err(e(format!("{name}: [experts, rows, cols], not {:?}", t.shape)));
+    }
+    let (n, rows, cols) = (t.shape[0] as usize, t.shape[1] as usize, t.shape[2] as usize);
+    let stride = t.ty.bytes((rows * cols) as u64).ok_or_else(|| e(format!("{name}: rows of {cols} are not whole {} blocks", t.ty.name())))? as usize;
+    if stride * n != t.bytes as usize {
+        return Err(e(format!("{name}: {} bytes, not {n} experts of {stride}", t.bytes)));
+    }
+    loaded.set(loaded.get() + t.bytes);
+    let raw = f.read(t).map_err(|x| e(x.0))?;
+    let buf = DevBuf::new(gpu, raw.len())?;
+    buf.write(0, &raw)?;
+    Ok(Experts { buf, ty: t.ty, rows, cols, stride })
+}
