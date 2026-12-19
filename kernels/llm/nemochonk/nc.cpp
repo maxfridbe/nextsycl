@@ -101,6 +101,117 @@ void gdp_scan(sycl::queue& q, const float* x, int64_t xs, const float* eg, const
 // adding 16 of the head's 256 value features over the tile's keys (online softmax). Each run's (max, sum, features)
 // to the scratch, merged by a second kernel.
 constexpr int AD = 256, ASG = 16, ATK = 16, AKS = AD + 8;   // head size, lanes, keys a tile, a staged key row's stride
+
+// The attention's body: TIER reads keys / values at positions >= D from kx / vx (at pos - D: a pinned host tier, or a
+// prompt pass's stage of it) instead of kc / vc. Returns 0, or the failure's code.
+template <bool TIER>
+int attn_run(ns_gpu* g, const float* q, const void* kc, const void* vc, const void* kx, const void* vx, int64_t D, const int32_t* sel, int64_t K,
+             int64_t T, int64_t Hq, int64_t p0, int64_t split, float* out, float* scratch) {
+    if (Hq != 16) return ns_fail("ns_nc_attn: 16 query heads only");
+    if (split <= 0 || split % ATK != 0) return ns_fail("ns_nc_attn: runs of whole 16-key tiles");
+    if (T <= 0) return 0;
+    const half* kh = (const half*) kc;
+    const half* vh = (const half*) vc;
+    [[maybe_unused]] const half* khx = (const half*) kx;
+    [[maybe_unused]] const half* vhx = (const half*) vx;
+    // the most keys a row reads: every earlier one (the last row's), or K
+    const int64_t most = sel ? std::min<int64_t>(p0 + T, std::max<int64_t>(K, 1)) : p0 + T;
+    const int64_t ns = (most + split - 1) / split;
+    const float scale = 1.f / 16.f;
+    constexpr int WG = ASG * 16;
+    g->q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> qs(sycl::range<1>(16 * AD), h);
+        sycl::local_accessor<half, 1> ks(sycl::range<1>(ATK * AKS), h);
+        sycl::local_accessor<half, 1> vs(sycl::range<1>(ATK * AD), h);
+        sycl::local_accessor<int32_t, 1> kidx(sycl::range<1>(ATK), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) T, (size_t) (ns * WG)), sycl::range<2>(1, WG)),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(ASG)]] {
+            const int64_t t = it.get_group(0), sp = it.get_group(1);
+            const int lid = (int) it.get_local_id(1), hd = lid / ASG, lane = lid % ASG;
+            auto sg = it.get_sub_group();
+            const int64_t c = p0 + t + 1;   // the row's causal keys
+            const bool picked = sel && c > K;
+            const int64_t nk = picked ? K : c;
+            const int64_t a = sp * split, b = sycl::min<int64_t>(nk, a + split);
+            for (int i = lid; i < 16 * AD; i += WG) qs[i] = q[t * 16 * AD + i];
+            float m = -INFINITY, l = 0.f, acc[16];
+#pragma unroll
+            for (int e = 0; e < 16; ++e) acc[e] = 0.f;
+            for (int64_t k0 = a; k0 < b; k0 += ATK) {
+                sycl::group_barrier(it.get_group());
+                if (lid < ATK) kidx[lid] = k0 + lid < b ? (picked ? sel[t * K + k0 + lid] : (int32_t) (k0 + lid)) : -1;
+                sycl::group_barrier(it.get_group());
+                {   // stage the tile: work-item lid -> key lid / 16, features 16 (lid % 16) ..
+                    const int kj = lid / 16, part = lid % 16;
+                    const int32_t pos = kidx[kj];
+                    sycl::vec<half, 16> kv(0.f), vv(0.f);
+                    if (pos >= 0) {
+                        if constexpr (TIER) {
+                            const bool far = pos >= D;
+                            const half* kb = far ? khx : kh;
+                            const half* vb = far ? vhx : vh;
+                            const int64_t pp = far ? (int64_t) pos - D : (int64_t) pos;
+                            kv = *reinterpret_cast<const sycl::vec<half, 16>*>(kb + pp * AD + 16 * part);
+                            vv = *reinterpret_cast<const sycl::vec<half, 16>*>(vb + pp * AD + 16 * part);
+                        } else {
+                            kv = *reinterpret_cast<const sycl::vec<half, 16>*>(kh + (int64_t) pos * AD + 16 * part);
+                            vv = *reinterpret_cast<const sycl::vec<half, 16>*>(vh + (int64_t) pos * AD + 16 * part);
+                        }
+                    }
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) {
+                        ks[kj * AKS + 16 * part + e] = kv[e];
+                        vs[kj * AD + 16 * part + e] = vv[e];
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                // lane = key of the tile: its score against head hd
+                float s = 0.f;
+                const float* qh = &qs[hd * AD];
+                const half* kr = &ks[lane * AKS];
+                for (int d = 0; d < AD; ++d) s += qh[d] * (float) kr[d];
+                s = kidx[lane] >= 0 ? s * scale : -INFINITY;
+                const float mt = sycl::reduce_over_group(sg, s, sycl::maximum<float>());
+                const float mn = sycl::fmax(m, mt);
+                if (mn == -INFINITY) continue;
+                const float p = sycl::exp(s - mn), corr = sycl::exp(m - mn);
+                l = l * corr + sycl::reduce_over_group(sg, p, sycl::plus<float>());
+#pragma unroll
+                for (int e = 0; e < 16; ++e) acc[e] *= corr;
+                for (int j = 0; j < ATK; ++j) {
+                    const float pj = sycl::select_from_group(sg, p, j);
+                    const half* vr = &vs[j * AD + 16 * lane];
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) acc[e] += pj * (float) vr[e];
+                }
+                m = mn;
+            }
+            float* part = scratch + ((t * ns + sp) * 16 + hd) * (AD + 2);
+            if (lane == 0) {
+                part[AD] = m;
+                part[AD + 1] = l;
+            }
+#pragma unroll
+            for (int e = 0; e < 16; ++e) part[16 * lane + e] = acc[e];
+        });
+    });
+    // the runs merged: out = sum_r e^(m_r - M) acc_r / sum_r e^(m_r - M) l_r
+    g->q.parallel_for(sycl::range<3>((size_t) T, 16, AD), [=](sycl::id<3> id) {
+        const int64_t t = id[0], hd = id[1], d = id[2];
+        float M = -INFINITY;
+        for (int64_t r = 0; r < ns; ++r) M = sycl::fmax(M, scratch[((t * ns + r) * 16 + hd) * (AD + 2) + AD]);
+        float num = 0.f, den = 0.f;
+        for (int64_t r = 0; r < ns; ++r) {
+            const float* part = scratch + ((t * ns + r) * 16 + hd) * (AD + 2);
+            if (part[AD] == -INFINITY) continue;
+            const float f = sycl::exp(part[AD] - M);
+            num += f * part[d];
+            den += f * part[AD + 1];
+        }
+        out[(t * 16 + hd) * AD + d] = den > 0.f ? num / den : 0.f;
+    });
+    return 0;
+}
 }  // namespace
 
 extern "C" {
@@ -420,100 +531,99 @@ int64_t ns_nc_attn_scratch(int64_t T, int64_t Hq, int64_t keys, int64_t split) {
 int ns_nc_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t p0, int64_t split,
                float* out, float* scratch) {
     NS_TRY
-    if (Hq != 16) return ns_fail("ns_nc_attn: 16 query heads only");
-    if (split <= 0 || split % ATK != 0) return ns_fail("ns_nc_attn: runs of whole 16-key tiles");
+    return attn_run<false>(g, q, kc, vc, nullptr, nullptr, 0, sel, K, T, Hq, p0, split, out, scratch);
+    NS_CATCH
+}
+
+int ns_nc_attn_tiered(ns_gpu* g, const float* q, const void* kc, const void* vc, const void* kx, const void* vx, int64_t D, const int32_t* sel, int64_t K,
+                      int64_t T, int64_t Hq, int64_t p0, int64_t split, float* out, float* scratch) {
+    NS_TRY
+    return attn_run<true>(g, q, kc, vc, kx, vx, D, sel, K, T, Hq, p0, split, out, scratch);
+    NS_CATCH
+}
+
+int ns_nc_kv_store2(ns_gpu* g, const float* k, const float* v, const float* ik, void* kc, void* vc, void* ikc, int64_t T, int64_t D, int64_t DI, int64_t pk,
+                    int64_t pi) {
+    NS_TRY
     if (T <= 0) return 0;
-    const half* kh = (const half*) kc;
-    const half* vh = (const half*) vc;
-    // the most keys a row reads: every earlier one (the last row's), or K
-    const int64_t most = sel ? std::min<int64_t>(p0 + T, std::max<int64_t>(K, 1)) : p0 + T;
-    const int64_t ns = (most + split - 1) / split;
-    const float scale = 1.f / 16.f;
-    constexpr int WG = ASG * 16;
-    g->q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> qs(sycl::range<1>(16 * AD), h);
-        sycl::local_accessor<half, 1> ks(sycl::range<1>(ATK * AKS), h);
-        sycl::local_accessor<half, 1> vs(sycl::range<1>(ATK * AD), h);
-        sycl::local_accessor<int32_t, 1> kidx(sycl::range<1>(ATK), h);
-        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) T, (size_t) (ns * WG)), sycl::range<2>(1, WG)),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(ASG)]] {
-            const int64_t t = it.get_group(0), sp = it.get_group(1);
-            const int lid = (int) it.get_local_id(1), hd = lid / ASG, lane = lid % ASG;
-            auto sg = it.get_sub_group();
-            const int64_t c = p0 + t + 1;   // the row's causal keys
-            const bool picked = sel && c > K;
-            const int64_t nk = picked ? K : c;
-            const int64_t a = sp * split, b = sycl::min<int64_t>(nk, a + split);
-            for (int i = lid; i < 16 * AD; i += WG) qs[i] = q[t * 16 * AD + i];
-            float m = -INFINITY, l = 0.f, acc[16];
-#pragma unroll
-            for (int e = 0; e < 16; ++e) acc[e] = 0.f;
-            for (int64_t k0 = a; k0 < b; k0 += ATK) {
-                sycl::group_barrier(it.get_group());
-                if (lid < ATK) kidx[lid] = k0 + lid < b ? (picked ? sel[t * K + k0 + lid] : (int32_t) (k0 + lid)) : -1;
-                sycl::group_barrier(it.get_group());
-                {   // stage the tile: work-item lid -> key lid / 16, features 16 (lid % 16) ..
-                    const int kj = lid / 16, part = lid % 16;
-                    const int32_t pos = kidx[kj];
-                    sycl::vec<half, 16> kv(0.f), vv(0.f);
-                    if (pos >= 0) {
-                        kv = *reinterpret_cast<const sycl::vec<half, 16>*>(kh + (int64_t) pos * AD + 16 * part);
-                        vv = *reinterpret_cast<const sycl::vec<half, 16>*>(vh + (int64_t) pos * AD + 16 * part);
-                    }
-#pragma unroll
-                    for (int e = 0; e < 16; ++e) {
-                        ks[kj * AKS + 16 * part + e] = kv[e];
-                        vs[kj * AD + 16 * part + e] = vv[e];
-                    }
-                }
-                sycl::group_barrier(it.get_group());
-                // lane = key of the tile: its score against head hd
-                float s = 0.f;
-                const float* qh = &qs[hd * AD];
-                const half* kr = &ks[lane * AKS];
-                for (int d = 0; d < AD; ++d) s += qh[d] * (float) kr[d];
-                s = kidx[lane] >= 0 ? s * scale : -INFINITY;
-                const float mt = sycl::reduce_over_group(sg, s, sycl::maximum<float>());
-                const float mn = sycl::fmax(m, mt);
-                if (mn == -INFINITY) continue;
-                const float p = sycl::exp(s - mn), corr = sycl::exp(m - mn);
-                l = l * corr + sycl::reduce_over_group(sg, p, sycl::plus<float>());
-#pragma unroll
-                for (int e = 0; e < 16; ++e) acc[e] *= corr;
-                for (int j = 0; j < ATK; ++j) {
-                    const float pj = sycl::select_from_group(sg, p, j);
-                    const half* vr = &vs[j * AD + 16 * lane];
-#pragma unroll
-                    for (int e = 0; e < 16; ++e) acc[e] += pj * (float) vr[e];
-                }
-                m = mn;
-            }
-            float* part = scratch + ((t * ns + sp) * 16 + hd) * (AD + 2);
-            if (lane == 0) {
-                part[AD] = m;
-                part[AD + 1] = l;
-            }
-#pragma unroll
-            for (int e = 0; e < 16; ++e) part[16 * lane + e] = acc[e];
-        });
-    });
-    // the runs merged: out = sum_r e^(m_r - M) acc_r / sum_r e^(m_r - M) l_r
-    g->q.parallel_for(sycl::range<3>((size_t) T, 16, AD), [=](sycl::id<3> id) {
-        const int64_t t = id[0], hd = id[1], d = id[2];
-        float M = -INFINITY;
-        for (int64_t r = 0; r < ns; ++r) M = sycl::fmax(M, scratch[((t * ns + r) * 16 + hd) * (AD + 2) + AD]);
-        float num = 0.f, den = 0.f;
-        for (int64_t r = 0; r < ns; ++r) {
-            const float* part = scratch + ((t * ns + r) * 16 + hd) * (AD + 2);
-            if (part[AD] == -INFINITY) continue;
-            const float f = sycl::exp(part[AD] - M);
-            num += f * part[d];
-            den += f * part[AD + 1];
-        }
-        out[(t * 16 + hd) * AD + d] = den > 0.f ? num / den : 0.f;
+    half* ko = (half*) kc;
+    half* vo = (half*) vc;
+    half* io = (half*) ikc;
+    g->q.parallel_for(sycl::range<2>((size_t) T, (size_t) D), [=](sycl::id<2> id) {
+        const int64_t t = id[0], d = id[1];
+        ko[(pk + t) * D + d] = (half) k[t * D + d];
+        vo[(pk + t) * D + d] = (half) v[t * D + d];
+        if (ik && d < DI) io[(pi + t) * DI + d] = (half) ik[t * DI + d];
     });
     return 0;
     NS_CATCH
 }
 
+int ns_nc_kv_mark(ns_gpu* g, const int32_t* sel, int64_t K, int64_t T, int64_t p0, int64_t D, int32_t* flags) {
+    NS_TRY
+    if (T <= 0 || K <= 0) return 0;
+    g->q.parallel_for(sycl::range<2>((size_t) T, (size_t) K), [=](sycl::id<2> id) {
+        const int64_t t = id[0], j = id[1];
+        if (p0 + t + 1 <= K) return;   // the row attends to every earlier key (all below D), not to its picks
+        const int64_t p = sel[t * K + j];
+        if (p >= D) flags[p - D] = 1;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_nc_kv_scan(ns_gpu* g, int32_t* flags, int64_t n, int64_t D, int32_t* list, int64_t cap, int32_t* count) {
+    NS_TRY
+    constexpr int WG = 1024;
+    g->q.parallel_for(sycl::nd_range<1>(WG, WG), [=](sycl::nd_item<1> it) {
+        const int lid = (int) it.get_local_id(0);
+        const int64_t seg = (n + WG - 1) / WG, a = sycl::min<int64_t>(n, lid * seg), b = sycl::min<int64_t>(n, a + seg);
+        int32_t c = 0;
+        for (int64_t i = a; i < b; ++i) c += flags[i] != 0;
+        int32_t at = sycl::exclusive_scan_over_group(it.get_group(), c, sycl::plus<int32_t>());
+        const int32_t total = sycl::reduce_over_group(it.get_group(), c, sycl::plus<int32_t>());
+        for (int64_t i = a; i < b; ++i) {
+            if (flags[i] != 0) {
+                if (at < cap) list[at] = (int32_t) (D + i);
+                flags[i] = at++;
+            } else {
+                flags[i] = -1;
+            }
+        }
+        if (lid == 0) count[0] = total;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_nc_kv_gather(ns_gpu* g, const void* kx, const void* vx, int64_t D, const int32_t* list, int64_t n, void* ks, void* vs) {
+    NS_TRY
+    if (n <= 0) return 0;
+    // a sub-group of 32 lanes a row: 16 lanes its key's 512 bytes, 16 its value's, 32 bytes each
+    const sycl::vec<half, 16>* ksrc = (const sycl::vec<half, 16>*) kx;
+    const sycl::vec<half, 16>* vsrc = (const sycl::vec<half, 16>*) vx;
+    sycl::vec<half, 16>* kd = (sycl::vec<half, 16>*) ks;
+    sycl::vec<half, 16>* vd = (sycl::vec<half, 16>*) vs;
+    g->q.parallel_for(sycl::range<2>((size_t) n, 32), [=](sycl::id<2> id) {
+        const int64_t s = id[0], l = id[1];
+        const int64_t p = (int64_t) list[s] - D;
+        if (l < 16) kd[s * 16 + l] = ksrc[p * 16 + l];
+        else vd[s * 16 + l - 16] = vsrc[p * 16 + l - 16];
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_nc_kv_remap(ns_gpu* g, int32_t* sel, int64_t K, int64_t T, int64_t p0, int64_t D, const int32_t* slots) {
+    NS_TRY
+    if (T <= 0 || K <= 0) return 0;
+    g->q.parallel_for(sycl::range<2>((size_t) T, (size_t) K), [=](sycl::id<2> id) {
+        const int64_t t = id[0], j = id[1];
+        if (p0 + t + 1 <= K) return;
+        const int64_t p = sel[t * K + j];
+        if (p >= D) sel[t * K + j] = (int32_t) (D + slots[p - D]);
+    });
+    return 0;
+    NS_CATCH
+}
 }  // extern "C"

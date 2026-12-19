@@ -305,7 +305,8 @@ struct Layer {
 }
 
 /// A conversation: per delta-product layer its conv inputs ([conv-1][channels]) and its state ([heads][128][64])
-/// float32, per attention layer its caches ([max_ctx][256] keys and values, [max_ctx][128] the indexer's keys, half)
+/// float32, per attention layer its caches (`Kv`: keys and values [max_ctx][256], the indexer's keys [max_ctx][128],
+/// half)
 pub struct Session {
     pub pos: usize,
     pub max_ctx: usize,
@@ -315,14 +316,133 @@ pub struct Session {
     id: u64,
     /// the draft block's caches and inputs (MTP loaded)
     mtp: Option<MtpState>,
+    /// per GPU: the stage its prompt passes copy their picked host-tier keys and values into (a session with a host tier
+    /// there)
+    stages: Vec<Option<Stage>>,
+}
+
+/// An attention layer's caches in a session: the keys and values (half, rows of 256) of positions below `dev` in VRAM
+/// and, for a session longer than that (`NS_NC_KV`: a long context whose caches do not fit beside the weights), of the
+/// positions from `dev` on in pinned host memory - the attention reads those in place (decode: ~2 K picked rows a
+/// layer) or from a stage a prompt pass copies its picks into; the indexer's keys (half, rows of 128) all in VRAM (every
+/// row scores every key)
+struct Kv {
+    k: DevBuf,
+    v: DevBuf,
+    ik: DevBuf,
+    /// positions in VRAM (the session's length without a host tier)
+    dev: usize,
+    host: Option<HostKv>,
+    /// a key's (and a value's) bytes
+    row: usize,
+}
+
+/// The positions from `dev` on in pinned host memory: device views of the two buffers (keys, values)
+struct HostKv {
+    k: DevBuf,
+    v: DevBuf,
+    _pk: HostBuf,
+    _pv: HostBuf,
+}
+
+/// A GPU's stage for a session's host tier (`NS_NC_KV_STAGE_MIB`): a prompt pass's rows' picks among the host-tier
+/// positions marked (`slots`, a flag then a slot a host position), numbered in position order (`list`: the slots'
+/// positions, `count`), their keys and values copied into `k` / `v` once, the picks renumbered there - the attention
+/// then reads VRAM only. A row group whose picks pass `rows` is cut in halves
+struct Stage {
+    k: DevBuf,
+    v: DevBuf,
+    slots: DevBuf,
+    list: DevBuf,
+    count: DevBuf,
+    rows: usize,
+}
+
+impl Kv {
+    /// Positions [a, b) of the keys (`which` 0) or values (1) by tier: (buffer, byte offset, first position, positions)
+    fn pieces(&self, which: usize, a: usize, b: usize) -> Vec<(&DevBuf, usize, usize, usize)> {
+        let (vram, host) = if which == 0 { (&self.k, self.host.as_ref().map(|h| &h.k)) } else { (&self.v, self.host.as_ref().map(|h| &h.v)) };
+        tier_split(self.dev, a, b).into_iter().filter_map(|(far, p, n)| match (far, host) {
+            (false, _) => Some((vram, p * self.row, p, n)),
+            (true, Some(h)) => Some((h, (p - self.dev) * self.row, p, n)),
+            (true, None) => None,
+        }).collect()
+    }
+
+    /// The first `pos` keys and values of `src` into this cache (either may have a host tier, anywhere)
+    fn copy_from(&self, src: &Kv, pos: usize, idx_row: usize) -> Result<()> {
+        for which in 0..2 {
+            for w in tier_cuts(pos, src.dev, self.dev).windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let (sp, dp) = (src.pieces(which, a, b), self.pieces(which, a, b));
+                if let (Some(s), Some(d)) = (sp.first(), dp.first()) {
+                    d.0.copy_within(d.1, s.0, s.1, (b - a) * self.row)?;
+                }
+            }
+        }
+        self.ik.copy_within(0, &src.ik, 0, pos * idx_row)
+    }
+
+    /// The first `pos` keys, values and indexer keys as three byte vectors (a checkpoint's)
+    fn read(&self, pos: usize, idx_row: usize) -> Result<[Vec<u8>; 3]> {
+        let mut out = [vec![0u8; pos * self.row], vec![0u8; pos * self.row], vec![0u8; pos * idx_row]];
+        for which in 0..2 {
+            for (buf, off, a, n) in self.pieces(which, 0, pos) {
+                buf.read(off, &mut out[which][a * self.row..(a + n) * self.row])?;
+            }
+        }
+        self.ik.read(0, &mut out[2])?;
+        Ok(out)
+    }
+
+    /// Keys (`which` 0) or values (1) of the first rows from a checkpoint's bytes
+    fn write(&self, which: usize, b: &[u8]) -> Result<()> {
+        let pos = b.len() / self.row;
+        for (buf, off, a, n) in self.pieces(which, 0, pos) {
+            buf.write(off, &b[a * self.row..(a + n) * self.row])?;
+        }
+        Ok(())
+    }
+}
+
+/// Positions [a, b) of a cache whose first `dev` positions are in VRAM, by tier: (in the host tier, first position, positions)
+fn tier_split(dev: usize, a: usize, b: usize) -> Vec<(bool, usize, usize)> {
+    let mut out = Vec::with_capacity(2);
+    let m = b.min(dev);
+    if a < m {
+        out.push((false, a, m - a));
+    }
+    let a2 = a.max(dev);
+    if a2 < b {
+        out.push((true, a2, b - a2));
+    }
+    out
+}
+
+/// The first `pos` positions cut where either of two caches changes tier (a copy between them a piece at a time)
+fn tier_cuts(pos: usize, dev_a: usize, dev_b: usize) -> Vec<usize> {
+    let mut cuts = vec![0, pos, dev_a.min(pos), dev_b.min(pos)];
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
+/// The positions a two-tier session keeps in VRAM on a GPU: what is free after `fixed` (the indexer's keys, the states,
+/// the stage, the reserve, the spare) over `per` bytes a position (its caches' keys and values), at most `cap` and the
+/// session; None when fewer than `least` fit
+fn tier_cells(free: u64, fixed: u64, per: u64, cap: Option<usize>, max_ctx: usize, least: usize) -> Option<usize> {
+    let mut dev = (free.saturating_sub(fixed) / per.max(1)) as usize;
+    if let Some(c) = cap {
+        dev = dev.min(c);
+    }
+    let dev = dev.min(max_ctx);
+    (dev >= least).then_some(dev)
 }
 
 /// A session's draft block state: its caches (as an attention layer's), the trunk's normed output of the last position
 /// fed (the next token pairs with it), and the block's own normed output (a chained draft pairs with it)
 struct MtpState {
-    k: DevBuf,
-    v: DevBuf,
-    ik: DevBuf,
+    kv: Kv,
     pending: DevBuf,
     chain: DevBuf,
 }
@@ -358,8 +478,46 @@ fn draft_count() -> usize {
 
 enum LState {
     Gdp { conv: DevBuf, s: DevBuf },
-    Attn { k: DevBuf, v: DevBuf, ik: DevBuf },
+    Attn(Kv),
 }
+
+/// NS_NC_KV: where a session's attention keys and values live - `dev` (VRAM: a session that does not fit is refused),
+/// `host` (the positions past what fits in VRAM in pinned host memory, always tiered), `auto` (default: VRAM when the
+/// session fits beside the weights and the spare, else the two tiers)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KvMode {
+    Dev,
+    Host,
+    Auto,
+}
+
+fn kv_mode() -> KvMode {
+    match std::env::var("NS_NC_KV").as_deref() {
+        Ok("dev") => KvMode::Dev,
+        Ok("host") => KvMode::Host,
+        _ => KvMode::Auto,
+    }
+}
+
+/// NS_NC_KV_STAGE_MIB: a GPU's stage for a session's host tier (default 256 MiB = 262,144 key + value rows); at least a
+/// row's picks (top_k rows)
+fn stage_bytes() -> usize {
+    std::env::var("NS_NC_KV_STAGE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 20
+}
+
+/// NS_NC_KV_RESERVE_GIB: VRAM a tiered session leaves free beside the spare for the server's other sessions (default 0.5:
+/// a 32K session is 0.31 GiB over the two cards)
+fn kv_reserve() -> u64 {
+    (std::env::var("NS_NC_KV_RESERVE_GIB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5).max(0.0) * (1u64 << 30) as f64) as u64
+}
+
+/// NS_NC_KV_DEV_CELLS: at most this many positions of a tiered session in VRAM (a check of the host tier on a short prompt)
+fn kv_dev_cells() -> Option<usize> {
+    std::env::var("NS_NC_KV_DEV_CELLS").ok().and_then(|v| v.parse().ok())
+}
+
+/// The VRAM a GPU keeps free (the box's rule: 1.5 GiB a card)
+const SPARE: u64 = 1536 << 20;
 
 /// A conversation's state in host memory
 pub struct Checkpoint {
@@ -599,12 +757,28 @@ impl<'g> NemoChonk<'g> {
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         let ctx = if kv.0 > 0 { kv.0 } else { 32768 };
         let sessions = kv.1.max(1) as u64;
-        // a layer's cost where it lands: its weights, its sessions' caches (attention) or states (delta product)
-        let cost: Vec<u64> = (0..g.layers).map(|l| layer_w[l] + match g.mixers[l] {
-            Mixer::Attn => sessions * (ctx * g.kv_token_bytes()) as u64,
+        // a layer's cost where it lands: its weights, its sessions' caches (attention) or states (delta product). With
+        // the caches in two tiers (`tier`: NS_NC_KV host, or auto when they do not fit) an attention layer costs its
+        // indexer's keys and a first VRAM tier (TIER_MIN positions); what is left after the plan's spare goes to the tier
+        // when the sessions are made
+        // (the session's reserve for the server's other sessions is not charged here: a smaller VRAM tier, not a smaller
+        // prompt chunk - at 700K the plan with it fell to chunks of 1,024, pp 1,431 against 1,703 at 32K)
+        const TIER_MIN: usize = 8192;
+        let attn_cost = |tier: bool| -> u64 {
+            if tier {
+                sessions * (ctx * g.idx_head * 2) as u64 + (TIER_MIN * 4 * g.head) as u64
+            } else {
+                sessions * (ctx * g.kv_token_bytes()) as u64
+            }
+        };
+        let costs: [Vec<u64>; 2] = [false, true].map(|tier| (0..g.layers).map(|l| layer_w[l] + match g.mixers[l] {
+            Mixer::Attn => attn_cost(tier),
             Mixer::Gdp => (sessions + drafts as u64) * g.gdp_state_bytes() as u64,
-        }).collect();
-        let mtp_cost = if drafts > 0 { mtp_w + sessions * (ctx * g.kv_token_bytes()) as u64 } else { 0 };
+        }).collect());
+        let mtp_costs = [false, true].map(|tier| if drafts > 0 { mtp_w + attn_cost(tier) } else { 0 });
+        // the stage a tiered session takes a GPU (its rows, the host positions' slots)
+        let tier_extra = (stage_bytes() + ctx * 4) as u64;
+        let kvm = kv_mode();
         let n = gpus.len();
         // each GPU's speed: its compute units x clock (NS_NC_SPEED: one number a GPU, in order)
         let speed: Vec<f64> = match std::env::var("NS_NC_SPEED").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect::<Vec<f64>>()) {
@@ -620,11 +794,11 @@ impl<'g> NemoChonk<'g> {
         // an expert's up and down (the widest layer's): a staging slot's bytes
         let slot_w: u64 = exp_w.iter().max().copied().unwrap_or(0) / g.experts.max(1) as u64;
         // `host`: the MoE layers whose experts stay in pinned host memory
-        let plan = |chunk: usize, host: &[bool]| -> std::result::Result<Vec<(usize, usize)>, String> {
-            let cost: Vec<u64> = (0..g.layers).map(|l| cost[l] - if host[l] { exp_w[l] } else { 0 }).collect();
+        let plan = |chunk: usize, host: &[bool], tier: bool| -> std::result::Result<Vec<(usize, usize)>, String> {
+            let cost: Vec<u64> = (0..g.layers).map(|l| costs[usize::from(tier)][l] - if host[l] { exp_w[l] } else { 0 }).collect();
             let slots = if host.iter().any(|h| *h) { SLOT_EXPERTS as u64 * slot_w } else { 0 };
             let over = |i: usize| margin + (256 << 20) + arena_bytes(&g, chunk, drafts > 0) as u64 + w16_bytes(&g) as u64 + slots
-                + if i + 1 == n { head_w + mtp_cost } else { 0 };
+                + if tier { tier_extra } else { 0 } + if i + 1 == n { head_w + mtp_costs[usize::from(tier)] } else { 0 };
             let room: Vec<i64> = (0..n).map(|i| free[i] as i64 - over(i) as i64).collect();
             let mut bounds = Vec::with_capacity(n);
             if let Some(sp) = &split_env {
@@ -682,12 +856,18 @@ impl<'g> NemoChonk<'g> {
         };
         // the prompt chunk: NS_NC_CHUNK, else the largest of 2,048 / 1,024 / 512 rows that fits
         let tries: Vec<usize> = chunk_setting().map_or_else(|| vec![2048, 1024, 512], |c| vec![c]);
+        // the caches in VRAM first (unless NS_NC_KV=host); in two tiers when they do not fit there (unless NS_NC_KV=dev)
         let first_fit = |host: &[bool]| -> std::result::Result<(usize, Vec<(usize, usize)>), String> {
             let mut last = String::new();
-            for &c in &tries {
-                match plan(c, host) {
-                    Ok(b) => return Ok((c, b)),
-                    Err(x) => last = x,
+            for tier in [false, true] {
+                if (tier && kvm == KvMode::Dev) || (!tier && kvm == KvMode::Host) {
+                    continue;
+                }
+                for &c in &tries {
+                    match plan(c, host, tier) {
+                        Ok(b) => return Ok((c, b)),
+                        Err(x) => last = x,
+                    }
                 }
             }
             Err(last)
@@ -707,7 +887,7 @@ impl<'g> NemoChonk<'g> {
                 for l in moe_layers.iter().rev().take(kk) {
                     host[*l] = true;
                 }
-                if forced.is_some() || plan(smallest, &host).is_ok() || kk >= moe_layers.len() {
+                if forced.is_some() || plan(smallest, &host, false).is_ok() || (kvm != KvMode::Dev && plan(smallest, &host, true).is_ok()) || kk >= moe_layers.len() {
                     break;
                 }
                 kk += 1;
@@ -1115,7 +1295,8 @@ impl<'g> NemoChonk<'g> {
     /// An attention layer on h [t, n_embd] at positions p0..: its output [t, n_embd]; the keys, values and the indexer's
     /// keys written to the caches first
     #[allow(clippy::too_many_arguments)]
-    fn attention(&self, a: &Attn, kc: &DevBuf, vc: &DevBuf, ikc: &DevBuf, h: &DevBuf, t: usize, p0: usize) -> Result<DevBuf> {
+    fn attention(&self, a: &Attn, kv: &Kv, stage: Option<&Stage>, h: &DevBuf, t: usize, p0: usize) -> Result<DevBuf> {
+        let (kc, vc, ikc) = (&kv.k, &kv.v, &kv.ik);
         let (g, k) = (&self.g, self.k);
         let hq8 = if t <= DEC { Some(self.quantize(h.fp(), g.n_embd, t)?) } else { None };
         let q = self.arena().f32(t * g.heads * g.head)?;
@@ -1127,10 +1308,32 @@ impl<'g> NemoChonk<'g> {
         let ik = self.arena().f32(t * g.idx_head)?;
         self.matmul(&a.idx.k, h, hq8.as_ref(), t, &ik)?;
         self.layer_norm(&ik, &a.idx.k_norm, &a.idx.k_norm_b, &ik, t, g.idx_head)?;
-        // SAFETY: the rows and caches as named in nc.h.
-        self.op("kv store", || unsafe {
-            (k.kv_store)(self.raw(), kr.fp(), vr.fp(), ik.fp(), kc.ptr(), vc.ptr(), ikc.ptr(), t as i64, g.head as i64, g.idx_head as i64, p0 as i64)
-        })?;
+        match &kv.host {
+            Some(hk) if p0 + t > kv.dev => {
+                // rows past the VRAM tier: all stored into a scratch laid out as a tier, then copied to their tiers (a
+                // store's 2-byte writes straight into host memory crawl over PCIe: the qwen4 engine's lesson)
+                let ks = self.arena().bytes(t * kv.row)?;
+                let vs = self.arena().bytes(t * kv.row)?;
+                // SAFETY: the rows and caches as named in nc.h.
+                self.op("kv store", || unsafe {
+                    (k.kv_store2)(self.raw(), kr.fp(), vr.fp(), ik.fp(), ks.ptr(), vs.ptr(), ikc.ptr(), t as i64, g.head as i64, g.idx_head as i64, 0, p0 as i64)
+                })?;
+                let a = kv.dev.saturating_sub(p0).min(t);
+                if a > 0 {
+                    kc.copy_within(p0 * kv.row, &ks, 0, a * kv.row)?;
+                    vc.copy_within(p0 * kv.row, &vs, 0, a * kv.row)?;
+                }
+                let at = (p0 + a - kv.dev) * kv.row;
+                hk.k.copy_within(at, &ks, a * kv.row, (t - a) * kv.row)?;
+                hk.v.copy_within(at, &vs, a * kv.row, (t - a) * kv.row)?;
+            }
+            _ => {
+                // SAFETY: the rows and caches as named in nc.h.
+                self.op("kv store", || unsafe {
+                    (k.kv_store)(self.raw(), kr.fp(), vr.fp(), ik.fp(), kc.ptr(), vc.ptr(), ikc.ptr(), t as i64, g.head as i64, g.idx_head as i64, p0 as i64)
+                })?;
+            }
+        }
         let n_kv = p0 + t;
         // past top_k keys: the indexer's picks for each row (rows with fewer causal keys attend to all of theirs)
         let sel = if n_kv > g.top_k {
@@ -1167,14 +1370,79 @@ impl<'g> NemoChonk<'g> {
         let sc = unsafe { (k.attn_scratch)(t as i64, g.heads as i64, most as i64, split) } as usize;
         let part = self.arena().f32(sc)?;
         let att = self.arena().f32(t * g.heads * g.head)?;
-        // SAFETY: the rows, caches and selection as named in nc.h.
-        self.op("attention", || unsafe {
-            (k.attn)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), sel.as_ref().map_or(std::ptr::null(), |s| s.ptr().cast()), g.top_k as i64, t as i64, g.heads as i64,
-                     p0 as i64, split, att.fp(), part.fp())
-        })?;
+        let selp: *mut i32 = sel.as_ref().map_or(std::ptr::null_mut(), |s| s.ptr().cast());
+        match (&kv.host, stage) {
+            // every key the pass reads in VRAM: the one-tier kernel
+            (None, _) => {
+                // SAFETY: the rows, caches and selection as named in nc.h.
+                self.op("attention", || unsafe {
+                    (k.attn)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), selp, g.top_k as i64, t as i64, g.heads as i64, p0 as i64, split, att.fp(), part.fp())
+                })?;
+            }
+            (Some(_), _) if n_kv <= kv.dev => {
+                // SAFETY: as above (no position past the VRAM tier).
+                self.op("attention", || unsafe {
+                    (k.attn)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), selp, g.top_k as i64, t as i64, g.heads as i64, p0 as i64, split, att.fp(), part.fp())
+                })?;
+            }
+            // a prompt pass past the VRAM tier: its rows' host picks staged once, then read from VRAM
+            (Some(hk), Some(st)) if t > DEC && !selp.is_null() => self.attend_staged(kv, hk, st, &q, selp, p0, split, &att, &part, 0, t)?,
+            // decode rows: the ~2 K picks a row read in place over PCIe
+            (Some(hk), _) => {
+                // SAFETY: as above; the host tier's device views.
+                self.op("attention tiered", || unsafe {
+                    (k.attn_tiered)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), hk.k.ptr(), hk.v.ptr(), kv.dev as i64, selp, g.top_k as i64, t as i64, g.heads as i64,
+                                    p0 as i64, split, att.fp(), part.fp())
+                })?;
+            }
+        }
         let out = self.arena().f32(t * g.n_embd)?;
         self.matmul(&a.o, &att, None, t, &out)?;
         Ok(out)
+    }
+
+    /// Rows [r0, r1) of a prompt pass against a two-tier cache through the stage: their picks among the host tier marked,
+    /// numbered and copied into the stage once (one read-back: how many), the picks renumbered there, then the tiered
+    /// kernel on VRAM only - the same halves in the same order as read in place. A group whose picks pass the stage is cut
+    /// in halves
+    #[allow(clippy::too_many_arguments)]
+    fn attend_staged(&self, kv: &Kv, hk: &HostKv, st: &Stage, q: &DevBuf, sel: *mut i32, p0: usize, split: i64, att: &DevBuf, part: &DevBuf, r0: usize, r1: usize)
+                     -> Result<()> {
+        let (g, k) = (&self.g, self.k);
+        let rows = r1 - r0;
+        let pr = p0 + r0;
+        let nh = (p0 + r1).saturating_sub(kv.dev);
+        let kk = g.top_k;
+        st.slots.view(0, nh * 4)?.fill(0)?;
+        // SAFETY: sel rows r0..r1 of top_k entries, the stage's buffers (slots nh >= the positions marked).
+        unsafe {
+            let s0 = sel.add(r0 * kk);
+            self.op("kv stage", || (k.kv_mark)(self.raw(), s0, kk as i64, rows as i64, pr as i64, kv.dev as i64, st.slots.ptr().cast()))?;
+            self.op("kv stage", || (k.kv_scan)(self.raw(), st.slots.ptr().cast(), nh as i64, kv.dev as i64, st.list.ptr().cast(), st.rows as i64, st.count.ptr().cast()))?;
+        }
+        let mut cb = [0u8; 4];
+        st.count.read(0, &mut cb)?;
+        let n = i32::from_le_bytes(cb) as usize;
+        if n > st.rows {
+            if rows == 1 {
+                return Err(e(format!("a row picked {n} host positions; the stage holds {}", st.rows)));
+            }
+            let mid = r0 + rows / 2;
+            self.attend_staged(kv, hk, st, q, sel, p0, split, att, part, r0, mid)?;
+            return self.attend_staged(kv, hk, st, q, sel, p0, split, att, part, mid, r1);
+        }
+        let hd = g.heads * g.head;
+        // SAFETY: the stage's buffers (n <= its rows), sel rows r0..r1, q / att rows r0..r1 of [t][16][256].
+        unsafe {
+            let s0 = sel.add(r0 * kk);
+            self.op("kv stage", || (k.kv_gather)(self.raw(), hk.k.ptr(), hk.v.ptr(), kv.dev as i64, st.list.ptr().cast(), n as i64, st.k.ptr(), st.v.ptr()))?;
+            self.op("kv stage", || (k.kv_remap)(self.raw(), s0, kk as i64, rows as i64, pr as i64, kv.dev as i64, st.slots.ptr().cast()))?;
+            self.op("attention staged", || {
+                (k.attn_tiered)(self.raw(), q.fp().add(r0 * hd), kv.k.ptr(), kv.v.ptr(), st.k.ptr(), st.v.ptr(), kv.dev as i64, s0, kk as i64, rows as i64,
+                                g.heads as i64, pr as i64, split, att.fp().add(r0 * hd), part.fp())
+            })?;
+        }
+        Ok(())
     }
 
     /// A dense relu^2 FFN on h [t, n_embd]
@@ -1502,7 +1770,7 @@ impl<'g> NemoChonk<'g> {
                     gi += 1;
                     self.gdp(m, conv, ss, &h, t, sn)?
                 }
-                (Mix::Attn(a), LState::Attn { k, v, ik }) => self.attention(a, k, v, ik, &h, t, p0)?,
+                (Mix::Attn(a), LState::Attn(kv)) => self.attention(a, kv, s.stages.get(i).and_then(|x| x.as_ref()), &h, t, p0)?,
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
             };
             tap(&format!("mixer_out-{l}"), &out)?;
@@ -1538,7 +1806,7 @@ impl<'g> NemoChonk<'g> {
             if t > 1 {
                 hs.copy_within(c * 4, &all, 0, (t - 1) * c * 4)?;
             }
-            self.mtp_rows(ms, tokens, &hs, p0, false)?;
+            self.mtp_rows(ms, s.stages.last().and_then(|x| x.as_ref()), tokens, &hs, p0, false)?;
             ms.pending.copy_within(0, &all, (t - 1) * c * 4, c * 4)?;
             if n == 0 {
                 return Ok(Vec::new());
@@ -1563,7 +1831,7 @@ impl<'g> NemoChonk<'g> {
     /// written there; with `head`, the last row's likeliest token (its logits' argmax on the GPU; its normed output kept
     /// for a chained draft). llama.cpp's build_mtp: x = eh_proj(enorm(embed) | hnorm(h)); r = x + attn(attn_norm(x));
     /// out = r + moe(ffn_norm(r), routed on pre_exp_norm(x)); shared_head_norm(out)
-    fn mtp_rows(&self, ms: &MtpState, tokens: &[u32], hs: &DevBuf, p0: usize, head: bool) -> Result<Option<u32>> {
+    fn mtp_rows(&self, ms: &MtpState, stage: Option<&Stage>, tokens: &[u32], hs: &DevBuf, p0: usize, head: bool) -> Result<Option<u32>> {
         let Some(m) = &self.mtp else { return Ok(None) };
         let g = &self.g;
         let (t, ne) = (tokens.len(), g.n_embd);
@@ -1580,7 +1848,7 @@ impl<'g> NemoChonk<'g> {
         self.add(&x, &tmp, t * ne)?;
         let h = self.arena().f32(t * ne)?;
         self.rms(&x, &m.attn_norm, &h, t, ne)?;
-        let att = self.attention(&m.attn, &ms.k, &ms.v, &ms.ik, &h, t, p0)?;
+        let att = self.attention(&m.attn, &ms.kv, stage, &h, t, p0)?;
         let r = self.arena().f32(t * ne)?;
         r.copy_within(0, &x, 0, t * ne * 4)?;
         self.add(&r, &att, t * ne)?;
@@ -1624,7 +1892,7 @@ impl<'g> NemoChonk<'g> {
         for i in 0..k {
             self.arena().reset();
             let hs = if i == 0 { &ms.pending } else { &ms.chain };
-            let Some(t) = self.mtp_rows(ms, &[tok], hs, s.pos + i, true)? else { break };
+            let Some(t) = self.mtp_rows(ms, s.stages.last().and_then(|x| x.as_ref()), &[tok], hs, s.pos + i, true)? else { break };
             tok = t;
             out.push(tok);
         }
@@ -1772,24 +2040,67 @@ impl<'g> NemoChonk<'g> {
 
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
         let g = &self.g;
-        for d in &self.devs {
-            let need: u64 = (d.lb..d.le).map(|l| match g.mixers[l] {
-                Mixer::Attn => (max_ctx * g.kv_token_bytes()) as u64,
-                Mixer::Gdp => g.gdp_state_bytes() as u64,
-            }).sum::<u64>() + if d.le == g.layers && self.mtp.is_some() { (max_ctx * g.kv_token_bytes()) as u64 } else { 0 };
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let mode = kv_mode();
+        let nd = self.devs.len();
+        // per GPU: its attention caches, the positions of them in VRAM (max_ctx: all), the stage's rows (host tier)
+        let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(nd);
+        let mut pinned = 0u64;
+        for (i, d) in self.devs.iter().enumerate() {
+            let na = (d.lb..d.le).filter(|l| g.mixers[*l] == Mixer::Attn).count() + usize::from(i + 1 == nd && self.mtp.is_some());
+            let gdp: u64 = (d.lb..d.le).filter(|l| g.mixers[*l] == Mixer::Gdp).count() as u64 * g.gdp_state_bytes() as u64;
+            let full = (max_ctx * g.kv_token_bytes() * na) as u64 + gdp;
             let (total, free) = d.gpu.memory()?;
             let free = free.unwrap_or(total);
-            if need + (1536 << 20) > free {
-                return Err(e(format!("a session of {max_ctx} tokens needs {:.2} GiB on {}; {:.2} GiB are free (1.5 GiB kept spare)", need as f64 / (1u64 << 30) as f64,
-                                     d.gpu.name, free as f64 / (1u64 << 30) as f64)));
+            let fits = full + SPARE <= free;
+            let tier = na > 0 && (mode == KvMode::Host || (mode == KvMode::Auto && !fits));
+            if !tier {
+                if !fits {
+                    return Err(e(format!("a session of {max_ctx} tokens needs {:.2} GiB on {}; {:.2} GiB are free (1.5 GiB kept spare{})", gib(full), d.gpu.name,
+                                         gib(free), if mode == KvMode::Dev { "; NS_NC_KV=dev" } else { "" })));
+                }
+                plan.push((na, max_ctx, 0));
+                continue;
+            }
+            // two tiers: the indexer's keys, the states, the stage, the reserve for another session; the rest VRAM tier
+            let row = 2 * g.head;
+            let srows = (stage_bytes() / (2 * row)).max(g.top_k);
+            let fixed = (max_ctx * g.idx_head * 2 * na) as u64 + gdp + (srows * 2 * row + max_ctx * 4 + srows * 4) as u64 + kv_reserve() + SPARE;
+            let Some(dev) = tier_cells(free, fixed, (na * 2 * row) as u64, kv_dev_cells(), max_ctx, g.top_k.max(DEC)) else {
+                return Err(e(format!("a session of {max_ctx} tokens: {} has no room for {} positions' keys and values in VRAM beside the indexer's keys \
+                                      and the stage ({:.2} GiB free)", d.gpu.name, g.top_k, gib(free))));
+            };
+            if dev == max_ctx && mode != KvMode::Host {
+                plan.push((na, max_ctx, 0));
+                continue;
+            }
+            pinned += ((max_ctx - dev) * 2 * row * na) as u64;
+            plan.push((na, dev, srows.min(max_ctx - dev).max(g.top_k)));
+        }
+        if pinned > 0 {
+            let avail = mem_available();
+            if pinned + (8u64 << 30) > avail {
+                return Err(e(format!("a session of {max_ctx} tokens would pin {:.1} GiB of host memory for its keys and values; MemAvailable is {:.1} GiB and \
+                                      8 GiB must stay free", gib(pinned), gib(avail))));
             }
         }
+        let kv = |gpu: &Arc<Gpu>, dev: usize| -> Result<Kv> {
+            let row = 2 * g.head;
+            let host = if dev < max_ctx {
+                let n = (max_ctx - dev) * row;
+                let (pk, pv) = (HostBuf::new(gpu, n)?, HostBuf::new(gpu, n)?);
+                Some(HostKv { k: pk.device_view(0, n)?, v: pv.device_view(0, n)?, _pk: pk, _pv: pv })
+            } else {
+                None
+            };
+            Ok(Kv { k: DevBuf::new(gpu, dev * row)?, v: DevBuf::new(gpu, dev * row)?, ik: DevBuf::new(gpu, max_ctx * g.idx_head * 2)?, dev, host, row })
+        };
         let mut layers = Vec::with_capacity(g.layers);
         for l in 0..g.layers {
-            let gpu = &self.devs[self.layer_dev[l]].gpu;
+            let di = self.layer_dev[l];
+            let gpu = &self.devs[di].gpu;
             layers.push(match g.mixers[l] {
-                Mixer::Attn => LState::Attn { k: DevBuf::new(gpu, max_ctx * g.head * 2)?, v: DevBuf::new(gpu, max_ctx * g.head * 2)?,
-                                              ik: DevBuf::new(gpu, max_ctx * g.idx_head * 2)? },
+                Mixer::Attn => LState::Attn(kv(gpu, plan[di].1)?),
                 Mixer::Gdp => {
                     let conv = DevBuf::f32(gpu, (g.conv - 1) * g.conv_dim())?;
                     let s = DevBuf::f32(gpu, g.gheads * 128 * g.gdv)?;
@@ -1801,16 +2112,28 @@ impl<'g> NemoChonk<'g> {
         }
         let mtp = match &self.mtp {
             Some(_) => {
-                let gpu = &self.devs[self.devs.len() - 1].gpu;
-                let ms = MtpState { k: DevBuf::new(gpu, max_ctx * g.head * 2)?, v: DevBuf::new(gpu, max_ctx * g.head * 2)?, ik: DevBuf::new(gpu, max_ctx * g.idx_head * 2)?,
-                                    pending: DevBuf::f32(gpu, g.n_embd)?, chain: DevBuf::f32(gpu, g.n_embd)? };
+                let gpu = &self.devs[nd - 1].gpu;
+                let ms = MtpState { kv: kv(gpu, plan[nd - 1].1)?, pending: DevBuf::f32(gpu, g.n_embd)?, chain: DevBuf::f32(gpu, g.n_embd)? };
                 ms.pending.fill(0)?;
                 Some(ms)
             }
             None => None,
         };
+        let mut stages = Vec::with_capacity(nd);
+        for (d, &(na, dev, srows)) in self.devs.iter().zip(&plan) {
+            if dev >= max_ctx {
+                stages.push(None);
+                continue;
+            }
+            let row = 2 * g.head;
+            stages.push(Some(Stage { k: DevBuf::new(&d.gpu, srows * row)?, v: DevBuf::new(&d.gpu, srows * row)?, slots: DevBuf::new(&d.gpu, (max_ctx - dev) * 4)?,
+                                     list: DevBuf::new(&d.gpu, srows * 4)?, count: DevBuf::new(&d.gpu, 4)?, rows: srows }));
+            let free = d.gpu.memory().ok().and_then(|(_, f)| f).map_or(String::new(), |f| format!(", {:.2} GiB free", gib(f)));
+            eprintln!("[nemochonk: a {max_ctx}-token session on {}: {na} attention caches' first {dev} positions in VRAM, {} in pinned host memory ({:.2} GiB), a \
+                       stage of {srows} rows{free}]", d.gpu.name, max_ctx - dev, gib(((max_ctx - dev) * 2 * row * na) as u64));
+        }
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Session { pos: 0, max_ctx, layers, last_rows: 0, id, mtp })
+        Ok(Session { pos: 0, max_ctx, layers, last_rows: 0, id, mtp, stages })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -1835,11 +2158,7 @@ impl<'g> NemoChonk<'g> {
         let g = &self.g;
         for (d, s) in dst.layers.iter().zip(&src.layers) {
             match (d, s) {
-                (LState::Attn { k: dk, v: dv, ik: di }, LState::Attn { k: sk, v: sv, ik: si }) => {
-                    dk.copy_within(0, sk, 0, src.pos * g.head * 2)?;
-                    dv.copy_within(0, sv, 0, src.pos * g.head * 2)?;
-                    di.copy_within(0, si, 0, src.pos * g.idx_head * 2)?;
-                }
+                (LState::Attn(dk), LState::Attn(sk)) => dk.copy_from(sk, src.pos, g.idx_head * 2)?,
                 (LState::Gdp { conv: dc, s: ds }, LState::Gdp { conv: sc, s: ss }) => {
                     dc.copy_within(0, sc, 0, sc.len)?;
                     ds.copy_within(0, ss, 0, ss.len)?;
@@ -1848,9 +2167,7 @@ impl<'g> NemoChonk<'g> {
             }
         }
         if let (Some(d), Some(sm)) = (&dst.mtp, &src.mtp) {
-            d.k.copy_within(0, &sm.k, 0, src.pos * g.head * 2)?;
-            d.v.copy_within(0, &sm.v, 0, src.pos * g.head * 2)?;
-            d.ik.copy_within(0, &sm.ik, 0, src.pos * g.idx_head * 2)?;
+            d.kv.copy_from(&sm.kv, src.pos, g.idx_head * 2)?;
             d.pending.copy_within(0, &sm.pending, 0, g.n_embd * 4)?;
         }
         dst.pos = src.pos;
@@ -1951,13 +2268,7 @@ impl<'g> NemoChonk<'g> {
         let mut bufs = Vec::new();
         for st in &s.layers {
             match st {
-                LState::Attn { k, v, ik } => {
-                    for (c, w) in [(k, g.head), (v, g.head), (ik, g.idx_head)] {
-                        let mut b = vec![0u8; s.pos * w * 2];
-                        c.read(0, &mut b)?;
-                        bufs.push(b);
-                    }
-                }
+                LState::Attn(kv) => bufs.extend(kv.read(s.pos, g.idx_head * 2)?),
                 LState::Gdp { conv, s: ss } => {
                     for c in [conv, ss] {
                         let mut b = vec![0u8; c.len];
@@ -1968,11 +2279,7 @@ impl<'g> NemoChonk<'g> {
             }
         }
         if let Some(ms) = &s.mtp {
-            for (c, w) in [(&ms.k, g.head), (&ms.v, g.head), (&ms.ik, g.idx_head)] {
-                let mut b = vec![0u8; s.pos * w * 2];
-                c.read(0, &mut b)?;
-                bufs.push(b);
-            }
+            bufs.extend(ms.kv.read(s.pos, g.idx_head * 2)?);
             let mut b = vec![0u8; g.n_embd * 4];
             ms.pending.read(0, &mut b)?;
             bufs.push(b);
@@ -1989,15 +2296,7 @@ impl<'g> NemoChonk<'g> {
         let mut it = ck.bufs.iter();
         for st in &s.layers {
             match st {
-                LState::Attn { k, v, ik } => {
-                    for (c, w) in [(k, g.head), (v, g.head), (ik, g.idx_head)] {
-                        let b = it.next().ok_or_else(|| e("a short checkpoint"))?;
-                        if b.len() != ck.pos * w * 2 {
-                            return Err(e("a checkpoint of another shape"));
-                        }
-                        c.write(0, b)?;
-                    }
-                }
+                LState::Attn(kv) => restore_kv(kv, &mut it, ck.pos, g, "a short checkpoint")?,
                 LState::Gdp { conv, s: ss } => {
                     for c in [conv, ss] {
                         let b = it.next().ok_or_else(|| e("a short checkpoint"))?;
@@ -2010,13 +2309,7 @@ impl<'g> NemoChonk<'g> {
             }
         }
         if let Some(ms) = &s.mtp {
-            for (c, w) in [(&ms.k, g.head), (&ms.v, g.head), (&ms.ik, g.idx_head)] {
-                let b = it.next().ok_or_else(|| e("a checkpoint without the draft block's caches"))?;
-                if b.len() != ck.pos * w * 2 {
-                    return Err(e("a checkpoint of another shape"));
-                }
-                c.write(0, b)?;
-            }
+            restore_kv(&ms.kv, &mut it, ck.pos, g, "a checkpoint without the draft block's caches")?;
             let b = it.next().ok_or_else(|| e("a checkpoint without the draft block's state"))?;
             ms.pending.write(0, b)?;
         }
@@ -2035,6 +2328,22 @@ impl<'g> NemoChonk<'g> {
             })
             .collect()
     }
+}
+
+/// A checkpoint's keys, values and indexer keys (the next three buffers) into an attention cache
+fn restore_kv<'a>(kv: &Kv, it: &mut impl Iterator<Item = &'a Vec<u8>>, pos: usize, g: &Geometry, short: &str) -> Result<()> {
+    for (which, w) in [(0, g.head), (1, g.head), (2, g.idx_head)] {
+        let b = it.next().ok_or_else(|| e(short))?;
+        if b.len() != pos * w * 2 {
+            return Err(e("a checkpoint of another shape"));
+        }
+        if which == 2 {
+            kv.ik.write(0, b)?;
+        } else {
+            kv.write(which, b)?;
+        }
+    }
+    Ok(())
 }
 
 /// An attention layer (blk.l) with its indexer onto the GPU
@@ -2140,4 +2449,41 @@ fn experts(f: &Gguf, gpu: &Arc<Gpu>, name: &str, host: bool, loaded: &std::cell:
     let buf = DevBuf::new(gpu, raw.len())?;
     buf.write(0, &raw)?;
     Ok(Experts { buf, _pin: None, ty: t.ty, rows, cols, stride })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{tier_cells, tier_cuts, tier_split};
+
+    #[test]
+    fn a_range_splits_at_the_vram_tiers_end() {
+        assert_eq!(tier_split(100, 0, 50), vec![(false, 0, 50)], "all below the tier's end: VRAM");
+        assert_eq!(tier_split(100, 120, 150), vec![(true, 120, 30)], "all past it: host");
+        assert_eq!(tier_split(100, 90, 130), vec![(false, 90, 10), (true, 100, 30)], "across: both, in order");
+        assert_eq!(tier_split(100, 100, 100), vec![], "empty");
+        assert_eq!(tier_split(usize::MAX, 0, 7), vec![(false, 0, 7)], "a one-tier cache");
+    }
+
+    #[test]
+    fn a_copy_between_two_tiered_caches_cuts_at_both_ends() {
+        assert_eq!(tier_cuts(500, 100, 300), vec![0, 100, 300, 500]);
+        assert_eq!(tier_cuts(50, 100, 300), vec![0, 50], "both tiers' ends past what is copied");
+        assert_eq!(tier_cuts(500, 300, 300), vec![0, 300, 500]);
+        // every piece between two cuts lies in one tier of each cache
+        for w in tier_cuts(500, 100, 300).windows(2) {
+            assert_eq!(tier_split(100, w[0], w[1]).len(), 1);
+            assert_eq!(tier_split(300, w[0], w[1]).len(), 1);
+        }
+    }
+
+    #[test]
+    fn the_vram_tier_takes_what_is_left_and_never_less_than_a_rows_picks() {
+        let gib = 1u64 << 30;
+        // 3 GiB free, 1 GiB fixed, 4 KiB a position: 524,288 positions
+        assert_eq!(tier_cells(3 * gib, gib, 4096, None, 716_800, 2048), Some(524_288));
+        assert_eq!(tier_cells(3 * gib, gib, 4096, Some(4096), 716_800, 2048), Some(4096), "the cap");
+        assert_eq!(tier_cells(9 * gib, gib, 4096, None, 716_800, 2048), Some(716_800), "at most the session");
+        assert_eq!(tier_cells(gib, 2 * gib, 4096, None, 716_800, 2048), None, "no room");
+        assert_eq!(tier_cells(3 * gib, gib, 4096, Some(1000), 716_800, 2048), None, "fewer than a row's picks");
+    }
 }

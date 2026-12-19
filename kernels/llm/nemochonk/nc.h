@@ -61,6 +61,25 @@ int64_t ns_nc_attn_scratch(int64_t T, int64_t Hq, int64_t keys, int64_t split);
 int ns_nc_attn(ns_gpu* g, const float* q, const void* kc, const void* vc, const int32_t* sel, int64_t K, int64_t T, int64_t Hq, int64_t p0, int64_t split,
                float* out, float* scratch);
 
+/* The same attention over a cache in two tiers: positions below D from kc / vc (VRAM), positions D.. from kx / vx at
+ * pos - D (pinned host memory read in place, or a prompt pass's stage of the picked ones with sel renumbered there) */
+int ns_nc_attn_tiered(ns_gpu* g, const float* q, const void* kc, const void* vc, const void* kx, const void* vx, int64_t D, const int32_t* sel, int64_t K,
+                      int64_t T, int64_t Hq, int64_t p0, int64_t split, float* out, float* scratch);
+/* ns_nc_kv_store with the keys and values at rows pk.. of kc / vc and the indexer's keys at rows pi.. of ikc (a pass's rows
+ * into a scratch laid out as a tier, the indexer's keys into their cache) */
+int ns_nc_kv_store2(ns_gpu* g, const float* k, const float* v, const float* ik, void* kc, void* vc, void* ikc, int64_t T, int64_t D, int64_t DI, int64_t pk,
+                    int64_t pi);
+/* A prompt pass's picks in the host tier, for its stage: flags[p - D] = 1 for every sel [T][K] entry p >= D of a row with
+ * more than K causal keys (rows at positions p0..; flags zero before) */
+int ns_nc_kv_mark(ns_gpu* g, const int32_t* sel, int64_t K, int64_t T, int64_t p0, int64_t D, int32_t* flags);
+/* The marked positions numbered (one work-group): flags[i] = its stage slot (in position order) or -1, list[slot] = D + i
+ * (the first cap), count[0] = how many */
+int ns_nc_kv_scan(ns_gpu* g, int32_t* flags, int64_t n, int64_t D, int32_t* list, int64_t cap, int32_t* count);
+/* The n listed positions' key and value rows (half, 256) from the host tier kx / vx (at pos - D) into the stage ks / vs */
+int ns_nc_kv_gather(ns_gpu* g, const void* kx, const void* vx, int64_t D, const int32_t* list, int64_t n, void* ks, void* vs);
+/* sel renumbered into the stage: every entry p >= D of the marked rows -> D + slots[p - D] */
+int ns_nc_kv_remap(ns_gpu* g, int32_t* sel, int64_t K, int64_t T, int64_t p0, int64_t D, const int32_t* slots);
+
 #ifdef __cplusplus
 }
 #endif

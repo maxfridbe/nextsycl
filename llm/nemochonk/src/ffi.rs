@@ -47,6 +47,13 @@ pub struct Api {
     pub idx_score: unsafe extern "C" fn(G, *const f32, *const f32, P, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int,
     pub attn_scratch: unsafe extern "C" fn(i64, i64, i64, i64) -> i64,
     pub attn: unsafe extern "C" fn(G, *const f32, P, P, *const i32, i64, i64, i64, i64, i64, *mut f32, *mut f32) -> c_int,
+    // nc.h: a session's caches in two tiers (VRAM, pinned host memory) and a prompt pass's stage of the host tier
+    pub attn_tiered: unsafe extern "C" fn(G, *const f32, P, P, P, P, i64, *const i32, i64, i64, i64, i64, i64, *mut f32, *mut f32) -> c_int,
+    pub kv_store2: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, M, M, M, i64, i64, i64, i64, i64) -> c_int,
+    pub kv_mark: unsafe extern "C" fn(G, *const i32, i64, i64, i64, i64, *mut i32) -> c_int,
+    pub kv_scan: unsafe extern "C" fn(G, *mut i32, i64, i64, *mut i32, i64, *mut i32) -> c_int,
+    pub kv_gather: unsafe extern "C" fn(G, P, P, i64, *const i32, i64, M, M) -> c_int,
+    pub kv_remap: unsafe extern "C" fn(G, *mut i32, i64, i64, i64, i64, *const i32) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -102,6 +109,12 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             idx_score: sym!("ns_nc_idx_score"),
             attn_scratch: sym!("ns_nc_attn_scratch"),
             attn: sym!("ns_nc_attn"),
+            attn_tiered: sym!("ns_nc_attn_tiered"),
+            kv_store2: sym!("ns_nc_kv_store2"),
+            kv_mark: sym!("ns_nc_kv_mark"),
+            kv_scan: sym!("ns_nc_kv_scan"),
+            kv_gather: sym!("ns_nc_kv_gather"),
+            kv_remap: sym!("ns_nc_kv_remap"),
         })
     })
     .as_ref()

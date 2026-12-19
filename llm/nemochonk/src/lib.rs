@@ -21,6 +21,9 @@ pub const ARCH: &str = "nemochonk";
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_NC_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default the largest of 2048, 1024, 512 that fits)", at: At::Load },
     EngineOption { name: "drafts", env: "NS_NC_DRAFTS", value: "N", help: "tokens drafted a step with the MTP block, when the file has one (default 2, at most 7; 0: none)", at: At::Load },
+    EngineOption { name: "kv", env: "NS_NC_KV", value: "auto|dev|host", help: "where a session's attention keys and values live: VRAM, or past what fits there pinned host memory (auto: the second only for a session that does not fit)", at: At::Load },
+    EngineOption { name: "kv-stage-mib", env: "NS_NC_KV_STAGE_MIB", value: "MIB", help: "a GPU's stage for a long session's host-tier keys and values a prompt pass picked (default 256)", at: At::Load },
+    EngineOption { name: "kv-reserve-gib", env: "NS_NC_KV_RESERVE_GIB", value: "GIB", help: "VRAM a long (two-tier) session leaves free for the server's other sessions (default 0.5)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
