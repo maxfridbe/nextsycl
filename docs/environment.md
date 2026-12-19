@@ -1270,6 +1270,11 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_L3_REF_MODEL` | the IQ1_M's first shard on hardac1 | reference/ling3/l3-dump.sh: the model file the reference reads | reference/ling3/l3-dump.sh |
 | `NS_L3_REF_MEM` | 28g | reference/ling3/l3-dump.sh: the reference container's memory cap | reference/ling3/l3-dump.sh |
 | `NS_L3_REF_THREADS` | 16 | reference/ling3/l3-dump.sh: the reference's CPU threads | reference/ling3/l3-dump.sh |
+| `NS_NC_REF_LLAMA` | /var/mnt/4TBSSD/nemochonk-work/llama.cpp-nc | reference/nemochonk/nc-dump.sh: the llama.cpp checkout (PR 35025's head) the nemochonk reference is built in and run from | reference/nemochonk/nc-dump.sh |
+| `NS_NC_REF_MODEL` | the aimlapi Q4_K_M's first part on hardac1 | reference/nemochonk/nc-dump.sh: the model file the reference reads | reference/nemochonk/nc-dump.sh |
+| `NS_NC_REF_MEM` | 28g | reference/nemochonk/nc-dump.sh: the reference container's memory cap | reference/nemochonk/nc-dump.sh |
+| `NS_NC_REF_THREADS` | 16 | reference/nemochonk/nc-dump.sh: the reference's CPU threads | reference/nemochonk/nc-dump.sh |
+| `NS_NC_REF_ARGS` | none | reference/nemochonk/nc-dump.sh: more llama.cpp arguments | reference/nemochonk/nc-dump.sh |
 | `NS_Q4_REF_LLAMA` | ~/src/llama.cpp-ling | reference/qwen4/q4-dump.sh: the llama.cpp checkout the qwen4 reference is built in | reference/qwen4/q4-dump.sh |
 | `NS_Q4_REF_MODEL` | the UD-Q4_K_XL's first shard on hardac1 | reference/qwen4/q4-dump.sh: the model file the reference reads | reference/qwen4/q4-dump.sh |
 | `NS_Q4_REF_MEM` | 20g | reference/qwen4/q4-dump.sh: the reference container's memory cap | reference/qwen4/q4-dump.sh |
