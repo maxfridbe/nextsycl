@@ -32,7 +32,7 @@ use std::ffi::c_int;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use nextsycl_core::{Arena, DevBuf, Gpu};
+use nextsycl_core::{Arena, DevBuf, Gpu, HostBuf};
 use nextsycl_gguf::{GType, Gguf, Tensor};
 use nextsycl_llm::{Error, GpuInfo, Result, Sampler, Tap};
 
@@ -217,9 +217,11 @@ pub struct Mat {
     pub cols: usize,
 }
 
-/// A layer's experts in one buffer: each [rows, cols] in its blocks, `stride` bytes apart
+/// A layer's experts in one buffer: each [rows, cols] in its blocks, `stride` bytes apart - in VRAM, or in pinned host
+/// memory the GPU reads in place over PCIe (`pin` holds it; `buf` its device view)
 struct Experts {
     buf: DevBuf,
+    _pin: Option<HostBuf>,
     ty: GType,
     rows: usize,
     cols: usize,
@@ -463,6 +465,13 @@ fn chunk_setting() -> Option<usize> {
     std::env::var("NS_NC_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|v| *v >= DEC)
 }
 
+/// MemAvailable in bytes (a box without /proc/meminfo: none)
+fn mem_available() -> u64 {
+    std::fs::read_to_string("/proc/meminfo").ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+        .map_or(0, |kb| kb << 10)
+}
+
 /// The indexer's scores a prompt pass holds at once (rows x keys float32): 64 MiB
 const SCORE_BYTES: usize = 64 << 20;
 
@@ -555,8 +564,8 @@ impl<'g> NemoChonk<'g> {
             // SAFETY: arithmetic only.
             let ok = unsafe {
                 let product = if t.name.contains("_exps.") {
-                    // the routed experts' decode products are the silo's alone
-                    silo.is_some_and(|s| (s.mmvq_ids_supported)(code, cols) != 0)
+                    // the routed experts' decode products: the silo's (a launch a projection), else the shared one an entry a launch
+                    silo.is_some_and(|s| (s.mmvq_ids_supported)(code, cols) != 0) || (k.mmvq_supported)(code) != 0
                 } else {
                     silo.is_some_and(|s| (s.mmvq_supported)(code, cols) != 0) || (k.mmvq_supported)(code) != 0
                 };
@@ -597,7 +606,12 @@ impl<'g> NemoChonk<'g> {
         let split_env: Option<Vec<usize>> = std::env::var("NS_SPLIT").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect());
         // the layers over the GPUs for a prompt chunk of `chunk` rows: each GPU's room after its spare, work memory and
         // half buffer (the last's after the head too), the layers cut by speed as far as each GPU's room goes
-        let plan = |chunk: usize| -> std::result::Result<Vec<(usize, usize)>, String> {
+        // a MoE layer's routed experts (what a GPU without the room keeps in pinned host memory)
+        let exp_w: Vec<u64> = (0..g.layers).map(|l| ["ffn_up_exps", "ffn_down_exps"].iter()
+            .filter_map(|s| f.tensor(&format!("blk.{l}.{s}.weight"))).map(|t| t.bytes).sum()).collect();
+        // `host`: the MoE layers whose experts stay in pinned host memory
+        let plan = |chunk: usize, host: &[bool]| -> std::result::Result<Vec<(usize, usize)>, String> {
+            let cost: Vec<u64> = (0..g.layers).map(|l| cost[l] - if host[l] { exp_w[l] } else { 0 }).collect();
             let over = |i: usize| margin + (256 << 20) + arena_bytes(&g, chunk, drafts > 0) as u64 + w16_bytes(&g) as u64 + if i + 1 == n { head_w + mtp_cost } else { 0 };
             let room: Vec<i64> = (0..n).map(|i| free[i] as i64 - over(i) as i64).collect();
             let mut bounds = Vec::with_capacity(n);
@@ -656,14 +670,46 @@ impl<'g> NemoChonk<'g> {
         };
         // the prompt chunk: NS_NC_CHUNK, else the largest of 2,048 / 1,024 / 512 rows that fits
         let tries: Vec<usize> = chunk_setting().map_or_else(|| vec![2048, 1024, 512], |c| vec![c]);
-        let mut found = Err(String::new());
-        for &c in &tries {
-            match plan(c) {
-                Ok(b) => {
-                    found = Ok((c, b));
+        let first_fit = |host: &[bool]| -> std::result::Result<(usize, Vec<(usize, usize)>), String> {
+            let mut last = String::new();
+            for &c in &tries {
+                match plan(c, host) {
+                    Ok(b) => return Ok((c, b)),
+                    Err(x) => last = x,
+                }
+            }
+            Err(last)
+        };
+        // one GPU without the room: MoE layers' experts into pinned host memory (read in place over PCIe), from the last
+        // layer back, as few as fit the smallest chunk (NS_NC_HOST: how many) - the host's room checked first: what is
+        // pinned plus 8 GiB must stay under MemAvailable
+        let moe_layers: Vec<usize> = (0..g.layers).filter(|l| g.ffns[*l] == Ffn::Moe).collect();
+        let mut host = vec![false; g.layers];
+        let forced: Option<usize> = std::env::var("NS_NC_HOST").ok().and_then(|v| v.parse().ok());
+        let mut found = if forced.is_some() { Err(String::new()) } else { first_fit(&host) };
+        if (found.is_err() || forced.is_some()) && n == 1 && silo.is_some() {
+            let smallest = *tries.last().unwrap_or(&512);
+            let mut kk = forced.unwrap_or(0);
+            loop {
+                host.iter_mut().for_each(|h| *h = false);
+                for l in moe_layers.iter().rev().take(kk) {
+                    host[*l] = true;
+                }
+                if forced.is_some() || plan(smallest, &host).is_ok() || kk >= moe_layers.len() {
                     break;
                 }
-                Err(x) => found = Err(x),
+                kk += 1;
+            }
+            let pinned: u64 = (0..g.layers).filter(|l| host[*l]).map(|l| exp_w[l]).sum();
+            let avail = mem_available();
+            if pinned + (8u64 << 30) > avail {
+                return Err(e(format!("{} layers' experts ({:.1} GiB) would go to pinned host memory; MemAvailable is {:.1} GiB and 8 GiB must stay free",
+                                     host.iter().filter(|h| **h).count(), gib(pinned), gib(avail))));
+            }
+            found = first_fit(&host);
+            if found.is_ok() {
+                log(format!("nemochonk: {} MoE layers' experts in pinned host memory ({:.1} GiB, MemAvailable {:.1} GiB), read in place over PCIe",
+                            host.iter().filter(|h| **h).count(), gib(pinned), gib(avail)));
             }
         }
         let (chunk, bounds) = found.map_err(|x| e(format!("{} over {} GPUs: {x}", f.architecture(), n)))?;
@@ -715,7 +761,7 @@ impl<'g> NemoChonk<'g> {
                 Ffn::None => None,
                 Ffn::Dense => Some((rd("hc_ffn_read", "ffn_norm")?, wr("hc_ffn_mix", "hc_ffn_write")?, FfnW::Dense { up: read(&w("ffn_up"))?, down: read(&w("ffn_down"))? })),
                 Ffn::Moe => {
-                    let m = load_moe(f, gpu, k, &g, l, Some(rd("hc_moe_read", "ffn_pre_exp_norm")?), &loaded)?;
+                    let m = load_moe(f, gpu, k, &g, l, Some(rd("hc_moe_read", "ffn_pre_exp_norm")?), host[l], &loaded)?;
                     Some((rd("hc_ffn_read", "ffn_norm")?, wr("hc_ffn_mix", "hc_ffn_write")?, FfnW::Moe(Box::new(m))))
                 }
             };
@@ -758,7 +804,7 @@ impl<'g> NemoChonk<'g> {
                 attn: load_attn(f, &lastg, k, &g, l, &loaded)?,
                 ffn_norm: read(&w("ffn_norm"))?.buf,
                 pre_exp_norm: if f.tensor(&w("ffn_pre_exp_norm")).is_some() { Some(read(&w("ffn_pre_exp_norm"))?.buf) } else { None },
-                moe: load_moe(f, &lastg, k, &g, l, None, &loaded)?,
+                moe: load_moe(f, &lastg, k, &g, l, None, false, &loaded)?,
                 head_norm: read(&w("nextn.shared_head_norm"))?.buf,
             })
         } else {
@@ -1160,32 +1206,51 @@ impl<'g> NemoChonk<'g> {
         Ok(out)
     }
 
-    /// A MoE layer's routed experts over decode rows (the silo's expert products: every chosen expert's up in one launch,
-    /// relu^2, every down in one, the weighted sum a row). The latent sum [t, latent]
+    /// y [entries][x.rows] = each entry's expert (ids[j]) against its activation column (cols[j] of x quantized, `ncols`
+    /// columns): the silo's expert products in one launch; for a type it lacks the ids read back and the shared product
+    /// an entry a launch
+    #[allow(clippy::too_many_arguments)]
+    fn expert_products(&self, x: &Experts, ids: &DevBuf, cols: &DevBuf, col_of: impl Fn(usize) -> usize, n_e: usize, q: &Q8, ncols: usize, y: &DevBuf,
+                       name: &str) -> Result<()> {
+        let code = x.ty.code() as c_int;
+        // SAFETY: arithmetic only.
+        if let (Some(s), Some(sp)) = (self.silo.filter(|s| unsafe { (s.mmvq_ids_supported)(code, x.cols as i64) } != 0), q.split.as_ref()) {
+            // SAFETY: the buffers as named in ncs.h.
+            return self.op(name, || unsafe {
+                (s.mmvq_ids)(self.raw(), code, x.buf.ptr(), x.stride as i64, ids.ptr().cast(), cols.ptr().cast(), n_e as i64, sp.ptr(), ncols as i64, y.fp(),
+                             x.cols as i64, x.rows as i64)
+            });
+        }
+        let mut idb = vec![0u8; n_e * 4];
+        ids.read(0, &mut idb)?;
+        // SAFETY: arithmetic only.
+        let qb = unsafe { (self.k.q8_1_bytes)(x.cols as i64, 1) };
+        for (j, c) in idb.chunks_exact(4).enumerate() {
+            let id = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
+            // SAFETY: expert id's matrix in its blocks, column col_of(j)'s Q8_1 blocks, row j of y.
+            self.op(name, || unsafe {
+                (self.k.mmvq)(self.raw(), code, x.buf.ptr().cast::<u8>().add(id * x.stride).cast(), q.std.ptr().cast::<u8>().add(col_of(j) * qb).cast(),
+                              y.fp().add(j * x.rows), x.cols as i64, x.rows as i64, 1)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A MoE layer's routed experts over decode rows: every chosen expert's up in one launch, relu^2, every down in one,
+    /// the weighted sum a row. The latent sum [t, latent]
     fn moe_decode(&self, m: &Moe, ids: &DevBuf, ws: &DevBuf, lat: &DevBuf, t: usize) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
-        let s = self.silo.ok_or_else(|| e("the routed experts' decode products are the silo's"))?;
         let n_e = t * g.used;
         let latq = self.quantize(lat.fp(), g.latent, t)?;
-        let lsp = latq.split.as_ref().ok_or_else(|| e("no split activations"))?;
         let u = self.arena().f32(n_e * g.n_ff_exp)?;
         let (seq, cols) = (&self.dev().seq, &self.dev().cols);
         let un = if self.prof.is_some() { format!("experts up {}", m.up.ty.name()) } else { String::new() };
-        // SAFETY: the buffers as named in ncs.h: entry j = expert ids[j] against row j / used.
-        self.op(&un, || unsafe {
-            (s.mmvq_ids)(self.raw(), m.up.ty.code() as c_int, m.up.buf.ptr(), m.up.stride as i64, ids.ptr().cast(), cols.ptr().cast(), n_e as i64, lsp.ptr(),
-                         t as i64, u.fp(), g.latent as i64, g.n_ff_exp as i64)
-        })?;
+        self.expert_products(&m.up, ids, cols, |j| j / g.used, n_e, &latq, t, &u, &un)?;
         self.relu2(&u, n_e * g.n_ff_exp)?;
         let uq = self.quantize(u.fp(), g.n_ff_exp, n_e)?;
-        let usp = uq.split.as_ref().ok_or_else(|| e("no split activations"))?;
         let dn = self.arena().f32(n_e * g.latent)?;
         let dname = if self.prof.is_some() { format!("experts down {}", m.down.ty.name()) } else { String::new() };
-        // SAFETY: entry j = expert ids[j] against column j of the relu^2 rows.
-        self.op(&dname, || unsafe {
-            (s.mmvq_ids)(self.raw(), m.down.ty.code() as c_int, m.down.buf.ptr(), m.down.stride as i64, ids.ptr().cast(), seq.ptr().cast(), n_e as i64,
-                         usp.ptr(), n_e as i64, dn.fp(), g.n_ff_exp as i64, g.latent as i64)
-        })?;
+        self.expert_products(&m.down, ids, seq, |j| j, n_e, &uq, n_e, &dn, &dname)?;
         let mo = self.arena().f32(t * g.latent)?;
         mo.fill(0)?;
         // SAFETY: mo [t, latent], dn [entries, latent], row r's entries r * used.., their weights.
@@ -1949,7 +2014,8 @@ fn load_attn(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, g: &Geometry, l: usize, loa
 
 /// A latent-MoE layer (blk.l) onto the GPU: the router, its bias, the latent projections and norm, the experts, the
 /// shared expert; `route_read` the trunk's read of the streams its routing takes
-fn load_moe(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, g: &Geometry, l: usize, route_read: Option<Read>, loaded: &std::cell::Cell<u64>) -> Result<Moe> {
+#[allow(clippy::too_many_arguments)]
+fn load_moe(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, g: &Geometry, l: usize, route_read: Option<Read>, host: bool, loaded: &std::cell::Cell<u64>) -> Result<Moe> {
     let w = |s: &str| format!("blk.{l}.{s}.weight");
     let read = |name: &str| -> Result<Mat> { vec_mat(f, gpu, k, name, loaded) };
     let m = Moe {
@@ -1959,8 +2025,8 @@ fn load_moe(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, g: &Geometry, l: usize, rout
         to_latent: read(&w("ffn_latent_down"))?,
         from_latent: read(&w("ffn_latent_up"))?,
         routed_norm: read(&w("ffn_routed_norm"))?.buf,
-        up: experts(f, gpu, &w("ffn_up_exps"), loaded)?,
-        down: experts(f, gpu, &w("ffn_down_exps"), loaded)?,
+        up: experts(f, gpu, &w("ffn_up_exps"), host, loaded)?,
+        down: experts(f, gpu, &w("ffn_down_exps"), host, loaded)?,
         sh_up: read(&w("ffn_up_shexp"))?,
         sh_down: read(&w("ffn_down_shexp"))?,
     };
@@ -2005,7 +2071,7 @@ fn vec_mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, loaded: &std::cel
 }
 
 /// A layer's stacked experts [experts, rows, cols] onto the GPU in their blocks
-fn experts(f: &Gguf, gpu: &Arc<Gpu>, name: &str, loaded: &std::cell::Cell<u64>) -> Result<Experts> {
+fn experts(f: &Gguf, gpu: &Arc<Gpu>, name: &str, host: bool, loaded: &std::cell::Cell<u64>) -> Result<Experts> {
     let t = f.tensor(name).ok_or_else(|| e(format!("no {name}")))?;
     let d = dims(t);
     if d.len() != 3 {
@@ -2017,8 +2083,14 @@ fn experts(f: &Gguf, gpu: &Arc<Gpu>, name: &str, loaded: &std::cell::Cell<u64>) 
         return Err(e(format!("{name}: {} bytes, not {n} experts of {stride}", t.bytes)));
     }
     loaded.set(loaded.get() + t.bytes);
+    if host {
+        let mut pin = HostBuf::new(gpu, t.bytes as usize)?;
+        f.read_into(t, 0, pin.as_mut_slice()).map_err(|x| e(x.0))?;
+        let buf = pin.device_view(0, t.bytes as usize)?;
+        return Ok(Experts { buf, _pin: Some(pin), ty: t.ty, rows, cols, stride });
+    }
     let raw = f.read(t).map_err(|x| e(x.0))?;
     let buf = DevBuf::new(gpu, raw.len())?;
     buf.write(0, &raw)?;
-    Ok(Experts { buf, ty: t.ty, rows, cols, stride })
+    Ok(Experts { buf, _pin: None, ty: t.ty, rows, cols, stride })
 }

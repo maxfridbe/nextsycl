@@ -2,7 +2,7 @@
 // (nhs.cpp, copied: a work-group a tile of up to 64 rows of one expert, the output 64 rows at a time; a step of 32
 // inputs: each of its 64 lanes decodes one output row's 32 weights into a half tile in local memory, then its 4
 // sub-groups of 16 multiply their rows against it, half DPAS 8 x 16 x 16 with float sums), with decoders for the types
-// NemoChonk's files hold (Q4_K, Q5_K, Q6_K, Q3_K, Q8_0, MXFP4) and the up projection's output through llama.cpp's
+// NemoChonk's files hold (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS, MXFP4) and the up projection's output through llama.cpp's
 // relu clamp: relu(16 tanh(v / 16))^2, as half. No expansion of the matrix to memory, one launch a projection.
 #include "ns.h"
 #include "ns_internal.hpp"
@@ -23,8 +23,15 @@ namespace jm = sycl::ext::oneapi::experimental::matrix;
 inline uint32_t word_of(const sycl::int4& v, int i) { return uint32_t(i == 0 ? v.x() : i == 1 ? v.y() : i == 2 ? v.z() : v.w()); }
 inline float h2f(const uint8_t* p) { return (float) sycl::bit_cast<sycl::half>(uint16_t(p[0] | (p[1] << 8))); }
 
-// a sub-block's 32 weights: int8 values lo (0-15) and hi (16-31), each value * s0 (the first 16) or s1 (the rest) + off
-struct DW { sycl::int4 lo, hi; float s0, s1, off; };
+// a sub-block's 32 weights: int8 values lo (0-15) and hi (16-31), each value * s0 + off (the first 16) or * s1 + off1
+// (the rest)
+struct DW {
+    sycl::int4 lo, hi;
+    float s0, s1, off, off1;
+    DW(sycl::int4 l, sycl::int4 h, float a, float b, float o) : lo(l), hi(h), s0(a), s1(b), off(o), off1(o) {}
+    DW(sycl::int4 l, sycl::int4 h, float a, float b, float o, float o1) : lo(l), hi(h), s0(a), s1(b), off(o), off1(o1) {}
+    DW() : lo(0), hi(0), s0(0.f), s1(0.f), off(0.f), off1(0.f) {}
+};
 
 inline sycl::int4 pack16(const int* v) {
     uint32_t w[4];
@@ -131,6 +138,46 @@ struct DecQ3K {
         return DW{pack16(v), pack16(v + 16), d * (float) scale(8 * h + 2 * jj), d * (float) scale(8 * h + 2 * jj + 1), 0.f};
     }
 };
+// Q2_K (84-byte blocks: scales[16], qs[64], d, dmin): sub-block j = half h (j / 4), shift jj (j % 4); value l: bits 2 jj
+// of qs[32 h + l]; scale byte 8 h + 2 jj (+1 for l >= 16): its low nibble times d, its high one times dmin taken off
+struct DecQ2K {
+    static constexpr int BYTES = 84, PER = 8;
+    static DW dec(const uint8_t* rp, int sb) {
+        const uint8_t* p = rp + std::size_t(sb / 8) * BYTES;
+        const int j = sb % 8, h = j / 4, jj = j % 4;
+        const float d = h2f(p + 80), dmin = h2f(p + 82);
+        const int s0 = p[8 * h + 2 * jj], s1 = p[8 * h + 2 * jj + 1];
+        int v[32];
+#pragma unroll
+        for (int l = 0; l < 32; ++l) v[l] = (p[16 + 32 * h + l] >> (2 * jj)) & 3;
+        return DW{pack16(v), pack16(v + 16), d * (float) (s0 & 0xf), d * (float) (s1 & 0xf), -dmin * (float) (s0 >> 4), -dmin * (float) (s1 >> 4)};
+    }
+};
+// IQ2_XXS (66-byte blocks: d, then 8 x (four grid indices, then seven-bit signs x 4 and a 4-bit scale)): sub-block ib's
+// 32 values from iq2xxs_grid with their signs (ksigns: the 7 bits and their parity), scale d (0.5 + s) / 4
+struct DecIQ2XXS {
+    static constexpr int BYTES = 66, PER = 8;
+    static DW dec(const uint8_t* rp, int sb) {
+        const uint8_t* p = rp + std::size_t(sb / 8) * BYTES;
+        const int ib = sb % 8;
+        const uint16_t* q2 = reinterpret_cast<const uint16_t*>(p + 2) + 4 * ib;
+        const uint32_t a0 = uint32_t(q2[0]) | (uint32_t(q2[1]) << 16), a1 = uint32_t(q2[2]) | (uint32_t(q2[3]) << 16);
+        const float db = h2f(p) * (0.5f + (float) (a1 >> 28)) * 0.25f;
+        int v[32];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t gr = iq2xxs_grid[(a0 >> (8 * l)) & 255];
+            uint32_t sg = (a1 >> (7 * l)) & 127;
+            sg |= (uint32_t(sycl::popcount(sg)) & 1u) << 7;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int g = int((gr >> (8 * e)) & 0xff);
+                v[8 * l + e] = (sg >> e) & 1 ? -g : g;
+            }
+        }
+        return DW{pack16(v), pack16(v + 16), db, db, 0.f};
+    }
+};
 // Q8_0 (34-byte blocks of 32, 2-byte aligned): block sb
 struct DecQ80 {
     static constexpr int BYTES = 34, PER = 1;
@@ -198,13 +245,14 @@ void moe_gemm(sycl::queue& q, const uint8_t* base, int64_t stride, int64_t rb, c
                         const bool live = n < N && s0 + j < nsb;
                         // a dword's 4 int8 -> 2 half pairs exactly (biased bytes in the mantissa of 1024, less 1152), then
                         // one packed half multiply-add a pair
-                        const sycl::half2 hs0(w[j].s0), hs1(w[j].s1), off(w[j].off), bias(1152.0f);
+                        const sycl::half2 hs0(w[j].s0), hs1(w[j].s1), off0(w[j].off), off1(w[j].off1), bias(1152.0f);
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             const uint32_t xw = word_of(i < 4 ? w[j].lo : w[j].hi, i % 4) ^ 0x80808080u;
                             const uint32_t pl = (xw & 0xffu) | ((xw & 0xff00u) << 8) | 0x64006400u;
                             const uint32_t ph = ((xw >> 16) & 0xffu) | ((xw >> 8) & 0xff0000u) | 0x64006400u;
                             const sycl::half2& s = i < 4 ? hs0 : hs1;
+                            const sycl::half2& off = i < 4 ? off0 : off1;
                             const sycl::half2 vl = (sycl::bit_cast<sycl::half2>(pl) - bias) * s + off;
                             const sycl::half2 vh = (sycl::bit_cast<sycl::half2>(ph) - bias) * s + off;
                             tl[(j * 16 + 2 * i) * NT + lid] = live ? sycl::bit_cast<uint32_t>(vl) : 0u;
@@ -271,7 +319,7 @@ int ns_ncs_moe_tile_rows(void) { return 64; }
 
 int ns_ncs_moe_gemm_supported(int type, int64_t n_in) {
     switch (type) {
-        case 11: case 12: case 13: case 14: return n_in % 256 == 0;
+        case 10: case 11: case 12: case 13: case 14: case 16: return n_in % 256 == 0;
         case 8: case 39: return n_in % 32 == 0;
         default: return 0;
     }
@@ -291,6 +339,8 @@ int ns_ncs_moe_gemm(ns_gpu* g, int type, const void* base, int64_t stride, const
         case 13: launch<DecQ5K>(g->q, b, stride, tiles, T, xh, K, N, y, yh, limit); break;
         case 14: launch<DecQ6K>(g->q, b, stride, tiles, T, xh, K, N, y, yh, limit); break;
         case 11: launch<DecQ3K>(g->q, b, stride, tiles, T, xh, K, N, y, yh, limit); break;
+        case 10: launch<DecQ2K>(g->q, b, stride, tiles, T, xh, K, N, y, yh, limit); break;
+        case 16: launch<DecIQ2XXS>(g->q, b, stride, tiles, T, xh, K, N, y, yh, limit); break;
         case 8: launch<DecQ80>(g->q, b, stride, tiles, T, xh, K, N, y, yh, limit); break;
         case 39: launch<DecMXFP4>(g->q, b, stride, tiles, T, xh, K, N, y, yh, limit); break;
     }

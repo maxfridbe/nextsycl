@@ -219,6 +219,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NC_CHUNK` | auto | A prompt pass's rows in the nemochonk engine (default the largest of 2048, 1024, 512 that fits) (--opt-chunk) | llm nemochonk |
 | `NS_NC_DRAFTS` | 3 | Tokens the nemochonk engine drafts a step with the file's MTP block (the MXFP4_MOE file's blk.40; at most 7; 0: none; needs its silo) (--opt-drafts) | llm nemochonk |
 | `NS_NC_FORCE` | unset | Parity: DIR of a llama.cpp dump of the same pass; each nemochonk layer is fed the reference's own input (DIR/l_out-<l-1>.f32), so `llm check` shows each layer's own error | llm nemochonk |
+| `NS_NC_HOST` | auto | MoE layers (from the last back) whose routed experts the nemochonk engine keeps in pinned host memory on one GPU, read in place over PCIe (default: as few as fit; refused when the pinned bytes + 8 GiB pass MemAvailable) | llm nemochonk |
 | `NS_NC_MOE_XMX` | 1 | 0: the nemochonk prompt pass's routed experts expanded to half one at a time, then the GEMM (else the silo's XMX kernel, one launch a projection) | llm nemochonk |
 | `NS_NC_PIPELINE` | 1 | 0: a nemochonk prompt of several chunks over several GPUs chunk after chunk instead of as a pipeline (a thread a GPU) | llm nemochonk |
 | `NS_NC_PROFILE` | 0 | 1: the nemochonk engine waits for and times each kernel by name (the table after a run; the waits slow the run) | llm nemochonk |
