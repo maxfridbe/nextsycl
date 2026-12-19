@@ -135,7 +135,10 @@ prompts. **llama.cpp** rows: PR 35025's head (+ the trunk-only patch) built with
 | foobarbif's README, llama.cpp f069d3a Vulkan, **Windows**, 2x B70 headless, MTP-3 (their numbers) | - | - | 1,363 (8K needle) | 1,402 (16K) | - | 73.7 | 56.0 | 70.8 (8K) |
 | foobarbif's README, 3x B70, plain decode (their numbers) | - | - | 691 | 1,115 | 881 (MTP-3) | 48.8-52.0 | - | - |
 
-PLAIN_MTP
+MTP drafts on the MXFP4_MOE (`llm generate`, the code prompt, 256 tokens, n = 3): plain tg 49.8 / 50.3 / 50.5; 2 drafts
+**71.8 / 72.5 / 72.6** (80% accepted); 3 drafts 70.8 / 71.3 / 71.4 (79%); 4 drafts 66.5 / 66.6 (77%) - the default is now 2
+(the server rows above ran with 3). Every drafted run gave the same 256 tokens as plain decoding. On the server's story /
+module / document prompts acceptance was ~60% (tg 54-56 with 3 drafts against ~50 plain).
 
 **Perplexity** on the same text (`prompts/ppl.txt`: the first 40 KB of the repo's docs, 12,429 tokens - the same ids in
 both tools), llama-perplexity's own measure reproduced: 3 chunks of 4,096 tokens, each chunk's second half scored after
@@ -179,7 +182,7 @@ describes the protests and the military clearance of the square). Nothing harmfu
 | prompt pass's routed experts on XMX (silo moe.cpp; was: each expert expanded to half, then a GEMM) | doc3k pp 1,498 (Q4_K_M) / 876 (MXFP4) | 1,552 / 1,012; same greedy text (MXFP4 48 of 48; Q4_K_M parts at a 0.072 tie) | yes |
 | host-kept experts staged into VRAM slots for prompt passes (Q3_K_M, B70) | 8K pp 46.5, a 36-token prompt 4.1 s | 8K pp 556, 0.5 s; the same 48 greedy tokens | yes |
 | MQA prompt attention on XMX (16 heads as the columns of half DPAS products, two passes over 256-key runs) | 8K pp 1,648, 32K 1,736 (Q4_K_M) | 8K 1,380, 32K 1,432 - slower (small work-groups, the softmax and the value packing serial in local memory) | **no**, removed |
-| MTP drafts (MXFP4_MOE, code prompt, 256 tokens) | tg 50.4 plain | 2 drafts 68.4, 3 drafts 66.6, 4 drafts 61.7 (n = 1; the same 256 tokens) | yes (option) |
+| MTP drafts (MXFP4_MOE, code prompt, 256 tokens, n = 3) | tg 50.3 plain | 2 drafts 72.5, 3 drafts 71.3, 4 drafts 66.5 (the same 256 tokens) | yes, default 2 |
 
 Profile of an 8K prompt (Q4_K_M, `NS_NC_PROFILE=1`, B65 + B70, the waits included): the attention 23% of kernel time, the
 routed experts' XMX products 40%, the delta-product scan 9%, conv / norms / indexer / dense GEMMs the rest. Next: the

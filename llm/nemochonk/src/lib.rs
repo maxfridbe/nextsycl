@@ -20,7 +20,7 @@ pub const ARCH: &str = "nemochonk";
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_NC_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default the largest of 2048, 1024, 512 that fits)", at: At::Load },
-    EngineOption { name: "drafts", env: "NS_NC_DRAFTS", value: "N", help: "tokens drafted a step with the MTP block, when the file has one (default 3, at most 7; 0: none)", at: At::Load },
+    EngineOption { name: "drafts", env: "NS_NC_DRAFTS", value: "N", help: "tokens drafted a step with the MTP block, when the file has one (default 2, at most 7; 0: none)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {

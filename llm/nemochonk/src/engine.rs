@@ -350,9 +350,10 @@ struct Snaps {
     of: Option<(u64, usize, usize)>,
 }
 
-/// NS_NC_DRAFTS: tokens drafted a step with the MTP block (default 3; at most 7 - a verify pass is at most 8 rows)
+/// NS_NC_DRAFTS: tokens drafted a step with the MTP block (default 2: code prompt, n = 3, tg 72.5 against 71.3 at 3, 66.5 at
+/// 4, 50.3 without; at most 7 - a verify pass is at most 8 rows)
 fn draft_count() -> usize {
-    std::env::var("NS_NC_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).min(DEC - 1)
+    std::env::var("NS_NC_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).min(DEC - 1)
 }
 
 enum LState {
