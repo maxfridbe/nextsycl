@@ -448,6 +448,9 @@ struct Dev {
     cols: DevBuf,
     /// a prompt pass's matrix expanded to half (the largest dense one; an expert's fit too)
     w16: DevBuf,
+    /// VRAM slots a prompt pass brings host-kept experts into, a group at a time (up slots, then down slots); none when
+    /// this GPU's experts are all in VRAM
+    slots: Option<DevBuf>,
     lb: usize,
     le: usize,
 }
@@ -471,6 +474,10 @@ fn mem_available() -> u64 {
         .and_then(|s| s.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
         .map_or(0, |kb| kb << 10)
 }
+
+/// Experts a group of the prompt pass's VRAM slots holds (host-kept experts: each group's in-use experts copied in, then
+/// multiplied)
+const SLOT_EXPERTS: usize = 64;
 
 /// The indexer's scores a prompt pass holds at once (rows x keys float32): 64 MiB
 const SCORE_BYTES: usize = 64 << 20;
@@ -609,10 +616,14 @@ impl<'g> NemoChonk<'g> {
         // a MoE layer's routed experts (what a GPU without the room keeps in pinned host memory)
         let exp_w: Vec<u64> = (0..g.layers).map(|l| ["ffn_up_exps", "ffn_down_exps"].iter()
             .filter_map(|s| f.tensor(&format!("blk.{l}.{s}.weight"))).map(|t| t.bytes).sum()).collect();
+        // an expert's up and down (the widest layer's): a staging slot's bytes
+        let slot_w: u64 = exp_w.iter().max().copied().unwrap_or(0) / g.experts.max(1) as u64;
         // `host`: the MoE layers whose experts stay in pinned host memory
         let plan = |chunk: usize, host: &[bool]| -> std::result::Result<Vec<(usize, usize)>, String> {
             let cost: Vec<u64> = (0..g.layers).map(|l| cost[l] - if host[l] { exp_w[l] } else { 0 }).collect();
-            let over = |i: usize| margin + (256 << 20) + arena_bytes(&g, chunk, drafts > 0) as u64 + w16_bytes(&g) as u64 + if i + 1 == n { head_w + mtp_cost } else { 0 };
+            let slots = if host.iter().any(|h| *h) { SLOT_EXPERTS as u64 * slot_w } else { 0 };
+            let over = |i: usize| margin + (256 << 20) + arena_bytes(&g, chunk, drafts > 0) as u64 + w16_bytes(&g) as u64 + slots
+                + if i + 1 == n { head_w + mtp_cost } else { 0 };
             let room: Vec<i64> = (0..n).map(|i| free[i] as i64 - over(i) as i64).collect();
             let mut bounds = Vec::with_capacity(n);
             if let Some(sp) = &split_env {
@@ -828,7 +839,9 @@ impl<'g> NemoChonk<'g> {
             seq.write(0, &bytes((0..(chunk * g.used) as i32).collect()))?;
             let cols = DevBuf::new(gpu, DEC * g.used * 4)?;
             cols.write(0, &bytes((0..(DEC * g.used) as i32).map(|j| j / g.used as i32).collect()))?;
-            devs.push(Dev { gpu: gpu.clone(), arena: Arena::new(gpu, arena_bytes(&g, chunk, drafts > 0))?, w16: DevBuf::new(gpu, w16_bytes(&g))?, tp, seq, cols, lb, le });
+            let slots = if (lb..le).any(|l| host[l]) { Some(DevBuf::new(gpu, SLOT_EXPERTS * slot_w as usize)?) } else { None };
+            devs.push(Dev { gpu: gpu.clone(), arena: Arena::new(gpu, arena_bytes(&g, chunk, drafts > 0))?, w16: DevBuf::new(gpu, w16_bytes(&g))?, tp, seq, cols, slots,
+                            lb, le });
         }
         let load_s = t0.elapsed().as_secs_f64();
         let wh = devs.iter().map(|d| {
@@ -1310,7 +1323,40 @@ impl<'g> NemoChonk<'g> {
         }
         let u16 = self.arena().bytes((n_e + mt) * g.n_ff_exp * 2)?;
         let dn = self.arena().f32(n_e * g.latent)?;
-        if let Some(s) = xmx {
+        let staged = self.dev().slots.as_ref().filter(|_| m.up._pin.is_some());
+        if let (Some(s), Some(sl)) = (xmx, staged) {
+            // experts in pinned host memory: the ones in use brought into VRAM slots a group at a time (one DMA copy an
+            // expert's matrix - the products reading host memory in place, a block a lane, ran at a few GB/s), then the
+            // group's tiles against the slots
+            let (us, ds) = (m.up.stride, m.down.stride);
+            let gsz = sl.len / (us + ds);
+            let used: Vec<usize> = (0..g.experts).filter(|x| count[x + 1] > count[*x]).collect();
+            for grp in used.chunks(gsz.max(1)) {
+                let mut tiles = Vec::new();
+                for (j, &x) in grp.iter().enumerate() {
+                    sl.copy_within(j * us, &m.up.buf, x * us, us)?;
+                    sl.copy_within(gsz * us + j * ds, &m.down.buf, x * ds, ds)?;
+                    let mut a = count[x];
+                    while a < count[x + 1] {
+                        let r = (count[x + 1] - a).min(mt);
+                        tiles.extend_from_slice(&[j as i32, a as i32, r as i32]);
+                        a += r;
+                    }
+                }
+                let nt = tiles.len() / 3;
+                let tb = self.arena().bytes(tiles.len() * 4)?;
+                tb.write(0, &bytes(&tiles))?;
+                // SAFETY: the buffers as named in ncs.h, the experts at their slots (up slots, then down slots).
+                unsafe {
+                    let dbase = sl.ptr().cast::<u8>().add(gsz * us).cast_const().cast();
+                    self.op("experts up xmx (staged)", || (s.moe_gemm)(self.raw(), m.up.ty.code() as c_int, sl.ptr(), us as i64, tb.ptr().cast(), nt as i64,
+                                                                       xg.ptr(), g.latent as i64, g.n_ff_exp as i64, std::ptr::null_mut(), u16.ptr(), RELU_CLAMP))?;
+                    self.op("experts down xmx (staged)", || (s.moe_gemm)(self.raw(), m.down.ty.code() as c_int, dbase, ds as i64, tb.ptr().cast(), nt as i64,
+                                                                         u16.ptr(), g.n_ff_exp as i64, g.latent as i64, dn.fp(), std::ptr::null_mut(),
+                                                                         RELU_CLAMP))?;
+                }
+            }
+        } else if let Some(s) = xmx {
             // tiles of at most mt rows of one expert: (expert, first row, rows)
             let mut tiles = Vec::new();
             for x in 0..g.experts {
