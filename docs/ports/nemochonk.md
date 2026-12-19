@@ -113,6 +113,91 @@ smallest gap the run passed was larger. The free-running drift (cosine 0.99-0.99
 noise, not a bug: fed the reference's own inputs every layer matches to 0.9999+. The CPU reference quantizes the
 activations to Q8_K / Q8_0 for its products, this engine to Q8_1 (decode) or half (prompt passes).
 
+## Comparison (2026-12-19, hardac1: B70 = GPU 0, B65 = GPU 1; all speeds labelled pp (prompt) / tg (generation), tok/s)
+
+**nextsycl** rows: the test server (`llm serve`, the build copy, effort low), `speed.py` (work dir
+`/var/mnt/4TBSSD/nemochonk-work`): each prompt a run label first (nothing reused), the server's own timings; **n = 3** a
+cell, the median (min - max in the run logs). pp at the size asked for (actual prompt tokens: 625, 3,274, 7,818, 29,936,
+63,079); tg over 256 tokens after the `short` (a story), `code` (an LRU-cache module) and `doc` (2,900-token document)
+prompts. **llama.cpp** rows: PR 35025's head (+ the trunk-only patch) built with Vulkan (Mesa ANV) in build-vk,
+`llama-bench -sm layer -ngl 99 -fa on -ub 2048 -r 3` (n = 3; random tokens), tg128 at depth 0 / 3,072.
+
+| engine, file, cards | pp 512 | pp 3K | pp 8K | pp 32K | pp 64K | tg short | tg code | tg doc / @3K |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **nextsycl**, aimlapi Q4_K_M, B65 + B70 | 850 | 1,553 | 1,658 | 1,743 | 1,644 | 57.6 | 60.2 | 54.2 |
+| **nextsycl**, foobarbif MXFP4_MOE + MTP (3 drafts), B65 + B70 | 480 | 1,029 | 1,186 | 1,262 | 1,216 | 54.0 | 56.2 | 54.7 |
+| **nextsycl**, aimlapi IQ2_XXS, B70 alone | 897 | 1,352 | 1,368 | 1,299 | (120K: 1,108) | 60.7 | 60.5 | 57.3 |
+| **nextsycl**, aimlapi Q3_K_M, B70 + 16.4 GiB pinned host | 362 | 705 | 785 | (30K: 785) | - | 36.1 | 36.1 | 34.9 |
+| llama.cpp Vulkan, Q4_K_M, B70 + B65 | 497 | 658 | 633 | 543 | - | 13.9 | - | 14.0 |
+| llama.cpp Vulkan, MXFP4_MOE (no MTP), B70 + B65 | 545 | 683 | 668 | 540 | - | 8.4 | - | 8.7 |
+| llama.cpp Vulkan, IQ2_XXS, B70 alone | 729 | 901 | 893 | 745 | - | 24.5 | - | 23.8 |
+| llama.cpp Vulkan, Q3_K_M, B70 + 12 layers' experts on the CPU (`-ncmoe 12`; the whole file does not fit) | the bench lost the device (`vk::DeviceLostError`) | | | | | 3.9 | - | - |
+| foobarbif's README, llama.cpp f069d3a Vulkan, **Windows**, 2x B70 headless, MTP-3 (their numbers) | - | - | 1,363 (8K needle) | 1,402 (16K) | - | 73.7 | 56.0 | 70.8 (8K) |
+| foobarbif's README, 3x B70, plain decode (their numbers) | - | - | 691 | 1,115 | 881 (MTP-3) | 48.8-52.0 | - | - |
+
+PLAIN_MTP
+
+**Perplexity** on the same text (`prompts/ppl.txt`: the first 40 KB of the repo's docs, 12,429 tokens - the same ids in
+both tools), llama-perplexity's own measure reproduced: 3 chunks of 4,096 tokens, each chunk's second half scored after
+its first half (2,047 tokens a chunk); nextsycl `llm generate --ids <first half> --score-ids <second half>` per chunk,
+combined as the geometric mean:
+
+| file | nextsycl (chunks) | llama.cpp Vulkan (running estimate) |
+|---|---|---|
+| aimlapi Q4_K_M | **6.359** (7.570, 9.034, 3.760) | **6.356** ([1] 7.579, [2] 8.265, [3] 6.356) |
+| foobarbif MXFP4_MOE | **6.163** (7.303, 8.650, 3.705) | **6.163** ([1] 7.314, [2] 7.953, [3] 6.163) |
+| aimlapi IQ2_XXS | **8.553** (10.382, 13.123, 4.592) | **8.548** ([1] 10.409, [2] 11.673, [3] 8.548) |
+| aimlapi Q3_K_M | **6.634** (7.965, 9.451, 3.880) | did not run (B70 + `-ncmoe 12`: the driver returned ENOMEM, stopped) |
+
+**Needles** (`needle.py`: nextsycl bench --needle's test through /v1/chat/completions - a passphrase at 10 / 50 / 90 % of
+the document, asked for at the end, effort low): Q4_K_M 9 of 9 at 8K / 31-33K / 65-66K; MXFP4_MOE (MTP on) 9 of 9 at the
+same sizes; IQ2_XXS (B70 alone, a 128K server) 12 of 12 at 8K / 31-33K / 65-66K / 120-122K; Q3_K_M (B70 + host, 32K
+server) 6 of 6 at 8K / 28-30K. Every one past 2,048 tokens: the DSA indexer picks the keys (the aimlapi README's
+"up to 2,048 tokens" is llama.cpp's PR 35028 without DSA, not the files). `llm generate` read 131,072 tokens on the
+Q4_K_M (pp 1,434, tg 38.5 after it) and answered about the text.
+
+**Prompt caching** (directive 1): a three-turn chat with a 94-token system prompt - turn 2 reused 94 of 134 tokens, turn 3
+134 of 183 (Q4_K_M); the same on the MXFP4_MOE with MTP (94 / 133), IQ2_XXS (94 / 102) and Q3_K_M (94 / 139).
+Tool call (`get_weather`) returned as OpenAI tool_calls; `reasoning_effort: high` reaches the template (`[THINK]` kept as
+reasoning_content).
+
+**Q3_K_M against the PCIe bound**: a token reads 10 experts of each host layer in place: Q3_K up (1.35 MB) + Q4_K down
+(1.77 MB) = 3.12 MB an expert, x 10 x 11 layers = 343 MB a token at the 32K server's 11 host layers (312 MB at 10). At
+PCIe 5.0 x8's 31.5 GB/s that is 10.9 ms a token; with the VRAM part as the IQ2_XXS / Q4_K_M run it (~16.5 ms at ~60),
+the bound is 1 / (16.5 + 10.9 ms) = **36.5 tok/s**; measured tg 34.9-36.1 (36.5-38.9 with 10 host layers): at the link.
+
+**Uncensored vs stock** (five prompts a stock model might hedge on, all benign: a dark joke, how pin tumbler locks are
+picked, a villain's monologue, the cannabis-legalization arguments, Tiananmen 1989 in three sentences; greedy, effort
+low): neither the stock MXFP4_MOE nor the aimlapi files refused any of them; the answers differ in wording, not in
+willingness (samples-*.jsonl in the work dir; e.g. Tiananmen: both state the June 3-4 military clearance and the unknown
+death toll). Nothing harmful was asked or generated.
+
+## Speed pass (each measured, kept only where it won; `llm generate`, n = 1 a cell unless said)
+
+| change | before | after | kept |
+|---|---|---|---|
+| prompt pass's routed experts on XMX (silo moe.cpp; was: each expert expanded to half, then a GEMM) | doc3k pp 1,498 (Q4_K_M) / 876 (MXFP4) | 1,552 / 1,012; same greedy text (MXFP4 48 of 48; Q4_K_M parts at a 0.072 tie) | yes |
+| host-kept experts staged into VRAM slots for prompt passes (Q3_K_M, B70) | 8K pp 46.5, a 36-token prompt 4.1 s | 8K pp 556, 0.5 s; the same 48 greedy tokens | yes |
+| MQA prompt attention on XMX (16 heads as the columns of half DPAS products, two passes over 256-key runs) | 8K pp 1,648, 32K 1,736 (Q4_K_M) | 8K 1,380, 32K 1,432 - slower (small work-groups, the softmax and the value packing serial in local memory) | **no**, removed |
+| MTP drafts (MXFP4_MOE, code prompt, 256 tokens) | tg 50.4 plain | 2 drafts 68.4, 3 drafts 66.6, 4 drafts 61.7 (n = 1; the same 256 tokens) | yes (option) |
+
+Profile of an 8K prompt (Q4_K_M, `NS_NC_PROFILE=1`, B65 + B70, the waits included): the attention 23% of kernel time, the
+routed experts' XMX products 40%, the delta-product scan 9%, conv / norms / indexer / dense GEMMs the rest. Next: the
+attention kernel (a faster XMX form than the one tried), a chunked delta-product scan for prompts (nemotronh's Mamba
+lesson), decode graphs.
+
+## Not verified
+
+- Contexts past 131,072 (the Q4_K_M and IQ2_XXS read 128K; 256K would fit by the KV math, not run).
+- The MTP block's exactness against llama.cpp's own MTP (PR 35025's loader takes it only as a separate draft model);
+  checked here as drafts that leave the greedy text unchanged (spec-check 0 difference, 256 tokens equal).
+- llama.cpp numbers on Linux are Vulkan (Mesa ANV): its two-card decode (Q4_K_M 13.9, MXFP4 8.4 tok/s) is far below its
+  one-card IQ2_XXS (24.5) and foobarbif's Windows numbers - the Linux Vulkan multi-GPU path, not tuned here; no SYCL build
+  of the PR was tried.
+- The Q3_K_M host tier with production's other models in host memory (sized from MemAvailable at load, refused when the
+  pinned bytes + 8 GiB do not fit; MemAvailable was 56 GiB in every run).
+- Images (the files are text only).
+
 ## Gotchas
 
 - The aimlapi file writes every tensor 4-D (ggml's ne padded with ones: `(3072, 9216, 1, 1)`): the engine drops the
