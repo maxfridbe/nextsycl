@@ -142,7 +142,7 @@ impl Geometry {
             mixers,
             ffns,
             n_embd: u("embedding_length")?,
-            vocab: f.tensor("token_embd.weight").map(|t| t.shape[0] as usize).ok_or("no token_embd.weight")?,
+            vocab: f.tensor("token_embd.weight").map(|t| dims(t)[0] as usize).ok_or("no token_embd.weight")?,
             ctx: u("context_length").unwrap_or(262_144),
             eps: fl("attention.layer_norm_rms_epsilon")?,
             eps_ln: fl("attention.layer_norm_epsilon")?,
@@ -152,7 +152,7 @@ impl Geometry {
             state: u("ssm.state_size")?,
             gheads,
             gdv: inner.checked_div(gheads).unwrap_or(0),
-            updates: f.tensor("blk.0.attn_k.weight").map(|t| t.shape[0] as usize / (gheads.max(1) * 128)).unwrap_or(0),
+            updates: f.tensor("blk.0.attn_k.weight").map(|t| dims(t)[0] as usize / (gheads.max(1) * 128)).unwrap_or(0),
             n_ff,
             experts: u("expert_count")?,
             used: u("expert_used_count")?,
@@ -434,6 +434,8 @@ pub struct NemoChonk<'g> {
     work: Mutex<()>,
     /// a prompt pass's rows
     chunk: usize,
+    /// the prompt pass's experts on XMX in the silo (NS_NC_MOE_XMX=0: expanded one at a time, then the GEMM)
+    moe_xmx: bool,
     /// NS_NC_PROFILE=1: each kernel waited for and timed by name (seconds, calls)
     prof: Option<Mutex<std::collections::BTreeMap<String, (f64, u64)>>>,
     load_s: f64,
@@ -707,6 +709,7 @@ impl<'g> NemoChonk<'g> {
                      prompt chunks of {chunk}", g.layers, g.n_embd, g.count_mixer(Mixer::Gdp), g.count_mixer(Mixer::Attn), g.count_ffn(Ffn::Moe), g.used,
                     g.experts, g.count_ffn(Ffn::Dense), gib(loaded.get())));
         Ok(NemoChonk { g, file: f, devs, layer_dev, staging: Mutex::new(Vec::new()), k, silo, layers, head_read, output, embd, work: Mutex::new(()), chunk,
+                       moe_xmx: std::env::var("NS_NC_MOE_XMX").map_or(true, |v| v != "0"),
                        prof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), load_s,
                        load_bytes: loaded.get() })
     }
@@ -1116,37 +1119,70 @@ impl<'g> NemoChonk<'g> {
         rowb.write(0, &bytes(&rows))?;
         let placeb = self.arena().bytes(n_e * 4)?;
         placeb.write(0, &bytes(&place))?;
+        // both projections on XMX in the silo, a launch each (NS_NC_MOE_XMX=0: one expert at a time, expanded to half, then
+        // the GEMM)
+        // SAFETY: arithmetic only.
+        let xmx = self.moe_xmx.then_some(self.silo).flatten().filter(|s| unsafe {
+            (s.moe_gemm_supported)(m.up.ty.code() as c_int, m.up.cols as i64) != 0 && (s.moe_gemm_supported)(m.down.ty.code() as c_int, m.down.cols as i64) != 0
+        });
+        // SAFETY: arithmetic only.
+        let mt = xmx.map_or(0, |s| unsafe { (s.moe_tile_rows)() } as usize);
         let lat16 = self.arena().bytes(t * g.latent * 2)?;
-        let xg = self.arena().bytes(n_e * g.latent * 2)?;
+        let xg = self.arena().bytes((n_e + mt) * g.latent * 2)?;
         // SAFETY: the latent rows to half, then each entry's row gathered in expert order.
         unsafe {
             self.op("to half", || (k.to_f16)(self.raw(), lat.fp(), lat16.ptr().cast(), (t * g.latent) as i64))?;
             self.op("gather", || (k.gather_h)(self.raw(), lat16.ptr().cast(), rowb.ptr().cast(), xg.ptr().cast(), n_e as i64, g.latent as i64))?;
         }
-        let w16 = &self.dev().w16;
-        let u = self.arena().f32(n_e * g.n_ff_exp)?;
-        let u16 = self.arena().bytes(n_e * g.n_ff_exp * 2)?;
+        let u16 = self.arena().bytes((n_e + mt) * g.n_ff_exp * 2)?;
         let dn = self.arena().f32(n_e * g.latent)?;
-        // one expert at a time: its matrix expanded to half, then multiplied over its rows while the half copy is warm
-        for (stage, mat) in [(0, &m.up), (1, &m.down)] {
-            if stage == 1 {
-                // SAFETY: relu^2 of n floats to half.
-                self.op("relu2 f16", || unsafe { (k.relu2c_f16)(self.raw(), u.fp(), u16.ptr().cast(), (n_e * g.n_ff_exp) as i64, RELU_CLAMP) })?;
-            }
-            let (rows, cols) = (mat.rows, mat.cols);
+        if let Some(s) = xmx {
+            // tiles of at most mt rows of one expert: (expert, first row, rows)
+            let mut tiles = Vec::new();
             for x in 0..g.experts {
-                let (a, b) = (count[x], count[x + 1]);
-                if a == b {
-                    continue;
+                let mut a = count[x];
+                while a < count[x + 1] {
+                    let r = (count[x + 1] - a).min(mt);
+                    tiles.extend_from_slice(&[x as i32, a as i32, r as i32]);
+                    a += r;
                 }
-                // SAFETY: expert x -> half [rows][cols] in w16; its rows (half) times it into their rows of the output.
-                unsafe {
-                    let src = mat.buf.ptr().cast::<u8>().add(x * mat.stride).cast();
-                    self.to_half(mat.ty, src, rows * cols, w16.ptr().cast(), if stage == 0 { "expert up f16" } else { "expert down f16" })?;
-                    let (xin, out) = if stage == 0 { (xg.ptr().cast::<u16>().add(a * cols), u.fp().add(a * rows)) } else { (u16.ptr().cast::<u16>().add(a * cols), dn.fp().add(a * rows)) };
-                    self.op(if stage == 0 { "expert up gemm16" } else { "expert down gemm16" }, || {
-                        (k.gemm_f16)(self.raw(), (b - a) as i64, rows as i64, cols as i64, xin, cols as i64, w16.ptr().cast(), out, rows as i64, 0)
-                    })?;
+            }
+            let nt = tiles.len() / 3;
+            let tb = self.arena().bytes(tiles.len() * 4)?;
+            tb.write(0, &bytes(&tiles))?;
+            let un = if self.prof.is_some() { format!("experts up xmx {}", m.up.ty.name()) } else { String::new() };
+            let dname = if self.prof.is_some() { format!("experts down xmx {}", m.down.ty.name()) } else { String::new() };
+            // SAFETY: the buffers as named in ncs.h (x padded by a tile's rows); the up's output relu^2 (capped) as half.
+            unsafe {
+                self.op(&un, || (s.moe_gemm)(self.raw(), m.up.ty.code() as c_int, m.up.buf.ptr(), m.up.stride as i64, tb.ptr().cast(), nt as i64, xg.ptr(),
+                                             g.latent as i64, g.n_ff_exp as i64, std::ptr::null_mut(), u16.ptr(), RELU_CLAMP))?;
+                self.op(&dname, || (s.moe_gemm)(self.raw(), m.down.ty.code() as c_int, m.down.buf.ptr(), m.down.stride as i64, tb.ptr().cast(), nt as i64,
+                                                u16.ptr(), g.n_ff_exp as i64, g.latent as i64, dn.fp(), std::ptr::null_mut(), RELU_CLAMP))?;
+            }
+        } else {
+            let w16 = &self.dev().w16;
+            let u = self.arena().f32(n_e * g.n_ff_exp)?;
+            // one expert at a time: its matrix expanded to half, then multiplied over its rows while the half copy is warm
+            for (stage, mat) in [(0, &m.up), (1, &m.down)] {
+                if stage == 1 {
+                    // SAFETY: relu^2 of n floats to half.
+                    self.op("relu2 f16", || unsafe { (k.relu2c_f16)(self.raw(), u.fp(), u16.ptr().cast(), (n_e * g.n_ff_exp) as i64, RELU_CLAMP) })?;
+                }
+                let (rows, cols) = (mat.rows, mat.cols);
+                for x in 0..g.experts {
+                    let (a, b) = (count[x], count[x + 1]);
+                    if a == b {
+                        continue;
+                    }
+                    // SAFETY: expert x -> half [rows][cols] in w16; its rows (half) times it into their rows of the output.
+                    unsafe {
+                        let src = mat.buf.ptr().cast::<u8>().add(x * mat.stride).cast();
+                        self.to_half(mat.ty, src, rows * cols, w16.ptr().cast(), if stage == 0 { "expert up f16" } else { "expert down f16" })?;
+                        let (xin, out) = if stage == 0 { (xg.ptr().cast::<u16>().add(a * cols), u.fp().add(a * rows)) } else { (u16.ptr().cast::<u16>().add(a * cols), dn.fp().add(a * rows)) };
+                        self.op(if stage == 0 { "expert up gemm16" } else { "expert down gemm16" }, || {
+                            (k.gemm_f16)(self.raw(), (b - a) as i64, rows as i64, cols as i64, xin, cols as i64, w16.ptr().cast(), out, rows as i64, 0)
+                        })?;
+                    }
                 }
             }
         }
@@ -1208,8 +1244,19 @@ impl<'g> NemoChonk<'g> {
     /// GPU i's layers over the streams X [t][C][3] (on GPU i, this thread's): X after them
     fn dev_layers(&self, i: usize, s: &Session, xs: DevBuf, t: usize, p0: usize, tap: Tap) -> Result<DevBuf> {
         let (lb, le) = (self.devs[i].lb, self.devs[i].le);
+        // NS_NC_FORCE=DIR (parity): each layer fed the reference's own input - its streams after the layer before
+        // (DIR/l_out-<l-1>.f32 of a dump of this pass's rows), so a layer's output shows its own error alone
+        let force = std::env::var("NS_NC_FORCE").ok();
         for l in lb..le {
             let ly = &self.layers[l];
+            if let Some(dir) = force.as_ref().filter(|_| l > 0) {
+                let path = std::path::Path::new(dir).join(format!("l_out-{}.f32", l - 1));
+                let raw = std::fs::read(&path).map_err(|x| e(format!("{}: {x}", path.display())))?;
+                if raw.len() != xs.len {
+                    return Err(e(format!("{}: {} bytes, the pass's streams {}", path.display(), raw.len(), xs.len)));
+                }
+                xs.write(0, &raw)?;
+            }
             let mark = self.arena().mark();
             let h = self.read(&ly.attn_read, &xs, t)?;
             tap(&format!("attn_norm-{l}"), &h)?;
@@ -1563,13 +1610,21 @@ impl<'g> NemoChonk<'g> {
     }
 }
 
+/// A tensor's shape (outermost first) without its outer dimensions of 1 (the aimlapi file writes every tensor as 4-D,
+/// ggml's ne padded with ones)
+fn dims(t: &Tensor) -> Vec<u64> {
+    let first = t.shape.iter().position(|d| *d != 1).unwrap_or(t.shape.len().saturating_sub(1));
+    t.shape[first..].to_vec()
+}
+
 /// A tensor read onto the GPU: its blocks, or float32 for F32 / F16 / BF16
 fn vec_mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, loaded: &std::cell::Cell<u64>) -> Result<Mat> {
     let t = f.tensor(name).ok_or_else(|| e(format!("no {name}")))?;
     // outermost first: [rows (outputs), cols (inputs)]; a vector is one row
-    let (rows, cols) = match t.shape.len() {
-        1 => (1, t.shape[0] as usize),
-        _ => (t.shape[0] as usize, t.shape[1..].iter().product::<u64>() as usize),
+    let d = dims(t);
+    let (rows, cols) = match d.len() {
+        1 => (1, d[0] as usize),
+        _ => (d[0] as usize, d[1..].iter().product::<u64>() as usize),
     };
     let raw = f.read(t).map_err(|x| e(x.0))?;
     loaded.set(loaded.get() + raw.len() as u64);
@@ -1590,10 +1645,11 @@ fn vec_mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, name: &str, loaded: &std::cel
 /// A layer's stacked experts [experts, rows, cols] onto the GPU in their blocks
 fn experts(f: &Gguf, gpu: &Arc<Gpu>, name: &str, loaded: &std::cell::Cell<u64>) -> Result<Experts> {
     let t = f.tensor(name).ok_or_else(|| e(format!("no {name}")))?;
-    if t.shape.len() != 3 {
+    let d = dims(t);
+    if d.len() != 3 {
         return Err(e(format!("{name}: [experts, rows, cols], not {:?}", t.shape)));
     }
-    let (n, rows, cols) = (t.shape[0] as usize, t.shape[1] as usize, t.shape[2] as usize);
+    let (n, rows, cols) = (d[0] as usize, d[1] as usize, d[2] as usize);
     let stride = t.ty.bytes((rows * cols) as u64).ok_or_else(|| e(format!("{name}: rows of {cols} are not whole {} blocks", t.ty.name())))? as usize;
     if stride * n != t.bytes as usize {
         return Err(e(format!("{name}: {} bytes, not {n} experts of {stride}", t.bytes)));

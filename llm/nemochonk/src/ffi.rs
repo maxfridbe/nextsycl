@@ -125,6 +125,9 @@ pub struct Silo {
     pub mmvq_ids: unsafe extern "C" fn(G, c_int, P, i64, *const i32, *const i32, i64, P, i64, *mut f32, i64, i64) -> c_int,
     pub dequant_f16_supported: unsafe extern "C" fn(c_int) -> c_int,
     pub dequant_f16: unsafe extern "C" fn(G, c_int, P, i64, *mut u16) -> c_int,
+    pub moe_tile_rows: unsafe extern "C" fn() -> c_int,
+    pub moe_gemm_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
+    pub moe_gemm: unsafe extern "C" fn(G, c_int, P, i64, *const i32, i64, P, i64, i64, *mut f32, M, f32) -> c_int,
 }
 
 // SAFETY: function pointers into the silo library, which stays loaded for the process.
@@ -159,6 +162,9 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             mmvq_ids: sym!("ns_ncs_mmvq_ids"),
             dequant_f16_supported: sym!("ns_ncs_dequant_f16_supported"),
             dequant_f16: sym!("ns_ncs_dequant_f16"),
+            moe_tile_rows: sym!("ns_ncs_moe_tile_rows"),
+            moe_gemm_supported: sym!("ns_ncs_moe_gemm_supported"),
+            moe_gemm: sym!("ns_ncs_moe_gemm"),
         }))
     })
     .as_ref()

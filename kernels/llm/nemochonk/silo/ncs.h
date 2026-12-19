@@ -37,6 +37,16 @@ int ns_ncs_mmvq_ids(ns_gpu* g, int type, const void* base, int64_t stride, const
 int ns_ncs_dequant_f16_supported(int type);
 int ns_ncs_dequant_f16(ns_gpu* g, int type, const void* src, int64_t n, uint16_t* dst);
 
+/* The prompt pass's routed experts on XMX (moe.cpp): tiles [ntiles][3] = (expert, first row, rows - at most
+ * ns_ncs_moe_tile_rows()) over x [rows][n_in] half in expert order (readable to the last tile's first row + the tile
+ * rows); the expert's matrix (base + expert * stride, n_out rows of n_in in its blocks) decoded 32 inputs at a time
+ * into local memory. Out: y [rows][n_out] float, or (y_relu2_half not null) relu(limit tanh(v / limit))^2 as half there
+ * (limit <= 0: relu(v)^2). Covers Q3_K, Q4_K, Q5_K, Q6_K (n_in a multiple of 256), Q8_0, MXFP4 */
+int ns_ncs_moe_tile_rows(void);
+int ns_ncs_moe_gemm_supported(int type, int64_t n_in);
+int ns_ncs_moe_gemm(ns_gpu* g, int type, const void* base, int64_t stride, const int32_t* tiles, int64_t ntiles, const void* x, int64_t n_in, int64_t n_out,
+                    float* y, void* y_relu2_half, float limit);
+
 #ifdef __cplusplus
 }
 #endif
