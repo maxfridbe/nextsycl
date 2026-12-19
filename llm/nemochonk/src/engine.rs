@@ -785,7 +785,10 @@ impl<'g> NemoChonk<'g> {
             devs.push(Dev { gpu: gpu.clone(), arena: Arena::new(gpu, arena_bytes(&g, chunk, drafts > 0))?, w16: DevBuf::new(gpu, w16_bytes(&g))?, tp, seq, cols, lb, le });
         }
         let load_s = t0.elapsed().as_secs_f64();
-        let wh = devs.iter().map(|d| format!("{} (layers {}-{})", d.gpu.name, d.lb, d.le - 1)).collect::<Vec<_>>().join(", ");
+        let wh = devs.iter().map(|d| {
+            let free = d.gpu.memory().ok().and_then(|(_, f)| f).map_or(String::new(), |f| format!(", {:.1} GiB free", gib(f)));
+            format!("{} (layers {}-{}{free})", d.gpu.name, d.lb, d.le - 1)
+        }).collect::<Vec<_>>().join(", ");
         log(format!("nemochonk: {} layers of {} ({} delta-product, {} attention; {} MoE of {} / {} experts, {} dense), {:.1} GiB on {wh} in {load_s:.0} s; \
                      prompt chunks of {chunk}{}", g.layers, g.n_embd, g.count_mixer(Mixer::Gdp), g.count_mixer(Mixer::Attn), g.count_ffn(Ffn::Moe), g.used,
                     g.experts, g.count_ffn(Ffn::Dense), gib(loaded.get()),
@@ -875,6 +878,15 @@ impl<'g> NemoChonk<'g> {
         let k = self.k;
         let (n, kk) = (w.rows as i64, w.cols as i64);
         if w.ty == GType::F32 {
+            // decode rows one at a time: oneMKL picks its kernel by the row count, so a verify pass's rows would not be
+            // the one-token passes' (the router's logits, and with them the experts chosen)
+            if t <= DEC {
+                for r in 0..t {
+                    // SAFETY: row r of x [t, cols], the matrix [rows, cols] float32, row r of y [t, rows].
+                    self.op("gemm", || unsafe { (k.gemm)(self.raw(), 1, n, kk, x.fp().add(r * w.cols), kk, w.buf.fp(), y.fp().add(r * w.rows), n, 0) })?;
+                }
+                return Ok(());
+            }
             // SAFETY: x [t, cols], the matrix [rows, cols] float32, y [t, rows].
             return self.op("gemm", || unsafe { (k.gemm)(self.raw(), t as i64, n, kk, x.fp(), kk, w.buf.fp(), y.fp(), n, 0) });
         }
