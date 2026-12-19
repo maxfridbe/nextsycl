@@ -217,6 +217,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NH_SCAN` | 1 | 0: the nemotronh engine's prompt rows through the Mamba scan row after row instead of in 64-row chunks | llm:nemotronh |
 | `NS_NH_SPEED` | units x clock | The nemotronh engine's relative speed of each GPU, in order ('1,1.6'): its layers split by it (as far as each GPU's memory goes) | llm nemotronh |
 | `NS_NC_CHUNK` | auto | A prompt pass's rows in the nemochonk engine (default the largest of 2048, 1024, 512 that fits) (--opt-chunk) | llm nemochonk |
+| `NS_NC_DRAFTS` | 3 | Tokens the nemochonk engine drafts a step with the file's MTP block (the MXFP4_MOE file's blk.40; at most 7; 0: none; needs its silo) (--opt-drafts) | llm nemochonk |
 | `NS_NC_FORCE` | unset | Parity: DIR of a llama.cpp dump of the same pass; each nemochonk layer is fed the reference's own input (DIR/l_out-<l-1>.f32), so `llm check` shows each layer's own error | llm nemochonk |
 | `NS_NC_MOE_XMX` | 1 | 0: the nemochonk prompt pass's routed experts expanded to half one at a time, then the GEMM (else the silo's XMX kernel, one launch a projection) | llm nemochonk |
 | `NS_NC_PIPELINE` | 1 | 0: a nemochonk prompt of several chunks over several GPUs chunk after chunk instead of as a pipeline (a thread a GPU) | llm nemochonk |

@@ -276,8 +276,8 @@ enum Mix {
 }
 
 struct Moe {
-    /// the read the routing takes (before the layer's mixer)
-    route_read: Read,
+    /// the read the routing takes (before the layer's mixer; the draft block routes on its own norm of its input)
+    route_read: Option<Read>,
     /// float32 [experts, n_embd]
     router: Mat,
     bias: DevBuf,
@@ -309,6 +309,48 @@ pub struct Session {
     pub max_ctx: usize,
     layers: Vec<LState>,
     last_rows: usize,
+    /// which session (the snapshots name the one they belong to)
+    id: u64,
+    /// the draft block's caches and inputs (MTP loaded)
+    mtp: Option<MtpState>,
+}
+
+/// A session's draft block state: its caches (as an attention layer's), the trunk's normed output of the last position
+/// fed (the next token pairs with it), and the block's own normed output (a chained draft pairs with it)
+struct MtpState {
+    k: DevBuf,
+    v: DevBuf,
+    ik: DevBuf,
+    pending: DevBuf,
+    chain: DevBuf,
+}
+
+/// The draft block (blk.<layers>, llama.cpp's build_mtp): eh_proj split into its embedding and hidden-state columns at
+/// load; an attention layer and a latent-MoE layer on one stream (no hyper-connections), the shared head's norm
+struct Mtp {
+    enorm: DevBuf,
+    hnorm: DevBuf,
+    eh_e: Mat,
+    eh_h: Mat,
+    attn_norm: DevBuf,
+    attn: Attn,
+    ffn_norm: DevBuf,
+    /// the norm of the block's input its MoE routes on (else the FFN's norm)
+    pre_exp_norm: Option<DevBuf>,
+    moe: Moe,
+    head_norm: DevBuf,
+}
+
+/// Each delta-product layer's state after each row of a verify pass but the last (its conv inputs
+/// [rows-1][conv-1][channels], its scan [rows-1][heads][128][64]), and whose pass they are (session, first position, rows)
+struct Snaps {
+    layers: Vec<(DevBuf, DevBuf)>,
+    of: Option<(u64, usize, usize)>,
+}
+
+/// NS_NC_DRAFTS: tokens drafted a step with the MTP block (default 3; at most 7 - a verify pass is at most 8 rows)
+fn draft_count() -> usize {
+    std::env::var("NS_NC_DRAFTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).min(DEC - 1)
 }
 
 enum LState {
@@ -366,18 +408,23 @@ impl Checkpoint {
 pub struct Decoder {
     logits: Option<Vec<f32>>,
     next: Option<u32>,
+    /// draft with the MTP block
+    mtp: bool,
+    /// the drafts for the positions after `next`
+    drafts: Vec<u32>,
     pub drafted: u64,
     pub accepted: u64,
 }
 
 impl Decoder {
-    pub fn new(logits: Vec<f32>) -> Decoder {
-        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0 }
+    pub fn new(logits: Vec<f32>, mtp: bool) -> Decoder {
+        Decoder { logits: Some(logits), next: None, mtp, drafts: Vec::new(), drafted: 0, accepted: 0 }
     }
-    pub fn after(next: u32) -> Decoder {
-        Decoder { logits: None, next: Some(next), drafted: 0, accepted: 0 }
+    pub fn after(next: u32, mtp: bool) -> Decoder {
+        Decoder { logits: None, next: Some(next), mtp, drafts: Vec::new(), drafted: 0, accepted: 0 }
     }
     pub fn pending(&mut self) -> Option<u32> {
+        self.drafts.clear();
         self.next.take()
     }
 }
@@ -434,6 +481,15 @@ pub struct NemoChonk<'g> {
     work: Mutex<()>,
     /// a prompt pass's rows
     chunk: usize,
+    /// the draft block (loaded with drafts on), on the last GPU
+    mtp: Option<Mtp>,
+    /// drafts a step
+    drafts: usize,
+    /// the verify passes' delta-product snapshots (under `work`)
+    snaps: Mutex<Snaps>,
+    /// the trunk's normed outputs of the last pass's rows (up to DEC: a rollback's pending state)
+    vh: DevBuf,
+    next_id: std::sync::atomic::AtomicU64,
     /// the prompt pass's experts on XMX in the silo (NS_NC_MOE_XMX=0: expanded one at a time, then the GEMM)
     moe_xmx: bool,
     /// NS_NC_PROFILE=1: each kernel waited for and timed by name (seconds, calls)
@@ -442,12 +498,12 @@ pub struct NemoChonk<'g> {
     load_bytes: u64,
 }
 
-/// A pass's work memory for `t` rows: what lives through the pass (the streams, the head's rows) plus the most one layer
-/// takes (a layer's buffers go when it ends), a fifth more to spare
-fn arena_bytes(g: &Geometry, t: usize) -> usize {
+/// A pass's work memory for `t` rows: what lives through the pass (the streams, the head's rows; with the draft block
+/// its rows too) plus the most one layer takes (a layer's buffers go when it ends), a fifth more to spare
+fn arena_bytes(g: &Geometry, t: usize, mtp: bool) -> usize {
     let f = 4usize;
     let n_e = t * g.used;
-    let keep = t * g.n_embd * f * 5 + DEC * g.vocab * f;
+    let keep = t * g.n_embd * f * if mtp { 16 } else { 5 } + DEC * g.vocab * f;
     let half = t * g.n_ff.max(g.n_embd).max(g.n_ff_exp) * 2;
     let reads = 2 * t * g.n_embd * f;
     let gdp = t * (2 * g.conv_dim() + 4 * g.gheads * g.gdv + g.gheads * (2 + 2 * g.updates) + g.n_embd) * f + half;
@@ -469,7 +525,7 @@ fn w16_bytes(g: &Geometry) -> usize {
 impl<'g> NemoChonk<'g> {
     /// Loads the model over `gpus` in order, the layers split by each GPU's speed and room (NS_SPLIT: the first layer of
     /// each GPU after the first); the head on the last. `kv`: the context the sessions reserve
-    pub fn load(f: &'g Gguf, gpus: &[Arc<Gpu>], _draft: bool, kv: (usize, usize), log: &mut dyn FnMut(String)) -> Result<NemoChonk<'g>> {
+    pub fn load(f: &'g Gguf, gpus: &[Arc<Gpu>], draft: bool, kv: (usize, usize), log: &mut dyn FnMut(String)) -> Result<NemoChonk<'g>> {
         let t0 = Instant::now();
         if gpus.is_empty() {
             return Err(e("no GPU"));
@@ -481,6 +537,14 @@ impl<'g> NemoChonk<'g> {
             Some(s) => format!("nemochonk: silo {}", s.path.display()),
             None => "nemochonk: no silo - the shared kernels alone (Q3_K and MXFP4 need the silo)".into(),
         });
+        // the draft block: its weights and caches (the last GPU), the delta-product snapshots of its verify passes
+        let drafts = if draft && g.nextn > 0 && silo.is_some() { draft_count() } else { 0 };
+        let mtp_w: u64 = if drafts > 0 {
+            let p = format!("blk.{}.", g.layers);
+            f.tensors.iter().filter(|t| t.name.starts_with(&p)).map(|t| t.bytes).sum()
+        } else {
+            0
+        };
         // every quantized matrix must have a decode product and an expansion to half
         for t in &f.tensors {
             if matches!(t.ty, GType::F32 | GType::F16 | GType::BF16) || t.name == "token_embd.weight" {
@@ -519,10 +583,11 @@ impl<'g> NemoChonk<'g> {
         let ctx = if kv.0 > 0 { kv.0 } else { 32768 };
         let sessions = kv.1.max(1) as u64;
         // a layer's cost where it lands: its weights, its sessions' caches (attention) or states (delta product)
-        let cost: Vec<u64> = (0..g.layers).map(|l| layer_w[l] + sessions * match g.mixers[l] {
-            Mixer::Attn => (ctx * g.kv_token_bytes()) as u64,
-            Mixer::Gdp => g.gdp_state_bytes() as u64,
+        let cost: Vec<u64> = (0..g.layers).map(|l| layer_w[l] + match g.mixers[l] {
+            Mixer::Attn => sessions * (ctx * g.kv_token_bytes()) as u64,
+            Mixer::Gdp => (sessions + drafts as u64) * g.gdp_state_bytes() as u64,
         }).collect();
+        let mtp_cost = if drafts > 0 { mtp_w + sessions * (ctx * g.kv_token_bytes()) as u64 } else { 0 };
         let n = gpus.len();
         // each GPU's speed: its compute units x clock (NS_NC_SPEED: one number a GPU, in order)
         let speed: Vec<f64> = match std::env::var("NS_NC_SPEED").ok().map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect::<Vec<f64>>()) {
@@ -533,7 +598,7 @@ impl<'g> NemoChonk<'g> {
         // the layers over the GPUs for a prompt chunk of `chunk` rows: each GPU's room after its spare, work memory and
         // half buffer (the last's after the head too), the layers cut by speed as far as each GPU's room goes
         let plan = |chunk: usize| -> std::result::Result<Vec<(usize, usize)>, String> {
-            let over = |i: usize| margin + (256 << 20) + arena_bytes(&g, chunk) as u64 + w16_bytes(&g) as u64 + if i + 1 == n { head_w } else { 0 };
+            let over = |i: usize| margin + (256 << 20) + arena_bytes(&g, chunk, drafts > 0) as u64 + w16_bytes(&g) as u64 + if i + 1 == n { head_w + mtp_cost } else { 0 };
             let room: Vec<i64> = (0..n).map(|i| free[i] as i64 - over(i) as i64).collect();
             let mut bounds = Vec::with_capacity(n);
             if let Some(sp) = &split_env {
@@ -642,21 +707,7 @@ impl<'g> NemoChonk<'g> {
                     Mix::Gdp(Box::new(m))
                 }
                 Mixer::Attn => {
-                    let idx = Indexer {
-                        q_norm: read(&w("indexer.q_norm"))?.buf,
-                        q_norm_b: read(&format!("blk.{l}.indexer.q_norm.bias"))?.buf,
-                        k_norm: read(&w("indexer.k_norm"))?.buf,
-                        k_norm_b: read(&format!("blk.{l}.indexer.k_norm.bias"))?.buf,
-                        q_b: read(&w("indexer.attn_q_b"))?,
-                        k: read(&w("indexer.attn_k"))?,
-                        proj: read(&w("indexer.proj"))?,
-                    };
-                    let a = Attn { q: read(&w("attn_q"))?, k: read(&w("attn_k"))?, v: read(&w("attn_v"))?, o: read(&w("attn_output"))?, idx };
-                    if a.q.rows != g.heads * g.head || a.k.rows != g.head || a.v.rows != g.head || a.idx.q_b.rows != g.idx_heads * g.idx_head
-                        || a.idx.k.rows != g.idx_head || a.idx.proj.rows != g.idx_heads {
-                        return Err(e(format!("layer {l}: attention projections of {} / {} / {} rows, indexer {} / {} / {}", a.q.rows, a.k.rows, a.v.rows,
-                                             a.idx.q_b.rows, a.idx.k.rows, a.idx.proj.rows)));
-                    }
+                    let a = load_attn(f, gpu, k, &g, l, &loaded)?;
                     Mix::Attn(Box::new(a))
                 }
             };
@@ -664,23 +715,7 @@ impl<'g> NemoChonk<'g> {
                 Ffn::None => None,
                 Ffn::Dense => Some((rd("hc_ffn_read", "ffn_norm")?, wr("hc_ffn_mix", "hc_ffn_write")?, FfnW::Dense { up: read(&w("ffn_up"))?, down: read(&w("ffn_down"))? })),
                 Ffn::Moe => {
-                    let m = Moe {
-                        route_read: rd("hc_moe_read", "ffn_pre_exp_norm")?,
-                        router: read(&w("ffn_gate_inp"))?,
-                        bias: read(&format!("blk.{l}.exp_probs_b.bias"))?.buf,
-                        to_latent: read(&w("ffn_latent_down"))?,
-                        from_latent: read(&w("ffn_latent_up"))?,
-                        routed_norm: read(&w("ffn_routed_norm"))?.buf,
-                        up: experts(f, gpu, &w("ffn_up_exps"), &loaded)?,
-                        down: experts(f, gpu, &w("ffn_down_exps"), &loaded)?,
-                        sh_up: read(&w("ffn_up_shexp"))?,
-                        sh_down: read(&w("ffn_down_shexp"))?,
-                    };
-                    if m.router.rows != g.experts || m.router.ty != GType::F32 || m.up.rows != g.n_ff_exp || m.up.cols != g.latent || m.down.rows != g.latent
-                        || m.down.cols != g.n_ff_exp {
-                        return Err(e(format!("layer {l}: the experts' shapes ({} x {} up, {} x {} down, a router of {} {}) are not the metadata's", m.up.rows,
-                                             m.up.cols, m.down.rows, m.down.cols, m.router.rows, m.router.ty.name())));
-                    }
+                    let m = load_moe(f, gpu, k, &g, l, Some(rd("hc_moe_read", "ffn_pre_exp_norm")?), &loaded)?;
                     Some((rd("hc_ffn_read", "ffn_norm")?, wr("hc_ffn_mix", "hc_ffn_write")?, FfnW::Moe(Box::new(m))))
                 }
             };
@@ -691,6 +726,52 @@ impl<'g> NemoChonk<'g> {
         }
         let head_read = Read { w: vec_mat(f, &lastg, k, "hc_head_read.weight", &loaded)?.buf, norm: vec_mat(f, &lastg, k, "output_norm.weight", &loaded)?.buf };
         let output = vec_mat(f, &lastg, k, if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, &loaded)?;
+        let mtp = if drafts > 0 {
+            let l = g.layers;
+            let w = |s: &str| format!("blk.{l}.{s}.weight");
+            let read = |name: &str| -> Result<Mat> { vec_mat(f, &lastg, k, name, &loaded) };
+            // eh_proj [n_embd, 2 n_embd]: each row's first half of blocks multiplies the embedding, the second the hidden
+            // state (llama.cpp's concat(e, h))
+            let t = f.tensor(&w("nextn.eh_proj")).ok_or_else(|| e("no nextn.eh_proj"))?;
+            let d = dims(t);
+            let (rows, cols) = (d[0] as usize, d[1..].iter().product::<u64>() as usize);
+            if cols != 2 * g.n_embd || matches!(t.ty, GType::F32 | GType::F16 | GType::BF16) {
+                return Err(e("nextn.eh_proj: a quantized [n_embd, 2 n_embd] matrix"));
+            }
+            let raw = f.read(t).map_err(|x| e(x.0))?;
+            loaded.set(loaded.get() + raw.len() as u64);
+            let (rb, hb) = (t.ty.bytes(cols as u64).unwrap_or(0) as usize, t.ty.bytes(g.n_embd as u64).unwrap_or(0) as usize);
+            let (mut ea, mut ha) = (Vec::with_capacity(rows * hb), Vec::with_capacity(rows * hb));
+            for r in 0..rows {
+                ea.extend_from_slice(&raw[r * rb..r * rb + hb]);
+                ha.extend_from_slice(&raw[r * rb + hb..(r + 1) * rb]);
+            }
+            let (be, bh) = (DevBuf::new(&lastg, ea.len())?, DevBuf::new(&lastg, ha.len())?);
+            be.write(0, &ea)?;
+            bh.write(0, &ha)?;
+            Some(Mtp {
+                enorm: read(&w("nextn.enorm"))?.buf,
+                hnorm: read(&w("nextn.hnorm"))?.buf,
+                eh_e: Mat { buf: be, ty: t.ty, rows, cols: g.n_embd },
+                eh_h: Mat { buf: bh, ty: t.ty, rows, cols: g.n_embd },
+                attn_norm: read(&w("attn_norm"))?.buf,
+                attn: load_attn(f, &lastg, k, &g, l, &loaded)?,
+                ffn_norm: read(&w("ffn_norm"))?.buf,
+                pre_exp_norm: if f.tensor(&w("ffn_pre_exp_norm")).is_some() { Some(read(&w("ffn_pre_exp_norm"))?.buf) } else { None },
+                moe: load_moe(f, &lastg, k, &g, l, None, &loaded)?,
+                head_norm: read(&w("nextn.shared_head_norm"))?.buf,
+            })
+        } else {
+            None
+        };
+        let mut snap_layers = Vec::new();
+        if drafts > 0 {
+            for l in (0..g.layers).filter(|l| g.mixers[*l] == Mixer::Gdp) {
+                let gpu = &gpus[layer_dev[l]];
+                snap_layers.push((DevBuf::f32(gpu, drafts * (g.conv - 1) * g.conv_dim())?, DevBuf::f32(gpu, drafts * g.gheads * 128 * g.gdv)?));
+            }
+        }
+        let vh = DevBuf::f32(&lastg, DEC * g.n_embd)?;
         let mut devs = Vec::with_capacity(gpus.len());
         for (gpu, &(lb, le)) in gpus.iter().zip(&bounds) {
             gpu.sync()?;
@@ -701,14 +782,21 @@ impl<'g> NemoChonk<'g> {
             seq.write(0, &bytes((0..(chunk * g.used) as i32).collect()))?;
             let cols = DevBuf::new(gpu, DEC * g.used * 4)?;
             cols.write(0, &bytes((0..(DEC * g.used) as i32).map(|j| j / g.used as i32).collect()))?;
-            devs.push(Dev { gpu: gpu.clone(), arena: Arena::new(gpu, arena_bytes(&g, chunk))?, w16: DevBuf::new(gpu, w16_bytes(&g))?, tp, seq, cols, lb, le });
+            devs.push(Dev { gpu: gpu.clone(), arena: Arena::new(gpu, arena_bytes(&g, chunk, drafts > 0))?, w16: DevBuf::new(gpu, w16_bytes(&g))?, tp, seq, cols, lb, le });
         }
         let load_s = t0.elapsed().as_secs_f64();
         let wh = devs.iter().map(|d| format!("{} (layers {}-{})", d.gpu.name, d.lb, d.le - 1)).collect::<Vec<_>>().join(", ");
         log(format!("nemochonk: {} layers of {} ({} delta-product, {} attention; {} MoE of {} / {} experts, {} dense), {:.1} GiB on {wh} in {load_s:.0} s; \
-                     prompt chunks of {chunk}", g.layers, g.n_embd, g.count_mixer(Mixer::Gdp), g.count_mixer(Mixer::Attn), g.count_ffn(Ffn::Moe), g.used,
-                    g.experts, g.count_ffn(Ffn::Dense), gib(loaded.get())));
-        Ok(NemoChonk { g, file: f, devs, layer_dev, staging: Mutex::new(Vec::new()), k, silo, layers, head_read, output, embd, work: Mutex::new(()), chunk,
+                     prompt chunks of {chunk}{}", g.layers, g.n_embd, g.count_mixer(Mixer::Gdp), g.count_mixer(Mixer::Attn), g.count_ffn(Ffn::Moe), g.used,
+                    g.experts, g.count_ffn(Ffn::Dense), gib(loaded.get()),
+                    match (&mtp, draft) {
+                        (Some(_), _) => format!("; MTP drafts ({drafts} a step)"),
+                        (None, true) if g.nextn > 0 => "; no MTP drafts (they need the silo)".into(),
+                        (None, true) => "; no MTP block in the file".into(),
+                        _ => "; drafts off".into(),
+                    }));
+        Ok(NemoChonk { g, file: f, devs, layer_dev, staging: Mutex::new(Vec::new()), k, silo, layers, head_read, output, embd, work: Mutex::new(()), chunk, mtp,
+                       drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, next_id: 0.into(),
                        moe_xmx: std::env::var("NS_NC_MOE_XMX").map_or(true, |v| v != "0"),
                        prof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), load_s,
                        load_bytes: loaded.get() })
@@ -881,8 +969,18 @@ impl<'g> NemoChonk<'g> {
         self.op("hc write", || unsafe { (self.k.hc_write)(self.raw(), xs.fp(), w.mix.fp(), w.w.fp(), u.fp(), t as i64, self.g.n_embd as i64) })
     }
 
-    /// The tokens' streams [t][C][3] (their embedding rows read from the file, expanded on the GPU, copied to the three)
+    /// The tokens' streams [t][C][3] (their embeddings copied to the three)
     fn embed(&self, tokens: &[u32]) -> Result<DevBuf> {
+        let x = self.embed_rows(tokens)?;
+        let c = self.g.n_embd;
+        let xs = self.arena().f32(tokens.len() * c * 3)?;
+        // SAFETY: x [t][C] -> X [t][C][3].
+        self.op("hc init", || unsafe { (self.k.hc_init)(self.raw(), x.fp(), xs.fp(), tokens.len() as i64, c as i64) })?;
+        Ok(xs)
+    }
+
+    /// The tokens' embeddings [t, n_embd] (their rows read from the file, expanded on the GPU)
+    fn embed_rows(&self, tokens: &[u32]) -> Result<DevBuf> {
         let g = &self.g;
         let row = self.embd.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
         let mut raw = vec![0u8; tokens.len() * row];
@@ -897,14 +995,13 @@ impl<'g> NemoChonk<'g> {
         let x = self.arena().f32(tokens.len() * g.n_embd)?;
         // SAFETY: the rows' blocks -> float32.
         self.op("dequant", || unsafe { (self.k.dequant)(self.raw(), self.embd.ty.code() as i32, src.ptr(), tokens.len() * g.n_embd, x.fp()) })?;
-        let xs = self.arena().f32(tokens.len() * g.n_embd * 3)?;
-        // SAFETY: x [t][C] -> X [t][C][3].
-        self.op("hc init", || unsafe { (self.k.hc_init)(self.raw(), x.fp(), xs.fp(), tokens.len() as i64, g.n_embd as i64) })?;
-        Ok(xs)
+        Ok(x)
     }
 
     /// A gated delta-product layer on h [t, n_embd]: its output [t, n_embd]
-    fn gdp(&self, m: &Gdp, conv: &DevBuf, s: &DevBuf, h: &DevBuf, t: usize) -> Result<DevBuf> {
+    /// `snap`: where the state after each row but the last goes (a verify pass's: its conv's, its scan's)
+    #[allow(clippy::too_many_arguments)]
+    fn gdp(&self, m: &Gdp, conv: &DevBuf, s: &DevBuf, h: &DevBuf, t: usize, snap: Option<(&DevBuf, &DevBuf)>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let hq8 = if t <= DEC { Some(self.quantize(h.fp(), g.n_embd, t)?) } else { None };
         let (dq, dk, dv) = (m.q.rows, m.k.rows, m.v.rows);
@@ -925,15 +1022,15 @@ impl<'g> NemoChonk<'g> {
         let eg = self.arena().f32(t * g.gheads)?;
         let o = self.arena().f32(t * g.gheads * g.gdv)?;
         let (ti, hh) = (t as i64, g.gheads as i64);
+        let (cs, ss) = snap.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |x| (x.0.fp(), x.1.fp()));
         // SAFETY: the buffers as named in nc.h.
         unsafe {
             self.op("gdp conv", || (k.gdp_conv)(self.raw(), q.fp(), kr.fp(), vr.fp(), dq as i64, dk as i64, dv as i64, conv.fp(), m.conv_w.fp(), co.fp(), ti,
-                                               g.conv as c_int, std::ptr::null_mut()))?;
+                                               g.conv as c_int, cs))?;
             // q and the k's: (1 + updates) heads' rows of 128 from the row's start, each L2-normed (eps 1e-6)
             self.op("l2 norm", || (k.l2_rows)(self.raw(), co.fp(), ti, cd as i64, ((1 + g.updates) * g.gheads) as i64, 1e-6))?;
             self.op("gdp gates", || (k.gdp_gates)(self.raw(), alpha.fp(), m.dt_b.fp(), m.a.fp(), eg.fp(), beta.fp(), ti, hh, (g.updates * g.gheads) as i64))?;
-            self.op("gdp scan", || (k.gdp_scan)(self.raw(), co.fp(), cd as i64, eg.fp(), beta.fp(), s.fp(), o.fp(), ti, hh, g.updates as i64, g.gdv as i64,
-                                               std::ptr::null_mut()))?;
+            self.op("gdp scan", || (k.gdp_scan)(self.raw(), co.fp(), cd as i64, eg.fp(), beta.fp(), s.fp(), o.fp(), ti, hh, g.updates as i64, g.gdv as i64, ss))?;
         }
         let y = self.arena().f32(t * g.gheads * g.gdv)?;
         // SAFETY: o, z, y [t][H][64], w [H 64].
@@ -1213,6 +1310,9 @@ impl<'g> NemoChonk<'g> {
             return Err(e(format!("the context is full ({} of {})", s.pos + t, s.max_ctx)));
         }
         let p0 = s.pos;
+        let mut snaps = self.snaps.lock().unwrap();
+        let snapping = (2..=self.drafts + 1).contains(&t) && !snaps.layers.is_empty();
+        snaps.of = None;
         let mut x = None;
         for i in 0..self.devs.len() {
             self.on(i);
@@ -1221,10 +1321,14 @@ impl<'g> NemoChonk<'g> {
                 None => self.embed(tokens)?,
                 Some(prev) => self.hop_here(&prev)?,
             };
-            x = Some(self.dev_layers(i, s, xi, t, p0, &mut *tap)?);
+            x = Some(self.dev_layers(i, s, xi, t, p0, &mut *tap, snapping.then_some(&*snaps))?);
         }
+        if snapping {
+            snaps.of = Some((s.id, p0, t));
+        }
+        drop(snaps);
         let x = x.ok_or_else(|| e("no GPU"))?;
-        let out = self.head(&x, t, n_out.clamp(1, t), tap)?;
+        let out = self.head(s, tokens, &x, t, p0, n_out.clamp(1, t), tap)?;
         s.pos += t;
         s.last_rows = t;
         Ok(out)
@@ -1241,9 +1345,12 @@ impl<'g> NemoChonk<'g> {
         Ok(y)
     }
 
-    /// GPU i's layers over the streams X [t][C][3] (on GPU i, this thread's): X after them
-    fn dev_layers(&self, i: usize, s: &Session, xs: DevBuf, t: usize, p0: usize, tap: Tap) -> Result<DevBuf> {
+    /// GPU i's layers over the streams X [t][C][3] (on GPU i, this thread's): X after them. `snaps`: a verify pass's
+    /// delta-product snapshots
+    #[allow(clippy::too_many_arguments)]
+    fn dev_layers(&self, i: usize, s: &Session, xs: DevBuf, t: usize, p0: usize, tap: Tap, snaps: Option<&Snaps>) -> Result<DevBuf> {
         let (lb, le) = (self.devs[i].lb, self.devs[i].le);
+        let mut gi = (0..lb).filter(|l| self.g.mixers[*l] == Mixer::Gdp).count();
         // NS_NC_FORCE=DIR (parity): each layer fed the reference's own input - its streams after the layer before
         // (DIR/l_out-<l-1>.f32 of a dump of this pass's rows), so a layer's output shows its own error alone
         let force = std::env::var("NS_NC_FORCE").ok();
@@ -1262,11 +1369,15 @@ impl<'g> NemoChonk<'g> {
             tap(&format!("attn_norm-{l}"), &h)?;
             // the MoE's routing read, before the mixer writes the streams
             let r = match &ly.ffn {
-                Some((_, _, FfnW::Moe(m))) => Some(self.read(&m.route_read, &xs, t)?),
+                Some((_, _, FfnW::Moe(m))) => Some(self.read(m.route_read.as_ref().ok_or_else(|| e("no routing read"))?, &xs, t)?),
                 _ => None,
             };
             let out = match (&ly.mix, &s.layers[l]) {
-                (Mix::Gdp(m), LState::Gdp { conv, s: ss }) => self.gdp(m, conv, ss, &h, t)?,
+                (Mix::Gdp(m), LState::Gdp { conv, s: ss }) => {
+                    let sn = snaps.map(|sp| (&sp.layers[gi].0, &sp.layers[gi].1));
+                    gi += 1;
+                    self.gdp(m, conv, ss, &h, t, sn)?
+                }
                 (Mix::Attn(a), LState::Attn { k, v, ik }) => self.attention(a, k, v, ik, &h, t, p0)?,
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
             };
@@ -1288,17 +1399,145 @@ impl<'g> NemoChonk<'g> {
         Ok(xs)
     }
 
-    /// After the last GPU's layers (on it): the last `n` rows' logits
-    fn head(&self, xs: &DevBuf, t: usize, n: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+    /// After the last GPU's layers (on it): the draft block over the rows (MTP loaded), then the last `n` rows' logits
+    /// (n 0: none - a prompt chunk before the last)
+    #[allow(clippy::too_many_arguments)]
+    fn head(&self, s: &Session, tokens: &[u32], xs: &DevBuf, t: usize, p0: usize, n: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         let c = self.g.n_embd;
-        let last = xs.view((t - n) * c * 3 * 4, n * c * 3 * 4)?;
-        let normed = self.read(&self.head_read, &last, n)?;
+        let normed = if let Some(ms) = s.mtp.as_ref().filter(|_| self.mtp.is_some()) {
+            // every row's normed output (the draft block reads them): the rows kept for a rollback; the draft block over
+            // this pass's rows - row i pairs token i with the normed output before it (the pending one, then this pass's)
+            let all = self.read(&self.head_read, xs, t)?;
+            self.vh.copy_within(0, &all, 0, t.min(DEC) * c * 4)?;
+            let hs = self.arena().f32(t * c)?;
+            hs.copy_within(0, &ms.pending, 0, c * 4)?;
+            if t > 1 {
+                hs.copy_within(c * 4, &all, 0, (t - 1) * c * 4)?;
+            }
+            self.mtp_rows(ms, tokens, &hs, p0, false)?;
+            ms.pending.copy_within(0, &all, (t - 1) * c * 4, c * 4)?;
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            all.view((t - n) * c * 4, n * c * 4)?
+        } else {
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            let last = xs.view((t - n) * c * 3 * 4, n * c * 3 * 4)?;
+            self.read(&self.head_read, &last, n)?
+        };
         tap("result_norm", &normed)?;
         let logits = self.arena().f32(n * self.output.rows)?;
         self.matmul(&self.output, &normed, None, n, &logits)?;
         tap("result_output", &logits)?;
         let all = logits.to_f32()?;
         Ok(all.chunks(self.output.rows).map(|c| c.to_vec()).collect())
+    }
+
+    /// The draft block over `tokens` at positions p0.. (row i: token i with the trunk's normed output hs[i]): its caches
+    /// written there; with `head`, the last row's likeliest token (its logits' argmax on the GPU; its normed output kept
+    /// for a chained draft). llama.cpp's build_mtp: x = eh_proj(enorm(embed) | hnorm(h)); r = x + attn(attn_norm(x));
+    /// out = r + moe(ffn_norm(r), routed on pre_exp_norm(x)); shared_head_norm(out)
+    fn mtp_rows(&self, ms: &MtpState, tokens: &[u32], hs: &DevBuf, p0: usize, head: bool) -> Result<Option<u32>> {
+        let Some(m) = &self.mtp else { return Ok(None) };
+        let g = &self.g;
+        let (t, ne) = (tokens.len(), g.n_embd);
+        let emb = self.embed_rows(tokens)?;
+        let en = self.arena().f32(t * ne)?;
+        self.rms(&emb, &m.enorm, &en, t, ne)?;
+        let hn = self.arena().f32(t * ne)?;
+        self.rms(hs, &m.hnorm, &hn, t, ne)?;
+        // eh_proj . [en | hn] = W_e . en + W_h . hn
+        let x = self.arena().f32(t * ne)?;
+        self.matmul(&m.eh_e, &en, None, t, &x)?;
+        let tmp = self.arena().f32(t * ne)?;
+        self.matmul(&m.eh_h, &hn, None, t, &tmp)?;
+        self.add(&x, &tmp, t * ne)?;
+        let h = self.arena().f32(t * ne)?;
+        self.rms(&x, &m.attn_norm, &h, t, ne)?;
+        let att = self.attention(&m.attn, &ms.k, &ms.v, &ms.ik, &h, t, p0)?;
+        let r = self.arena().f32(t * ne)?;
+        r.copy_within(0, &x, 0, t * ne * 4)?;
+        self.add(&r, &att, t * ne)?;
+        let cur = self.arena().f32(t * ne)?;
+        self.rms(&r, &m.ffn_norm, &cur, t, ne)?;
+        let routed = match &m.pre_exp_norm {
+            Some(w) => {
+                let y = self.arena().f32(t * ne)?;
+                self.rms(&x, w, &y, t, ne)?;
+                y
+            }
+            None => cur.view(0, t * ne * 4)?,
+        };
+        let mut none = |_: &str, _: &DevBuf| -> Result<()> { Ok(()) };
+        let out = self.moe(&m.moe, &cur, &routed, t, &mut none, g.layers)?;
+        self.add(&r, &out, t * ne)?;
+        if !head {
+            return Ok(None);
+        }
+        let last = r.view((t - 1) * ne * 4, ne * 4)?;
+        self.rms(&last, &m.head_norm, &ms.chain, 1, ne)?;
+        let logits = self.arena().f32(self.output.rows)?;
+        self.matmul(&self.output, &ms.chain, None, 1, &logits)?;
+        let best = self.arena().bytes(4)?;
+        // SAFETY: logits [1, vocab] float32 -> its argmax (one int32).
+        self.op("argmax", || unsafe { (self.k.argmax)(self.raw(), logits.fp(), 1, self.output.rows as i64, best.ptr().cast()) })?;
+        let mut b = [0u8; 4];
+        best.read(0, &mut b)?;
+        Ok(Some(u32::from_le_bytes(b)))
+    }
+
+    /// Drafts for the positions after `tail` (committed at s.pos, not fed): the draft block on (the last fed position's
+    /// normed output, tail), then chained on its own normed output and each draft
+    fn draft_in(&self, s: &Session, tail: u32) -> Result<Vec<u32>> {
+        let Some(ms) = &s.mtp else { return Ok(Vec::new()) };
+        let k = self.drafts.min(s.max_ctx.saturating_sub(s.pos + 1));
+        let mut out = Vec::with_capacity(k);
+        let mut tok = tail;
+        // the draft block is on the last GPU
+        self.on(self.devs.len() - 1);
+        for i in 0..k {
+            self.arena().reset();
+            let hs = if i == 0 { &ms.pending } else { &ms.chain };
+            let Some(t) = self.mtp_rows(ms, &[tok], hs, s.pos + i, true)? else { break };
+            tok = t;
+            out.push(tok);
+        }
+        Ok(out)
+    }
+
+    /// Back to the first `keep` rows of the session's last pass: its delta-product states from the pass's snapshots, the
+    /// attention caches and the draft block's caches simply rewritten later
+    fn rollback_in(&self, s: &mut Session, keep: usize) -> Result<()> {
+        if keep == s.last_rows {
+            return Ok(());
+        }
+        let mut snaps = self.snaps.lock().unwrap();
+        let Some((id, p0, rows)) = snaps.of else {
+            return Err(e("nemochonk: a rollback needs the last pass's snapshots (a verify pass of 2 ..= drafts + 1 rows, drafts on)"));
+        };
+        if id != s.id || p0 + rows != s.pos || keep == 0 || keep >= rows {
+            return Err(e(format!("nemochonk: a rollback to {keep} of a pass of {rows} rows at {p0} (session {id}); this session is at {}", s.pos)));
+        }
+        let g = &self.g;
+        let (cb, sb) = ((g.conv - 1) * g.conv_dim() * 4, g.gheads * 128 * g.gdv * 4);
+        let mut gi = 0;
+        for st in &s.layers {
+            if let LState::Gdp { conv, s: ss } = st {
+                let (cs, sn) = &snaps.layers[gi];
+                conv.copy_within(0, cs, (keep - 1) * cb, cb)?;
+                ss.copy_within(0, sn, (keep - 1) * sb, sb)?;
+                gi += 1;
+            }
+        }
+        if let Some(ms) = &s.mtp {
+            ms.pending.copy_within(0, &self.vh, (keep - 1) * g.n_embd * 4, g.n_embd * 4)?;
+        }
+        snaps.of = None;
+        s.pos = p0 + keep;
+        s.last_rows = keep;
+        Ok(())
     }
 
     /// A prompt of several chunks over several GPUs as a pipeline: a thread a GPU, each taking the chunks in turn through
@@ -1309,6 +1548,7 @@ impl<'g> NemoChonk<'g> {
         let n = self.devs.len();
         let p_start = s.pos;
         let chunks: Vec<&[u32]> = tokens.chunks(self.chunk).collect();
+        self.snaps.lock().unwrap().of = None;
         let sess: &Session = s;
         let (fed, logits) = std::thread::scope(|sc| -> Result<(usize, Vec<f32>)> {
             let mut senders: Vec<mpsc::SyncSender<(usize, DevBuf)>> = Vec::new();
@@ -1360,7 +1600,7 @@ impl<'g> NemoChonk<'g> {
                         };
                         let toks = chunks[ci];
                         let p0 = p_start + ci * self.chunk;
-                        let x = self.dev_layers(i, sess, x, toks.len(), p0, &mut none)?;
+                        let x = self.dev_layers(i, sess, x, toks.len(), p0, &mut none, None)?;
                         fed += toks.len();
                         match (&tx, &ack_in) {
                             (Some(tx), Some(ack)) => {
@@ -1372,9 +1612,8 @@ impl<'g> NemoChonk<'g> {
                                 }
                             }
                             _ => {
-                                if ci + 1 == chunks.len() {
-                                    last = self.head(&x, toks.len(), 1, &mut none)?.pop().unwrap_or_default();
-                                }
+                                let want = if ci + 1 == chunks.len() { 1 } else { 0 };
+                                last = self.head(sess, toks, &x, toks.len(), p0, want, &mut none)?.pop().unwrap_or_default();
                             }
                         }
                     }
@@ -1413,7 +1652,7 @@ impl<'g> NemoChonk<'g> {
             let need: u64 = (d.lb..d.le).map(|l| match g.mixers[l] {
                 Mixer::Attn => (max_ctx * g.kv_token_bytes()) as u64,
                 Mixer::Gdp => g.gdp_state_bytes() as u64,
-            }).sum();
+            }).sum::<u64>() + if d.le == g.layers && self.mtp.is_some() { (max_ctx * g.kv_token_bytes()) as u64 } else { 0 };
             let (total, free) = d.gpu.memory()?;
             let free = free.unwrap_or(total);
             if need + (1536 << 20) > free {
@@ -1436,7 +1675,18 @@ impl<'g> NemoChonk<'g> {
                 }
             });
         }
-        Ok(Session { pos: 0, max_ctx, layers, last_rows: 0 })
+        let mtp = match &self.mtp {
+            Some(_) => {
+                let gpu = &self.devs[self.devs.len() - 1].gpu;
+                let ms = MtpState { k: DevBuf::new(gpu, max_ctx * g.head * 2)?, v: DevBuf::new(gpu, max_ctx * g.head * 2)?, ik: DevBuf::new(gpu, max_ctx * g.idx_head * 2)?,
+                                    pending: DevBuf::f32(gpu, g.n_embd)?, chain: DevBuf::f32(gpu, g.n_embd)? };
+                ms.pending.fill(0)?;
+                Some(ms)
+            }
+            None => None,
+        };
+        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Session { pos: 0, max_ctx, layers, last_rows: 0, id, mtp })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -1445,6 +1695,9 @@ impl<'g> NemoChonk<'g> {
                 conv.fill(0)?;
                 s.fill(0)?;
             }
+        }
+        if let Some(ms) = &s.mtp {
+            ms.pending.fill(0)?;
         }
         s.pos = 0;
         s.last_rows = 0;
@@ -1469,6 +1722,12 @@ impl<'g> NemoChonk<'g> {
                 }
                 _ => return Err(e("sessions of other shapes")),
             }
+        }
+        if let (Some(d), Some(sm)) = (&dst.mtp, &src.mtp) {
+            d.k.copy_within(0, &sm.k, 0, src.pos * g.head * 2)?;
+            d.v.copy_within(0, &sm.v, 0, src.pos * g.head * 2)?;
+            d.ik.copy_within(0, &sm.ik, 0, src.pos * g.idx_head * 2)?;
+            d.pending.copy_within(0, &sm.pending, 0, g.n_embd * 4)?;
         }
         dst.pos = src.pos;
         dst.last_rows = 0;
@@ -1500,21 +1759,17 @@ impl<'g> NemoChonk<'g> {
         self.pass(s, tokens, n_out, tap)
     }
 
-    /// Back to the first `keep` rows of the session's last pass: only the whole pass (the delta-product states keep no
-    /// snapshots without drafts)
     pub fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
-        if keep == s.last_rows {
-            return Ok(());
-        }
-        Err(e(format!("nemochonk: a rollback to {keep} of a pass of {} rows (no drafts: passes are not rolled back)", s.last_rows)))
+        let _w = self.work.lock().unwrap();
+        self.rollback_in(s, keep)
     }
 
     pub fn has_draft(&self) -> bool {
-        false
+        self.drafts > 0
     }
 
     pub fn max_verify(&self) -> usize {
-        1
+        self.drafts + 1
     }
 
     pub fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
@@ -1525,18 +1780,45 @@ impl<'g> NemoChonk<'g> {
         Ok(out)
     }
 
-    /// The next committed token
+    /// The next committed token(s). With drafts: [token, drafts] in one pass, each row's token drawn as plain sampling
+    /// would draw it, the drafts kept while they match (what is committed is distributed as without drafts)
     pub fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let _w = self.work.lock().unwrap();
+        let drafting = d.mtp && self.drafts > 0 && s.mtp.is_some();
         let out = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => vec![smp.sample(&l)],
             (None, Some(x)) => {
-                let logits = self.pass_in(s, &[x], 1, tap)?;
-                vec![smp.sample(logits.last().ok_or_else(|| e("no logits"))?)]
+                let mut rows = vec![x];
+                if drafting {
+                    rows.extend(d.drafts.iter().take(s.max_ctx.saturating_sub(s.pos + 1)));
+                }
+                d.drafts.clear();
+                let logits = self.pass_in(s, &rows, rows.len(), tap)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for (i, l) in logits.iter().enumerate() {
+                    let y = smp.sample(l);
+                    out.push(y);
+                    if i + 1 < rows.len() {
+                        d.drafted += 1;
+                        if y == rows[i + 1] {
+                            d.accepted += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if out.len() < rows.len() {
+                    self.rollback_in(s, out.len())?;
+                }
+                out
             }
             (None, None) => return Err(e("a decoder with nothing to draw from")),
         };
-        d.next = out.last().copied();
+        let tail = *out.last().ok_or_else(|| e("no token"))?;
+        d.next = Some(tail);
+        if drafting {
+            d.drafts = self.draft_in(s, tail)?;
+        }
         Ok(out)
     }
 
@@ -1560,6 +1842,16 @@ impl<'g> NemoChonk<'g> {
                     }
                 }
             }
+        }
+        if let Some(ms) = &s.mtp {
+            for (c, w) in [(&ms.k, g.head), (&ms.v, g.head), (&ms.ik, g.idx_head)] {
+                let mut b = vec![0u8; s.pos * w * 2];
+                c.read(0, &mut b)?;
+                bufs.push(b);
+            }
+            let mut b = vec![0u8; g.n_embd * 4];
+            ms.pending.read(0, &mut b)?;
+            bufs.push(b);
         }
         let bytes = bufs.iter().map(|b| b.len()).sum();
         Ok(Checkpoint { pos: s.pos, bufs, bytes })
@@ -1593,6 +1885,17 @@ impl<'g> NemoChonk<'g> {
                 }
             }
         }
+        if let Some(ms) = &s.mtp {
+            for (c, w) in [(&ms.k, g.head), (&ms.v, g.head), (&ms.ik, g.idx_head)] {
+                let b = it.next().ok_or_else(|| e("a checkpoint without the draft block's caches"))?;
+                if b.len() != ck.pos * w * 2 {
+                    return Err(e("a checkpoint of another shape"));
+                }
+                c.write(0, b)?;
+            }
+            let b = it.next().ok_or_else(|| e("a checkpoint without the draft block's state"))?;
+            ms.pending.write(0, b)?;
+        }
         s.pos = ck.pos;
         s.last_rows = 0;
         Ok(())
@@ -1608,6 +1911,53 @@ impl<'g> NemoChonk<'g> {
             })
             .collect()
     }
+}
+
+/// An attention layer (blk.l) with its indexer onto the GPU
+fn load_attn(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, g: &Geometry, l: usize, loaded: &std::cell::Cell<u64>) -> Result<Attn> {
+    let w = |s: &str| format!("blk.{l}.{s}.weight");
+    let read = |name: &str| -> Result<Mat> { vec_mat(f, gpu, k, name, loaded) };
+    let idx = Indexer {
+        q_norm: read(&w("indexer.q_norm"))?.buf,
+        q_norm_b: read(&format!("blk.{l}.indexer.q_norm.bias"))?.buf,
+        k_norm: read(&w("indexer.k_norm"))?.buf,
+        k_norm_b: read(&format!("blk.{l}.indexer.k_norm.bias"))?.buf,
+        q_b: read(&w("indexer.attn_q_b"))?,
+        k: read(&w("indexer.attn_k"))?,
+        proj: read(&w("indexer.proj"))?,
+    };
+    let a = Attn { q: read(&w("attn_q"))?, k: read(&w("attn_k"))?, v: read(&w("attn_v"))?, o: read(&w("attn_output"))?, idx };
+    if a.q.rows != g.heads * g.head || a.k.rows != g.head || a.v.rows != g.head || a.idx.q_b.rows != g.idx_heads * g.idx_head || a.idx.k.rows != g.idx_head
+        || a.idx.proj.rows != g.idx_heads {
+        return Err(e(format!("layer {l}: attention projections of {} / {} / {} rows, indexer {} / {} / {}", a.q.rows, a.k.rows, a.v.rows, a.idx.q_b.rows,
+                             a.idx.k.rows, a.idx.proj.rows)));
+    }
+    Ok(a)
+}
+
+/// A latent-MoE layer (blk.l) onto the GPU: the router, its bias, the latent projections and norm, the experts, the
+/// shared expert; `route_read` the trunk's read of the streams its routing takes
+fn load_moe(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, g: &Geometry, l: usize, route_read: Option<Read>, loaded: &std::cell::Cell<u64>) -> Result<Moe> {
+    let w = |s: &str| format!("blk.{l}.{s}.weight");
+    let read = |name: &str| -> Result<Mat> { vec_mat(f, gpu, k, name, loaded) };
+    let m = Moe {
+        route_read,
+        router: read(&w("ffn_gate_inp"))?,
+        bias: read(&format!("blk.{l}.exp_probs_b.bias"))?.buf,
+        to_latent: read(&w("ffn_latent_down"))?,
+        from_latent: read(&w("ffn_latent_up"))?,
+        routed_norm: read(&w("ffn_routed_norm"))?.buf,
+        up: experts(f, gpu, &w("ffn_up_exps"), loaded)?,
+        down: experts(f, gpu, &w("ffn_down_exps"), loaded)?,
+        sh_up: read(&w("ffn_up_shexp"))?,
+        sh_down: read(&w("ffn_down_shexp"))?,
+    };
+    if m.router.rows != g.experts || m.router.ty != GType::F32 || m.up.rows != g.n_ff_exp || m.up.cols != g.latent || m.down.rows != g.latent
+        || m.down.cols != g.n_ff_exp {
+        return Err(e(format!("layer {l}: the experts' shapes ({} x {} up, {} x {} down, a router of {} {}) are not the metadata's", m.up.rows, m.up.cols,
+                             m.down.rows, m.down.cols, m.router.rows, m.router.ty.name())));
+    }
+    Ok(m)
 }
 
 /// A tensor's shape (outermost first) without its outer dimensions of 1 (the aimlapi file writes every tensor as 4-D,

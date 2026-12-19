@@ -20,6 +20,7 @@ pub const ARCH: &str = "nemochonk";
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_NC_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default the largest of 2048, 1024, 512 that fits)", at: At::Load },
+    EngineOption { name: "drafts", env: "NS_NC_DRAFTS", value: "N", help: "tokens drafted a step with the MTP block, when the file has one (default 3, at most 7; 0: none)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -34,7 +35,7 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
                 on one key head, no positions, DSA top {} of {} indexer heads; {} latent MoE: {} of {} experts of {} in a latent of {} + a shared one; {} dense \
                 of {}), vocabulary {}, context {}{}", g.layers, g.n_embd, g.count_mixer(Mixer::Gdp), g.gheads, g.gdv, g.updates, g.count_mixer(Mixer::Attn),
                g.heads, g.head, g.top_k, g.idx_heads, g.count_ffn(Ffn::Moe), g.used, g.experts, g.n_ff_exp, g.latent, g.count_ffn(Ffn::Dense), g.n_ff, g.vocab,
-               g.ctx, if g.nextn > 0 { format!(", {} MTP block(s) (not run)", g.nextn) } else { String::new() }))
+               g.ctx, if g.nextn > 0 { format!(", {} MTP block(s)", g.nextn) } else { String::new() }))
 }
 
 fn load<'g>(f: &'g Gguf, gpus: &[Arc<nextsycl_core::Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Box<dyn Engine + 'g>> {
@@ -110,7 +111,8 @@ impl Engine for engine::NemoChonk<'_> {
         engine::NemoChonk::max_verify(self)
     }
     fn cache_fingerprint(&self) -> String {
-        "nemochonk f16-kv f16-idx f32-gdp nsnck-1".into()
+        // checkpoints hold the draft block's caches too when it is loaded
+        if self.has_draft() { "nemochonk f16-kv f16-idx f32-gdp nsnck-1 mtp".into() } else { "nemochonk f16-kv f16-idx f32-gdp nsnck-1".into() }
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
         Ok(Session::new(engine::NemoChonk::session(self, max_ctx)?))
@@ -144,11 +146,11 @@ impl Engine for engine::NemoChonk<'_> {
         }
         engine::NemoChonk::forward_batch(self, &mut own, tokens, tap)
     }
-    fn decoder(&self, logits: Vec<f32>, _draft: bool) -> Decoder {
-        Decoder::new(engine::Decoder::new(logits))
+    fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
+        Decoder::new(engine::Decoder::new(logits, draft))
     }
-    fn decoder_after(&self, next: u32, _draft: bool) -> Decoder {
-        Decoder::new(engine::Decoder::after(next))
+    fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
+        Decoder::new(engine::Decoder::after(next, draft))
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let d = d.get_mut::<engine::Decoder>().ok_or_else(|| nextsycl_core::Error("a decoder of another engine".into()))?;
