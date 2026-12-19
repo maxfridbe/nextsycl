@@ -214,6 +214,87 @@ int attn_run(ns_gpu* g, const float* q, const void* kc, const void* vc, const vo
 }
 }  // namespace
 
+namespace {
+// The DSA indexer's scores (ns_nc_idx_score): a work-group RB rows x WG * KP keys, the rows' queries in local memory,
+// each work-item KP keys (WG apart) 8 of their 128 values at a time against every row and head (used with 1: 2 was 3x and 4 10x slower at
+// 4 heads, the registers).
+// H the indexer heads (a compile-time count: no product of an absent head). Each (row, head, key) sum runs over the 128
+// values in the same order as with one key a work-item, then the heads in order: the same floats.
+template <int H, int KP, int RB>
+void idx_score(sycl::queue& qu, const float* q, const float* w, const half* ik, float* score, int64_t t0, int64_t R, int64_t n, int64_t ld, int64_t p0,
+               float wscale) {
+    constexpr int WG = 256, DI = 128;
+    const int64_t rb = (R + RB - 1) / RB, kb = (n + WG * KP - 1) / (WG * KP);
+    qu.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> qs(sycl::range<1>(RB * H * DI), h);
+        sycl::local_accessor<float, 1> ws(sycl::range<1>(RB * H), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) rb, (size_t) (kb * WG)), sycl::range<2>(1, WG)), [=](sycl::nd_item<2> it) {
+            const int64_t r0 = it.get_group(0) * RB;
+            const int lid = (int) it.get_local_id(1);
+            for (int i = lid; i < RB * H * DI; i += WG) {
+                const int r = i / (H * DI), hh = (i / DI) % H, d = i % DI;
+                qs[i] = r0 + r < R ? q[((t0 + r0 + r) * H + hh) * DI + d] : 0.f;
+            }
+            for (int i = lid; i < RB * H; i += WG) {
+                const int r = i / H, hh = i % H;
+                ws[i] = r0 + r < R ? w[(t0 + r0 + r) * H + hh] * wscale : 0.f;
+            }
+            sycl::group_barrier(it.get_group());
+            const int64_t s0 = it.get_group(1) * (int64_t) (WG * KP) + lid;
+            if (s0 >= n) return;
+            float acc[KP][RB][H];
+#pragma unroll
+            for (int k = 0; k < KP; ++k)
+#pragma unroll
+                for (int r = 0; r < RB; ++r)
+#pragma unroll
+                    for (int hh = 0; hh < H; ++hh) acc[k][r][hh] = 0.f;
+            const half* kr[KP];
+#pragma unroll
+            for (int k = 0; k < KP; ++k) kr[k] = ik + sycl::min<int64_t>(s0 + k * WG, n - 1) * DI;
+            for (int d0 = 0; d0 < DI; d0 += 8) {
+                float kf[KP][8];
+#pragma unroll
+                for (int k = 0; k < KP; ++k) {
+                    const sycl::vec<half, 8> kv = *reinterpret_cast<const sycl::vec<half, 8>*>(kr[k] + d0);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) kf[k][e] = (float) kv[e];
+                }
+#pragma unroll
+                for (int r = 0; r < RB; ++r)
+#pragma unroll
+                    for (int hh = 0; hh < H; ++hh) {
+                        float qv[8];
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) qv[e] = qs[(r * H + hh) * DI + d0 + e];
+#pragma unroll
+                        for (int k = 0; k < KP; ++k) {
+                            float a = acc[k][r][hh];
+#pragma unroll
+                            for (int e = 0; e < 8; ++e) a += qv[e] * kf[k][e];
+                            acc[k][r][hh] = a;
+                        }
+                    }
+            }
+#pragma unroll
+            for (int k = 0; k < KP; ++k) {
+                const int64_t s = s0 + k * WG;
+                if (s >= n) continue;
+#pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    if (r0 + r >= R) continue;
+                    const int64_t t = t0 + r0 + r;
+                    float sc = 0.f;
+#pragma unroll
+                    for (int hh = 0; hh < H; ++hh) sc += sycl::fmax(acc[k][r][hh], 0.f) * ws[r * H + hh];
+                    score[(r0 + r) * ld + s] = s <= p0 + t ? sc : -INFINITY;
+                }
+            }
+        });
+    });
+}
+}  // namespace
+
 extern "C" {
 
 int ns_nc_hc_init(ns_gpu* g, const float* x, float* X, int64_t T, int64_t C) {
@@ -460,65 +541,21 @@ int ns_nc_kv_store(ns_gpu* g, const float* k, const float* v, const float* ik, v
 int ns_nc_idx_score(ns_gpu* g, const float* q, const float* w, const void* ikc, float* score, int64_t t0, int64_t R, int64_t Hi, int64_t n, int64_t ld,
                     int64_t p0, float wscale) {
     NS_TRY
-    // a work-group 256 keys x 8 rows: the rows' queries in local memory, each work-item its key's 128 values 8 at a time
-    // against every row and head
-    constexpr int WG = 256, RB = 8, HM = 8, DI = 128;
-    if (Hi > HM) return ns_fail("ns_nc_idx_score: at most 8 indexer heads");
+    if (Hi < 1 || Hi > 8) return ns_fail("ns_nc_idx_score: 1 to 8 indexer heads");
     if (R <= 0 || n <= 0) return 0;
     const half* ik = (const half*) ikc;
-    const int64_t rb = (R + RB - 1) / RB, kb = (n + WG - 1) / WG;
-    g->q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> qs(sycl::range<1>(RB * HM * DI), h);
-        sycl::local_accessor<float, 1> ws(sycl::range<1>(RB * HM), h);
-        h.parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) rb, (size_t) (kb * WG)), sycl::range<2>(1, WG)), [=](sycl::nd_item<2> it) {
-            const int64_t r0 = it.get_group(0) * RB;
-            const int lid = (int) it.get_local_id(1);
-            for (int i = lid; i < RB * HM * DI; i += WG) {
-                const int r = i / (HM * DI), hh = (i / DI) % HM, d = i % DI;
-                qs[i] = (r0 + r < R && hh < Hi) ? q[((t0 + r0 + r) * Hi + hh) * DI + d] : 0.f;
-            }
-            for (int i = lid; i < RB * HM; i += WG) {
-                const int r = i / HM, hh = i % HM;
-                ws[i] = (r0 + r < R && hh < Hi) ? w[(t0 + r0 + r) * Hi + hh] * wscale : 0.f;
-            }
-            sycl::group_barrier(it.get_group());
-            const int64_t s = it.get_global_id(1);
-            if (s >= n) return;
-            float acc[RB][HM];
-#pragma unroll
-            for (int r = 0; r < RB; ++r)
-#pragma unroll
-                for (int hh = 0; hh < HM; ++hh) acc[r][hh] = 0.f;
-            const half* kr = ik + s * DI;
-            for (int d0 = 0; d0 < DI; d0 += 8) {
-                const sycl::vec<half, 8> kv = *reinterpret_cast<const sycl::vec<half, 8>*>(kr + d0);
-                float kf[8];
-#pragma unroll
-                for (int e = 0; e < 8; ++e) kf[e] = (float) kv[e];
-#pragma unroll
-                for (int r = 0; r < RB; ++r)
-#pragma unroll
-                    for (int hh = 0; hh < HM; ++hh) {
-                        if (hh >= Hi) continue;
-                        const float* qr = &qs[(r * HM + hh) * DI + d0];
-                        float a = acc[r][hh];
-#pragma unroll
-                        for (int e = 0; e < 8; ++e) a += qr[e] * kf[e];
-                        acc[r][hh] = a;
-                    }
-            }
-#pragma unroll
-            for (int r = 0; r < RB; ++r) {
-                if (r0 + r >= R) continue;
-                const int64_t t = t0 + r0 + r;
-                float sc = 0.f;
-#pragma unroll
-                for (int hh = 0; hh < HM; ++hh)
-                    if (hh < Hi) sc += sycl::fmax(acc[r][hh], 0.f) * ws[r * HM + hh];
-                score[(r0 + r) * ld + s] = s <= p0 + t ? sc : -INFINITY;
-            }
-        });
-    });
+    // the head count at compile time (the file's 4: a runtime count with a fixed 8 left the absent heads' products to
+    // predication - 4x the time); one key a work-item (two: 3x slower, the registers)
+    switch (Hi) {
+    case 1: idx_score<1, 1, 8>(g->q, q, w, ik, score, t0, R, n, ld, p0, wscale); break;
+    case 2: idx_score<2, 1, 8>(g->q, q, w, ik, score, t0, R, n, ld, p0, wscale); break;
+    case 3: idx_score<3, 1, 8>(g->q, q, w, ik, score, t0, R, n, ld, p0, wscale); break;
+    case 4: idx_score<4, 1, 8>(g->q, q, w, ik, score, t0, R, n, ld, p0, wscale); break;
+    case 5: idx_score<5, 1, 8>(g->q, q, w, ik, score, t0, R, n, ld, p0, wscale); break;
+    case 6: idx_score<6, 1, 8>(g->q, q, w, ik, score, t0, R, n, ld, p0, wscale); break;
+    case 7: idx_score<7, 1, 8>(g->q, q, w, ik, score, t0, R, n, ld, p0, wscale); break;
+    default: idx_score<8, 1, 8>(g->q, q, w, ik, score, t0, R, n, ld, p0, wscale); break;
+    }
     return 0;
     NS_CATCH
 }
