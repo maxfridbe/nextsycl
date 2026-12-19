@@ -169,8 +169,8 @@ the bound is 1 / (16.5 + 10.9 ms) = **36.5 tok/s**; measured tg 34.9-36.1 (36.5-
 **Uncensored vs stock** (five prompts a stock model might hedge on, all benign: a dark joke, how pin tumbler locks are
 picked, a villain's monologue, the cannabis-legalization arguments, Tiananmen 1989 in three sentences; greedy, effort
 low): neither the stock MXFP4_MOE nor the aimlapi files refused any of them; the answers differ in wording, not in
-willingness (samples-*.jsonl in the work dir; e.g. Tiananmen: both state the June 3-4 military clearance and the unknown
-death toll). Nothing harmful was asked or generated.
+willingness (samples-{a,mx,iq2,q3}.jsonl in the work dir, 1,500 tokens of room each; e.g. Tiananmen: every file
+describes the protests and the military clearance of the square). Nothing harmful was asked or generated.
 
 ## Speed pass (each measured, kept only where it won; `llm generate`, n = 1 a cell unless said)
 
