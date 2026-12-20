@@ -278,6 +278,107 @@ routed experts' XMX products 40%, the delta-product scan 9%, conv / norms / inde
 attention kernel (a faster XMX form than the one tried), a chunked delta-product scan for prompts (nemotronh's Mamba
 lesson), decode graphs.
 
+## Vision (pictures in chat)
+
+The GGUFs above are text only; the Preview's vision tower is in mistralai/NemoChonk-Nano-95B-A7B-Preview
+(consolidated-00003: 276 tensors) and in Unsloth's **mmproj-BF16.gguf** (revision 230bd636, 3,375,479,264 bytes, sha256
+6bbdcc3e...; `clip.projector_type pixtral`), which is what the cards use: every tensor of it is **bit for bit** the
+original's (checked tensor by tensor against a range-fetch of consolidated-00003; q/k in Mistral's own interleaved-rope
+layout, the merger's columns in torch's unfold order), so BF16 loses nothing and needs no conversion; ggml-org's Q8_0
+(1.8 GB) would. The uncensored edit leaves the tower alone (it is not in the aimlapi files): the original tower with the
+uncensored language model is checked below by what it answers.
+
+**The path** (`llm/nemochonk/src/vision.rs`, kernels `kernels/llm/nemochonk/silo/vision.cpp` / `ncv.h` in the silo; the
+products are the shared half / batch GEMMs and RMS norm):
+
+- mistral_common's ImageEncoder: longer side at most 1540 (both sides / ratio, Python's round), then a grid of 28-pixel
+  units covering the picture (`(w - 1) / 28 + 1` across), resized to it with **OpenCV's** INTER_CUBIC on float RGB
+  (transparency on white), CLIP mean / std. The span: each row of units as `IMG_BIT` ids (the picture's key and the
+  unit's place: the same picture the same ids, so prompt caching holds), `[IMG_BREAK]` after each row, the last one
+  `[IMG_END]`; the server's marker is the template's `[IMG]`. A picture is `lh x (lw + 1)` positions: 546 for 700 x 577,
+  3,080 at most (55 x 55 units).
+- mistral_inference's VisionTransformer: patch product, ln_pre RMS norm, 30 blocks of 2048 (16 heads of 128; 2-D RoPE on
+  interleaved pairs, rows on the first 32 pairs, columns on the rest; SwiGLU 6144), then pre_mm_projector_norm, the 2 x 2
+  patch merger (8192 -> 2048) and the adapter w_out(gelu_tanh(w_in)) to 3072 (params.json:
+  projector_gelu_tanh_approximate).
+- Memory: the matrices (3.14 GiB) pinned in host memory at load (`NS_NC_VISION_PIN`, default on; skipped when it would
+  leave less than 8 GiB of MemAvailable: then each picture reads them from the file), copied a block at a time into the
+  **first GPU's prompt arena** (1,143 MiB at 2,048-row chunks) - **no VRAM of its own**: the load plan and the free VRAM
+  after the load are the text card's (IQ2_XXS on the B70 with the tower: 4.4 GiB free after the load, as without it; the
+  B70 reads the chart right, its tower 0.44 s). The largest picture's work is
+  1,100 MiB of the arena; a smaller arena (`NS_NC_CHUNK`) caps the side at load so a picture always fits.
+- The SwiGLU's half product: the last block's values reach ~1.7e5, past half's range (the whole tower went to inf on a
+  924 x 924 cat); each row is scaled by a power of two into range and the down product's row scaled back
+  (`ns_ncv_swiglu_f16` / `ns_ncv_add_scaled`; 1 for nearly every row).
+
+**Reference**: `reference/nemochonk/vis-fetch.py` (the tower's tensors from consolidated-00003 by HTTP range, 3.34 GB) and
+`vis-ref.py` (mistral_common 1.13.1's ImageEncoder + mistral_inference 1.6.0's VisionTransformer / PatchMerger /
+VisionLanguageAdapter on those weights, float32, CPU, memory-capped; xformers replaced by SDPA: one picture attends to
+itself whole; both Apache-2.0). `the_tower_on_a_gpu` (`cargo test -p nextsycl-llm-nemochonk`, NS_NC_FILE /
+NS_NC_VISION / NS_NC_VISION_PICS / NS_NC_VISION_REF) compares the span, the pixels and the rows. Also llama.cpp's mtmd at
+PR 35025's head (`pixtral` projector, CPU, `reference/qwen4/q4-vis-ref.sh` with this card's files): it works now (it
+reads the chart right), so it is a second reference for the rows and the greedy text; it puts the mmproj's own
+`v.token_embd.img_break` row at each break where Mistral's code (and this engine) embed the `[IMG_BREAK]` token.
+
+**Tower parity** (B65, 2026-12-19; rows = the 3072-wide rows the language model reads; cosine whole, and per unit the
+least and the mean):
+
+| picture | units (positions) | from the reference's pixels | from ours (our decode + resize) | pixels vs the reference's |
+|---|---|---|---|---|
+| chart.png 800 x 560 (a bar chart) | 29 x 20 (600) | 0.99994 (least 0.9919, mean 0.99992) | 0.99991 (0.981, 0.99990) | worst 1.2e-4 |
+| receipt.png 620 x 760 (text) | 23 x 28 (672) | 0.99995 (0.983, 0.99991) | 0.99996 (0.978, 0.99990) | worst 1.3e-4 |
+| a labrador, JPEG 700 x 577 | 25 x 21 (546) | 0.99987 (0.980, 0.99994) | 0.98897 (0.524, 0.98499) | worst 0.071, mean 0.0043 |
+| a cat, JPEG 1600 x 1598 | 55 x 55 (3,080) | 0.99933 (0.545, 0.99929) | 0.99813 (0.568, 0.99816) | worst 0.041 |
+| the cat as PNG 924 / 1176 / 1316 | 33 / 42 / 47 a side | 0.99982 / 0.99988 / 0.99936 | 0.99985 / 0.99989 / 0.99934 | worst 6e-5 |
+
+Against llama.cpp's mtmd rows of the chart (its own tower, bf16 accumulation, its own resize; break rows left out):
+this engine 0.99710 (mean a unit 0.99683), Mistral's own float32 code 0.99721 (0.99697) - the engine sits with the
+reference, both a little apart from llama.cpp.
+
+The few weak units (16 of 2,209 below 0.99 at 1316, the least 0.36) are the tower's high-norm "sink" units, where
+precision tells: the reference run in **bfloat16** (the model's own precision, `vis-ref.py --bf16`) is much further from
+the float32 one (whole 0.9846, 322 units below 0.99, the least 0.10) than this engine is (0.99938, 16, 0.36). The JPEG
+rows differ by the decoder (the `image` crate against PIL's libjpeg-turbo: a few levels on chroma edges), not the
+resize: PNGs match to 1e-4.
+
+**End to end** (greedy, effort low; `llm generate --image` on the IQ2_XXS and a test server on the Q4_K_M over both cards
+with OpenAI `image_url` data-URL parts, `vsteps.py`):
+
+| prompt | IQ2_XXS (one card) | Q4_K_M (B65 + B70, through /v1/chat/completions) |
+|---|---|---|
+| chart: "What does this chart show? Give the value of each bar." | Fruit sold on Monday: Apples 12, Bananas 7, Cherries 15, Dates 4 (all right) | the same four values + "Total: 38" (right) |
+| receipt: "Transcribe this receipt exactly, line by line." | all 13 lines exact | all 13 lines exact |
+| labrador: "Describe this photo in two sentences." | a light tan dog in profile on green grass, floppy ears, curved tail | "A yellow Labrador Retriever stands in profile on a green lawn, looking off to the left..." |
+| cat: "What animal is this, and what colour are its eyes?" | an orange/ginger cat, green eyes | an orange (ginger) cat, eyes greenish-yellow |
+| two pictures (labrador, cat): "What animal is in each? How do they differ?" | a dog full-body on grass / a cat close-up, ears, whiskers, tail | the same, the Labrador named |
+| turn 2 on the chart: "Which fruit sold the most, and how many more than the fewest?" | - | Cherries, 15, 11 more than Dates (4) |
+
+llama.cpp's mtmd (Q4_K_M, CPU) on the chart prompt reads it the same way (`[THINK]... Fruit sold on Monday. Apples 12
+Bananas 7 Cherries 15 Dates 4. Could mention total 38`); its greedy text has near ties from the fifth token (gaps 0.15-0.4),
+so the texts part there as the text-only checks did.
+
+**Prompt caching** (directive 1): a picture's ids are the same each time, so a turn after a picture reuses it: the
+chart's second turn reused 628 of 696 positions (the whole first turn, picture included: 68 fed in 0.5 s). The same
+single-turn picture prompt sent twice reuses nothing, as for text (the server always feeds at least the last token, and a
+one-turn prompt has no checkpoint before its picture), but its rows are not made again (kept with the picture: 628
+positions fed in 0.6 s against 1.5 s the first time).
+
+**Cost per picture** (B65; the tower alone, warm; the prompt pass after it at the model's own pp):
+
+| picture | patches | units / positions | tower |
+|---|---|---|---|
+| 700 x 577 | 2,100 | 525 / 546 | 0.41 s |
+| 800 x 560 | 2,320 | 580 / 600 | 0.45 s |
+| 620 x 760 | 2,576 | 644 / 672 | 0.51 s |
+| 924 x 924 | 4,356 | 1,089 / 1,122 | 1.00 s |
+| 1176 x 1176 | 7,056 | 1,764 / 1,806 | 2.16 s |
+| 1316 x 1316 | 8,836 | 2,209 / 2,256 | 3.14 s |
+| 1540 x 1540 (the largest) | 12,100 | 3,025 / 3,080 | 5.69 s |
+
+Of each, 0.13-0.14 s is copying the matrices from pinned memory; past ~2,500 patches the float32 attention (scores
+materialised a block of rows at a time) dominates - a flash-style XMX attention is the next speed-up. Through the server
+(Q4_K_M): the chart's 628-token prompt read in 1.5 s with its picture, the cat's 3,107 in 7.6 s; tg unchanged (~60).
+
 ## Not verified
 
 - Contexts past 716,800 (the 700K cards; the model's own limit is 1,048,576). The needles at 700K are n = 1 a size (3
@@ -292,7 +393,8 @@ lesson), decode graphs.
   of the PR was tried.
 - The Q3_K_M host tier with production's other models in host memory (sized from MemAvailable at load, refused when the
   pinned bytes + 8 GiB do not fit; MemAvailable was 56 GiB in every run).
-- Images (the files are text only).
+- Pictures: no LM-side logit comparison with a picture (llama.cpp's mtmd lays out `[IMG_BREAK]` from the mmproj, not the
+  token); the JPEG decoder is not libjpeg-turbo; the -700k cards' vision entries.
 
 ## Gotchas
 
