@@ -1,0 +1,35 @@
+# Muse Glimmer 1.5 30B Abliterated Q6_K (the B70 alone, its DFlash2 drafter, pictures)
+# model card (model-cards/README.md). Port notes, parity and measurements: docs/ports/muse-glimmer-1.5.md.
+id: museglimmer_museglimmer_30b_q6k_muse-glimmer-1.5-abliterated-b70
+kind: llm
+family: Muse
+released: 2026-12-10             # Hugging Face createdAt of meta-models/Muse-Glimmer-1.5-30B (the original model)
+tags: [uncensored]
+arch: muse-glimmer.1.5
+base_model: Muse-Glimmer-1.5-30B   # image.describe: the language model it is
+license: apache-2.0
+commercial: true
+license_note: 'Meta''s Muse Glimmer 1.5 30B is Apache-2.0 (meta-models/Muse-Glimmer-1.5-30B; Meta''s usage policy unchanged); mrfakename''s abliterated GGUFs state the same. Refusals are removed: lawful use is on the user.'
+title: Muse Glimmer 1.5 30B Abliterated Q6_K (the B70 alone, its DFlash2 drafter, pictures)
+summary: 'Muse Glimmer 1.5 30B abliterated at Q6_K (22.9 GB) on the B70 alone with its DFlash2 drafter, 480K + 32K, pictures. On the bench: tg 51-96 drafted (20 plain), pp 1,040-1,150.'
+about: 'Meta''s dense agentic Muse Glimmer 1.5 30B (52 layers of gated attention, 39 over a 2,048 window, 13 full; a dense SwiGLU; a 1M-token context), abliterated by mrfakename (refusals removed along a rank-2 direction). It reasons on a to=self channel, answers on to=user, calls tools in ATEM; it reads pictures with Meta''s vision tower (run in the prompt arena a picture at a time); Meta''s DFlash2 drafter drafts 15 tokens a step, verified exactly.'
+gpus: '0'
+ctx: '491520,32768'
+tools: true
+tasks: true
+env:
+  NS_MG_DRAFT: '{draft}'        # the DFlash2 drafter (15 drafts a step, verified exactly)
+  NS_MG_VISION: '{vision}'      # the vision tower: run in the prompt arena a picture at a time, no VRAM of its own
+silo:
+  name: museglimmer
+  required: false               # the shared kernels run it too, without drafts and slower
+files:
+  model:
+    key: mg15-q6
+    url: https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF/resolve/765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64/Muse-Glimmer-1.5-30B-abliterated-Q6_K.gguf
+    size: 22867239808
+    sha256: 8628b2af2c89d235bca7ed3f052ece4a182ed78be67d985edc900cf563ce00ca
+    path: muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-abliterated-Q6_K.gguf
+  draft: mg15-dflash
+  vision: mg15-mmproj
+guide: guides/chat.md

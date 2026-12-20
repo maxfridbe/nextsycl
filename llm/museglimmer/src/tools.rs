@@ -52,7 +52,7 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
     }
     for name in &names {
         let Some(t) = f.tensor(name) else { continue };
-        let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
+        let (rows, cols) = (t.dims()[0] as usize, t.dims()[1] as usize);
         let raw = f.read(t).map_err(|x| x.0)?;
         let src = DevBuf::new(&g, raw.len()).map_err(e)?;
         src.write(0, &raw).map_err(e)?;

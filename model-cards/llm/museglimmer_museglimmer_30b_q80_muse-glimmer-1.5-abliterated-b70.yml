@@ -1,0 +1,30 @@
+# Muse Glimmer 1.5 30B Abliterated Q8_0 (the B70 alone, its DFlash2 drafter, pictures)
+# model card (model-cards/README.md). Port notes, parity and measurements: docs/ports/muse-glimmer-1.5.md.
+id: museglimmer_museglimmer_30b_q80_muse-glimmer-1.5-abliterated-b70
+kind: llm
+family: Muse
+released: 2026-12-10             # Hugging Face createdAt of meta-models/Muse-Glimmer-1.5-30B (the original model)
+tags: [uncensored]
+arch: muse-glimmer.1.5
+base_model: Muse-Glimmer-1.5-30B   # image.describe: the language model it is
+license: apache-2.0
+commercial: true
+license_note: 'Meta''s Muse Glimmer 1.5 30B is Apache-2.0 (meta-models/Muse-Glimmer-1.5-30B; Meta''s usage policy unchanged); mrfakename''s abliterated GGUFs state the same. Refusals are removed: lawful use is on the user.'
+title: Muse Glimmer 1.5 30B Abliterated Q8_0 (the B70 alone, its DFlash2 drafter, pictures)
+summary: 'The Q8_0 on the B70 alone with its DFlash2 drafter: 48K + 16K (the most beside the drafter), pictures. On the bench: tg 49-95 drafted, pp 830-910 (prompt chunks of 512).'
+about: 'Meta''s dense agentic Muse Glimmer 1.5 30B (52 layers of gated attention, 39 over a 2,048 window, 13 full; a dense SwiGLU; a 1M-token context), abliterated by mrfakename (refusals removed along a rank-2 direction). It reasons on a to=self channel, answers on to=user, calls tools in ATEM; it reads pictures with Meta''s vision tower (run in the prompt arena a picture at a time); Meta''s DFlash2 drafter drafts 15 tokens a step, verified exactly.'
+gpus: '0'
+ctx: '49152,16384'
+tools: true
+tasks: true
+env:
+  NS_MG_DRAFT: '{draft}'        # the DFlash2 drafter (15 drafts a step, verified exactly)
+  NS_MG_VISION: '{vision}'      # the vision tower: run in the prompt arena a picture at a time, no VRAM of its own
+silo:
+  name: museglimmer
+  required: false               # the shared kernels run it too, without drafts and slower
+files:
+  model: mg15-q8
+  draft: mg15-dflash
+  vision: mg15-mmproj
+guide: guides/chat.md

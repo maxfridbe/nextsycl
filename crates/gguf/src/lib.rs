@@ -355,6 +355,13 @@ impl Tensor {
     pub fn elements(&self) -> u64 {
         self.shape.iter().product()
     }
+    /// The shape without the outer dimensions of 1 that some writers pad every tensor to (ggml's four: a matrix
+    /// [6656, 202048, 1, 1] is [202048, 6656] here), at least one dimension kept - what `shape` is in files that write
+    /// only the dimensions a tensor has
+    pub fn dims(&self) -> &[u64] {
+        let lead = self.shape.iter().take(self.shape.len().saturating_sub(1)).take_while(|d| **d == 1).count();
+        &self.shape[lead..]
+    }
 }
 
 pub struct Gguf {
@@ -644,6 +651,10 @@ mod tests {
         assert!((g.arch_meta("rope.freq_base").unwrap().as_f64().unwrap() - 5e6).abs() < 1.0);
         let a = g.tensor("a").unwrap();
         assert_eq!(a.shape, vec![2, 3]);
+        assert_eq!(a.dims(), &[2, 3]);
+        let padded = Tensor { shape: vec![1, 1, 202048, 6656], ..a.clone() };
+        assert_eq!(padded.dims(), &[202048, 6656]);
+        assert_eq!(Tensor { shape: vec![1, 1], ..a.clone() }.dims(), &[1]);
         let v: Vec<f32> = g.read(a).unwrap().chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         assert_eq!(v, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
         let t = g.tensor("b").unwrap();

@@ -1,0 +1,34 @@
+# Muse Glimmer 1.5 30B Abliterated Q8_0 (the B70 alone, pictures)
+# model card (model-cards/README.md). Port notes, parity and measurements: docs/ports/muse-glimmer-1.5.md.
+id: museglimmer_museglimmer_30b_q80_muse-glimmer-1.5-abliterated-b70-nodraft
+kind: llm
+family: Muse
+released: 2026-12-10             # Hugging Face createdAt of meta-models/Muse-Glimmer-1.5-30B (the original model)
+tags: [uncensored]
+arch: muse-glimmer.1.5
+base_model: Muse-Glimmer-1.5-30B   # image.describe: the language model it is
+license: apache-2.0
+commercial: true
+license_note: 'Meta''s Muse Glimmer 1.5 30B is Apache-2.0 (meta-models/Muse-Glimmer-1.5-30B; Meta''s usage policy unchanged); mrfakename''s abliterated GGUFs state the same. Refusals are removed: lawful use is on the user.'
+title: Muse Glimmer 1.5 30B Abliterated Q8_0 (the B70 alone, pictures)
+summary: 'Muse Glimmer 1.5 30B abliterated at Q8_0 (29.6 GB, closest to the BF16) on the B70 alone, 160K + 32K, pictures; the drafter does not fit beside that much context. On the bench: tg 17-18, pp 1,040-1,155.'
+about: 'Meta''s dense agentic Muse Glimmer 1.5 30B (52 layers of gated attention, 39 over a 2,048 window, 13 full; a dense SwiGLU; a 1M-token context), abliterated by mrfakename (refusals removed along a rank-2 direction). It reasons on a to=self channel, answers on to=user, calls tools in ATEM; it reads pictures with Meta''s vision tower (run in the prompt arena a picture at a time).'
+gpus: '0'
+ctx: '163840,32768'
+tools: true
+tasks: true
+env:
+  NS_MG_DRAFTS: '0'
+  NS_MG_VISION: '{vision}'      # the vision tower: run in the prompt arena a picture at a time, no VRAM of its own
+silo:
+  name: museglimmer
+  required: false               # the shared kernels run it too, without drafts and slower
+files:
+  model:
+    key: mg15-q8
+    url: https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF/resolve/765cb7ae2727d12af19b7b1ab97ff3bab1cf8e64/Muse-Glimmer-1.5-30B-abliterated-Q8_0.gguf
+    size: 29612982656
+    sha256: 26508d4bcfb3f70f433dda195dab89aef7a5973edd5599958fac46ce68cd4566
+    path: muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-abliterated-Q8_0.gguf
+  vision: mg15-mmproj
+guide: guides/chat.md

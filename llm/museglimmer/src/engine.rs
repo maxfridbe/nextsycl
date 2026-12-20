@@ -90,7 +90,7 @@ impl Geometry {
             logit_scale: fl("logit_scale").unwrap_or(1.0),
             softcap: fl("final_logit_softcapping").unwrap_or(0.0),
             // shapes are outermost first: [vocab, n_embd]
-            vocab: f.tensor("token_embd.weight").map(|t| t.shape[0] as usize).ok_or("no token_embd.weight")?,
+            vocab: f.tensor("token_embd.weight").map(|t| t.dims()[0] as usize).ok_or("no token_embd.weight")?,
             ctx: u("context_length").unwrap_or(131_072),
         };
         if g.head != 128 || !g.heads.is_multiple_of(g.heads_kv) || !(g.heads / g.heads_kv).is_multiple_of(4) {
@@ -446,7 +446,7 @@ impl<'g> MuseGlimmer<'g> {
         };
         // its matrices (their own blocks, or requantized to Q8: about 1.07 bytes a weight), its caches, the features of a chunk
         // (DFlash2's selector codebooks stay in host memory)
-        let d_mats: u64 = dfile.as_ref().map_or(0, |d| d.tensors.iter().filter(|t| t.shape.len() == 2 && !matches!(t.name.as_str(), "selector_predecessor.weight" | "selector_successor.weight"))
+        let d_mats: u64 = dfile.as_ref().map_or(0, |d| d.tensors.iter().filter(|t| t.dims().len() == 2 && !matches!(t.name.as_str(), "selector_predecessor.weight" | "selector_successor.weight"))
             .map(|t| draft_bytes(silo, t)).sum());
         let d_targets = dfile.as_ref().and_then(|d| d.arch_meta("target_layers")).and_then(|v| v.as_array()).map_or(0, |a| a.len());
         let draft_w = d_mats + if dfile.is_some() { 128 << 20 } else { 0 };
@@ -1709,9 +1709,9 @@ impl<'g> MuseGlimmer<'g> {
 fn vec_mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, silo: Option<&ffi::Silo>, name: &str, loaded: &mut u64) -> Result<Mat> {
     let t = f.tensor(name).ok_or_else(|| e(format!("no {name}")))?;
     // outermost first: [rows (outputs), cols (inputs)]; a vector is one row
-    let (rows, cols) = match t.shape.len() {
-        1 => (1, t.shape[0] as usize),
-        _ => (t.shape[0] as usize, t.shape[1..].iter().product::<u64>() as usize),
+    let (rows, cols) = match t.dims().len() {
+        1 => (1, t.dims()[0] as usize),
+        _ => (t.dims()[0] as usize, t.dims()[1..].iter().product::<u64>() as usize),
     };
     let raw = f.read(t).map_err(|x| e(x.0))?;
     *loaded += raw.len() as u64;
@@ -1729,7 +1729,7 @@ fn vec_mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, silo: Option<&ffi::Silo>, nam
         let (own, m) = pack(gpu, s, &raw, rows, cols, name)?;
         return Ok(Mat { buf: own, ty: t.ty, rows, cols, scales: m.scales, kr: false });
     }
-    if let Some(s) = silo.filter(|s| t.shape.len() == 2 && rows.is_multiple_of(16) && unsafe { (s.kr_supported)(t.ty.code() as c_int, cols as i64) } != 0) {
+    if let Some(s) = silo.filter(|s| t.dims().len() == 2 && rows.is_multiple_of(16) && unsafe { (s.kr_supported)(t.ty.code() as c_int, cols as i64) } != 0) {
         return kpack(gpu, s, t.ty, &raw, rows, cols, name);
     }
     let buf = DevBuf::new(gpu, raw.len())?;
@@ -1774,14 +1774,14 @@ fn pack_stack(f: &Gguf, gpu: &Arc<Gpu>, s: &ffi::Silo, names: &[String], loaded:
     for n in names {
         let t = f.tensor(n).ok_or_else(|| e(format!("no {n}")))?;
         // SAFETY: arithmetic only.
-        let kq = unsafe { (s.kr_supported)(t.ty.code() as c_int, t.shape[1..].iter().product::<u64>() as i64) } != 0;
-        if t.ty != ty || t.shape.len() != 2 || !t.shape[0].is_multiple_of(16) || !(t.ty == GType::Q8_0 || kq) {
+        let kq = unsafe { (s.kr_supported)(t.ty.code() as c_int, t.dims()[1..].iter().product::<u64>() as i64) } != 0;
+        if t.ty != ty || t.dims().len() != 2 || !t.dims()[0].is_multiple_of(16) || !(t.ty == GType::Q8_0 || kq) {
             return Ok(None);
         }
     }
     for n in names {
         let t = f.tensor(n).ok_or_else(|| e(format!("no {n}")))?;
-        shapes.push((t.shape[0] as usize, t.shape[1] as usize));
+        shapes.push((t.dims()[0] as usize, t.dims()[1] as usize));
         let b = f.read(t).map_err(|x| e(x.0))?;
         *loaded += b.len() as u64;
         raw.extend_from_slice(&b);
@@ -1829,7 +1829,7 @@ fn draft_native(s: &ffi::Silo, ty: GType, rows: usize, cols: usize) -> bool {
 
 /// A drafter matrix's bytes on the GPU: its own blocks (repacked) or the silo's Q8 (about 1.07 bytes a weight)
 fn draft_bytes(s: Option<&ffi::Silo>, t: &nextsycl_gguf::Tensor) -> u64 {
-    let (rows, cols) = (t.shape[0] as usize, t.shape[1..].iter().product::<u64>() as usize);
+    let (rows, cols) = (t.dims()[0] as usize, t.dims()[1..].iter().product::<u64>() as usize);
     match s {
         // SAFETY: arithmetic only.
         Some(s) if t.ty != GType::Q8_0 && draft_native(s, t.ty, rows, cols) => (rows * unsafe { (s.kr_row_bytes)(t.ty.code() as c_int, cols as i64) }) as u64,
@@ -1841,13 +1841,13 @@ fn draft_bytes(s: Option<&ffi::Silo>, t: &nextsycl_gguf::Tensor) -> u64 {
 /// silo's repacked Q8 - its blocks expanded to float32 there, requantized
 fn dmat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo, name: &str, loaded: &mut u64) -> Result<Mat> {
     let t = f.tensor(name).ok_or_else(|| e(format!("the drafter has no {name}")))?;
-    if t.shape.len() != 2 {
+    if t.dims().len() != 2 {
         return Err(e(format!("{name}: not a matrix")));
     }
-    if draft_native(s, t.ty, t.shape[0] as usize, t.shape[1] as usize) {
+    if draft_native(s, t.ty, t.dims()[0] as usize, t.dims()[1] as usize) {
         return vec_mat(f, gpu, k, Some(s), name, loaded);
     }
-    let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
+    let (rows, cols) = (t.dims()[0] as usize, t.dims()[1] as usize);
     let raw = f.read(t).map_err(|x| e(x.0))?;
     *loaded += raw.len() as u64;
     let src = DevBuf::new(gpu, raw.len())?;
@@ -1969,8 +1969,8 @@ fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api,
         let hidden = dmat(f, gpu, k, s, "selector_hidden.weight", loaded)?;
         let book = |name: &str, loaded: &mut u64| -> Result<Vec<u8>> {
             let t = f.tensor(name).ok_or_else(|| e(format!("the drafter has no {name}")))?;
-            if t.ty != GType::BF16 || t.shape.len() != 2 || t.shape[1] as usize != rank || t.shape[0] < g.vocab as u64 {
-                return Err(e(format!("{name}: {:?} {:?} (BF16 [vocab][{rank}] expected)", t.ty, t.shape)));
+            if t.ty != GType::BF16 || t.dims().len() != 2 || t.dims()[1] as usize != rank || t.dims()[0] < g.vocab as u64 {
+                return Err(e(format!("{name}: {:?} {:?} (BF16 [vocab][{rank}] expected)", t.ty, t.dims())));
             }
             let raw = f.read(t).map_err(|x| e(x.0))?.to_vec();
             *loaded += raw.len() as u64;

@@ -401,6 +401,14 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   matrices the silo does not all take gets float rows from the decode norms (the shared products need them). The chat template's channels (a `to=self` message, then `to=user`) come back as
   `reasoning_content` and `content` (nextsycl_tok::muse_channels).
 
+  Muse Glimmer 1.5 (`muse-glimmer.1.5`: the same file layout carrying Meta's 1.5 template; `kind_15`) runs on the same
+  engine with Meta's prompt (`nextsycl_tok::muse15_chat`), the DFlash2 drafter (each drafter layer's attention and FFN
+  wrapped in a grouped dynamic depthwise convolution over the block, `ns_mg_dconv`; the candidate selector: the top 16
+  of each draft row on the card, `<pred . gate(h), next> + logit` walked on the host with the BF16 codebooks in host
+  memory) and the vision tower (`vision.rs` / `vit.rs`: Meta's 50-block ViT run in the first GPU's prompt arena from
+  the mmproj's blocks expanded to half a matrix at a time, windows of 32 x 32 patches with a global block every 4th,
+  2D rotary positions, the pixel shuffle and the adapter; a picture is `<|image_start|>` + its positions +
+  `<|image_end|>`, its rows written over the embedding rows). docs/ports/muse-glimmer-1.5.md.
 - **inkling2_loop** (`llm/inkling2`) - Thinking Machines' Inkling 2 Mini (Apache-2.0; Unsloth's GGUFs, the
   Mainline_Support layout): a looped MoE of 24 layers of 2,304 whose middle twelve run three times (48 applications a
   token, each its own caches), 128 experts (8 a token, sigmoid routing with a bias, SiTU, NVFP4 with a scale an

@@ -71,8 +71,8 @@ impl MuseGlimmer<'_> {
         // a matrix in half (float32): its stored blocks read into the arena, expanded there (the caller rewinds)
         let half = |name: &str, rows: usize, cols: usize| -> Result<DevBuf> {
             let t = vis.file.tensor(name).ok_or_else(|| e(format!("the vision file has no {name}")))?;
-            if t.shape.iter().product::<u64>() as usize != rows * cols {
-                return Err(e(format!("{name}: {:?}, {rows} x {cols} expected", t.shape)));
+            if t.dims().iter().product::<u64>() as usize != rows * cols {
+                return Err(e(format!("{name}: {:?}, {rows} x {cols} expected", t.dims())));
             }
             let b = vis.file.read(t).map_err(|x| e(x.0))?;
             let src = a.bytes(b.len())?;
@@ -280,9 +280,9 @@ impl MuseGlimmer<'_> {
         tap("encoder_out", &q, u * ku)?;
         let (m0, m1, m2) = (vis.file.tensor("mm.0.weight"), vis.file.tensor("mm.1.weight"), vis.file.tensor("mm.2.weight"));
         let (Some(m0), Some(m1), Some(m2)) = (m0, m1, m2) else { return Err(e("the vision file lacks mm.0 / mm.1 / mm.2")) };
-        let (mid0, mid1, out) = (m0.shape[0] as usize, m1.shape[0] as usize, m2.shape[0] as usize);
-        if m0.shape[1] as usize != ku || m1.shape[1] as usize != mid0 || m2.shape[1] as usize != mid1 || out != c.out || mid0.max(mid1) > 4 * dim {
-            return Err(e(format!("the adapter's shapes {:?} {:?} {:?}", m0.shape, m1.shape, m2.shape)));
+        let (mid0, mid1, out) = (m0.dims()[0] as usize, m1.dims()[0] as usize, m2.dims()[0] as usize);
+        if m0.dims()[1] as usize != ku || m1.dims()[1] as usize != mid0 || m2.dims()[1] as usize != mid1 || out != c.out || mid0.max(mid1) > 4 * dim {
+            return Err(e(format!("the adapter's shapes {:?} {:?} {:?}", m0.dims(), m1.dims(), m2.dims())));
         }
         // (the adapter's hidden rows in the k and h streams: u x 4096 within n x 1536)
         let hid0 = kk.view(0, u * mid0 * 4)?;
