@@ -511,10 +511,15 @@ fn stage_bytes() -> usize {
     std::env::var("NS_NC_KV_STAGE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256) << 20
 }
 
-/// NS_NC_KV_RESERVE_GIB: VRAM a tiered session leaves free beside the spare for the server's other sessions (default 0.5:
-/// a 32K session is 0.31 GiB over the two cards)
-fn kv_reserve() -> u64 {
-    (std::env::var("NS_NC_KV_RESERVE_GIB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5).max(0.0) * (1u64 << 30) as f64) as u64
+/// NS_NC_KV_RESERVE_GIB: VRAM a tiered session leaves free beside the spare for the server's other sessions. Default:
+/// what they take on that GPU when the load was told the sessions' tokens in all (`others`: those tokens less this
+/// session's; their caches on its `na` attention layers and one session's delta-product states `gdp`, 64 MiB over),
+/// else 0.5 GiB (a 32K session is 0.31 GiB over the two cards)
+fn kv_reserve(others: Option<usize>, per_token: usize, gdp: u64) -> u64 {
+    match std::env::var("NS_NC_KV_RESERVE_GIB").ok().and_then(|v| v.parse::<f64>().ok()) {
+        Some(v) => (v.max(0.0) * (1u64 << 30) as f64) as u64,
+        None => others.map_or(1u64 << 29, |o| ((o * per_token) as u64 + gdp + (64 << 20)).min(1u64 << 29)),
+    }
 }
 
 /// NS_NC_KV_DEV_CELLS: at most this many positions of a tiered session in VRAM (a check of the host tier on a short prompt)
@@ -627,6 +632,9 @@ thread_local! {
 
 /// The rows the decode products take (the Q8_1 kernels' widest); a pass of more rows is a prompt pass (half products)
 const DEC: usize = 8;
+/// A prompt pass's rows through the draft block at a time (B70, IQ2_XXS, 32K prompt: 512 rows pp 1,234, 1,024 1,272,
+/// 2,048 1,286; without the block 1,361)
+const MTP_ROWS: usize = 2048;
 
 /// NS_NC_CHUNK: a prompt pass's rows (default: chosen at load)
 fn chunk_setting() -> Option<usize> {
@@ -650,6 +658,8 @@ const SCORE_BYTES: usize = 64 << 20;
 pub struct NemoChonk<'g> {
     pub g: Geometry,
     file: &'g Gguf,
+    /// the sessions' tokens in all the load was told (0: not told), what a long session leaves room for beside it
+    kv_total: usize,
     devs: Vec<Dev>,
     layer_dev: Vec<usize>,
     staging: Mutex<Vec<u8>>,
@@ -697,7 +707,9 @@ struct GProf {
 fn arena_bytes(g: &Geometry, t: usize, mtp: bool) -> usize {
     let f = 4usize;
     let n_e = t * g.used;
-    let keep = t * g.n_embd * f * if mtp { 16 } else { 5 } + DEC * g.vocab * f;
+    // (the draft block's rows: every row's normed output kept; its own buffers, handed back step by step, fit in what a
+    // trunk layer takes)
+    let keep = t * g.n_embd * f * if mtp { 6 } else { 5 } + DEC * g.vocab * f;
     let half = t * g.n_ff.max(g.n_embd).max(g.n_ff_exp) * 2;
     let reads = 2 * t * g.n_embd * f;
     let gdp = t * (2 * g.conv_dim() + 4 * g.gheads * g.gdv + g.gheads * (2 + 2 * g.updates) + g.n_embd) * f + half;
@@ -904,6 +916,23 @@ impl<'g> NemoChonk<'g> {
                 }
                 rev.reverse();
                 bounds = rev;
+                // a GPU past its room (the cut by speed gave it too much) hands its last layers to the next while that
+                // one has the room for them
+                for i in 0..n.saturating_sub(1) {
+                    loop {
+                        let ((lb, le), (nlb, nle)) = (bounds[i], bounds[i + 1]);
+                        let need: u64 = cost[lb..le].iter().sum();
+                        if need as i64 <= room[i] || le <= lb + 1 || nlb != le {
+                            break;
+                        }
+                        let next: u64 = cost[le - 1..nle].iter().sum();
+                        if next as i64 > room[i + 1] {
+                            break;
+                        }
+                        bounds[i] = (lb, le - 1);
+                        bounds[i + 1] = (le - 1, nle);
+                    }
+                }
             }
             for (i, &(lb, le)) in bounds.iter().enumerate() {
                 let need: u64 = cost[lb..le].iter().sum();
@@ -916,14 +945,16 @@ impl<'g> NemoChonk<'g> {
         };
         // the prompt chunk: NS_NC_CHUNK, else the largest of 2,048 / 1,024 / 512 rows that fits
         let tries: Vec<usize> = chunk_setting().map_or_else(|| vec![2048, 1024, 512], |c| vec![c]);
-        // the caches in VRAM first (unless NS_NC_KV=host); in two tiers when they do not fit there (unless NS_NC_KV=dev)
+        // the largest chunk first, at each the caches in VRAM (unless NS_NC_KV=host), else in two tiers (unless
+        // NS_NC_KV=dev): a smaller chunk costs every prompt, the host tier only the positions past the VRAM tier (with
+        // the draft block at 256K: chunks of 2,048 two-tier, not 512 in VRAM)
         let first_fit = |host: &[bool]| -> std::result::Result<(usize, Vec<(usize, usize)>), String> {
             let mut last = String::new();
-            for tier in [false, true] {
-                if (tier && kvm == KvMode::Dev) || (!tier && kvm == KvMode::Host) {
-                    continue;
-                }
-                for &c in &tries {
+            for &c in &tries {
+                for tier in [false, true] {
+                    if (tier && kvm == KvMode::Dev) || (!tier && kvm == KvMode::Host) {
+                        continue;
+                    }
                     match plan(c, host, tier) {
                         Ok(b) => return Ok((c, b)),
                         Err(x) => last = x,
@@ -1100,7 +1131,7 @@ impl<'g> NemoChonk<'g> {
                     }));
         let vision = open_vision(f, &g, &devs[0].gpu, devs[0].arena.len(), log)?;
         let n_devs = devs.len();
-        Ok(NemoChonk { g, file: f, devs, layer_dev, staging: Mutex::new(Vec::new()), k, silo, layers, head_read, output, embd, work: Mutex::new(()), chunk, mtp,
+        Ok(NemoChonk { g, file: f, kv_total: kv.0, devs, layer_dev, staging: Mutex::new(Vec::new()), k, silo, layers, head_read, output, embd, work: Mutex::new(()), chunk, mtp,
                        drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, next_id: 0.into(),
                        moe_xmx: std::env::var("NS_NC_MOE_XMX").map_or(true, |v| v != "0"),
                        prof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())),
@@ -1180,6 +1211,11 @@ impl<'g> NemoChonk<'g> {
         v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         let mut out = vec![format!("profile: {total:.3} s in kernels (each waited for)")];
         out.extend(v.iter().map(|(k, (s, n))| format!("  {k:<34} {s:>8.3} s {:>5.1}% {n:>8} calls {:>8.1} us/call", 100.0 * s / total.max(1e-9), 1e6 * s / *n as f64)));
+        // each GPU's prompt arena: its size, the most a pass took, the requests that did not fit (allocated apart)
+        for d in &self.devs {
+            out.push(format!("  arena on {}: {} MiB, peak {} MiB, {} spills", d.gpu.name, d.arena.len() >> 20, d.arena.peak.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+                             d.arena.spills.load(std::sync::atomic::Ordering::Relaxed)));
+        }
         out
     }
 
@@ -1930,12 +1966,23 @@ impl<'g> NemoChonk<'g> {
             // this pass's rows - row i pairs token i with the normed output before it (the pending one, then this pass's)
             let all = self.read(&self.head_read, xs, t)?;
             self.vh.copy_within(0, &all, 0, t.min(DEC) * c * 4)?;
-            let hs = self.arena().f32(t * c)?;
-            hs.copy_within(0, &ms.pending, 0, c * 4)?;
-            if t > 1 {
-                hs.copy_within(c * 4, &all, 0, (t - 1) * c * 4)?;
+            // in sub-chunks of MTP_ROWS (a whole 2,048-row chunk at once: smaller ones read the block's experts again and
+            // cost pp); its caches are proposals only, the trunk's rows are unchanged
+            for a in (0..t).step_by(MTP_ROWS) {
+                let b = (a + MTP_ROWS).min(t);
+                let mark = self.arena().mark();
+                let hs = self.arena().f32((b - a) * c)?;
+                if a == 0 {
+                    hs.copy_within(0, &ms.pending, 0, c * 4)?;
+                    if b > 1 {
+                        hs.copy_within(c * 4, &all, 0, (b - 1) * c * 4)?;
+                    }
+                } else {
+                    hs.copy_within(0, &all, (a - 1) * c * 4, (b - a) * c * 4)?;
+                }
+                self.mtp_rows(ms, s.stages.last().and_then(|x| x.as_ref()), &tokens[a..b], &hs, p0 + a, false)?;
+                self.arena().rewind(mark);
             }
-            self.mtp_rows(ms, s.stages.last().and_then(|x| x.as_ref()), tokens, &hs, p0, false)?;
             ms.pending.copy_within(0, &all, (t - 1) * c * 4, c * 4)?;
             if n == 0 {
                 return Ok(Vec::new());
@@ -1964,23 +2011,28 @@ impl<'g> NemoChonk<'g> {
         let Some(m) = &self.mtp else { return Ok(None) };
         let g = &self.g;
         let (t, ne) = (tokens.len(), g.n_embd);
+        // (what a step needs only for the next is handed back to the arena after it: a prompt chunk's rows fit in what a
+        // trunk layer takes)
+        let x = self.arena().f32(t * ne)?;
+        let r = self.arena().f32(t * ne)?;
+        let mark = self.arena().mark();
         let emb = self.embed_rows(tokens)?;
         let en = self.arena().f32(t * ne)?;
         self.rms(&emb, &m.enorm, &en, t, ne)?;
         let hn = self.arena().f32(t * ne)?;
         self.rms(hs, &m.hnorm, &hn, t, ne)?;
         // eh_proj . [en | hn] = W_e . en + W_h . hn
-        let x = self.arena().f32(t * ne)?;
         self.matmul(&m.eh_e, &en, None, t, &x)?;
         let tmp = self.arena().f32(t * ne)?;
         self.matmul(&m.eh_h, &hn, None, t, &tmp)?;
         self.add(&x, &tmp, t * ne)?;
+        self.arena().rewind(mark);
         let h = self.arena().f32(t * ne)?;
         self.rms(&x, &m.attn_norm, &h, t, ne)?;
         let att = self.attention(&m.attn, &ms.kv, stage, &h, t, p0)?;
-        let r = self.arena().f32(t * ne)?;
         r.copy_within(0, &x, 0, t * ne * 4)?;
         self.add(&r, &att, t * ne)?;
+        self.arena().rewind(mark);
         let cur = self.arena().f32(t * ne)?;
         self.rms(&r, &m.ffn_norm, &cur, t, ne)?;
         let routed = match &m.pre_exp_norm {
@@ -2202,7 +2254,7 @@ impl<'g> NemoChonk<'g> {
             // two tiers: the indexer's keys, the states, the stage, the reserve for another session; the rest VRAM tier
             let row = 2 * g.head;
             let srows = (stage_bytes() / (2 * row)).max(g.top_k);
-            let fixed = (max_ctx * g.idx_head * 2 * na) as u64 + gdp + (srows * 2 * row + max_ctx * 4 + srows * 4) as u64 + kv_reserve() + SPARE;
+            let fixed = (max_ctx * g.idx_head * 2 * na) as u64 + gdp + (srows * 2 * row + max_ctx * 4 + srows * 4) as u64 + kv_reserve(self.kv_total.checked_sub(max_ctx).filter(|_| self.kv_total > 0), na * g.kv_token_bytes(), gdp) + SPARE;
             let Some(dev) = tier_cells(free, fixed, (na * 2 * row) as u64, kv_dev_cells(), max_ctx, g.top_k.max(DEC)) else {
                 return Err(e(format!("a session of {max_ctx} tokens: {} has no room for {} positions' keys and values in VRAM beside the indexer's keys \
                                       and the stage ({:.2} GiB free)", d.gpu.name, g.top_k, gib(free))));

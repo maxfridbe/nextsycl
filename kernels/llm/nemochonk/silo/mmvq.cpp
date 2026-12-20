@@ -13,6 +13,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -640,6 +641,184 @@ void ids_launch(sycl::queue& q, const void* base, int64_t stride, const int32_t*
 }
 
 // ---- IQ4_NL (18-byte blocks of 32, 2-byte aligned): one lane a block (its 16 bytes = 32 nibbles), 32 blocks a step
+// The same products, R rows a sub-group (R in 1, 2, 4, 8): a lane's R rows' blocks loaded together (R reads in flight,
+// the activations loaded once for them), each row's lane sum in the same order as ids_kernel's (kbx from the lane's
+// quarter, by 4), then the sub-group's xor tree for the R rows at once: at the first log2(R) steps each lane keeps half
+// of its rows and sends the other half to its partner (a + b of the same two lane sums the one-row tree adds), so
+// every row's result has ids_kernel's bits, in 9 shuffles for 8 rows instead of 40. Lane 4 r' (bits 1, 0 clear)
+// writes row r' of its sub-group's R (R = 8; fewer rows: the lanes whose remaining bits are clear)
+template <int R>
+inline float tree_rows(sycl::sub_group sg, float (&v)[8], int lane) {
+    int n = R;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) {
+        if (n > 1) {
+            const bool hi = (lane & o) != 0;
+            const int h = n / 2;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i < h) {
+                    const float send = hi ? v[i] : v[i + h];
+                    const float keep = hi ? v[i + h] : v[i];
+                    v[i] = keep + sycl::permute_group_by_xor(sg, send, o);
+                }
+            }
+            n = h;
+        } else {
+            v[0] += sycl::permute_group_by_xor(sg, v[0], o);
+        }
+    }
+    return v[0];
+}
+// the row of R a lane holds after tree_rows: the bits of the first log2(R) steps (16, 8, 4)
+template <int R>
+inline int tree_row(int lane) {
+    if constexpr (R == 1) return 0;
+    else if constexpr (R == 2) return (lane >> 4) & 1;
+    else if constexpr (R == 4) return ((lane >> 4) & 1) * 2 + ((lane >> 3) & 1);
+    else return ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);
+}
+template <int R>
+inline bool tree_writer(int lane) {
+    constexpr int low = R == 1 ? 31 : R == 2 ? 15 : R == 4 ? 7 : 3;   // the bits below the kept ones
+    return (lane & low) == 0;
+}
+template <typename F, int R>
+void ids_rows_kernel(const uint8_t* __restrict__ base, int64_t stride, const int32_t* __restrict__ ids, const int32_t* __restrict__ cols,
+                     const int8_t* __restrict__ x, int ncols, float* __restrict__ y, int n_in, int n_out, uint32_t* tab, const sycl::nd_item<3>& item) {
+    const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
+    if constexpr (F::LUT > 0) {
+        for (int i = warp * WARP + lane; i < F::LUT; i += WARPS * WARP) tab[i] = F::lut(i);
+        sycl::group_barrier(item.get_group());
+    }
+    const int e = int(item.get_group(1));
+    const auto* w = reinterpret_cast<const typename F::Block*>(base + std::size_t(ids[e]) * std::size_t(stride));
+    const XA xa = xcol(x, n_in, ncols, cols[e]);
+    const int blocks_per_row = n_in / QK;
+    const int g = lane & 7, sub = lane >> 3;
+    auto sg = item.get_sub_group();
+    for (int row0 = (int(item.get_group(2)) * WARPS + warp) * R; row0 < n_out; row0 += int(item.get_group_range(2)) * WARPS * R) {
+        const typename F::Block* wr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) wr[r] = w + std::size_t(sycl::min(row0 + r, n_out - 1)) * blocks_per_row;
+        float acc[8] = {};
+        for (int kbx = sub; kbx < blocks_per_row; kbx += 4) {
+            typename F::W wv[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) wv[r] = F::load(wr[r] + kbx, g, tab);
+            const typename F::X xv = F::xload(g, xa, kbx * (QK / Q8K));
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[r] += F::dot(wv[r], xv);
+        }
+        const float v = tree_rows<R>(sg, acc, lane);
+        const int row = row0 + tree_row<R>(lane);
+        if (tree_writer<R>(lane) && row < n_out) y[std::size_t(e) * n_out + row] = v;
+    }
+}
+template <typename F, int R>
+void ids_rows_launch(sycl::queue& q, const void* base, int64_t stride, const int32_t* ids, const int32_t* cols, int entries, const void* xs, int ncols,
+                     float* y, int n_in, int n_out, int max_groups) {
+    const auto* b = static_cast<const uint8_t*>(base);
+    const auto* x = static_cast<const int8_t*>(xs);
+    unsigned blocks = unsigned((std::size_t(n_out) + WARPS * R - 1) / (WARPS * R));
+    if (max_groups > 0) blocks = std::min(blocks, unsigned(max_groups));
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> tab(sycl::range<1>(F::LUT > 0 ? F::LUT : 1), h);
+        h.parallel_for(sycl::nd_range<3>(sycl::range(1, entries, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+                           ids_rows_kernel<F, R>(b, stride, ids, cols, x, ncols, y, n_in, n_out, tab.template get_multi_ptr<sycl::access::decorated::no>().get(), it);
+                       });
+    });
+}
+// The same products, an 8-lane group a row (four rows a sub-group): lane g reads part g of every block of its row.
+// ids_kernel's lane of quarter s sums blocks s, s + 4, ... from 0 in that order, and its tree adds quarters 0 + 2 and
+// 1 + 3 at its first step and those two at its second, then the 8 lanes: here lane g keeps the four quarters' sums
+// (the same blocks in the same order) and adds them the same way, so the result has ids_kernel's bits, with every lane
+// busy (rows of three blocks left a quarter idle) and 3 shuffles a row instead of 5
+template <typename F>
+void ids_g8_kernel(const uint8_t* __restrict__ base, int64_t stride, const int32_t* __restrict__ ids, const int32_t* __restrict__ cols,
+                   const int8_t* __restrict__ x, int ncols, float* __restrict__ y, int n_in, int n_out, uint32_t* tab, const sycl::nd_item<3>& item) {
+    const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
+    if constexpr (F::LUT > 0) {
+        for (int i = warp * WARP + lane; i < F::LUT; i += WARPS * WARP) tab[i] = F::lut(i);
+        sycl::group_barrier(item.get_group());
+    }
+    const int e = int(item.get_group(1));
+    const auto* w = reinterpret_cast<const typename F::Block*>(base + std::size_t(ids[e]) * std::size_t(stride));
+    const XA xa = xcol(x, n_in, ncols, cols[e]);
+    const int bpr = n_in / QK;
+    const int g = lane & 7, sub = lane >> 3;
+    auto sg = item.get_sub_group();
+    for (int row0 = (int(item.get_group(2)) * WARPS + warp) * 4; row0 < n_out; row0 += int(item.get_group_range(2)) * WARPS * 4) {
+        const int row = row0 + sub;
+        const typename F::Block* wr = w + std::size_t(sycl::min(row, n_out - 1)) * bpr;
+        float q[4] = {0.f, 0.f, 0.f, 0.f};
+        int k = 0;
+        for (; k + 4 <= bpr; k += 4) {
+            typename F::W wv[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) wv[j] = F::load(wr + k + j, g, tab);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) q[j] += F::dot(wv[j], F::xload(g, xa, (k + j) * (QK / Q8K)));
+        }
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            if (k + j < bpr) q[j] += F::dot(F::load(wr + k + j, g, tab), F::xload(g, xa, (k + j) * (QK / Q8K)));
+        float t = (q[0] + q[2]) + (q[1] + q[3]);
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) t += sycl::permute_group_by_xor(sg, t, o);
+        if (g == 0 && row < n_out) y[std::size_t(e) * n_out + row] = t;
+    }
+}
+template <typename F>
+void ids_g8_launch(sycl::queue& q, const void* base, int64_t stride, const int32_t* ids, const int32_t* cols, int entries, const void* xs, int ncols,
+                   float* y, int n_in, int n_out, int max_groups) {
+    const auto* b = static_cast<const uint8_t*>(base);
+    const auto* x = static_cast<const int8_t*>(xs);
+    unsigned blocks = unsigned((std::size_t(n_out) + WARPS * 4 - 1) / (WARPS * 4));
+    if (max_groups > 0) blocks = std::min(blocks, unsigned(max_groups));
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> tab(sycl::range<1>(F::LUT > 0 ? F::LUT : 1), h);
+        h.parallel_for(sycl::nd_range<3>(sycl::range(1, entries, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+                           ids_g8_kernel<F>(b, stride, ids, cols, x, ncols, y, n_in, n_out, tab.template get_multi_ptr<sycl::access::decorated::no>().get(), it);
+                       });
+    });
+}
+// rows a sub-group (-1: an 8-lane group a row, ids_g8_kernel; 0: ids_kernel) and work-groups an entry (0: as many as
+// the rows make). B65, 10 entries / 30 entries of 3 columns, us (old ids_kernel -> this): the experts' up (768 inputs,
+// 8-lane rows, 32 groups) IQ2_XXS 62.1 -> 49.3 / 184 -> 142, Q4_K 72.5 -> 43.5 / 237 -> 132, MXFP4 78.8 -> 68.7 / 260
+// -> 198; the down (4,096 inputs, 2 rows a sub-group, 32 groups) IQ2_XXS 43.2 -> 40.6 / 128 -> 118, Q4_K 39.6 -> 31.9
+// / 136 -> 114, Q6_K 66.5 -> 59.2 / 200 -> 173, MXFP4 63.7 -> 59.0 / 204 -> 192 (8-lane rows were slower there: 16
+// blocks a lane; 4 and 8 rows a sub-group slower than 2: their registers). Bit for bit ids_kernel's in every case.
+// NS_NCS_IDS=R,GROUPS overrides (a check of the others)
+struct IdsShape { int r, groups; };
+IdsShape ids_shape(int /*type*/, int n_in) {
+    static const IdsShape env = [] {
+        IdsShape s{-9, 0};
+        if (const char* v = std::getenv("NS_NCS_IDS")) std::sscanf(v, "%d,%d", &s.r, &s.groups);
+        return s;
+    }();
+    if (env.r != -9) return env;
+    return n_in == 3 * QK ? IdsShape{-1, 32} : IdsShape{2, 32};
+}
+template <typename F>
+void ids_any(sycl::queue& q, int type, const void* base, int64_t stride, const int32_t* ids, const int32_t* cols, int entries, const void* xs, int ncols,
+             float* y, int n_in, int n_out) {
+    const IdsShape sh = ids_shape(type, n_in);
+    if (sh.r < 0) {
+        ids_g8_launch<F>(q, base, stride, ids, cols, entries, xs, ncols, y, n_in, n_out, sh.groups);
+        return;
+    }
+    switch (sh.r) {
+        case 1: ids_rows_launch<F, 1>(q, base, stride, ids, cols, entries, xs, ncols, y, n_in, n_out, sh.groups); return;
+        case 2: ids_rows_launch<F, 2>(q, base, stride, ids, cols, entries, xs, ncols, y, n_in, n_out, sh.groups); return;
+        case 4: ids_rows_launch<F, 4>(q, base, stride, ids, cols, entries, xs, ncols, y, n_in, n_out, sh.groups); return;
+        case 8: ids_rows_launch<F, 8>(q, base, stride, ids, cols, entries, xs, ncols, y, n_in, n_out, sh.groups); return;
+        default: ids_launch<F>(q, base, stride, ids, cols, entries, xs, ncols, y, n_in, n_out); return;
+    }
+}
+
 template <int NCOLS>
 void iq4nl_kernel(const IQ4NLBlock* __restrict__ w, const int8_t* __restrict__ x, float* __restrict__ y, int n_in, int n_out, uint32_t* tab,
                   const sycl::nd_item<3>& item) {
@@ -816,17 +995,17 @@ int ns_ncs_mmvq_ids(ns_gpu* g, int type, const void* base, int64_t stride, const
     if (entries <= 0) return 0;
     const int E = (int) entries, nc = (int) ncols, ni = (int) n_in, no = (int) n_out;
     switch (type) {
-        case 8: ids_launch<WideQ8_0>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 39: ids_launch<WideMXFP4>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 11: ids_launch<WideQ3K>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 12: ids_launch<WideQ4K>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 13: ids_launch<WideQ5K>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 14: ids_launch<WideQ6K>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 23: ids_launch<WideIQ4XS>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 16: ids_launch<WideIQ2XXS>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 17: ids_launch<WideIQ2XS>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 18: ids_launch<WideIQ3XXS>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
-        case 22: ids_launch<WideIQ2S>(g->q, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 8: ids_any<WideQ8_0>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 39: ids_any<WideMXFP4>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 11: ids_any<WideQ3K>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 12: ids_any<WideQ4K>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 13: ids_any<WideQ5K>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 14: ids_any<WideQ6K>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 23: ids_any<WideIQ4XS>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 16: ids_any<WideIQ2XXS>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 17: ids_any<WideIQ2XS>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 18: ids_any<WideIQ3XXS>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
+        case 22: ids_any<WideIQ2S>(g->q, type, base, stride, ids, cols, E, x_split, nc, y, ni, no); break;
     }
     return 0;
     NS_CATCH

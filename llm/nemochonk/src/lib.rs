@@ -27,7 +27,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "kv-stage-mib", env: "NS_NC_KV_STAGE_MIB", value: "MIB", help: "a GPU's stage for a long session's host-tier keys and values a prompt pass picked (default 256)", at: At::Load },
     EngineOption { name: "vision", env: "NS_NC_VISION", value: "FILE|0", help: "the vision tower's mmproj GGUF (clip.projector_type pixtral): pictures in chat (unset or 0: none)", at: At::Load },
     EngineOption { name: "vision-pin", env: "NS_NC_VISION_PIN", value: "0|1", help: "the vision tower's matrices in pinned host memory from the load (default 1; 0: read from the file for each picture)", at: At::Load },
-    EngineOption { name: "kv-reserve-gib", env: "NS_NC_KV_RESERVE_GIB", value: "GIB", help: "VRAM a long (two-tier) session leaves free for the server's other sessions (default 0.5)", at: At::Load },
+    EngineOption { name: "kv-reserve-gib", env: "NS_NC_KV_RESERVE_GIB", value: "GIB", help: "VRAM a long (two-tier) session leaves free for the server's other sessions (default: what the other sessions the load was told of take on that GPU, at most 0.5)", at: At::Load },
 ];
 
 pub fn kind() -> EngineKind {
