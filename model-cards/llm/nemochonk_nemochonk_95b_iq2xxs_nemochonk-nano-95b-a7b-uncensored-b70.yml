@@ -1,4 +1,4 @@
-# NemoChonk-Nano-95B-A7B Uncensored (aimlapi) IQ2_XXS (Mistral 5 Nano Preview; text; the B70 alone)
+# NemoChonk-Nano-95B-A7B Uncensored (aimlapi) IQ2_XXS (Mistral 5 Nano Preview; text and pictures; the B70 alone)
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
 # Port notes, parity and the comparison: docs/ports/nemochonk.md. Not registered in production.
 id: nemochonk_nemochonk_95b_iq2xxs_nemochonk-nano-95b-a7b-uncensored-b70
@@ -7,18 +7,20 @@ family: Mistral
 released: 2026-12-16             # Hugging Face createdAt of mistralai/NemoChonk-Nano-95B-A7B-Preview (the original model)
 tags: [uncensored]
 arch: nemochonk
+base_model: NemoChonk-Nano-95B-A7B-Preview   # image.describe: the language model it is (image.describers)
 license: other
 license_note: 'Mistral 5 Ecosystem Open-Weight License (both GGUF repos carry it): MIT-like use, change and redistribution; a business offering the model as a service to third parties (Model-as-a-Service), or one above $1B revenue, needs a commercial licence from Mistral; running it on your own box is fine'
 commercial: true
 title: NemoChonk-Nano-95B-A7B Uncensored IQ2_XXS (the B70 alone)
 summary: 'aimlapi''s uncensored edit of Mistral''s NemoChonk-Nano-95B-A7B Preview in IQ2_XXS (27 GiB: 2-bit experts, Q8_0 for the rest) on the B70 alone, all in VRAM (26 GiB), the B65 left free. About tg 60 tok/s and pp 1,100-1,370 to 120K, needles found to 122K tokens; its licence asks a hosted-service business for a commercial licence.'
-about: 'aimlapi''s experimental uncensored edit of mistralai/NemoChonk-Nano-95B-A7B-Preview, IQ2_XXS (28.95 GB: IQ2_XXS routed experts, Q2_K downs in two layers, Q8_0 for shared projections, embeddings and output). On the B70 alone, all in VRAM, the B65 left free. Text only'
+about: 'aimlapi''s experimental uncensored edit of mistralai/NemoChonk-Nano-95B-A7B-Preview, IQ2_XXS (28.95 GB: IQ2_XXS routed experts, Q2_K downs in two layers, Q8_0 for shared projections, embeddings and output). On the B70 alone, all in VRAM, the B65 left free. Reads pictures with the Preview''s own vision tower (Unsloth''s mmproj-BF16: its matrices pinned in host memory, run in the B70''s prompt arena, no VRAM of its own); an image.describe describer'
 gpus: '0'
 vram_gib: 28.7                  # measured: 26.1 GiB of weights + work memory (4.4 GiB free after load), + 1.25 GiB of cache at 128K
 ctx: '131072'
 tools: true
 tasks: true
-env: {}
+env:
+  NS_NC_VISION: '{vision}'      # pictures: the tower's file (its 3.1 GiB of matrices pinned in host memory at load)
 silo:
   name: nemochonk
   required: true
@@ -29,4 +31,5 @@ files:
     size: 28946523744
     sha256: d1bcabf719aac75f2a6b6c5fe3a034ef9d1a925d4415ac73fd12ba594c8dd986
     path: nemochonk-nano-95b-a7b-uncensored-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf
+  vision: nemochonk-nano-95b-a7b-mmproj-bf16   # the vision tower (the Q4_K_M card defines the file)
 guide: guides/chat.md

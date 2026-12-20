@@ -7,6 +7,7 @@
 
 pub mod engine;
 mod ffi;
+pub mod vision;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -23,6 +24,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "drafts", env: "NS_NC_DRAFTS", value: "N", help: "tokens drafted a step with the MTP block, when the file has one (default 2, at most 7; 0: none)", at: At::Load },
     EngineOption { name: "kv", env: "NS_NC_KV", value: "auto|dev|host", help: "where a session's attention keys and values live: VRAM, or past what fits there pinned host memory (auto: the second only for a session that does not fit)", at: At::Load },
     EngineOption { name: "kv-stage-mib", env: "NS_NC_KV_STAGE_MIB", value: "MIB", help: "a GPU's stage for a long session's host-tier keys and values a prompt pass picked (default 256)", at: At::Load },
+    EngineOption { name: "vision", env: "NS_NC_VISION", value: "FILE|0", help: "the vision tower's mmproj GGUF (clip.projector_type pixtral): pictures in chat (unset or 0: none)", at: At::Load },
+    EngineOption { name: "vision-pin", env: "NS_NC_VISION_PIN", value: "0|1", help: "the vision tower's matrices in pinned host memory from the load (default 1; 0: read from the file for each picture)", at: At::Load },
     EngineOption { name: "kv-reserve-gib", env: "NS_NC_KV_RESERVE_GIB", value: "GIB", help: "VRAM a long (two-tier) session leaves free for the server's other sessions (default 0.5)", at: At::Load },
 ];
 
@@ -168,6 +171,12 @@ impl Engine for engine::NemoChonk<'_> {
     }
     fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint::new(engine::Checkpoint::read_from(r)?))
+    }
+    fn image_marker(&self) -> Option<&str> {
+        self.vision.as_ref().map(|_| vision::MARKER)
+    }
+    fn image_tokens(&self, bytes: &[u8]) -> Result<Vec<u32>> {
+        self.vision.as_ref().ok_or_else(|| nextsycl_core::Error("no vision tower (NS_NC_VISION: the mmproj file; the card sets it)".into()))?.tokens(bytes)
     }
     fn gpu_info(&self) -> Vec<GpuInfo> {
         engine::NemoChonk::gpu_info(self)

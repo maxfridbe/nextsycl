@@ -1,4 +1,4 @@
-# NemoChonk-Nano-95B-A7B Uncensored (aimlapi) Q4_K_M (Mistral 5 Nano Preview; text; both GPUs)
+# NemoChonk-Nano-95B-A7B Uncensored (aimlapi) Q4_K_M (Mistral 5 Nano Preview; text and pictures; both GPUs)
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
 # Port notes, parity and the comparison: docs/ports/nemochonk.md. Not registered in production.
 id: nemochonk_nemochonk_95b_q4km_nemochonk-nano-95b-a7b-uncensored
@@ -7,18 +7,20 @@ family: Mistral
 released: 2026-12-16             # Hugging Face createdAt of mistralai/NemoChonk-Nano-95B-A7B-Preview (the original model)
 tags: [uncensored]
 arch: nemochonk
+base_model: NemoChonk-Nano-95B-A7B-Preview   # image.describe: the language model it is (image.describers)
 license: other
 license_note: 'Mistral 5 Ecosystem Open-Weight License (both GGUF repos carry it): MIT-like use, change and redistribution; a business offering the model as a service to third parties (Model-as-a-Service), or one above $1B revenue, needs a commercial licence from Mistral; running it on your own box is fine'
 commercial: true
 title: NemoChonk-Nano-95B-A7B Uncensored Q4_K_M (both GPUs)
 summary: 'aimlapi''s uncensored edit of Mistral''s NemoChonk-Nano-95B-A7B Preview (Mistral 5 Nano: gated delta-product and DSA attention layers, 10 of 512 latent experts) in Q4_K_M (55 GiB), all in VRAM over both cards. About pp 1,550-1,740 from 3K to 64K and tg 54-60 tok/s, needles found to 66K tokens, 128K of context; its licence asks a hosted-service business for a commercial licence.'
-about: 'aimlapi''s experimental uncensored edit of mistralai/NemoChonk-Nano-95B-A7B-Preview, Q4_K_M with an importance matrix (59.05 GB in 2 parts: Q4_K / Q6_K matrices, F16 hyper-connection mixes; no MTP block). 40 layers over three hyper-connection streams: 32 gated delta-product layers, 8 MQA attention layers with a DSA lightning indexer (top 2,048 keys a row: long contexts work, needles found to 66K), 28 latent-MoE layers (10 of 512 experts) and 4 dense FFNs. On both cards all in VRAM (54.6 GiB). Text only'
+about: 'aimlapi''s experimental uncensored edit of mistralai/NemoChonk-Nano-95B-A7B-Preview, Q4_K_M with an importance matrix (59.05 GB in 2 parts: Q4_K / Q6_K matrices, F16 hyper-connection mixes; no MTP block). 40 layers over three hyper-connection streams: 32 gated delta-product layers, 8 MQA attention layers with a DSA lightning indexer (top 2,048 keys a row: long contexts work, needles found to 66K), 28 latent-MoE layers (10 of 512 experts) and 4 dense FFNs. On both cards all in VRAM (54.6 GiB). Reads pictures with the Preview''s own vision tower (Unsloth''s mmproj-BF16 of mistralai/NemoChonk-Nano-95B-A7B-Preview: a 30-block Pixtral-style ViT, up to 1540 pixels a side, 3,080 prompt positions at most a picture; its matrices pinned in host memory, run in the first card''s prompt arena, no VRAM of its own); an image.describe describer'
 gpus: all
 vram_gib: 29.2                  # measured: 54.6 GiB over both cards, 3.6 / 3.0 GiB free on the B65 / B70 at 80K; + 0.25 GiB of cache to 128K
 ctx: '131072'
 tools: true
 tasks: true
-env: {}
+env:
+  NS_NC_VISION: '{vision}'      # pictures: the tower's file (its 3.1 GiB of matrices pinned in host memory at load)
 silo:
   name: nemochonk
   required: true
@@ -35,4 +37,10 @@ files:
     size: 27039804640
     sha256: 3770077687c52850dbcb764efdb085e9973c826d29ce781f3a9c51280e9d08b1
     path: nemochonk-nano-95b-a7b-uncensored-q4km/NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M-00002-of-00002.gguf
+  vision:                   # the vision tower (clip.projector_type pixtral, BF16: bit for bit the original's consolidated-00003 tensors); the IQ2_XXS card names it by its key
+    key: nemochonk-nano-95b-a7b-mmproj-bf16
+    url: https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/230bd63684ec5070de38c6feecec8ce2767de429/mmproj-BF16.gguf
+    size: 3375479264
+    sha256: 6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b
+    path: nemochonk-nano-95b-a7b-mmproj/mmproj-BF16.gguf
 guide: guides/chat.md

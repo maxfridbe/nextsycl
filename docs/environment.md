@@ -228,6 +228,9 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NC_PIPELINE` | 1 | 0: a nemochonk prompt of several chunks over several GPUs chunk after chunk instead of as a pipeline (a thread a GPU) | llm nemochonk |
 | `NS_NC_PROFILE` | 0 | 1: the nemochonk engine waits for and times each kernel by name (the table after a run; the waits slow the run) | llm nemochonk |
 | `NS_NC_SPEED` | units x clock | The nemochonk engine's relative speed of each GPU, in order ('1,1.6'): its layers split by it (as far as each GPU's memory goes) | llm nemochonk |
+| `NS_NC_VISION` | unset: no pictures | The nemochonk engine's vision tower file (NemoChonk's mmproj GGUF: `clip.projector_type pixtral`, e.g. Unsloth's mmproj-BF16.gguf; pictures in chat as `[IMG]` spans; it needs the silo; named only, never found beside the model: the card sets it); 0: none (--opt-vision) | llm nemochonk |
+| `NS_NC_VISION_PIN` | 1 | 0: the nemochonk vision tower's matrices (3.1 GiB, bf16) read from the file for each picture instead of kept in pinned host memory from the load (pinning is skipped by itself when it would leave less than 8 GiB of MemAvailable) (--opt-vision-pin) | llm nemochonk |
+| `NS_NC_VISION_DUMP` | unset | PREFIX: a picture's patches and rows written as raw float32 to PREFIX.patches.f32 and .rows.f32 by the nemochonk engine (a check against reference/nemochonk/vis-ref.py) | llm nemochonk |
 | `NS_NH_PIPELINE` | 1 | 0: a prompt of several chunks over several GPUs chunk after chunk, not as a pipeline (each GPU on its own chunk at once) | llm nemotronh |
 | `NS_NH_PROFILE` | off | Debug: 1 waits for each kernel of the nemotronh engine and times it by name (the wall time it costs, launch overhead included; the waits slow the pass), the table printed after a run | llm nemotronh |
 | `NS_NH_MULTI_GROUPS` | 1024 | Debug: the work-groups of a MoE layer's experts in one launch (the nemotronh silo) | kernels:nemotronh silo |
@@ -1276,6 +1279,10 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `NS_L3_REF_THREADS` | 16 | reference/ling3/l3-dump.sh: the reference's CPU threads | reference/ling3/l3-dump.sh |
 | `NS_NC_REF_LLAMA` | /var/mnt/4TBSSD/nemochonk-work/llama.cpp-nc | reference/nemochonk/nc-dump.sh: the llama.cpp checkout (PR 35025's head) the nemochonk reference is built in and run from | reference/nemochonk/nc-dump.sh |
 | `NS_NC_REF_MODEL` | the aimlapi Q4_K_M's first part on hardac1 | reference/nemochonk/nc-dump.sh: the model file the reference reads | reference/nemochonk/nc-dump.sh |
+| `NS_NC_FILE` | unset: the test is skipped | the first shard of a NemoChonk GGUF (its vocabulary): with `NS_NC_VISION` and `NS_NC_VISION_PICS`, `the_tower_on_a_gpu` (`cargo test -p nextsycl-llm-nemochonk`) | test nemochonk |
+| `NS_NC_VISION_PICS` | unset: the test is skipped | pictures (comma-separated) for `the_tower_on_a_gpu`: the nemochonk vision tower alone on a GPU, each picture's rows made cold and warm (the time to encode) | test nemochonk |
+| `NS_NC_VISION_GPU` | 0 | the GPU `the_tower_on_a_gpu` runs on | test nemochonk |
+| `NS_NC_VISION_REF` | unset | reference/nemochonk/vis-ref.py's output prefixes of the same pictures (comma-separated, one a picture: OUT_PREFIX.K): `the_tower_on_a_gpu` checks the span against it and prints the pixels' error and the rows' cosine (from its pixels and from ours; whole, and per unit the least and the mean) | test nemochonk |
 | `NS_NC_REF_MEM` | 28g | reference/nemochonk/nc-dump.sh: the reference container's memory cap | reference/nemochonk/nc-dump.sh |
 | `NS_NC_REF_THREADS` | 16 | reference/nemochonk/nc-dump.sh: the reference's CPU threads | reference/nemochonk/nc-dump.sh |
 | `NS_NC_REF_ARGS` | none | reference/nemochonk/nc-dump.sh: more llama.cpp arguments | reference/nemochonk/nc-dump.sh |

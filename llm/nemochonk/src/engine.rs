@@ -671,6 +671,8 @@ pub struct NemoChonk<'g> {
     prof: Option<Mutex<std::collections::BTreeMap<String, (f64, u64)>>>,
     load_s: f64,
     load_bytes: u64,
+    /// the vision tower (the mmproj file NS_NC_VISION names), when there is one; it runs on the first GPU
+    pub vision: Option<crate::vision::Vision>,
 }
 
 /// A pass's work memory for `t` rows: what lives through the pass (the streams, the head's rows; with the draft block
@@ -695,6 +697,28 @@ fn arena_bytes(g: &Geometry, t: usize, mtp: bool) -> usize {
 fn w16_bytes(g: &Geometry) -> usize {
     let dense = [g.n_ff * g.n_embd, g.updates * g.gheads * 128 * g.n_embd, g.heads * g.head * g.n_embd, g.n_ff_exp * g.n_embd].into_iter().max().unwrap_or(0);
     dense.max(g.n_ff_exp * g.latent) * 2
+}
+
+/// The vision tower NS_NC_VISION names (None: none set), on `gpu` in its prompt arena of `arena` bytes; its matrices
+/// pinned in host memory (NS_NC_VISION_PIN, default on) when that leaves 8 GiB of MemAvailable, else read from the file
+/// for each picture. A file that is not this model's tower fails the load (the card asked for pictures)
+fn open_vision(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, arena: usize, log: &mut dyn FnMut(String)) -> Result<Option<crate::vision::Vision>> {
+    let Some(path) = crate::vision::sidecar() else { return Ok(None) };
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let mut v = crate::vision::Vision::open(&path, f, g.n_embd, arena)?;
+    let need = v.pin_bytes() as u64;
+    let pinned = if !crate::vision::pin_setting() {
+        " (its matrices read from the file for each picture: NS_NC_VISION_PIN=0)".to_string()
+    } else if need + (8u64 << 30) > mem_available() {
+        format!(" (its matrices read from the file for each picture: pinning {:.2} GiB would leave less than 8 GiB of MemAvailable)", gib(need))
+    } else {
+        let t = Instant::now();
+        let b = v.pin(gpu)?;
+        format!(", its matrices pinned in host memory ({:.2} GiB in {:.1} s)", gib(b as u64), t.elapsed().as_secs_f64())
+    };
+    log(format!("vision tower: {} ({} blocks of {}; pictures up to {} pixels a side, {} units, in the prompt arena of {}){pinned}", path.display(), v.cfg.layers, v.cfg.dim,
+                v.max_side, v.max_side.div_ceil(v.cfg.unit()).pow(2), gpu.name));
+    Ok(Some(v))
 }
 
 impl<'g> NemoChonk<'g> {
@@ -1038,11 +1062,12 @@ impl<'g> NemoChonk<'g> {
                         (None, true) => "; no MTP block in the file".into(),
                         _ => "; drafts off".into(),
                     }));
+        let vision = open_vision(f, &g, &devs[0].gpu, devs[0].arena.len(), log)?;
         Ok(NemoChonk { g, file: f, devs, layer_dev, staging: Mutex::new(Vec::new()), k, silo, layers, head_read, output, embd, work: Mutex::new(()), chunk, mtp,
                        drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, next_id: 0.into(),
                        moe_xmx: std::env::var("NS_NC_MOE_XMX").map_or(true, |v| v != "0"),
                        prof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), load_s,
-                       load_bytes: loaded.get() })
+                       load_bytes: loaded.get(), vision })
     }
 
     fn op(&self, name: &str, f: impl FnOnce() -> c_int) -> Result<()> {
@@ -1236,7 +1261,10 @@ impl<'g> NemoChonk<'g> {
         let g = &self.g;
         let row = self.embd.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
         let mut raw = vec![0u8; tokens.len() * row];
+        let images = self.vision.is_some() && tokens.iter().any(|t| crate::vision::is_image(*t));
         for (i, t) in tokens.iter().enumerate() {
+            // a picture's unit: a row the vision tower's replaces below
+            let t = if images && crate::vision::is_image(*t) { &0 } else { t };
             if *t as usize >= g.vocab {
                 return Err(e(format!("token {t} past the vocabulary ({})", g.vocab)));
             }
@@ -1247,6 +1275,9 @@ impl<'g> NemoChonk<'g> {
         let x = self.arena().f32(tokens.len() * g.n_embd)?;
         // SAFETY: the rows' blocks -> float32.
         self.op("dequant", || unsafe { (self.k.dequant)(self.raw(), self.embd.ty.code() as i32, src.ptr(), tokens.len() * g.n_embd, x.fp()) })?;
+        if let Some(v) = self.vision.as_ref().filter(|_| images) {
+            v.put(tokens, &x)?;
+        }
         Ok(x)
     }
 
@@ -1701,6 +1732,10 @@ impl<'g> NemoChonk<'g> {
         if s.pos + t > s.max_ctx {
             return Err(e(format!("the context is full ({} of {})", s.pos + t, s.max_ctx)));
         }
+        // the pictures among the tokens: their rows made on the first GPU (its arena, before the pass takes it)
+        if let Some(v) = self.vision.as_ref().filter(|_| tokens.iter().any(|t| crate::vision::is_image(*t))) {
+            v.make_rows(&self.devs[0].gpu, &self.devs[0].arena, tokens)?;
+        }
         let p0 = s.pos;
         let mut snaps = self.snaps.lock().unwrap();
         let snapping = (2..=self.drafts + 1).contains(&t) && !snaps.layers.is_empty();
@@ -1941,6 +1976,10 @@ impl<'g> NemoChonk<'g> {
         let p_start = s.pos;
         let chunks: Vec<&[u32]> = tokens.chunks(self.chunk).collect();
         self.snaps.lock().unwrap().of = None;
+        // the pictures among the tokens: their rows made on the first GPU before its thread takes its arena
+        if let Some(v) = self.vision.as_ref().filter(|_| tokens.iter().any(|t| crate::vision::is_image(*t))) {
+            v.make_rows(&self.devs[0].gpu, &self.devs[0].arena, tokens)?;
+        }
         let sess: &Session = s;
         let (fed, logits) = std::thread::scope(|sc| -> Result<(usize, Vec<f32>)> {
             let mut senders: Vec<mpsc::SyncSender<(usize, DevBuf)>> = Vec::new();

@@ -1678,6 +1678,7 @@ name = "nextsycl-llm-nemochonk"
 version = "0.0.0"
 dependencies = [
  "nextsycl-core",
+ "nextsycl-diffusion",
  "nextsycl-gguf",
  "nextsycl-llm",
  "nextsycl-tok",
