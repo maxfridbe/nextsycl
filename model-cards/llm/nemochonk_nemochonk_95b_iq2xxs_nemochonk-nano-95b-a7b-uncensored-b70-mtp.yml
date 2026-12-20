@@ -1,0 +1,39 @@
+# NemoChonk-Nano-95B-A7B Uncensored (aimlapi) IQ2_XXS + MTP drafts (Mistral 5 Nano Preview; text and pictures; the B70 alone)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
+# Port notes, parity and the comparison: docs/ports/nemochonk.md. Not registered in production.
+id: nemochonk_nemochonk_95b_iq2xxs_nemochonk-nano-95b-a7b-uncensored-b70-mtp
+kind: llm
+family: Mistral
+released: 2026-12-16             # Hugging Face createdAt of mistralai/NemoChonk-Nano-95B-A7B-Preview (the original model)
+tags: [uncensored]
+arch: nemochonk
+base_model: NemoChonk-Nano-95B-A7B-Preview   # image.describe: the language model it is (image.describers)
+license: other
+license_note: 'Mistral 5 Ecosystem Open-Weight License (both GGUF repos carry it): MIT-like use, change and redistribution; a business offering the model as a service to third parties (Model-as-a-Service), or one above $1B revenue, needs a commercial licence from Mistral; running it on your own box is fine'
+commercial: true
+title: NemoChonk-Nano-95B-A7B Uncensored IQ2_XXS + MTP drafts, 64K (the B70 alone)
+summary: 'aimlapi''s uncensored edit of Mistral''s NemoChonk-Nano-95B-A7B Preview in IQ2_XXS on the B70 alone, drafting with the stock Preview''s own MTP block (from foobarbif''s MXFP4_MOE file): the same text as without drafts, about tg 77-85 tok/s against 60 and pp 1,270-1,320; one 64K session (and a 4K one). Its licence asks a hosted-service business for a commercial licence.'
+about: 'aimlapi''s experimental uncensored edit of mistralai/NemoChonk-Nano-95B-A7B-Preview, IQ2_XXS (28.95 GB: IQ2_XXS routed experts, Q2_K downs in two layers, Q8_0 for shared projections, embeddings and output). On the B70 alone, all in VRAM, the B65 left free. Reads pictures with the Preview''s own vision tower (Unsloth''s mmproj-BF16: its matrices pinned in host memory, run in the B70''s prompt arena, no VRAM of its own); an image.describe describer'
+gpus: '0'
+vram_gib: 30.4                  # measured: 27.8 GiB of weights with the MTP block (2.3 GiB free after load at prompt chunks of 2,048), + 0.7 GiB of cache at 64K
+ctx: '65536,4096'               # two 128K slots do not fit beside the MTP block (docs/ports/nemochonk.md, speed pass 2)
+tools: true
+tasks: true
+env:
+  NS_NC_VISION: '{vision}'      # pictures: the tower's file (its 3.1 GiB of matrices pinned in host memory at load)
+  NS_NC_MTP: '{mtp}'            # drafts: the stock MXFP4_MOE file's MTP block (blk.40, in its second shard; 1.7 GiB on the B70)
+  NS_NC_CHUNK: '2048'
+silo:
+  name: nemochonk
+  required: true
+files:
+  model:
+    key: nemochonk-nano-95b-a7b-uncensored-iq2xxs
+    url: https://huggingface.co/aimlapi/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/resolve/3586e682bf4a1fc9d1f0c5cd4dbeb14efed72815/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf
+    size: 28946523744
+    sha256: d1bcabf719aac75f2a6b6c5fe3a034ef9d1a925d4415ac73fd12ba594c8dd986
+    path: nemochonk-nano-95b-a7b-uncensored-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf
+  vision: nemochonk-nano-95b-a7b-mmproj-bf16   # the vision tower (the Q4_K_M card defines the file)
+  mtp: mistral-5-nano-95b-a7b-mxfp4-1           # the MTP block's file (the MXFP4_MOE card defines both shards)
+  mtp-2: mistral-5-nano-95b-a7b-mxfp4-2
+guide: guides/chat.md

@@ -278,6 +278,66 @@ routed experts' XMX products 40%, the delta-product scan 9%, conv / norms / inde
 attention kernel (a faster XMX form than the one tried), a chunked delta-product scan for prompts (nemotronh's Mamba
 lesson), decode graphs.
 
+## Speed pass 2 (2026-12-20): where decode time goes, drafts for the uncensored files
+
+**Roofline** (bytes a decode token reads: every dense matrix, the output head, 10 of 512 experts in each MoE layer;
+B70 608 GB/s): IQ2_XXS 5.05 GB (dense 4.59, experts 0.46) = 8.3 ms, **tg 120 bound**, measured 16.5 ms (tg 60.5): 50%.
+Q4_K_M 3.95 GB (dense 2.86, experts 1.09) over both cards, 6.5 ms at 608 GB/s; the B65 reads slower (its Q4_K 9216 x 3072
+product 45 us against the B70's 33 us: ~350 GB/s effective) - measured 16.7 ms (tg 60).
+
+**Profile** (`NS_NC_PROFILE=gpu` with `NS_PROFILE=gpu`: device timestamps after each op, nothing waited for; IQ2_XXS,
+B70, code prompt, per decode token): the GPU is busy ~16.3 of the 16.5 ms - decode is GPU-bound, not host-bound (so
+recording the pass as a graph would win little). ~1,300 kernels a token. The largest (us a token): attn_k Q8_0 9216 x
+3072 1,780 (541 GB/s), routed experts up IQ2_XXS 1,690 (**135 GB/s**) and down 1,090 (~190 GB/s), the output head
+1,440 (597 GB/s), the shared expert 2 x 1,000 (480 GB/s), attn_v 980, quantize 910 (257 launches), the streams' reads
+835 (101 launches of one work-group, 8.2 us each), router (oneMKL F32) 480, attention 460 (8 x 57 us at a short
+context), and ~600 small kernels at 1.5-3 us each. Q4_K_M: routed up Q4_K 52 us (B70) / 85 us (B65) a layer for 17.7
+MB (340 / 208 GB/s). At 32K the indexer adds idx score 44 us + top-K 45 us a layer.
+
+**Drafts for the files without an MTP block** (`NS_NC_MTP`: the stock MXFP4_MOE file's blk.40, 1.7 GiB on the last
+GPU; the aimlapi edit is the same base checkpoint). `llm generate`, 256 tokens, greedy:
+
+| file, cards | prompt | plain tg | 1 draft | 2 drafts | 3 drafts | accepted (2) | ids |
+|---|---|---:|---:|---:|---:|---:|---|
+| IQ2_XXS, B70 | code | 60.5 | 83.6 | **94.1** | 89.4 | 81% | same 256 |
+| IQ2_XXS, B70 | story | 60.1 | - | 75.7 | - | 60% | same 256 |
+| Q4_K_M, B65 + B70 | code | 60.0 | 77.7 | **79.2** | 79.8 | 81% | same 256 |
+| Q4_K_M, B65 + B70 | story | 60.2 | - | 63-68 | - | 57-63% | same at the same split (below) |
+
+Verify rows against one-token passes (`llm spec-check`, Q4_K_M, rows 2 and 3, 110 positions): 0 difference.
+
+**Gotcha: the layer split changes the output bits.** With the MTP block the Q4_K_M plan puts layer 20 on the B65 instead
+of the B70; the story's greedy ids then part from the deployed plain run at token 97 - and a plain run with `NS_SPLIT=21`
+parts there the same way (it equals the drafted run), while drafts with `NS_SPLIT=20` equal the plain deployed run. A
+layer rounds differently on the two cards (device-dependent kernels; oneMKL's F32 GEMM for the router picks its kernel by
+the device). Any change that moves a layer between cards (a bigger arena, a new buffer) changes greedy text at near ties;
+compare at the same split.
+
+**Through the server** (paired, `pair.sh` in /var/mnt/4TBSSD/ncspeed-work: each round the servers in turn on the same
+cards, `speed.py` 2 reps a server, 2 rounds, n = 4; pp at 3.4-3.6K and 29.5-30.8K prompt tokens, tg over 256 tokens; the
+baseline is production's binary and silo copied before the runs; mean paired difference and its 95% t interval):
+
+| file, cards | server (ctx) | pp 3.5K | pp 30K | tg short | tg code | tg doc |
+|---|---|---|---|---|---|---|
+| IQ2_XXS, B70 | production (131072 x 2 slots): medians | 1,394 | 1,351 | 60.3 | 60.4 | 58.0 |
+| | **+ MTP, 65536,4096** (prompt chunks 2,048) | -4.5% [-7.0, -1.9] | -5.6% [-6.8, -4.3] | **+40.2% [+33.8, +46.6]** (85.4) | **+26.5% [+13.9, +39.2]** (76.8) | **+41.1% [+22.4, +59.8]** (83.9) |
+| | + MTP, 131072,4096 (chunks 1,024, the long slot two-tier) | -26.5% [-27.1, -25.8] | -23.3% [-23.8, -22.9] | +39.0% [+36.0, +41.9] | +31.9% [+27.4, +36.4] | +37.2% [+22.8, +51.5] |
+| Q4_K_M, B65 + B70 | production (131072 x 2): medians | 1,486 | 1,804 | 60.3 | 58.0 | 55.2 |
+| | this build, no MTP (131072 x 2) | +3.9% [-3.9, +11.8] | +2.3% [+0.1, +4.4] | -2.5% [-7.5, +2.5] | -0.4% [-7.6, +6.7] | -1.1% [-5.6, +3.4] |
+| | + MTP, 65536,4096 (chunks 1,024) | -15.0% [-15.6, -14.4] | -20.3% [-21.2, -19.3] | +0.6% [-5.9, +7.2] | +20.9% [+13.9, +27.8] (71.9) | +15.1% [+4.7, +25.5] |
+| | + MTP, 131072,4096 (chunks 512) | -34.5% [-36.1, -32.9] | -41.2% [-43.2, -39.3] | +1.2% [-7.5, +9.9] | +23.3% [+18.1, +28.5] | +13.3% [+2.5, +24.2] |
+
+**VRAM**: the MTP block is 1.7 GiB on the last GPU. IQ2_XXS + MTP leaves 2.3 GiB free at prompt chunks of 2,048 (4.4
+without): two 131,072-token slots no longer fit (the server's default two); 65536,4096 keeps chunks of 2,048 and costs
+pp ~5%. On the Q4_K_M the plan falls to chunks of 512 at 131072,4096 - pp -35 to -41% for tg +1 to +23%, at 65536,4096 (chunks 1,024) pp -15 / -20% for tg +1 to +21%: a trade, not a win
+- the B65 holds the slower half and the drafts run on the B70 alone. An IQ2_XXS card with drafts at 64K:
+`model-cards/llm/nemochonk_nemochonk_95b_iq2xxs_nemochonk-nano-95b-a7b-uncensored-b70-mtp.yml` (not registered).
+
+**Tried, not kept**: fused decode steps in the silo (relu^2 + quantization, the MoE sum without the fill, the conv and
+gates of a decode row in one launch each: ~2% at most, and the Q4_K_M story's ids moved at token 164 - not bit-exact,
+removed); the streams' read fused with its quantization (one work-group a row: 17.4 us against 8.2 + 3.2, slower);
+2-8 rows a sub-group in the routed-expert decode products (bit-exact, within noise on both files).
+
 ## Vision (pictures in chat)
 
 The GGUFs above are text only; the Preview's vision tower is in mistralai/NemoChonk-Nano-95B-A7B-Preview
