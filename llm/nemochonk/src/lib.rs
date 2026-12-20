@@ -27,6 +27,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "kv-stage-mib", env: "NS_NC_KV_STAGE_MIB", value: "MIB", help: "a GPU's stage for a long session's host-tier keys and values a prompt pass picked (default 256)", at: At::Load },
     EngineOption { name: "vision", env: "NS_NC_VISION", value: "FILE|0", help: "the vision tower's mmproj GGUF (clip.projector_type pixtral): pictures in chat (unset or 0: none)", at: At::Load },
     EngineOption { name: "vision-pin", env: "NS_NC_VISION_PIN", value: "0|1", help: "the vision tower's matrices in pinned host memory from the load (default 1; 0: read from the file for each picture)", at: At::Load },
+    EngineOption { name: "kv-quant", env: "NS_KV_QUANT", value: "off|tq4|tq3|tq2|kNvM[iL]", help: "the attention caches as TurboQuant rows (keys / values / indexer keys at N / M / L bits; crates/kvquant, docs/kv-quant.md) or exact halves (off)", at: At::Load },
     EngineOption { name: "kv-reserve-gib", env: "NS_NC_KV_RESERVE_GIB", value: "GIB", help: "VRAM a long (two-tier) session leaves free for the server's other sessions (default: what the other sessions the load was told of take on that GPU, at most 0.5)", at: At::Load },
 ];
 
@@ -119,7 +120,12 @@ impl Engine for engine::NemoChonk<'_> {
     }
     fn cache_fingerprint(&self) -> String {
         // checkpoints hold the draft block's caches too when it is loaded
-        if self.has_draft() { "nemochonk f16-kv f16-idx f32-gdp nsnck-1 mtp".into() } else { "nemochonk f16-kv f16-idx f32-gdp nsnck-1".into() }
+        // (exact caches keep the old string: their checkpoints stay readable; TurboQuant rows name their bits)
+        let kv = match self.kvq {
+            None => "f16-kv f16-idx".to_string(),
+            Some(q) => format!("{q}-kv {}-idx", q.index.map_or("f16".to_string(), |b| format!("tq{b}"))),
+        };
+        if self.has_draft() { format!("nemochonk {kv} f32-gdp nsnck-1 mtp") } else { format!("nemochonk {kv} f32-gdp nsnck-1") }
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
         Ok(Session::new(engine::NemoChonk::session(self, max_ctx)?))

@@ -47,6 +47,28 @@ int ns_ncs_moe_gemm_supported(int type, int64_t n_in);
 int ns_ncs_moe_gemm(ns_gpu* g, int type, const void* base, int64_t stride, const int32_t* tiles, int64_t ntiles, const void* x, int64_t n_in, int64_t n_out,
                     float* y, void* y_relu2_half, float limit);
 
+/* TurboQuant caches (tq.cpp; the design, the rotations, the codebooks and the layout are crates/kvquant's,
+ * docs/kv-quant.md): a row of d values (128 or 256) at 2-6 or 8 bits = d x bits / 8 bytes of codes (groups of 16
+ * coordinates, a group's codes little-endian as `bits` 2-byte words) + its float32 scale. `tab` a role's table
+ * (nextsycl_kvquant::table: d signs, 2^bits centroids, 2^bits bounds - the last +inf - float32 on the GPU).
+ * store: n vectors x [n] (row r at x + r xs) rotated, quantized and written as rows row0.. of dst.
+ * rotate: n vectors of d rotated (y = H D x / sqrt(d)) or back (inverse: x = D H y / sqrt(d)); x == y allowed.
+ * f16_rows: n rows of d float32 as half into rows row0.. of dst (an exact cache beside quantized ones).
+ * attn: ns_nc_attn / ns_nc_attn_tiered (kx null: one tier) over caches of kb / vb bits (the same, or a step or two
+ * apart); q [T][16][256] rotated by the
+ * keys' table, out [T][16][256] in the values' rotated space.
+ * idx_score: ns_nc_idx_score over indexer keys of `bits` (q [T][Hi][128] rotated by the indexer keys' table; Hi 4).
+ * gather: ns_nc_kv_gather for rows of rk / rv bytes (multiples of 4). */
+int64_t ns_ncs_tq_row_bytes(int64_t d, int bits);
+int ns_ncs_tq_store(ns_gpu* g, const float* x, int64_t xs, int64_t n, int64_t d, int bits, const float* tab, void* dst, int64_t row0);
+int ns_ncs_tq_rotate(ns_gpu* g, const float* x, float* y, int64_t n, int64_t d, const float* tab, int inverse);
+int ns_ncs_f16_rows(ns_gpu* g, const float* x, int64_t n, int64_t d, void* dst, int64_t row0);
+int ns_ncs_tq_attn(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, const void* kx, const void* vx, int64_t D, const int32_t* sel,
+                   int64_t K, int64_t T, int64_t Hq, int64_t p0, int64_t split, const float* ktab, const float* vtab, float* out, float* scratch);
+int ns_ncs_tq_idx_score(ns_gpu* g, int bits, const float* q, const float* w, const void* ikc, const float* itab, float* score, int64_t t0, int64_t R,
+                        int64_t Hi, int64_t n, int64_t ld, int64_t p0, float wscale);
+int ns_ncs_tq_gather(ns_gpu* g, const void* kx, const void* vx, int64_t D, const int32_t* list, int64_t n, void* ks, void* vs, int64_t rk, int64_t rv);
+
 #ifdef __cplusplus
 }
 #endif

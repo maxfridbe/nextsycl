@@ -28,6 +28,11 @@
 //!    graph icon only for a model with runs, the privacy test present) and glue/serve home::stats's own tests (pruning,
 //!    old rows, nothing identifiable stored).
 //!
+//! And the KV caches have one quantization switch (docs/kv-quant.md): `the_kv_quant_switch_is_one_and_off_is_exact` (the
+//! user's directive of 2026-12-20: TurboQuant caches by default where the gate passes - `NS_KV_QUANT` read only through
+//! `crates/kvquant`, `off` exact over any engine default, each engine that adopts it declares the option and records its
+//! gate and its exactness with `off` in its port notes).
+//!
 //! And every environment variable the code reads has a row in docs/environment.md:
 //! `every_environment_variable_is_documented`.
 //!
@@ -1525,4 +1530,50 @@ fn the_layers_answer_is_the_layers_only_bottom_first_in_every_place_that_describ
     assert!(spec.contains("the bottom one first"), "the OpenAPI text says the order");
     let engine = read("image/qwenimagelayered/src/lib.rs");
     assert!(engine.contains("frame 0 is the combined picture"), "the engine says it drops the model's frame 0");
+}
+
+#[test]
+fn the_kv_quant_switch_is_one_and_off_is_exact() {
+    use nextsycl_kvquant::{parse, resolve};
+    // off is exact whatever an engine's default: no bits, so the engine keeps its own half caches
+    for off in ["off", "OFF", " off ", "0", "none", "exact"] {
+        assert_eq!(parse(off).unwrap(), None, "{off:?} is not exact");
+        for default in [None, Some("tq4"), Some("k4v3i4"), Some("tq2")] {
+            assert_eq!(resolve(Some(off), default).unwrap(), None, "{off:?} over the default {default:?}");
+        }
+    }
+    let root = root();
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+    assert!(read("docs/environment.md").contains("| `NS_KV_QUANT` |"), "NS_KV_QUANT has no row in docs/environment.md");
+    assert!(read("docs/kv-quant.md").contains("## The gate"), "docs/kv-quant.md describes the gate");
+    // the switch is read in one place; an engine reads it through the crate (its option table names it for --opt-kv-quant)
+    let mut bad = Vec::new();
+    for (file, lines) in engine_and_glue_code() {
+        for (n, l) in lines {
+            if l.contains("\"NS_KV_QUANT\"") && !l.trim_start().starts_with("EngineOption") && !l.contains("env: \"NS_KV_QUANT\"") {
+                bad.push(format!("{file}:{n}: reads NS_KV_QUANT itself (use nextsycl_kvquant::from_env)"));
+            }
+        }
+    }
+    // each engine that adopts it: the option declared, the crate's reader used, its gate and exactness written down
+    for arch in llm_arch_dirs() {
+        let toml = std::fs::read_to_string(root.join(format!("llm/{arch}/Cargo.toml"))).unwrap();
+        if !toml.contains("nextsycl-kvquant") {
+            continue;
+        }
+        let src: String = std::fs::read_dir(root.join(format!("llm/{arch}/src"))).unwrap().flatten()
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).collect();
+        if !src.contains("env: \"NS_KV_QUANT\"") {
+            bad.push(format!("llm/{arch}: adopts kvquant without declaring the kv-quant option (env: \"NS_KV_QUANT\")"));
+        }
+        if !src.contains("nextsycl_kvquant::from_env(") {
+            bad.push(format!("llm/{arch}: adopts kvquant without reading the switch through nextsycl_kvquant::from_env"));
+        }
+        let ports: String = std::fs::read_dir(root.join("docs/ports")).unwrap().flatten()
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).filter(|t| t.contains(&format!("`llm/{arch}`"))).collect();
+        if !ports.contains("## KV quantization") || !ports.contains("NS_KV_QUANT=off") {
+            bad.push(format!("llm/{arch}: its port notes (docs/ports, naming `llm/{arch}`) have no \"## KV quantization\" section with its gate and NS_KV_QUANT=off's exactness"));
+        }
+    }
+    assert!(bad.is_empty(), "the KV quantization switch (docs/kv-quant.md):\n  {}", bad.join("\n  "));
 }

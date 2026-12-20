@@ -9,5 +9,6 @@ license.workspace = true
 nextsycl-core.workspace = true
 nextsycl-diffusion.workspace = true
 nextsycl-gguf.workspace = true
+nextsycl-kvquant.workspace = true
 nextsycl-llm.workspace = true
 nextsycl-tok.workspace = true

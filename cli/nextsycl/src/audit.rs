@@ -231,6 +231,14 @@ pub fn compare(reference: &Record, run: &Record, gates: &[f32], exact: bool) -> 
         let (redo, left) = (pos.iter().filter(|p| p.0 < *g).count(), pos.iter().filter(|p| p.0 >= *g && p.1).count());
         s += &format!("  gate {g}: {:.2}% agreement, {redo} positions redone ({:.1}%), {left} differences left\n", pct(n - left), pct(redo));
     }
+    // greedy text: each prompt's first position the run would pick another word (a free-running greedy run parts there), and
+    // the reference's top-1 / top-2 gap at it (a near tie excuses an early parting: docs/kv-quant.md's gate)
+    for (pi, (a, b)) in reference.runs.iter().zip(&run.runs).enumerate() {
+        match a.rows.iter().zip(&b.rows).position(|(x, y)| x.token != y.best()) {
+            Some(i) => s += &format!("prompt {pi}: greedy text the same for {i} of {} tokens (the reference's margin there {:.3})\n", a.rows.len(), a.rows[i].margin()),
+            None => s += &format!("prompt {pi}: greedy text the same for all {} tokens\n", a.rows.len()),
+        }
+    }
     s += "by the run's margin (band: positions, differences, agreement):\n";
     for (i, lo) in BANDS.iter().enumerate() {
         let hi = BANDS.get(i + 1).copied().unwrap_or(f32::INFINITY);

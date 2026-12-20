@@ -32,9 +32,28 @@ fn main() {
         let (mut tk, mut tp, mut to, mut top_, mut cnt) = (0f64, 0f64, 0f64, 0f64, 0usize);
         for &l in &layers {
             let q = read(&dir.join(format!("attn_q-{l}.f32")));
-            let k = read(&dir.join(format!("attn_k-{l}.f32")));
-            let v = read(&dir.join(format!("attn_v-{l}.f32")));
+            let mut k = read(&dir.join(format!("attn_k-{l}.f32")));
+            let mut v = read(&dir.join(format!("attn_v-{l}.f32")));
             let t = k.len() / D;
+            // KVSIM_CENTER=N: keys and values less their mean over the first N rows (softmax ignores a constant added to
+            // a row's scores; the weights sum to 1, so a constant value comes back whole) - exact transforms
+            if let Some(nc) = std::env::var("KVSIM_CENTER").ok().and_then(|x| x.parse::<usize>().ok()) {
+                for x in [&mut k, &mut v] {
+                    let mut mu = vec![0f32; D];
+                    for i in 0..nc.min(t) {
+                        for d in 0..D {
+                            mu[d] += x[i * D + d] / nc.min(t) as f32;
+                        }
+                    }
+                    let (nm, nx) = (mu.iter().map(|a| a * a).sum::<f32>().sqrt(), (0..t).map(|i| x[i * D..(i + 1) * D].iter().map(|a| a * a).sum::<f32>().sqrt()).sum::<f32>() / t as f32);
+                    eprintln!("layer {l}: |mean| {nm:.3}, mean |row| {nx:.3}");
+                    for i in 0..t {
+                        for d in 0..D {
+                            x[i * D + d] -= mu[d];
+                        }
+                    }
+                }
+            }
             // keys and values in the rotated spaces: exact, mse b, prod (b-1 + qjl), values mse b
             let ky: Vec<Vec<f32>> = (0..t).map(|i| rotate(&k[i * D..(i + 1) * D], &sk)).collect();
             let km: Vec<Vec<f32>> = (0..t).map(|i| dequantize_rotated(&quantize(&k[i * D..(i + 1) * D], &cb, &sk), &cb)).collect();

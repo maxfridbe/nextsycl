@@ -17,7 +17,7 @@
 //!
 //! - [`parse`] / [`from_env`]: the one switch, `NS_KV_QUANT` (docs/environment.md): `off` (the engine's exact caches,
 //!   bit for bit as without this crate), `tq<N>` (keys and values N bits), `k<N>v<M>`, each optionally with `i<L>` (an
-//!   engine's auxiliary keys - a DSA indexer's - at L bits; without it they stay exact). N, M, L in 2..=4.
+//!   engine's auxiliary keys - a DSA indexer's - at L bits; without it they stay exact). N, M, L each 2, 3, 4, 5, 6 or 8.
 //! - [`codebook`]: the centroids and decision bounds for `bits` at dimension `d`.
 //! - [`signs`]: the rotation's signs for a role (keys, values, indexer keys), fixed seeds - a checkpoint's codes stay
 //!   readable by the next run.
@@ -51,8 +51,8 @@ impl fmt::Display for KvQuant {
     }
 }
 
-/// The bits a coordinate this crate's layout takes
-pub const BITS: std::ops::RangeInclusive<u8> = 2..=4;
+/// The bits a coordinate this crate's layout takes (a group's 16 codes in at most 128 bits; 7 left out: no kernel)
+pub const BITS: &[u8] = &[2, 3, 4, 5, 6, 8];
 
 /// A setting's value: `off` (also `0`, `none`, `exact`) -> None (exact caches); `tq<N>`, `k<N>v<M>`, either with
 /// `i<L>` -> the bits. Case and surrounding blanks are ignored.
@@ -61,7 +61,7 @@ pub fn parse(s: &str) -> Result<Option<KvQuant>, String> {
     if matches!(t.as_str(), "off" | "0" | "none" | "exact") {
         return Ok(None);
     }
-    let bad = || format!("{ENV}={s:?}: off, tq<N>, k<N>v<M>, each with an optional i<L> (N, M, L in 2..4)");
+    let bad = || format!("{ENV}={s:?}: off, tq<N>, k<N>v<M>, each with an optional i<L> (N, M, L each 2, 3, 4, 5, 6 or 8)");
     // the leading number of a string and the rest
     let num = |x: &str| -> Option<(u8, String)> {
         let d: String = x.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -104,6 +104,12 @@ pub fn resolve(env: Option<&str>, default: Option<&str>) -> Result<Option<KvQuan
 /// The setting for this process: `NS_KV_QUANT`, else the engine's default (a card sets the variable in its `env`)
 pub fn from_env(default: Option<&str>) -> Result<Option<KvQuant>, String> {
     resolve(std::env::var("NS_KV_QUANT").ok().as_deref(), default)
+}
+
+/// The key / value bits a silo's attention kernels are built for (the convention every engine's silo follows: the same,
+/// or at most 2 apart) - an engine refuses others at load with this reason
+pub fn pair_supported(q: &KvQuant) -> bool {
+    q.keys.abs_diff(q.values) <= 2
 }
 
 /// A vector's role: each has its own rotation (a query and the keys it scores must share one)
@@ -222,13 +228,19 @@ pub fn codebook(bits: u8, d: usize) -> Codebook {
         cz[i + 1] = cz[i] + w[i] * z[i];
     }
     let idx = |b: f64| -> usize { (((b + lim) / dz).ceil().max(0.0) as usize).min(n) };
-    // start at the quantiles' middles
+    // start where the companding law puts the levels (Panter-Dite: the quantiles of density^(1/3), near the optimum at
+    // many levels), then Lloyd's iterations
+    let mut c3 = vec![0.0f64; n + 1];
+    for i in 0..n {
+        c3[i + 1] = c3[i] + w[i].cbrt();
+    }
+    let t3 = c3[n];
     let mut c: Vec<f64> = (0..n_lv).map(|k| {
-        let target = (k as f64 + 0.5) / n_lv as f64;
-        let i = cw.partition_point(|&v| v < target).min(n - 1);
+        let target = (k as f64 + 0.5) / n_lv as f64 * t3;
+        let i = c3.partition_point(|&v| v < target).clamp(1, n) - 1;
         z[i]
     }).collect();
-    for _ in 0..2000 {
+    for _ in 0..5000 {
         let b: Vec<f64> = c.windows(2).map(|p| 0.5 * (p[0] + p[1])).collect();
         let mut moved = 0.0f64;
         for k in 0..n_lv {
@@ -265,20 +277,20 @@ pub fn row_bytes(d: usize, bits: u8) -> usize {
     d * bits as usize / 8 + 4
 }
 
-/// The floats a kernel reads for a role: the d signs, then 16 centroids (2^bits, the rest repeat the last), then 16
-/// bounds (2^bits - 1, the rest +inf)
+/// The floats a kernel reads for a role: the d signs, then the 2^bits centroids, then 2^bits bounds (the 2^bits - 1
+/// decision bounds and +inf)
 pub fn table(d: usize, bits: u8, role: Role) -> Vec<f32> {
     let cb = codebook(bits, d);
     let mut t = signs(d, role);
-    let last = *cb.centroids.last().unwrap();
-    t.extend((0..16).map(|i| cb.centroids.get(i).copied().unwrap_or(last)));
-    t.extend((0..16).map(|i| cb.bounds.get(i).copied().unwrap_or(f32::INFINITY)));
+    t.extend_from_slice(&cb.centroids);
+    t.extend_from_slice(&cb.bounds);
+    t.push(f32::INFINITY);
     t
 }
 
 /// The length of [`table`]
-pub fn table_len(d: usize) -> usize {
-    d + 32
+pub fn table_len(d: usize, bits: u8) -> usize {
+    d + 2 * (1usize << bits)
 }
 
 /// The CPU reference of a row (what the kernels write, up to the rounding of a coordinate on a bound): x [d] -> its row
@@ -302,9 +314,9 @@ pub fn quantize(x: &[f32], cb: &Codebook, signs: &[f32]) -> Vec<u8> {
     let b = cb.bits as usize;
     let mut row = vec![0u8; row_bytes(d, cb.bits)];
     for g in 0..d / 16 {
-        let mut w = 0u64;
+        let mut w = 0u128;
         for e in 0..16 {
-            w |= (codes[16 * g + e] as u64) << (e * b);
+            w |= (codes[16 * g + e] as u128) << (e * b);
         }
         for j in 0..b {
             let h = ((w >> (16 * j)) & 0xffff) as u16;
@@ -322,9 +334,9 @@ pub fn dequantize_rotated(row: &[u8], cb: &Codebook) -> Vec<f32> {
     let s = f32::from_le_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]);
     let mut out = Vec::with_capacity(d);
     for g in 0..d / 16 {
-        let mut w = 0u64;
+        let mut w = 0u128;
         for j in 0..b {
-            w |= (u16::from_le_bytes([row[g * 2 * b + 2 * j], row[g * 2 * b + 2 * j + 1]]) as u64) << (16 * j);
+            w |= (u16::from_le_bytes([row[g * 2 * b + 2 * j], row[g * 2 * b + 2 * j + 1]]) as u128) << (16 * j);
         }
         for e in 0..16 {
             out.push(s * cb.centroids[((w >> (e * b)) & ((1 << b) - 1)) as usize]);
@@ -371,7 +383,8 @@ mod tests {
         assert_eq!(parse("k4v3").unwrap(), Some(KvQuant { keys: 4, values: 3, index: None }));
         assert_eq!(parse("tq3i4").unwrap(), Some(KvQuant { keys: 3, values: 3, index: Some(4) }));
         assert_eq!(parse("k4v2i3").unwrap(), Some(KvQuant { keys: 4, values: 2, index: Some(3) }));
-        for bad in ["tq5", "tq1", "k4", "k4v", "tq4i", "tq4x", "q4", "", "tq4i4z", "k9v4"] {
+        assert_eq!(parse("k8v6i5").unwrap(), Some(KvQuant { keys: 8, values: 6, index: Some(5) }));
+        for bad in ["tq7", "tq1", "tq9", "k4", "k4v", "tq4i", "tq4x", "q4", "", "tq4i4z", "k9v4"] {
             assert!(parse(bad).is_err(), "{bad:?} accepted");
         }
         for s in ["tq4", "k4v3", "tq3i4", "k2v4i2"] {
@@ -387,7 +400,8 @@ mod tests {
     #[test]
     fn the_codebooks_reach_the_papers_distortion() {
         // TurboQuant's Theorem 1 / Table: the MSE of a unit vector ~0.36, 0.117, 0.03, 0.009 at 1..4 bits (large d)
-        for (b, want) in [(1u8, 0.363), (2, 0.1175), (3, 0.0345), (4, 0.0095)] {
+        // (and Lloyd-Max's Gaussian values beyond: 2.50e-3, 6.4e-4, 4.1e-5 at 5, 6, 8 bits)
+        for (b, want) in [(1u8, 0.363), (2, 0.1175), (3, 0.0345), (4, 0.0095), (5, 0.0025), (6, 0.00064), (8, 0.000041)] {
             let cb = codebook(b, 256);
             assert!((cb.mse - want).abs() < 0.15 * want, "{b} bits: mse {} against ~{want}", cb.mse);
             assert_eq!(cb.centroids.len(), 1 << b);
@@ -404,7 +418,7 @@ mod tests {
     #[test]
     fn the_rotation_is_orthogonal_and_inverts() {
         let s = signs(256, Role::Keys);
-        assert_eq!(s.iter().filter(|v| **v < 0.0).count().abs_diff(128) < 40, true, "about half negative");
+        assert!(s.iter().filter(|v| **v < 0.0).count().abs_diff(128) < 40, "about half negative");
         assert_ne!(signs(256, Role::Keys), signs(256, Role::Values), "the roles differ");
         let x: Vec<f32> = (0..256).map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0).collect();
         let y = rotate(&x, &s);
@@ -423,7 +437,7 @@ mod tests {
         // a vector with an outlier channel (what keys look like): the rotation spreads it
         let mut st = 12345u64;
         for &d in &[128usize, 256] {
-            for b in BITS {
+            for &b in BITS {
                 let cb = codebook(b, d);
                 let s = signs(d, Role::Values);
                 let (mut err, mut tot) = (0f64, 0f64);
@@ -451,14 +465,17 @@ mod tests {
         assert_eq!(row_bytes(128, 4), 68);
         // every row a multiple of 4 bytes (the kernels copy rows as 4-byte words)
         for d in [128, 256] {
-            for b in BITS {
+            for &b in BITS {
                 assert_eq!(row_bytes(d, b) % 4, 0);
             }
         }
         let t = table(256, 3, Role::Keys);
-        assert_eq!(t.len(), table_len(256));
-        assert_eq!(t[256 + 8..256 + 16], [t[256 + 7]; 8], "the centroids padded with the last");
-        assert!(t[256 + 16 + 7..].iter().all(|v| v.is_infinite()), "the bounds padded with +inf");
+        assert_eq!(t.len(), table_len(256, 3));
+        assert!(t[256..264].windows(2).all(|w| w[0] < w[1]), "8 centroids");
+        assert!(t[264..271].windows(2).all(|w| w[0] < w[1]) && t[271].is_infinite(), "7 bounds, then +inf");
+        assert_eq!(row_bytes(256, 8), 260);
+        assert_eq!(row_bytes(256, 6), 196);
+        assert_eq!(row_bytes(256, 5), 164);
     }
 
     #[test]

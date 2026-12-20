@@ -908,6 +908,7 @@ dependencies = [
  "nextsycl-image-upscale",
  "nextsycl-image-vldescribe",
  "nextsycl-image-zimage",
+ "nextsycl-kvquant",
  "nextsycl-llm",
  "nextsycl-llm-deepseek2",
  "nextsycl-llm-deepseek4",

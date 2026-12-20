@@ -436,6 +436,94 @@ host tier too). Not ported this round.
 Left: DFlash2 (above); the Q4_K_M + MTP memory (above); multi-work-group top-K / indexer for long-context decode
 (~0.7 ms a token at 32K); IQ2_XXS's routed products are still at half the bandwidth (decode of the 2-bit grid).
 
+## KV quantization (TurboQuant, 2026-12-20)
+
+The user's directive: TurboQuant KV caches, the default where they pass the quality gate (docs/kv-quant.md: the design,
+the switch, the gate, the survey of the other engines). **Result for NemoChonk: no width passes the gate, so the
+default stays the exact caches (`NS_KV_QUANT=off`, `DEFAULT_KV_QUANT = None`)**; the caches are there behind the switch
+(`NS_KV_QUANT=tq8i4` etc., `--opt-kv-quant`), checked exact against the CPU reference, and every number is below.
+
+**What was built** (`llm/nemochonk/src/engine.rs` `attention_tq` / `attend_staged_tq` / `KvRows`, the silo's
+`kernels/llm/nemochonk/silo/tq.cpp`, the host side in `crates/kvquant`):
+- keys and values (rows of 256) and, when named (`i<L>`), the DSA indexer's keys (rows of 128) as TurboQuant rows at
+  2-6 or 8 bits: a randomized Hadamard rotation, each coordinate on its Lloyd-Max codebook, one float32 scale a row;
+- the store (one work-group a row: the rotation in local memory, the codes, the least-squares scale), the queries rotated
+  once a row by the keys' rotation (the indexer's queries by theirs), the attention and the indexer's scores copies of
+  nc.cpp's kernels whose staging decodes a row's codes, the output rotated back by the values' rotation;
+- every tier as before: VRAM, the pinned host tier read in place by decode, the prompt pass's stage (rows copied as
+  codes; `NS_NC_KV_STAGE_MIB` now counts exact rows, so the same 262,144 rows take 66 MiB at tq4, 130 MiB at tq8), the
+  MTP block's caches, checkpoints (`save` / `restore` check each buffer against the rows; the prompt cache's fingerprint
+  names the bits: `nemochonk tq8-kv tq4-idx ...`), session copies;
+- `off`: the old code path untouched (the greedy ids of code 128 and doc3k 64 tokens identical to main's build, IQ2_XXS
+  B70), and the old fingerprint (checkpoints on disk stay readable).
+
+**Kernels against the CPU reference** (`crates/kvquant/examples/kvcheck.rs`: a real pass's layer-3 queries, keys and
+values tapped, `nextsycl_kvquant::quantize` / `dequantize` and float attention on the CPU, against the GPU's attention
+output): relative error GPU vs the CPU TurboQuant reference 1.5-2.5e-4 at tq4 / tq5 / k6v4 / tq8 (the half staging), against
+exact float attention 0.0676 (tq4), 0.0342 (tq5), 0.0638 (k6v4), 0.0043 (tq8) - the codebooks' own error; and over two
+prompt chunks (1,024 + 976 rows) 2.5e-4. The exact path's own error against float: 1.5e-4.
+
+**TurboQuant_mse, not _prod** (the paper's QJL stage; docs/kv-quant.md has the table): on these keys at the same bits the
+1-bit sketch made the attention weights' KL 3.4-5.8x worse.
+
+### The gate (thresholds written before the runs: docs/kv-quant.md "The gate", `nextsycl_kvquant::gate`)
+
+Against the exact caches on the same card and split; KL mean / top-1 the same / perplexity (the exact run's in the
+header) over 256 held-out tokens (the repository's docs, `corpus.ids`) after 4K, 32K and 128K of context; greedy: the
+code and story prompts' greedy text the same for N tokens (the exact run's top-1 / top-2 gap where it parts), and the
+teacher-forced top-1 agreement over those 512 positions. **noise** rows: the EXACT caches run another way - rounding
+alone - against the same exact run: IQ2_XXS on the B65 instead of the B70; Q4_K_M with layer 20 moved to the B65
+(`NS_SPLIT=21`; at 128K that also took prompt chunks of 1,024).
+
+**IQ2_XXS, the B70** (exact perplexity 118.29 / 224.90 / 22.04):
+
+| caches | bytes a position of a layer | 4K | 32K | 128K | greedy code; story (agreement) |
+|---|---:|---|---|---|---|
+| noise: exact on the B65 | 1,280 | 0.055 / 93.0% / 114.9 | 0.330 / 82.0% / 225.6 | 0.274 / 87.5% / 24.26 | 256; 118 (0.030) (99.41%) |
+| tq2 | 392 | 0.661 / 73.4% / 126.9 | 1.549 / 56.6% / 287.1 | 1.300 / 66.0% / 29.58 | 48 (0.084); 3 (0.302) (93.95%) |
+| tq3 | 456 | 0.233 / 84.4% / 124.6 | 1.040 / 64.5% / 254.0 | 0.730 / 75.8% / 26.45 | 37 (0.483); 12 (2.380) (95.31%) |
+| tq3i4 | 268 | 0.263 / 82.0% / 124.7 | 0.928 / 64.5% / 229.3 | 0.676 / 76.2% / 26.11 | 37 (0.483); 12 (2.380) (95.31%) |
+| k4v3 | 488 | 0.235 / 84.4% / 130.3 | 0.770 / 69.9% / 243.6 | 0.465 / 80.1% / 24.66 | 48 (0.084); 3 (0.302) (95.70%) |
+| tq4 | 520 | 0.206 / 85.5% / 113.2 | 0.759 / 71.9% / 232.6 | 0.449 / 84.0% / 21.90 | 2 (0.203); 45 (0.071) (97.46%) |
+| tq4i4 | 332 | 0.179 / 89.5% / 116.2 | 0.661 / 71.5% / 226.4 | 0.417 / 84.8% / 23.56 | 2 (0.203); 45 (0.071) (97.46%) |
+| tq4i3 | 316 | 0.178 / 89.8% / 116.0 | 0.721 / 68.8% / 219.3 | 0.446 / 84.4% / 23.22 | 2 (0.203); 45 (0.071) (97.46%) |
+| k4v6i4 | 396 | 0.163 / 88.7% / 126.1 | 0.718 / 72.3% / 252.7 | 0.472 / 82.8% / 28.58 | 181 (0.352); 45 (0.071) (98.83%) |
+| tq5i4 | 396 | 0.118 / 88.3% / 127.7 | 0.500 / 77.3% / 232.6 | 0.396 / 85.2% / 24.97 | 181 (0.352); 45 (0.071) (98.24%) |
+| tq6i4 | 460 | 0.088 / 92.6% / 112.5 | 0.350 / 79.7% / 210.8 | 0.353 / 86.7% / 23.20 | 203 (0.017); 137 (0.077) (98.63%) |
+| k6v8i4 | 524 | 0.059 / 92.2% / 115.1 | 0.345 / 80.1% / 223.4 | 0.315 / 85.5% / 23.17 | 203 (0.017); 58 (0.134) (99.22%) |
+| tq8i4 | 588 | 0.053 / 91.8% / 116.8 | 0.331 / 80.5% / 220.0 | 0.252 / 85.9% / 23.81 | 203 (0.017); 96 (0.017) (98.83%) |
+
+**Q4_K_M, B65 (layers 0-19) + B70 (20-39)** (exact perplexity 138.60 / 855.72 / 143.70; every TurboQuant run kept the
+same split and prompt chunks of 2,048):
+
+| caches | 4K | 32K | 128K | greedy code; story (agreement) |
+|---|---|---|---|---|
+| noise: exact, layer 20 on the B65 | 0.020 / 96.1% / 139.1 | 0.038 / 89.8% / 874.4 | 0.395 / 79.3% / 146.6 (chunks of 1,024) | 33 (0.020); 96 (0.028) (98.83%) |
+| tq4i4 | 0.311 / 84.4% / 129.4 | 1.043 / 60.2% / 804.3 | 0.660 / 69.9% / 130.3 | 33 (0.020); 58 (0.067) (98.63%) |
+| tq6i4 | 0.227 / 88.3% / 133.4 | 0.559 / 68.4% / 870.7 | 0.406 / 79.7% / 138.4 | 256; 137 (0.048) (99.02%) |
+| tq8i4 | 0.113 / 86.7% / 128.6 | 0.660 / 68.4% / 745.1 | 0.439 / 78.1% / 149.4 | 33 (0.020); 78 (0.104) (98.63%) |
+
+**Verdict against the thresholds as written: every width fails** - KL mean <= 0.02 and top-1 >= 95% hold nowhere,
+and the perplexity bound fails at some length for each. **The exact caches fail them too when only the rounding moves**
+(IQ2_XXS on the other card: KL 0.055 / 0.330 / 0.274, top-1 93.0 / 82.0 / 87.5%): this held-out text (dense tables and
+numbers; perplexity 22-856) is so uncertain that the thresholds sit below the model's own rounding noise on it - a gate
+that nothing but bit-exact caches could pass. The greedy criterion (>= 64 tokens or a near tie < 0.25) holds from 4 bits
+up (tq3, k4v3 and tq2 part early at a clear margin).
+
+Read against the noise rows (a reading made after the numbers, **not** the gate): on IQ2_XXS tq8i4 is the exact cache's
+own rounding (0.053 / 0.331 / 0.252 against 0.055 / 0.330 / 0.274), tq6i4 1.6x / 1.06x / 1.29x it, tq4i4 3.3x / 2x /
+1.5x; on Q4_K_M, whose noise run moved one layer only (a much smaller perturbation), tq8i4 is 5.8x / 17x / 1.1x its noise
+and tq6i4 11.6x / 14.5x / 1.03x. On the natural text of the greedy runs the teacher-forced agreement is 98.6-99.2% at 6-8
+bits (the noise run: 99.41%), every difference at a near tie. So: TurboQuant at 8 bits is near-exact on the IQ2_XXS card
+and measurably not on the Q4_K_M, and below 8 bits it moves the distributions on hard text by more than rounding does.
+**The default stays off; making tq8i4 (or tq6i4) the default is the user's call** - see "What next" below.
+
+**The indexer's keys**: quantized to 4 or 3 bits they cost nothing measurable (tq4 against tq4i4 / tq4i3: the same or
+better on every row; greedy identical) - every TurboQuant mode above that names `i4` keeps them at 68 bytes instead of
+256 a position, the part that is in VRAM for the whole session in two-tier mode.
+
+SPEED_AND_FIT_TBD
+
 ## Vision (pictures in chat)
 
 The GGUFs above are text only; the Preview's vision tower is in mistralai/NemoChonk-Nano-95B-A7B-Preview

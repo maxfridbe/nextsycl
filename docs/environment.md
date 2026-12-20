@@ -76,6 +76,12 @@ Where the program, its libraries, its models and its sockets are.
 
 ## llm engines
 
+### Every engine's KV caches
+
+| Variable | Default | What it does | Read by |
+|---|---|---|---|
+| `NS_KV_QUANT` | the engine's (exact where it has none) | The attention caches as TurboQuant rows (docs/kv-quant.md; crates/kvquant): `off` (also `0`, `none`, `exact`: the engine's exact half caches, bit for bit as before - over any default), `tq<N>` (keys and values N bits a coordinate), `k<N>v<M>`, either with `i<L>` (an engine's auxiliary keys, a DSA indexer's, at L bits; else exact); N, M, L in 2..4; unset or `default`: the engine's own default (set only where its gate passed; a card may set its own). Adopted by: nemochonk (--opt-kv-quant) | llm nemochonk (crates/kvquant) |
+
 ### The chat server: `nextsycl llm start`
 
 Settings the program turns into the chat server's flags and container; a registry entry's own values win.
@@ -224,7 +230,7 @@ Qwen3.8-27B dense (`llm/qwen35`, its silo `kernels/llm/qwen35/silo`).
 | `NS_NC_KV` | auto | Where a nemochonk session's attention keys and values live: `dev` (VRAM; a session that does not fit is refused), `host` (two tiers always), `auto` (VRAM when the session fits beside the weights and the 1.5 GiB spare, else two tiers: the first positions in VRAM as far as they fit, the rest in pinned host memory - the indexer's keys stay in VRAM; decode reads its ~2 K picks a layer in place over PCIe, a prompt pass copies its rows' picks into the stage first; refused when the pinned bytes + 8 GiB pass MemAvailable). The 700K cards (docs/ports/nemochonk.md "700K") (--opt-kv) | llm nemochonk |
 | `NS_NC_KV_DEV_CELLS` | all that fit | At most this many positions of a two-tier nemochonk session in VRAM (with `NS_NC_KV=host`: the host tier on a short prompt, a check) | llm nemochonk |
 | `NS_NC_KV_RESERVE_GIB` | (the others') | VRAM a two-tier nemochonk session leaves free beside the spare for the server's other sessions: by default their caches on that GPU (the load is told the sessions' tokens in all; a 4K one ~80 MB, a 32K one 0.31 GiB over two cards) and 64 MiB, at most 0.5 GiB; 0.5 when the load was not told (--opt-kv-reserve-gib) | llm nemochonk |
-| `NS_NC_KV_STAGE_MIB` | 256 | A two-tier nemochonk session's stage a GPU (MiB; 1 KiB a key + value row): a prompt pass's rows' picks among the host tier marked, numbered and copied there once, then read from VRAM - the same halves in the same order; a row group whose picks pass it is cut in halves (--opt-kv-stage-mib) | llm nemochonk |
+| `NS_NC_KV_STAGE_MIB` | 256 | A two-tier nemochonk session's stage a GPU (MiB of exact rows, 1 KiB a key + value row: 256 = 262,144 rows; with TurboQuant caches the same rows in fewer bytes, e.g. 66 MiB at tq4): a prompt pass's rows' picks among the host tier marked, numbered and copied there once, then read from VRAM - the same halves in the same order; a row group whose picks pass it is cut in halves (--opt-kv-stage-mib) | llm nemochonk |
 | `NS_NC_MOE_XMX` | 1 | 0: the nemochonk prompt pass's routed experts expanded to half one at a time, then the GEMM (else the silo's XMX kernel, one launch a projection) | llm nemochonk |
 | `NS_NC_PIPELINE` | 1 | 0: a nemochonk prompt of several chunks over several GPUs chunk after chunk instead of as a pipeline (a thread a GPU) | llm nemochonk |
 | `NS_NC_PROFILE` | 0 | 1: the nemochonk engine waits for and times each kernel by name (the table after a run; the waits slow the run); gpu (with `NS_PROFILE=gpu`): each op's device time from timestamps, nothing waited for - its kernels and the gaps before them, a prompt pass's ops as `[prompt]`, the host's time between passes as `(between passes)` (inflated by reading the stamps) | llm nemochonk |
@@ -1279,6 +1285,9 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
+| `KV_GATE_BIN` | /app/nextsycl | tooling/kv-gate.sh: the program the KV-quantization gate runs (docs/kv-quant.md) | tooling/kv-gate.sh |
+| `KV_GATE_LENS` | 4096 32768 131072 | tooling/kv-gate.sh: the context lengths the gate scores 256 held-out tokens after (prompts/p<N>.ids, s<N>.ids) | tooling/kv-gate.sh |
+| `KVSIM_CENTER` | unset | crates/kvquant's kvsim example: keys and values less their mean over the first N rows before quantizing (an exact transform for attention; a measurement) | crates/kvquant/examples/kvsim.rs |
 | `NS_L3_REF_LLAMA` | ~/src/llama.cpp-ling | reference/ling3/l3-dump.sh: the llama.cpp checkout the ling3 reference is built in and run from | reference/ling3/l3-dump.sh |
 | `NS_L3_REF_MODEL` | the IQ1_M's first shard on hardac1 | reference/ling3/l3-dump.sh: the model file the reference reads | reference/ling3/l3-dump.sh |
 | `NS_L3_REF_MEM` | 28g | reference/ling3/l3-dump.sh: the reference container's memory cap | reference/ling3/l3-dump.sh |

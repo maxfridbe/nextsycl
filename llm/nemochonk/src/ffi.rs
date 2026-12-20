@@ -150,6 +150,15 @@ pub struct Silo {
     pub moe_tile_rows: unsafe extern "C" fn() -> c_int,
     pub moe_gemm_supported: unsafe extern "C" fn(c_int, i64) -> c_int,
     pub moe_gemm: unsafe extern "C" fn(G, c_int, P, i64, *const i32, i64, P, i64, i64, *mut f32, M, f32) -> c_int,
+    // ncs.h: TurboQuant caches (tq.cpp)
+    pub tq_row_bytes: unsafe extern "C" fn(i64, c_int) -> i64,
+    pub tq_store: unsafe extern "C" fn(G, *const f32, i64, i64, i64, c_int, *const f32, M, i64) -> c_int,
+    pub tq_rotate: unsafe extern "C" fn(G, *const f32, *mut f32, i64, i64, *const f32, c_int) -> c_int,
+    pub f16_rows: unsafe extern "C" fn(G, *const f32, i64, i64, M, i64) -> c_int,
+    pub tq_attn: unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, P, P, i64, *const i32, i64, i64, i64, i64, i64, *const f32, *const f32, *mut f32,
+                                      *mut f32) -> c_int,
+    pub tq_idx_score: unsafe extern "C" fn(G, c_int, *const f32, *const f32, P, *const f32, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int,
+    pub tq_gather: unsafe extern "C" fn(G, P, P, i64, *const i32, i64, M, M, i64, i64) -> c_int,
 }
 
 // SAFETY: function pointers into the silo library, which stays loaded for the process.
@@ -187,6 +196,13 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             moe_tile_rows: sym!("ns_ncs_moe_tile_rows"),
             moe_gemm_supported: sym!("ns_ncs_moe_gemm_supported"),
             moe_gemm: sym!("ns_ncs_moe_gemm"),
+            tq_row_bytes: sym!("ns_ncs_tq_row_bytes"),
+            tq_store: sym!("ns_ncs_tq_store"),
+            tq_rotate: sym!("ns_ncs_tq_rotate"),
+            f16_rows: sym!("ns_ncs_f16_rows"),
+            tq_attn: sym!("ns_ncs_tq_attn"),
+            tq_idx_score: sym!("ns_ncs_tq_idx_score"),
+            tq_gather: sym!("ns_ncs_tq_gather"),
         }))
     })
     .as_ref()
