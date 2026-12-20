@@ -331,12 +331,110 @@ baseline is production's binary and silo copied before the runs; mean paired dif
 without): two 131,072-token slots no longer fit (the server's default two); 65536,4096 keeps chunks of 2,048 and costs
 pp ~5%. On the Q4_K_M the plan falls to chunks of 512 at 131072,4096 - pp -35 to -41% for tg +1 to +23%, at 65536,4096 (chunks 1,024) pp -15 / -20% for tg +1 to +21%: a trade, not a win
 - the B65 holds the slower half and the drafts run on the B70 alone. An IQ2_XXS card with drafts at 64K:
-`model-cards/llm/nemochonk_nemochonk_95b_iq2xxs_nemochonk-nano-95b-a7b-uncensored-b70-mtp.yml` (not registered).
+`model-cards/llm/nemochonk_nemochonk_95b_iq2xxs_nemochonk-nano-95b-a7b-uncensored-b70-mtp.yml` (not registered; 256K since speed pass 3).
 
 **Tried, not kept**: fused decode steps in the silo (relu^2 + quantization, the MoE sum without the fill, the conv and
 gates of a decode row in one launch each: ~2% at most, and the Q4_K_M story's ids moved at token 164 - not bit-exact,
 removed); the streams' read fused with its quantization (one work-group a row: 17.4 us against 8.2 + 3.2, slower);
 2-8 rows a sub-group in the routed-expert decode products (bit-exact, within noise on both files).
+
+## Speed pass 3 (2026-12-20): drafted cards at 256K, the routed experts' decode products
+
+**The plan keeps 2,048-row prompt chunks beside the MTP block at 256K.** Three changes (engine.rs):
+- the load takes the largest chunk first and, at each, the caches in VRAM else in two tiers (it tried every chunk in
+  VRAM before any two-tier plan: with the block at 256K it fell to chunks of 1,024 in VRAM, a smaller chunk costs every
+  prompt, the host tier only the positions past the VRAM tier - tiering cost nothing measurable at 32K: pp 1,233 one tier
+  against 1,231 two tiers);
+- a two-tier session's reserve for the server's other sessions is what they take (the load is told the sessions' tokens
+  in all: a 4K session ~80 MB with its states and 64 MiB over) instead of a flat 0.5 GiB (`NS_NC_KV_RESERVE_GIB` still
+  overrides; at most 0.5);
+- the MTP block's prompt rows: its buffers handed back to the arena step by step (the arena of a drafted load is now the
+  plain one plus one row set: peak 985 MiB of 1,171 MiB at 2,048 rows, no spills). Running the block over sub-chunks to
+  save memory costs pp (B70, IQ2_XXS, 32K prompt, no block 1,361: 512-row sub-chunks 1,234, 1,024 1,272, the whole
+  chunk 1,286 - each sub-chunk reads the block's experts again), so it takes the chunk at once.
+- the speed-share planner hands a GPU's last layers to the next when the cut by speed left it past its room (it failed
+  before; a working plan is unchanged).
+- `NS_NC_PROFILE=1`'s table ends with each GPU's arena: size, peak, spills.
+
+**Routed experts' decode products** (silo mmvq.cpp, `ns_ncs_mmvq_ids`; bit for bit the old kernel's results on every
+type and shape - the bench compares the output bytes, and greedy ids below): the old kernel ran a sub-group a row, its
+lanes a quarter of the 256-blocks each, then a 5-step xor tree. Two new layouts with the same additions in the same order:
+- **rows of 768 inputs (the experts' up, three 256-blocks)**: an 8-lane group a row (four rows a sub-group) - every lane
+  busy (a quarter idled), each lane's three blocks' reads in flight together, the four quarter sums added as the old
+  tree's first two steps add them, then 3 shuffles;
+- **rows of 4,096 inputs (the down)**: 2 rows a sub-group sharing the activations, the two rows' trees done together
+  (at the first step each lane keeps one row and sends the other: a + b of the same two lane sums), at most 32
+  work-groups an expert (a lookup table each for the grid types).
+4 and 8 rows a sub-group were slower (registers); 8-lane rows were slower for the down (16 blocks a lane). `NS_NCS_IDS`
+picks another layout for a check. Bench (a fresh random expert set every call, so the reads come from memory; GB/s,
+10 entries = one decode row / 30 = a verify of 3):
+
+| type, shape | B70 old -> new (10 / 30) | B65 old -> new (10 / 30) |
+|---|---|---|
+| IQ2_XXS up 768 x 4096 | 143 -> **270** / 216 -> 302 | 118 -> 159 / 126 -> 171 |
+| IQ2_XXS down 4096 x 768 | 213 -> **295** / 309 -> 329 | 160 -> 181 / 174 -> 192 |
+| Q4_K up | 361 -> 452 / 383 -> 496 | 213 -> 347 / 221 -> 401 |
+| Q4_K down | 511 -> 535 / 554 -> 564 | 361 -> 436 / 388 -> 465 |
+| Q6_K down | 521 -> 488 / 570 -> 540 | 369 -> 412 / 389 -> 448 |
+| MXFP4 up (the MTP block) | 224 -> 375 / 326 -> 414 | 184 -> 229 / 193 -> 253 |
+| MXFP4 down | 301 -> 391 / 408 -> 423 | 230 -> 252 / 246 -> 262 |
+
+(Q6_K on the B70 loses 6% - Q6_K downs are 12 of the Q4_K_M file's 28, on both cards: net a gain; a per-card choice would
+be a variant.) Tried, not kept: the IQ2_XXS signs made in registers instead of the table (no gain), its 8 bytes a lane in
+2-byte loads (2x slower: narrow loads).
+
+**Exactness** (`llm generate`, greedy, against production's binary on the same cards - the layer split unchanged):
+IQ2_XXS B70, code 256 / story 256 / a 32K and a 131,072-token prompt 64 tokens: this build's plain ids equal
+production's, and drafted (MTP, a 262,144-token two-tier session, the 128K prompt read through the stage) equal them
+too; Q4_K_M B65 + B70 the same four prompts, plain: equal. `llm generate` tg plain (256 tokens): IQ2_XXS B70 60.0 -> 64.8,
+Q4_K_M 60.1 -> 62.4; drafted IQ2_XXS at 256K code 97.4 (81% of drafts taken), story 78.8.
+
+**Through the server** (`pair.sh`, n = 4: 2 rounds x 2 reps, the servers in turn on the same cards; mean paired
+difference and its 95% t interval; prompts 3.4-3.6K / 29.5-30.8K tokens, tg over 256 tokens):
+
+| file, cards | server (ctx) | pp 3.5K | pp 30K | tg short | tg code | tg doc |
+|---|---|---|---|---|---|---|
+| IQ2_XXS, B70 | production (131072 x 2): medians | 1,397 | 1,351 | 60.6 | 60.4 | 58.0 |
+| | **+ MTP, 262144,4096** (chunks 2,048, two tiers) | **-4.7% [-6.9, -2.4]** | **-5.4% [-7.6, -3.2]** | **+42.9% [+34.9, +51.0]** (86.9) | **+36.8% [+24.4, +49.1]** (81.1) | **+48.3% [+39.0, +57.6]** (85.2) |
+| Q4_K_M, B65 + B70 | production (131072 x 2): medians | 1,541 | 1,804 | 60.4 | 58.8 | 54.9 |
+| | this build, no MTP (131072 x 2) | +1.2% [-3.3, +5.7] | +1.3% [-0.3, +2.9] | +2.6% [-1.7, +6.9] | **+5.3% [+0.8, +9.9]** | +2.2% [-1.7, +6.0] |
+| | + MTP, 262144,4096 (chunks 1,024: 2,048 does not fit) | -17.0% [-21.4, -12.6] | -19.6% [-21.7, -17.5] | +13.3% [+9.7, +16.8] | +28.2% [+22.7, +33.7] | +24.7% [+10.2, +39.3] |
+
+Long prompts, IQ2_XXS B70 (n = 1): a 131,072-token prompt (`llm generate`) production plain pp 1,260, drafted in the
+256K session 1,171 (-7%: the block's rows and the stage); through the server 139,972 tokens pp 1,153 (tg 77.5 after it). At
+**249,455 tokens** (the server, the 256K card) pp 1,050, tg 63.7 after it. **Needles** (`needle7.py`, one 252,709-token
+document, vaults at 10 / 50 / 90 %, effort low, the 256K card): **3 of 3 found**, each read in 242-244 s (pp 1,035-1,046),
+tg 63-67 after (drafts 69-73% taken). (The test server had no disk cache and its 4 GiB host prompt cache does not hold
+two 2.6 GB checkpoints, so each question read the document again; the front door's disk cache mounts it.) Prompt
+caching on the card: a 20,499-token first turn, the second turn 20,499 reused and 10 fed. Pictures on the card (the tower in
+the B70's prompt arena beside the block, the 256K session made): the chart's 627 tokens in 1.1 s, its four values right;
+the dog photo described right.
+
+**Q4_K_M + MTP at 256K does not fit at chunks of 2,048**: split 21 (the planner's) leaves the B65 0.4 GiB short, split 20
+the B70 (with the 1.7 GiB block and the head) 1.0 GiB short. At chunks of 1,024 it is the trade above - no Q4_K_M -mtp
+card. What could make it fit (not built): the block's routed experts re-quantized for drafts only (Q3_K -0.33 GiB, Q2_K
+-0.65 GiB; the text stays the trunk's), a 128 MiB stage, a tighter arena margin (peak 985 of 1,171 MiB).
+
+**The card** `model-cards/llm/nemochonk_nemochonk_95b_iq2xxs_nemochonk-nano-95b-a7b-uncensored-b70-mtp.yml` (not
+registered) is now `262144,4096`: on the B70 27.8 GiB of weights with the block (2.6 GiB free after load at chunks of
+2,048), the 256K session 1.0 GiB of VRAM (every indexer key, the first 16-21K positions' keys and values, the 256 MiB
+stage), 1.61-1.65 GiB free after it; pinned host memory 2.07-2.11 GiB for the rest of its keys and values (+ the vision
+tower's 3.14 GiB).
+
+**DFlash2** (TensorFold/NemoChonk-Nano-95B-A7B-DFlash2, revision 58774b4a, 2026-12-19): its licence is the model's own
+(the Mistral 5 Ecosystem Open-Weight License, the same text) - usable on the box. Files: config.json and one BF16
+model.safetensors of 1,843,449,008 bytes (sha256 7c0a4ac7... checked; in
+/var/mnt/4TBSSD/nextsycl-models/nemochonk-nano-95b-a7b-dflash2 on hardac1). The tensor set is the DFlash2 the
+museglimmer engine runs (5 layers - 4 with a 4,096 window, the last full and without rotation - 24 / 8 heads of 128,
+attention / MLP convolutions of 4 over groups of 16, fc over 5 taps x 3,072, the candidate selector of rank 256 and top
+32, blocks of 16, mask 999, the target's embedding and head). Its taps are layers 0, 10, 19, 29, 39 in `block_readout`
+mode; with NemoChonk's three streams what a layer's 3,072-wide readout is is not written anywhere public (the next
+layer's read before its norm, the streams' mean, or the layer's output before its write) - to be chosen by measured
+acceptance (drafts never change the text). Its full-attention layer keeps 4 KiB a token (1 GiB at 256K: it needs the
+host tier too). Not ported this round.
+
+Left: DFlash2 (above); the Q4_K_M + MTP memory (above); multi-work-group top-K / indexer for long-context decode
+(~0.7 ms a token at 32K); IQ2_XXS's routed products are still at half the bandwidth (decode of the 2-bit grid).
 
 ## Vision (pictures in chat)
 

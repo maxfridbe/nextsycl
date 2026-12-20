@@ -1,4 +1,4 @@
-# NemoChonk-Nano-95B-A7B Uncensored (aimlapi) IQ2_XXS + MTP drafts (Mistral 5 Nano Preview; text and pictures; the B70 alone)
+# NemoChonk-Nano-95B-A7B Uncensored (aimlapi) IQ2_XXS + MTP drafts, 256K (Mistral 5 Nano Preview; text and pictures; the B70 alone)
 # model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
 # Port notes, parity and the comparison: docs/ports/nemochonk.md. Not registered in production.
 id: nemochonk_nemochonk_95b_iq2xxs_nemochonk-nano-95b-a7b-uncensored-b70-mtp
@@ -11,12 +11,13 @@ base_model: NemoChonk-Nano-95B-A7B-Preview   # image.describe: the language mode
 license: other
 license_note: 'Mistral 5 Ecosystem Open-Weight License (both GGUF repos carry it): MIT-like use, change and redistribution; a business offering the model as a service to third parties (Model-as-a-Service), or one above $1B revenue, needs a commercial licence from Mistral; running it on your own box is fine'
 commercial: true
-title: NemoChonk-Nano-95B-A7B Uncensored IQ2_XXS + MTP drafts, 64K (the B70 alone)
-summary: 'aimlapi''s uncensored edit of Mistral''s NemoChonk-Nano-95B-A7B Preview in IQ2_XXS on the B70 alone, drafting with the stock Preview''s own MTP block (from foobarbif''s MXFP4_MOE file): the same text as without drafts, about tg 77-85 tok/s against 60 and pp 1,270-1,320; one 64K session (and a 4K one). Its licence asks a hosted-service business for a commercial licence.'
+title: NemoChonk-Nano-95B-A7B Uncensored IQ2_XXS + MTP drafts, 256K (the B70 alone)
+summary: 'aimlapi''s uncensored edit of Mistral''s NemoChonk-Nano-95B-A7B Preview in IQ2_XXS on the B70 alone, drafting with the stock Preview''s own MTP block (from foobarbif''s MXFP4_MOE file): the same text as without drafts, about tg 83-89 tok/s against 60 and pp ~5-7% below the plain card; one 256K session (262,144 tokens; and a 4K one). Its licence asks a hosted-service business for a commercial licence.'
 about: 'aimlapi''s experimental uncensored edit of mistralai/NemoChonk-Nano-95B-A7B-Preview, IQ2_XXS (28.95 GB: IQ2_XXS routed experts, Q2_K downs in two layers, Q8_0 for shared projections, embeddings and output). On the B70 alone, all in VRAM, the B65 left free. Reads pictures with the Preview''s own vision tower (Unsloth''s mmproj-BF16: its matrices pinned in host memory, run in the B70''s prompt arena, no VRAM of its own); an image.describe describer'
 gpus: '0'
-vram_gib: 30.4                  # measured: 27.8 GiB of weights with the MTP block (2.3 GiB free after load at prompt chunks of 2,048), + 0.7 GiB of cache at 64K
-ctx: '65536,4096'               # two 128K slots do not fit beside the MTP block (docs/ports/nemochonk.md, speed pass 2)
+vram_gib: 30.4                  # measured: 27.8 GiB of weights with the MTP block (2.6 GiB free after load at prompt chunks of 2,048); the 262,144-token session 1.0 GiB of VRAM (its first ~21K positions' keys and values, every indexer key, the 256 MiB stage), 1.61 GiB free after it
+ram_gib: 10.0                   # the session's keys and values past the VRAM tier 2.07 GiB pinned + the vision tower 3.14 GiB pinned + the process ~0.8 + the server's host prompt cache up to 4
+ctx: '262144,4096'              # one 256K session (keys and values past what fits in VRAM in pinned host memory: NS_NC_KV=auto, exact) and a 4K one; prompt chunks of 2,048
 tools: true
 tasks: true
 env:
