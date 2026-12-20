@@ -1,0 +1,8 @@
+[package]
+name = "nextsycl-kvquant"
+description = "TurboQuant KV caches (Zandieh et al., arXiv 2504.19874): the one switch (NS_KV_QUANT), the rotations, the Lloyd-Max codebooks, the row layout and a CPU reference - the host side every engine's silo kernels share"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

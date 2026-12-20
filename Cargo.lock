@@ -1552,6 +1552,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextsycl-kvquant"
+version = "0.0.0"
+
+[[package]]
 name = "nextsycl-llm"
 version = "0.0.0"
 dependencies = [
@@ -1668,6 +1672,7 @@ name = "nextsycl-llm-museglimmer"
 version = "0.0.0"
 dependencies = [
  "nextsycl-core",
+ "nextsycl-diffusion",
  "nextsycl-gguf",
  "nextsycl-llm",
  "nextsycl-tok",
@@ -1680,6 +1685,7 @@ dependencies = [
  "nextsycl-core",
  "nextsycl-diffusion",
  "nextsycl-gguf",
+ "nextsycl-kvquant",
  "nextsycl-llm",
  "nextsycl-tok",
 ]
