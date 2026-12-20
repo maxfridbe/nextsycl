@@ -386,9 +386,9 @@ impl Kv {
     /// The first `pos` keys, values and indexer keys as three byte vectors (a checkpoint's)
     fn read(&self, pos: usize, idx_row: usize) -> Result<[Vec<u8>; 3]> {
         let mut out = [vec![0u8; pos * self.row], vec![0u8; pos * self.row], vec![0u8; pos * idx_row]];
-        for which in 0..2 {
+        for (which, dst) in out.iter_mut().take(2).enumerate() {
             for (buf, off, a, n) in self.pieces(which, 0, pos) {
-                buf.read(off, &mut out[which][a * self.row..(a + n) * self.row])?;
+                buf.read(off, &mut dst[a * self.row..(a + n) * self.row])?;
             }
         }
         self.ik.read(0, &mut out[2])?;
