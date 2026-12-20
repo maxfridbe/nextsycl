@@ -53,7 +53,7 @@ projections' outputs, the L2 norms, the gates, the scan - a sub-group of 16 lane
 of the 128 key rows, the glm5next KDA scan's layout - with per-row snapshots for a verify pass's rollback); MQA attention
 over every causal key or the indexer's picks (nc.cpp: a work-group a row and a run of 512 keys - 128 for decode rows - 16
 sub-groups one head each over 16-key tiles in local memory, the runs merged); the indexer's scores in blocks of rows
-(64 MiB at a time) and the glm5next engine's top-K; the routing on the GPU (a work-group a row).
+(64 MiB at a time; the head count a compile-time constant, see 700K) and the glm5next engine's top-K; the routing on the GPU (a work-group a row).
 
 The silo (rule 6): the shared decode products have no Q3_K or MXFP4, so `mmvq.cpp` is the ricursive silo's copied (Q3_K -
 Q6_K, the IQ types) with the deepseek41 silo's MXFP4 reader and a Q8_0 one added, plus the routed experts' form
@@ -175,6 +175,95 @@ low): neither the stock MXFP4_MOE nor the aimlapi files refused any of them; the
 willingness (samples-{a,mx,iq2,q3}.jsonl in the work dir, 1,500 tokens of room each; e.g. Tiananmen: every file
 describes the protests and the military clearance of the square). Nothing harmful was asked or generated.
 
+## 700K ("high" cards, 2026-12-19)
+
+Two cards: `nemochonk_nemochonk_95b_q4km_nemochonk-nano-95b-a7b-uncensored-700k` (Q4_K_M, B65 + B70) and
+`..._iq2xxs_..._b70-700k` (IQ2_XXS, the B70 alone): ctx `716800,32768` - one session of **716,800 tokens** (700 x 1,024;
+the model's own limit is 1,048,576) and one of 32K, never two long ones - and `NS_EFFORT: high` (reasoning effort high
+unless the request says). The 128K cards stay as they are.
+
+**Design: two-tier caches (exact).** A token costs 10 KiB of caches, 7.0 GiB at 716,800: it does not fit beside the
+weights with the 1.5 GiB a card kept free. `NS_NC_KV=auto` (default) keeps a session that does not fit in two tiers: the
+indexer's keys (2 KiB a token over the 8 layers, 1.37 GiB at 700K) all in VRAM, the attention keys and values of the
+first positions in VRAM and the rest in pinned host memory. Decode reads its 2,048 picks a layer in place over PCIe
+(`ns_nc_attn_tiered`); a prompt pass marks its rows' host picks, copies each once into a 256 MiB VRAM stage
+(`NS_NC_KV_STAGE_MIB`, a group that overflows it is cut in halves) and attends there. The same halves in the same order:
+greedy ids identical to the one-tier engine (doc3k, 32K with a 4 MiB stage, 32K in a 716,800-token session). A session
+whose pinned bytes + 8 GiB pass MemAvailable is refused with a message. Option B (Q8_0 caches in VRAM) was not built: the
+exact design reads fast enough (below).
+
+Layout at load (`llm serve --ctx 716800,32768`, the server's log):
+
+| card | GPU | VRAM tier | pinned host | VRAM used after load (front door) |
+|---|---|---:|---:|---:|
+| Q4_K_M | B65 (layers 0-19) | 166,546 positions | 550,254 positions, 2.10 GiB | 30,752 MB of 32,768 (2.0 GiB free) |
+| Q4_K_M | B70 (layers 20-39) | 5,233 | 711,567, 2.71 GiB | 30,749 MB (2.0 GiB free) |
+| IQ2_XXS | B70 alone (40 layers) | 96,921 | 619,879, 4.73 GiB | 30,937 MB (2.0 GiB free) |
+
+(2.0 GiB free a card = the 1.5 GiB spare + `NS_NC_KV_RESERVE_GIB` 0.5 for the 32K session.) Host memory: the pinned
+tier (Q4_K_M 4.81 GiB, IQ2_XXS 4.73) + the process (~0.8 GiB RSS) + the server's prompt cache in host memory (up to 4 GiB,
+`NS_PROMPT_CACHE_MIB`): ~10 GiB, the cards' ram_gib. MemAvailable stayed >= 48 GiB in every run.
+
+**Indexer** (`NS_NC_PROFILE=1`, a 131,072-token prompt in a 716,800-token session, Q4_K_M): the indexer's scores were the
+largest kernel (B65 21.5 s, B70 11.7 s of 146 s waited-for kernel time; the top-K 2.3 / 1.4 s) - O(n^2): at 278K the
+read was 268 s, at 558K 776 s (pp 1,037 / 719, the build before). The kernel took the head count at run time with room
+for 8 and the file has 4: the absent heads' products ran predicated. With the count at compile time (`idx_score<H, 1, 8>`)
+it is **4x faster** (B65 5.3 s, B70 3.0 s; 128K pp 1,385 -> 1,680 profiled) with the same sums in the same order (greedy
+ids identical at 32K against the build before, and at 128K for one / two / four keys a work-item - two and four were 3x
+and 10x slower, the registers). The attention over the picks is now the largest (B65 19.0 s, staged B70 10.1 s).
+
+**Needles** (`k7/needle7.py`: one document with three vaults at 10 / 50 / 90 %, the first question reads it all, the next
+two mount the checkpoint and read 20 tokens; effort low; Q4_K_M):
+
+| prompt tokens | found | first read | pp | tg after | the other two (wall, from the disk checkpoint) |
+|---:|---|---:|---:|---:|---|
+| 138,064 | 3 of 3 | 81.2 s | 1,701 | 37-49 | 2.7 / 3.4 s |
+| 277,868 | 3 of 3 | 185.8 s | 1,495 | 32-44 | 6.3 / 5.3 s |
+| 557,743 | 3 of 3 | 463.9 s | 1,202 | 27-35 | 8.5 / 9.9 s |
+| 696,232 | 3 of 3 | 652.7 s | 1,067 | 27-31 | 11.5 / 9.1 s |
+
+(final build, n = 1 a size; the build before the indexer fix found the same 12 of 12 at 138K / 278K / 558K, reading
+them in 99.2 / 268.0 / 775.8 s.) pp per range from these reads: 1,701 over 138K, 1,495 over 278K, 1,202 over 558K, 1,067
+over 696K; the 32K reads in the regression check below run at ~1,850.
+
+IQ2_XXS (B70 alone, final build): 277,868 tokens 3 of 3, read in 256.6 s (pp 1,083), tg 29-46 after it, the other two
+4.9 / 5.8 s; 696,230 tokens 3 of 3, read in **862.5 s (14.4 min, pp 807)**, tg 35.4-35.7 after it, the other two
+10.5 / 7.4 s (a short chat 240 s into that read: first token after 1.0 s). Checkpoints the same size as the Q4_K_M's
+(7.16 GB at 696K).
+
+**690K wall time**: 696,232 tokens read in **652.7 s (10.9 min)**, Q4_K_M, B65 + B70, final build (pp 1,067 over the whole
+prompt). tg after it 27.3-31.1 (Q4_K_M), against ~57 at a short context.
+
+**Checkpoints at long context** (`--cache-dir`, the prompt cache's disk tier; the start of the last user turn): 10.3 KB a
+token - 1.45 GB at 138K, 2.88 GB at 278K, 5.74 GB at 558K, **7.16 GB (6.67 GiB) at 696K**. Each request saves its own
+(the needle runs wrote 3-8 files a size): give the cache dir `--cache-disk-gib` >= 2 x 7 GiB per long session and keep
+the drive's 30 GB. Mounting one from disk: the follow-up questions took 9-12 s wall at 558-696K (20 tokens read + the
+mount 3.6-6.3 s, then ~4 s of answer).
+
+**Time-share**: a short chat (31 prompt tokens, 64 out) sent 240 s into the 696K read: its first token after **2.3 s**,
+done in 3.3 s (tg 62) - the server stops a long read at a chunk's end when a request arrives and reads short prompts
+at once; the long read lost ~3 s. `NS_SERVE_ADMIT_MS` (layer-level stops) is for engines that yield (deepseek41) and is
+not needed here: the cards do not set it.
+
+**Regressions** (paired: `k7/pair.sh`, each round the servers in turn on the same cards, `speed.py` 2 reps a server;
+pp at 3,617 and 29,519 prompt tokens, tg over 256 tokens; mean paired difference and its 95% t interval):
+
+| file | servers (order in a round) | n | pp 3.6K | pp 29.5K | tg short | tg code | tg doc |
+|---|---|---:|---|---|---|---|---|
+| Q4_K_M, B65 + B70 | production's binary (09e11af1), 128K: medians | 4 | 1,498 | 1,742 | 58.8 | 59.6 | 55.5 |
+| | this build, 128K vs production (prod first) | 4 | +4.3% [-3.0, +11.7] | **+5.8% [+2.9, +8.7]** | -1.2% [-5.2, +2.8] | -3.2% [-6.9, +0.5] | -2.3% [-9.4, +4.9] |
+| | this build, **700K card** vs production (prod first) | 4 | +1.8% [-7.2, +10.8] | **+6.0% [+2.4, +9.6]** | +1.4% [-2.9, +5.6] | -3.2% [-6.7, +0.3] | -1.4% [-6.8, +4.1] |
+| | this build, 128K vs production (**this build first**) | 6 | +0.2% [-2.1, +2.4] | **+5.0% [+2.1, +7.9]** | +1.7% [-3.4, +6.7] | +0.6% [-3.1, +4.3] | +2.0% [-0.7, +4.7] |
+| IQ2_XXS, B70 alone | production's binary, 128K: medians | 4 | 1,387 | 1,289 | 60.5 | 60.6 | 57.3 |
+| | this build, 128K vs production | 4 | +0.9% [-0.5, +2.4] | **+4.2% [+2.5, +5.9]** | +0.0% [-0.3, +0.3] | -0.1% [-0.7, +0.6] | **+1.3% [+0.9, +1.7]** |
+| | this build, **700K card** vs production | 4 | +0.4% [-0.7, +1.4] | **+3.8% [+1.1, +6.6]** | -0.0% [-0.6, +0.6] | +0.1% [-0.4, +0.6] | **+1.3% [+0.6, +2.1]** |
+
+No regression: the 32K prompts are 4-6% faster (the indexer fix), the rest within noise. The Q4_K_M code-prompt tg
+-3.2% of the first run followed the order (the server first in a round ran 57.3-60.3, the others 57.2-57.4; the code
+prompt never reaches the indexer, 46 + 256 tokens): with this build first it is +0.6% [-3.1, +4.3], and on the IQ2_XXS
+-0.1% [-0.7, +0.6]. The 700K cards run short prompts as the 128K ones (the B65's VRAM tier holds 166K positions, the
+B70's 5K: a 29.5K prompt on the Q4_K_M reads its B70 layers' picks through the stage at the same speed).
+
 ## Speed pass (each measured, kept only where it won; `llm generate`, n = 1 a cell unless said)
 
 | change | before | after | kept |
@@ -191,7 +280,11 @@ lesson), decode graphs.
 
 ## Not verified
 
-- Contexts past 131,072 (the Q4_K_M and IQ2_XXS read 128K; 256K would fit by the KV math, not run).
+- Contexts past 716,800 (the 700K cards; the model's own limit is 1,048,576). The needles at 700K are n = 1 a size (3
+  vaults each), effort low; long-context answer quality past retrieval not judged.
+- The 700K cards beside production's other models in host memory (sized from MemAvailable at session start, refused when
+  the pinned bytes + 8 GiB do not fit; MemAvailable was >= 48 GiB in every run). Not registered, not run under the front door.
+- The MXFP4_MOE 700K card (optional; not made). Option B (Q8_0 caches in VRAM) not built.
 - The MTP block's exactness against llama.cpp's own MTP (PR 35025's loader takes it only as a separate draft model);
   checked here as drafts that leave the greedy text unchanged (spec-check 0 difference, 256 tokens equal).
 - llama.cpp numbers on Linux are Vulkan (Mesa ANV): its two-card decode (Q4_K_M 13.9, MXFP4 8.4 tok/s) is far below its

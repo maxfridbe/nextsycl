@@ -1,0 +1,33 @@
+# NemoChonk-Nano-95B-A7B Uncensored (aimlapi) IQ2_XXS (Mistral 5 Nano Preview; text; the B70 alone; 700K context, reasoning effort high by default)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets.
+# Port notes, parity and the comparison: docs/ports/nemochonk.md. Not registered in production.
+id: nemochonk_nemochonk_95b_iq2xxs_nemochonk-nano-95b-a7b-uncensored-b70-700k
+kind: llm
+family: Mistral
+released: 2026-12-16             # Hugging Face createdAt of mistralai/NemoChonk-Nano-95B-A7B-Preview (the original model)
+tags: [uncensored]
+arch: nemochonk
+license: other
+license_note: 'Mistral 5 Ecosystem Open-Weight License (both GGUF repos carry it): MIT-like use, change and redistribution; a business offering the model as a service to third parties (Model-as-a-Service), or one above $1B revenue, needs a commercial licence from Mistral; running it on your own box is fine'
+commercial: true
+title: NemoChonk-Nano-95B-A7B Uncensored IQ2_XXS (the B70 alone) - 700K context, effort high
+summary: 'aimlapi''s uncensored edit of Mistral''s NemoChonk-Nano-95B-A7B Preview in IQ2_XXS on the B70 alone with a 716,800-token (700K) session and reasoning effort high by default: the attention keys and values past what fits in VRAM in 4.7 GiB of pinned host memory, exact, the B65 left free. A 696K prompt reads in 14.4 minutes (pp ~810), tg ~35 at that depth, needles found at 278K and 696K; its licence asks a hosted-service business for a commercial licence.'
+about: 'aimlapi''s experimental uncensored edit of mistralai/NemoChonk-Nano-95B-A7B-Preview, IQ2_XXS (28.95 GB: IQ2_XXS routed experts, Q2_K downs in two layers, Q8_0 for shared projections, embeddings and output). On the B70 alone, all in VRAM, the B65 left free. Text only. The 700K ("high") card: a 716,800-token session whose attention keys and values past what fits in VRAM live in pinned host memory (NS_NC_KV), the indexer keys in VRAM; reasoning effort high unless a request asks otherwise'
+gpus: '0'
+vram_gib: 30.2                  # measured: 30,937 MB used on the B70 after load with the 716,800-token session (2.0 GiB free: the 1.5 spare + 0.5 for the 32K session)
+ram_gib: 10                     # the pinned tier 4.73 GiB + the process ~0.8 + the server's host prompt cache up to 4
+ctx: '716800,32768'           # two sessions (--parallel 2): ONE of 716,800 tokens (700K; the model's own limit is 1,048,576), its keys and values past what fits in VRAM in pinned host memory, and one of 32K in VRAM; never 2 x 700K
+tools: true
+tasks: true
+env: {NS_EFFORT: high}          # reasoning effort high unless the request says (the template's [MODEL_SETTINGS]); the long session's caches in two tiers by NS_NC_KV=auto (the default)
+silo:
+  name: nemochonk
+  required: true
+files:
+  model:
+    key: nemochonk-nano-95b-a7b-uncensored-iq2xxs
+    url: https://huggingface.co/aimlapi/NemoChonk-Nano-95B-A7B-Uncensored-GGUF/resolve/3586e682bf4a1fc9d1f0c5cd4dbeb14efed72815/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf
+    size: 28946523744
+    sha256: d1bcabf719aac75f2a6b6c5fe3a034ef9d1a925d4415ac73fd12ba594c8dd986
+    path: nemochonk-nano-95b-a7b-uncensored-iq2xxs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf
+guide: guides/chat.md
