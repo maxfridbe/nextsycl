@@ -10,3 +10,4 @@ nextsycl-core.workspace = true
 nextsycl-gguf.workspace = true
 nextsycl-llm.workspace = true
 nextsycl-tok.workspace = true
+nextsycl-diffusion.workspace = true

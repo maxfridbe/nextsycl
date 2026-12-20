@@ -20,7 +20,10 @@ use nextsycl_core::{Arena, DevBuf, Gpu};
 use nextsycl_gguf::{GType, Gguf, Tensor};
 use nextsycl_llm::{Error, GpuInfo, Result, Sampler, Tap};
 
-use crate::ffi;
+use crate::{ffi, vision};
+
+#[path = "vit.rs"]
+mod vit;
 
 fn e(x: impl std::fmt::Display) -> Error {
     Error(x.to_string())
@@ -186,6 +189,31 @@ struct Dflash {
     mask: u32,
     /// the GPU it runs on (the target's last: its head)
     dev: usize,
+    /// DFlash2's candidate selector (1.5's drafter): the block's tokens walked over each row's top candidates
+    selector: Option<Selector>,
+}
+
+/// DFlash2's candidate selector (llama.cpp's build_dflash2_selector and the walk in common/speculative.cpp): each draft
+/// row's `top_k` candidates from the head's logits (unscaled: the drafter's file has no multiplier or cap), scored
+/// `<pred[p] * (hidden . h), next[c]> + logit[c]` with p the token chosen at the row before (the block's first token for
+/// the first row), the best taken. The codebooks stay in host memory (BF16 [vocab][rank]); the products run on the host
+struct Selector {
+    hidden: Mat,
+    prev: Vec<u8>,
+    next: Vec<u8>,
+    rank: usize,
+    top_k: usize,
+}
+
+/// DFlash2's local convolutions of a drafter layer (`build_dflash2_conv`): the attention's input and output by one
+/// kernel predicted from its normed input, the FFN's likewise; `*_base` [2 sides][kernel][n_embd] float32
+struct DConv {
+    attn_proj: Mat,
+    attn_base: DevBuf,
+    ffn_proj: Mat,
+    ffn_base: DevBuf,
+    group: usize,
+    kernel: usize,
 }
 
 struct DLayer {
@@ -200,6 +228,7 @@ struct DLayer {
     gate: Mat,
     up: Mat,
     down: Mat,
+    conv: Option<DConv>,
 }
 
 /// NS_MG_DRAFTS: tokens drafted a step (at most the block's less one; 0: none)
@@ -349,6 +378,8 @@ pub struct MuseGlimmer<'g> {
     xq_ok: bool,
     load_s: f64,
     load_bytes: u64,
+    /// the vision tower (its mmproj beside the model: `vision.rs`, `vit.rs`)
+    pub(crate) vision: Option<vision::Vision>,
 }
 
 /// NS_MG_CHUNK when set; otherwise chosen at load (2,048 rows when they fit)
@@ -414,10 +445,29 @@ impl<'g> MuseGlimmer<'g> {
             _ => None,
         };
         // its matrices (their own blocks, or requantized to Q8: about 1.07 bytes a weight), its caches, the features of a chunk
-        let d_mats: u64 = dfile.as_ref().map_or(0, |d| d.tensors.iter().filter(|t| t.shape.len() == 2).map(|t| draft_bytes(silo, t)).sum());
+        // (DFlash2's selector codebooks stay in host memory)
+        let d_mats: u64 = dfile.as_ref().map_or(0, |d| d.tensors.iter().filter(|t| t.shape.len() == 2 && !matches!(t.name.as_str(), "selector_predecessor.weight" | "selector_successor.weight"))
+            .map(|t| draft_bytes(silo, t)).sum());
         let d_targets = dfile.as_ref().and_then(|d| d.arch_meta("target_layers")).and_then(|v| v.as_array()).map_or(0, |a| a.len());
         let draft_w = d_mats + if dfile.is_some() { 128 << 20 } else { 0 };
         let with_draft = dfile.is_some();
+        // the vision tower: its file beside the model (or NS_MG_VISION); its pictures run in the prompt arena, which is
+        // made large enough for the largest picture
+        let vision = match f.paths.first().and_then(|p| vision::sidecar(p)) {
+            Some(p) => match vision::Vision::open(&p, f, g.n_embd, vision::max_tokens()) {
+                Ok(v) => {
+                    log(format!("museglimmer: the vision tower {} ({} blocks of {}; pictures up to {} positions)", p.display(), v.cfg.layers, v.cfg.dim, v.cfg.max_tokens));
+                    Some(v)
+                }
+                Err(x) => {
+                    log(format!("museglimmer: {} is not read ({}); no pictures", p.display(), x.0));
+                    None
+                }
+            },
+            None => None,
+        };
+        let vit_arena = vision.as_ref().map_or(0, |v| vit::vit_bytes(&v.cfg, v.cfg.max_tokens * v.cfg.merge * v.cfg.merge));
+        let arena_of = |c: usize| arena_bytes(&g, c).max(vit_arena);
         // the half buffer: the target's largest matrix (the drafter's fc, larger, is widened a slice of rows at a time);
         // NS_MG_DRAFT_FC_WHOLE=1: room for the whole fc as before 2026-12-03
         let fc_whole = if std::env::var("NS_MG_DRAFT_FC_WHOLE").is_ok_and(|v| v == "1") { d_targets * g.n_embd * g.n_embd } else { 0 };
@@ -442,7 +492,7 @@ impl<'g> MuseGlimmer<'g> {
             let n = gpus.len();
             let cost: Vec<u64> = (0..g.layers).map(|l| layer_w[l] + cache_bytes(&g, l, ctx, c) as u64).collect();
             let room: Vec<i64> = (0..n).map(|i| {
-                let mut over = margin + (512 << 20) + w16_bytes as u64 + (arena_bytes(&g, c) + feat(c, dr)) as u64;
+                let mut over = margin + (512 << 20) + w16_bytes as u64 + (arena_of(c) + feat(c, dr)) as u64;
                 if i + 1 == n {
                     over += head_w;
                 }
@@ -601,7 +651,7 @@ impl<'g> MuseGlimmer<'g> {
         let mut devs = Vec::with_capacity(gpus.len());
         for (gpu, &(lb, le)) in gpus.iter().zip(&bounds) {
             gpu.sync()?;
-            devs.push(Dev { gpu: gpu.clone(), w16: DevBuf::new(gpu, w16_bytes)?, arena: Arena::new(gpu, arena_bytes(&g, chunk) + feat(chunk, dfile.is_some()))?, lb, le });
+            devs.push(Dev { gpu: gpu.clone(), w16: DevBuf::new(gpu, w16_bytes)?, arena: Arena::new(gpu, arena_of(chunk) + feat(chunk, dfile.is_some()))?, lb, le });
         }
         let load_s = t0.elapsed().as_secs_f64();
         let xq_ok = silo.is_some() && layers.iter().all(|ly| [&ly.q, &ly.k, &ly.v, &ly.gate, &ly.o, &ly.ffn_gate, &ly.ffn_up, &ly.ffn_down].iter().all(|m| m.packed()));
@@ -621,7 +671,7 @@ impl<'g> MuseGlimmer<'g> {
         Ok(MuseGlimmer { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(Vec::new()), k, silo, layers, ones, output_norm, output, embd, chunk,
                          work: Mutex::new(()), prof: std::env::var("NS_MG_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), dflash,
                          drafts, xq_ok, load_s,
-                         load_bytes: loaded })
+                         load_bytes: loaded, vision })
     }
 
     /// A kernel call, its return code checked (NS_MG_PROFILE=1: timed, the queue drained before and after)
@@ -815,6 +865,8 @@ impl<'g> MuseGlimmer<'g> {
         let row = self.embd.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
         let mut raw = vec![0u8; tokens.len() * row];
         for (i, t) in tokens.iter().enumerate() {
+            // (a picture's cell: a stand-in row here, its own written below)
+            let t = if vision::is_image(*t) { &0 } else { t };
             if *t as usize >= g.vocab {
                 return Err(e(format!("token {t} past the vocabulary ({})", g.vocab)));
             }
@@ -826,7 +878,39 @@ impl<'g> MuseGlimmer<'g> {
         let x = self.arena().f32(tokens.len() * g.n_embd)?;
         // SAFETY: the rows' blocks -> float32.
         self.op("dequant", || unsafe { (self.k.dequant)(self.raw(), self.embd.ty.code() as i32, src.ptr(), tokens.len() * g.n_embd, x.fp()) })?;
+        if tokens.iter().any(|t| vision::is_image(*t)) {
+            self.put_images(tokens, &x)?;
+        }
         Ok(x)
+    }
+
+    /// The pictures' rows written over x ([t][n_embd]) at their cells among `tokens` (made already: `image_rows`)
+    fn put_images(&self, tokens: &[u32], x: &DevBuf) -> Result<()> {
+        let vis = self.vision.as_ref().ok_or_else(|| e("a picture's span, and no vision tower (NS_MG_VISION)"))?;
+        let ne = self.g.n_embd;
+        let mut i = 0;
+        while i < tokens.len() {
+            if !vision::is_image(tokens[i]) {
+                i += 1;
+                continue;
+            }
+            // a run of one picture's cells, one after another in its span
+            let (key, k0) = (vision::key_of(tokens[i]), vision::pos_of(tokens[i]));
+            let mut j = i + 1;
+            while j < tokens.len() && vision::is_image(tokens[j]) && vision::key_of(tokens[j]) == key && vision::pos_of(tokens[j]) == k0 + (j - i) {
+                j += 1;
+            }
+            let img = vis.image(tokens[i])?;
+            let rows = img.rows.lock().unwrap().clone().ok_or_else(|| e("a picture's rows not made"))?;
+            let (a, b) = (k0 * ne, (k0 + j - i) * ne);
+            if b > rows.len() {
+                return Err(e(format!("an image position {} past its span of {}", k0 + j - i - 1, rows.len() / ne)));
+            }
+            let bytes: Vec<u8> = rows[a..b].iter().flat_map(|v| v.to_le_bytes()).collect();
+            x.write(i * ne * 4, &bytes)?;
+            i = j;
+        }
+        Ok(())
     }
 
     /// Layer `l`'s attention on h [t, n_embd] (normed; or `xq`, its split Q8 form, for decode rows with the silo): its
@@ -1038,6 +1122,10 @@ impl<'g> MuseGlimmer<'g> {
         if s.pos + t > s.max_ctx {
             return Err(e(format!("the context is full ({} of {})", s.pos + t, s.max_ctx)));
         }
+        // the pictures' rows first (the tower runs in the first GPU's arena)
+        if tokens.iter().any(|t| vision::is_image(*t)) {
+            self.image_rows_for(tokens)?;
+        }
         for d in &self.devs {
             d.arena.reset();
         }
@@ -1242,9 +1330,30 @@ impl<'g> MuseGlimmer<'g> {
             self.op("draft rms xq", || unsafe { (sl.rms_xq)(self.raw(), src.fp(), w.fp(), std::ptr::null_mut(), xq.ptr(), rows as i64, ne as i64, d.eps) })?;
             Ok(xq)
         };
+        // DFlash2's convolution (side 0: the normed input, 1: the output) by the kernels `proj` predicts from the normed rows
+        let conv = |src: &DevBuf, dynm: &DevBuf, base: &DevBuf, cv: &DConv, side: c_int| -> Result<DevBuf> {
+            let y = self.arena().f32(rows * ne)?;
+            // SAFETY: src and y [rows, ne], dynm [rows, proj rows], base [2][kernel][ne] floats.
+            self.op("draft conv", || unsafe { (k.dconv)(self.raw(), src.fp(), dynm.fp(), base.fp(), y.fp(), rows as i64, ne as i64, cv.group as i64, cv.kernel as i64, side) })?;
+            Ok(y)
+        };
+        // a sublayer's input: the normed rows' split Q8 form, convolved first with DFlash2 (and the kernels kept for its output)
+        let input = |w: &DevBuf, proj: Option<(&Mat, &DevBuf, &DConv)>| -> Result<(DevBuf, Option<DevBuf>)> {
+            let Some((pm, base, cv)) = proj else { return Ok((xq_of(&x, w)?, None)) };
+            let hn = self.arena().f32(rows * ne)?;
+            self.rms(&x, w, &hn, rows, ne, d.eps)?;
+            let dynm = self.arena().f32(rows * pm.rows)?;
+            self.matmul(pm, &hn, None, rows, &dynm)?;
+            let hc = conv(&hn, &dynm, base, cv, 0)?;
+            // SAFETY: arithmetic only.
+            let xq = self.arena().bytes(unsafe { (sl.xq_bytes)(ne as i64, rows as i64) })?;
+            // SAFETY: hc [rows, ne] -> its split Q8 form.
+            self.op("draft xq", || unsafe { (sl.xq)(self.raw(), hc.fp(), std::ptr::null(), 0, xq.ptr(), ne as i64, rows as i64) })?;
+            Ok((xq, Some(dynm)))
+        };
         for (dl, (kc, vc, cap)) in d.layers.iter().zip(&s.draft) {
             let mark = self.arena().mark();
-            let hq = xq_of(&x, &dl.attn_norm)?;
+            let (hq, adyn) = input(&dl.attn_norm, dl.conv.as_ref().map(|cv| (&cv.attn_proj, &cv.attn_base, cv)))?;
             let (q, kx, vx) = (self.arena().f32(rows * qd)?, self.arena().f32(rows * kd)?, self.arena().f32(rows * kd)?);
             self.matmul(&dl.q, &x, Some(&hq), rows, &q)?;
             self.matmul(&dl.k, &x, Some(&hq), rows, &kx)?;
@@ -1273,9 +1382,13 @@ impl<'g> MuseGlimmer<'g> {
             }
             let o = self.arena().f32(rows * ne)?;
             self.matmul(&dl.o, &att, None, rows, &o)?;
+            let o = match (&dl.conv, &adyn) {
+                (Some(cv), Some(dy)) => conv(&o, dy, &cv.attn_base, cv, 1)?,
+                _ => o,
+            };
             // SAFETY: rows x ne floats each.
             self.op("draft add", || unsafe { (k.add)(self.raw(), x.fp(), o.fp(), (rows * ne) as i64) })?;
-            let fq = xq_of(&x, &dl.ffn_norm)?;
+            let (fq, fdyn) = input(&dl.ffn_norm, dl.conv.as_ref().map(|cv| (&cv.ffn_proj, &cv.ffn_base, cv)))?;
             let (fg, fu) = (self.arena().f32(rows * g.n_ff)?, self.arena().f32(rows * g.n_ff)?);
             self.matmul(&dl.gate, &x, Some(&fq), rows, &fg)?;
             self.matmul(&dl.up, &x, Some(&fq), rows, &fu)?;
@@ -1283,7 +1396,12 @@ impl<'g> MuseGlimmer<'g> {
             let xd = self.arena().bytes(unsafe { (sl.xq_bytes)(g.n_ff as i64, rows as i64) })?;
             // SAFETY: gate and up [rows, n_ff] -> silu(gate) * up in the split Q8 form.
             self.op("draft swiglu xq", || unsafe { (sl.xq)(self.raw(), fg.fp(), fu.fp(), 2, xd.ptr(), g.n_ff as i64, rows as i64) })?;
+            let o = self.arena().f32(rows * ne)?;
             self.matmul(&dl.down, &fg, Some(&xd), rows, &o)?;
+            let o = match (&dl.conv, &fdyn) {
+                (Some(cv), Some(dy)) => conv(&o, dy, &cv.ffn_base, cv, 1)?,
+                _ => o,
+            };
             // SAFETY: rows x ne floats each.
             self.op("draft add", || unsafe { (k.add)(self.raw(), x.fp(), o.fp(), (rows * ne) as i64) })?;
             self.arena().rewind(mark);
@@ -1292,11 +1410,34 @@ impl<'g> MuseGlimmer<'g> {
         let after = x.view(ne * 4, nd * ne * 4)?;
         let xn = self.arena().f32(nd * ne)?;
         self.rms(&after, &d.norm, &xn, nd, ne, d.eps)?;
+        // DFlash2: the selector's projection of the normed rows (on the drafter's GPU)
+        let gate = match &d.selector {
+            Some(sel) => {
+                let gt = self.arena().f32(nd * sel.rank)?;
+                self.matmul(&sel.hidden, &xn, None, nd, &gt)?;
+                Some(gt)
+            }
+            None => None,
+        };
         // the head is on the target's last GPU
         let last = self.layer_dev[g.layers - 1];
         let xn = if last != d.dev { self.hop(&xn, last)? } else { xn };
         let logits = self.arena().f32(nd * self.output.rows)?;
         self.matmul(&self.output, &xn, None, nd, &logits)?;
+        if let (Some(sel), Some(gt)) = (&d.selector, &gate) {
+            // each row's top candidates and their logits, then the walk on the host
+            let (tk, nv) = (sel.top_k, self.output.rows);
+            let idx = self.arena().bytes(nd * tk * 4)?;
+            let val = self.arena().f32(nd * tk)?;
+            // SAFETY: logits [nd, nv] -> idx [nd][tk] int32, val [nd][tk].
+            self.op("draft top", || unsafe { (k.topk)(self.raw(), logits.fp(), idx.ptr().cast(), nd as i64, nv as i64, nv as i64, tk as i64) })?;
+            self.op("draft pick", || unsafe { (k.pick)(self.raw(), logits.fp(), idx.ptr().cast(), val.fp(), nd as i64, nv as i64, tk as i64) })?;
+            let gv = if last != d.dev { self.hop(gt, last)? } else { gt.view(0, nd * sel.rank * 4)? };
+            let mut ib = vec![0u8; nd * tk * 4];
+            idx.read(0, &mut ib)?;
+            let cands: Vec<i32> = ib.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            return Ok(walk(tail, &cands, &val.to_f32()?, &gv.to_f32()?, &sel.prev, &sel.next, sel.rank, tk));
+        }
         let best = self.arena().bytes(nd * 4)?;
         // SAFETY: logits [nd, vocab] -> nd int32.
         self.op("argmax", || unsafe { (k.argmax)(self.raw(), logits.fp(), best.ptr().cast(), nd as i64, self.output.rows as i64) })?;
@@ -1724,6 +1865,40 @@ fn dmat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo, name: &str, loade
     Ok(Mat { buf: own, ty: GType::Q8_0, rows, cols, scales: Some(scales), kr: false })
 }
 
+/// DFlash2's greedy walk over the selector's lattice (llama.cpp common/speculative.cpp, its greedy path): row i's candidates
+/// `cands[i][..k]` with their logits `unary`, scored `sum_r next[c][r] pred[p][r] gate[i][r] + unary[c]` with p the token
+/// taken at the row before (`anchor` for the first), the best taken (the first of equals). The codebooks are BF16
+/// [vocab][rank]
+#[allow(clippy::too_many_arguments)]
+fn walk(anchor: u32, cands: &[i32], unary: &[f32], gate: &[f32], prev: &[u8], next: &[u8], rank: usize, k: usize) -> Vec<u32> {
+    let row = |book: &[u8], t: usize| -> Vec<f32> {
+        book[t * rank * 2..(t + 1) * rank * 2].chunks_exact(2).map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect()
+    };
+    let vocab = prev.len() / (rank * 2);
+    let n = cands.len() / k;
+    let mut out = Vec::with_capacity(n);
+    let mut pred = anchor as usize;
+    for i in 0..n {
+        let g = &gate[i * rank..(i + 1) * rank];
+        let cond: Vec<f32> = if pred < vocab { row(prev, pred).iter().zip(g).map(|(a, b)| a * b).collect() } else { vec![0.0; rank] };
+        let (mut best, mut best_s) = (0usize, f32::NEG_INFINITY);
+        for c in 0..k {
+            let t = cands[i * k + c];
+            if t < 0 || t as usize >= vocab {
+                continue;
+            }
+            let s = row(next, t as usize).iter().zip(&cond).map(|(a, b)| a * b).sum::<f32>() + unary[i * k + c];
+            if s > best_s {
+                best = c;
+                best_s = s;
+            }
+        }
+        pred = cands[i * k + best].max(0) as usize;
+        out.push(pred as u32);
+    }
+    out
+}
+
 /// The DFlash drafter from its file, on GPU `dev` (the target's last)
 fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api, s: &ffi::Silo, loaded: &mut u64) -> Result<Dflash> {
     let u = |key: &str| f.arch_meta(key).and_then(|v| v.as_u64()).map(|v| v as usize).ok_or_else(|| e(format!("the drafter has no dflash.{key}")));
@@ -1737,8 +1912,14 @@ fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api,
     if n_embd != g.n_embd || head != 128 || !heads.is_multiple_of(heads_kv) || !(heads / heads_kv).is_multiple_of(4) {
         return Err(e(format!("a drafter of {n_embd} with {heads} / {heads_kv} heads of {head}: not this model's")));
     }
-    if f.tensors.iter().any(|t| t.name.contains("selector") || t.name.contains("markov") || t.name.contains("conv")) {
-        return Err(e("a DFlash2 / DSpark drafter: only the plain DFlash one is run"));
+    if f.tensors.iter().any(|t| t.name.contains("markov")) {
+        return Err(e("a DSpark drafter: only DFlash and DFlash2 ones are run"));
+    }
+    // DFlash2: its convolutions' kernel and channel groups, its selector
+    let v2 = f.tensor("selector_hidden.weight").is_some();
+    let (kernel, group) = (u("conv_kernel_size").unwrap_or(0), u("conv_group_size").unwrap_or(0));
+    if v2 && (kernel == 0 || group == 0 || !n_embd.is_multiple_of(group)) {
+        return Err(e(format!("a DFlash2 drafter with a conv kernel of {kernel} over groups of {group}")));
     }
     let n_layers = u("block_count")?;
     let mut layers = Vec::with_capacity(n_layers);
@@ -1756,6 +1937,26 @@ fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api,
             gate: dmat(f, gpu, k, s, &n("ffn_gate"), loaded)?,
             up: dmat(f, gpu, k, s, &n("ffn_up"), loaded)?,
             down: dmat(f, gpu, k, s, &n("ffn_down"), loaded)?,
+            conv: if f.tensor(&format!("blk.{l}.attn_conv_base")).is_some() {
+                let base = |x: &str, loaded: &mut u64| -> Result<DevBuf> {
+                    let b = vec_mat(f, gpu, k, None, &format!("blk.{l}.{x}"), loaded)?;
+                    if b.rows * b.cols != 2 * kernel * n_embd {
+                        return Err(e(format!("blk.{l}.{x}: {} values, {} expected", b.rows * b.cols, 2 * kernel * n_embd)));
+                    }
+                    Ok(b.buf)
+                };
+                let proj = |x: &str, loaded: &mut u64| -> Result<Mat> {
+                    let m = dmat(f, gpu, k, s, &n(x), loaded)?;
+                    if m.rows != 2 * kernel * (n_embd / group) || m.cols != n_embd {
+                        return Err(e(format!("{}: {} x {}", n(x), m.rows, m.cols)));
+                    }
+                    Ok(m)
+                };
+                Some(DConv { attn_proj: proj("attn_conv_proj", loaded)?, attn_base: base("attn_conv_base", loaded)?, ffn_proj: proj("ffn_conv_proj", loaded)?,
+                             ffn_base: base("ffn_conv_base", loaded)?, group, kernel })
+            } else {
+                None
+            },
         });
     }
     let fc = dmat(f, gpu, k, s, "fc.weight", loaded)?;
@@ -1763,7 +1964,27 @@ fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api,
         return Err(e(format!("the drafter's fc is {} x {}", fc.rows, fc.cols)));
     }
     let mask = f.meta("tokenizer.ggml.mask_token_id").and_then(|v| v.as_u64()).ok_or_else(|| e("the drafter has no tokenizer.ggml.mask_token_id"))? as u32;
+    let selector = if v2 {
+        let (rank, top_k) = (u("selector_rank")?, u("selector_top_k")?);
+        let hidden = dmat(f, gpu, k, s, "selector_hidden.weight", loaded)?;
+        let book = |name: &str, loaded: &mut u64| -> Result<Vec<u8>> {
+            let t = f.tensor(name).ok_or_else(|| e(format!("the drafter has no {name}")))?;
+            if t.ty != GType::BF16 || t.shape.len() != 2 || t.shape[1] as usize != rank || t.shape[0] < g.vocab as u64 {
+                return Err(e(format!("{name}: {:?} {:?} (BF16 [vocab][{rank}] expected)", t.ty, t.shape)));
+            }
+            let raw = f.read(t).map_err(|x| e(x.0))?.to_vec();
+            *loaded += raw.len() as u64;
+            Ok(raw)
+        };
+        if hidden.rows != rank || hidden.cols != n_embd || top_k == 0 || top_k > 64 {
+            return Err(e(format!("the selector: hidden {} x {}, rank {rank}, top {top_k}", hidden.rows, hidden.cols)));
+        }
+        Some(Selector { hidden, prev: book("selector_predecessor.weight", loaded)?, next: book("selector_successor.weight", loaded)?, rank, top_k })
+    } else {
+        None
+    };
     Ok(Dflash {
+        selector,
         layers,
         fc,
         enc_norm: vec_mat(f, gpu, k, None, "enc.output_norm.weight", loaded)?.buf,

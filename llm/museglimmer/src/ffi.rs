@@ -38,6 +38,21 @@ pub struct Api {
     pub softcap: unsafe extern "C" fn(G, *mut f32, i64, f32, f32) -> c_int,
     pub gate_mul: unsafe extern "C" fn(G, *mut f32, *const f32, i64) -> c_int,
     pub rms_add: unsafe extern "C" fn(G, *const f32, *const f32, *mut f32, i64, i64, f32) -> c_int,
+    pub dconv: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, *mut f32, i64, i64, i64, i64, c_int) -> c_int,
+    pub pick: unsafe extern "C" fn(G, *const f32, *const i32, *mut f32, i64, i64, i64) -> c_int,
+    pub topk: unsafe extern "C" fn(G, *const f32, *mut i32, i64, i64, i64, i64) -> c_int,
+    pub layer_norm: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, *mut f32, i64, i64, f32) -> c_int,
+    pub gemm_batch: unsafe extern "C" fn(G, i64, i64, i64, i64, *const f32, i64, i64, *const f32, i64, *mut f32, i64, i64, c_int) -> c_int,
+    pub gemm_batch_nn: unsafe extern "C" fn(G, i64, i64, i64, i64, *const f32, i64, i64, *const f32, i64, i64, *mut f32, i64, i64, c_int) -> c_int,
+    pub gather: unsafe extern "C" fn(G, *const f32, *const i32, *mut f32, i64, i64) -> c_int,
+    pub expand_f16: unsafe extern "C" fn(G, c_int, P, i64, *mut u16) -> c_int,
+    pub expand_f32: unsafe extern "C" fn(G, c_int, P, i64, *mut f32) -> c_int,
+    pub bias_act: unsafe extern "C" fn(G, *mut f32, *const f32, *const f32, i64, i64, c_int) -> c_int,
+    pub to_f16_rows: unsafe extern "C" fn(G, *const f32, *mut u16, *mut f32, i64, i64) -> c_int,
+    pub vit_rope: unsafe extern "C" fn(G, *mut f32, i64, i64, i64, i64, *const f32) -> c_int,
+    pub vit_heads: unsafe extern "C" fn(G, *const f32, *mut f32, i64, i64, i64, c_int) -> c_int,
+    pub softmax_rows: unsafe extern "C" fn(G, *mut f32, i64, i64, f32) -> c_int,
+    pub vit_shuffle: unsafe extern "C" fn(G, *const f32, *const i32, *mut f32, i64, i64) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -85,6 +100,21 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             softcap: sym!("ns_mg_softcap"),
             gate_mul: sym!("ns_mg_gate_mul"),
             rms_add: sym!("ns_mg_rms_add"),
+            dconv: sym!("ns_mg_dconv"),
+            pick: sym!("ns_mg_pick"),
+            topk: sym!("ns_topk"),
+            layer_norm: sym!("ns_layer_norm"),
+            gemm_batch: sym!("ns_gemm_batch"),
+            gemm_batch_nn: sym!("ns_gemm_batch_nn"),
+            gather: sym!("ns_gather"),
+            expand_f16: sym!("ns_mg_expand_f16"),
+            expand_f32: sym!("ns_mg_expand_f32"),
+            bias_act: sym!("ns_mg_bias_act"),
+            to_f16_rows: sym!("ns_mg_to_f16_rows"),
+            vit_rope: sym!("ns_mg_vit_rope"),
+            vit_heads: sym!("ns_mg_vit_heads"),
+            softmax_rows: sym!("ns_mg_softmax_rows"),
+            vit_shuffle: sym!("ns_mg_vit_shuffle"),
         })
     })
     .as_ref()

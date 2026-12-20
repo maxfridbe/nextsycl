@@ -406,6 +406,11 @@ pub fn engine_arch(g: &Gguf) -> String {
         // DeepSeek-V4.1-Flash-1214 keeps the 1017 file form; its prompt has tools, protected markers and a numeric effort
         // (llm/deepseek41's kind_1214)
         None if arch == "deepseek41" && g.meta("general.version").and_then(|v| v.as_str()) == Some("1214") => format!("{arch}.1214"),
+        // Muse Glimmer 1.5 keeps 1.0's name and layout; Meta's 1.5 chat template (its numeric reasoning strength) tells it
+        // apart (llm/museglimmer's kind_15)
+        None if arch == "muse-glimmer" && g.meta("tokenizer.chat_template").and_then(|v| v.as_str()).is_some_and(|t| t.contains("reasoning_effort_map")) => {
+            format!("{arch}.1.5")
+        }
         None => arch.to_string(),
     }
 }

@@ -43,6 +43,29 @@ int ns_mg_rms_add(ns_gpu* g, const float* x, const float* w, float* res, int64_t
 int ns_mg_softcap(ns_gpu* g, float* x, int64_t n, float scale, float cap);
 /* x [n] *= sigmoid(gate [n]) */
 int ns_mg_gate_mul(ns_gpu* g, float* x, const float* gate, int64_t n);
+/* DFlash2's local convolution over a draft block's rows (llama.cpp's build_dflash2_conv): y [T, C] at row i, channel c =
+ * sum over taps t < min(K, T) of (base[c + C (t + K side)] + dyn[i][grp + (C / G) (t + K side)]) x[i - t][c] (rows before
+ * the block read as 0), grp = c / G; dyn [T][(C / G) K 2] the rows' predicted kernels, side 0 or 1 (in, out); y apart from x */
+int ns_mg_dconv(ns_gpu* g, const float* x, const float* dyn, const float* base, float* y, int64_t T, int64_t C, int64_t G, int64_t K, int side);
+/* The vision tower (vit.rs). A stored matrix's n values as half: type 0 F32, 1 F16, 3 Q4_1, 8 Q8_0, 30 BF16 */
+int ns_mg_expand_f16(ns_gpu* g, int type, const void* src, int64_t n, uint16_t* dst);
+/* The same as float32 (NS_MG_VISION_F32: the tower in float32, a check of the half products) */
+int ns_mg_expand_f32(ns_gpu* g, int type, const void* src, int64_t n, float* dst);
+/* y [rows, n] = y * mul[row] (mul nullable: 1) + bias [n] (nullable), then act: 0 none, 1 GELU (erf) */
+int ns_mg_bias_act(ns_gpu* g, float* y, const float* mul, const float* bias, int64_t rows, int64_t n, int act);
+/* Rows to half within its range: each row of x [rows, n] divided by the power of two p (>= 1) that brings its largest
+ * magnitude to 32768 or under, y = x / p as half, p into mul[row] (the product's rows are multiplied back by it) */
+int ns_mg_to_f16_rows(ns_gpu* g, const float* x, uint16_t* y, float* mul, int64_t rows, int64_t n);
+/* 2D rotary positions in place on x [n][ld] (heads H of D at column 0): each adjacent pair j of a head turned by cs [n][D/2][2] */
+int ns_mg_vit_rope(ns_gpu* g, float* x, int64_t ld, int64_t n, int64_t H, int64_t D, const float* cs);
+/* dir 0: rows src [n][H*D] -> heads dst [H][n][D]; dir 1: heads src [H][n][D] -> rows dst [n][H*D] */
+int ns_mg_vit_heads(ns_gpu* g, const float* src, float* dst, int64_t n, int64_t H, int64_t D, int dir);
+/* Row softmax in place: s [rows][n] = softmax(s * scale) */
+int ns_mg_softmax_rows(ns_gpu* g, float* s, int64_t rows, int64_t n, float scale);
+/* The pixel shuffle: y [n / 4][C * 4] with y[o][c * 4 + s] = x[idx[o * 4 + s]][c] */
+int ns_mg_vit_shuffle(ns_gpu* g, const float* x, const int32_t* idx, float* y, int64_t n_out, int64_t C);
+/* Rows' values at their picks: out [T][K] = x[t * n + sel[t][K]] */
+int ns_mg_pick(ns_gpu* g, const float* x, const int32_t* sel, float* out, int64_t T, int64_t n, int64_t K);
 
 #ifdef __cplusplus
 }

@@ -8,6 +8,7 @@ pub mod engine;
 mod ffi;
 pub mod requant;
 mod tools;
+pub mod vision;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -28,6 +29,15 @@ pub const OPTIONS: &[EngineOption] = &[
 pub fn kind() -> EngineKind {
     EngineKind { archs: &[ARCH], name: "Muse Glimmer (dense gated attention: sliding windows and full layers, SwiGLU, post norms: Muse-Glimmer-30B)", load, info,
                  kernels: Some(tools::kernels), chat: nextsycl_tok::muse_chat, options: OPTIONS, prepare: None }
+}
+
+/// Muse Glimmer 1.5 (`muse-glimmer.1.5` to the runtime: a `muse-glimmer` file carrying Meta's 1.5 chat template): the same
+/// engine and geometry (1.5 keeps 1.0's layers, heads, windows, norms and cap; its context is 1,048,576), Meta's own
+/// prompt (`nextsycl_tok::muse15_chat`: the numeric reasoning strength, the commentary channel), the DFlash2 drafter
+/// (local convolutions and a candidate selector) and the vision tower (`vision.rs`, its mmproj beside the model)
+pub fn kind_15() -> EngineKind {
+    EngineKind { archs: &["muse-glimmer.1.5"], name: "Muse Glimmer 1.5 (the muse-glimmer engine; Meta's 1.5 prompt, the DFlash2 drafter, the vision tower)", load, info,
+                 kernels: Some(tools::kernels), chat: nextsycl_tok::muse15_chat, options: OPTIONS, prepare: None }
 }
 
 fn info(f: &Gguf) -> std::result::Result<String, String> {
@@ -164,6 +174,13 @@ impl Engine for engine::MuseGlimmer<'_> {
     }
     fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint::new(engine::Checkpoint::read_from(r)?))
+    }
+    fn image_marker(&self) -> Option<&str> {
+        self.vision.as_ref().map(|v| v.marker.as_str())
+    }
+    fn image_tokens(&self, bytes: &[u8]) -> Result<Vec<u32>> {
+        let v = self.vision.as_ref().ok_or_else(|| nextsycl_core::Error("no vision tower (NS_MG_VISION: the model's mmproj file)".into()))?;
+        v.tokens(bytes)
     }
     fn gpu_info(&self) -> Vec<GpuInfo> {
         engine::MuseGlimmer::gpu_info(self)

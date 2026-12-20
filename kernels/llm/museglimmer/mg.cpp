@@ -152,6 +152,55 @@ void attn(sycl::queue& q, const float* qp, const half* kc, const half* vc, int64
 constexpr int GQ = 4;
 }  // namespace
 
+namespace {
+template <typename T>
+int expand_to(ns_gpu* g, int type, const void* src, int64_t n, T* y) {
+    if (n <= 0) return 0;
+    const uint8_t* b = (const uint8_t*) src;
+    switch (type) {
+        case 0: {
+            const float* s = (const float*) src;
+            g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { y[i] = (T) s[i]; });
+            return 0;
+        }
+        case 1: {
+            const sycl::half* s = (const sycl::half*) src;
+            g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { y[i] = (T) (float) s[i]; });
+            return 0;
+        }
+        case 30: {
+            const uint16_t* s = (const uint16_t*) src;
+            g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { y[i] = (T) sycl::bit_cast<float>((uint32_t) s[i] << 16); });
+            return 0;
+        }
+        case 3: {   // Q4_1: blocks of 32 - d, m (half), 16 bytes of nibbles (low: the first 16, high: the next 16)
+            if (n % 32) return ns_fail("ns_mg_expand: Q4_1 rows of whole blocks");
+            g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+                const int64_t i = id[0], blk = i / 32, j = i % 32;
+                const uint8_t* p = b + blk * 20;
+                const float d = (float) sycl::bit_cast<sycl::half>((uint16_t) (p[0] | (p[1] << 8)));
+                const float m = (float) sycl::bit_cast<sycl::half>((uint16_t) (p[2] | (p[3] << 8)));
+                const int q = j < 16 ? (p[4 + j] & 15) : (p[4 + j - 16] >> 4);
+                y[i] = (T) (q * d + m);
+            });
+            return 0;
+        }
+        case 8: {   // Q8_0: blocks of 32 - d (half), 32 signed bytes
+            if (n % 32) return ns_fail("ns_mg_expand: Q8_0 rows of whole blocks");
+            g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+                const int64_t i = id[0], blk = i / 32, j = i % 32;
+                const uint8_t* p = b + blk * 34;
+                const float d = (float) sycl::bit_cast<sycl::half>((uint16_t) (p[0] | (p[1] << 8)));
+                y[i] = (T) ((int8_t) p[2 + j] * d);
+            });
+            return 0;
+        }
+        default: return ns_fail("ns_mg_expand: type " + std::to_string(type));
+    }
+}
+
+}  // namespace
+
 extern "C" {
 
 int ns_mg_qk_norm_rope(ns_gpu* g, const float* x, int64_t xs, float* y, int64_t ys, int64_t T, int64_t H, int64_t D, const float* w, float eps,
@@ -439,6 +488,140 @@ int ns_mg_gate_mul(ns_gpu* g, float* x, const float* gate, int64_t n) {
     if (n > 0) g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
         const int64_t i = id[0];
         x[i] *= 1.0f / (1.0f + sycl::exp(-gate[i]));
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_dconv(ns_gpu* g, const float* x, const float* dyn, const float* base, float* y, int64_t T, int64_t C, int64_t G, int64_t K, int side) {
+    NS_TRY
+    if (T == 0) return 0;
+    if (T < 0 || C <= 0 || G <= 0 || K <= 0 || C % G != 0 || side < 0 || side > 1) return ns_fail("ns_mg_dconv: bad shape");
+    const int64_t ng = C / G, nd = ng * K * 2, taps = K < T ? K : T;
+    g->q.parallel_for(sycl::range<2>((size_t) T, (size_t) C), [=](sycl::id<2> id) {
+        const int64_t i = id[0], c = id[1], grp = c / G;
+        float acc = 0.0f;
+        for (int64_t t = 0; t < taps; ++t) {
+            if (i - t < 0) break;
+            const int64_t k = t + K * side;
+            acc += (base[c + C * k] + dyn[i * nd + grp + ng * k]) * x[(i - t) * C + c];
+        }
+        y[i * C + c] = acc;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_pick(ns_gpu* g, const float* x, const int32_t* sel, float* out, int64_t T, int64_t n, int64_t K) {
+    NS_TRY
+    if (T > 0 && K > 0) g->q.parallel_for(sycl::range<1>((size_t) (T * K)), [=](sycl::id<1> id) {
+        const int64_t j = id[0], t = j / K;
+        const int32_t s = sel[j];
+        out[j] = (s >= 0 && s < n) ? x[t * n + s] : -INFINITY;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_expand_f16(ns_gpu* g, int type, const void* src, int64_t n, uint16_t* dst) {
+    NS_TRY
+    return expand_to<sycl::half>(g, type, src, n, (sycl::half*) dst);
+    NS_CATCH
+}
+
+int ns_mg_expand_f32(ns_gpu* g, int type, const void* src, int64_t n, float* dst) {
+    NS_TRY
+    return expand_to<float>(g, type, src, n, dst);
+    NS_CATCH
+}
+
+int ns_mg_bias_act(ns_gpu* g, float* y, const float* mul, const float* bias, int64_t rows, int64_t n, int act) {
+    NS_TRY
+    if (rows > 0 && n > 0) g->q.parallel_for(sycl::range<1>((size_t) (rows * n)), [=](sycl::id<1> id) {
+        const int64_t i = id[0];
+        float v = y[i] * (mul ? mul[i / n] : 1.0f) + (bias ? bias[i % n] : 0.0f);
+        if (act == 1) v = 0.5f * v * (1.0f + sycl::erf(v * 0.70710678118654752f));
+        y[i] = v;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_to_f16_rows(ns_gpu* g, const float* x, uint16_t* y, float* mul, int64_t rows, int64_t n) {
+    NS_TRY
+    constexpr int WG = 256;
+    sycl::half* h = (sycl::half*) y;
+    if (rows > 0 && n > 0) g->q.parallel_for(sycl::nd_range<1>((size_t) rows * WG, WG), [=](sycl::nd_item<1> it) {
+        const int64_t r = it.get_group(0);
+        const float* xr = x + r * n;
+        const int lid = it.get_local_id(0);
+        float mx = 0.0f;
+        for (int64_t j = lid; j < n; j += WG) mx = sycl::fmax(mx, sycl::fabs(xr[j]));
+        mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+        float p = 1.0f;
+        while (mx > 32768.0f * p && p < 1e30f) p *= 2.0f;
+        const float inv = 1.0f / p;
+        for (int64_t j = lid; j < n; j += WG) h[r * n + j] = (sycl::half) (xr[j] * inv);
+        if (lid == 0) mul[r] = p;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_vit_rope(ns_gpu* g, float* x, int64_t ld, int64_t n, int64_t H, int64_t D, const float* cs) {
+    NS_TRY
+    const int64_t half = D / 2;
+    if (n > 0) g->q.parallel_for(sycl::range<3>((size_t) n, (size_t) H, (size_t) half), [=](sycl::id<3> id) {
+        const int64_t i = id[0], h = id[1], j = id[2];
+        float* p = x + i * ld + h * D + 2 * j;
+        const float c = cs[(i * half + j) * 2], s = cs[(i * half + j) * 2 + 1];
+        const float a = p[0], b = p[1];
+        p[0] = a * c - b * s;
+        p[1] = a * s + b * c;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_vit_heads(ns_gpu* g, const float* src, float* dst, int64_t n, int64_t H, int64_t D, int dir) {
+    NS_TRY
+    if (n > 0) g->q.parallel_for(sycl::range<3>((size_t) H, (size_t) n, (size_t) D), [=](sycl::id<3> id) {
+        const int64_t h = id[0], i = id[1], d = id[2];
+        const int64_t rows = i * H * D + h * D + d, heads = (h * n + i) * D + d;
+        if (dir == 0) dst[heads] = src[rows]; else dst[rows] = src[heads];
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_softmax_rows(ns_gpu* g, float* s, int64_t rows, int64_t n, float scale) {
+    NS_TRY
+    constexpr int WG = 256;
+    if (rows > 0 && n > 0) g->q.parallel_for(sycl::nd_range<1>((size_t) rows * WG, WG), [=](sycl::nd_item<1> it) {
+        float* r = s + (int64_t) it.get_group(0) * n;
+        const int lid = it.get_local_id(0);
+        float mx = -INFINITY;
+        for (int64_t j = lid; j < n; j += WG) mx = sycl::fmax(mx, r[j] * scale);
+        mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<float>());
+        float sum = 0.0f;
+        for (int64_t j = lid; j < n; j += WG) {
+            const float e = sycl::exp(r[j] * scale - mx);
+            r[j] = e;
+            sum += e;
+        }
+        sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+        const float inv = 1.0f / sum;
+        for (int64_t j = lid; j < n; j += WG) r[j] *= inv;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_vit_shuffle(ns_gpu* g, const float* x, const int32_t* idx, float* y, int64_t n_out, int64_t C) {
+    NS_TRY
+    if (n_out > 0) g->q.parallel_for(sycl::range<2>((size_t) n_out, (size_t) (C * 4)), [=](sycl::id<2> id) {
+        const int64_t o = id[0], k = id[1], c = k / 4, sub = k % 4;
+        y[o * C * 4 + k] = x[(int64_t) idx[o * 4 + sub] * C + c];
     });
     return 0;
     NS_CATCH
