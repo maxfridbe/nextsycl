@@ -11,14 +11,15 @@ license: apache-2.0
 commercial: true
 license_note: 'Meta''s Muse Glimmer 1.5 30B is Apache-2.0 (meta-models/Muse-Glimmer-1.5-30B; Meta''s usage policy unchanged); mrfakename''s abliterated GGUFs state the same. Refusals are removed: lawful use is on the user.'
 title: Muse Glimmer 1.5 30B Abliterated Q8_0 (the B70 alone, pictures)
-summary: 'Muse Glimmer 1.5 30B abliterated at Q8_0 (29.6 GB, closest to the BF16) on the B70 alone, 160K + 32K, pictures; the drafter does not fit beside that much context. On the bench: tg 17-18, pp 1,040-1,155.'
+summary: 'Muse Glimmer 1.5 30B abliterated at Q8_0 (29.6 GB, closest to the BF16) on the B70 alone, 128K + 32K, pictures; the drafter does not fit beside that much context. On the bench: tg 17-18, pp 1,185-1,350.'
 about: 'Meta''s dense agentic Muse Glimmer 1.5 30B (52 layers of gated attention, 39 over a 2,048 window, 13 full; a dense SwiGLU; a 1M-token context), abliterated by mrfakename (refusals removed along a rank-2 direction). It reasons on a to=self channel, answers on to=user, calls tools in ATEM; it reads pictures with Meta''s vision tower (run in the prompt arena a picture at a time).'
 gpus: '0'
-ctx: '163840,32768'
+ctx: '131072,32768'
 tools: true
 tasks: true
 env:
   NS_MG_DRAFTS: '0'
+  NS_MG_CHUNK: '2048'           # prompt chunks of 2,048: the context is the most that keeps them (1,024 would read prompts ~15% slower)
   NS_MG_VISION: '{vision}'      # the vision tower: run in the prompt arena a picture at a time, no VRAM of its own
 silo:
   name: museglimmer

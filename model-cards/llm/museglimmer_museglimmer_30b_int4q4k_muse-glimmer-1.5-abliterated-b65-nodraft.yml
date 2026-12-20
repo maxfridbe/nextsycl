@@ -19,6 +19,7 @@ tools: true
 tasks: true
 env:
   NS_MG_DRAFTS: '0'
+  NS_MG_CHUNK: '2048'           # prompt chunks of 2,048: the context is the most that keeps them (1,024 would read prompts ~15% slower)
   NS_MG_VISION: '{vision}'      # the vision tower: run in the prompt arena a picture at a time, no VRAM of its own
 silo:
   name: museglimmer

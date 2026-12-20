@@ -99,18 +99,30 @@ the layers, the drafter, the prompt arena (made at least as large as the largest
 at 1,024 positions) and the sessions from what the card reports, and refuses a session that would leave less than
 1.5 GiB free. One session's largest context on the B70 (vision on in every case):
 
-| quant | weights on the card | with the drafter | without |
-|---|---|---|---|
-| INT4-Q4_K | 13.9 GiB (+1.7 the drafter) | 1,048,576 (prompt chunks of 1,024) | 1,081,344 (1M + 32K; 2,048) |
-| Q6_K | 20.3 GiB | 524,288 (1,024); 589,824 drops the drafter | 655,360; 786,432 does not load |
-| Q8_0 | 26.2 GiB | 65,536 (512); 98,304 drops it | 196,608 (1,024); 262,144 does not load |
+| quant | weights on the card | with the drafter | with it, chunks of 2,048 kept | without |
+|---|---|---|---|---|
+| INT4-Q4_K | 13.9 GiB (+1.7 the drafter) | 1,048,576 (chunks of 1,024) | 983,040 | 1,081,344 (1M + 32K; 2,048) |
+| Q6_K | 20.3 GiB | 524,288 (1,024); 589,824 drops the drafter | 491,520 | 655,360 (2,048); 786,432 does not load |
+| Q8_0 | 26.2 GiB | 65,536 (512); 98,304 drops it | none (16K already drops it) | 196,608 (1,024); 163,840 with 2,048; 262,144 does not load |
+
+A prompt chunk of 1,024 rows reads prompts about 15% slower than 2,048 (below), so the cards take the most context
+that keeps chunks of 2,048 (`NS_MG_CHUNK: '2048'`), giving up 3-20% of the largest: INT4 + drafter 928K + 32K (of
+992K + 32K), Q6_K + drafter 448K + 32K, Q8_0 plain 128K + 32K; the INT4 and Q6_K plain cards keep 2,048 at their
+largest. The Q8_0 + drafter card stays at chunks of 512 (as 1.0's Q8_0 + drafter card).
 
 The KV cache: 13 full layers x 2 heads x 128 x (k, v) half = 13 KiB a token (13 GiB at 1M); the 39 window layers keep
 rings of 2,048 + a chunk. The token embedding stays in the file (rows read a token). The cards split this into a main
 slot and a 32K (16K) second one. Trained context 1,048,576 (rope only on the window layers, the full layers NoPE), so
 the INT4 cards reach it.
 
-NEEDLE_TABLE
+Needles (`llm bench --needle`, the INT4 + drafter card's server at 928K + 32K, greedy):
+
+| prompt tokens | depth | found | read |
+|---|---|---|---|
+| 121,800 | 10% / 50% / 90% | yes / yes / yes | 164 s each (pp ~740) |
+| 929,008 | 10% | yes ("falcon-harbor-1037") | 5,057 s (pp ~184 average) |
+
+The 929K read at 90% was stopped (another 85 minutes of the B70); the 1M-class context reads and recalls.
 
 ## Speed on the B70
 
@@ -119,21 +131,39 @@ card's own server at its ctx; the 1.0 cards' prompts count more tokens because 1
 
 | card (B70) | ctx | ~0.2-0.6K pp / tg | 2.2-2.5K pp / tg | 6.8-7.6K pp / tg | 32-37K pp / tg |
 |---|---|---|---|---|---|
-| 1.5 INT4 + drafter | 992K + 32K | 232 / 122.1 | 1,119 / 69.4 | 1,177 / 74.7 | 1,060 / 60.4 |
+| 1.5 INT4 + drafter (card: chunks of 2,048) | 928K + 32K | 232 / 122.2 | 1,273 / 70.3 | 1,375 / 63.8 | 1,207 / 61.1 |
+| 1.5 INT4 + drafter, chunks of 1,024 | 992K + 32K | 232 / 122.1 | 1,119 / 69.4 | 1,177 / 74.7 | 1,060 / 60.4 |
 | 1.0 Q4_K_M + drafter (muse-glimmer-30b-q4) | 128K + 32K | 616 / 109.2 | 1,333 / 62.0 | 1,341 / 64.3 | 1,244 / 53.0 |
 | 1.5 INT4 plain | 1M + 32K | 238 / 29.0 | 1,274 / 28.0 | 1,380 / 27.3 | 1,205 / 24.8 |
-| 1.5 Q6_K + drafter | 480K + 32K | 222 / 95.6 | 1,086 / 60.1 | 1,149 / 64.6 | 1,039 / 51.4 |
+| 1.5 Q6_K + drafter (card: chunks of 2,048) | 448K + 32K | 219 / 93.4 | 1,236 / 57.6 | 1,349 / 55.5 | 1,190 / 49.0 |
+| 1.5 Q6_K + drafter, chunks of 1,024 | 480K + 32K | 222 / 95.6 | 1,086 / 60.1 | 1,149 / 64.6 | 1,039 / 51.4 |
 | 1.0 Q6_K + drafter (muse-glimmer-30b-q6) | 128K + 32K | 596 / 85.5 | 1,309 / 49.7 | 1,323 / 49.4 | 1,232 / 45.3 |
 | 1.5 Q6_K plain | 608K + 32K | 225 / 20.0 | 1,241 / 19.5 | 1,355 / 19.3 | 1,190 / 18.0 |
-| 1.5 Q8_0 plain | 160K + 32K | 215 / 18.2 | 1,084 / 17.9 | 1,155 / 17.8 | 1,044 / 16.7 |
+| 1.5 Q8_0 plain (card: chunks of 2,048) | 128K + 32K | 215 / 18.1 | 1,229 / 17.9 | 1,350 / 17.8 | 1,186 / 16.7 |
+| 1.5 Q8_0 plain, chunks of 1,024 | 160K + 32K | 215 / 18.2 | 1,084 / 17.9 | 1,155 / 17.8 | 1,044 / 16.7 |
 | 1.0 Q8_0 plain (muse-glimmer-30b-q8-b70) | 128K + 32K | 592 / 18.4 | 1,315 / 18.1 | 1,320 / 17.9 | 1,229 / 16.9 |
 | 1.5 Q8_0 + drafter | 48K + 16K | 215 / 95.5 | 873 / 55.5 | 911 / 53.8 | 826 / 48.7 |
 | 1.0 Q8_0 + drafter (muse-glimmer-30b-q8-b70-draft) | 64K + 16K | 441 / 110.3 | 841 / 52.0 | 884 / 53.8 | 840 / 45.1 |
 
+The bench's prompts differ in length between 1.0 and 1.5 (the persona), so prompt speed is compared on the same token
+ids at the same chunk (`llm generate --ids`, no drafter, no vision; `NS_MG_CHUNK`; pp tok/s):
+
+| prompt | chunk | 1.0 Q4_K_M | 1.5 INT4 | 1.0 Q8_0 | 1.5 Q8_0 |
+|---|---|---|---|---|---|
+| 2,048 | 1,024 | 1,305 | 1,380 | 1,274 | 1,297 |
+| 16,384 | 1,024 | 1,230 | 1,229 | 1,206 | 1,202 |
+| 65,536 | 1,024 | 945 | 946 | 932 | 931 |
+| 2,048 | 2,048 | 1,609 | 1,613 | 1,592 | 1,589 |
+| 16,384 | 2,048 | 1,410 | 1,414 | 1,399 | 1,397 |
+| 65,536 | 2,048 | 1,053 | 1,055 | 1,045 | 1,045 |
+
+At an equal chunk the prompt pass is the same speed (the same kernels; prompts run as half GEMMs whatever the
+quant): the 1.5 cards' slower prompts were their chunk of 1,024, now 2,048 on every card but Q8_0 + drafter.
+
 Drafts accepted 74-86% (1.0: 72-89%). Plain greedy runs (`llm generate`, 300-400 tokens): INT4 tg 29.0 vs the 1.0
 Q4_K_M's 25.8; drafted prose 47 (1.0: 42-43), code 140-158 (mean 7.6 tokens a step). Where a 1.5 card is slower at
-prompts it is the prompt chunk its larger context leaves room for (1,024 rows beside a 1M context, 512 beside the
-drafter at Q8); the per-chunk speed is the same engine's. Not tuned further: the silo's K-quant products are 1.0's.
+prompts it is the prompt chunk (above). Q8_0 plain tg is level with 1.0 (17.9 / 18.1): the same 8-bit weights through the
+same silo products (~570 GB/s of the B70's 608); 1.5 is faster there only with its drafter.
 
 ## Cards
 
@@ -142,9 +172,9 @@ card with the vision tower (`NS_MG_VISION: '{vision}'`), the drafter by `NS_MG_D
 
 | quant | b70 (run) | b70-nodraft (run) | b65, b65-nodraft (not run) | both (not run) |
 |---|---|---|---|---|
-| int4q4k | 992K + 32K | 1M + 32K | as the B70's | - (one card holds the trained context) |
-| q6k | 480K + 32K | 608K + 32K | as the B70's | - |
-| q80 | 48K + 16K | 160K + 32K | as the B70's | 1M + 32K with the drafter (planned, not measured) |
+| int4q4k | 928K + 32K | 1M + 32K | as the B70's | - (one card holds the trained context) |
+| q6k | 448K + 32K | 608K + 32K | as the B70's | - |
+| q80 | 48K + 16K (chunks of 512) | 128K + 32K | as the B70's | 1M + 32K with the drafter (planned, not measured) |
 
 The B65 has the B70's 32 GB, so its plan is the same; it was not run. None is registered with the live server.
 
