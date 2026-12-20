@@ -54,6 +54,10 @@ pub struct Api {
     pub kv_scan: unsafe extern "C" fn(G, *mut i32, i64, i64, *mut i32, i64, *mut i32) -> c_int,
     pub kv_gather: unsafe extern "C" fn(G, P, P, i64, *const i32, i64, M, M) -> c_int,
     pub kv_remap: unsafe extern "C" fn(G, *mut i32, i64, i64, i64, i64, *const i32) -> c_int,
+    // ns.h: device timestamps (NS_NC_PROFILE=gpu, with NS_PROFILE=gpu): a ticket after the work queued so far, the
+    // nanoseconds between two tickets' ends
+    pub stamp: unsafe extern "C" fn(G, *mut i64) -> c_int,
+    pub elapsed: unsafe extern "C" fn(G, i64, i64, *mut f64) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -115,6 +119,8 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             kv_scan: sym!("ns_nc_kv_scan"),
             kv_gather: sym!("ns_nc_kv_gather"),
             kv_remap: sym!("ns_nc_kv_remap"),
+            stamp: sym!("ns_stamp"),
+            elapsed: sym!("ns_elapsed"),
         })
     })
     .as_ref()

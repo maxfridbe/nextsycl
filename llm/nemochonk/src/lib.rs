@@ -22,6 +22,7 @@ pub const ARCH: &str = "nemochonk";
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_NC_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default the largest of 2048, 1024, 512 that fits)", at: At::Load },
     EngineOption { name: "drafts", env: "NS_NC_DRAFTS", value: "N", help: "tokens drafted a step with the MTP block, when the file has one (default 2, at most 7; 0: none)", at: At::Load },
+    EngineOption { name: "mtp", env: "NS_NC_MTP", value: "FILE|0", help: "a GGUF of the same model whose MTP block drafts for a file without one (the stock MXFP4_MOE file's blk.40 for the uncensored files; unset or 0: none)", at: At::Load },
     EngineOption { name: "kv", env: "NS_NC_KV", value: "auto|dev|host", help: "where a session's attention keys and values live: VRAM, or past what fits there pinned host memory (auto: the second only for a session that does not fit)", at: At::Load },
     EngineOption { name: "kv-stage-mib", env: "NS_NC_KV_STAGE_MIB", value: "MIB", help: "a GPU's stage for a long session's host-tier keys and values a prompt pass picked (default 256)", at: At::Load },
     EngineOption { name: "vision", env: "NS_NC_VISION", value: "FILE|0", help: "the vision tower's mmproj GGUF (clip.projector_type pixtral): pictures in chat (unset or 0: none)", at: At::Load },

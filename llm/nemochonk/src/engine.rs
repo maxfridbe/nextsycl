@@ -470,6 +470,12 @@ struct Snaps {
     of: Option<(u64, usize, usize)>,
 }
 
+/// NS_NC_MTP: a GGUF of the same model whose MTP block (blk.<layers>) drafts for a file without one (the stock MXFP4_MOE
+/// file's for the aimlapi edit); unset or 0: none
+fn mtp_sidecar() -> Option<std::path::PathBuf> {
+    std::env::var("NS_NC_MTP").ok().filter(|v| !v.is_empty() && v != "0").map(std::path::PathBuf::from)
+}
+
 /// NS_NC_DRAFTS: tokens drafted a step with the MTP block (default 2: code prompt, n = 3, tg 72.5 against 71.3 at 3, 66.5 at
 /// 4, 50.3 without; at most 7 - a verify pass is at most 8 rows)
 fn draft_count() -> usize {
@@ -669,10 +675,21 @@ pub struct NemoChonk<'g> {
     moe_xmx: bool,
     /// NS_NC_PROFILE=1: each kernel waited for and timed by name (seconds, calls)
     prof: Option<Mutex<std::collections::BTreeMap<String, (f64, u64)>>>,
+    /// NS_NC_PROFILE=gpu (with NS_PROFILE=gpu): each op's device time from timestamps, nothing waited for
+    gprof: Option<GProf>,
     load_s: f64,
     load_bytes: u64,
     /// the vision tower (the mmproj file NS_NC_VISION names), when there is one; it runs on the first GPU
     pub vision: Option<crate::vision::Vision>,
+}
+
+/// NS_NC_PROFILE=gpu: a device timestamp after each op (no waits), per GPU the tickets not yet read; read after each
+/// pass: an op's time is from the stamp before it to its own (its kernels and the gaps before them), a pass's first op's
+/// from the last pass's end (the host's time between passes: "(between passes)")
+struct GProf {
+    pending: Mutex<Vec<Vec<(String, i64)>>>,
+    last: Mutex<Vec<Option<i64>>>,
+    table: Mutex<std::collections::BTreeMap<String, (f64, u64)>>,
 }
 
 /// A pass's work memory for `t` rows: what lives through the pass (the streams, the head's rows; with the draft block
@@ -736,16 +753,35 @@ impl<'g> NemoChonk<'g> {
             Some(s) => format!("nemochonk: silo {}", s.path.display()),
             None => "nemochonk: no silo - the shared kernels alone (Q3_K and MXFP4 need the silo)".into(),
         });
-        // the draft block: its weights and caches (the last GPU), the delta-product snapshots of its verify passes
-        let drafts = if draft && g.nextn > 0 && silo.is_some() { draft_count() } else { 0 };
+        // the draft block: its weights and caches (the last GPU), the delta-product snapshots of its verify passes. A file
+        // without one may borrow another file's of the same model (NS_NC_MTP: the stock MXFP4_MOE file's blk.40 for the
+        // aimlapi edit - the drafts are only proposals, every committed token is the trunk's)
+        let side = match mtp_sidecar() {
+            Some(p) if draft && g.nextn == 0 => {
+                let sf = Gguf::open(&p).map_err(|x| e(format!("NS_NC_MTP {}: {}", p.display(), x.0)))?;
+                let sg = Geometry::read(&sf).map_err(|x| e(format!("NS_NC_MTP {}: {x}", p.display())))?;
+                if sg.nextn == 0 || sg.layers != g.layers || sg.n_embd != g.n_embd || sg.experts != g.experts || sg.used != g.used || sg.latent != g.latent
+                    || sg.n_ff_exp != g.n_ff_exp || sg.idx_heads != g.idx_heads || sg.top_k != g.top_k {
+                    return Err(e(format!("NS_NC_MTP {}: not an MTP block of this model ({} MTP blocks, {} layers of {})", p.display(), sg.nextn, sg.layers,
+                                         sg.n_embd)));
+                }
+                log(format!("nemochonk: the MTP block from {} (this file has none)", p.display()));
+                Some(sf)
+            }
+            _ => None,
+        };
+        let src: &Gguf = side.as_ref().unwrap_or(f);
+        let drafts = if draft && (g.nextn > 0 || side.is_some()) && silo.is_some() { draft_count() } else { 0 };
         let mtp_w: u64 = if drafts > 0 {
             let p = format!("blk.{}.", g.layers);
-            f.tensors.iter().filter(|t| t.name.starts_with(&p)).map(|t| t.bytes).sum()
+            src.tensors.iter().filter(|t| t.name.starts_with(&p)).map(|t| t.bytes).sum()
         } else {
             0
         };
         // every quantized matrix must have a decode product and an expansion to half
-        for t in &f.tensors {
+        let mtp_prefix = format!("blk.{}.", g.layers);
+        let mtp_tensors = side.as_ref().map(|sf| sf.tensors.iter().filter(|t| t.name.starts_with(&mtp_prefix)).collect::<Vec<_>>()).unwrap_or_default();
+        for t in f.tensors.iter().chain(mtp_tensors) {
             if matches!(t.ty, GType::F32 | GType::F16 | GType::BF16) || t.name == "token_embd.weight" {
                 continue;
             }
@@ -991,16 +1027,16 @@ impl<'g> NemoChonk<'g> {
         let mtp = if drafts > 0 {
             let l = g.layers;
             let w = |s: &str| format!("blk.{l}.{s}.weight");
-            let read = |name: &str| -> Result<Mat> { vec_mat(f, &lastg, k, name, &loaded) };
+            let read = |name: &str| -> Result<Mat> { vec_mat(src, &lastg, k, name, &loaded) };
             // eh_proj [n_embd, 2 n_embd]: each row's first half of blocks multiplies the embedding, the second the hidden
             // state (llama.cpp's concat(e, h))
-            let t = f.tensor(&w("nextn.eh_proj")).ok_or_else(|| e("no nextn.eh_proj"))?;
+            let t = src.tensor(&w("nextn.eh_proj")).ok_or_else(|| e("no nextn.eh_proj"))?;
             let d = dims(t);
             let (rows, cols) = (d[0] as usize, d[1..].iter().product::<u64>() as usize);
             if cols != 2 * g.n_embd || matches!(t.ty, GType::F32 | GType::F16 | GType::BF16) {
                 return Err(e("nextn.eh_proj: a quantized [n_embd, 2 n_embd] matrix"));
             }
-            let raw = f.read(t).map_err(|x| e(x.0))?;
+            let raw = src.read(t).map_err(|x| e(x.0))?;
             loaded.set(loaded.get() + raw.len() as u64);
             let (rb, hb) = (t.ty.bytes(cols as u64).unwrap_or(0) as usize, t.ty.bytes(g.n_embd as u64).unwrap_or(0) as usize);
             let (mut ea, mut ha) = (Vec::with_capacity(rows * hb), Vec::with_capacity(rows * hb));
@@ -1017,10 +1053,10 @@ impl<'g> NemoChonk<'g> {
                 eh_e: Mat { buf: be, ty: t.ty, rows, cols: g.n_embd },
                 eh_h: Mat { buf: bh, ty: t.ty, rows, cols: g.n_embd },
                 attn_norm: read(&w("attn_norm"))?.buf,
-                attn: load_attn(f, &lastg, k, &g, l, &loaded)?,
+                attn: load_attn(src, &lastg, k, &g, l, &loaded)?,
                 ffn_norm: read(&w("ffn_norm"))?.buf,
-                pre_exp_norm: if f.tensor(&w("ffn_pre_exp_norm")).is_some() { Some(read(&w("ffn_pre_exp_norm"))?.buf) } else { None },
-                moe: load_moe(f, &lastg, k, &g, l, None, false, &loaded)?,
+                pre_exp_norm: if src.tensor(&w("ffn_pre_exp_norm")).is_some() { Some(read(&w("ffn_pre_exp_norm"))?.buf) } else { None },
+                moe: load_moe(src, &lastg, k, &g, l, None, false, &loaded)?,
                 head_norm: read(&w("nextn.shared_head_norm"))?.buf,
             })
         } else {
@@ -1058,19 +1094,29 @@ impl<'g> NemoChonk<'g> {
                     g.experts, g.count_ffn(Ffn::Dense), gib(loaded.get()),
                     match (&mtp, draft) {
                         (Some(_), _) => format!("; MTP drafts ({drafts} a step)"),
-                        (None, true) if g.nextn > 0 => "; no MTP drafts (they need the silo)".into(),
+                        (None, true) if g.nextn > 0 || side.is_some() => "; no MTP drafts (they need the silo)".into(),
                         (None, true) => "; no MTP block in the file".into(),
                         _ => "; drafts off".into(),
                     }));
         let vision = open_vision(f, &g, &devs[0].gpu, devs[0].arena.len(), log)?;
+        let n_devs = devs.len();
         Ok(NemoChonk { g, file: f, devs, layer_dev, staging: Mutex::new(Vec::new()), k, silo, layers, head_read, output, embd, work: Mutex::new(()), chunk, mtp,
                        drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, next_id: 0.into(),
                        moe_xmx: std::env::var("NS_NC_MOE_XMX").map_or(true, |v| v != "0"),
-                       prof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), load_s,
+                       prof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())),
+                       gprof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "gpu").then(|| GProf {
+                           pending: Mutex::new(vec![Vec::new(); n_devs]),
+                           last: Mutex::new(vec![None; n_devs]),
+                           table: Mutex::new(Default::default()),
+                       }), load_s,
                        load_bytes: loaded.get(), vision })
     }
 
     fn op(&self, name: &str, f: impl FnOnce() -> c_int) -> Result<()> {
+        if let Some(gp) = &self.gprof {
+            ffi::check(f(), name)?;
+            return self.gstamp(gp, name);
+        }
         let Some(p) = &self.prof else { return ffi::check(f(), name) };
         self.dev().gpu.sync()?;
         let t0 = Instant::now();
@@ -1083,9 +1129,51 @@ impl<'g> NemoChonk<'g> {
         Ok(())
     }
 
+    /// Whether ops are named for a profile (either kind)
+    fn profiling(&self) -> bool {
+        self.prof.is_some() || self.gprof.is_some()
+    }
+
+    /// A timestamp after `name`'s work on this thread's GPU
+    fn gstamp(&self, gp: &GProf, name: &str) -> Result<()> {
+        let i = CUR.with(|c| c.get());
+        let mut t = 0i64;
+        // SAFETY: the GPU's queue; t receives the ticket.
+        ffi::check(unsafe { (self.k.stamp)(self.raw(), &mut t) }, "stamp")?;
+        gp.pending.lock().unwrap()[i].push((name.to_string(), t));
+        Ok(())
+    }
+
+    /// GPU i's timestamps read into the table (waits for them; after a pass); a prompt pass's ops named apart
+    fn gdrain(&self, i: usize, prompt: bool) -> Result<()> {
+        let Some(gp) = &self.gprof else { return Ok(()) };
+        let list = std::mem::take(&mut gp.pending.lock().unwrap()[i]);
+        let mut last = gp.last.lock().unwrap();
+        let mut table = gp.table.lock().unwrap();
+        let raw = self.devs[i].gpu.raw();
+        for (n, (name, t)) in list.iter().enumerate() {
+            if let Some(prev) = last[i] {
+                let mut ns = 0f64;
+                // SAFETY: two tickets of this GPU's queue (the ring holds 65,536; drained every pass).
+                ffi::check(unsafe { (self.k.elapsed)(raw, prev, *t, &mut ns) }, "elapsed")?;
+                let pre = if prompt { "[prompt] " } else { "" };
+                let key = if n == 0 { format!("{pre}(between passes) (GPU {i})") } else { format!("{pre}{name} (GPU {i})") };
+                let e = table.entry(key).or_insert((0.0, 0));
+                e.0 += ns * 1e-9;
+                e.1 += 1;
+            }
+            last[i] = Some(*t);
+        }
+        Ok(())
+    }
+
     /// NS_NC_PROFILE's table: each kernel's share, the costliest first
     pub fn profile_lines(&self) -> Vec<String> {
-        let Some(p) = &self.prof else { return Vec::new() };
+        let p = match (&self.prof, &self.gprof) {
+            (Some(p), _) => p,
+            (None, Some(gp)) => &gp.table,
+            _ => return Vec::new(),
+        };
         let m = p.lock().unwrap();
         let total: f64 = m.values().map(|v| v.0).sum();
         let mut v: Vec<_> = m.iter().collect();
@@ -1170,12 +1258,12 @@ impl<'g> NemoChonk<'g> {
         // SAFETY: arithmetic only.
         if let (Some(s), Some(sp)) = (self.silo, q.split.as_ref()) {
             if unsafe { (s.mmvq_supported)(code, kk) } != 0 {
-                let name = if self.prof.is_some() { format!("mmvq {} {}x{} t{t}", w.ty.name(), w.rows, w.cols) } else { String::new() };
+                let name = if self.profiling() { format!("mmvq {} {}x{} t{t}", w.ty.name(), w.rows, w.cols) } else { String::new() };
                 // SAFETY: the matrix in its blocks, x's two layouts, y [t, rows].
                 return self.op(&name, || unsafe { (s.mmvq)(self.raw(), code, w.buf.ptr(), q.std.ptr(), sp.ptr(), y.fp(), kk, n, t as i64) });
             }
         }
-        let name = if self.prof.is_some() { format!("mmvq shared {} {}x{} t{t}", w.ty.name(), w.rows, w.cols) } else { String::new() };
+        let name = if self.profiling() { format!("mmvq shared {} {}x{} t{t}", w.ty.name(), w.rows, w.cols) } else { String::new() };
         // SAFETY: the matrix in its blocks, x's Q8_1 blocks, y [t, rows].
         self.op(&name, || unsafe { (k.mmvq)(self.raw(), code, w.buf.ptr(), q.std.ptr(), y.fp(), kk, n, t as i64) })
     }
@@ -1201,7 +1289,7 @@ impl<'g> NemoChonk<'g> {
         if elems * 2 > w16.len {
             return Err(e(format!("a {}x{} matrix past the half buffer", w.rows, w.cols)));
         }
-        let key = if self.prof.is_some() { format!("{} {}x{}", w.ty.name(), w.rows, w.cols) } else { String::new() };
+        let key = if self.profiling() { format!("{} {}x{}", w.ty.name(), w.rows, w.cols) } else { String::new() };
         self.to_half(w.ty, w.buf.ptr(), elems, w16.ptr().cast(), &format!("dequant16 {key}"))?;
         let xh = self.arena().bytes(t * w.cols * 2)?;
         // SAFETY: x [t, cols] -> half; then y [t, rows] = xh . w16^T.
@@ -1557,12 +1645,12 @@ impl<'g> NemoChonk<'g> {
         let latq = self.quantize(lat.fp(), g.latent, t)?;
         let u = self.arena().f32(n_e * g.n_ff_exp)?;
         let (seq, cols) = (&self.dev().seq, &self.dev().cols);
-        let un = if self.prof.is_some() { format!("experts up {}", m.up.ty.name()) } else { String::new() };
+        let un = if self.profiling() { format!("experts up {}", m.up.ty.name()) } else { String::new() };
         self.expert_products(&m.up, ids, cols, |j| j / g.used, n_e, &latq, t, &u, &un)?;
         self.relu2(&u, n_e * g.n_ff_exp)?;
         let uq = self.quantize(u.fp(), g.n_ff_exp, n_e)?;
         let dn = self.arena().f32(n_e * g.latent)?;
-        let dname = if self.prof.is_some() { format!("experts down {}", m.down.ty.name()) } else { String::new() };
+        let dname = if self.profiling() { format!("experts down {}", m.down.ty.name()) } else { String::new() };
         self.expert_products(&m.down, ids, seq, |j| j, n_e, &uq, n_e, &dn, &dname)?;
         let mo = self.arena().f32(t * g.latent)?;
         mo.fill(0)?;
@@ -1670,8 +1758,8 @@ impl<'g> NemoChonk<'g> {
             let nt = tiles.len() / 3;
             let tb = self.arena().bytes(tiles.len() * 4)?;
             tb.write(0, &bytes(&tiles))?;
-            let un = if self.prof.is_some() { format!("experts up xmx {}", m.up.ty.name()) } else { String::new() };
-            let dname = if self.prof.is_some() { format!("experts down xmx {}", m.down.ty.name()) } else { String::new() };
+            let un = if self.profiling() { format!("experts up xmx {}", m.up.ty.name()) } else { String::new() };
+            let dname = if self.profiling() { format!("experts down xmx {}", m.down.ty.name()) } else { String::new() };
             // SAFETY: the buffers as named in ncs.h (x padded by a tile's rows); the up's output relu^2 (capped) as half.
             unsafe {
                 self.op(&un, || (s.moe_gemm)(self.raw(), m.up.ty.code() as c_int, m.up.buf.ptr(), m.up.stride as i64, tb.ptr().cast(), nt as i64, xg.ptr(),
@@ -1758,6 +1846,12 @@ impl<'g> NemoChonk<'g> {
         let out = self.head(s, tokens, &x, t, p0, n_out.clamp(1, t), tap)?;
         s.pos += t;
         s.last_rows = t;
+        if self.gprof.is_some() {
+            for i in 0..self.devs.len() {
+                self.devs[i].gpu.sync()?;
+                self.gdrain(i, t > DEC)?;
+            }
+        }
         Ok(out)
     }
 
@@ -2033,6 +2127,10 @@ impl<'g> NemoChonk<'g> {
                         let p0 = p_start + ci * self.chunk;
                         let x = self.dev_layers(i, sess, x, toks.len(), p0, &mut none, None)?;
                         fed += toks.len();
+                        if self.gprof.is_some() {
+                            self.dev().gpu.sync()?;
+                            self.gdrain(i, true)?;
+                        }
                         match (&tx, &ack_in) {
                             (Some(tx), Some(ack)) => {
                                 if tx.send((ci, x)).is_err() {
