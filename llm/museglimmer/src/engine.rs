@@ -24,8 +24,10 @@ use crate::{ffi, vision};
 use nextsycl_kvquant::{KvQuant, Role};
 
 /// The full-attention layers' TurboQuant bits when NS_KV_QUANT is unset or `default` (a value nextsycl_kvquant::parse
-/// takes; None: exact half caches). Set from the gate's results (docs/ports/museglimmer.md "KV quantization").
-const DEFAULT_KV_QUANT: Option<&str> = None;
+/// takes; None: exact half caches). tq8 by the user's decision (2026-12-21): its exact caches are bit-reproducible
+/// across the cards (noise floor 0), and tq8 moves the next-token distributions by KL 0.0002-0.0016, top-1 98-100%
+/// (docs/ports/muse-glimmer-1.5.md "KV quantization").
+const DEFAULT_KV_QUANT: Option<&str> = Some("tq8");
 
 #[path = "vit.rs"]
 mod vit;

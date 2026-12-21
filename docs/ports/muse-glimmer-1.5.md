@@ -181,8 +181,9 @@ The B65 has the B70's 32 GB, so its plan is the same; it was not run. None is re
 ## KV quantization (TurboQuant, 2026-12-20)
 
 The user's directive: TurboQuant KV caches on every LLM engine, the default where they pass the quality gate
-(docs/kv-quant.md). **Result for Muse Glimmer 1.5: no width passes the noise-relative gate on any quant, so every card
-keeps the exact caches** (`NS_KV_QUANT=off`; `DEFAULT_KV_QUANT = None` in `llm/museglimmer/src/engine.rs`, no card sets
+(docs/kv-quant.md). **Result for Muse Glimmer 1.5: no width passes the noise-relative gate on any quant (its noise floor is zero);
+the user chose tq8 as the default anyway (2026-12-21: `DEFAULT_KV_QUANT = Some("tq8")`; `NS_KV_QUANT=off` restores the
+exact caches)** - the paragraphs below record the gate as run, when every card still kept the exact caches (`NS_KV_QUANT=off`; `DEFAULT_KV_QUANT = None` in `llm/museglimmer/src/engine.rs`, no card sets
 the variable). The caches are there behind the switch (`NS_KV_QUANT=tq8` etc., `--opt-kv-quant`) and they are very close:
 8 bits moves the next-token distributions by KL 0.0002-0.001 (top-1 the same 98-100%), 40x under the first gate's
 bound - but this engine's own rounding noise is smaller still (below). The user's call (docs/kv-quant.md "Phase 2a").
