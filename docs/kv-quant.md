@@ -82,19 +82,28 @@ NemoChonk is the worked example: `llm/nemochonk/src/engine.rs` (`attention_tq`, 
 
 ## The gate
 
-Written before any run (the thresholds are `nextsycl_kvquant::gate`, committed with the crate). A quantized cache passes
-on a card when, **against the exact cache (`NS_KV_QUANT=off`) on the same card and layer split** (a layer moved between
-cards changes greedy text at near ties by itself: compare at the same split), every one of these holds:
+**Since 2026-12-20 the gate is relative to each card's noise floor** (`nextsycl_kvquant::gate`). The first gate's
+absolute thresholds (written before its run, below) sat under NemoChonk's own rounding noise; the user accepted this
+revision ("yes accept", 2026-12-20) after that run, and it is what decides defaults now.
+
+A quantized cache passes on a card when, **against the exact cache (`NS_KV_QUANT=off`) on the same card and layer
+split** (a layer moved between cards changes greedy text at near ties by itself: compare at the same split), every one of
+these holds:
 
 | check | how | passes when |
 |---|---|---|
-| next-token distributions | held-out text (the repository's docs, `corpus.ids`, never trained on): `llm generate --ids <the first N - 256 tokens> --score-ids <the next 256> --score-max 256`, the exact run's logits `--dump`ed, the quantized run `--ref` them; at **4K, 32K and 128K** of context | at each length: mean KL(exact \|\| quantized) <= **0.02**, top-1 the same >= **95%**, perplexity <= the exact's **+1%** |
+| the noise floor | `kv-gate.sh noise`: the **exact** caches run another way - on the other card (one-card models), or one layer moved across the split (`NS_SPLIT`, two-card models) - against the same exact run: rounding alone | (the reference each width is held to) |
+| next-token distributions | two held-out texts never trained on: the repository's docs (`corpus.ids`: tables and numbers, high entropy) and its source code (`code-*.ids`: Rust and SYCL, low entropy); `llm generate --ids <the first N - 256 tokens> --score-ids <the next 256> --score-max 256`, the exact run's logits `--dump`ed, the quantized and noise runs `--ref` them; at **4K, 32K and 128K** of context | at each length of each text: mean KL(exact \|\| quantized) <= **1.25x the noise run's**, top-1 the same >= **the noise run's - 2 points** |
 | greedy text | `llm audit --prompts` (code: a prime checker; story: the lighthouse keeper) 256 tokens with the exact caches; the quantized run `--follow`s it, `llm audit-report` says where each prompt's greedy text would part and the exact run's top-1 / top-2 gap there | each prompt the same for >= **64** tokens, or it parts at a near tie (the exact run's gap < **0.25**) |
 | needles | `needle7.py` (three vaults at 10 / 50 / 90 % of one document) at ~128K and ~256K; on a 700K card at ~700K | 3 of 3 at each |
 | tools, pictures | a tool call through /v1/chat/completions; a picture (the chart: its four values) | both right |
 | prompt caching | a second turn's `reused` | > 0 (directive 1) |
 
-The smallest bits that pass are the default. Every number is reported, failures included.
+**The first gate** (2026-12-20, written before its run, superseded the same day; `gate::FIRST_*`): the docs text alone,
+at each length mean KL <= 0.02, top-1 >= 95%, perplexity <= the exact's + 1%; the other checks as above.
+
+The smallest width that passes on a card is that card's default (the card's `env: NS_KV_QUANT`; the engine's
+`DEFAULT_KV_QUANT` only when every card of the engine passes the same width). Every number is reported, failures included.
 
 The tooling: `nextsycl llm generate --score-ids ... --dump / --ref` (KL, top-1, perplexity), `nextsycl llm audit` /
 `audit-report` (greedy-match length and the margin there), `tooling/kv-gate.sh` (`gate`: the whole gate for one card;
@@ -102,27 +111,26 @@ The tooling: `nextsycl llm generate --score-ids ... --dump / --ref` (KL, top-1, 
 pre-screen on a pass's taps: mse against prod, centring) and `kvcheck.rs` (a GPU attention output against the CPU
 reference of the same caches: the kernels' check).
 
-### What the first gate found (NemoChonk, 2026-12-20)
+### What the gate found (NemoChonk, 2026-12-20)
 
-No width passed it on either card (docs/ports/nemochonk.md "KV quantization" has every number) - and neither did the
-**exact** caches run with nothing changed but the rounding (the B65 instead of the B70: KL 0.055 / 0.330 / 0.274, top-1
-93 / 82 / 88% at 4K / 32K / 128K). On this held-out text (the repository's docs: tables and numbers, perplexity 22-856)
-the thresholds sit below the model's own rounding noise. So the default stayed off, as the rule says.
+No width passed it on any card (docs/ports/nemochonk.md "KV quantization" has every number).
 
-**A proposed revision, not applied** (for the user to accept or not; it was written after the numbers, so it cannot
-decide this round): measure each card's noise floor with `kv-gate.sh noise` (the exact caches on the other card, or one
-layer moved across the split), and pass a width when at every length its mean KL is at most 1.25x the noise run's and its
-top-1 at most 2 points below the noise run's, the greedy, needle, tool, picture and caching checks as before; and add a
-low-entropy text (prose, code) beside the docs. Under it NemoChonk's IQ2_XXS card would pass tq8i4 (0.053 / 0.331 /
-0.252 against 0.068 / 0.413 / 0.343; top-1 91.8 / 80.5 / 85.9 against >= 91.0 / 80.0 / 85.5) and nothing below; the
-Q4_K_M card nothing (its noise run, one layer moved, is a far smaller perturbation than a card change).
+- **The first gate** failed everywhere - and so did the **exact** caches run with nothing changed but the rounding (the
+  B65 instead of the B70: KL 0.055 / 0.330 / 0.274, top-1 93 / 82 / 88% at 4K / 32K / 128K on the docs). On that text
+  (tables and numbers, perplexity 22-856) the thresholds sat below the model's own rounding noise.
+- **The revision** (proposed after those numbers; **the user accepted it the same day**, and it is the gate above):
+  each card's noise floor with `kv-gate.sh noise`, a width held to 1.25x its KL and 2 points of its top-1, a low-entropy
+  text (the repository's source code) beside the docs. Under it the IQ2_XXS card passed tq8 on the docs but not on the
+  code (4K a little over; at 32K one position lost completely - a bifurcation of the model's recurrent state that a
+  0.5% attention error tips, deterministic and not monotone in the bits); the Q4_K_M card passed nothing. Every card
+  stays exact.
 
 ## The survey: every served LLM engine (phase 2's plan)
 
 Read from the code on 2026-12-20 (no engine but nemochonk changed); bytes a token of context summed over the layers
 with a cache, keys + values (or the latent) + indexer keys. TurboQuant at ~b bits: a row of `d` values becomes
-`d b / 8 + 4` bytes - at 8 bits ~2x smaller than half, at 6 ~2.6x, at 4 ~3.9x (NemoChonk's gate: only ~8 bits is
-indistinguishable from the exact cache there; see "What NemoChonk taught" below). "Fixed" is a session's state that
+`d b / 8 + 4` bytes - at 8 bits ~2x smaller than half, at 6 ~2.6x, at 4 ~3.9x (NemoChonk's gate: no width passed there,
+8 bits came closest; see "What NemoChonk taught" below). "Fixed" is a session's state that
 does not grow with the context (recurrent states, sliding-window rings) - never TurboQuant's.
 
 | engine | cards (ctx) | cache kind | bytes / token now | fixed a session | its attention kernels | TurboQuant applies to | expected gain | effort | risks |
@@ -146,12 +154,16 @@ does not grow with the context (recurrent states, sliding-window rings) - never 
 (From a read-only sweep of each engine's `session` / `save` and kernels; the registry on hardac1 was not read for it.
 The qwen4 port notes' `NS_Q4_KV=q8` has no code path behind it any more - a stale line.)
 
-**What NemoChonk taught** (docs/ports/nemochonk.md "KV quantization"): the paper's "quality-neutral at 3.5 bits" did
-not hold for this model under this gate - at 4 bits the next-token distributions moved 2-4x more than the exact cache's
-own rounding moves them between two cards, at 6 bits ~1-1.6x, at 8 bits not measurably; keys and values both count
-(keys at 4 with values at 6 was as bad as both at 4); the indexer's keys quantize to 4 bits with no measurable loss.
-Run each engine's gate with its **noise floor** (the exact cache on the other card or split, `kv-gate.sh noise`) beside
-it, and expect 8 bits (2x) to be the safe width, 6 (2.6x) a maybe.
+**What NemoChonk taught** (docs/ports/nemochonk.md "KV quantization"): the paper's "quality-neutral at 3.5 bits" did not
+hold for this model under this gate. At 4 bits the next-token distributions moved 2-4x more than rounding moves them, at
+6 bits up to ~1.3x, at 8 bits about as much as rounding on the docs - but on low-entropy text even 8 bits lost a
+position the exact cache was certain of (the model's recurrent layers amplify a 0.5% attention error into a different
+prediction). Keys and values both count (keys at 4 with values at 6 was as bad as both at 4). The DSA indexer's keys
+must stay exact (quantized, the top-2,048 picks change: 8-bit keys and values with 4-bit indexer keys was worse than
+with exact ones at every length). For phase 2: run each engine's gate with its noise floor and both texts; expect 8 bits
+(2x) to be the width worth trying first, look at the worst row (`max` in the KL line) as well as the mean, and keep any
+selection keys (indexers) exact. Models without recurrent layers may well be less sensitive - that is what phase 2
+measures.
 
 **Phase 2's order** (the gain for the work, the widths NemoChonk suggests):
 

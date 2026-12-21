@@ -1286,6 +1286,8 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
 | `KV_GATE_BIN` | /app/nextsycl | tooling/kv-gate.sh: the program the KV-quantization gate runs (docs/kv-quant.md) | tooling/kv-gate.sh |
+| `KV_GATE_REUSE` | 0 | tooling/kv-gate.sh: 1 keeps an earlier exact run's dumps and greedy record (out/gate-CARD/) instead of making them again | tooling/kv-gate.sh |
+| `KV_GATE_TEXT` | (the docs) | tooling/kv-gate.sh: the held-out text's file prefix in prompts/ (`code-`: the repository's source code, the low-entropy text) | tooling/kv-gate.sh |
 | `KV_GATE_LENS` | 4096 32768 131072 | tooling/kv-gate.sh: the context lengths the gate scores 256 held-out tokens after (prompts/p<N>.ids, s<N>.ids) | tooling/kv-gate.sh |
 | `KVSIM_CENTER` | unset | crates/kvquant's kvsim example: keys and values less their mean over the first N rows before quantizing (an exact transform for attention; a measurement) | crates/kvquant/examples/kvsim.rs |
 | `NS_L3_REF_LLAMA` | ~/src/llama.cpp-ling | reference/ling3/l3-dump.sh: the llama.cpp checkout the ling3 reference is built in and run from | reference/ling3/l3-dump.sh |

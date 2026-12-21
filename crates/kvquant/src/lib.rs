@@ -350,23 +350,35 @@ pub fn dequantize(row: &[u8], cb: &Codebook, signs: &[f32]) -> Vec<f32> {
     unrotate(&dequantize_rotated(row, cb), signs)
 }
 
-/// The quality gate's thresholds (docs/kv-quant.md "The gate"): a quantized cache passes on a card when, against the
-/// exact cache on the same card and layer split, every one holds
+/// The quality gate (docs/kv-quant.md "The gate"). Since 2026-12-20 it is **relative to the card's noise floor**: the
+/// exact caches run another way (on the other card, or a layer moved across the split - rounding alone) against the
+/// exact run. A width passes on a card when, against the exact caches on the same card and split, at every context
+/// length of both held-out texts (the docs and source code) its mean KL is at most `KL_NOISE_MULT` times the noise run's
+/// and its top-1 agreement at most `TOP1_NOISE_DROP` below the noise run's; and the greedy, needle, tool, picture and
+/// prompt-caching checks hold. (The first gate's absolute thresholds - `FIRST_*` - sat below NemoChonk's own rounding
+/// noise on the docs: nothing but bit-exact caches could pass them. The user accepted this revision after that run.)
 pub mod gate {
-    /// mean KL(exact || quantized) of the next-token distributions over held-out text, at each context length
-    pub const KL_MEAN_MAX: f64 = 0.02;
-    /// the likeliest token the same, at each context length
-    pub const TOP1_MIN: f64 = 0.95;
+    /// mean KL(exact || quantized) at most this times the noise run's, at each length
+    pub const KL_NOISE_MULT: f64 = 1.25;
+    /// top-1 agreement at most this below the noise run's (a fraction: 0.02 = 2 points), at each length
+    pub const TOP1_NOISE_DROP: f64 = 0.02;
     /// greedy text: at least this many tokens the same on the code and story prompts, unless it parts at a near tie
     pub const GREEDY_SAME_MIN: usize = 64;
     /// a near tie of the exact run (its top-1 / top-2 logit gap below this) excuses an earlier parting
     pub const NEAR_TIE: f32 = 0.25;
-    /// the perplexity over the held-out text at most this much above the exact run's (relative)
-    pub const PPL_REL_MAX: f64 = 0.01;
+    /// the first gate's absolute thresholds (2026-12-20, superseded the same day): KL mean, top-1, perplexity (relative)
+    pub const FIRST_KL_MEAN_MAX: f64 = 0.02;
+    pub const FIRST_TOP1_MIN: f64 = 0.95;
+    pub const FIRST_PPL_REL_MAX: f64 = 0.01;
 
-    /// Whether one context length's numbers pass
-    pub fn passes(kl_mean: f64, top1: f64, ppl: f64, ppl_exact: f64) -> bool {
-        kl_mean <= KL_MEAN_MAX && top1 >= TOP1_MIN && ppl <= ppl_exact * (1.0 + PPL_REL_MAX)
+    /// Whether one context length's numbers pass, given the noise run's at the same length (top-1 as fractions)
+    pub fn passes(kl_mean: f64, top1: f64, noise_kl_mean: f64, noise_top1: f64) -> bool {
+        kl_mean <= KL_NOISE_MULT * noise_kl_mean && top1 >= noise_top1 - TOP1_NOISE_DROP
+    }
+
+    /// Whether greedy text that parts after `same` tokens, at a reference gap of `margin`, passes
+    pub fn greedy_passes(same: usize, margin: f32) -> bool {
+        same >= GREEDY_SAME_MIN || margin < NEAR_TIE
     }
 }
 
@@ -480,9 +492,10 @@ mod tests {
 
     #[test]
     fn the_gate_reads_its_thresholds() {
-        assert!(gate::passes(0.01, 0.97, 6.40, 6.36));
-        assert!(!gate::passes(0.03, 0.97, 6.40, 6.36), "KL");
-        assert!(!gate::passes(0.01, 0.90, 6.40, 6.36), "top-1");
-        assert!(!gate::passes(0.01, 0.97, 6.50, 6.36), "perplexity");
+        // NemoChonk IQ2_XXS at 4K: the noise run 0.0547 / 93.0%
+        assert!(gate::passes(0.053, 0.918, 0.0547, 0.930), "tq8i4");
+        assert!(!gate::passes(0.088, 0.926, 0.0547, 0.930), "tq6i4: KL past 1.25x the noise");
+        assert!(!gate::passes(0.05, 0.90, 0.0547, 0.930), "top-1 more than 2 points down");
+        assert!(gate::greedy_passes(64, 9.0) && gate::greedy_passes(2, 0.2) && !gate::greedy_passes(12, 2.38));
     }
 }
