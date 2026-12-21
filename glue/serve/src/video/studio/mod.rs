@@ -846,6 +846,13 @@ impl Studio {
                 let css = crate::wfe::text(&self.ui, "roll/style.css").unwrap_or_default();
                 http::respond_bytes(stream, 200, "text/html; charset=utf-8", html.replace("__CSS__", &css).as_bytes())
             }
+            // Cosmos3's page (wfe/cosmos3): a clip with its sound, this model's clips (one page a model; the front door's
+            // /open/<cosmos3 model>/ lands here)
+            "/cosmos3" => {
+                let html = crate::wfe::text(&self.ui, "cosmos3/index.html").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "the cosmos3 page is not built (./build.sh wfe)"))?;
+                let css = crate::wfe::text(&self.ui, "cosmos3/style.css").unwrap_or_default();
+                http::respond_bytes(stream, 200, "text/html; charset=utf-8", html.replace("__CSS__", &css).as_bytes())
+            }
             "/" | "/index.html" => {
                 // nextsycl: the built front ends' root (dist/wfe), this one's page in video/
                 let html = crate::wfe::text(&self.ui, "video/index.html").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "the video page is not built (./build.sh wfe)"))?;

@@ -790,6 +790,8 @@ impl Home {
                     return http::respond(s, c, &err(e));
                 }
                 let studio = http::Target::Tcp(format!("127.0.0.1:{}", self.o.ports.video));
+                // a model with a page of its own in the studio (one page a model): Cosmos3's /cosmos3
+                let sub = if (sub.is_empty() || sub == "index.html") && crate::video::studio::queue::quant_of(id) == "C3" { "cosmos3" } else { sub };
                 if let Err(e) = http::forward_to(&mut *s, &studio, req, &format!("/{sub}{query}")) {
                     http::respond(s, 502, &err(format!("the video studio does not answer: {e}")));
                 }

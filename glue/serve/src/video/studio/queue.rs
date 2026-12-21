@@ -210,6 +210,11 @@ pub fn engine_rules(engine: &str) -> Option<Rules> {
     if let Some(steps) = hv15_rules(engine) {
         return Some(Rules { steps, frames: HV15_FRAMES, grid: 4, canvas: (848.0, 480.0) });
     }
+    // Cosmos3-Nano (video/cosmos3, engine C3): text to video with sound, 4k + 1 frames up to 10 s, the model card's 35
+    // steps, 832 x 480 (sides multiples of 32: build_item checks)
+    if engine == "C3" {
+        return Some(Rules { steps: (35.0, 100.0), frames: HV15_FRAMES, grid: 4, canvas: (832.0, 480.0) });
+    }
     // MovieRoll (video/hunyuanvideo15 movieroll.rs): chunks of 16 frames, 1 s to 60 s, 864 x 480 or 480 x 864; the
     // distilled cards' fixed 5-step ladder, the base card's 50 (a multiple of the window's 5)
     let mr = |steps| Some(Rules { steps, frames: (17, 1441), grid: 16, canvas: (864.0, 480.0) });
@@ -558,6 +563,10 @@ pub fn quant_of(id: &str) -> &'static str {
             _ => "HV15",
         };
     }
+    // Cosmos3's (video/cosmos3: cosmos3-nano...)
+    if id.starts_with("cosmos3-") {
+        return "C3";
+    }
     // pi-H3's (H3 in 2 or 4 steps: minimax-h3-pi-2step, -pi-4step, and the -vae ones decoded by H3's VAE)
     if let Some(rest) = id.strip_prefix("minimax-h3-pi-") {
         return match rest {
@@ -652,6 +661,9 @@ impl Studio {
         let (dw, dh) = hv.map_or((768.0, 576.0), |r| r.canvas);
         let width = num(p, "width", dw, 256.0, 1344.0, true)?;
         let height = num(p, "height", dh, 256.0, 1344.0, true)?;
+        if requested == "C3" && (width.as_i64().unwrap_or(0) % 32 != 0 || height.as_i64().unwrap_or(0) % 32 != 0) {
+            return Err(RpcError::param("engine C3 (Cosmos3): width and height multiples of 32"));
+        }
         match hv {
             Some(_) => check_canvas_16(width.as_i64().unwrap_or(0), height.as_i64().unwrap_or(0))?,
             None => check_canvas(width.as_i64().unwrap_or(0), height.as_i64().unwrap_or(0))?,
@@ -673,6 +685,11 @@ impl Studio {
                              &nextsycl_diffusion::Schedule::ALL.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "))?;
         let mut it = Map::new();
         it.insert("prompt".into(), json!(prompt));
+        // Cosmos3 runs guidance (two passes a step): its negative prompt goes to the engine (H3 ignores one: IGNORED)
+        if requested == "C3" {
+            let neg = p.get("negative_prompt").and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(20_000).collect::<String>();
+            it.insert("negative_prompt".into(), json!(neg));
+        }
         it.insert("sampler".into(), sampler);
         it.insert("schedule".into(), schedule);
         // a distilled model's own noise levels: timesteps of 1000, falling, from at most 1000 to 0 (Pika H3 Flex: 1000,750,500,250,100,40,0)
@@ -1213,6 +1230,8 @@ mod tests {
     fn hunyuanvideo_engines_have_their_own_rules() {
         use super::*;
         assert_eq!(quant_of("hunyuanvideo-1.5-480p-t2v-distilled-q8"), "HV15");
+        assert_eq!(quant_of("cosmos3-nano-int8"), "C3");
+        assert_eq!(engine_rules("C3").map(|r| r.canvas), Some((832.0, 480.0)));
         assert_eq!(quant_of("hunyuanvideo-1.5-480p-t2v-q8"), "HV15-CFG");
         assert_eq!(quant_of("hunyuanvideo-1.5-480p-i2v-step-distilled-q8"), "HV15-I2V");
         assert_eq!(quant_of("minimax-h3-q6k"), "Q6_K");

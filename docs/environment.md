@@ -421,6 +421,13 @@ The video daemon and the studio (`nextsycl video`) and the H3 engine (`video/h3`
 | `NS_HV15_ATTN` | half | HunyuanVideo-1.5's attention: `half` (the silo's, ARK's half flash: the same bits as the shared kernel), `half:N` (its tile N, 0 - 4: debugging), `shared` (the shared kernels' call), `sage` (SageAttention v1, int8 q and k: 1.5x the attention, 1.3x the clip; approximate - docs/ports/hunyuanvideo15.md); a request's `attention` first (--opt-attention) | video hunyuanvideo15 |
 | `NS_HV15_CACHE` | off | HunyuanVideo-1.5's step caching: `deepcache` (upstream's: steps 11 - 44 of 50 reuse block 53's input but every 4th - 25 of 50 cached, 1.9x the steps; scaled to other step counts), `deepcache:START,END,INTERVAL[,BLOCKS]`; approximate; a request's `cache` first (--opt-cache) | video hunyuanvideo15 |
 | `NS_HV15_PROFILE` | unset | Debug: 1 = HunyuanVideo-1.5 drains the queue between the parts of a DiT pass and logs each part's device time a step after the steps (slower) | video hunyuanvideo15 |
+| `NS_C3_CFG` | 6 | Cosmos3-Nano's guidance scale (the model card's 6: a second pass over the negative prompt, on the second card when there is one; 1: one pass a step); a request's `cfg` first (--opt-cfg) | video cosmos3 |
+| `NS_C3_STEPS` | 35 | Cosmos3-Nano's steps when a request does not say (the model card's 35) (--opt-steps) | video cosmos3 |
+| `NS_C3_SCHEDULE` | karras | Cosmos3-Nano's sigmas: `karras` (the shipped scheduler config: karras 200 -> 0.147 as flow sigmas, what the diffusers example runs) or `flow` (linspace shifted by NS_C3_SHIFT: the served defaults'); a request's `schedule` first (--opt-schedule) | video cosmos3 |
+| `NS_C3_SHIFT` | 10 | Cosmos3-Nano's flow-schedule shift (karras ignores it, as diffusers does) (--opt-shift) | video cosmos3 |
+| `NS_C3_SOUND` | on | Cosmos3-Nano makes the clip's sound with the video (`off`: video alone, no sound tokens) (--opt-sound) | video cosmos3 |
+| `NS_C3_FPS` | 24 | Cosmos3-Nano's frame rate (it sets the vision tokens' time positions and the duration sentence) (--opt-fps) | video cosmos3 |
+| `NS_C3_TEMPLATES` | on | Cosmos3-Nano appends the pipeline's duration and resolution sentences to both prompts (`off` for NVIDIA's JSON prompts) (--opt-templates) | video cosmos3 |
 | `NS_MR_MODE` | distilled | MovieRoll's sampling chain, the card's file's: `distilled` (the 5-step ladder, no guidance) or `base` (50 steps, 10 a round, AnnealCFG 4 -> 1 over an empty negative prompt) (--opt-mode) | video movieroll |
 | `NS_MR_CONTEXT_NOISE` | 0.15 (base 0.05) | MovieRoll's context noise: the clean history re-noised by this sigma before it enters the KV cache (distilled t2v 0.15, i2v 0, base 0.05: upstream's released values); a job's `context_noise` first (--opt-context-noise) | video movieroll |
 | `NS_MR_THRESHOLD` | 18 | MovieRoll: cached chunks that trigger a KV recompute (the first chunk, every event's middle and the 3 newest re-encoded; 2 to 40); a job's `threshold` first (--opt-threshold) | video movieroll |
@@ -1323,6 +1330,8 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `QIL_NAN` | off | 1: after every block, report a non-finite value in a stream (blocks 0, 10, 20 .. always) | image qwen-image-layered |
 | `QIL_NAN_FROM` | off | N: from block N on, report each op's non-finite count and largest value (the first op that overflows) | image qwen-image-layered |
 | `QIL_GGUF` | the Q8_0 file under MODEL_DIR | qilcheck: another transformer GGUF (the Q4_K_M card's) | image qwen-image-layered (qilcheck) |
+| `C3_REF` | unset | the cosmos3 engine's ignored host-side test (`cargo test -p nextsycl-video-cosmos3 -- --ignored`): a reference/cosmos3/ref.py run's dump folder (ids, positions, noise compared) | video cosmos3 (test) |
+| `C3_TOK` | unset | the same test: Cosmos3-Nano's text_tokenizer/tokenizer.json | video cosmos3 (test) |
 | `QIL_BENCH` | 640:4:2 | qilcheck bench: SIZE:LAYERS:STEPS of random tokens through the denoiser (s/step); qilcheck gemm: SIZE:LAYERS, block 0's image products at one pass's rows and at both passes' (batched guidance) | image qwen-image-layered (qilcheck) |
 | `QIL_DUMP_BLOCK` | off | qilcheck dit: keep block N's streams of the first pass for the block-0 comparison | image qwen-image-layered (qilcheck) |
 | `QIL_DUMP_DIR` | none | qilcheck dit: also write the kept block's streams there as raw float32 | image qwen-image-layered (qilcheck) |

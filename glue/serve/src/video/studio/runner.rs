@@ -93,6 +93,10 @@ impl Studio {
             "steps": item["steps"], "seed": item["seed"], "out": format!("{}/{name}.mp4", self.out_in),
             "engine": super::queue::engine_id(&super::queue::engine_name(item["engine"].as_str())),
         });
+        // Cosmos3's negative prompt (build_item keeps it for engine C3 only)
+        if let Some(n) = item["negative_prompt"].as_str().filter(|n| !n.is_empty()) {
+            spec["negative"] = json!(n);
+        }
         let mut resolved = json!({});
         // Open-H3-Regenerate-2K-IC: the draft (an anchor or a clip in out/) made again at 2K - the regen2k job, the prompt
         // as its caption

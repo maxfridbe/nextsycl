@@ -943,7 +943,7 @@ const PUBLIC_ROUTES: &[&str] = &[
     "/openapi.yml",
     "/health", "/cert.pem",
     // pages and their static files; /open/<id>/ is a model's page through the front door
-    "/", "/index.html", "/ui/", "/static/", "/roll", "/open/",
+    "/", "/index.html", "/ui/", "/static/", "/roll", "/cosmos3", "/open/",
 ];
 
 /// Deprecated aliases, kept only until the brainiac-nvidia platform reads files through system.files.get: removal

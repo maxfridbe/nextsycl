@@ -8,7 +8,7 @@ pub mod service;
 pub mod standin;
 pub mod tools;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use nextsycl_models::{config::Config, registry as models};
@@ -28,13 +28,14 @@ nextsycl video ps [-a] | inspect <id> | cancel <id>... | rm <id>...
 the studio's tools (they talk to it as the front end does):
 nextsycl video speech <text file> [options] | scene <scene.json> [options] | join <prefix> [options] | speechpct <clip>...
 nextsycl video plan measure [--gpu N ...] [--engine NAME ...] [--tokens 2048,...] [--no-clip] | plan show
-nextsycl video engines | selftest [--gpu N]
+nextsycl video engines | selftest [--gpu N] | cosmos3-pack INDEX.json OUT (Cosmos3's transformer packed: a card's make)
 in the service's container: nextsycl video daemon --socket PATH --model ID [--engine ID]... [--gpu N]... [--shared-gpu N]...
                     [--idle S] [--gpu-lock FILE] [--llm-switcher URL] [--threads N];  nextsycl video worker --gpu N --model ID";
 
 /// The video engines this program has (video/<arch>)
 pub fn engines() -> Vec<VideoKind> {
-    vec![nextsycl_video_h3::kind(), nextsycl_video_hunyuanvideo15::kind(), nextsycl_video_hunyuanvideo15::movieroll::kind(), nextsycl_video_example::kind()]
+    vec![nextsycl_video_h3::kind(), nextsycl_video_hunyuanvideo15::kind(), nextsycl_video_hunyuanvideo15::movieroll::kind(), nextsycl_video_cosmos3::kind(),
+         nextsycl_video_example::kind()]
 }
 
 pub(crate) fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
@@ -410,6 +411,8 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
             Ok(())
         }
         Some("selftest") => selftest(rest),
+        // a model card's make (model-cards/video/cosmos3-nano-int8.yml): the transformer's shards packed
+        Some("cosmos3-pack") if rest.len() == 2 => nextsycl_video_cosmos3::pack::pack(Path::new(&rest[0]), Path::new(&rest[1]), &mut |l| eprintln!("{l}")),
         Some("gpus") => service::gpus(cfg, rest),
         Some("start") => service::start(cfg, rest),
         Some("mounts") => service::mounts(cfg),

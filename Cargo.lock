@@ -943,6 +943,7 @@ dependencies = [
  "nextsycl-sys",
  "nextsycl-tok",
  "nextsycl-video",
+ "nextsycl-video-cosmos3",
  "nextsycl-video-example",
  "nextsycl-video-h3",
  "nextsycl-video-hunyuanvideo15",
@@ -1959,6 +1960,19 @@ version = "0.0.0"
 dependencies = [
  "nextsycl-core",
  "nextsycl-diffusion",
+ "serde_json",
+]
+
+[[package]]
+name = "nextsycl-video-cosmos3"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
+ "nextsycl-h3",
+ "nextsycl-tok",
+ "nextsycl-video",
  "serde_json",
 ]
 
