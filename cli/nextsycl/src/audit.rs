@@ -121,7 +121,8 @@ impl Record {
     }
 }
 
-/// `nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp]`
+/// `nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp]
+/// [--mirror-gib G]` (G: the pinned host mirror of an engine that keeps one, as `generate` takes it)
 pub fn run(args: &[String]) -> Result<(), String> {
     let e = |x: nextsycl_core::Error| x.0;
     let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
@@ -146,7 +147,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let gs: Vec<std::sync::Arc<nextsycl_core::Gpu>> = gpus.iter().map(|i| nextsycl_core::Gpu::open(*i)).collect::<Result<_, _>>().map_err(e)?;
     let mut log = |l: String| eprintln!("[{l}]");
     let mtp = !args.iter().any(|a| a == "--no-mtp");
-    let eng = crate::load_engine(&f, &gs, LoadOptions { draft: mtp, kv: (ctx, 1), ..Default::default() }, &mut log)?;
+    let mirror_bytes = opt("--mirror-gib").and_then(|v| v.parse::<f64>().ok()).map(|x| (x * (1u64 << 30) as f64) as usize);
+    let eng = crate::load_engine(&f, &gs, LoadOptions { draft: mtp, kv: (ctx, 1), mirror_bytes, ..Default::default() }, &mut log)?;
     let mut none = |_: &str, _: &nextsycl_core::DevBuf| -> nextsycl_core::Result<()> { Ok(()) };
     let mut sess = eng.session(ctx).map_err(e)?;
     let mut rec = Record { model: model.clone(), note: opt("--note").unwrap_or_default(), runs: Vec::new() };

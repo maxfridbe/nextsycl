@@ -676,6 +676,87 @@ impl Ops {
         let rc = unsafe { (self.k.mla_attend_sel_q8)(self.raw(), qa.fp(), c.ptr().cast(), u.fp(), t as i64, h as i64, l as i64, pos0 as i64, scale, sp, cp, k as i64) };
         self.ok(rc, "mla_attend_sel_q8")
     }
+    /// the silo's TurboQuant kernels (tq.cpp), or why there are none
+    pub fn tq(&self) -> Result<&'static ffi::SiloTq> {
+        match self.s {
+            None => Err(Error("NS_KV_QUANT: TurboQuant caches need the glm5next silo (dist/silo/libnextsycl-glm5next.so; NS_SILO=0 closes it)".into())),
+            Some(s) => s.tq.as_ref().ok_or_else(|| Error(format!("NS_KV_QUANT: the silo {} has no TurboQuant kernels (rebuild it)", s.path.display()))),
+        }
+    }
+    /// whether the silo's kernels take rows of `d` at `bits`, and its rows are the crate's
+    pub fn tq_check(&self, d: usize, bits: u8) -> Result<()> {
+        let t = self.tq()?;
+        // SAFETY: capability queries, arithmetic only.
+        let (ok, rb) = unsafe { ((t.supported)(d as i64, bits as i32), (t.row_bytes)(d as i64, bits as i32)) };
+        if ok == 0 {
+            return Err(Error(format!("NS_KV_QUANT: the silo takes no rows of {d} at {bits} bits")));
+        }
+        if rb as usize != nextsycl_kvquant::row_bytes(d, bits) {
+            return Err(Error(format!("NS_KV_QUANT: the silo's rows of {d} at {bits} bits ({rb} bytes) are not nextsycl-kvquant's: rebuild the silo")));
+        }
+        Ok(())
+    }
+    /// x [n, d] float32 -> n TurboQuant rows of `bits` at the front of y
+    pub fn tq_store(&self, bits: u8, x: &DevBuf, y: &DevBuf, n: usize, d: usize, tab: &DevBuf) -> Result<()> {
+        need!(x, n * d, "tq_store x");
+        y.bounds(0, n * nextsycl_kvquant::row_bytes(d, bits))?;
+        need!(tab, nextsycl_kvquant::table_len(d, bits), "tq_store table");
+        let t = self.tq()?;
+        // SAFETY: sizes checked.
+        let rc = unsafe { (t.store)(self.raw(), bits as i32, x.fp(), y.ptr(), n as i64, d as i64, tab.fp()) };
+        self.ok(rc, "tq_store (silo)")
+    }
+    /// x [n, d] in place: each row as its TurboQuant row of `bits` reads back
+    pub fn tq_roundtrip(&self, bits: u8, x: &DevBuf, n: usize, d: usize, tab: &DevBuf) -> Result<()> {
+        need!(x, n * d, "tq_roundtrip x");
+        need!(tab, nextsycl_kvquant::table_len(d, bits), "tq_roundtrip table");
+        let t = self.tq()?;
+        // SAFETY: sizes checked.
+        let rc = unsafe { (t.roundtrip)(self.raw(), bits as i32, x.fp(), n as i64, d as i64, tab.fp()) };
+        self.ok(rc, "tq_roundtrip (silo)")
+    }
+    /// x [n, d] in place: rotated by the table's signs (inverse: back)
+    pub fn tq_rotate(&self, x: &DevBuf, n: usize, d: usize, tab: &DevBuf, inverse: bool) -> Result<()> {
+        need!(x, n * d, "tq_rotate x");
+        need!(tab, d, "tq_rotate table");
+        let t = self.tq()?;
+        // SAFETY: sizes checked.
+        let rc = unsafe { (t.rotate)(self.raw(), x.fp(), n as i64, d as i64, tab.fp(), inverse as i32) };
+        self.ok(rc, "tq_rotate (silo)")
+    }
+    /// out [n, d] fp16 (rotated) = the TurboQuant rows idx of src, decoded
+    pub fn tq_gather_h(&self, bits: u8, src: &DevBuf, idx: &DevBuf, out: &DevBuf, n: usize, d: usize, tab: &DevBuf) -> Result<()> {
+        idx.bounds(0, n * 4)?;
+        out.bounds(0, n * d * 2)?;
+        need!(tab, nextsycl_kvquant::table_len(d, bits), "tq_gather_h table");
+        let t = self.tq()?;
+        // SAFETY: idx and out sized (checked); the indices are cells below the position, inside src (mla_cells).
+        let rc = unsafe { (t.gather_h)(self.raw(), bits as i32, src.ptr(), idx.ptr().cast(), out.ptr().cast(), n as i64, d as i64, tab.fp()) };
+        self.ok(rc, "tq_gather_h (silo)")
+    }
+    /// `mla_attend_sel_q8` over TurboQuant latent rows: qa rotated already, u left rotated (decode widths)
+    #[allow(clippy::too_many_arguments)]
+    pub fn tq_attend(&self, bits: u8, qa: &DevBuf, c: &DevBuf, u: &DevBuf, t: usize, h: usize, l: usize, pos0: usize, scale: f32,
+                     sel: Option<(&DevBuf, &DevBuf)>, k: usize, tab: &DevBuf) -> Result<()> {
+        need!(qa, t * h * l, "mla qa");
+        c.bounds(0, (pos0 + t) * nextsycl_kvquant::row_bytes(l, bits))?;
+        need!(u, t * h * l, "mla u");
+        need!(tab, nextsycl_kvquant::table_len(l, bits), "tq_attend table");
+        let (sp, cp) = match sel {
+            Some((s, n)) => {
+                need!(s, t * k, "mla sel");
+                need!(n, t, "mla sel count");
+                (s.ptr() as *const i32, n.ptr() as *const i32)
+            }
+            None => (std::ptr::null(), std::ptr::null()),
+        };
+        let tq = self.tq()?;
+        // SAFETY: sizes checked.
+        let rc = unsafe {
+            (tq.attend)(self.raw(), bits as i32, qa.fp(), c.ptr(), u.fp(), t as i64, h as i64, l as i64, pos0 as i64, scale, sp, cp, k as i64, tab.fp())
+        };
+        self.ok(rc, "tq_attend (silo)")
+    }
     pub fn gather_f16(&self, src: &DevBuf, idx: &DevBuf, out: &DevBuf, n: usize, c: usize) -> Result<()> {
         idx.bounds(0, n * 4)?;
         out.bounds(0, n * c * 2)?;

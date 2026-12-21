@@ -109,8 +109,8 @@ language models (nextsycl llm ...; the names without `llm` still work):
                  [--effort low|medium|high|max] [--max N] [--temp T] [--top-p P] [--top-k K] [--seed S] [--gpu N[,M]] [--no-mtp]
                  [--image PATH ...]  pictures before the prompt (a vision model's)
                  [--logits-out PATH]  the prompt's last logits as float32 (a check against a reference)
-                 [--score FILE [--score-max N (256)] [--dump OUT | --ref OUT]]  FILE's tokens teacher-forced after the
-                                prompt: their perplexity; --dump writes the logits, --ref compares with a dump (KL, top-1)
+                 [--score FILE [--score-max N (256)] [--dump OUT] [--ref OUT]..]  FILE's tokens teacher-forced after the
+                                prompt: their perplexity; --dump writes the logits, --ref compares with a dump (KL, top-1; repeatable)
                  [--score-ids FILE]  the same with the text as token ids (comma-separated; another tool's tokens)
   nextsycl llm info <model.gguf>      the architecture and geometry, every tensor checked by role, bytes by group
   nextsycl llm tokenize <model.gguf> <text>
@@ -120,7 +120,7 @@ language models (nextsycl llm ...; the names without `llm` still work):
   nextsycl llm requant-draft <dspark.gguf> <out.gguf>   a DSpark drafter's MXFP4 experts as Q2_K (read with NS_DS41_DRAFTER)
   nextsycl llm requant-draft <dspark.gguf> <out.gguf> --type q4_k|q5_k   MiniMax-M3.1's Q8_0 DSpark drafter smaller (NS_MM31_DRAFT)
   nextsycl llm requant-draft <dflash.gguf> <out.gguf> --type q4_k|q3_k|q2_k   Muse Glimmer's DFlash drafter smaller (NS_MG_DRAFT)
-  nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp]
+  nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp] [--mirror-gib G]
                                 a reference's greedy run recorded, or a quant's teacher-forced on such a record
   nextsycl llm audit-report --ref RECORD --run RECORD [--gates 0.1,0.45,0.9,inf] [--exact]
                                 agreement token by token, at each gate, the differences by margin band
@@ -819,7 +819,8 @@ fn generate(args: &[String]) -> Result<(), String> {
             let b: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
             std::fs::write(&out, b).map_err(|x| format!("{out}: {x}"))?;
         }
-        if let Some(rf) = opt("--ref") {
+        // --ref may be given more than once: each reference compared in turn
+        for rf in args.windows(2).filter(|w| w[0] == "--ref").map(|w| w[1].clone()) {
             let raw = std::fs::read(&rf).map_err(|x| format!("{rf}: {x}"))?;
             let nv = rows[0].len();
             // --ref-from N: the reference holds rows N.. only (as many as its size says)

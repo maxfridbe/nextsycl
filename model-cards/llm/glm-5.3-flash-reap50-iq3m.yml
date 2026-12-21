@@ -17,7 +17,7 @@ tools: true                     # GLM's <tool_call> form: nextsycl_tok::glm_chat
 tasks: false
 streams: true                   # experts that fit neither card nor the pinned host tier are read from the file
 env: {}
-silo:                           # kernels/llm/glm5next/silo: IQ3_S / IQ4_NL expansion and the IQ3_S-down grouped experts
+silo:                           # kernels/llm/glm5next/silo: IQ3_S / IQ4_NL expansion and the IQ3_S-down grouped experts; the TurboQuant latent caches (default tq8)
   name: glm5next
   required: true
 files:

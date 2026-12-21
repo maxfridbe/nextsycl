@@ -173,6 +173,20 @@ pub struct Silo {
     pub moe_guq_supported: unsafe extern "C" fn(c_int, i64, i64) -> c_int,
     #[allow(clippy::type_complexity)]
     pub moe_guq: unsafe extern "C" fn(Gpu, c_int, i64, i64, *const u64, *const i32, *const i32, *const i32, i64, i64, *const c_void, *mut c_void, f32) -> c_int,
+    /// the TurboQuant caches (tq.cpp), when this silo has them (one built before them still loads: NS_KV_QUANT=off)
+    pub tq: Option<SiloTq>,
+}
+
+/// silo.h's TurboQuant kernels (tq.cpp)
+pub struct SiloTq {
+    pub row_bytes: unsafe extern "C" fn(i64, c_int) -> i64,
+    pub supported: unsafe extern "C" fn(i64, c_int) -> c_int,
+    pub store: unsafe extern "C" fn(Gpu, c_int, *const f32, *mut c_void, i64, i64, *const f32) -> c_int,
+    pub roundtrip: unsafe extern "C" fn(Gpu, c_int, *mut f32, i64, i64, *const f32) -> c_int,
+    pub rotate: unsafe extern "C" fn(Gpu, *mut f32, i64, i64, *const f32, c_int) -> c_int,
+    pub gather_h: unsafe extern "C" fn(Gpu, c_int, *const c_void, *const i32, *mut u16, i64, i64, *const f32) -> c_int,
+    #[allow(clippy::type_complexity)]
+    pub attend: unsafe extern "C" fn(Gpu, c_int, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, f32, *const i32, *const i32, i64, *const f32) -> c_int,
 }
 
 /// silo.h's ns_llm_glm5next_mat: a matrix of `kda_inproj`'s table
@@ -206,8 +220,27 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
                 }
             }};
         }
+        // the TurboQuant kernels: all of them, or none (a silo built before them)
+        let tq = {
+            let names = ["ns_llm_glm5next_tq_row_bytes", "ns_llm_glm5next_tq_supported", "ns_llm_glm5next_tq_store", "ns_llm_glm5next_tq_roundtrip",
+                         "ns_llm_glm5next_tq_rotate", "ns_llm_glm5next_tq_gather_h", "ns_llm_glm5next_tq_attend"];
+            if names.iter().all(|n| !lib.symbol(n).is_null()) {
+                Some(SiloTq {
+                    row_bytes: sym!("ns_llm_glm5next_tq_row_bytes"),
+                    supported: sym!("ns_llm_glm5next_tq_supported"),
+                    store: sym!("ns_llm_glm5next_tq_store"),
+                    roundtrip: sym!("ns_llm_glm5next_tq_roundtrip"),
+                    rotate: sym!("ns_llm_glm5next_tq_rotate"),
+                    gather_h: sym!("ns_llm_glm5next_tq_gather_h"),
+                    attend: sym!("ns_llm_glm5next_tq_attend"),
+                })
+            } else {
+                None
+            }
+        };
         Ok(Some(Silo {
             path: lib.path.clone(),
+            tq,
             dequant_supported: sym!("ns_llm_glm5next_dequant_supported"),
             dequant: sym!("ns_llm_glm5next_dequant"),
             dequant_f16_supported: sym!("ns_llm_glm5next_dequant_f16_supported"),

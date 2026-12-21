@@ -79,6 +79,28 @@ int ns_llm_glm5next_moe_guq_supported(int gu_type, int64_t n_embd, int64_t n_ff)
 int ns_llm_glm5next_moe_guq(ns_gpu* g, int gu_type, int64_t n_embd, int64_t n_ff, const uint64_t* grp_ptr, const int32_t* grp_start,
                             const int32_t* n_groups, const int32_t* ent_tok, int64_t groups, int64_t entries, const void* x_q8_1, void* scratch, float limit);
 
+/* ---- TurboQuant caches (tq.cpp; crates/kvquant, docs/kv-quant.md) for the MLA latent (512: key and value at once, one
+ * rotation - the keys' role) and, as a round trip, the indexer's pooled keys (128). The engine opens these only when
+ * NS_KV_QUANT asks for them: a silo built before them still loads ---- */
+/* a row of d values at `bits`: d bits / 8 bytes of codes, then the float32 scale (the crate's row_bytes) */
+int64_t ns_llm_glm5next_tq_row_bytes(int64_t d, int bits);
+/* whether the kernels below take rows of d (512 or 128) at `bits` (2-6 or 8) */
+int ns_llm_glm5next_tq_supported(int64_t d, int bits);
+/* x [n, d] float32 rotated, coded and scaled into the n rows at y (contiguous); tab the crate's table (signs,
+ * centroids, bounds) */
+int ns_llm_glm5next_tq_store(ns_gpu* g, int bits, const float* x, void* y, int64_t n, int64_t d, const float* tab);
+/* x [n, d] in place: each row coded and read back (the scale times its centroids, rotated back) - a quantized row's
+ * value kept as float32 */
+int ns_llm_glm5next_tq_roundtrip(ns_gpu* g, int bits, float* x, int64_t n, int64_t d, const float* tab);
+/* n rows of d in place: rotated (y = H D x / sqrt(d)) or back (inverse) by a table's signs */
+int ns_llm_glm5next_tq_rotate(ns_gpu* g, float* x, int64_t n, int64_t d, const float* tab, int inverse);
+/* out [n, d] half (the rotated space) = the rows idx[i] of src decoded (the prompt path's gathered cells; d 512) */
+int ns_llm_glm5next_tq_gather_h(ns_gpu* g, int bits, const void* src, const int32_t* idx, uint16_t* out, int64_t n, int64_t d, const float* tab);
+/* glm.h's ns_mla_attend_sel_q8 over TurboQuant latent rows (decode widths, 1..8 rows, d 512): qa [T, H, 512] the
+ * absorbed queries rotated already (ns_llm_glm5next_tq_rotate), u [T, H, 512] in the rotated space (rotate it back) */
+int ns_llm_glm5next_tq_attend(ns_gpu* g, int bits, const float* qa, const void* c, float* u, int64_t T, int64_t H, int64_t d, int64_t pos0, float scale,
+                              const int32_t* sel, const int32_t* sel_cnt, int64_t K, const float* tab);
+
 #ifdef __cplusplus
 }
 #endif

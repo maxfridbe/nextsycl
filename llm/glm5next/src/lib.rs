@@ -47,7 +47,9 @@ pub type ModelResult<T> = std::result::Result<T, Error>;
 
 /// The options it takes (`--opt-NAME`; each sets the variable named, which the engine reads at load)
 pub const OPTIONS: &[EngineOption] = &[
-    EngineOption { name: "kv", env: "NS_KV", value: "q8|f16", help: "the latent cache's type (default q8)", at: At::Load },
+    EngineOption { name: "kv", env: "NS_KV", value: "q8|f16", help: "the latent cache's exact type with kv-quant off (default q8)", at: At::Load },
+    EngineOption { name: "kv-quant", env: "NS_KV_QUANT", value: "off|tq8|tq6|tq4|tqNiL", help: "the MLA latent caches as TurboQuant rows of N bits (default tq8) (the silo's kernels; crates/kvquant, docs/kv-quant.md) or NS_KV's exact rows (off); iL: the indexer's pooled keys through an L-bit row's round trip", at: At::Load },
+    EngineOption { name: "kv-layers", env: "NS_GLM_KV_LAYERS", value: "L=off|tqN,..", help: "per-layer latent widths over kv-quant (MLA layer numbers, 45 the MTP block's; off: that layer's exact rows)", at: At::Load },
     EngineOption { name: "prefill-chunk", env: "NS_PREFILL_CHUNK", value: "TOKENS", help: "a prompt chunk's tokens", at: At::Load },
     EngineOption { name: "pipeline", env: "NS_PIPELINE", value: "0|1", help: "a long prompt's chunks pipelined over two GPUs (default 1)", at: At::Load },
     EngineOption { name: "drafts", env: "NS_DRAFTS", value: "1|2|3", help: "drafts a verify pass checks at most", at: At::Load },
@@ -156,7 +158,9 @@ impl Engine for engine::Glm<'_> {
     }
     fn cache_fingerprint(&self) -> String {
         // nsck2: the indexer ring of 8 slots (nsck1's 4 restore wrong)
-        format!("glm5-next kv={} mtp={} nsck2", if engine::kv_q8() { "q8" } else { "f16" }, self.mtp.is_some())
+        // kv: `q8` / `f16` alone with exact caches (as before NS_KV_QUANT: those checkpoints stay readable), else with
+        // the TurboQuant setting and any per-layer widths
+        format!("glm5-next kv={} mtp={} nsck2", engine::kv_tag(), self.mtp.is_some())
     }
 
     fn session(&self, max_ctx: usize) -> Result<Session> {

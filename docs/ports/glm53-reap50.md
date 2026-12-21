@@ -273,3 +273,115 @@ main against 58/69); its tg with the stop is the same either way (19.01 / 18.85 
 card). The B70's copies overlap the B65's next layers; the B65's ~0.3 ms runs per rejection, ~0.05 ms a token at the
 measured rates. **Expert down tiling:** the earlier KU / RPG sweeps were noise and the down kernel is decode-work-bound
 like the dense ones; not pursued.
+
+## KV quantization (TurboQuant, phase 2b, 2026-12-21)
+
+The user's directive (docs/kv-quant.md): TurboQuant KV caches, the default where they pass the noise-relative gate;
+of phase 2's remaining engines the user wanted this one (2026-12-21: "only one i care about from next phase is glm"),
+pushed toward the smallest width that holds. Every GLM-5.3 file the box serves runs on this engine (`llm/glm5next`):
+the REAP-50 IQ3_M cards and the uncensored IQ2 cards.
+
+**What GLM caches.** Per MLA layer (3, 7, ..., 43, and the MTP block's, 45) one latent `c` of 512 a token - no rotary
+part (`rope_dimension_count` 0, docs/glm5next.md) - which is the key (scored against the absorbed query
+`q~ = k_b . q`) and the value (`u = sum p c`, then `v_b`) at once. Production keeps it as q8 rows (an fp16 scale a 32,
+int8 values: 544 bytes; `NS_KV=f16`: 1,024). Beside it the DSA indexer's pooled keys, float32 [128] a pool of 4 tokens
+(128 bytes a token), and the 34 KDA layers' recurrent states (fixed size: not a cache). 12 latent caches: 8,064 bytes a
+token of context with q8 latents (6,528 latent + 1,536 pooled keys).
+
+**What was built** (`llm/glm5next/src/engine.rs` `Lat` / `KvPlan` / `lat_row` / `put_latents` / `attend` /
+`gather_lat` / `tq_rotate`; `kernels/llm/glm5next/silo/tq.cpp`; the host side `crates/kvquant`):
+- `NS_KV_QUANT=tq<N>` (N 2-6 or 8): every latent cache as TurboQuant rows of 512 (`d N / 8 + 4` bytes: 516 / 388 / 324
+  / 260 at 8 / 6 / 5 / 4 bits) with ONE rotation (the keys' role): the absorbed queries are rotated into it once a row
+  and head, attention scores and sums in the rotated space, and the weighted latents `u` are rotated back before `v_b`
+  (`q~ . c = (R q~) . (R c)`, `u = R^T sum p (R c)`). `k<N>v<M>` with N != M is refused: there is one vector.
+- decode rows (1-8: decode, verify passes, scoring): `tq_attend`, a copy of the shared `mla_dec` (glm.cpp, untouched)
+  whose only change is a cell's load - a lane's 32 coordinates are its N aligned 4-byte words of codes, the centroids
+  from local memory, the row's scale applied once a dot product and once a weighted sum; prompt chunks: `tq_gather_h`
+  decodes the selected cells to half for the existing GEMMs (as `gather_q8_h` does the q8 rows);
+- `NS_GLM_KV_LAYERS=L=off|tq<N>,...`: per-layer widths over it (the sensitivity runs; `off` keeps a layer's q8 rows);
+- `...i<L>`: the indexer's pooled keys passed through a 128-wide TurboQuant row's round trip as they are pooled (still
+  float32 - a quality probe; no memory is saved by it);
+- sessions, `copy_session`, checkpoints (`restore` checks each latent buffer against its rows), the batch decode
+  (`mla_batch`), attention capture, the MTP block's cache; the prompt cache's fingerprint names the form (`kv=q8+tq6`;
+  exact caches keep `kv=q8`, so production's checkpoints still mount);
+- `NS_KV_QUANT=off` (and unset: `DEFAULT_KV_QUANT = None`) is the old path: the same calls in the same order.
+
+### The gate (REAP-50 IQ3_M, `--gpu 0,1` as served: B70 layers 0-21, B65 22-44; no MTP)
+
+`tooling`-style runs in the work dir (`gate3.sh`, the gate of docs/kv-quant.md with two references): every width
+scored against **production's caches (q8 latents, `NS_KV_QUANT=off`)** and against **fp16 latents (`NS_KV=f16`)**, each
+reference with its own noise run (the exact caches with one layer moved across the split, `NS_SPLIT=21`: rounding
+alone). The exact runs are deterministic (the q8 run again: KL 0, top-1 100%). KL mean / top-1 the same (%), 256 scored
+tokens after 4K / 32K / 128K of the repository's docs and of its source code:
+
+| run | against | docs 4K | docs 32K | docs 128K | code 4K | code 32K | code 128K |
+|---|---|---|---|---|---|---|---|
+| noise (split 21) | q8 | 0.00201 / 98.4 | 0.00112 / 97.7 | 0.00100 / 100 | 0.00320 / 98.4 | 0.00075 / 98.8 | 0.00077 / 98.4 |
+| fp16 latents | q8 | 0.02319 / 90.6 | 0.01378 / 93.8 | 0.13363 / 96.1 | 0.02146 / 93.4 | 0.01243 / 96.1 | 0.01236 / 96.1 |
+| tq8 | q8 | 0.02037 / 95.7 | 0.01254 / 94.5 | 0.09146 / 95.3 | 0.01992 / 94.5 | 0.01616 / 95.3 | 0.01226 / 96.1 |
+| tq6 | q8 | 0.02563 / 94.1 | 0.01544 / 91.0 | 0.09623 / 96.1 | 0.01933 / 94.5 | 0.01686 / 94.1 | 0.01156 / 96.1 |
+| tq5 | q8 | 0.02988 / 89.8 | 0.01956 / 90.6 | 0.17340 / 95.7 | 0.03613 / 92.2 | 0.01973 / 94.9 | 0.01345 / 94.1 |
+| tq4 | q8 | 0.04168 / 88.7 | 0.02833 / 90.2 | 0.12565 / 94.5 | 0.05501 / 92.6 | 0.02522 / 92.2 | 0.02113 / 94.9 |
+| noise (fp16, split 21) | fp16 | 0.00143 / 98.0 | 0.00106 / 98.4 | 0.00222 / 99.2 | 0.00115 / 98.4 | 0.00069 / 99.2 | 0.00061 / 99.2 |
+| **q8 (production, off)** | fp16 | 0.02282 / 90.6 | 0.01383 / 93.8 | 0.11544 / 96.1 | 0.02150 / 93.4 | 0.01217 / 96.1 | 0.01152 / 96.1 |
+| tq8 | fp16 | 0.02041 / 92.2 | 0.01179 / 97.7 | 0.11631 / 94.1 | 0.02556 / 92.2 | 0.01273 / 95.7 | 0.01188 / 96.9 |
+| tq6 | fp16 | 0.02673 / 92.6 | 0.01460 / 93.0 | 0.11770 / 96.5 | 0.02574 / 94.5 | 0.01752 / 93.4 | 0.01168 / 95.3 |
+| tq5 | fp16 | 0.03350 / 88.3 | 0.01989 / 95.3 | 0.11380 / 94.5 | 0.04983 / 92.2 | 0.01876 / 93.8 | 0.01740 / 95.7 |
+| tq4 | fp16 | 0.04099 / 91.0 | 0.02644 / 93.0 | 0.16532 / 95.7 | 0.08059 / 89.5 | 0.02695 / 92.6 | 0.02616 / 92.6 |
+
+Greedy text (code prompt; story prompt) against the q8 record, 256 tokens: noise 165 (margin 0.090); 34 (0.053) - f16
+6 (0.113); 44 (0.752) - tq8 4 (0.067); 22 (0.109) - tq6 67; 34 (0.053) - tq5 6 (0.113); 0 (0.789) - tq4 4 (0.067); 0
+(0.789). (A part at a near tie - margin < 0.25 - passes; tq5 and tq4 lose the story at its first token, where the
+reference was sure.)
+
+**Verdict.** Against production's q8 latents nothing passes - not even fp16 latents: q8 itself is KL 0.012-0.12 from
+fp16, 10-100x the rounding noise. Read relative to production instead (against fp16, a width no further than 1.25x q8's
+own KL and 2 points of its top-1 - a reading proposed here, not the accepted gate): **tq8 passes every cell**, tq6 fails
+one (code 32K: 0.0175 against 0.0152), tq5 and tq4 most. **The user's decision (2026-12-21): "8 bit is fine" - tq8 is
+the default** (`DEFAULT_KV_QUANT = Some("tq8")`; `NS_KV_QUANT=off` = production's q8 latents exactly).
+
+**Each layer alone** (`sens.sh`: one MLA layer quantized, the other ten q8; 4K, KL / top-1 against q8): the sensitivity
+sits in the first MLA layers - layer 3 alone at tq8 moves the distributions as much as all eleven - and falls off along
+the stack; the last layers take even 4 bits almost for free.
+
+| layer | 3 | 7 | 11 | 15 | 19 | 23 | 27 | 31 | 35 | 39 | 43 | all |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| tq8 docs | 0.0201 | 0.0143 | 0.0126 | 0.0085 | 0.0048 | 0.0018 | 0.0008 | 0.0003 | 0.0003 | 0.0001 | 0.0001 | 0.0204 |
+| tq8 code | 0.0222 | 0.0171 | 0.0137 | 0.0082 | 0.0047 | 0.0015 | 0.0007 | 0.0003 | 0.0001 | 0.0001 | 0.0000 | 0.0199 |
+| tq4 docs | 0.0299 | 0.0273 | 0.0244 | 0.0193 | 0.0137 | 0.0063 | 0.0025 | 0.0014 | 0.0009 | 0.0010 | 0.0005 | 0.0417 |
+| tq4 code | 0.0252 | 0.0213 | 0.0264 | 0.0265 | 0.0112 | 0.0043 | 0.0021 | 0.0014 | 0.0007 | 0.0008 | 0.0005 | 0.0550 |
+
+So no small set of layers carries the error the way Inkling's slot 5 did: every early layer alone is already ~10x the
+noise (0.002), and keeping them exact while quantizing the late ones saves little (the latents are 5 of 11 layers'
+worth there). Mixed widths would buy memory, not quality: e.g. layers 27-43 and the MTP block at tq4 with the rest at
+tq8 averages 388 bytes (tq6's) at about tq8's KL plus ~0.006.
+
+**The indexer's pooled keys** (`NS_KV_QUANT=tq8i8` / `tq8i4` with every latent layer `off`: only the pooled keys through
+a TurboQuant row's round trip): KL 0.0188 / 0.0209 (8 bits, docs / code) and 0.0229 / 0.0213 (4 bits) - as much as
+quantizing the latents, since the top-512 pool picks change (NemoChonk's finding). They stay exact float32 (128 bytes a
+token); a compressed store would also need its own scoring kernel.
+
+### The gate (uncensored IQ2, `--gpu 0,1`; the same runs)
+
+After the user's decision the 128K docs row and the code rows were run for tq8 (and q8 against fp16) only.
+
+| run | against | docs 4K | docs 32K | docs 128K | code 4K | code 32K | code 128K |
+|---|---|---|---|---|---|---|---|
+| noise (split 21) | q8 | 0.00139 / 99.2 | 0.00096 / 97.7 | 0.01151 / 98.4 | 0.00078 / 98.8 | 0.00075 / 99.6 | 0.00067 / 98.8 |
+| fp16 latents | q8 | 0.01465 / 94.1 | 0.00660 / 95.3 | 0.11838 / 93.8 | 0.00980 / 94.9 | 0.00629 / 98.0 | 0.00469 / 98.4 |
+| tq8 | q8 | 0.01421 / 94.1 | 0.00663 / 97.3 | 0.19564 / 95.3 | 0.01204 / 94.1 | 0.00682 / 97.7 | 0.00398 / 97.7 |
+| tq6 | q8 | 0.01623 / 92.2 | 0.00877 / 93.8 | - | - | - | - |
+| tq5 | q8 | 0.01856 / 92.2 | 0.00916 / 94.9 | - | - | - | - |
+| tq4 | q8 | 0.02769 / 91.0 | 0.01461 / 93.4 | - | - | - | - |
+| noise (fp16, split 21) | fp16 | 0.00103 / 98.0 | 0.00093 / 98.8 | 0.00543 / 98.4 | 0.00080 / 98.4 | 0.00068 / 99.6 | 0.00054 / 99.2 |
+| **q8 (production, off)** | fp16 | 0.01476 / 94.1 | 0.00657 / 95.3 | 0.07064 / 93.8 | 0.00955 / 94.9 | 0.00616 / 98.0 | 0.00459 / 98.4 |
+| tq8 | fp16 | 0.01429 / 92.6 | 0.00648 / 97.3 | 0.12688 / 96.1 | 0.00926 / 95.3 | 0.00530 / 98.4 | 0.00441 / 98.4 |
+| tq6 | fp16 | 0.01525 / 93.8 | 0.00872 / 96.9 | - | - | - | - |
+| tq5 | fp16 | 0.01968 / 93.4 | 0.00910 / 95.3 | - | - | - | - |
+| tq4 | fp16 | 0.02722 / 91.8 | 0.01374 / 95.3 | - | - | - | - |
+
+Greedy (code; story) against the q8 record: noise 95 (0.715); 93 (0.198) - f16 0 (0.100); 106 (0.173) - tq8 0 (0.100);
+56 (0.870). The same picture as REAP: tq8 is as far from fp16 as q8 is in five of six cells; the 128K docs cell is
+dominated by a few rows (max KL 6-10 for every run there, the noise run 0.0115 mean) and has tq8 at 1.8x q8's KL. The
+story's greedy text with tq8 parts from q8's at token 56 where q8 was sure (margin 0.87) - a strict greedy failure,
+as the fp16 latents' own record also parts at its first token (a near tie).

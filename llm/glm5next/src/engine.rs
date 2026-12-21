@@ -76,35 +76,149 @@ pub fn kv_q8() -> bool {
     *V.get_or_init(|| std::env::var("NS_KV").map_or(true, |v| v != "f16"))
 }
 
-/// bytes of a latent row of `lat` values in the cache
-fn lat_row(lat: usize) -> usize {
-    if kv_q8() { Ops::q8_row_bytes(lat) } else { lat * 2 }
+/// The latent caches as TurboQuant rows when NS_KV_QUANT is unset or `default` (a value nextsycl_kvquant::parse takes;
+/// None: the exact caches, NS_KV's q8 or f16). A card may set its own (`env: NS_KV_QUANT`). tq8 by the user's decision
+/// (2026-12-21, "8 bit is fine"): no width passes the noise-relative gate against production's q8 latents - those are
+/// themselves 10-100x the rounding noise away from fp16 latents - and tq8 is as close to fp16 as q8 is (docs/kv-quant.md
+/// "Phase 2b: GLM", docs/ports/glm53-reap50.md "KV quantization"). The indexer's pooled keys stay exact float32.
+const DEFAULT_KV_QUANT: Option<&str> = Some("tq8");
+
+/// A layer's latent cache form: fp16, q8 (NS_KV; the exact caches) or TurboQuant rows of `bits` (NS_KV_QUANT)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lat {
+    F16,
+    Q8,
+    Tq(u8),
 }
 
-/// `t` latent rows (float32) into the cache at `pos`
-fn put_latents(o: &Ops, c: &DevBuf, cache: &DevBuf, pos: usize, t: usize, lat: usize) -> Result<()> {
-    let rb = lat_row(lat);
-    if kv_q8() {
-        o.to_q8row(c, &cache.view(pos * rb, t * rb)?, t, lat)
-    } else {
-        o.to_f16(c, &cache.view(pos * rb, t * rb)?, t * lat)
+/// The KV caches' quantization: NS_KV_QUANT (the latent at tq<N>; `i<L>` the indexer's pooled keys through a row's round
+/// trip at L bits - still float32: a quality probe, no memory saved) and NS_GLM_KV_LAYERS (per-layer widths over it:
+/// `LAYER=off|tq<N>,...` - `off` keeps that layer's exact rows)
+pub struct KvPlan {
+    pub quant: Option<nextsycl_kvquant::KvQuant>,
+    layers: Vec<(u64, Option<u8>)>,
+}
+
+fn parse_plan() -> std::result::Result<KvPlan, String> {
+    let quant = nextsycl_kvquant::from_env(DEFAULT_KV_QUANT)?;
+    if let Some(q) = quant.filter(|q| q.keys != q.values) {
+        return Err(format!("NS_KV_QUANT={q}: GLM's latent is its key and its value at once - one width (tq<N>, optionally with i<L>)"));
+    }
+    let mut layers = Vec::new();
+    if let Ok(v) = std::env::var("NS_GLM_KV_LAYERS") {
+        for it in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            let bad = || format!("NS_GLM_KV_LAYERS={v:?}: LAYER=off|tq<N>, comma-separated");
+            let (l, m) = it.split_once('=').ok_or_else(bad)?;
+            let l: u64 = l.trim().parse().map_err(|_| bad())?;
+            let q = nextsycl_kvquant::parse(m)?;
+            if q.is_some_and(|q| q.keys != q.values || q.index.is_some()) {
+                return Err(bad());
+            }
+            layers.push((l, q.map(|q| q.keys)));
+        }
+    }
+    Ok(KvPlan { quant, layers })
+}
+
+/// The process's plan (read once; `Glm::load` refuses a bad one with its reason)
+pub fn kv_plan() -> std::result::Result<&'static KvPlan, String> {
+    static V: std::sync::OnceLock<std::result::Result<KvPlan, String>> = std::sync::OnceLock::new();
+    V.get_or_init(parse_plan).as_ref().map_err(|x| x.clone())
+}
+
+fn plan() -> &'static KvPlan {
+    static EXACT: KvPlan = KvPlan { quant: None, layers: Vec::new() };
+    kv_plan().unwrap_or(&EXACT)
+}
+
+/// MLA layer `l`'s latent cache form (the MTP block's layer too)
+pub fn lat_form(l: u64) -> Lat {
+    let p = plan();
+    let bits = p.layers.iter().find(|(x, _)| *x == l).map_or(p.quant.map(|q| q.keys), |(_, b)| *b);
+    match bits {
+        Some(b) => Lat::Tq(b),
+        None if kv_q8() => Lat::Q8,
+        None => Lat::F16,
     }
 }
 
-/// MLA's attention at decode widths over the cache's form
+/// The indexer's pooled keys' round-trip bits (NS_KV_QUANT's `i<L>`), None: exact
+pub fn index_bits() -> Option<u8> {
+    plan().quant.and_then(|q| q.index)
+}
+
+/// The bits any layer's latents take (each needs its table on every GPU)
+fn lat_bits() -> Vec<u8> {
+    let p = plan();
+    let mut v: Vec<u8> = p.quant.map(|q| q.keys).into_iter().chain(p.layers.iter().filter_map(|(_, b)| *b)).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The caches' form for the prompt cache's fingerprint and the log: `q8` / `f16` alone when nothing is quantized (as
+/// before NS_KV_QUANT), else with the TurboQuant setting and the per-layer widths
+pub fn kv_tag() -> String {
+    let p = plan();
+    let mut s = (if kv_q8() { "q8" } else { "f16" }).to_string();
+    if let Some(q) = p.quant {
+        s += &format!("+{q}");
+    }
+    if !p.layers.is_empty() {
+        let l: Vec<String> = p.layers.iter().map(|(l, b)| format!("{l}={}", b.map_or("off".to_string(), |b| format!("tq{b}")))).collect();
+        s += &format!("[{}]", l.join(","));
+    }
+    s
+}
+
+/// bytes of a latent row of `lat` values in layer `l`'s cache
+fn lat_row(l: u64, lat: usize) -> usize {
+    match lat_form(l) {
+        Lat::F16 => lat * 2,
+        Lat::Q8 => Ops::q8_row_bytes(lat),
+        Lat::Tq(b) => nextsycl_kvquant::row_bytes(lat, b),
+    }
+}
+
+/// `t` latent rows (float32) into layer `l`'s cache at `pos`
+fn put_latents(p: &Part, l: u64, c: &DevBuf, cache: &DevBuf, pos: usize, t: usize, lat: usize) -> Result<()> {
+    let (o, rb) = (&p.ops, lat_row(l, lat));
+    let dst = cache.view(pos * rb, t * rb)?;
+    match lat_form(l) {
+        Lat::Q8 => o.to_q8row(c, &dst, t, lat),
+        Lat::F16 => o.to_f16(c, &dst, t * lat),
+        Lat::Tq(b) => o.tq_store(b, c, &dst, t, lat, p.tq_tab(lat, b)?),
+    }
+}
+
+/// MLA's attention at decode widths over layer `l`'s cache (TurboQuant: qa rotated, u left rotated - `mla` does both)
 #[allow(clippy::too_many_arguments)]
-fn attend(o: &Ops, qa: &DevBuf, cache: &DevBuf, u: &DevBuf, t: usize, h: usize, lat: usize, pos0: usize, scale: f32,
+fn attend(p: &Part, l: u64, qa: &DevBuf, cache: &DevBuf, u: &DevBuf, t: usize, h: usize, lat: usize, pos0: usize, scale: f32,
           sel: Option<(&DevBuf, &DevBuf)>, k: usize) -> Result<()> {
-    if kv_q8() {
-        o.mla_attend_sel_q8(qa, cache, u, t, h, lat, pos0, scale, sel, k)
-    } else {
-        o.mla_attend_sel(qa, cache, u, t, h, lat, pos0, scale, sel, k)
+    let o = &p.ops;
+    match lat_form(l) {
+        Lat::Q8 => o.mla_attend_sel_q8(qa, cache, u, t, h, lat, pos0, scale, sel, k),
+        Lat::F16 => o.mla_attend_sel(qa, cache, u, t, h, lat, pos0, scale, sel, k),
+        Lat::Tq(b) => o.tq_attend(b, qa, cache, u, t, h, lat, pos0, scale, sel, k, p.tq_tab(lat, b)?),
     }
 }
 
-/// cache rows idx -> fp16 [n, lat] (the prompt path's GEMMs)
-fn gather_lat(o: &Ops, cache: &DevBuf, idx: &DevBuf, out: &DevBuf, n: usize, lat: usize) -> Result<()> {
-    if kv_q8() { o.gather_q8_h(cache, idx, out, n, lat) } else { o.gather_h(cache, idx, out, n, lat) }
+/// layer `l`'s cache rows idx -> fp16 [n, lat] (the prompt path's GEMMs; TurboQuant rows in the rotated space)
+fn gather_lat(p: &Part, l: u64, cache: &DevBuf, idx: &DevBuf, out: &DevBuf, n: usize, lat: usize) -> Result<()> {
+    let o = &p.ops;
+    match lat_form(l) {
+        Lat::Q8 => o.gather_q8_h(cache, idx, out, n, lat),
+        Lat::F16 => o.gather_h(cache, idx, out, n, lat),
+        Lat::Tq(b) => o.tq_gather_h(b, cache, idx, out, n, lat, p.tq_tab(lat, b)?),
+    }
+}
+
+/// TurboQuant rows of layer `l`: `x` [n, lat] rotated into (inverse: back from) the latent's rotation; nothing otherwise
+fn tq_rotate(p: &Part, l: u64, x: &DevBuf, n: usize, lat: usize, inverse: bool) -> Result<()> {
+    match lat_form(l) {
+        Lat::Tq(b) => p.ops.tq_rotate(x, n, lat, p.tq_tab(lat, b)?, inverse),
+        _ => Ok(()),
+    }
 }
 
 /// NS_VRAM_GUARD_GIB: a prompt read stops with an error once a GPU has less VRAM free than this after a chunk
@@ -523,6 +637,9 @@ pub struct Part {
     pub expert_slots: usize,
     pub host_slots: usize,
     pub weight_bytes: u64,
+    /// TurboQuant tables (nextsycl_kvquant::table) by (row width, bits): the latent's (512, keys' role) at each width
+    /// in use, the indexer's pooled keys' (128, the indexer's role)
+    tq: BTreeMap<(usize, u8), DevBuf>,
 }
 
 /// A conversation's state: per KDA layer the recurrent state and the convolutions' last inputs, per MLA layer the
@@ -579,6 +696,12 @@ struct MtpState {
     /// draft's position
     chain: DevBuf,
     chain_pos: Option<usize>,
+}
+
+/// The index in a checkpoint's buffers of MLA layer `li`'s latents (`Glm::save`'s order: a KDA layer 4 buffers, an MLA
+/// layer 3, its latents first)
+fn it_pos(layers: &[LayerState], li: usize) -> usize {
+    layers[..li].iter().map(|l| if matches!(l, LayerState::Kda { .. }) { 4 } else { 3 }).sum()
 }
 
 /// A conversation's state at a position, in host memory (`Glm::save` / `Glm::restore`).
@@ -817,6 +940,14 @@ impl Part {
     fn load(m: &Model, gpu: &Arc<Gpu>, layers: Range<u64>, extra: Range<u64>, last: bool, expert_bytes: Option<usize>, mirror: &std::sync::atomic::AtomicUsize,
             kv_reserve: usize, log: &mut dyn FnMut(String)) -> Result<Part> {
         let ops = Ops::new(gpu.clone())?;
+        // the TurboQuant tables this process's plan needs (the silo checked for each)
+        let mut tq = BTreeMap::new();
+        let roles = lat_bits().into_iter().map(|b| (m.g.kv_lora as usize, b, nextsycl_kvquant::Role::Keys))
+            .chain(index_bits().map(|b| (m.g.idx_dim as usize, b, nextsycl_kvquant::Role::Index)));
+        for (d, b, role) in roles {
+            ops.tq_check(d, b)?;
+            tq.insert((d, b), DevBuf::from_f32(gpu, &nextsycl_kvquant::table(d, b, role))?);
+        }
         let scratch = DevBuf::f32(gpu, SCRATCH)?;
         let x16 = if f16_min() > 0 && dense_f16() && prefill_chunk() >= f16_min() {
             Some(DevBuf::new(gpu, prefill_chunk() * X16_COLS * 2)?)
@@ -1051,7 +1182,7 @@ impl Part {
         store.lent = lend > 0;
         let arena = Arena::on(if lend > 0 { small.view(0, small.len)? } else { big.view(0, big.len)? });
         let esimd_gu = ops.moe_esimd_gu_max();
-        Ok(Part { ops, arena, big, small, biases: Mutex::new(HashMap::new()), layers, mats, vecs, scratch, x16, q8, rlog: Mutex::new(HostBuf::new(gpu, 64 << 10)?), esimd_gu, experts: Mutex::new(store), hold: std::sync::atomic::AtomicBool::new(false), eh, expert_slots: nv + lend, host_slots: nr, weight_bytes: bytes })
+        Ok(Part { ops, arena, big, small, biases: Mutex::new(HashMap::new()), layers, mats, vecs, scratch, x16, q8, rlog: Mutex::new(HostBuf::new(gpu, 64 << 10)?), esimd_gu, experts: Mutex::new(store), hold: std::sync::atomic::AtomicBool::new(false), eh, expert_slots: nv + lend, host_slots: nr, weight_bytes: bytes, tq })
     }
 
     /// The arena a pass of `t` tokens needs: the small one, or the big one - its memory then out of the expert store
@@ -1106,6 +1237,10 @@ impl Part {
         Ok(b)
     }
 
+    /// the TurboQuant table of rows of `d` at `bits` on this GPU
+    fn tq_tab(&self, d: usize, bits: u8) -> Result<&DevBuf> {
+        self.tq.get(&(d, bits)).ok_or_else(|| Error(format!("no TurboQuant table for rows of {d} at {bits} bits on {}", self.ops.gpu.name)))
+    }
     fn mat(&self, l: u64, r: Role) -> Result<&Mat> {
         self.mats.get(&(l, r)).ok_or_else(|| Error(format!("block {l}: matrix {r:?} not on this GPU")))
     }
@@ -1470,6 +1605,13 @@ impl<'g> Glm<'g> {
                 log: &mut dyn FnMut(String)) -> Result<Glm<'g>> {
         let t0 = Instant::now();
         let m = Model::open(file).map_err(e)?;
+        // the caches' form (NS_KV, NS_KV_QUANT, NS_GLM_KV_LAYERS): refused here with its reason
+        let plan = kv_plan().map_err(e)?;
+        if m.g.kv_lora != 512 && plan.quant.is_some() {
+            return Err(Error(format!("NS_KV_QUANT: the silo's TurboQuant kernels take a latent of 512, not {}", m.g.kv_lora)));
+        }
+        log(format!("MLA latent caches: {} ({} bytes a token and layer{})", kv_tag(), lat_row(3, m.g.kv_lora as usize),
+                    if plan.layers.is_empty() { String::new() } else { "; per-layer widths NS_GLM_KV_LAYERS".to_string() }));
         if gpus.is_empty() {
             return Err(Error("no GPU given".into()));
         }
@@ -1504,10 +1646,11 @@ impl<'g> Glm<'g> {
             }
             let last = i + 1 == gpus.len();
             let extra = if last && mtp && m.g.n_mtp > 0 { n..n + 1 } else { n..n };
-            // per session: each MLA layer's latents [ctx, kv_lora] in fp16 and pooled keys [ctx / 4, idx_dim], float32
-            let per_layer = kv.0 * lat_row(m.g.kv_lora as usize) + (kv.0 / 4 + 1) * m.g.idx_dim as usize * 4;
-            let mla = range.clone().filter(|l| m.g.is_mla(*l)).count() + (extra.end - extra.start) as usize;
-            let reserve = kv.1 * mla * per_layer;
+            // per session: each MLA layer's latents [ctx, kv_lora] in its cache's rows and pooled keys [ctx / 4, idx_dim], float32
+            let per_layer = |l: u64| kv.0 * lat_row(l, m.g.kv_lora as usize) + (kv.0 / 4 + 1) * m.g.idx_dim as usize * 4;
+            let mla_layers: Vec<u64> = range.clone().filter(|l| m.g.is_mla(*l)).chain(extra.clone()).collect();
+            let mla = mla_layers.len();
+            let reserve = kv.1 * mla_layers.iter().map(|&l| per_layer(l)).sum::<usize>();
             if reserve > 0 {
                 log(format!("{}: {:.2} GiB held for the sessions' {} tokens ({} attention layers)", gpu.name, gib(reserve), kv.0 * kv.1, mla));
             }
@@ -1672,7 +1815,7 @@ impl<'g> Glm<'g> {
         for l in 0..g.n_layer {
             let gpu = &self.parts[self.owner[l as usize]].ops.gpu;
             layers.push(if g.is_mla(l) {
-                LayerState::Mla { c: DevBuf::new(gpu, max_ctx * lat_row(g.kv_lora as usize))?, idx: Idx::new(gpu, max_ctx, g.idx_dim as usize)? }
+                LayerState::Mla { c: DevBuf::new(gpu, max_ctx * lat_row(l, g.kv_lora as usize))?, idx: Idx::new(gpu, max_ctx, g.idx_dim as usize)? }
             } else {
                 let sz = (g.kda_heads * g.kda_dim * g.kda_dim) as usize;
                 let s = DevBuf::f32(gpu, sz)?;
@@ -1693,9 +1836,9 @@ impl<'g> Glm<'g> {
             });
         }
         let mtp = match self.mtp {
-            Some(_) => {
+            Some(ml) => {
                 let gpu = &self.parts.last().unwrap().ops.gpu;
-                Some(MtpState { cache: DevBuf::new(gpu, max_ctx * lat_row(g.kv_lora as usize))?, idx: Idx::new(gpu, max_ctx, g.idx_dim as usize)?, hid: DevBuf::f32(gpu, prefill_chunk() * g.n_embd as usize)?, rows: 0,
+                Some(MtpState { cache: DevBuf::new(gpu, max_ctx * lat_row(ml, g.kv_lora as usize))?, idx: Idx::new(gpu, max_ctx, g.idx_dim as usize)?, hid: DevBuf::f32(gpu, prefill_chunk() * g.n_embd as usize)?, rows: 0,
                                 slot0: 0, next: Vec::new(), chain: DevBuf::f32(gpu, g.n_embd as usize)?, chain_pos: None })
             }
             None => None,
@@ -1830,7 +1973,7 @@ impl<'g> Glm<'g> {
     /// - the prompt cache's checkpoints. Pageable memory: a checkpoint spans both GPUs' contexts.
     pub fn save(&self, sess: &Session) -> Result<Checkpoint> {
         let g = &self.m.g;
-        let (lat, d, n) = (lat_row(g.kv_lora as usize), g.idx_dim as usize * 4, sess.pos); // bytes a cell: the latents
+        let (d, n) = (g.idx_dim as usize * 4, sess.pos); // bytes a cell: the pooled keys
         let mut bufs: Vec<Vec<u8>> = Vec::new();
         let mut take = |b: &DevBuf, len: usize| -> Result<()> {
             let mut v = vec![0u8; len];
@@ -1840,7 +1983,7 @@ impl<'g> Glm<'g> {
             bufs.push(v);
             Ok(())
         };
-        for l in &sess.layers {
+        for (li, l) in sess.layers.iter().enumerate() {
             match l {
                 LayerState::Kda { s, conv, .. } => {
                     take(s, s.len)?;
@@ -1849,7 +1992,7 @@ impl<'g> Glm<'g> {
                     }
                 }
                 LayerState::Mla { c, idx } => {
-                    take(c, n * lat)?;
+                    take(c, n * lat_row(li as u64, g.kv_lora as usize))?;
                     take(&idx.ring, idx.ring.len)?;
                     take(&idx.pooled, n / 4 * d)?;
                 }
@@ -1858,7 +2001,7 @@ impl<'g> Glm<'g> {
         let mtp = match &sess.mtp {
             Some(ms) => {
                 let upto = if ms.rows > 0 { ms.slot0 } else { n };
-                take(&ms.cache, upto * lat)?;
+                take(&ms.cache, upto * lat_row(self.mtp.unwrap_or(g.n_layer), g.kv_lora as usize))?;
                 take(&ms.idx.ring, ms.idx.ring.len)?;
                 take(&ms.idx.pooled, upto / 4 * d)?;
                 take(&ms.hid, ms.rows * g.n_embd as usize * 4)?;
@@ -1884,7 +2027,8 @@ impl<'g> Glm<'g> {
             }
             Ok(())
         };
-        for l in &sess.layers {
+        let lat = self.m.g.kv_lora as usize;
+        for (li, l) in sess.layers.iter().enumerate() {
             match l {
                 LayerState::Kda { s, conv, .. } => {
                     put(s)?;
@@ -1893,6 +2037,10 @@ impl<'g> Glm<'g> {
                     }
                 }
                 LayerState::Mla { c, idx } => {
+                    // its rows as this process caches them (the fingerprint keeps other forms' checkpoints away)
+                    if ck.bufs.get(it_pos(&sess.layers, li)).is_some_and(|v| v.len() != ck.pos * lat_row(li as u64, lat)) {
+                        return Err(Error(format!("restore: layer {li}'s latents are not {} rows of {} bytes", ck.pos, lat_row(li as u64, lat))));
+                    }
                     put(c)?;
                     put(&idx.ring)?;
                     put(&idx.pooled)?;
@@ -1939,8 +2087,8 @@ impl<'g> Glm<'g> {
         if dst.max_ctx != src.max_ctx || dst.layers.len() != src.layers.len() {
             return Err(Error("copy_session: the sessions differ in shape".into()));
         }
-        let lat = lat_row(self.m.g.kv_lora as usize); // the latents' bytes a cell
-        for (d, s) in dst.layers.iter().zip(&src.layers) {
+        let lat = |l: u64| lat_row(l, self.m.g.kv_lora as usize); // the latents' bytes a cell
+        for (li, (d, s)) in dst.layers.iter().zip(&src.layers).enumerate() {
             match (d, s) {
                 (LayerState::Kda { s: ds, conv: dc, .. }, LayerState::Kda { s: ss, conv: sc, .. }) => {
                     ds.copy_within(0, ss, 0, ss.len)?;
@@ -1950,7 +2098,7 @@ impl<'g> Glm<'g> {
                 }
                 (LayerState::Mla { c: dcache, idx: di }, LayerState::Mla { c: scache, idx: si }) => {
                     if src.pos > 0 {
-                        dcache.copy_within(0, scache, 0, src.pos * lat)?;
+                        dcache.copy_within(0, scache, 0, src.pos * lat(li as u64))?;
                     }
                     di.copy_from(si, src.pos, self.m.g.idx_dim as usize)?;
                 }
@@ -1961,7 +2109,7 @@ impl<'g> Glm<'g> {
             // the slots written: those below the pending rows (all of them when none are pending)
             let upto = if sm.rows > 0 { sm.slot0 } else { src.pos };
             if upto > 0 {
-                dm.cache.copy_within(0, &sm.cache, 0, upto * lat)?;
+                dm.cache.copy_within(0, &sm.cache, 0, upto * lat(self.mtp.unwrap_or(self.m.g.n_layer)))?;
             }
             dm.idx.copy_from(&sm.idx, upto, self.m.g.idx_dim as usize)?;
             if sm.rows > 0 {
@@ -2013,8 +2161,8 @@ impl<'g> Glm<'g> {
         let c = p.arena.f32(t * lat)?;
         o.rms_norm(&kv, Some(p.vec(l, Role::MlaKvANorm)?), &c, t, lat, eps)?;
         tap(&format!("kv_cmpr-{l}"), &c)?;
-        // the cache keeps the latents in fp16 (as llama.cpp's) or q8 (NS_KV)
-        put_latents(o, &c, cache, pos0, t, lat)?;
+        // the cache keeps the latents in fp16 (as llama.cpp's), q8 (NS_KV) or TurboQuant rows (NS_KV_QUANT)
+        put_latents(p, l, &c, cache, pos0, t, lat)?;
         let t_abs = self.lap(p, "MLA: projections", t_proj);
         // the absorbed queries: per head, q~ = k_b[h] . q_h
         let kb = p.vec(l, Role::MlaKB)?;
@@ -2031,6 +2179,8 @@ impl<'g> Glm<'g> {
                 o.gemm_at(t, lat, hd, (&q, hh * hd, nh * hd), (kb, hh * lat * hd), (&qt, hh * lat, nh * lat), false)?;
             }
         }
+        // TurboQuant rows are scored in their rotation: the absorbed queries rotated into it (once a row and head)
+        tq_rotate(p, l, &qt, t * nh, lat, false)?;
         let t_idx = self.lap(p, "MLA: absorbed queries", t_abs);
         // the indexer: this pass's pooled keys; the rows that see more pools than it keeps attend to its selection
         let sel = self.select(p, l, normed, &qr, idx, pos0, t, &mut *tap)?;
@@ -2043,7 +2193,7 @@ impl<'g> Glm<'g> {
         let scale = 1.0 / (hd as f32).sqrt();
         if t <= MMVQ_COLS || std::env::var("NS_MLA_KERNEL").is_ok_and(|v| v == "1") {
             // decode widths: the per-row kernel (a verify pass's rows equal one-token passes)
-            attend(o, &qt, cache, &u, t, nh, lat, pos0, scale, sel.as_ref().map(|(a, b)| (a, b)), kp)?;
+            attend(p, l, &qt, cache, &u, t, nh, lat, pos0, scale, sel.as_ref().map(|(a, b)| (a, b)), kp)?;
         } else {
             // prompt chunks as GEMMs, a block of rows at a time: each row's cells gathered contiguous, then per row
             // scores [heads, cells] = q~ . G^T, a masked softmax, latents [heads, 512] = P . G
@@ -2064,7 +2214,7 @@ impl<'g> Glm<'g> {
             for r0 in (0..t).step_by(RB) {
                 let tr = RB.min(t - r0);
                 let a0 = self.mark(p);
-                gather_lat(o, cache, &idx.view(r0 * nc * 4, tr * nc * 4)?, &gh, tr * nc, lat)?;
+                gather_lat(p, l, cache, &idx.view(r0 * nc * 4, tr * nc * 4)?, &gh, tr * nc, lat)?;
                 o.to_f16(&qt.view(r0 * nh * lat * 4, tr * nh * lat * 4)?, &qh, tr * nh * lat)?;
                 let a1 = self.lap(p, "MLA att: gather", a0);
                 o.gemm_batch_h(tr, true, nh, nc, lat, (&qh, 0, lat, nh * lat), (&gh, 0, lat, nc * lat), (&sb, 0, nc, nh * nc))?;
@@ -2076,6 +2226,8 @@ impl<'g> Glm<'g> {
                 self.lap(p, "MLA att: values", a3);
             }
         }
+        // the weighted latents back from the rows' rotation
+        tq_rotate(p, l, &u, t * nh, lat, true)?;
         let t_vb = self.lap(p, "MLA: attention", t_att);
         let vb = p.vec(l, Role::MlaVB)?;
         let oh = p.arena.f32(t * nh * hd)?;
@@ -2112,6 +2264,13 @@ impl<'g> Glm<'g> {
         tap(&format!("indexer_k-{l}"), &ik)?;
         let ig = p.mm(l, Role::IdxPoolGate, x, t)?;
         o.idx_pool(&idx.ring, &ik, &ig, &p.mat(l, Role::IdxPoolApe)?.buf, &idx.pooled, pos0, t, d)?;
+        if let Some(ib) = index_bits() {
+            // NS_KV_QUANT's i<L>: the pools this pass completes (pos0 / 4 .. (pos0 + t) / 4) as their TurboQuant rows read
+            let (j0, j1) = (pos0 / 4, (pos0 + t) / 4);
+            if j1 > j0 {
+                o.tq_roundtrip(ib, &idx.pooled.view(j0 * d * 4, (j1 - j0) * d * 4)?, j1 - j0, d, p.tq_tab(d, ib)?)?;
+            }
+        }
         let n = (pos0 + t) / 4; // the pools the last row sees
         if n <= kp {
             return Ok(None);
@@ -2425,7 +2584,7 @@ impl<'g> Glm<'g> {
         let c = p.arena.f32(t * lat)?;
         o.rms_norm(&kv, Some(p.vec(l, Role::MlaKvANorm)?), &c, t, lat, eps)?;
         for (b, (cache, _, pos)) in per.iter().enumerate() {
-            put_latents(o, &c.view(b * lat * 4, lat * 4)?, cache, *pos, 1, lat)?;
+            put_latents(p, l, &c.view(b * lat * 4, lat * 4)?, cache, *pos, 1, lat)?;
         }
         let t_abs = self.lap(p, "MLA: projections", t_proj);
         let kb = p.vec(l, Role::MlaKB)?;
@@ -2433,6 +2592,7 @@ impl<'g> Glm<'g> {
         for r in 0..t {
             o.gemm_batch(nh, 1, lat, hd, (&q, r * nh * hd, hd, hd), (kb, 0, lat * hd), (&qt, r * nh * lat, lat, lat), false)?;
         }
+        tq_rotate(p, l, &qt, t * nh, lat, false)?;
         let t_idx = self.lap(p, "MLA: absorbed queries", t_abs);
         let u = p.arena.f32(t * nh * lat)?;
         let kp = (g.idx_top_k / g.idx_pool) as usize;
@@ -2446,8 +2606,9 @@ impl<'g> Glm<'g> {
             if capture {
                 self.capture_layer(p, l, cache, &qtb, sel.as_ref(), *pos)?;
             }
-            attend(o, &qtb, cache, &u.view(b * nh * lat * 4, nh * lat * 4)?, 1, nh, lat, *pos, scale, sel.as_ref().map(|(a, b)| (a, b)), kp)?;
+            attend(p, l, &qtb, cache, &u.view(b * nh * lat * 4, nh * lat * 4)?, 1, nh, lat, *pos, scale, sel.as_ref().map(|(a, b)| (a, b)), kp)?;
         }
+        tq_rotate(p, l, &u, t * nh, lat, true)?;
         let t_vb = self.lap(p, "MLA: attention", t_idx);
         let vb = p.vec(l, Role::MlaVB)?;
         let oh = p.arena.f32(t * nh * hd)?;
@@ -2522,7 +2683,6 @@ impl<'g> Glm<'g> {
     /// One MLA layer's attention for a one-token pass, scored as the prompt path does (the cells gathered, q~ . c per
     /// head, the masked softmax), its heads' mean added to the capture per position
     fn capture_layer(&self, p: &Part, l: u64, cache: &DevBuf, qt: &DevBuf, sel: Option<&(DevBuf, DevBuf)>, pos0: usize) -> Result<()> {
-        let _ = l;
         let g = &self.m.g;
         let o = &p.ops;
         let (nh, hd, lat) = (g.n_head as usize, g.head_dim as usize, g.kv_lora as usize);
@@ -2532,7 +2692,7 @@ impl<'g> Glm<'g> {
         let cnt = p.arena.bytes(4)?;
         o.mla_cells(sel.map(|(a, b)| (a, b)), 1, kp, pos0, &idx, &cnt, nc)?;
         let gh = p.arena.bytes(nc * lat * 2)?;
-        gather_lat(o, cache, &idx, &gh, nc, lat)?;
+        gather_lat(p, l, cache, &idx, &gh, nc, lat)?;
         let qh = p.arena.bytes(nh * lat * 2)?;
         o.to_f16(qt, &qh, nh * lat)?;
         let sb = p.arena.f32(nh * nc)?;

@@ -261,6 +261,36 @@ the 4^-b codebook error, and none changes that. What a 4-bit average would need 
 (vector / lattice codes, or a learned rotation), not these tricks. Nothing here is made a default; the kernels for
 asymmetric widths and the centring switch stay for further work.
 
+### What the gate found (phase 2b: GLM-5.3, glm5next; 2026-12-21)
+
+Every number in docs/ports/glm53-reap50.md ("KV quantization"); the work dir's `gate3.sh` scored each width against
+**production's caches (q8 latents)** and against **fp16 latents** (`NS_KV=f16`), each with its own noise run (one layer
+moved across the two-card split).
+
+- **GLM caches one latent of 512 a token and MLA layer (no rotary part): the key and the value at once**, so it has one
+  rotation (queries rotated in, the weighted latents rotated back). Production keeps it as q8 rows (544 bytes); tq8 is
+  516, tq6 388, tq4 260. The indexer's pooled keys (float32 [128] a pool of 4: 128 bytes a token) and the KDA states are
+  beside it.
+- **Nothing can pass the noise-relative gate against production, because production's own q8 cache fails it**: q8
+  latents against fp16 latents are KL 0.012-0.13 (REAP-50 IQ3_M: 0.0232 / 0.0138 / 0.134 docs, 0.0215 / 0.0124 / 0.0124
+  code at 4K / 32K / 128K) while the rounding noise (a layer moved) is 0.0006-0.003. Any perturbation of the latents
+  around 0.5% - q8's own error, tq8's - moves the distributions by about that much: later layers' indexers then pick
+  other pools. tq8 against fp16 is no further than q8 is (0.0204 / 0.0118 / 0.116, 0.0256 / 0.0127 / 0.0119), tq6 about
+  as far (0.0267 / 0.0146 / 0.118, 0.0257 / 0.0175 / 0.0117), tq5 and tq4 clearly further (tq4 0.041 / 0.026 / 0.165,
+  0.081 / 0.027 / 0.026; the story's greedy text parts at its first token, where the reference was sure).
+- **The user's decision (2026-12-21, after these numbers): "8 bit is fine" - tq8 is the engine's default**
+  (`DEFAULT_KV_QUANT = Some("tq8")` in `llm/glm5next/src/engine.rs`, every served card and file; `NS_KV_QUANT=off`
+  brings back the q8 latents bit for bit). It saves little memory (516 against 544 bytes a latent): the decision is
+  about the form, not capacity - tq6 (1.40x) is what a smaller default would be, at about q8's distance from fp16.
+- The uncensored IQ2 file shows the same: q8 against fp16 0.0148 / 0.0066 / 0.071 (docs), 0.0096 / 0.0062 / 0.0046 (code);
+  tq8 0.0143 / 0.0065 / 0.127, 0.0093 / 0.0053 / 0.0044 (its 128K docs cell is a few rows' doing: max KL 6-10 in every
+  run there).
+- **Per layer** (one MLA layer quantized, the rest q8): the error sits in the first layers - layer 3 alone at tq8 moves
+  the distributions as much as all eleven (0.0201 against 0.0204), layer 43 alone at tq4 by 0.0005. So mixed widths
+  could give the late layers 4 bits nearly free, but no set of layers kept exact brings the rest under the noise.
+- **The indexer's pooled keys** quantized alone (8 or 4 bits, the latents q8) move the distributions as much as the
+  latents (0.019-0.023): the top-512 pool picks change. Kept exact float32 (as on NemoChonk).
+
 ## The survey: every served LLM engine (phase 2's plan)
 
 Read from the code on 2026-12-20 (no engine but nemochonk changed); bytes a token of context summed over the layers
@@ -274,7 +304,7 @@ does not grow with the context (recurrent states, sliding-window rings) - never 
 | deepseek2 | R1 IQ1_S (32768) | MLA latent 512 + rope 64, half, 61 layers | 70,272 | - | `kernels/llm/deepseek2/ds2.cpp` (ling3 calls it too) | the latent's 512 | 32K: 2.1 -> ~1.0 GiB at 8 bits; decode is expert-bound | S-M | the rope part stays half; a shared kernel (ling3): a silo copy |
 | deepseek4 | V4-Flash 131072; 256K (262144,32768); 0731 | a 128-token raw ring half [512]; compressed blocks half [512] (ratio 4: 21 layers, ratio 128: 20); indexer keys half [128] on the ratio-4 layers | 6,880 | ring ~186 MB | `deepseek4/silo/{attn,idx,ds4}.cpp` | compressed blocks (+ indexer keys) | 256K: 1.7 GiB -> ~0.9: small | M | a key is also the value; top-k picks sensitive |
 | deepseek41 | 17 cards, mostly 131072 | the same scheme, 4 key / value sources | 3,200 | ring 89 MB | `deepseek41/silo` | compressed blocks | 128K: 0.4 GiB: negligible | M | keys already fp8 / fp4-simulated by the model: a second quantization |
-| glm5next | 65536 .. 1M | 11 MLA layers (+ MTP): latent 512 as Q8 rows (544 B; NS_KV=f16: 1,024); 34 KDA layers recurrent; indexer pooled keys f32 [128] a 4 tokens | 8,064 (Q8) | KDA ~150 MB | `glm5next/glm.cpp` (its generic parts are shared: a silo copy) | latent, pooled keys | at 8 bits ~= its Q8; below 8 bits up to ~2.4x (1M: 7.9 -> ~3.3 GiB) - only if a lower width passes | M | already Q8; sparse decode reads 2,048 cells: capacity, not bandwidth |
+| glm5next | 65536 .. 1M | 11 MLA layers (+ MTP): latent 512 (no rotary part: key and value at once); 34 KDA layers recurrent; indexer pooled keys f32 [128] a 4 tokens | 8,064 (q8) | KDA ~150 MB | `glm5next/glm.cpp` (shared: the silo has its copies) | latent | **done (phase 2b): default tq8 by the user (2026-12-21) - nothing passes the noise-relative gate against production (q8 latents are themselves KL 0.012-0.13 from fp16, noise ~0.001); tq8 is as close to fp16 as q8; 7,728 B a token (1.04x)** | M | already Q8; sparse decode reads 2,048 cells: capacity, not bandwidth |
 | inkling2 | q4kxl 262144,32768; q8kxl 131072,32768 | GQA 8 x 128 half, 8 full-attention slots (+ 40 window-1024 rings); no positions | 32,768 | rings ~503 MB | `inkling2/ink.cpp` + `silo/{attn,pattn}.cpp` | keys, values of the 8 full slots | **done (phase 2a): default tq6 with slot 5 exact, 15,296 B a token (2.14x); passes on both cards** | M | keys L2-clipped after a short conv (cached post-conv) |
 | ling3 | 1019 IQ1_M 32768 (card only) | 9 MLA layers latent 512 + rope 64 half; 63 KDA | 10,368 | KDA 565 MB | calls deepseek2's MLA kernel | latent | negligible | M | needs its own copy of the MLA kernel |
 | minimaxm3 | 10 cards, 32768 | GQA 4 x 128 half, 60 layers; indexer keys half [128] on 57 | 137,472 | the drafter's ring | `minimaxm3/mm3.cpp` + `silo/{attn,attnx}.cpp` | keys, values, indexer keys | 32K x 2 sessions: 8.4 -> ~4.2 GiB at 8 bits: VRAM for ~experts | M-L | block-sparse: decode reads ~2,176 cells (no bandwidth gain) |

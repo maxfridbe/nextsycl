@@ -8,5 +8,6 @@ license.workspace = true
 [dependencies]
 nextsycl-core.workspace = true
 nextsycl-gguf.workspace = true
+nextsycl-kvquant.workspace = true
 nextsycl-llm.workspace = true
 nextsycl-tok.workspace = true

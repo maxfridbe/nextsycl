@@ -1614,6 +1614,7 @@ version = "0.0.0"
 dependencies = [
  "nextsycl-core",
  "nextsycl-gguf",
+ "nextsycl-kvquant",
  "nextsycl-llm",
  "nextsycl-tok",
 ]
