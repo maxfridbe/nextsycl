@@ -92,6 +92,11 @@ pub struct Vae {
     pub bytes: u64,
     /// the card's memory in use at its highest through the last decode (sampled at each latent frame's end)
     pub peak: std::sync::atomic::AtomicU64,
+    /// allocation ns, allocations, wait ns, waits (the decode's profile)
+    prof: [std::sync::atomic::AtomicU64; 4],
+    /// buffers done with but perhaps still read by queued work: freed at the next wait (the end of a residual block,
+    /// of a chunk) instead of a wait each
+    junk: std::sync::Mutex<Vec<DevBuf>>,
 }
 
 /// The decode's running state: each stream convolution's last two input frames, by its order in the pass
@@ -195,7 +200,43 @@ impl Vae {
         }
         gpu.sync()?;
         log(format!("cosmos3 vae: decoder{} {:.2} GiB half on {} in {:.1} s", if enc.is_some() { " and encoder" } else { "" }, bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64()));
-        Ok(Vae { k, pq, conv_in, mid: (m0, ag, aq, ap, m1), blocks, enc, norm_out, conv_out, mean, std, bytes, peak: Default::default() })
+        Ok(Vae { k, pq, conv_in, mid: (m0, ag, aq, ap, m1), blocks, enc, norm_out, conv_out, mean, std, bytes, peak: Default::default(), prof: Default::default(), junk: Default::default() })
+    }
+
+    /// A buffer, its allocation timed (the decode's profile)
+    fn alloc(&self, n: usize) -> Result<DevBuf> {
+        let t = std::time::Instant::now();
+        let b = DevBuf::new(&self.k.gpu, n);
+        self.prof[0].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.prof[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        b
+    }
+
+    /// A buffer to free at the next wait
+    fn junk(&self, b: DevBuf) {
+        if let Ok(mut j) = self.junk.lock() {
+            j.push(b);
+        }
+    }
+
+    /// The queue drained (then the junk freed), the wait timed
+    fn sync(&self) -> Result<()> {
+        let t = std::time::Instant::now();
+        let r = self.k.gpu.sync();
+        if r.is_ok() {
+            if let Ok(mut j) = self.junk.lock() {
+                j.clear();
+            }
+        }
+        self.prof[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.prof[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+
+    /// The last decode's allocations and waits: (count, seconds) each, and resets them
+    pub fn profile(&self) -> ((u64, f64), (u64, f64)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        ((self.prof[1].swap(0, Relaxed), self.prof[0].swap(0, Relaxed) as f64 / 1e9), (self.prof[3].swap(0, Relaxed), self.prof[2].swap(0, Relaxed) as f64 / 1e9))
     }
 
     fn nsd(&self, nsd: &Nsd) -> Result<()> {
@@ -211,7 +252,6 @@ impl Vae {
     /// A causal stream convolution of x [t, h, w, ci] -> [t, h, w, co]
     #[allow(clippy::too_many_arguments)]
     fn causal(&self, nsd: &Nsd, c: &Conv, s: &mut Streams, x: &DevBuf, t: usize, h: usize, w: usize) -> Result<DevBuf> {
-        let gpu = &self.k.gpu;
         let slot = s.at;
         s.at += 1;
         if s.prev.len() <= slot {
@@ -219,14 +259,14 @@ impl Vae {
         }
         let sp = c.kh / 2;
         let (hp, wp) = (h + 2 * sp, w + 2 * sp);
-        let pad = DevBuf::new(gpu, (t + 2) * hp * wp * c.ci * 2)?;
+        let pad = self.alloc((t + 2) * hp * wp * c.ci * 2)?;
         let prev = s.prev[slot].as_ref().map_or(none(), |b| b.ptr() as P);
         self.k.pad_stream(prev, x.ptr(), t, h, w, c.ci, sp, pad.ptr())?;
-        let out = DevBuf::new(gpu, t * h * w * c.co * 2)?;
+        let out = self.alloc(t * h * w * c.co * 2)?;
         nsd.conv3d_ex(pad.ptr(), Dt::F16, (t + 2, hp, wp), c.ci, c.w.ptr(), c.co, (c.kt, c.kh, c.kh), (1, 1, 1), c.b.ptr(), out.ptr())?;
         // the last two input frames go on
         let fr = h * w * c.ci * 2;
-        let keep = DevBuf::new(gpu, 2 * fr)?;
+        let keep = self.alloc(2 * fr)?;
         if t >= 2 {
             keep.copy_within(0, x, (t - 2) * fr, 2 * fr)?;
         } else {
@@ -236,35 +276,37 @@ impl Vae {
             }
             keep.copy_within(fr, x, 0, fr)?;
         }
-        gpu.sync()?;
-        s.prev[slot] = Some(keep);
+        // (freed at the next wait: the pad and the old frames may still be read by the queued convolution)
+        if let Some(old) = s.prev[slot].replace(keep) {
+            self.junk(old);
+        }
+        self.junk(pad);
         Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn res(&self, nsd: &Nsd, r: &Res, s: &mut Streams, x: &DevBuf, t: usize, h: usize, w: usize) -> Result<DevBuf> {
-        let gpu = &self.k.gpu;
         let n = t * h * w;
         let ci = r.c1.ci;
         let co = r.c2.co;
-        let y = DevBuf::new(gpu, n * ci * 2)?;
+        let y = self.alloc(n * ci * 2)?;
         self.k.rms_channels(x.ptr(), n, ci, r.n1.ptr(), true, y.ptr())?;
         let y = self.causal(nsd, &r.c1, s, &y, t, h, w)?;
-        let z = DevBuf::new(gpu, n * co * 2)?;
+        let z = self.alloc(n * co * 2)?;
         self.k.rms_channels(y.ptr(), n, co, r.n2.ptr(), true, z.ptr())?;
-        gpu.sync()?;
-        drop(y);
+        self.junk(y);
         let out = self.causal(nsd, &r.c2, s, &z, t, h, w)?;
-        drop(z);
+        self.junk(z);
         match &r.sc {
             Some(c) => {
-                let hh = DevBuf::new(gpu, n * co * 2)?;
+                let hh = self.alloc(n * co * 2)?;
                 self.lin(nsd, c, x.ptr(), n, hh.ptr())?;
                 nsd.gate_add(out.ptr(), Dt::F16, n, co, hh.ptr(), Dt::F16, none(), none())?;
+                self.junk(hh);
             }
             None => nsd.gate_add(out.ptr(), Dt::F16, n, co, x.ptr(), Dt::F16, none(), none())?,
         }
-        gpu.sync()?;
+        self.sync()?;
         Ok(out)
     }
 
@@ -274,11 +316,11 @@ impl Vae {
         let (_, g, qkv, proj, _) = mid;
         let c = proj.co;
         let p = h * w;
-        let xn = DevBuf::new(gpu, t * p * c * 2)?;
+        let xn = self.alloc(t * p * c * 2)?;
         self.k.rms_channels(x.ptr(), t * p, c, g.ptr(), false, xn.ptr())?;
-        let q = DevBuf::new(gpu, p * 3 * c * 2)?;
-        let o = DevBuf::new(gpu, p * c * 2)?;
-        let y = DevBuf::new(gpu, p * c * 2)?;
+        let q = self.alloc(p * 3 * c * 2)?;
+        let o = self.alloc(p * c * 2)?;
+        let y = self.alloc(p * c * 2)?;
         for f in 0..t {
             // SAFETY: frame f of xn and x.
             let (xf, xo) = unsafe { (xn.ptr().cast::<u16>().add(f * p * c), x.ptr().cast::<u16>().add(f * p * c)) };
@@ -308,9 +350,9 @@ impl Vae {
         }
         let pb = DevBuf::from_f32(gpu, px)?;
         let (h2, w2) = (hh / 2, ww / 2);
-        let xin = DevBuf::new(gpu, f * h2 * w2 * 12 * 2)?;
+        let xin = self.alloc(f * h2 * w2 * 12 * 2)?;
         self.k.patch_in(pb.ptr(), f, hh, ww, xin.ptr())?;
-        gpu.sync()?;
+        self.sync()?;
         drop(pb);
         let t_lat = (f - 1) / 4 + 1;
         let (lh, lw) = (hh / 16, ww / 16);
@@ -322,7 +364,7 @@ impl Vae {
             s.at = 0;
             let (f0, tc) = if i == 0 { (0, 1) } else { (1 + 4 * (i - 1), 4) };
             let fr = h2 * w2 * 12 * 2;
-            let x = DevBuf::new(gpu, tc * fr)?;
+            let x = self.alloc(tc * fr)?;
             x.copy_within(0, &xin, f0 * fr, tc * fr)?;
             let mut x = self.causal(nsd, &e.conv_in, &mut s, &x, tc, h2, w2)?;
             let (mut t, mut h, mut w) = (tc, h2, w2);
@@ -333,38 +375,38 @@ impl Vae {
                 y = self.res(nsd, &b.res[1], &mut s, &y, t, h, w)?;
                 let c = b.avg.1;
                 if let Some(cv) = &b.conv {
-                    let pd = DevBuf::new(gpu, t * (h + 1) * (w + 1) * c * 2)?;
+                    let pd = self.alloc(t * (h + 1) * (w + 1) * c * 2)?;
                     self.k.pad_rb(y.ptr(), t, h, w, c, pd.ptr())?;
-                    let o = DevBuf::new(gpu, t * (h / 2) * (w / 2) * c * 2)?;
+                    let o = self.alloc(t * (h / 2) * (w / 2) * c * 2)?;
                     nsd.conv3d_ex(pd.ptr(), Dt::F16, (t, h + 1, w + 1), c, cv.w.ptr(), cv.co, (1, 3, 3), (1, 2, 2), cv.b.ptr(), o.ptr())?;
-                    gpu.sync()?;
+                    self.sync()?;
                     drop(pd);
                     h /= 2;
                     w /= 2;
                     y = o;
                     if let Some(tcv) = &b.time {
                         let fb = h * w * c * 2;
-                        let last = DevBuf::new(gpu, fb)?;
+                        let last = self.alloc(fb)?;
                         last.copy_within(0, &y, (t - 1) * fb, fb)?;
                         if let Some(prev) = tlast[bi].take() {
                             // [the stream's last frame | the chunk] -> kernel 3, stride 2, no padding
-                            let cat = DevBuf::new(gpu, (t + 1) * fb)?;
+                            let cat = self.alloc((t + 1) * fb)?;
                             cat.copy_within(0, &prev, 0, fb)?;
                             cat.copy_within(fb, &y, 0, t * fb)?;
                             let to = (t + 1 - 3) / 2 + 1;
-                            let o = DevBuf::new(gpu, to * fb)?;
+                            let o = self.alloc(to * fb)?;
                             nsd.conv3d_ex(cat.ptr(), Dt::F16, (t + 1, h, w), c, tcv.w.ptr(), tcv.co, (3, 1, 1), (2, 1, 1), tcv.b.ptr(), o.ptr())?;
-                            gpu.sync()?;
+                            self.sync()?;
                             t = to;
                             y = o;
                         }
-                        gpu.sync()?;
+                        self.sync()?;
                         tlast[bi] = Some(last);
                     }
                 }
                 let (ci, co, ft, fs) = b.avg;
                 self.k.avgdown_add(y.ptr(), xc.ptr(), t0, h0, w0, ci, co, ft, fs)?;
-                gpu.sync()?;
+                self.sync()?;
                 drop(xc);
                 x = y;
             }
@@ -374,12 +416,12 @@ impl Vae {
             x = self.res(nsd, m1, &mut s, &x, t, h, w)?;
             let n = t * h * w;
             let cn = e.norm_out.len / 4;
-            let y = DevBuf::new(gpu, n * cn * 2)?;
+            let y = self.alloc(n * cn * 2)?;
             self.k.rms_channels(x.ptr(), n, cn, e.norm_out.ptr(), true, y.ptr())?;
             let o = self.causal(nsd, &e.conv_out, &mut s, &y, t, h, w)?;
-            let q = DevBuf::new(gpu, n * 96 * 2)?;
+            let q = self.alloc(n * 96 * 2)?;
             self.lin(nsd, &e.quant, o.ptr(), n, q.ptr())?;
-            let qf = DevBuf::new(gpu, n * 96 * 4)?;
+            let qf = self.alloc(n * 96 * 4)?;
             self.k.to_float(q.ptr(), qf.ptr(), n * 96)?;
             let v = qf.to_f32()?;
             if t != 1 || h != lh || w != lw {
@@ -410,11 +452,11 @@ impl Vae {
                 z[i * 48 + c] = f32_to_f16(lat[c * t * hw + i] * self.std[c] + self.mean[c]);
             }
         }
-        let zb = DevBuf::new(gpu, z.len() * 2)?;
+        let zb = self.alloc(z.len() * 2)?;
         zb.write(0, bytes_of(&z))?;
-        let x0 = DevBuf::new(gpu, z.len() * 2)?;
+        let x0 = self.alloc(z.len() * 2)?;
         self.lin(nsd, &self.pq, zb.ptr(), t * hw, x0.ptr())?;
-        gpu.sync()?;
+        self.sync()?;
         drop(zb);
         let frames = 4 * (t - 1) + 1;
         let (oh, ow) = (16 * h, 16 * w);
@@ -426,7 +468,7 @@ impl Vae {
         for i in 0..t {
             s.at = 0;
             let first = i == 0;
-            let x = DevBuf::new(gpu, hw * 48 * 2)?;
+            let x = self.alloc(hw * 48 * 2)?;
             x.copy_within(0, &x0, i * hw * 48 * 2, hw * 48 * 2)?;
             let mut x = self.causal(nsd, &self.conv_in, &mut s, &x, 1, h, w)?;
             let (m0, _, _, _, m1) = &self.mid;
@@ -450,10 +492,10 @@ impl Vae {
                     if let Some(tc) = &u.time {
                         if started[bi] {
                             let tt = self.causal(nsd, tc, &mut s, &y, ft, fh, fw)?;
-                            let il = DevBuf::new(gpu, 2 * ft * fh * fw * c * 2)?;
+                            let il = self.alloc(2 * ft * fh * fw * c * 2)?;
                             self.k.time_interleave(tt.ptr(), ft, fh * fw, c, il.ptr())?;
                             ft *= 2;
-                            gpu.sync()?;
+                            self.sync()?;
                             y = il.view(0, il.len)?;
                             il_keep = Some(il);
                         } else {
@@ -462,13 +504,13 @@ impl Vae {
                             started[bi] = true;
                         }
                     }
-                    let up = DevBuf::new(gpu, ft * 4 * fh * fw * c * 2)?;
+                    let up = self.alloc(ft * 4 * fh * fw * c * 2)?;
                     self.k.up2(y.ptr(), ft, fh, fw, c, up.ptr())?;
-                    let o = DevBuf::new(gpu, ft * 4 * fh * fw * u.conv.co * 2)?;
+                    let o = self.alloc(ft * 4 * fh * fw * u.conv.co * 2)?;
                     nsd.conv2d(up.ptr(), Dt::F16, ft, 2 * fh, 2 * fw, c, u.conv.w.ptr(), u.conv.co, 3, u.conv.b.ptr(), o.ptr())?;
                     fh *= 2;
                     fw *= 2;
-                    gpu.sync()?;
+                    self.sync()?;
                     drop(up);
                     drop(il_keep.take());
                     y = o.view(0, o.len)?;
@@ -478,7 +520,7 @@ impl Vae {
                     let skip = if first { ftf - 1 } else { 0 };
                     self.k.dupup_add(y.ptr(), xin.ptr(), tin, hin, win, ci, co, ftf, 2, skip)?;
                 }
-                gpu.sync()?;
+                self.sync()?;
                 drop(xin);
                 x = match own {
                     Some(o) => o,
@@ -486,13 +528,13 @@ impl Vae {
                 };
             }
             let n = ft * fh * fw;
-            let y = DevBuf::new(gpu, n * self.norm_out.len / 4 * 2)?;
+            let y = self.alloc(n * self.norm_out.len / 4 * 2)?;
             self.k.rms_channels(x.ptr(), n, self.norm_out.len / 4, self.norm_out.ptr(), true, y.ptr())?;
             let o = self.causal(nsd, &self.conv_out, &mut s, &y, ft, fh, fw)?;
             if let Ok((tot, Some(free))) = gpu.memory() {
                 self.peak.fetch_max(tot - free, std::sync::atomic::Ordering::Relaxed);
             }
-            let px = DevBuf::new(gpu, 3 * ft * 4 * fh * fw * 4)?;
+            let px = self.alloc(3 * ft * 4 * fh * fw * 4)?;
             self.k.unpatch_out(o.ptr(), ft, fh, fw, px.ptr())?;
             let v = px.to_f32()?;
             let plane = 4 * fh * fw;

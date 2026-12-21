@@ -507,8 +507,13 @@ impl Cosmos3 {
         // the uncond pass in the second card's own process (NS_C3_SPLIT=process), or a thread here
         let remote = if guided { self.remote.as_ref() } else { None };
         let two = (self.cards.len() > 1 || remote.is_some()) && guided;
+        // (with the worker the longer prompt's pass - the negative's, NVIDIA's ~3,500 tokens - stays on card 0, the faster;
+        // the other goes to the worker)
+        let (here, there) = if ui.len() > ci.len() { (&ui, &ci) } else { (&ci, &ui) };
         let branches: Vec<(&Card, &Vec<u32>)> = if guided && remote.is_none() {
             vec![(&self.cards[0], &ci), (if two { &self.cards[1] } else { &self.cards[0] }, &ui)]
+        } else if remote.is_some() {
+            vec![(&self.cards[0], here)]
         } else {
             vec![(&self.cards[0], &ci)]
         };
@@ -516,8 +521,7 @@ impl Cosmos3 {
         let caches: Vec<dit::UndCache> = std::thread::scope(|s| {
             let hs: Vec<_> = branches.iter().map(|(c, ids)| s.spawn(move || c.dit.understand(host, ids))).collect();
             let rr = remote.map(|r| {
-                let ui = &ui;
-                s.spawn(move || r.lock().map_err(|_| Error("the worker's lock".into()))?.call(&json!({"cmd": "prompt", "ids": ui}), &[]))
+                s.spawn(move || r.lock().map_err(|_| Error("the worker's lock".into()))?.call(&json!({"cmd": "prompt", "ids": there}), &[]))
             });
             let c = hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("a prompt pass panicked".into())))).collect::<Result<Vec<_>>>();
             if let Some(h) = rr {
@@ -526,9 +530,9 @@ impl Cosmos3 {
             c
         })?;
         if let Some(r) = remote {
-            let pos = prompt::positions(ui.len(), grid, a.fps, ns);
+            let pos = prompt::positions(there.len(), grid, a.fps, ns);
             r.lock().map_err(|_| Error("the worker's lock".into()))?
-                .call(&json!({"cmd": "prep", "m": nv + ns, "cache": a.cache.is_some()}), &prompt::rope(&pos, ui.len(), ui.len() + nv + ns))?;
+                .call(&json!({"cmd": "prep", "m": nv + ns, "cache": a.cache.is_some()}), &prompt::rope(&pos, there.len(), there.len() + nv + ns))?;
         }
         let prompt_s = t0.elapsed().as_secs_f64();
         log(format!("cosmos3: prompts {} / {} tokens in {prompt_s:.1} s", ci.len(), ui.len()));
@@ -582,7 +586,9 @@ impl Cosmos3 {
                                     r.lock().map(|x| x.gpu).unwrap_or(1), t_step.elapsed().as_secs_f64()));
                     }
                     let (uv, us) = ru.split_at(nv * dit::PATCH_DIM);
-                    Ok(vec![lv?, (uv.to_vec(), us.to_vec())])
+                    let rem = (uv.to_vec(), us.to_vec());
+                    // [cond, uncond]
+                    Ok(if std::ptr::eq(here, &ci) { vec![lv?, rem] } else { vec![rem, lv?] })
                 })?
             } else if two {
                 std::thread::scope(|s| {
@@ -673,6 +679,8 @@ impl Cosmos3 {
             Ok((px, audio))
         })?;
         let decode_s = t2.elapsed().as_secs_f64();
+        let ((na, sa), (nw, sw)) = self.vae.profile();
+        log(format!("cosmos3: the VAE's decode: {na} allocations ({sa:.2} s), {nw} waits ({sw:.2} s)"));
         let (audio, sound_s) = match audio {
             Some((a, s)) => (Some(a), s),
             None => (None, 0.0),
