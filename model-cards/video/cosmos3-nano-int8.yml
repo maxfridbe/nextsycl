@@ -21,6 +21,7 @@ env:
   NS_C3_CFG: '6'
   NS_C3_STEPS: '35'
   NS_C3_SOUND: 'on'
+  NS_C3_PACKED: '{packed}'          # the packed transformer (made by pull: local below)
 files:
   transformer-index:
     key: cosmos3-nano-transformer-index
@@ -94,8 +95,14 @@ files:
     size: 11422654
     sha256: aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4
     path: cosmos3-nano/text_tokenizer/tokenizer.json
+  negative-prompt:               # NVIDIA's recommended negative prompt (the README's examples pass it), the default negative
+    key: cosmos3-nano-negative-prompt
+    url: https://huggingface.co/nvidia/Cosmos3-Nano/resolve/2cb71cf6eccc2a8146b1fe1de958835cdb6266d1/assets/negative_prompt.json
+    size: 15379
+    sha256: 7a60bd0c1335641cddd8b3ae66de767d2282f08861324f0ebe850e613af6a3a1
+    path: cosmos3-nano/assets/negative_prompt.json
 local:
-  denoiser:
+  packed:
     # made on the machine, deterministic: 14,566,946,792 bytes, sha256 05429d2f76b12730942f10103e1e18ee3d14c5d81bff81ab1964104d530e5ae4
     path: cosmos3-nano/transformer/cosmos3-nano-transformer-int8.safetensors
     about: 'the transformer packed for the engine (int8 rows over float32 scales, the reasoner''s lm_head and the action heads left out), 14.6 GB, made by `nextsycl video cosmos3-pack` from the seven bfloat16 shards (no GPU, ~9 min from a hard disk): `models pull` and `models refresh` make it (make below); the shards may go afterwards.'

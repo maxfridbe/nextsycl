@@ -51,6 +51,18 @@ int ns_video_c3_time_interleave(ns_gpu* g, const void* x, int64_t T, int64_t P, 
  * c 4 + a 2 + b) -> out float32 PLANAR [3, F, 2h, 2w] = clamp(x, -1, 1) / 2 + 1/2 */
 int ns_video_c3_unpatch_out(ns_gpu* g, const void* x, int64_t F, int64_t h, int64_t w, float* out);
 
+/* ---- the video VAE's encoder (Wan2.2's, for image / video conditioning) ------------------------------------------- */
+/* the encoder's input: frames float32 PLANAR [3, F, H, W] in [-1, 1] -> out half [F, H/2, W/2, 12], channel
+ * c 4 + a 2 + b holding colour c at pixel (2y + b, 2x + a) (patchify, patch 2) */
+int ns_video_c3_patch_in(ns_gpu* g, const float* x, int64_t F, int64_t H, int64_t W, void* out);
+/* out [N, H + 1, W + 1, C] = x [N, H, W, C] with a zero row below and a zero column right (ZeroPad2d((0, 1, 0, 1))) */
+int ns_video_c3_pad_rb(ns_gpu* g, const void* x, int64_t N, int64_t H, int64_t W, int64_t C, void* out);
+/* AvgDown3D added: out [To, H / fs, W / fs, Co] += the mean of x [T, H, W, Ci] over each output channel's group of
+ * g = Ci ft fs fs / Co merged channels, merged channel ((c ft + it) fs + ih) fs + iw reading x's channel c at frame
+ * t' ft + it - pad (zero before the first: pad = (ft - T % ft) % ft), row h' fs + ih, column w' fs + iw;
+ * To = (T + pad) / ft */
+int ns_video_c3_avgdown_add(ns_gpu* g, void* out, const void* x, int64_t T, int64_t H, int64_t W, int64_t Ci, int64_t Co, int64_t ft, int64_t fs);
+
 /* ---- the sound decoder's (Oobleck), float32 [C, L] -------------------------------------------------------------- */
 /* out = x + inv_beta[c] sin^2(alpha[c] x) (SnakeBeta, alpha and inv_beta = 1 / (beta + 1e-9) given per channel) */
 int ns_video_c3_snake_beta(ns_gpu* g, const float* x, int64_t C, int64_t L, const float* alpha, const float* inv_beta, float* out);

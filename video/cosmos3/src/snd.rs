@@ -107,7 +107,8 @@ impl Sound {
         let sn = snake("decoder.snake1")?;
         let conv2 = conv("decoder.conv2", false)?;
         gpu.sync()?;
-        log(format!("cosmos3 sound: decoder {:.2} GiB float32 on {} in {:.1} s", bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64()));
+        log(format!("cosmos3 sound: decoder {:.2} GiB float32 on {} in {:.1} s ({})", bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64(),
+                    if k.has_silo() { "the silo's convolutions" } else { "the shared convolutions" }));
         Ok(Sound { k, conv1, blocks, snake: sn, conv2, bytes })
     }
 
@@ -120,6 +121,11 @@ impl Sound {
     fn conv(&self, nsd: &Nsd, c: &Conv, x: &DevBuf, l: usize, dil: usize, pad: usize) -> Result<DevBuf> {
         let lo = l + 2 * pad - dil * (c.k - 1);
         let o = DevBuf::new(&self.k.gpu, c.co * lo * 4)?;
+        let bias = c.b.as_ref().map_or(none(), |b| b.ptr() as P);
+        if let Some(r) = self.k.conv1d(x.ptr(), c.ci, l, c.w.ptr(), c.co, c.k, bias, 1, dil, pad, o.ptr()) {
+            r?;
+            return Ok(o);
+        }
         nsd.conv1d(x.ptr(), 1, c.ci, l, c.w.ptr(), c.co, c.k, c.b.as_ref().map_or(none(), |b| b.ptr() as P), 1, dil, pad, o.ptr(), lo)?;
         Ok(o)
     }
@@ -136,8 +142,12 @@ impl Sound {
             let pad = b.stride.div_ceil(2);
             let lo = (l - 1) * b.stride - 2 * pad + b.up.k + b.stride % 2;
             let up = DevBuf::new(gpu, b.up.co * lo * 4)?;
-            nsd.conv_transpose1d(y.ptr(), 1, b.up.ci, l, b.up.w.ptr(), b.up.co, b.up.k, b.up.b.as_ref().map_or(none(), |b| b.ptr() as P), b.stride, pad,
-                                 up.ptr(), lo)?;
+            let bias = b.up.b.as_ref().map_or(none(), |b| b.ptr() as P);
+            match self.k.deconv1d(y.ptr(), b.up.ci, l, b.up.w.ptr(), b.up.co, b.up.k, bias, b.stride, pad, b.stride % 2, up.ptr()) {
+                Some(r) => r?,
+                None => nsd.conv_transpose1d(y.ptr(), 1, b.up.ci, l, b.up.w.ptr(), b.up.co, b.up.k, b.up.b.as_ref().map_or(none(), |b| b.ptr() as P), b.stride, pad,
+                                 up.ptr(), lo)?,
+            }
             gpu.sync()?;
             drop(y);
             l = lo;

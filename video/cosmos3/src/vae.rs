@@ -54,13 +54,37 @@ struct Block {
     dup: Option<(usize, usize, usize)>,
 }
 
+/// A mid block: a residual block, one-head attention (norm, qkv, proj), a residual block
+type Mid = (Res, DevBuf, Conv, Conv, Res);
+
+/// An encoder down block: residual blocks, a stride-2 downsample (and a time one: kernel 3 stride 2 over the stream's
+/// last frame and the chunk), and AvgDown3D's shortcut (in, out, time factor, space factor)
+struct Down {
+    res: Vec<Res>,
+    conv: Option<Conv>,
+    time: Option<Conv>,
+    avg: (usize, usize, usize, usize),
+}
+
+/// The encoder (WanEncoder3d with residual down blocks, dims 160 160 320 640 640) and quant_conv
+struct Enc {
+    conv_in: Conv,
+    blocks: Vec<Down>,
+    mid: Mid,
+    norm_out: DevBuf,
+    conv_out: Conv,
+    quant: Conv,
+}
+
 /// The decoder on one card
 pub struct Vae {
     k: K,
     pq: Conv,
     conv_in: Conv,
-    mid: (Res, DevBuf, Conv, Conv, Res),
+    mid: Mid,
     blocks: Vec<Block>,
+    /// the encoder (image and video conditioning), when the file has it
+    enc: Option<Enc>,
     norm_out: DevBuf,
     conv_out: Conv,
     mean: Vec<f32>,
@@ -128,6 +152,35 @@ impl Vae {
             let dup = if i < 3 { Some((dims[i], dims[i + 1], if temporal[i] { 2 } else { 1 })) } else { None };
             blocks.push(Block { res: r, up, dup });
         }
+        let enc = if st.tensor("encoder.conv_in.weight").is_some() {
+            let conv_in = conv("encoder.conv_in")?;
+            let dims = [160usize, 160, 320, 640, 640];
+            let temporal = [false, true, true];
+            let mut eb = Vec::new();
+            for i in 0..4 {
+                let p = format!("encoder.down_blocks.{i}");
+                let r = vec![res(&format!("{p}.resnets.0"), &mut conv)?, res(&format!("{p}.resnets.1"), &mut conv)?];
+                let down = i < 3;
+                let ft = if down && temporal[i] { 2 } else { 1 };
+                eb.push(Down {
+                    res: r,
+                    conv: if down { Some(conv(&format!("{p}.downsampler.resample.1"))?) } else { None },
+                    time: if down && temporal[i] { Some(conv(&format!("{p}.downsampler.time_conv"))?) } else { None },
+                    avg: (dims[i], dims[i + 1], ft, if down { 2 } else { 1 }),
+                });
+            }
+            let m0 = res("encoder.mid_block.resnets.0", &mut conv)?;
+            let ag = gamma("encoder.mid_block.attentions.0.norm.gamma")?;
+            let aq = conv("encoder.mid_block.attentions.0.to_qkv")?;
+            let ap = conv("encoder.mid_block.attentions.0.proj")?;
+            let m1 = res("encoder.mid_block.resnets.1", &mut conv)?;
+            let norm_out = gamma("encoder.norm_out.gamma")?;
+            let conv_out = conv("encoder.conv_out")?;
+            let quant = conv("quant_conv")?;
+            Some(Enc { conv_in, blocks: eb, mid: (m0, ag, aq, ap, m1), norm_out, conv_out, quant })
+        } else {
+            None
+        };
         let norm_out = gamma("decoder.norm_out.gamma")?;
         let conv_out = conv("decoder.conv_out")?;
         // the latents' normalization (vae/config.json)
@@ -141,8 +194,8 @@ impl Vae {
             (mean, std) = (LATENTS_MEAN.to_vec(), LATENTS_STD.to_vec());
         }
         gpu.sync()?;
-        log(format!("cosmos3 vae: decoder {:.2} GiB half on {} in {:.1} s", bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64()));
-        Ok(Vae { k, pq, conv_in, mid: (m0, ag, aq, ap, m1), blocks, norm_out, conv_out, mean, std, bytes, peak: Default::default() })
+        log(format!("cosmos3 vae: decoder{} {:.2} GiB half on {} in {:.1} s", if enc.is_some() { " and encoder" } else { "" }, bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64()));
+        Ok(Vae { k, pq, conv_in, mid: (m0, ag, aq, ap, m1), blocks, enc, norm_out, conv_out, mean, std, bytes, peak: Default::default() })
     }
 
     fn nsd(&self, nsd: &Nsd) -> Result<()> {
@@ -216,9 +269,9 @@ impl Vae {
     }
 
     /// The mid block's attention: one head over each frame's pixels
-    fn attn(&self, nsd: &Nsd, x: &DevBuf, t: usize, h: usize, w: usize) -> Result<()> {
+    fn attn(&self, nsd: &Nsd, mid: &Mid, x: &DevBuf, t: usize, h: usize, w: usize) -> Result<()> {
         let gpu = &self.k.gpu;
-        let (_, g, qkv, proj, _) = &self.mid;
+        let (_, g, qkv, proj, _) = mid;
         let c = proj.co;
         let p = h * w;
         let xn = DevBuf::new(gpu, t * p * c * 2)?;
@@ -237,6 +290,108 @@ impl Vae {
             nsd.gate_add(xo as M, Dt::F16, p, c, y.ptr(), Dt::F16, none(), none())?;
         }
         gpu.sync()
+    }
+
+    /// Whether it can encode (the file has the encoder)
+    pub fn can_encode(&self) -> bool {
+        self.enc.is_some()
+    }
+
+    /// Encode frames float32 PLANAR [3, F, H, W] in [-1, 1] (F = 4k + 1, sides multiples of 16) -> normalized latents
+    /// [48, T, H/16, W/16] (the posterior's mean, (mu - mean) / std: the pipeline's _encode_video), a chunk of frames
+    /// at a time as `_encode` (the first frame alone, then 4 at a time)
+    pub fn encode(&self, nsd: &Nsd, px: &[f32], f: usize, hh: usize, ww: usize) -> Result<Vec<f32>> {
+        let e = self.enc.as_ref().ok_or_else(|| Error("the VAE file has no encoder".into()))?;
+        let gpu = &self.k.gpu;
+        if px.len() != 3 * f * hh * ww || !(f - 1).is_multiple_of(4) || !hh.is_multiple_of(16) || !ww.is_multiple_of(16) {
+            return Err(Error(format!("encode: {} values for 3 x {f} x {hh} x {ww} (4k + 1 frames, sides of 16)", px.len())));
+        }
+        let pb = DevBuf::from_f32(gpu, px)?;
+        let (h2, w2) = (hh / 2, ww / 2);
+        let xin = DevBuf::new(gpu, f * h2 * w2 * 12 * 2)?;
+        self.k.patch_in(pb.ptr(), f, hh, ww, xin.ptr())?;
+        gpu.sync()?;
+        drop(pb);
+        let t_lat = (f - 1) / 4 + 1;
+        let (lh, lw) = (hh / 16, ww / 16);
+        let mut out = vec![0f32; 48 * t_lat * lh * lw];
+        let mut s = Streams { prev: Vec::new(), at: 0 };
+        // the time downsamples' last frame (after their spatial downsample), by block
+        let mut tlast: Vec<Option<DevBuf>> = vec![None, None, None, None];
+        for i in 0..t_lat {
+            s.at = 0;
+            let (f0, tc) = if i == 0 { (0, 1) } else { (1 + 4 * (i - 1), 4) };
+            let fr = h2 * w2 * 12 * 2;
+            let x = DevBuf::new(gpu, tc * fr)?;
+            x.copy_within(0, &xin, f0 * fr, tc * fr)?;
+            let mut x = self.causal(nsd, &e.conv_in, &mut s, &x, tc, h2, w2)?;
+            let (mut t, mut h, mut w) = (tc, h2, w2);
+            for (bi, b) in e.blocks.iter().enumerate() {
+                let xc = x.view(0, x.len)?;
+                let (t0, h0, w0) = (t, h, w);
+                let mut y = self.res(nsd, &b.res[0], &mut s, &x, t, h, w)?;
+                y = self.res(nsd, &b.res[1], &mut s, &y, t, h, w)?;
+                let c = b.avg.1;
+                if let Some(cv) = &b.conv {
+                    let pd = DevBuf::new(gpu, t * (h + 1) * (w + 1) * c * 2)?;
+                    self.k.pad_rb(y.ptr(), t, h, w, c, pd.ptr())?;
+                    let o = DevBuf::new(gpu, t * (h / 2) * (w / 2) * c * 2)?;
+                    nsd.conv3d_ex(pd.ptr(), Dt::F16, (t, h + 1, w + 1), c, cv.w.ptr(), cv.co, (1, 3, 3), (1, 2, 2), cv.b.ptr(), o.ptr())?;
+                    gpu.sync()?;
+                    drop(pd);
+                    h /= 2;
+                    w /= 2;
+                    y = o;
+                    if let Some(tcv) = &b.time {
+                        let fb = h * w * c * 2;
+                        let last = DevBuf::new(gpu, fb)?;
+                        last.copy_within(0, &y, (t - 1) * fb, fb)?;
+                        if let Some(prev) = tlast[bi].take() {
+                            // [the stream's last frame | the chunk] -> kernel 3, stride 2, no padding
+                            let cat = DevBuf::new(gpu, (t + 1) * fb)?;
+                            cat.copy_within(0, &prev, 0, fb)?;
+                            cat.copy_within(fb, &y, 0, t * fb)?;
+                            let to = (t + 1 - 3) / 2 + 1;
+                            let o = DevBuf::new(gpu, to * fb)?;
+                            nsd.conv3d_ex(cat.ptr(), Dt::F16, (t + 1, h, w), c, tcv.w.ptr(), tcv.co, (3, 1, 1), (2, 1, 1), tcv.b.ptr(), o.ptr())?;
+                            gpu.sync()?;
+                            t = to;
+                            y = o;
+                        }
+                        gpu.sync()?;
+                        tlast[bi] = Some(last);
+                    }
+                }
+                let (ci, co, ft, fs) = b.avg;
+                self.k.avgdown_add(y.ptr(), xc.ptr(), t0, h0, w0, ci, co, ft, fs)?;
+                gpu.sync()?;
+                drop(xc);
+                x = y;
+            }
+            let (m0, _, _, _, m1) = &e.mid;
+            x = self.res(nsd, m0, &mut s, &x, t, h, w)?;
+            self.attn(nsd, &e.mid, &x, t, h, w)?;
+            x = self.res(nsd, m1, &mut s, &x, t, h, w)?;
+            let n = t * h * w;
+            let cn = e.norm_out.len / 4;
+            let y = DevBuf::new(gpu, n * cn * 2)?;
+            self.k.rms_channels(x.ptr(), n, cn, e.norm_out.ptr(), true, y.ptr())?;
+            let o = self.causal(nsd, &e.conv_out, &mut s, &y, t, h, w)?;
+            let q = DevBuf::new(gpu, n * 96 * 2)?;
+            self.lin(nsd, &e.quant, o.ptr(), n, q.ptr())?;
+            let qf = DevBuf::new(gpu, n * 96 * 4)?;
+            self.k.to_float(q.ptr(), qf.ptr(), n * 96)?;
+            let v = qf.to_f32()?;
+            if t != 1 || h != lh || w != lw {
+                return Err(Error(format!("encode: chunk {i} made {t} x {h} x {w}, not 1 x {lh} x {lw}")));
+            }
+            for c in 0..48 {
+                for p in 0..lh * lw {
+                    out[(c * t_lat + i) * lh * lw + p] = (v[p * 96 + c] - self.mean[c]) / self.std[c];
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Decode normalized latents [48, T, h, w] (the transformer's) -> frames float32 planar [3, F, 16h, 16w] in [0, 1]
@@ -276,7 +431,7 @@ impl Vae {
             let mut x = self.causal(nsd, &self.conv_in, &mut s, &x, 1, h, w)?;
             let (m0, _, _, _, m1) = &self.mid;
             x = self.res(nsd, m0, &mut s, &x, 1, h, w)?;
-            self.attn(nsd, &x, 1, h, w)?;
+            self.attn(nsd, &self.mid, &x, 1, h, w)?;
             x = self.res(nsd, m1, &mut s, &x, 1, h, w)?;
             let (mut ft, mut fh, mut fw) = (1usize, h, w);
             for (bi, b) in self.blocks.iter().enumerate() {

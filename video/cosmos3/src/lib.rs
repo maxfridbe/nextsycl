@@ -21,12 +21,14 @@ pub mod prompt;
 pub mod sched;
 pub mod snd;
 pub mod vae;
+pub mod worker;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use nextsycl_core::{DevBuf, Gpu};
+use nextsycl_diffusion::Picture;
 use nextsycl_diffusion::kernels::Nsd;
 use nextsycl_tok::Tokenizer;
 use nextsycl_video::{At, Clip, Defaults, EngineOption, Error, JobCtl, LoadOptions, ModelFiles, Progress, Result, Sampler, Schedule, VideoEngine,
@@ -34,8 +36,10 @@ use nextsycl_video::{At, Clip, Defaults, EngineOption, Error, JobCtl, LoadOption
 use serde_json::{json, Value};
 
 pub const ARCH: &str = "cosmos3";
-/// the packed transformer, the video VAE (+ its config), the sound tokenizer, the text tokenizer
-pub const ROLES: &[&str] = &["denoiser", "vae", "audio-vae", "tokenizer"];
+/// the transformer's shards (by their index: the generation pathway exact), the video VAE (+ its config), the sound
+/// tokenizer, the text tokenizer; the packed transformer (int8 rows: the prompt pathway) is the `denoiser` role or the
+/// NS_C3_PACKED setting (a model card's made-locally part)
+pub const ROLES: &[&str] = &["transformer-index", "vae", "audio-vae", "tokenizer"];
 
 pub(crate) const GIB: f64 = (1u64 << 30) as f64;
 
@@ -51,11 +55,19 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "gen", env: "NS_C3_GEN", value: "exact|int8",
                    help: "the generation pathway's weights: exact (the bfloat16 shards, when the card has them; the default) or int8 (the packed file's rows)",
                    at: At::Load },
-    EngineOption { name: "mm", env: "NS_C3_MM", value: "half|int8",
-                   help: "the generation pathway's products: half (the default) or int8 (the packed rows on the int8 matrix engine, activations quantized a row at a time: faster, approximate)",
+    EngineOption { name: "mm", env: "NS_C3_MM", value: "half|int8|w8",
+                   help: "the generation pathway's products: half (the default), int8 (the packed rows on the int8 matrix engine, activations quantized a row at a time: faster, approximate) or w8 (the packed rows widened to half inside the product: the silo's weight-only int8, 6.5 GB less on the card)",
+                   at: At::Load },
+    EngineOption { name: "cache", env: "NS_C3_CACHE", value: "SPEC",
+                   help: "step caching (approximate): off (default), deepcache (steps 30-90%, every 3rd full, layers 1-34 reused), deepcache:START,END,INTERVAL,A,B",
+                   at: At::Both },
+    EngineOption { name: "split", env: "NS_C3_SPLIT", value: "process|thread",
+                   help: "two cards: the second card's guidance pass in its own process (this program again, NS_C3_WORKER) or a thread of this one (the default)",
                    at: At::Load },
     EngineOption { name: "fps", env: "NS_C3_FPS", value: "X", help: "the clip's frame rate (default 24)", at: At::Both },
-    EngineOption { name: "negative", env: "", value: "TEXT", help: "the negative prompt (default empty, as the pipeline)", at: At::Request },
+    EngineOption { name: "negative", env: "NS_C3_NEGATIVE", value: "nvidia|empty",
+                   help: "the negative prompt when a request gives none: nvidia (NVIDIA's recommended one, the card's negative-prompt file; the default) or empty (the pipeline's own default)",
+                   at: At::Load },
     EngineOption { name: "templates", env: "NS_C3_TEMPLATES", value: "on|off",
                    help: "append the duration and resolution sentences to the prompts (default on; NVIDIA's JSON prompts turn them off)", at: At::Both },
 ];
@@ -89,6 +101,53 @@ pub struct Ask {
     pub sound: bool,
     pub flow: Option<f64>,
     pub templates: bool,
+    /// image to video: the picture the clip starts on (latent frame 0 held)
+    pub image: Option<Picture>,
+    /// video to video: the clip's frames [n, H, W, 3] in [0, 1] (already at the canvas) and how many
+    pub video: Option<(Vec<f32>, usize)>,
+    /// the latent frames a video holds (default 0, 1: its first 5 frames), and whether they are its first or last
+    pub cond_frames: Vec<usize>,
+    pub keep_last: bool,
+    /// step caching (approximate: docs/ports/cosmos3-nano.md)
+    pub cache: Option<StepCaching>,
+}
+
+/// DeepCache over the layer stack: from step `start` to `end` every `interval`-th step runs every layer and keeps the
+/// change of layers a..b; the others add it back instead of running them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepCaching {
+    pub start: usize,
+    pub end: usize,
+    pub interval: usize,
+    pub a: usize,
+    pub b: usize,
+}
+
+impl StepCaching {
+    /// off | deepcache (steps 30%..90% of them, every 3rd full, layers 1..35 cached) | deepcache:START,END,INTERVAL,A,B
+    pub fn parse(v: &str, steps: usize) -> std::result::Result<Option<StepCaching>, String> {
+        let v = v.trim();
+        if v.is_empty() || v == "off" || v == "0" {
+            return Ok(None);
+        }
+        if v == "deepcache" || v == "on" {
+            return Ok(Some(StepCaching { start: (steps * 3).div_ceil(10), end: steps * 9 / 10, interval: 3, a: 1, b: dit::LAYERS - 1 }));
+        }
+        let bad = || format!("cache={v}: off, deepcache or deepcache:START,END,INTERVAL,A,B");
+        let n: Vec<usize> = v.strip_prefix("deepcache:").ok_or_else(bad)?.split(',').map(|x| x.trim().parse().map_err(|_| bad())).collect::<std::result::Result<_, _>>()?;
+        match n[..] {
+            [start, end, interval, a, b] if a < b && b <= dit::LAYERS && interval > 0 => Ok(Some(StepCaching { start, end, interval, a, b })),
+            _ => Err(bad()),
+        }
+    }
+
+    /// What step i does
+    pub fn at(&self, i: usize) -> Option<(usize, usize, dit::StepCache)> {
+        if i < self.start || i >= self.end {
+            return None;
+        }
+        Some((self.a, self.b, if (i - self.start).is_multiple_of(self.interval) { dit::StepCache::Store } else { dit::StepCache::Reuse }))
+    }
 }
 
 /// What came out
@@ -113,8 +172,17 @@ struct Card {
     dit: dit::Dit,
 }
 
+/// How two cards share the guidance's passes: threads of this process, or the second card's own process
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Split {
+    Thread,
+    Process,
+}
+
 pub struct Cosmos3 {
     cards: Vec<Card>,
+    /// the second card's process (NS_C3_SPLIT=process)
+    remote: Option<std::sync::Mutex<worker::Remote>>,
     host: dit::Host,
     vae: vae::Vae,
     snd: Option<snd::Sound>,
@@ -125,6 +193,11 @@ pub struct Cosmos3 {
     sound: bool,
     fps: f32,
     templates: bool,
+    /// NVIDIA's recommended negative prompt (assets/negative_prompt.json as json.dumps writes it), the default
+    /// negative when the card has the file and NS_C3_NEGATIVE is not `empty`
+    neg_default: Option<String>,
+    /// step caching's default spec (NS_C3_CACHE)
+    cache: String,
     load_s: f64,
     loaded: Instant,
 }
@@ -171,6 +244,96 @@ pub fn unpatchify(tok: &[f32], t: usize, h: usize, w: usize) -> Vec<f32> {
     out
 }
 
+/// latents [48, T, hw]: frames `held` set to x0's (mask x0 + (1 - mask) noise)
+fn hold(lat: &mut [f32], x0: &[f32], held: &[usize], t: usize, hw: usize) {
+    for c in 0..48 {
+        for f in held {
+            let at = (c * t + f) * hw;
+            lat[at..at + hw].copy_from_slice(&x0[at..at + hw]);
+        }
+    }
+}
+
+/// A picture as the pipeline's _preprocess_conditioning_image makes it: scaled to cover width x height (antialiased
+/// bilinear, as F.interpolate(antialias=True), in float), cropped in the middle, rounded to whole levels; [H, W, 3]
+/// in [0, 1]
+pub fn cover(p: &Picture, width: usize, height: usize) -> Vec<f32> {
+    let rgb = p.rgb();
+    let (sw, sh) = (rgb.width as usize, rgb.height as usize);
+    let scale = (width as f64 / sw as f64).max(height as f64 / sh as f64);
+    let (rh, rw) = ((scale * sh as f64).ceil() as usize, (scale * sw as f64).ceil() as usize);
+    let src: Vec<f32> = rgb.data.iter().map(|v| *v as f32).collect();
+    let r = resize_aa(&src, sw, sh, 3, rw, rh);
+    let top = ((rh - height) as f64 / 2.0).round_ties_even() as usize;
+    let left = ((rw - width) as f64 / 2.0).round_ties_even() as usize;
+    let mut out = vec![0f32; height * width * 3];
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..3 {
+                out[(y * width + x) * 3 + c] = r[((y + top) * rw + x + left) * 3 + c].round_ties_even().clamp(0.0, 255.0) / 255.0;
+            }
+        }
+    }
+    out
+}
+
+/// Antialiased bilinear resize of [h, w, c] floats (PIL's / PyTorch's triangle filter, support scaled when shrinking;
+/// half-pixel centres), two separable passes in float32
+pub fn resize_aa(x: &[f32], w: usize, h: usize, c: usize, ow: usize, oh: usize) -> Vec<f32> {
+    let coeffs = |n: usize, o: usize| -> Vec<(usize, Vec<f32>)> {
+        let scale = n as f64 / o as f64;
+        let ss = scale.max(1.0);
+        let support = ss;
+        (0..o).map(|i| {
+            let center = scale * (i as f64 + 0.5);
+            let lo = ((center - support + 0.5).floor().max(0.0)) as usize;
+            let hi = ((center + support + 0.5).floor() as usize).min(n);
+            let mut k: Vec<f64> = (lo..hi).map(|j| (1.0 - ((j as f64 - center + 0.5) / ss).abs()).max(0.0)).collect();
+            let sum: f64 = k.iter().sum();
+            if sum > 0.0 {
+                k.iter_mut().for_each(|v| *v /= sum);
+            }
+            (lo, k.into_iter().map(|v| v as f32).collect())
+        }).collect()
+    };
+    let hc = coeffs(w, ow);
+    let mut tmp = vec![0f32; h * ow * c];
+    for y in 0..h {
+        for (xo, (x0, k)) in hc.iter().enumerate() {
+            for ch in 0..c {
+                tmp[(y * ow + xo) * c + ch] = k.iter().enumerate().map(|(i, kv)| kv * x[(y * w + x0 + i) * c + ch]).sum();
+            }
+        }
+    }
+    let vc = coeffs(h, oh);
+    let mut out = vec![0f32; oh * ow * c];
+    for (yo, (y0, k)) in vc.iter().enumerate() {
+        for xo in 0..ow {
+            for ch in 0..c {
+                out[(yo * ow + xo) * c + ch] = k.iter().enumerate().map(|(i, kv)| kv * tmp[((y0 + i) * ow + xo) * c + ch]).sum();
+            }
+        }
+    }
+    out
+}
+
+/// The VAE's input [3, F, H, W] in [-1, 1] from conditioning frames ([H, W, 3] in [0, 1] each): the first `want`
+/// of them (the last `want` with keep_last) at the start, the rest repeating the last one placed (prepare_latents)
+pub fn condition_frames(src: &[Vec<f32>], want: usize, frames: usize, width: usize, height: usize, keep_last: bool) -> Vec<f32> {
+    let use_: Vec<&Vec<f32>> = if keep_last { src.iter().skip(src.len().saturating_sub(want)).collect() } else { src.iter().take(want).collect() };
+    let plane = width * height;
+    let mut out = vec![0f32; 3 * frames * plane];
+    for f in 0..frames {
+        let s = use_[f.min(use_.len() - 1)];
+        for p in 0..plane {
+            for c in 0..3 {
+                out[(c * frames + f) * plane + p] = s[p * 3 + c] * 2.0 - 1.0;
+            }
+        }
+    }
+    out
+}
+
 /// The frames of a length: 4k + 1 at fps
 pub fn frames_for(seconds: f32, fps: f32) -> usize {
     let f = (seconds * fps).round().max(1.0) as usize;
@@ -183,7 +346,12 @@ impl Cosmos3 {
         if gpus.is_empty() {
             return Err(Error("no GPU".into()));
         }
-        let packed = Arc::new(dit::Packed::open(role(files, "denoiser")?)?);
+        let packed_path = match files.get("denoiser") {
+            Some(p) => p.clone(),
+            None => PathBuf::from(o.setting("NS_C3_PACKED").filter(|p| !p.is_empty())
+                .ok_or_else(|| Error(format!("{ARCH}: no packed transformer (the denoiser role or NS_C3_PACKED: `nextsycl video cosmos3-pack`)")))?),
+        };
+        let packed = Arc::new(dit::Packed::open(&packed_path)?);
         let tok = Tokenizer::from_hf_json(role(files, "tokenizer")?).map_err(Error)?;
         let mut cards = Vec::new();
         let mut host = None;
@@ -194,11 +362,28 @@ impl Cosmos3 {
             Some(ix) => Some(dit::Shards::open(ix)?),
             None => None,
         };
-        let int8_mm = o.setting("NS_C3_MM").is_some_and(|v| v.trim() == "int8");
+        let mm = o.setting("NS_C3_MM").map(|v| v.trim().to_string()).unwrap_or_default();
+        if !matches!(mm.as_str(), "" | "half" | "int8" | "w8") {
+            return Err(Error(format!("{ARCH}: mm {mm}? (half, int8, w8)")));
+        }
+        let int8_mm = mm == "int8" || mm == "w8";
         let shards = if int8_mm { None } else { shards };
-        log(format!("cosmos3: generation pathway {}", if int8_mm { "int8 rows, int8 products" } else if shards.is_some() { "bfloat16 (the shards), as half" } else { "int8 rows (the packed file), as half" }));
-        for g in gpus.iter().take(2) {
-            let (d, h) = dit::Dit::load(&packed, shards.as_ref(), int8_mm, g, log)?;
+        log(format!("cosmos3: generation pathway {}", if mm == "w8" { "int8 rows, weight-only products (the silo)" } else if int8_mm { "int8 rows, int8 products" } else if shards.is_some() { "bfloat16 (the shards), as half" } else { "int8 rows (the packed file), as half" }));
+        let split = match o.setting("NS_C3_SPLIT").as_deref().map(str::trim) {
+            Some("process") => Split::Process,
+            None | Some("") | Some("thread") => Split::Thread,
+            Some(v) => return Err(Error(format!("{ARCH}: split {v}? (process, thread)"))),
+        };
+        let remote = if gpus.len() > 1 && split == Split::Process {
+            log(format!("cosmos3: the second card ({}) in its own process", gpus[1].name));
+            Some(std::sync::Mutex::new(worker::Remote::start(files, &packed_path, gpus[1].index, shards.is_some(), int8_mm, mm == "w8")?))
+        } else {
+            None
+        };
+        let local = if remote.is_some() { 1 } else { 2 };
+        for g in gpus.iter().take(local) {
+            let (mut d, h) = dit::Dit::load(&packed, shards.as_ref(), int8_mm, g, log)?;
+            d.w8 = mm == "w8";
             cards.push(Card { dit: d });
             host.get_or_insert(h);
         }
@@ -208,7 +393,7 @@ impl Cosmos3 {
         let setting = |n: &str| o.setting(n).filter(|v| !v.trim().is_empty());
         let sound = setting("NS_C3_SOUND").is_none_or(|v| v != "off" && v != "0");
         let snd = match files.get("audio-vae") {
-            Some(p) => Some(snd::Sound::load(p, gpus.last().unwrap_or(&gpus[0]), log)?),
+            Some(p) => Some(snd::Sound::load(p, if remote.is_some() { &gpus[0] } else { gpus.last().unwrap_or(&gpus[0]) }, log)?),
             None => None,
         };
         let num = |n: &str, d: f64| setting(n).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(d);
@@ -221,6 +406,7 @@ impl Cosmos3 {
         log(format!("cosmos3: loaded on {} card(s) in {load_s:.1} s", cards.len()));
         Ok(Cosmos3 {
             cards,
+            remote,
             host: host.ok_or_else(|| Error("no card".into()))?,
             vae,
             snd,
@@ -231,6 +417,12 @@ impl Cosmos3 {
             sound,
             fps: num("NS_C3_FPS", 24.0) as f32,
             templates: setting("NS_C3_TEMPLATES").is_none_or(|v| v != "off" && v != "0"),
+            cache: setting("NS_C3_CACHE").unwrap_or_default(),
+            neg_default: match (files.get("negative-prompt"), setting("NS_C3_NEGATIVE").as_deref()) {
+                (Some(p), None | Some("nvidia")) => Some(prompt::py_compact(&std::fs::read_to_string(p).map_err(|e| Error(format!("{}: {e}", p.display())))?)),
+                (_, Some("empty")) | (None, _) => None,
+                (_, Some(v)) => return Err(Error(format!("{ARCH}: negative {v}? (nvidia, empty)"))),
+            },
             load_s,
             loaded: Instant::now(),
         })
@@ -280,19 +472,64 @@ impl Cosmos3 {
         let mut rng = nextsycl_diffusion::torch_rng::Mt19937::new(a.seed);
         let mut lat = rng.randn(48 * t * h * w);
         let mut slat = if ns > 0 { rng.randn(SOUND_DIM * ns) } else { Vec::new() };
+        // image / video conditioning: the frames the VAE encodes, the latent frames held clean
+        let held: Vec<usize> = match (&a.image, &a.video) {
+            _ if a.frames == 1 => Vec::new(),
+            (Some(pic), _) => {
+                let px = condition_frames(&[cover(pic, a.width, a.height)], 1, a.frames, a.width, a.height, false);
+                dump("cond_pixels", &px);
+                let x0 = self.vae.encode(&self.cards[0].dit.nsd, &px, a.frames, a.height, a.width)?;
+                dump("cond_latents", &x0);
+                hold(&mut lat, &x0, &[0], t, h * w);
+                vec![0]
+            }
+            (None, Some((frames, n))) => {
+                let held: Vec<usize> = a.cond_frames.iter().copied().filter(|f| *f < t).collect();
+                let want = held.iter().max().map_or(1, |m| m * 4 + 1);
+                let plane = a.width * a.height * 3;
+                let take: Vec<Vec<f32>> = (0..*n).map(|i| frames[i * plane..][..plane].to_vec()).collect();
+                let px = condition_frames(&take, want, a.frames, a.width, a.height, a.keep_last);
+                dump("cond_pixels", &px);
+                let x0 = self.vae.encode(&self.cards[0].dit.nsd, &px, a.frames, a.height, a.width)?;
+                dump("cond_latents", &x0);
+                hold(&mut lat, &x0, &held, t, h * w);
+                held
+            }
+            _ => Vec::new(),
+        };
+        let fr = (h / 2) * (w / 2);
+        let noisy: Vec<(usize, usize)> = (0..t).filter(|f| !held.contains(f)).map(|f| (f * fr, (f + 1) * fr)).collect();
         dump("noise", &lat);
         dump("noise_sound", &slat);
         let guided = a.cfg != 1.0;
         // the prompts' keys and values: cond on card 0, uncond on card 1 (or card 0)
         progress("prompt", 0, 0)?;
-        let two = self.cards.len() > 1 && guided;
-        let branches: Vec<(&Card, &Vec<u32>)> =
-            if guided { vec![(&self.cards[0], &ci), (if two { &self.cards[1] } else { &self.cards[0] }, &ui)] } else { vec![(&self.cards[0], &ci)] };
+        // the uncond pass in the second card's own process (NS_C3_SPLIT=process), or a thread here
+        let remote = if guided { self.remote.as_ref() } else { None };
+        let two = (self.cards.len() > 1 || remote.is_some()) && guided;
+        let branches: Vec<(&Card, &Vec<u32>)> = if guided && remote.is_none() {
+            vec![(&self.cards[0], &ci), (if two { &self.cards[1] } else { &self.cards[0] }, &ui)]
+        } else {
+            vec![(&self.cards[0], &ci)]
+        };
         let host = &self.host;
         let caches: Vec<dit::UndCache> = std::thread::scope(|s| {
             let hs: Vec<_> = branches.iter().map(|(c, ids)| s.spawn(move || c.dit.understand(host, ids))).collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("a prompt pass panicked".into())))).collect::<Result<Vec<_>>>()
+            let rr = remote.map(|r| {
+                let ui = &ui;
+                s.spawn(move || r.lock().map_err(|_| Error("the worker's lock".into()))?.call(&json!({"cmd": "prompt", "ids": ui}), &[]))
+            });
+            let c = hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("a prompt pass panicked".into())))).collect::<Result<Vec<_>>>();
+            if let Some(h) = rr {
+                h.join().unwrap_or_else(|_| Err(Error("the worker's prompt panicked".into())))?;
+            }
+            c
         })?;
+        if let Some(r) = remote {
+            let pos = prompt::positions(ui.len(), grid, a.fps, ns);
+            r.lock().map_err(|_| Error("the worker's lock".into()))?
+                .call(&json!({"cmd": "prep", "m": nv + ns, "cache": a.cache.is_some()}), &prompt::rope(&pos, ui.len(), ui.len() + nv + ns))?;
+        }
         let prompt_s = t0.elapsed().as_secs_f64();
         log(format!("cosmos3: prompts {} / {} tokens in {prompt_s:.1} s", ci.len(), ui.len()));
         // each branch's rotary table of its generation rows, and its scratch
@@ -303,7 +540,7 @@ impl Cosmos3 {
                 dump("pos_cond", &pos.concat());
             }
             let cs = DevBuf::from_f32(&c.dit.nsd.gpu, &prompt::rope(&pos, ids.len(), ids.len() + nv + ns))?;
-            let sc = dit::Scratch::new(&c.dit.nsd.gpu, nv + ns, cache.n)?;
+            let sc = dit::Scratch::new(&c.dit.nsd.gpu, nv + ns, cache.n, a.cache.is_some())?;
             tabs.push((cs, sc));
         }
         let sch = match a.flow {
@@ -317,16 +554,43 @@ impl Cosmos3 {
         for (i, ts) in sch.timesteps.iter().enumerate() {
             progress("denoise", i, a.steps)?;
             let t_step = Instant::now();
+            let step_cache = a.cache.and_then(|k| k.at(i));
             let temb = host.temb(*ts);
             let vis = patchify(&lat, t, h, w);
             let snd_tok: Vec<f32> = (0..ns).flat_map(|k| (0..SOUND_DIM).map(move |c| (k, c))).map(|(k, c)| prompt::bf16(slat[c * ns + k])).collect();
-            let outs: Vec<(Vec<f32>, Vec<f32>)> = if two {
+            let outs: Vec<(Vec<f32>, Vec<f32>)> = if let Some(r) = remote {
+                let ((c, _), cache, (cs, sc)) = (&branches[0], &caches[0], &tabs[0]);
+                std::thread::scope(|sp| -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+                    let (vis2, snd2, temb2, noisy2) = (&vis, &snd_tok, &temb, &noisy);
+                    let hl = sp.spawn(move || {
+                        let t = Instant::now();
+                        (c.dit.velocity(host, cache, vis2, nv, noisy2, snd2, ns, cs, temb2, sc, step_cache), t.elapsed().as_secs_f64())
+                    });
+                    let tr = Instant::now();
+                    let mut payload = Vec::with_capacity(vis.len() + snd_tok.len() + temb.len());
+                    payload.extend_from_slice(&vis);
+                    payload.extend_from_slice(&snd_tok);
+                    payload.extend_from_slice(&temb);
+                    let sj = step_cache.map(|(a2, b2, m)| json!([a2, b2, if m == dit::StepCache::Store { "store" } else { "reuse" }]));
+                    let ru = r.lock().map_err(|_| Error("the worker's lock".into()))?.call(&json!({"cmd": "step", "nv": nv, "ns": ns,
+                        "noisy": noisy.iter().map(|(x, y)| json!([x, y])).collect::<Vec<_>>(), "step": sj}), &payload);
+                    let trs = tr.elapsed().as_secs_f64();
+                    let (lv, tl) = hl.join().unwrap_or_else(|_| (Err(Error("a pass panicked".into())), 0.0));
+                    let ru = ru?;
+                    if i < 2 {
+                        log(format!("cosmos3: step {i}: the passes {tl:.2} s (card 0) / {trs:.2} s (card {}, its own process), the step {:.2} s",
+                                    r.lock().map(|x| x.gpu).unwrap_or(1), t_step.elapsed().as_secs_f64()));
+                    }
+                    let (uv, us) = ru.split_at(nv * dit::PATCH_DIM);
+                    Ok(vec![lv?, (uv.to_vec(), us.to_vec())])
+                })?
+            } else if two {
                 std::thread::scope(|s| {
                     let hs: Vec<_> = branches.iter().zip(&caches).zip(&tabs).map(|(((c, _), cache), (cs, sc))| {
-                        let (vis, snd_tok, temb) = (&vis, &snd_tok, &temb);
+                        let (vis, snd_tok, temb, noisy) = (&vis, &snd_tok, &temb, &noisy);
                         s.spawn(move || {
                             let t = Instant::now();
-                            let r = c.dit.velocity(host, cache, vis, nv, snd_tok, ns, cs, temb, sc);
+                            let r = c.dit.velocity(host, cache, vis, nv, noisy, snd_tok, ns, cs, temb, sc, step_cache);
                             (r, t.elapsed().as_secs_f64())
                         })
                     }).collect();
@@ -345,11 +609,20 @@ impl Cosmos3 {
             } else {
                 let mut v = Vec::new();
                 for (((c, _), cache), (cs, sc)) in branches.iter().zip(&caches).zip(&tabs) {
-                    v.push(c.dit.velocity(host, cache, &vis, nv, &snd_tok, ns, cs, &temb, sc)?);
+                    v.push(c.dit.velocity(host, cache, &vis, nv, &noisy, &snd_tok, ns, cs, &temb, sc, step_cache)?);
                 }
                 v
             };
-            let vvis: Vec<Vec<f32>> = outs.iter().map(|(v, _)| unpatchify(v, t, h, w)).collect();
+            // the held frames' velocity is zero (the pipeline's _mask_velocity_predictions)
+            let vvis: Vec<Vec<f32>> = outs.iter().map(|(v, _)| {
+                let mut u = unpatchify(v, t, h, w);
+                for c in 0..48 {
+                    for f in &held {
+                        u[(c * t + f) * h * w..][..h * w].fill(0.0);
+                    }
+                }
+                u
+            }).collect();
             let vsnd: Vec<Vec<f32>> = outs.iter().map(|(_, s)| (0..SOUND_DIM).flat_map(|c| (0..ns).map(move |k| (k, c))).map(|(k, c)| s[k * SOUND_DIM + c]).collect()).collect();
             if i == 0 {
                 log(format!("cosmos3: after the first step {}", self.memory()));
@@ -426,7 +699,8 @@ impl Cosmos3 {
         let on = |k: &str, d: bool| get(k).map_or(d, |v| !matches!(v.trim(), "off" | "0" | "false"));
         Ok(Ask {
             prompt: prompt.to_string(),
-            negative: get("negative").or_else(|| get("negative_prompt")).unwrap_or_default(),
+            // a request's negative prompt, else NVIDIA's recommended one (when the card has it), else empty
+            negative: get("negative").or_else(|| get("negative_prompt")).filter(|n| !n.trim().is_empty()).or_else(|| self.neg_default.clone()).unwrap_or_default(),
             width: num("width").map_or(832, |v| v as usize),
             height: num("height").map_or(480, |v| v as usize),
             frames,
@@ -437,6 +711,39 @@ impl Cosmos3 {
             sound: on("sound", self.sound),
             flow,
             templates: on("templates", self.templates),
+            image: match get("image").or_else(|| get("first_frame")).filter(|p| !p.trim().is_empty()) {
+                Some(p) => Some(Picture::decode(&std::fs::read(&p).map_err(|e| Error(format!("{p}: {e}")))?).map_err(|e| Error(format!("{p}: {e}")))?),
+                None => None,
+            },
+            video: match get("video").filter(|p| !p.trim().is_empty()) {
+                Some(p) => {
+                    let w = num("width").map_or(832, |v| v as usize);
+                    let h = num("height").map_or(480, |v| v as usize);
+                    // the frames at their own size, then resized as the pipeline's VideoProcessor does (PIL's bilinear)
+                    let (sw, sh) = nextsycl_h3::media::size(Path::new(&p)).map_err(|e| Error(format!("{p}: {}", e.0)))?;
+                    let (raw, n) = nextsycl_h3::media::read_frames(Path::new(&p), sw, sh, nextsycl_h3::media::Fit::Stretch).map_err(|e| Error(format!("{p}: {}", e.0)))?;
+                    if n == 0 {
+                        return Err(Error(format!("{p}: no frames")));
+                    }
+                    let mut px = Vec::with_capacity(n * w * h * 3);
+                    for f in 0..n {
+                        let pic = Picture { width: sw as u32, height: sh as u32, channels: 3,
+                                            data: raw[f * sw * sh * 3..][..sw * sh * 3].iter().map(|v| (v * 255.0).round() as u8).collect() };
+                        px.extend(pic.resize_bilinear(w as u32, h as u32).data.iter().map(|v| *v as f32 / 255.0));
+                    }
+                    Some((px, n))
+                }
+                None => None,
+            },
+            cond_frames: match get("cond_frames") {
+                Some(v) => v.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| Error(format!("cond_frames {v}? latent frames, e.g. 0,1")))).collect::<Result<_>>()?,
+                None => vec![0, 1],
+            },
+            keep_last: get("keep").is_some_and(|v| v.trim() == "last"),
+            cache: {
+                let steps = num("steps").map_or(self.steps, |v| v as usize).clamp(1, 200);
+                StepCaching::parse(&get("cache").unwrap_or_else(|| self.cache.clone()), steps).map_err(Error)?
+            },
         })
     }
 
@@ -509,7 +816,7 @@ impl Cosmos3 {
             }
             got.insert(n.to_string(), v.to_vec());
         })?;
-        let names = ["noise", "noise_sound", "pos_cond", "call0_v", "call0_s", "call1_v", "call1_s"];
+        let names = ["cond_pixels", "cond_latents", "noise", "noise_sound", "pos_cond", "call0_v", "call0_s", "call1_v", "call1_s"];
         let mut steps: Vec<String> = (0..a.steps).flat_map(|i| [format!("step{i}"), format!("step{i}_s")]).collect();
         steps.splice(0..0, names.iter().map(|s| s.to_string()));
         for n in steps {
@@ -517,6 +824,13 @@ impl Cosmos3 {
             let c = compare(mine, &r);
             rows.push(format!("{n:>12}: {c}"));
             table.insert(n, json!(c.to_string()));
+        }
+        // the encoder alone on the reference's own conditioning pixels
+        if let (Ok(rp), Ok(rl)) = (npy("cond_pixels"), npy("cond_latents")) {
+            let x0 = self.vae.encode(&self.cards[0].dit.nsd, &rp, a.frames, a.height, a.width)?;
+            let c = compare(&x0, &rl);
+            rows.push(format!("VAE encoder alone (ref pixels): {c}"));
+            table.insert("vae_encoder".into(), json!(c.to_string()));
         }
         // the decoders alone on the reference's last latents
         let last = a.steps - 1;

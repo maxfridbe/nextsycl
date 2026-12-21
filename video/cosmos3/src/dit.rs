@@ -241,6 +241,8 @@ pub struct Dit {
     pub und: Vec<Pw<Mat8>>,
     pub heads: Heads,
     pub bytes: u64,
+    /// the int8 rows' products weight-only (the silo's: half activations) rather than int8 x int8
+    pub w8: bool,
 }
 
 fn half_of(v: &[f32]) -> Vec<u16> {
@@ -376,12 +378,15 @@ impl Dit {
         gpu.sync()?;
         log(format!("cosmos3 dit: {LAYERS} layers on {} - generation pathway {:.1} GiB half, understanding int8 - {:.1} GiB in {:.1} s", gpu.name,
                     LAYERS as f64 * 193.0e6 * 2.0 / (1u64 << 30) as f64, bytes as f64 / (1u64 << 30) as f64, t0.elapsed().as_secs_f64()));
-        Ok((Dit { nsd, k, gen, und, heads, bytes }, host))
+        Ok((Dit { nsd, k, gen, und, heads, bytes, w8: false }, host))
     }
 
     fn lin(&self, x: P, m: usize, w: &Mat, out: M, out_dt: Dt) -> Result<()> {
         let bias = w.bias.as_ref().map_or(none(), |b| b.ptr() as P);
         if let Some((q, sc)) = &w.q8 {
+            if self.w8 {
+                return self.k.linear_w8(x, m, w.k, q.ptr(), sc.ptr(), w.n, out, out_dt == Dt::F32);
+            }
             return self.nsd.int8_linear(x, Dt::F16, m, w.k, q.ptr(), w.n, sc.ptr(), w.n, bias, out, out_dt, 0);
         }
         self.nsd.linear(x, Dt::F16, m, w.k, w.w.ptr(), w.n, bias, out, out_dt)
@@ -441,7 +446,7 @@ impl Dit {
         let x = DevBuf::from_f32(gpu, &host.embed(ids)?)?;
         let pos = prompt::positions(m, (0, 0, 0), 24.0, 0);
         let cs = DevBuf::from_f32(gpu, &prompt::rope(&pos, 0, m))?;
-        let s = Scratch::new(gpu, m, 0)?;
+        let s = Scratch::new(gpu, m, 0, false)?;
         let c = UndCache { k: DevBuf::new(gpu, LAYERS * m * KV * HD * 2)?, v: DevBuf::new(gpu, LAYERS * m * KV * HD * 2)?, n: m };
         // one layer's matrices dequantized at a time
         let w = Pw {
@@ -475,8 +480,12 @@ impl Dit {
     /// tokens [ns, 64], their rotary table [nv + ns, 64, 2], the timestep's embedding; out: vision [nv, 192] and sound
     /// [ns, 64] float32
     #[allow(clippy::too_many_arguments)]
-    pub fn velocity(&self, host: &Host, c: &UndCache, vis: &[f32], nv: usize, snd: &[f32], ns: usize, cs: &DevBuf, temb: &[f32],
-                    scratch: &Scratch) -> Result<(Vec<f32>, Vec<f32>)> {
+    /// `noisy`: the vision rows that take the timestep (the frames being made: [start, end) ranges; held frames -
+    /// an image or video's - take none, as the pipeline's _apply_timestep_embeds_to_noisy_tokens)
+    /// `step`: step caching's layers (a, b) and what this step does (Scratch::new with `cache` holds its buffers)
+    #[allow(clippy::too_many_arguments)]
+    pub fn velocity(&self, host: &Host, c: &UndCache, vis: &[f32], nv: usize, noisy: &[(usize, usize)], snd: &[f32], ns: usize, cs: &DevBuf,
+                    temb: &[f32], scratch: &Scratch, step: Option<(usize, usize, StepCache)>) -> Result<(Vec<f32>, Vec<f32>)> {
         let gpu = &self.nsd.gpu;
         let m = nv + ns;
         let x = DevBuf::new(gpu, m * HID * 4)?;
@@ -485,7 +494,11 @@ impl Dit {
         tin.write(0, bytes_of(&half_of(vis)))?;
         self.lin(tin.ptr(), nv, &self.heads.proj_in, x.ptr(), Dt::F32)?;
         let te = DevBuf::from_f32(gpu, temb)?;
-        self.k.add_row(x.ptr(), nv, HID, te.ptr())?;
+        for &(a, b) in noisy {
+            // SAFETY: rows a..b of x (b <= nv).
+            let xr = unsafe { x.ptr().cast::<f32>().add(a * HID) } as M;
+            self.k.add_row(xr, b.min(nv) - a, HID, te.ptr())?;
+        }
         if ns > 0 {
             gpu.sync()?;
             tin.write(0, bytes_of(&half_of(snd)))?;
@@ -497,10 +510,30 @@ impl Dit {
             self.k.add_row(xs, ns, HID, amb.ptr())?;
             gpu.sync()?;
         }
-        for (l, p) in self.gen.iter().enumerate() {
-            self.layer(p, &x, m, cs, scratch, Some((c, l)), None, true)?;
-        }
         let n = &self.nsd;
+        let bytes = m * HID * 4;
+        let mut l = 0;
+        while l < LAYERS {
+            // step caching (DeepCache over the layer stack): a full step keeps the middle layers' change of the
+            // residual stream, a cached step adds it back instead of running them
+            if let (Some((xa, d)), Some((a, b, mode))) = (scratch.cache.as_ref(), step) {
+                if l == a && mode == StepCache::Reuse {
+                    self.k.add_f32(x.ptr(), d.ptr(), m * HID)?;
+                    l = b;
+                    continue;
+                }
+                if l == a && mode == StepCache::Store {
+                    xa.copy_within(0, &x, 0, bytes)?;
+                }
+                if l == b && mode == StepCache::Store {
+                    d.copy_within(0, &x, 0, bytes)?;
+                    n.scale(xa.ptr(), m * HID, -1.0)?;
+                    self.k.add_f32(d.ptr(), xa.ptr(), m * HID)?;
+                }
+            }
+            self.layer(&self.gen[l], &x, m, cs, scratch, Some((c, l)), None, true)?;
+            l += 1;
+        }
         n.rms_norm_mod(x.ptr(), Dt::F32, m, HID, self.heads.norm_gen.ptr(), EPS, none(), none(), none(), scratch.h.ptr(), Dt::F16)?;
         let ov = DevBuf::new(gpu, nv * PATCH_DIM * 4)?;
         self.lin(scratch.h.ptr(), nv, &self.heads.proj_out, ov.ptr(), Dt::F32)?;
@@ -524,8 +557,19 @@ impl Mat {
     }
 }
 
+/// What a step does with step caching
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepCache {
+    /// runs every layer and keeps the middle layers' change
+    Store,
+    /// adds the kept change instead of running the middle layers
+    Reuse,
+}
+
 /// One pass's activations
 pub struct Scratch {
+    /// step caching's two float32 [m, HID] buffers (the stream before the middle layers, their change)
+    pub cache: Option<(DevBuf, DevBuf)>,
     pub h: DevBuf,
     pub qkv: DevBuf,
     pub att: DevBuf,
@@ -538,9 +582,10 @@ pub struct Scratch {
 
 impl Scratch {
     /// For m rows (and joint keys of nu + m rows when nu > 0)
-    pub fn new(gpu: &Arc<Gpu>, m: usize, nu: usize) -> Result<Scratch> {
+    pub fn new(gpu: &Arc<Gpu>, m: usize, nu: usize, cache: bool) -> Result<Scratch> {
         let j = if nu > 0 { (nu + m) * HID * 2 } else { 2 };
         Ok(Scratch {
+            cache: if cache { Some((DevBuf::new(gpu, m * HID * 4)?, DevBuf::new(gpu, m * HID * 4)?)) } else { None },
             h: DevBuf::new(gpu, m * HID * 2)?,
             qkv: DevBuf::new(gpu, m * QKV * 2)?,
             att: DevBuf::new(gpu, m * HID * 2)?,

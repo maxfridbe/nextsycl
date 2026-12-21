@@ -21,6 +21,8 @@ embedding: the engine's default, its generation pathway exact from the shards); 
 --layers N stops the stack after N layers (a quick check of the first layers; the outputs are then meaningless).
 
 Dumps (npy, float32 unless named):
+  cond_pixels.npy  [3, F, H, W] the VAE encoder's input (image / video conditioning: the pipeline's preprocessing),
+  cond_latents.npy [48, T, h, w] its normalized output (_encode_video)
   ids.json         the cond / uncond token ids (the chat template, the duration and resolution templates, then
                    <|im_end|> <|vision_start|>)
   pos_cond.npy     [3, L] the cond sequence's mRoPE positions (text, vision, sound), pos_uncond.npy the same
@@ -170,6 +172,25 @@ def cmd_run(a):
         return r
 
     pipe.prepare_latents = lat_dump
+    # the VAE encoder's input and output (image / video conditioning)
+    inner_enc = pipe._encode_video
+
+    def enc_dump(x):
+        z = inner_enc(x)
+        if a.image or a.video:
+            np.save(os.path.join(a.out, "cond_pixels.npy"), x.float().numpy()[0])
+            np.save(os.path.join(a.out, "cond_latents.npy"), z.float().numpy()[0])
+        return z
+
+    pipe._encode_video = enc_dump
+    image = video = None
+    if a.image:
+        from PIL import Image
+        image = Image.open(a.image).convert("RGB")
+    if a.video:
+        import imageio.v3 as iio
+        from PIL import Image
+        video = [Image.fromarray(f) for f in iio.imread(a.video, plugin="pyav")]
 
     # the sound's steps, by the latent's shape (the pipeline's deep copy of the scheduler steps it: [1, 64, S])
     inner_step = UniPCMultistepScheduler.step
@@ -192,7 +213,8 @@ def cmd_run(a):
         return {}
 
     t0 = time.time()
-    out = pipe(prompt=a.prompt, negative_prompt=a.negative, num_frames=a.frames, height=a.height, width=a.width, fps=a.fps,
+    extra = {"condition_frame_indexes_vision": tuple(int(x) for x in a.cond_frames.split(","))} if a.video else {}
+    out = pipe(prompt=a.prompt, negative_prompt=a.negative, image=image, video=video, **extra, num_frames=a.frames, height=a.height, width=a.width, fps=a.fps,
                num_inference_steps=a.steps, guidance_scale=a.cfg, enable_sound=a.sound, generator=torch.Generator().manual_seed(a.seed),
                output_type="np", callback_on_step_end=on_step,
                callback_on_step_end_tensor_inputs=["latents"],
@@ -246,6 +268,9 @@ def main():
     r.add_argument("--weights", choices=["bf16", "int8", "und8"], default="bf16")
     r.add_argument("--layers", type=int, default=None)
     r.add_argument("--compute", choices=["bf16", "f32"], default="bf16")
+    r.add_argument("--image", default=None, help="image to video: the picture (PNG/JPEG)")
+    r.add_argument("--video", default=None, help="video to video: the clip (mp4)")
+    r.add_argument("--cond-frames", default="0,1", help="video to video: the latent frames held")
     for name in ("vae", "snd"):
         s = sub.add_parser(name)
         s.add_argument("--repo", required=True)

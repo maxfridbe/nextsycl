@@ -1336,6 +1336,8 @@ fn main() -> ExitCode {
     // Rust ignores SIGPIPE by default
     // SAFETY: SIGPIPE (13) back to its default action (0), before any thread starts.
     unsafe { signal(13, 0) };
+    // Cosmos3's second-card worker (NS_C3_WORKER: video/cosmos3 worker.rs) is this program again
+    nextsycl_video_cosmos3::worker::serve_if_worker();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // every --opt-NAME [VALUE]: the engine's own options, checked and forwarded where it loads (nextsycl_core::options)
     let _ = ENGINE_OPTS.set(nextsycl_core::options::given(&args));

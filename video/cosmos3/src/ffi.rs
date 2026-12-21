@@ -26,6 +26,9 @@ struct Api {
     dupup_add: unsafe extern "C" fn(G, M, P, i64, i64, i64, i64, i64, i64, i64, i64) -> c_int,
     time_interleave: unsafe extern "C" fn(G, P, i64, i64, i64, M) -> c_int,
     unpatch_out: unsafe extern "C" fn(G, P, i64, i64, i64, *mut f32) -> c_int,
+    patch_in: unsafe extern "C" fn(G, *const f32, i64, i64, i64, M) -> c_int,
+    pad_rb: unsafe extern "C" fn(G, P, i64, i64, i64, i64, M) -> c_int,
+    avgdown_add: unsafe extern "C" fn(G, M, P, i64, i64, i64, i64, i64, i64, i64) -> c_int,
     snake_beta: unsafe extern "C" fn(G, *const f32, i64, i64, *const f32, *const f32, *mut f32) -> c_int,
 }
 
@@ -64,10 +67,58 @@ fn api() -> Result<&'static Api> {
             dupup_add: sym!("ns_video_c3_dupup_add"),
             time_interleave: sym!("ns_video_c3_time_interleave"),
             unpatch_out: sym!("ns_video_c3_unpatch_out"),
+            patch_in: sym!("ns_video_c3_patch_in"),
+            pad_rb: sym!("ns_video_c3_pad_rb"),
+            avgdown_add: sym!("ns_video_c3_avgdown_add"),
             snake_beta: sym!("ns_video_c3_snake_beta"),
         })
     })
     .as_ref()
+    .map_err(|e| Error(e.clone()))
+}
+
+/// The silo's name (`kernels/video/cosmos3/silo` -> `dist/silo/libnextsycl-cosmos3.so`)
+pub const SILO: &str = "cosmos3";
+
+type Conv1d = unsafe extern "C" fn(G, *const f32, i64, i64, *const f32, i64, i64, *const f32, i64, i64, i64, *mut f32) -> c_int;
+
+struct Silo {
+    supported: unsafe extern "C" fn(G) -> c_int,
+    linear_w8: unsafe extern "C" fn(G, P, i64, i64, *const i8, *const f32, i64, M, c_int) -> c_int,
+    conv1d: Conv1d,
+    deconv1d: Conv1d,
+}
+
+// SAFETY: function pointers into a library that stays loaded for the process.
+unsafe impl Send for Silo {}
+unsafe impl Sync for Silo {}
+
+fn silo() -> Result<Option<&'static Silo>> {
+    static S: OnceLock<std::result::Result<Option<Silo>, String>> = OnceLock::new();
+    S.get_or_init(|| {
+        let Some(lib) = nextsycl_core::silo(SILO).map_err(|e| e.0)? else { return Ok(None) };
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = lib.symbol($name);
+                if p.is_null() {
+                    return Err(format!("{}: no {} (rebuild it: ./build.sh kernels)", lib.path.display(), $name));
+                }
+                // SAFETY: the symbol is declared in silo.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }
+            }};
+        }
+        Ok(Some(Silo {
+            supported: sym!("ns_video_c3_silo_supported"),
+            linear_w8: sym!("ns_video_c3_silo_linear_w8"),
+            conv1d: sym!("ns_video_c3_silo_conv1d"),
+            deconv1d: sym!("ns_video_c3_silo_deconv1d"),
+        }))
+    })
+    .as_ref()
+    .map(|s| s.as_ref())
     .map_err(|e| Error(e.clone()))
 }
 
@@ -84,11 +135,46 @@ fn check(rc: c_int, what: &str) -> Result<()> {
 pub struct K {
     pub gpu: Arc<Gpu>,
     k: &'static Api,
+    silo: Option<&'static Silo>,
 }
 
 impl K {
     pub fn new(gpu: &Arc<Gpu>) -> Result<K> {
-        Ok(K { gpu: gpu.clone(), k: api()? })
+        // SAFETY: a capability check on the GPU's handle.
+        let silo = silo()?.filter(|s| unsafe { (s.supported)(gpu.raw()) } == 1);
+        Ok(K { gpu: gpu.clone(), k: api()?, silo })
+    }
+
+    /// Whether the silo's ops are used on this GPU
+    pub fn has_silo(&self) -> bool {
+        self.silo.is_some()
+    }
+
+    /// The weight-only int8 product (the silo's): out [m, n] (out_dt 0 float32, 1 half) = x half . (w int8 x scale)^T
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_w8(&self, x: P, m: usize, k: usize, w: P, scale: P, n: usize, out: M, out_f32: bool) -> Result<()> {
+        let s = self.silo.ok_or_else(|| Error("the cosmos3 silo is not built (or NS_SILO=0): the weight-only int8 product needs it".into()))?;
+        // SAFETY: x m x k halves, w n x k int8, scale n floats, out m x n.
+        check(unsafe { (s.linear_w8)(self.g(), x, m as i64, k as i64, w as *const i8, scale as *const f32, n as i64, out, if out_f32 { 0 } else { 1 }) },
+              "linear_w8 (silo)")
+    }
+
+    /// The silo's 1-D convolution (float32 [ci, l] -> [co, lo]), when the silo is there
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv1d(&self, x: P, ci: usize, l: usize, w: P, co: usize, kk: usize, bias: P, stride: usize, dil: usize, pad: usize, out: M) -> Option<Result<()>> {
+        let s = self.silo?;
+        // SAFETY: the sizes are the caller's.
+        Some(check(unsafe { (s.conv1d)(self.g(), x as *const f32, ci as i64, l as i64, w as *const f32, co as i64, kk as i64, bias as *const f32,
+                                       stride as i64, dil as i64, pad as i64, out as *mut f32) }, "conv1d (silo)"))
+    }
+
+    /// The silo's transposed 1-D convolution (w [ci, co, k]), when the silo is there
+    #[allow(clippy::too_many_arguments)]
+    pub fn deconv1d(&self, x: P, ci: usize, l: usize, w: P, co: usize, kk: usize, bias: P, stride: usize, pad: usize, opad: usize, out: M) -> Option<Result<()>> {
+        let s = self.silo?;
+        // SAFETY: the sizes are the caller's.
+        Some(check(unsafe { (s.deconv1d)(self.g(), x as *const f32, ci as i64, l as i64, w as *const f32, co as i64, kk as i64, bias as *const f32,
+                                         stride as i64, pad as i64, opad as i64, out as *mut f32) }, "deconv1d (silo)"))
     }
 
     fn g(&self) -> G {
@@ -167,6 +253,25 @@ impl K {
     pub fn unpatch_out(&self, x: P, f: usize, h: usize, w: usize, out: M) -> Result<()> {
         // SAFETY: x f x h x w x 12 halves, out 3 x f x 2h x 2w floats.
         check(unsafe { (self.k.unpatch_out)(self.g(), x, f as i64, h as i64, w as i64, out as *mut f32) }, "unpatch_out")
+    }
+
+    /// planar float32 frames [3, f, h, w] -> half [f, h/2, w/2, 12] (patch 2)
+    pub fn patch_in(&self, x: P, f: usize, h: usize, w: usize, out: M) -> Result<()> {
+        // SAFETY: x 3 x f x h x w floats, out f x h/2 x w/2 x 12 halves.
+        check(unsafe { (self.k.patch_in)(self.g(), x as *const f32, f as i64, h as i64, w as i64, out) }, "patch_in")
+    }
+
+    /// out [n, h + 1, w + 1, c] = x zero-padded below and right
+    pub fn pad_rb(&self, x: P, n: usize, h: usize, w: usize, c: usize, out: M) -> Result<()> {
+        // SAFETY: x n x h x w x c, out n x (h + 1) x (w + 1) x c halves.
+        check(unsafe { (self.k.pad_rb)(self.g(), x, n as i64, h as i64, w as i64, c as i64, out) }, "pad_rb")
+    }
+
+    /// AvgDown3D's shortcut added to out
+    #[allow(clippy::too_many_arguments)]
+    pub fn avgdown_add(&self, out: M, x: P, t: usize, h: usize, w: usize, ci: usize, co: usize, ft: usize, fs: usize) -> Result<()> {
+        // SAFETY: x t x h x w x ci, out ((t + pad) / ft) x h/fs x w/fs x co halves.
+        check(unsafe { (self.k.avgdown_add)(self.g(), out, x, t as i64, h as i64, w as i64, ci as i64, co as i64, ft as i64, fs as i64) }, "avgdown_add")
     }
 
     pub fn snake_beta(&self, x: P, c: usize, l: usize, alpha: P, inv_beta: P, out: M) -> Result<()> {

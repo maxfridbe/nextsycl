@@ -107,6 +107,39 @@ pub fn rope(pos: &[Vec<f32>; 3], from: usize, to: usize) -> Vec<f32> {
     cs
 }
 
+/// A JSON file's text as Python's `json.dumps(json.load(f))` writes it: ", " and ": " between items, no other
+/// whitespace, strings as they are (the file's escapes kept: json.dumps writes the same \uXXXX for non-ASCII) - how
+/// NVIDIA's examples pass assets/negative_prompt.json as the negative prompt
+pub fn py_compact(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in raw.chars() {
+        if in_str {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_str = true;
+                out.push(ch);
+            }
+            ',' => out.push_str(", "),
+            ':' => out.push_str(": "),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// float32 rounded to bfloat16 (nearest even), kept as float32
 pub fn bf16(v: f32) -> f32 {
     let mut u = v.to_bits();
@@ -130,6 +163,20 @@ mod tests {
                    "A fox. The video is 5.0 seconds long and is of 24 FPS. This video is of 480x832 resolution.");
         assert_eq!(super::templated("", true, 121, 24.0, 480, 832),
                    "The video is not 5.0 seconds long and is not of 24 FPS. This video is not of 480x832 resolution.");
+    }
+
+    #[test]
+    fn json_as_python_dumps_it() {
+        assert_eq!(super::py_compact("{\n  \"a\": [1,\n 2],\n  \"b\" : \"x, y: \\\" \\u2014\"\n}"), "{\"a\": [1, 2], \"b\": \"x, y: \\\" \\u2014\"}");
+    }
+
+    /// NVIDIA's negative prompt file against Python's json.dumps of it (C3_NEG=the file, C3_NEG_PY=json.dumps' text)
+    #[test]
+    #[ignore]
+    fn the_negative_prompt_as_python_dumps_it() {
+        let raw = std::fs::read_to_string(std::env::var("C3_NEG").expect("C3_NEG")).expect("file");
+        let py = std::fs::read_to_string(std::env::var("C3_NEG_PY").expect("C3_NEG_PY")).expect("file");
+        assert_eq!(super::py_compact(&raw), py);
     }
 
     #[test]

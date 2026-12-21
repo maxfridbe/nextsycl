@@ -296,6 +296,59 @@ int ns_video_c3_unpatch_out(ns_gpu* g, const void* x, int64_t F, int64_t h, int6
     NS_CATCH
 }
 
+// ---- the video VAE's encoder --------------------------------------------------------------------------------------
+
+int ns_video_c3_patch_in(ns_gpu* g, const float* x, int64_t F, int64_t H, int64_t W, void* out) {
+    NS_TRY
+    if (F <= 0 || H <= 0 || W <= 0 || H % 2 || W % 2) return ns_fail("ns_video_c3_patch_in: even sides");
+    half* o = (half*) out;
+    const int64_t h = H / 2, w = W / 2;
+    g->q.parallel_for(sycl::range<3>((size_t) F, (size_t) (h * w), 12), [=](sycl::id<3> id) {
+        const int64_t f = id[0], y = (int64_t) id[1] / w, xx = (int64_t) id[1] % w, ch = id[2];
+        const int64_t c = ch / 4, a = (ch / 2) % 2, b = ch % 2;
+        o[((size_t) f * h * w + id[1]) * 12 + ch] = (half) x[((size_t) c * F + f) * H * W + (2 * y + b) * W + 2 * xx + a];
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_video_c3_pad_rb(ns_gpu* g, const void* x, int64_t N, int64_t H, int64_t W, int64_t C, void* out) {
+    NS_TRY
+    if (N <= 0 || H <= 0 || W <= 0 || C <= 0) return 0;
+    const half* s = (const half*) x;
+    half* o = (half*) out;
+    const int64_t Hp = H + 1, Wp = W + 1;
+    g->q.parallel_for(sycl::range<3>((size_t) N, (size_t) (Hp * Wp), (size_t) C), [=](sycl::id<3> id) {
+        const int64_t y = (int64_t) id[1] / Wp, xx = (int64_t) id[1] % Wp;
+        o[((size_t) id[0] * Hp * Wp + id[1]) * C + id[2]] = (y < H && xx < W) ? s[(((size_t) id[0] * H + y) * W + xx) * C + id[2]] : (half) 0.0f;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_video_c3_avgdown_add(ns_gpu* g, void* out, const void* x, int64_t T, int64_t H, int64_t W, int64_t Ci, int64_t Co, int64_t ft, int64_t fs) {
+    NS_TRY
+    const int64_t fac = ft * fs * fs;
+    if (T <= 0 || H <= 0 || W <= 0 || Ci <= 0 || Co <= 0 || ft <= 0 || fs <= 0 || (Ci * fac) % Co != 0 || H % fs || W % fs)
+        return ns_fail("ns_video_c3_avgdown_add: Ci x factor a multiple of Co, sides multiples of fs");
+    const int64_t gs = Ci * fac / Co, pad = (ft - T % ft) % ft, To = (T + pad) / ft, Ho = H / fs, Wo = W / fs;
+    half* o = (half*) out;
+    const half* s = (const half*) x;
+    g->q.parallel_for(sycl::range<3>((size_t) To, (size_t) (Ho * Wo), (size_t) Co), [=](sycl::id<3> id) {
+        const int64_t t = id[0], ho = (int64_t) id[1] / Wo, wo = (int64_t) id[1] % Wo, oc = id[2];
+        float acc = 0.0f;
+        for (int64_t j = 0; j < gs; ++j) {
+            const int64_t m = oc * gs + j, iw = m % fs, ih = (m / fs) % fs, it = (m / (fs * fs)) % ft, c = m / fac;
+            const int64_t tf = t * ft + it - pad;
+            if (tf >= 0) acc += (float) s[(((size_t) tf * H + ho * fs + ih) * W + wo * fs + iw) * Ci + c];
+        }
+        const size_t at = ((size_t) t * Ho * Wo + id[1]) * Co + oc;
+        o[at] = (half) ((float) o[at] + acc / (float) gs);
+    });
+    return 0;
+    NS_CATCH
+}
+
 // ---- the sound decoder's ------------------------------------------------------------------------------------------
 
 int ns_video_c3_snake_beta(ns_gpu* g, const float* x, int64_t C, int64_t L, const float* alpha, const float* inv_beta, float* out) {

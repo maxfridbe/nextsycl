@@ -9,6 +9,8 @@ use std::sync::atomic::AtomicBool;
 use nextsycl_video::{JobCtl, LoadOptions};
 
 fn main() {
+    // the second card's process (NS_C3_SPLIT=process) is this program again
+    nextsycl_video_cosmos3::worker::serve_if_worker();
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a.len() != 3 {
         eprintln!("usage: c3run MODEL_DIR GPUS JOB_JSON|@FILE");
@@ -31,6 +33,11 @@ fn main() {
     files.insert("vae".to_string(), m.join("vae/diffusion_pytorch_model.safetensors"));
     files.insert("audio-vae".to_string(), m.join("sound_tokenizer/diffusion_pytorch_model.safetensors"));
     files.insert("tokenizer".to_string(), m.join("text_tokenizer/tokenizer.json"));
+    // NVIDIA's recommended negative prompt, when it is there
+    let neg = m.join("assets/negative_prompt.json");
+    if neg.exists() {
+        files.insert("negative-prompt".to_string(), neg);
+    }
     // the shards, when they are there (the generation pathway exact)
     files.insert("transformer-index".to_string(), m.join("transformer/diffusion_pytorch_model.safetensors.index.json"));
     let gpus: Vec<_> = a[1].split(',').filter(|s| !s.is_empty()).map(|g| {
