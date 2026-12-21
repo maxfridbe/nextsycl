@@ -191,7 +191,8 @@ fn put_latents(p: &Part, l: u64, c: &DevBuf, cache: &DevBuf, pos: usize, t: usiz
     }
 }
 
-/// MLA's attention at decode widths over layer `l`'s cache (TurboQuant: qa rotated, u left rotated - `mla` does both)
+/// MLA's attention at decode widths over layer `l`'s cache (TurboQuant: qa and u in the latent's rotation - the layer's
+/// k_b and v_b were rotated at load)
 #[allow(clippy::too_many_arguments)]
 fn attend(p: &Part, l: u64, qa: &DevBuf, cache: &DevBuf, u: &DevBuf, t: usize, h: usize, lat: usize, pos0: usize, scale: f32,
           sel: Option<(&DevBuf, &DevBuf)>, k: usize) -> Result<()> {
@@ -210,14 +211,6 @@ fn gather_lat(p: &Part, l: u64, cache: &DevBuf, idx: &DevBuf, out: &DevBuf, n: u
         Lat::Q8 => o.gather_q8_h(cache, idx, out, n, lat),
         Lat::F16 => o.gather_h(cache, idx, out, n, lat),
         Lat::Tq(b) => o.tq_gather_h(b, cache, idx, out, n, lat, p.tq_tab(lat, b)?),
-    }
-}
-
-/// TurboQuant rows of layer `l`: `x` [n, lat] rotated into (inverse: back from) the latent's rotation; nothing otherwise
-fn tq_rotate(p: &Part, l: u64, x: &DevBuf, n: usize, lat: usize, inverse: bool) -> Result<()> {
-    match lat_form(l) {
-        Lat::Tq(b) => p.ops.tq_rotate(x, n, lat, p.tq_tab(lat, b)?, inverse),
-        _ => Ok(()),
     }
 }
 
@@ -981,6 +974,33 @@ impl Part {
                         // holds that already)
                         let form = m.scheme.a_form();
                         let v: Vec<f32> = f.to_f32()?.iter().map(|a| form.to_a(*a)).collect();
+                        f.write(0, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
+                    }
+                    if matches!(r, Role::MlaKB | Role::MlaVB) && matches!(lat_form(l), Lat::Tq(_)) {
+                        // a TurboQuant layer scores and sums in the latent's rotation R: k_b becomes R k_b (the absorbed
+                        // queries come out rotated) and v_b becomes v_b R^T (it reads the rotated weighted latents) -
+                        // no rotation at run time
+                        let lat = m.g.kv_lora as usize;
+                        let signs = nextsycl_kvquant::signs(lat, nextsycl_kvquant::Role::Keys);
+                        let mut v = f.to_f32()?;
+                        if r == Role::MlaKB {
+                            // [heads][lat][head_dim]: each column (over the latent's index) rotated
+                            let hd = n / lat / m.g.n_head as usize;
+                            for blk in v.chunks_mut(lat * hd) {
+                                for e in 0..hd {
+                                    let col: Vec<f32> = (0..lat).map(|i| blk[i * hd + e]).collect();
+                                    for (i, y) in nextsycl_kvquant::rotate(&col, &signs).into_iter().enumerate() {
+                                        blk[i * hd + e] = y;
+                                    }
+                                }
+                            }
+                        } else {
+                            // [heads][head_dim][lat]: each row rotated
+                            for row in v.chunks_mut(lat) {
+                                let y = nextsycl_kvquant::rotate(row, &signs);
+                                row.copy_from_slice(&y);
+                            }
+                        }
                         f.write(0, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())?;
                     }
                     vecs.insert((l, r), f);
@@ -2179,8 +2199,6 @@ impl<'g> Glm<'g> {
                 o.gemm_at(t, lat, hd, (&q, hh * hd, nh * hd), (kb, hh * lat * hd), (&qt, hh * lat, nh * lat), false)?;
             }
         }
-        // TurboQuant rows are scored in their rotation: the absorbed queries rotated into it (once a row and head)
-        tq_rotate(p, l, &qt, t * nh, lat, false)?;
         let t_idx = self.lap(p, "MLA: absorbed queries", t_abs);
         // the indexer: this pass's pooled keys; the rows that see more pools than it keeps attend to its selection
         let sel = self.select(p, l, normed, &qr, idx, pos0, t, &mut *tap)?;
@@ -2226,8 +2244,6 @@ impl<'g> Glm<'g> {
                 self.lap(p, "MLA att: values", a3);
             }
         }
-        // the weighted latents back from the rows' rotation
-        tq_rotate(p, l, &u, t * nh, lat, true)?;
         let t_vb = self.lap(p, "MLA: attention", t_att);
         let vb = p.vec(l, Role::MlaVB)?;
         let oh = p.arena.f32(t * nh * hd)?;
@@ -2592,7 +2608,6 @@ impl<'g> Glm<'g> {
         for r in 0..t {
             o.gemm_batch(nh, 1, lat, hd, (&q, r * nh * hd, hd, hd), (kb, 0, lat * hd), (&qt, r * nh * lat, lat, lat), false)?;
         }
-        tq_rotate(p, l, &qt, t * nh, lat, false)?;
         let t_idx = self.lap(p, "MLA: absorbed queries", t_abs);
         let u = p.arena.f32(t * nh * lat)?;
         let kp = (g.idx_top_k / g.idx_pool) as usize;
@@ -2608,7 +2623,6 @@ impl<'g> Glm<'g> {
             }
             attend(p, l, &qtb, cache, &u.view(b * nh * lat * 4, nh * lat * 4)?, 1, nh, lat, *pos, scale, sel.as_ref().map(|(a, b)| (a, b)), kp)?;
         }
-        tq_rotate(p, l, &u, t * nh, lat, true)?;
         let t_vb = self.lap(p, "MLA: attention", t_idx);
         let vb = p.vec(l, Role::MlaVB)?;
         let oh = p.arena.f32(t * nh * hd)?;

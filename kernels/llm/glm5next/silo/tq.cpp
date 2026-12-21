@@ -161,35 +161,27 @@ void rotate(sycl::queue& q, float* x, int64_t n, const float* tab, bool inv) {
 
 constexpr int L = 512;
 
-// out [n, 512] half (the rotated space) = rows idx[i] of src: a work-item 32 values (B words, 4 stores of 8 halves)
+// out [n, 512] half (the rotated space) = rows idx[i] of src: a work-item 8 values (as glm.cpp's gather_q8_h: one 16-byte
+// store), their codes from two aligned 4-byte words (8 B bits at bit 8 B k of the row: within two words for every B
+// here), the centroids read from the table in global memory (1 KiB at most: cached). The first form - a work-group
+// staging the centroids in local memory, a work-item 32 values - read a 128K prompt's cells at half q8's rate.
 template <int B>
 void gather_h(sycl::queue& q, const uint8_t* src, const int32_t* idx, sycl::half* out, int64_t n, const float* tab) {
     using h8 = sycl::vec<sycl::half, 8>;
-    constexpr int NL = 1 << B;
-    q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> cb(sycl::range<1>(NL), h);
-        // a work-group: 16 rows' 16 work-items each
-        const int64_t groups = (n + 15) / 16;
-        h.parallel_for(sycl::nd_range<1>((size_t) (groups * 256), 256), [=](sycl::nd_item<1> it) {
-            const int lid = (int) it.get_local_id(0);
-            for (int i = lid; i < NL; i += 256) cb[i] = tab[L + i];
-            sycl::group_barrier(it.get_group());
-            const int64_t r = it.get_group(0) * 16 + lid / 16;
-            const int k = lid % 16;
-            if (r >= n) return;
-            const uint8_t* row = src + (int64_t) idx[r] * row_bytes(L, B);
-            const float s = *reinterpret_cast<const float*>(row + L * B / 8);
-            uint32_t w[B];
-            words<B>(row, k, w);
-            h8* o = reinterpret_cast<h8*>(out + r * L + 32 * k);
+    h8* o = (h8*) out;
+    const float* cb = tab + L;
+    q.parallel_for(sycl::range<2>(n, L / 8), [=](sycl::id<2> id) {
+        const uint8_t* row = src + (int64_t) idx[id[0]] * row_bytes(L, B);
+        const int k = (int) id[1];
+        const int bit = 8 * B * k;
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(row) + (bit >> 5);
+        const int sh = bit & 31;
+        const uint64_t v = ((uint64_t) w[0] | ((uint64_t) (sh + 8 * B > 32 ? w[1] : 0u) << 32)) >> sh;
+        const float s = *reinterpret_cast<const float*>(row + L * B / 8);
+        h8 r;
 #pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                h8 hv;
-#pragma unroll
-                for (int e = 0; e < 8; ++e) hv[e] = (sycl::half) (s * cb[code_at<B>(w, 8 * v + e)]);
-                o[v] = hv;
-            }
-        });
+        for (int e = 0; e < 8; ++e) r[e] = (sycl::half) (s * cb[(uint32_t) (v >> (e * B)) & ((1u << B) - 1u)]);
+        o[id[0] * (L / 8) + k] = r;
     });
 }
 
