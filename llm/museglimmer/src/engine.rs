@@ -21,6 +21,11 @@ use nextsycl_gguf::{GType, Gguf, Tensor};
 use nextsycl_llm::{Error, GpuInfo, Result, Sampler, Tap};
 
 use crate::{ffi, vision};
+use nextsycl_kvquant::{KvQuant, Role};
+
+/// The full-attention layers' TurboQuant bits when NS_KV_QUANT is unset or `default` (a value nextsycl_kvquant::parse
+/// takes; None: exact half caches). Set from the gate's results (docs/ports/museglimmer.md "KV quantization").
+const DEFAULT_KV_QUANT: Option<&str> = None;
 
 #[path = "vit.rs"]
 mod vit;
@@ -343,6 +348,10 @@ struct Dev {
     w16: DevBuf,
     lb: usize,
     le: usize,
+    /// TurboQuant caches: the keys' and values' tables on this GPU (nextsycl_kvquant::table)
+    tq: Option<[DevBuf; 2]>,
+    /// NS_MG_KV_CENTER: each layer's key heads' means [layers][kv heads][128] (zeros on the windowed layers)
+    kmu: Option<DevBuf>,
 }
 
 pub struct MuseGlimmer<'g> {
@@ -380,6 +389,8 @@ pub struct MuseGlimmer<'g> {
     load_bytes: u64,
     /// the vision tower (its mmproj beside the model: `vision.rs`, `vit.rs`)
     pub(crate) vision: Option<vision::Vision>,
+    /// TurboQuant caches on the full-attention layers (NS_KV_QUANT)
+    pub kvq: Option<KvQuant>,
 }
 
 /// NS_MG_CHUNK when set; otherwise chosen at load (2,048 rows when they fit)
@@ -394,9 +405,55 @@ fn arena_bytes(g: &Geometry, chunk: usize) -> usize {
         + (64 << 20)
 }
 
+/// A session's cache as `rings` lists it: (keys, values, slots), key heads, window, a key's / value's bytes
+type Ring<'a> = (&'a (DevBuf, DevBuf, usize), usize, usize, (usize, usize));
+
+/// The full-attention layers kept exact under TurboQuant caches when NS_MG_KV_EXACT is unset (the gate's choice;
+/// docs/ports/muse-glimmer-1.5.md "KV quantization")
+const DEFAULT_KV_EXACT: &[usize] = &[];
+
+/// NS_MG_KV_EXACT: full-attention layers (comma-separated layer numbers) whose caches stay exact halves under
+/// NS_KV_QUANT (`none`: none; unset: DEFAULT_KV_EXACT)
+/// NS_MG_KV_CENTER=FILE: the full-attention layers' key means (float32 [full layers in order][kv heads][128], from a
+/// calibration pass: `tooling/kv-center.py`), taken from the keys before they are quantized - exact for the attention
+/// (no sink: a row's scores all lose the same q . mean). None: not centred
+pub fn kv_center() -> Option<String> {
+    std::env::var("NS_MG_KV_CENTER").ok().filter(|v| !v.is_empty() && v != "none")
+}
+
+/// The prompt cache's name for the centring file: its length and FNV-1a hash ("" when none)
+pub fn kv_center_tag() -> String {
+    let Some(p) = kv_center() else { return String::new() };
+    let b = std::fs::read(&p).unwrap_or_default();
+    let h = b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+    format!("-centred{}-{h:016x}", b.len())
+}
+
+pub fn kv_exact_layers() -> &'static [usize] {
+    static S: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    S.get_or_init(|| match std::env::var("NS_MG_KV_EXACT") {
+        Ok(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+        Err(_) => DEFAULT_KV_EXACT.to_vec(),
+    })
+}
+
+/// Whether a layer's caches are TurboQuant rows: a full-attention layer, NS_KV_QUANT set, the layer not kept exact
+fn layer_tq(g: &Geometry, l: usize, kvq: Option<KvQuant>) -> bool {
+    kvq.is_some() && !g.swa[l] && !kv_exact_layers().contains(&l)
+}
+
+/// A layer's cached key's and value's bytes: TurboQuant rows on the full-attention layers when `kvq`, else halves
+fn layer_rows(g: &Geometry, l: usize, kvq: Option<KvQuant>) -> (usize, usize) {
+    match kvq.filter(|_| layer_tq(g, l, kvq)) {
+        Some(q) => (nextsycl_kvquant::row_bytes(g.head, q.keys), nextsycl_kvquant::row_bytes(g.head, q.values)),
+        None => (g.head * 2, g.head * 2),
+    }
+}
+
 /// The bytes of a layer's caches for `max_ctx` and passes of `chunk` rows
-fn cache_bytes(g: &Geometry, l: usize, max_ctx: usize, chunk: usize) -> usize {
-    2 * g.heads_kv * g.slots(l, max_ctx, chunk) * g.head * 2
+fn cache_bytes(g: &Geometry, l: usize, max_ctx: usize, chunk: usize, kvq: Option<KvQuant>) -> usize {
+    let (kr, vr) = layer_rows(g, l, kvq);
+    g.heads_kv * g.slots(l, max_ctx, chunk) * (kr + vr)
 }
 
 impl<'g> MuseGlimmer<'g> {
@@ -415,6 +472,29 @@ impl<'g> MuseGlimmer<'g> {
             Some(s) => format!("museglimmer: tuned kernels from its silo {} (Q8_0 repacked)", s.path.display()),
             None => "museglimmer: no silo - the shared kernels".into(),
         });
+        // the full-attention layers' caches: TurboQuant rows (NS_KV_QUANT, the silo's kernels; crates/kvquant) or exact halves
+        let kvq = nextsycl_kvquant::from_env(DEFAULT_KV_QUANT).map_err(e)?;
+        if let Some(q) = kvq {
+            let Some(s) = silo else {
+                return Err(e(format!("NS_KV_QUANT={q}: TurboQuant caches need the silo (NS_KV_QUANT=off: exact caches)")));
+            };
+            if q.index.is_some() {
+                return Err(e(format!("NS_KV_QUANT={q}: this model has no auxiliary (indexer) keys - no i<L>")));
+            }
+            // SAFETY: arithmetic only.
+            if unsafe { (s.tq_supported)(q.keys as c_int, q.values as c_int) } == 0 {
+                return Err(e(format!("NS_KV_QUANT={q}: the silo's kernels take keys / values at 2-6 or 8 bits alike, or 8/6, 6/8, 6/4, 4/6, 5/4, 4/5")));
+            }
+            if g.head != 128 || g.heads != 16 * g.heads_kv {
+                return Err(e(format!("NS_KV_QUANT={q}: the silo's kernels take heads of 128, 16 query heads a key head (this file: {} / {} of {})", g.heads,
+                                     g.heads_kv, g.head)));
+            }
+            // the silo's layout is the crate's (SAFETY: arithmetic only)
+            let ours = unsafe { [(s.tq_row_bytes)(128, q.keys as c_int), (s.tq_row_bytes)(128, q.values as c_int)] };
+            if ours != [nextsycl_kvquant::row_bytes(128, q.keys) as i64, nextsycl_kvquant::row_bytes(128, q.values) as i64] {
+                return Err(e(format!("NS_KV_QUANT={q}: the silo's rows ({ours:?} bytes) are not nextsycl-kvquant's: rebuild the silo")));
+            }
+        }
         let embd = f.tensor("token_embd.weight").ok_or_else(|| e("no token_embd.weight"))?.clone();
         let weights: u64 = f.tensors.iter().filter(|t| t.name != "token_embd.weight").map(|t| t.bytes).sum();
         let layer_w: Vec<u64> = (0..g.layers).map(|l| {
@@ -490,7 +570,7 @@ impl<'g> MuseGlimmer<'g> {
         // left while they fit; the first the rest
         let plan = |c: usize, dr: bool| -> std::result::Result<Vec<(usize, usize)>, String> {
             let n = gpus.len();
-            let cost: Vec<u64> = (0..g.layers).map(|l| layer_w[l] + cache_bytes(&g, l, ctx, c) as u64).collect();
+            let cost: Vec<u64> = (0..g.layers).map(|l| layer_w[l] + cache_bytes(&g, l, ctx, c, kvq) as u64).collect();
             let room: Vec<i64> = (0..n).map(|i| {
                 let mut over = margin + (512 << 20) + w16_bytes as u64 + (arena_of(c) + feat(c, dr)) as u64;
                 if i + 1 == n {
@@ -651,7 +731,39 @@ impl<'g> MuseGlimmer<'g> {
         let mut devs = Vec::with_capacity(gpus.len());
         for (gpu, &(lb, le)) in gpus.iter().zip(&bounds) {
             gpu.sync()?;
-            devs.push(Dev { gpu: gpu.clone(), w16: DevBuf::new(gpu, w16_bytes)?, arena: Arena::new(gpu, arena_of(chunk) + feat(chunk, dfile.is_some()))?, lb, le });
+            let tq = match kvq {
+                Some(q) => {
+                    let tab = |bits: u8, role: Role| -> Result<DevBuf> {
+                        let t = nextsycl_kvquant::table(g.head, bits, role);
+                        let b = DevBuf::new(gpu, t.len() * 4)?;
+                        b.write(0, &t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                        Ok(b)
+                    };
+                    Some([tab(q.keys, Role::Keys)?, tab(q.values, Role::Values)?])
+                }
+                None => None,
+            };
+            let kmu = match (kvq, kv_center()) {
+                (Some(_), Some(path)) => {
+                    let raw = std::fs::read(&path).map_err(|x| e(format!("NS_MG_KV_CENTER={path}: {x}")))?;
+                    let full: Vec<usize> = (0..g.layers).filter(|&l| !g.swa[l]).collect();
+                    let per = g.heads_kv * g.head * 4;
+                    if raw.len() != full.len() * per {
+                        return Err(e(format!("NS_MG_KV_CENTER={path}: {} bytes, not {} full layers x {} kv heads x {} floats", raw.len(), full.len(), g.heads_kv,
+                                             g.head)));
+                    }
+                    let mut all = vec![0u8; g.layers * per];
+                    for (i, &l) in full.iter().enumerate() {
+                        all[l * per..(l + 1) * per].copy_from_slice(&raw[i * per..(i + 1) * per]);
+                    }
+                    let b = DevBuf::new(gpu, all.len())?;
+                    b.write(0, &all)?;
+                    Some(b)
+                }
+                _ => None,
+            };
+            devs.push(Dev { gpu: gpu.clone(), w16: DevBuf::new(gpu, w16_bytes)?, arena: Arena::new(gpu, arena_of(chunk) + feat(chunk, dfile.is_some()))?, lb, le, tq,
+                            kmu });
         }
         let load_s = t0.elapsed().as_secs_f64();
         let xq_ok = silo.is_some() && layers.iter().all(|ly| [&ly.q, &ly.k, &ly.v, &ly.gate, &ly.o, &ly.ffn_gate, &ly.ffn_up, &ly.ffn_down].iter().all(|m| m.packed()));
@@ -668,10 +780,22 @@ impl<'g> MuseGlimmer<'g> {
             .collect::<Vec<_>>().join(", ");
         log(format!("museglimmer: {} layers of {} ({} windowed), {:.1} GiB on {wh} in {load_s:.0} s; prompt chunks of {chunk}", g.layers, g.n_embd,
                     g.swa.iter().filter(|s| **s).count(), gib(loaded)));
+        {
+            let full: Vec<usize> = (0..g.layers).filter(|&l| !g.swa[l]).collect();
+            let (kr, vr) = full.iter().find(|&&l| layer_tq(&g, l, kvq)).map_or((g.head * 2, g.head * 2), |&l| layer_rows(&g, l, kvq));
+            let exact: Vec<usize> = full.iter().copied().filter(|&l| kvq.is_some() && !layer_tq(&g, l, kvq)).collect();
+            let per_token: usize = full.iter().map(|&l| {
+                let (a, b) = layer_rows(&g, l, kvq);
+                g.heads_kv * (a + b)
+            }).sum();
+            log(format!("museglimmer: full-attention caches {} ({} layers {full:?}, keys {kr} + values {vr} bytes a position and key head{}; {:.2} KiB a token of \
+                         context)", kvq.map_or("exact (half; NS_KV_QUANT=off)".to_string(), |q| format!("TurboQuant {q} (NS_KV_QUANT)")), full.len(),
+                        if exact.is_empty() { String::new() } else { format!("; layers {exact:?} exact (NS_MG_KV_EXACT)") }, per_token as f64 / 1024.0));
+        }
         Ok(MuseGlimmer { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(Vec::new()), k, silo, layers, ones, output_norm, output, embd, chunk,
                          work: Mutex::new(()), prof: std::env::var("NS_MG_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), dflash,
                          drafts, xq_ok, load_s,
-                         load_bytes: loaded, vision })
+                         load_bytes: loaded, vision, kvq })
     }
 
     /// A kernel call, its return code checked (NS_MG_PROFILE=1: timed, the queue drained before and after)
@@ -961,23 +1085,44 @@ impl<'g> MuseGlimmer<'g> {
             let stage = if g.swa[l] { "rope" } else { "normed" };
             tap(&format!("Qcur_{stage}-{l}"), &q)?;
             tap(&format!("Kcur_{stage}-{l}"), &kr)?;
-            self.op("kv store", || (k.kv_store)(self.raw(), kr.fp(), vr.fp(), t as i64, hk as i64, d as i64, cap as i64, p0 as i64, kc.ptr(), vc.ptr()))?;
-            match self.silo.filter(|s| (s.attn_prompt_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0) {
-                // the silo's flash attention on XMX (prompt rows)
-                Some(s) => self.op("attention silo", || (s.attn_prompt)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
-                                                                       cap as i64, p0 as i64, win, att.fp()))?,
-                // and its split form for decode rows (a verify pass's: each row as its one-row pass)
-                None if self.silo.is_some_and(|s| (s.attn_decode_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0) => {
-                    let s = self.silo.ok_or_else(|| e("the silo"))?;
+            tap(&format!("Vcur-{l}"), &vr)?;
+            if let (Some(bits), Some(s), Some(tabs), true) = (self.kvq, self.silo, self.dev().tq.as_ref(), layer_tq(g, l, self.kvq)) {
+                // TurboQuant rows: stored, the queries rotated by the keys' rotation, the output back from the values'
+                let (kb, vb, kt, vt) = (bits.keys as c_int, bits.values as c_int, tabs[0].fp(), tabs[1].fp());
+                let per = hk * d * 4;
+                let kmu = self.dev().kmu.as_ref().map(|m| m.view(l * per, per)).transpose()?;
+                let kmp = kmu.as_ref().map_or(std::ptr::null(), |m| m.fp() as *const f32);
+                self.op("tq store", || (s.tq_store)(self.raw(), kb, vb, kr.fp(), vr.fp(), kmp, t as i64, hk as i64, cap as i64, p0 as i64, kt, vt, kc.ptr(),
+                                                    vc.ptr()))?;
+                self.op("tq rotate", || (s.tq_rotate)(self.raw(), q.fp(), (t * hq) as i64, kt, 0))?;
+                if (s.attn_prompt_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0 {
+                    self.op("attention tq", || (s.tq_attn_prompt)(self.raw(), kb, vb, q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
+                                                                 cap as i64, p0 as i64, win, att.fp(), kt, vt))?;
+                } else {
                     let part = self.arena().f32((s.attn_decode_scratch)(t as i64, hq as i64, hk as i64, d as i64, p0 as i64, win) as usize)?;
-                    self.op("attention dec silo", || (s.attn_decode)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
-                                                                     cap as i64, p0 as i64, win, att.fp(), part.fp()))?;
+                    self.op("attention dec tq", || (s.tq_attn_decode)(self.raw(), kb, vb, q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
+                                                                     cap as i64, p0 as i64, win, att.fp(), part.fp(), kt, vt))?;
                 }
-                None => {
-                    let sc = (k.attn_scratch)(t as i64, hq as i64, hk as i64, d as i64, p0 as i64, win, 1) as usize;
-                    let part = if sc > 0 { Some(self.arena().f32(sc)?) } else { None };
-                    self.op("attention", || (k.attn)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64, cap as i64, p0 as i64,
-                                                     win, 1, att.fp(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())))?;
+                self.op("tq rotate", || (s.tq_rotate)(self.raw(), att.fp(), (t * hq) as i64, vt, 1))?;
+            } else {
+                self.op("kv store", || (k.kv_store)(self.raw(), kr.fp(), vr.fp(), t as i64, hk as i64, d as i64, cap as i64, p0 as i64, kc.ptr(), vc.ptr()))?;
+                match self.silo.filter(|s| (s.attn_prompt_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0) {
+                    // the silo's flash attention on XMX (prompt rows)
+                    Some(s) => self.op("attention silo", || (s.attn_prompt)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
+                                                                           cap as i64, p0 as i64, win, att.fp()))?,
+                    // and its split form for decode rows (a verify pass's: each row as its one-row pass)
+                    None if self.silo.is_some_and(|s| (s.attn_decode_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0) => {
+                        let s = self.silo.ok_or_else(|| e("the silo"))?;
+                        let part = self.arena().f32((s.attn_decode_scratch)(t as i64, hq as i64, hk as i64, d as i64, p0 as i64, win) as usize)?;
+                        self.op("attention dec silo", || (s.attn_decode)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
+                                                                         cap as i64, p0 as i64, win, att.fp(), part.fp()))?;
+                    }
+                    None => {
+                        let sc = (k.attn_scratch)(t as i64, hq as i64, hk as i64, d as i64, p0 as i64, win, 1) as usize;
+                        let part = if sc > 0 { Some(self.arena().f32(sc)?) } else { None };
+                        self.op("attention", || (k.attn)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64, cap as i64, p0 as i64,
+                                                         win, 1, att.fp(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())))?;
+                    }
                 }
             }
         }
@@ -1459,7 +1604,7 @@ impl<'g> MuseGlimmer<'g> {
         // the caches, checked against what is free first: past the card the xe driver spills into host memory (no
         // out-of-memory error) and can take the machine down
         for d in &self.devs {
-            let need: usize = (d.lb..d.le).map(|l| cache_bytes(g, l, max_ctx, self.chunk)).sum();
+            let need: usize = (d.lb..d.le).map(|l| cache_bytes(g, l, max_ctx, self.chunk, self.kvq)).sum();
             let (total, free) = d.gpu.memory()?;
             let free = free.unwrap_or(total);
             if need as u64 + (1536 << 20) > free {
@@ -1471,8 +1616,8 @@ impl<'g> MuseGlimmer<'g> {
         for l in 0..g.layers {
             let gpu = &self.devs[self.layer_dev[l]].gpu;
             let cap = g.slots(l, max_ctx, self.chunk);
-            let n = g.heads_kv * cap * g.head * 2;
-            layers.push((DevBuf::new(gpu, n)?, DevBuf::new(gpu, n)?, cap));
+            let (kr, vr) = layer_rows(g, l, self.kvq);
+            layers.push((DevBuf::new(gpu, g.heads_kv * cap * kr)?, DevBuf::new(gpu, g.heads_kv * cap * vr)?, cap));
         }
         let mut draft = Vec::new();
         if let Some(d) = &self.dflash {
@@ -1496,8 +1641,7 @@ impl<'g> MuseGlimmer<'g> {
     /// Positions [from, to) of one cache (`heads` of cap slots) into another (dcap slots), head by head, in runs that
     /// wrap neither
     #[allow(clippy::too_many_arguments)]
-    fn copy_ring(&self, dst: &DevBuf, dcap: usize, src: &DevBuf, scap: usize, heads: usize, from: usize, to: usize) -> Result<()> {
-        let row = self.g.head * 2;
+    fn copy_ring(&self, dst: &DevBuf, dcap: usize, src: &DevBuf, scap: usize, heads: usize, row: usize, from: usize, to: usize) -> Result<()> {
         for h in 0..heads {
             let mut p = from;
             while p < to {
@@ -1510,12 +1654,13 @@ impl<'g> MuseGlimmer<'g> {
         Ok(())
     }
 
-    /// A session's caches - the target's layers, then the drafter's - each with its key heads and window (0: all)
-    fn rings<'a>(&self, s: &'a Session) -> Vec<(&'a (DevBuf, DevBuf, usize), usize, usize)> {
+    /// A session's caches - the target's layers, then the drafter's (exact halves always) - each with its key heads,
+    /// window (0: all) and a key's / value's bytes
+    fn rings<'a>(&self, s: &'a Session) -> Vec<Ring<'a>> {
         let g = &self.g;
-        let mut v: Vec<_> = s.layers.iter().enumerate().map(|(l, c)| (c, g.heads_kv, g.win(l))).collect();
+        let mut v: Vec<_> = s.layers.iter().enumerate().map(|(l, c)| (c, g.heads_kv, g.win(l), layer_rows(g, l, self.kvq))).collect();
         if let Some(d) = &self.dflash {
-            v.extend(s.draft.iter().map(|c| (c, d.heads_kv, d.window)));
+            v.extend(s.draft.iter().map(|c| (c, d.heads_kv, d.window, (g.head * 2, g.head * 2))));
         }
         v
     }
@@ -1529,10 +1674,10 @@ impl<'g> MuseGlimmer<'g> {
         if src.pos > dst.max_ctx {
             return Err(e(format!("a session of {} tokens into one of {}", src.pos, dst.max_ctx)));
         }
-        for ((d, heads, w), (sc, _, _)) in self.rings(dst).into_iter().zip(self.rings(src)) {
+        for ((d, heads, w, (kr, vr)), (sc, _, _, _)) in self.rings(dst).into_iter().zip(self.rings(src)) {
             let from = Self::kept(w, src.pos);
-            self.copy_ring(&d.0, d.2, &sc.0, sc.2, heads, from, src.pos)?;
-            self.copy_ring(&d.1, d.2, &sc.1, sc.2, heads, from, src.pos)?;
+            self.copy_ring(&d.0, d.2, &sc.0, sc.2, heads, kr, from, src.pos)?;
+            self.copy_ring(&d.1, d.2, &sc.1, sc.2, heads, vr, from, src.pos)?;
         }
         dst.pos = src.pos;
         dst.last_rows = 0;
@@ -1638,12 +1783,11 @@ impl<'g> MuseGlimmer<'g> {
     }
 
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {
-        let row = self.g.head * 2;
         let mut bufs = Vec::new();
-        for ((kc, vc, cap), heads, w) in self.rings(s) {
+        for ((kc, vc, cap), heads, w, (kr, vr)) in self.rings(s) {
             let from = Self::kept(w, s.pos);
             let n = s.pos - from;
-            for c in [kc, vc] {
+            for (c, row) in [(kc, kr), (vc, vr)] {
                 let mut b = vec![0u8; heads * n * row];
                 for h in 0..heads {
                     let mut p = from;
@@ -1663,15 +1807,14 @@ impl<'g> MuseGlimmer<'g> {
     }
 
     pub fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()> {
-        let row = self.g.head * 2;
         if ck.pos > s.max_ctx {
             return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.max_ctx)));
         }
         let mut it = ck.bufs.iter();
-        for ((kc, vc, cap), heads, w) in self.rings(s) {
+        for ((kc, vc, cap), heads, w, (kr, vr)) in self.rings(s) {
             let from = Self::kept(w, ck.pos);
             let n = ck.pos - from;
-            for c in [kc, vc] {
+            for (c, row) in [(kc, kr), (vc, vr)] {
                 let b = it.next().ok_or_else(|| e("a short checkpoint"))?;
                 if b.len() != heads * n * row {
                     return Err(e("a checkpoint of another shape"));

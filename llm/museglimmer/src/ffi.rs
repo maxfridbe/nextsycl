@@ -161,6 +161,20 @@ pub struct Silo {
     pub attn_block: unsafe extern "C" fn(G, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32) -> c_int,
     pub attn_decode_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64,
     pub attn_decode: unsafe extern "C" fn(G, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32) -> c_int,
+    // TurboQuant caches (tq.cpp)
+    /// (d, bits)
+    pub tq_row_bytes: unsafe extern "C" fn(i64, c_int) -> i64,
+    /// (key bits, value bits)
+    pub tq_supported: unsafe extern "C" fn(c_int, c_int) -> c_int,
+    /// (kb, vb, k, v, kmu (nullable), T, Hkv, cap, p0, ktab, vtab, kc, vc)
+    pub tq_store: unsafe extern "C" fn(G, c_int, c_int, *const f32, *const f32, *const f32, i64, i64, i64, i64, *const f32, *const f32, M, M) -> c_int,
+    /// (x, n, tab, inverse)
+    pub tq_rotate: unsafe extern "C" fn(G, *mut f32, i64, *const f32, c_int) -> c_int,
+    /// (kb, vb, q, kc, vc, T, Hq, Hkv, D, cap, p0, win, out, ktab, vtab)
+    pub tq_attn_prompt: unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *const f32, *const f32) -> c_int,
+    /// (kb, vb, q, kc, vc, T, Hq, Hkv, D, cap, p0, win, out, scratch, ktab, vtab)
+    pub tq_attn_decode: unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const f32, *const f32)
+                                             -> c_int,
 }
 
 /// The silo's library: named after the engine's directory (the architecture's name has a dash)
@@ -208,6 +222,12 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             attn_block: sym!("ns_mg_attn_block"),
             attn_decode_scratch: sym!("ns_mg_attn_decode_scratch"),
             attn_decode: sym!("ns_mg_attn_decode"),
+            tq_row_bytes: sym!("ns_mg_tq_row_bytes"),
+            tq_supported: sym!("ns_mg_tq_supported"),
+            tq_store: sym!("ns_mg_tq_store"),
+            tq_rotate: sym!("ns_mg_tq_rotate"),
+            tq_attn_prompt: sym!("ns_mg_tq_attn_prompt"),
+            tq_attn_decode: sym!("ns_mg_tq_attn_decode"),
         }))
     })
     .as_ref()

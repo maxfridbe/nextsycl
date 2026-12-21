@@ -80,7 +80,7 @@ Where the program, its libraries, its models and its sockets are.
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
-| `NS_KV_QUANT` | the engine's (exact where it has none) | The attention caches as TurboQuant rows (docs/kv-quant.md; crates/kvquant): `off` (also `0`, `none`, `exact`: the engine's exact half caches, bit for bit as before - over any default), `tq<N>` (keys and values N bits a coordinate), `k<N>v<M>`, either with `i<L>` (an engine's auxiliary keys, a DSA indexer's, at L bits; else exact); N, M, L in 2..4; unset or `default`: the engine's own default (set only where its gate passed; a card may set its own). Adopted by: nemochonk (--opt-kv-quant) | llm nemochonk (crates/kvquant) |
+| `NS_KV_QUANT` | the engine's (exact where it has none) | The attention caches as TurboQuant rows (docs/kv-quant.md; crates/kvquant): `off` (also `0`, `none`, `exact`: the engine's exact half caches, bit for bit as before - over any default), `tq<N>` (keys and values N bits a coordinate), `k<N>v<M>`, either with `i<L>` (an engine's auxiliary keys, a DSA indexer's, at L bits; else exact); N, M, L each 2, 3, 4, 5, 6 or 8; unset or `default`: the engine's own default (set only where its gate passed; a card may set its own). Adopted by: nemochonk (default exact), inkling2 (default `tq6` on its full-attention slots, slot 5 exact: NS_INK2_KV_EXACT), museglimmer (default exact) (--opt-kv-quant) | llm nemochonk, inkling2, museglimmer (crates/kvquant) |
 
 ### The chat server: `nextsycl llm start`
 
@@ -1089,6 +1089,8 @@ Muse Glimmer 30B (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`).
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
 | `NS_MG_CHUNK` | 2048 rows when they fit beside the weights and a session, else 1024 or 512 | a prompt pass's rows (at least 16) (--opt-chunk) | llm museglimmer |
+| `NS_MG_KV_EXACT` | none | the full-attention layers (comma-separated layer numbers, of 3 7 .. 51) whose caches stay exact halves under NS_KV_QUANT (`none`: none) (--opt-kv-exact) | llm museglimmer |
+| `NS_MG_KV_CENTER` | unset (not centred) | under NS_KV_QUANT, the full-attention layers' keys less their calibrated means before they are quantized: a float32 file [full layers][kv heads][128] from `tooling/kv-center.py` (exact for the attention, which has no sink) (--opt-kv-center) | llm museglimmer |
 | `NS_MG_DRAFT` | the smallest dflash-*.gguf beside the model | the DFlash drafter's GGUF (--opt-draft) | llm museglimmer |
 | `NS_MG_DRAFTS` | 15 (the drafter's block less one) | tokens drafted a step (0: none) (--opt-drafts) | llm museglimmer |
 | `NS_MG_DRAFT_Q8` | off | Experiment: 1 requantizes every drafter matrix to the silo's Q8 at load, as before 2026-12-03 (default: Q4_K / Q6_K kept in their own blocks, Q8_0 packed) | llm museglimmer |
@@ -1101,6 +1103,7 @@ Muse Glimmer 30B (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`).
 | `NS_MG_VISION_F32` | off | Debug: 1 runs the vision tower's matrices and products in float32 (a check of the half path; slower) | llm museglimmer |
 | `NS_MG_PROFILE` | off | Debug: 1 times every kernel (the queue drained before and after each) and lists them after the run | llm museglimmer |
 | `NS_INK2_CHUNK` | 2048 rows when they fit beside the weights and a session, else 1024 or 512 | a prompt pass's rows (more than 16) (--opt-chunk) | llm inkling2 |
+| `NS_INK2_KV_EXACT` | 5 | the full-attention slots (comma-separated, of 5 11 17 23 29 35 41 47) whose caches stay exact halves under NS_KV_QUANT; `none`: every one quantized (docs/ports/inkling2.md "KV quantization": slot 5 alone moved the distributions as much as all eight) (--opt-kv-exact) | llm inkling2 |
 | `NS_INK2_FUSED` | on (with the silo) | Experiment: 0 runs decode rows through the silo's products only, each small step its own launch as for a prompt (A/B of the fused decode steps) | llm inkling2 |
 | `NS_INK2_PROFILE` | off | Debug: 1 times every kernel (the queue drained before and after each) and lists them after the run; gpu (with NS_PROFILE=gpu) its device time from timestamps, no drains | llm inkling2 |
 | `NS_INK2_DEQ_REF` | unset | Debug: a directory of ggml's dequantized rows (`reference/inkling2/deq-ref.cpp`, `<tensor>.f32`): `llm kernels` checks the expansions against them bit for bit | llm inkling2 |
@@ -1290,6 +1293,7 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `KV_GATE_TEXT` | (the docs) | tooling/kv-gate.sh: the held-out text's file prefix in prompts/ (`code-`: the repository's source code, the low-entropy text) | tooling/kv-gate.sh |
 | `KV_GATE_LENS` | 4096 32768 131072 | tooling/kv-gate.sh: the context lengths the gate scores 256 held-out tokens after (prompts/p<N>.ids, s<N>.ids) | tooling/kv-gate.sh |
 | `KVSIM_CENTER` | unset | crates/kvquant's kvsim example: keys and values less their mean over the first N rows before quantizing (an exact transform for attention; a measurement) | crates/kvquant/examples/kvsim.rs |
+| `KVSIM_STEP` | 41 | crates/kvquant's kvsim2 example: every Nth row of the pass attends (the sample of rows the KL and the output error are averaged over; a measurement) | crates/kvquant/examples/kvsim2.rs |
 | `NS_L3_REF_LLAMA` | ~/src/llama.cpp-ling | reference/ling3/l3-dump.sh: the llama.cpp checkout the ling3 reference is built in and run from | reference/ling3/l3-dump.sh |
 | `NS_L3_REF_MODEL` | the IQ1_M's first shard on hardac1 | reference/ling3/l3-dump.sh: the model file the reference reads | reference/ling3/l3-dump.sh |
 | `NS_L3_REF_MEM` | 28g | reference/ling3/l3-dump.sh: the reference container's memory cap | reference/ling3/l3-dump.sh |

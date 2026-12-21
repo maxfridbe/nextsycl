@@ -29,8 +29,42 @@ use nextsycl_gguf::{GType, Gguf, Tensor};
 use nextsycl_llm::{Error, GpuInfo, Result, Sampler, Tap};
 
 use crate::ffi;
+use nextsycl_kvquant::{KvQuant, Role};
 
 mod dspark;
+
+/// The full-attention slots' TurboQuant bits when NS_KV_QUANT is unset or `default` (a value nextsycl_kvquant::parse
+/// takes; None: exact half caches). Set from the gate's results (docs/ports/inkling2.md "KV quantization"): 6 bits
+/// (with slot 5 exact, DEFAULT_KV_EXACT) passed the noise-relative gate on both cards (UD-Q4_K_XL and UD-Q8_K_XL)
+const DEFAULT_KV_QUANT: Option<&str> = Some("tq6");
+
+/// The full-attention slots kept exact under TurboQuant caches when NS_INK2_KV_EXACT is unset (the gate's choice;
+/// docs/ports/inkling2.md "KV quantization"): slot 5, the first full-attention layer (in the prelude) - quantized alone it
+/// moved the next-token distributions more than the seven others together, its error carried through the loop
+const DEFAULT_KV_EXACT: &[usize] = &[5];
+
+/// NS_INK2_KV_EXACT: full-attention slots (0-47, the order `Geometry::slots` numbers them) whose caches stay exact
+/// halves under NS_KV_QUANT (`none`: none; unset: DEFAULT_KV_EXACT)
+pub fn kv_exact_slots() -> &'static [usize] {
+    static S: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    S.get_or_init(|| match std::env::var("NS_INK2_KV_EXACT") {
+        Ok(v) => v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+        Err(_) => DEFAULT_KV_EXACT.to_vec(),
+    })
+}
+
+/// Whether a slot's caches are TurboQuant rows: a full-attention slot, NS_KV_QUANT set, the slot not kept exact
+fn slot_tq(g: &Geometry, slot: usize, kvq: Option<KvQuant>) -> bool {
+    kvq.is_some() && !g.swa[g.phys(slot)] && !kv_exact_slots().contains(&slot)
+}
+
+/// A cached row's bytes in a slot: (keys, values) - TurboQuant rows on the full-attention slots when `kvq`, else halves
+fn slot_rows(g: &Geometry, slot: usize, kvq: Option<KvQuant>) -> (usize, usize) {
+    match kvq.filter(|_| slot_tq(g, slot, kvq)) {
+        Some(q) => (nextsycl_kvquant::row_bytes(g.head, q.keys), nextsycl_kvquant::row_bytes(g.head, q.values)),
+        None => (g.head * 2, g.head * 2),
+    }
+}
 
 fn e(x: impl std::fmt::Display) -> Error {
     Error(x.to_string())
@@ -243,12 +277,17 @@ pub struct Loop {
     forget: [Mat; 4],
 }
 
-/// A slot's state: its key / value rings ([kv heads][cap][128] half, slot = position % cap), its convolutions' last
-/// three inputs (the four groups' [3][C] one after another) and the last decode pass's inputs (a rollback's)
+/// A slot's state: its key / value rings ([kv heads][cap][row], slot = position % cap; a row 128 halves, or a TurboQuant
+/// row on a full-attention slot with NS_KV_QUANT), its convolutions' last three inputs (the four groups' [3][C] one after
+/// another) and the last decode pass's inputs (a rollback's)
 pub struct SlotState {
     kc: DevBuf,
     vc: DevBuf,
     cap: usize,
+    /// a cached key's / value's bytes; tq: the rows are TurboQuant's
+    krow: usize,
+    vrow: usize,
+    tq: bool,
     conv: DevBuf,
     snap: DevBuf,
 }
@@ -395,6 +434,9 @@ pub struct Inkling2<'g> {
     drafts: usize,
     /// a pass's rows' drafter features [chunk, 4, C] (a drafter loaded)
     feats: Option<DevBuf>,
+    /// TurboQuant caches on the full-attention slots (NS_KV_QUANT) and their keys' / values' tables (nextsycl_kvquant::table)
+    pub kvq: Option<KvQuant>,
+    tq_tabs: Option<[DevBuf; 2]>,
     /// drafter passes: seconds, passes, steps backed off (the profile's lines)
     ds_time: Mutex<(f64, u64, u64)>,
 }
@@ -423,9 +465,12 @@ fn arena_bytes(g: &Geometry, chunk: usize) -> usize {
 }
 
 /// The bytes of a session's caches for `max_ctx` and passes of `chunk` rows
-fn session_bytes(g: &Geometry, max_ctx: usize, chunk: usize) -> usize {
+fn session_bytes(g: &Geometry, max_ctx: usize, chunk: usize, kvq: Option<KvQuant>) -> usize {
     let conv: usize = g.conv_groups().iter().sum::<usize>() * 4;
-    (0..g.slots()).map(|s| 2 * g.heads_kv * g.cap(s, max_ctx, chunk) * g.head * 2 + conv * (3 + 3 + MAXV)).sum()
+    (0..g.slots()).map(|s| {
+        let (kr, vr) = slot_rows(g, s, kvq);
+        g.heads_kv * g.cap(s, max_ctx, chunk) * (kr + vr) + conv * (3 + 3 + MAXV)
+    }).sum()
 }
 
 fn gib(b: u64) -> f64 {
@@ -448,6 +493,29 @@ impl<'g> Inkling2<'g> {
             Some(s) => format!("inkling2: decode kernels from its silo {}", s.path.display()),
             None => "inkling2: no silo - its own kernels throughout".into(),
         });
+        // the full-attention slots' caches: TurboQuant rows (NS_KV_QUANT, the silo's kernels; crates/kvquant) or exact halves
+        let kvq = nextsycl_kvquant::from_env(DEFAULT_KV_QUANT).map_err(e)?;
+        if let Some(q) = kvq {
+            let Some(s) = silo else {
+                return Err(e(format!("NS_KV_QUANT={q}: TurboQuant caches need the silo (NS_KV_QUANT=off: exact caches)")));
+            };
+            if q.index.is_some() {
+                return Err(e(format!("NS_KV_QUANT={q}: this model has no auxiliary (indexer) keys - no i<L>")));
+            }
+            // SAFETY: arithmetic only.
+            if unsafe { (s.tq.supported)(q.keys as c_int, q.values as c_int) } == 0 {
+                return Err(e(format!("NS_KV_QUANT={q}: the silo's kernels take keys / values at 2-6 or 8 bits alike, or 8/6, 6/8, 6/4, 4/6, 5/4, 4/5")));
+            }
+            if g.head != 128 || g.heads != 3 * g.heads_kv {
+                return Err(e(format!("NS_KV_QUANT={q}: the silo's kernels take heads of 128, 3 query heads a key head (this file: {} / {} of {})", g.heads,
+                                     g.heads_kv, g.head)));
+            }
+            // the silo's layout is the crate's (SAFETY: arithmetic only)
+            let ours = unsafe { [(s.tq.row_bytes)(128, q.keys as c_int), (s.tq.row_bytes)(128, q.values as c_int)] };
+            if ours != [nextsycl_kvquant::row_bytes(128, q.keys) as i64, nextsycl_kvquant::row_bytes(128, q.values) as i64] {
+                return Err(e(format!("NS_KV_QUANT={q}: the silo's rows ({ours:?} bytes) are not nextsycl-kvquant's: rebuild the silo")));
+            }
+        }
         let embd = f.tensor("token_embd.weight").ok_or_else(|| e("no token_embd.weight"))?.clone();
         let weights: u64 = f.tensors.iter().filter(|t| t.name != "token_embd.weight").map(|t| t.bytes).sum();
         let (total, free) = gpu.memory()?;
@@ -474,10 +542,10 @@ impl<'g> Inkling2<'g> {
         let mut need = 0u64;
         for &c in &tries {
             // the sessions: their contexts in all (kv.0), and the rings and states of each beyond the first
-            let extra = kv.1.max(1).saturating_sub(1) as u64 * session_bytes(&g, (g.window + c).min(ctx), c) as u64;
+            let extra = kv.1.max(1).saturating_sub(1) as u64 * session_bytes(&g, (g.window + c).min(ctx), c, kvq) as u64;
             let ds_c = dfile.as_ref().map_or(0, |_| (c * dspark::FEATS * g.n_embd * 4) as u64
                 + kv.1.max(1) as u64 * dspark::DSpark::session_bytes(&g, ctx, c, MAXV) as u64);
-            need = weights + w16_bytes as u64 + arena_bytes(&g, c) as u64 + session_bytes(&g, ctx, c) as u64 + extra + margin + ds_fixed + ds_c;
+            need = weights + w16_bytes as u64 + arena_bytes(&g, c) as u64 + session_bytes(&g, ctx, c, kvq) as u64 + extra + margin + ds_fixed + ds_c;
             if need <= free {
                 chunk = c;
                 break;
@@ -625,6 +693,30 @@ impl<'g> Inkling2<'g> {
             Some(_) => Some(DevBuf::new(&gpu, chunk * dspark::FEATS * g.n_embd * 4)?),
             None => None,
         };
+        let tq_tabs = match kvq {
+            Some(q) => {
+                let tab = |bits: u8, role: Role| -> Result<DevBuf> {
+                    let t = nextsycl_kvquant::table(g.head, bits, role);
+                    let b = DevBuf::new(&gpu, t.len() * 4)?;
+                    b.write(0, &t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+                    Ok(b)
+                };
+                Some([tab(q.keys, Role::Keys)?, tab(q.values, Role::Values)?])
+            }
+            None => None,
+        };
+        {
+            let full: Vec<usize> = (0..g.slots()).filter(|&s| !g.swa[g.phys(s)]).collect();
+            let (kr, vr) = full.iter().find(|&&s| slot_tq(&g, s, kvq)).map_or((g.head * 2, g.head * 2), |&s| slot_rows(&g, s, kvq));
+            let exact: Vec<usize> = full.iter().copied().filter(|&s| kvq.is_some() && !slot_tq(&g, s, kvq)).collect();
+            let per_token: usize = full.iter().map(|&s| {
+                let (a, b) = slot_rows(&g, s, kvq);
+                g.heads_kv * (a + b)
+            }).sum();
+            log(format!("inkling2: full-attention caches {} ({} slots {full:?}, keys {kr} + values {vr} bytes a position and key head{}; {:.2} KiB a token of context)",
+                        kvq.map_or("exact (half; NS_KV_QUANT=off)".to_string(), |q| format!("TurboQuant {q} (NS_KV_QUANT)")), full.len(),
+                        if exact.is_empty() { String::new() } else { format!("; slots {exact:?} exact (NS_INK2_KV_EXACT)") }, per_token as f64 / 1024.0));
+        }
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("inkling2: {} layers ({} applications a token: [{}, {}) x {}), {:.1} GiB on {} in {load_s:.0} s; prompt chunks of {chunk}", g.layers,
                     g.order().len(), g.core.0, g.core.1, g.passes, gib(loaded.get()), gpu.name));
@@ -632,7 +724,7 @@ impl<'g> Inkling2<'g> {
                       prof: std::env::var("NS_INK2_PROFILE").is_ok_and(|v| v == "1" || v == "gpu").then(|| Mutex::new(Default::default())), load_s, load_bytes: loaded.get(),
                       gpu_stamps: std::env::var("NS_INK2_PROFILE").is_ok_and(|v| v == "gpu"), stamps: Mutex::new(Vec::new()),
                       fused_on: std::env::var("NS_INK2_FUSED").map_or(true, |v| v != "0"),
-                      union: std::env::var("NS_INK2_UNION").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), ds, drafts, feats,
+                      union: std::env::var("NS_INK2_UNION").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), ds, drafts, feats, kvq, tq_tabs,
                       ds_time: Mutex::new((0.0, 0, 0)) })
     }
 
@@ -1187,18 +1279,31 @@ impl<'g> Inkling2<'g> {
         let extent = if ly.swa { g.window } else { g.rel_extent } as i64;
         // SAFETY: the rows and caches as ink.h names them.
         unsafe {
-            self.op("kv store", || (k.kv_store)(self.raw(), kc.fp(), vc.fp(), t as i64, hk as i64, hd as i64, ss.cap as i64, p0 as i64, ss.kc.ptr(), ss.vc.ptr()))?;
-            match self.silo.filter(|s| t > MAXV && (s.attn_prompt_supported)(hq as i64, hk as i64, hd as i64, g.rel_len as i64) != 0) {
-                // a prompt pass's rows: the silo's flash attention on XMX
-                Some(s) => self.op("attention silo", || (s.attn_prompt)(self.raw(), q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent,
-                                                                       g.rel_len as i64, sink.fp(), att.fp(), t as i64, hq as i64, hk as i64, ss.cap as i64,
-                                                                       p0 as i64, win))?,
-                None => {
-                    let sc = (k.attn_scratch)(t as i64, hq as i64, hd as i64, p0 as i64, win) as usize;
-                    let part = if sc > 0 { Some(self.f32(sc)?) } else { None };
-                    self.op("attention", || (k.attn)(self.raw(), q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent, g.rel_len as i64, sink.fp(),
-                                                     att.fp(), t as i64, hq as i64, hk as i64, hd as i64, ss.cap as i64, p0 as i64, win,
-                                                     1.0 / (hd as f32).sqrt(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())))?;
+            if let Some((tq, sl, tabs)) = self.tq_slot(ss) {
+                // TurboQuant rows: stored, the queries rotated by the keys' rotation, the output back from the values'
+                let (kb, vb) = (tq.keys as c_int, tq.values as c_int);
+                let (kt, vt) = (tabs[0].fp(), tabs[1].fp());
+                self.op("tq store", || (sl.tq.store)(self.raw(), kb, vb, kc.fp(), vc.fp(), t as i64, hk as i64, ss.cap as i64, p0 as i64, kt, vt, ss.kc.ptr(),
+                                                    ss.vc.ptr()))?;
+                self.op("tq rotate", || (sl.tq.rotate)(self.raw(), q.fp(), (t * hq) as i64, kt, 0))?;
+                self.op("attention tq", || (sl.tq.attn_prompt)(self.raw(), kb, vb, q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent,
+                                                              g.rel_len as i64, sink.fp(), att.fp(), t as i64, hq as i64, hk as i64, ss.cap as i64, p0 as i64,
+                                                              win, kt, vt))?;
+                self.op("tq rotate", || (sl.tq.rotate)(self.raw(), att.fp(), (t * hq) as i64, vt, 1))?;
+            } else {
+                self.op("kv store", || (k.kv_store)(self.raw(), kc.fp(), vc.fp(), t as i64, hk as i64, hd as i64, ss.cap as i64, p0 as i64, ss.kc.ptr(), ss.vc.ptr()))?;
+                match self.silo.filter(|s| t > MAXV && (s.attn_prompt_supported)(hq as i64, hk as i64, hd as i64, g.rel_len as i64) != 0) {
+                    // a prompt pass's rows: the silo's flash attention on XMX
+                    Some(s) => self.op("attention silo", || (s.attn_prompt)(self.raw(), q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent,
+                                                                           g.rel_len as i64, sink.fp(), att.fp(), t as i64, hq as i64, hk as i64, ss.cap as i64,
+                                                                           p0 as i64, win))?,
+                    None => {
+                        let sc = (k.attn_scratch)(t as i64, hq as i64, hd as i64, p0 as i64, win) as usize;
+                        let part = if sc > 0 { Some(self.f32(sc)?) } else { None };
+                        self.op("attention", || (k.attn)(self.raw(), q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent, g.rel_len as i64, sink.fp(),
+                                                         att.fp(), t as i64, hq as i64, hk as i64, hd as i64, ss.cap as i64, p0 as i64, win,
+                                                         1.0 / (hd as f32).sqrt(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())))?;
+                    }
                 }
             }
             self.op("gate", || (k.gate)(self.raw(), att.fp(), gate.fp(), (t * qd) as i64))?;
@@ -1233,6 +1338,14 @@ impl<'g> Inkling2<'g> {
         tap(&format!("l_out-{slot}"), dst)?;
         self.arena.rewind(mark);
         Ok(())
+    }
+
+    /// A slot's TurboQuant setting, the silo and the tables (None: exact halves)
+    fn tq_slot(&self, ss: &SlotState) -> Option<(KvQuant, &'static ffi::Silo, &[DevBuf; 2])> {
+        if !ss.tq {
+            return None;
+        }
+        Some((self.kvq?, self.silo?, self.tq_tabs.as_ref()?))
     }
 
     /// The silo's fused decode steps for a pass of `t` rows (decode rows, the silo there, NS_INK2_FUSED not 0)
@@ -1394,7 +1507,7 @@ impl<'g> Inkling2<'g> {
             kdyn: kdyn.as_ref().map_or(std::ptr::null(), |d| d.fp()), vdyn: vdyn.as_ref().map_or(std::ptr::null(), |d| d.fp()), kstate: kst.fp(), vstate: vst.fp(),
             ksnap: ksn.as_ref().map_or(std::ptr::null_mut(), |s| s.fp()), vsnap: vsn.as_ref().map_or(std::ptr::null_mut(), |s| s.fp()), kw: ly.convs[0].fp(),
             vw: ly.convs[1].fp(), inv: 1.0 / ((g.conv + 1) as f32).sqrt(), inv_dyn: 1.0 / ((2 * g.conv + 1) as f32).sqrt(), kout: kout.fp(), vout: vout.fp(),
-            kc: ss.kc.ptr(), vc: ss.vc.ptr(), q: q.fp(), r: r.fp(), qscale: ly.q_clip.fp(), rscale: ly.rel_clip.fp(), thr: g.qk_clip, rthr: g.rel_clip, alpha,
+            kc: if ss.tq { std::ptr::null_mut() } else { ss.kc.ptr() }, vc: if ss.tq { std::ptr::null_mut() } else { ss.vc.ptr() }, q: q.fp(), r: r.fp(), qscale: ly.q_clip.fp(), rscale: ly.rel_clip.fp(), thr: g.qk_clip, rthr: g.rel_clip, alpha,
             floor: g.log_floor, eps: g.eps, c: c as i64, n0: normed[0].fp(), n1: normed[1].fp(), n2: normed[2].fp(),
             sinkw: if inline { ly.sink.buf.ptr().cast() } else { std::ptr::null() }, sink: sink.fp(),
             kdw: if inline { ly.k_dyn.as_ref().map_or(std::ptr::null(), |m| m.buf.ptr().cast()) } else { std::ptr::null() },
@@ -1402,6 +1515,15 @@ impl<'g> Inkling2<'g> {
         };
         // SAFETY: every buffer as Ink2sQkv describes it.
         self.op("post qkv silo", || unsafe { (f.post_qkv)(self.raw(), &p) })?;
+        let tq = self.tq_slot(ss);
+        if let Some((bits, s, tabs)) = tq {
+            // TurboQuant rows from the cached rows post_qkv made (it wrote no halves)
+            // SAFETY: kout / vout [t, hk, 128]; the caches as the slot's rows.
+            self.op("tq store", || unsafe {
+                (s.tq.store)(self.raw(), bits.keys as c_int, bits.values as c_int, kout.fp(), vout.fp(), t as i64, hk as i64, ss.cap as i64, p0 as i64, tabs[0].fp(),
+                             tabs[1].fp(), ss.kc.ptr(), ss.vc.ptr())
+            })?;
+        }
         tap(&format!("Qcur-{slot}"), &q)?;
         tap(&format!("Kcur-{slot}"), &kout)?;
         tap(&format!("Vcur-{slot}"), &vout)?;
@@ -1417,9 +1539,25 @@ impl<'g> Inkling2<'g> {
         let aq = self.ab(unsafe { (sl.xq_bytes)(t as i64, qd as i64) })?;
         // SAFETY: the rows and caches as silo.h names them.
         unsafe {
-            self.op("attention silo", || (f.attn_part)(self.raw(), q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent, g.rel_len as i64, part.fp(),
-                                                       t as i64, hq as i64, hk as i64, ss.cap as i64, p0 as i64, win, 1.0 / (hd as f32).sqrt()))?;
-            self.op("merge silo", || (f.merge_gate_xq)(self.raw(), part.fp(), sink.fp(), gate.fp(), att.fp(), aq.ptr(), t as i64, hq as i64, ns as i64))?;
+            match tq {
+                Some((bits, s, tabs)) => {
+                    // the queries rotated by the keys' rotation, the splits' sums merged and rotated back from the values'
+                    let (kb, vb, kt, vt) = (bits.keys as c_int, bits.values as c_int, tabs[0].fp(), tabs[1].fp());
+                    self.op("tq rotate", || (s.tq.rotate)(self.raw(), q.fp(), (t * hq) as i64, kt, 0))?;
+                    self.op("attention tq", || (s.tq.attn_part)(self.raw(), kb, vb, q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent,
+                                                                g.rel_len as i64, part.fp(), t as i64, hq as i64, hk as i64, ss.cap as i64, p0 as i64, win,
+                                                                1.0 / (hd as f32).sqrt(), kt, vt))?;
+                    self.op("merge tq", || (s.tq.merge_gate_xq)(self.raw(), part.fp(), sink.fp(), gate.fp(), att.fp(), aq.ptr(), t as i64, hq as i64,
+                                                                ns as i64, vt))?;
+                }
+                None => {
+                    self.op("attention silo", || (f.attn_part)(self.raw(), q.fp(), ss.kc.ptr(), ss.vc.ptr(), r.fp(), ly.rel_bias.fp(), extent,
+                                                               g.rel_len as i64, part.fp(), t as i64, hq as i64, hk as i64, ss.cap as i64, p0 as i64, win,
+                                                               1.0 / (hd as f32).sqrt()))?;
+                    self.op("merge silo", || (f.merge_gate_xq)(self.raw(), part.fp(), sink.fp(), gate.fp(), att.fp(), aq.ptr(), t as i64, hq as i64,
+                                                               ns as i64))?;
+                }
+            }
         }
         let o = self.mmq(&ly.o, &att, Some(&aq), t)?;
         // its convolution and the residual (a block's first layer: the stream starts again, the old one joins the blocks)
@@ -1626,7 +1764,7 @@ impl<'g> Inkling2<'g> {
         let g = &self.g;
         // checked against what is free first: past the card the xe driver spills into host memory and can take the
         // machine down
-        let need = session_bytes(g, max_ctx, self.chunk) + self.ds.as_ref().map_or(0, |_| dspark::DSpark::session_bytes(g, max_ctx, self.chunk, MAXV));
+        let need = session_bytes(g, max_ctx, self.chunk, self.kvq) + self.ds.as_ref().map_or(0, |_| dspark::DSpark::session_bytes(g, max_ctx, self.chunk, MAXV));
         let (total, free) = self.gpu.memory()?;
         let free = free.unwrap_or(total);
         if need as u64 + (1536 << 20) > free {
@@ -1637,10 +1775,11 @@ impl<'g> Inkling2<'g> {
         let mut slots = Vec::with_capacity(g.slots());
         for sl in 0..g.slots() {
             let cap = g.cap(sl, max_ctx, self.chunk);
-            let n = g.heads_kv * cap * g.head * 2;
+            let (krow, vrow) = slot_rows(g, sl, self.kvq);
             let st = DevBuf::new(&self.gpu, 3 * conv * 4)?;
             st.fill(0)?;
-            slots.push(SlotState { kc: DevBuf::new(&self.gpu, n)?, vc: DevBuf::new(&self.gpu, n)?, cap, conv: st, snap: DevBuf::new(&self.gpu, (3 + MAXV) * conv * 4)? });
+            slots.push(SlotState { kc: DevBuf::new(&self.gpu, g.heads_kv * cap * krow)?, vc: DevBuf::new(&self.gpu, g.heads_kv * cap * vrow)?, cap, krow, vrow,
+                                   tq: slot_tq(g, sl, self.kvq), conv: st, snap: DevBuf::new(&self.gpu, (3 + MAXV) * conv * 4)? });
         }
         let ds = self.ds_state(max_ctx)?;
         self.gpu.sync()?;
@@ -1661,8 +1800,7 @@ impl<'g> Inkling2<'g> {
 
     /// Positions [from, to) of one ring (`heads` of cap slots) into another (dcap slots), in runs that wrap neither
     #[allow(clippy::too_many_arguments)]
-    fn copy_ring(&self, dst: &DevBuf, dcap: usize, src: &DevBuf, scap: usize, heads: usize, from: usize, to: usize) -> Result<()> {
-        let row = self.g.head * 2;
+    fn copy_ring(&self, dst: &DevBuf, dcap: usize, src: &DevBuf, scap: usize, heads: usize, row: usize, from: usize, to: usize) -> Result<()> {
         for h in 0..heads {
             let mut p = from;
             while p < to {
@@ -1686,8 +1824,8 @@ impl<'g> Inkling2<'g> {
         }
         for (sl, (d, sc)) in dst.slots.iter().zip(&src.slots).enumerate() {
             let from = Self::kept(self.g.win(sl), src.pos);
-            self.copy_ring(&d.kc, d.cap, &sc.kc, sc.cap, self.g.heads_kv, from, src.pos)?;
-            self.copy_ring(&d.vc, d.cap, &sc.vc, sc.cap, self.g.heads_kv, from, src.pos)?;
+            self.copy_ring(&d.kc, d.cap, &sc.kc, sc.cap, self.g.heads_kv, sc.krow, from, src.pos)?;
+            self.copy_ring(&d.vc, d.cap, &sc.vc, sc.cap, self.g.heads_kv, sc.vrow, from, src.pos)?;
             d.conv.copy_within(0, &sc.conv, 0, d.conv.len)?;
         }
         if let (Some(dd), Some(sd)) = (dst.ds.as_mut(), src.ds.as_ref()) {
@@ -1825,12 +1963,11 @@ impl<'g> Inkling2<'g> {
 
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {
         let g = &self.g;
-        let row = g.head * 2;
         let mut bufs = Vec::new();
         for (sl, st) in s.slots.iter().enumerate() {
             let from = Self::kept(g.win(sl), s.pos);
             let n = s.pos - from;
-            for c in [&st.kc, &st.vc] {
+            for (c, row) in [(&st.kc, st.krow), (&st.vc, st.vrow)] {
                 let mut b = vec![0u8; g.heads_kv * n * row];
                 for h in 0..g.heads_kv {
                     let mut p = from;
@@ -1861,7 +1998,6 @@ impl<'g> Inkling2<'g> {
 
     pub fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()> {
         let g = &self.g;
-        let row = g.head * 2;
         if ck.pos > s.max_ctx {
             return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.max_ctx)));
         }
@@ -1873,7 +2009,7 @@ impl<'g> Inkling2<'g> {
         for (sl, st) in s.slots.iter().enumerate() {
             let from = Self::kept(g.win(sl), ck.pos);
             let n = ck.pos - from;
-            for c in [&st.kc, &st.vc] {
+            for (c, row) in [(&st.kc, st.krow), (&st.vc, st.vrow)] {
                 let b = it.next().ok_or_else(|| e("a short checkpoint"))?;
                 if b.len() != g.heads_kv * n * row {
                     return Err(e("a checkpoint of another shape"));

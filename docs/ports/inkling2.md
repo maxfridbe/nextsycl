@@ -353,6 +353,163 @@ same in all three (c49af74df7, bd90636d72, 46dcc999ed, 431bc00ff1).
 
 No card change: the lazy feed is the engine's default and needs no file; the drafter stays Unsloth's Q8_0.
 
+## KV quantization (TurboQuant, 2026-12-20)
+
+The user's directive: TurboQuant KV caches on every LLM engine, the default where they pass the quality gate
+(docs/kv-quant.md: the design, the switch, the gate; phase 1 was NemoChonk). **Result here: 6 bits with slot 5 kept
+exact passes the noise-relative gate on both cards, so it is the engine's default** (`DEFAULT_KV_QUANT = Some("tq6")`,
+`DEFAULT_KV_EXACT = &[5]` in `llm/inkling2/src/engine.rs`; no card sets anything). `NS_KV_QUANT=off` brings back the
+exact half caches bit for bit, `NS_INK2_KV_EXACT=none` quantizes slot 5 too, `NS_KV_QUANT=tq8` etc. pick other widths.
+
+**What was built** (`llm/inkling2/src/engine.rs` `slot_tq` / `slot_rows` / `tq_slot`, the silo's
+`kernels/llm/inkling2/silo/tq.cpp`, the host side in `crates/kvquant`):
+- only the **full-attention slots** (layers 5, 11, 17, 23; slots 5 11 17 23 29 35 41 47 with the loop's passes) - the
+  32 KiB a token of context; the 40 windowed slots' rings (1,024 + a chunk) stay half, they do not grow with the context;
+- a key or value row of 128 as a TurboQuant row (randomized Hadamard rotation, Lloyd-Max code a coordinate, one float32
+  scale): 2-6 or 8 bits, keys and values the same or 8/6, 6/8, 6/4, 4/6, 5/4, 4/5 (`ns_ink2s_tq_supported`);
+- the store from the rows as cached (prompt rows: after the clip and the v norm; decode rows: `post_qkv`'s float rows -
+  it writes no halves for a TurboQuant slot, `kc` null); prompt rows' attention a copy of `pattn.cpp` (XMX flash with the
+  relative bias and the sink) whose staging decodes a tile's codes, the queries rotated before and the output rotated back
+  after (`ns_ink2s_tq_rotate`); decode rows' attention a copy of `attn.cpp`'s split kernel with the same staging change,
+  the queries rotated first and the merged rows rotated back inside a copy of `merge_gate_xq`
+  (`ns_ink2s_tq_merge_gate_xq`: merge, sink, rotation, gate, quantization in one launch);
+- sessions, `copy_session`, checkpoints (`save` / `restore` size each buffer by the slot's rows) and the prompt cache's
+  fingerprint (`inkling2 tq6-kv-exact[5] conv-state ...`; exact caches keep the old `f16-kv` string, so old
+  checkpoints still mount); the DSpark drafter's own caches stay half (its full-context layer is 4 KiB a token, and its
+  drafts are verified exactly);
+- `off`: the old path untouched - the greedy records (2 prompts x 128 tokens) and generated ids (96 tokens after 4K of
+  docs and of code, drafter on: drafts 24 of 26 and 75 of 79 accepted, as before) identical to main's build (`t1.sh`, B65), every
+  exact run deterministic.
+
+A row of 128 is 100 bytes at 6 bits (+ 4 the scale), 132 at 8, 68 at 4, against 256 as half. A token of context:
+
+| caches | a full slot (8 key heads, K + V) | a token (8 full slots) | x |
+|---|---:|---:|---:|
+| exact (off) | 4,096 B | 32.00 KiB | 1 |
+| tq8 | 2,112 | 16.50 | 1.94 |
+| tq8, slot 5 exact | - | 18.44 | 1.74 |
+| **tq6, slot 5 exact (default)** | 1,600 | **14.94** | **2.14** |
+| tq6 | 1,600 | 12.50 | 2.56 |
+| tq4 | 1,088 | 8.50 | 3.76 |
+
+**The 6-bit loads.** The first build read a 6-bit row's 6 bytes as three 2-byte loads: pp at 32K fell 21%, at 128K
+41%, tg 11% / 22%. Two aligned 4-byte loads and a shift (`dec8<6>`) give the same codes at tq8's speed (B70, 32K, one
+run: pp 1,274 -> 1,596, tg 39.8 -> 44.7; off 1,621 / 44.9). Sub-word loads are what cost, not the 6-bit arithmetic.
+
+### The gate
+
+As docs/kv-quant.md "The gate": against the exact caches on the same card, 256 held-out tokens after 4K, 32K and 128K
+of two texts - the repository's docs (`p<N>.ids`, perplexity 4.5-6.8) and its source code (`code-p<N>.ids`, 1.17-1.89),
+tokenized with this model's tokenizer (`tok.sh`) - each cell KL mean / top-1 the same / perplexity (worst row's KL);
+greedy: the code and story prompts' greedy text the same for N tokens (the exact run's top-1 / top-2 gap where they
+part), and the teacher-forced agreement over both. The noise floor: the exact caches on the other card (the B65 against
+the B70's exact run: rounding alone). A width passes when at every length of both texts its KL <= 1.25x the noise run's
+and its top-1 >= the noise run's - 2 points, and the greedy, needle, tool and caching checks hold.
+
+**UD-Q4_K_XL, the B70, docs** (exact perplexity 6.2688 / 4.4816 / 6.7970; bounds KL <= 0.00550 / 0.00250 / 0.00739, top-1
+>= 94.1 / 96.4 / 94.5%):
+
+| caches | 4K | 32K | 128K | greedy code; story (agreement) |
+|---|---|---|---|---|
+| **noise: exact on the B65** | 0.00440 / 96.1% / 6.2892 (0.0664) | 0.00200 / 98.4% / 4.5218 (0.0215) | 0.00591 / 96.5% / 6.7313 (0.0715) | 56 (0.094); 58 (0.081) (98.05%) |
+| tq4 | 0.00964 / 95.7% / 6.1428 (0.0694) | 0.00991 / 95.7% / 4.4963 (0.1294) | 0.01695 / 93.0% / 6.7706 (0.2279) | 56 (0.094); 32 (0.171) (97.46%) |
+| tq6 | 0.00506 / 95.3% / 6.1991 (0.0580) | 0.00421 / 98.4% / 4.5593 (0.0707) | 0.00872 / 96.9% / 6.7773 (0.0713) | 60 (0.195); 113 (0.046) (98.83%) |
+| tq8 | 0.00448 / 96.5% / 6.2337 (0.0604) | 0.00228 / 97.7% / 4.5142 (0.0198) | 0.00579 / 95.7% / 6.8220 (0.1341) | 256; 41 (0.051) (99.61%) |
+| tq4, slot 5 exact | 0.00702 / 96.9% / 6.2209 (0.0581) | 0.00650 / 97.7% / 4.5432 (0.0796) | 0.01273 / 95.3% / 6.8410 (0.1033) | 35 (0.195); 41 (0.051) (98.44%) |
+| **tq6, slot 5 exact** | 0.00307 / 96.9% / 6.3005 (0.0394) | 0.00197 / 98.8% / 4.4582 (0.0238) | 0.00512 / 96.5% / 6.7265 (0.0337) | 56 (0.094); 86 (0.090) (99.02%) |
+| tq8, slot 5 exact | 0.00256 / 97.3% / 6.2938 (0.0393) | 0.00124 / 99.2% / 4.4730 (0.0385) | 0.00349 / 97.7% / 6.8115 (0.0701) | 64 (0.131); 58 (0.081) (99.02%) |
+
+**UD-Q4_K_XL, the B70, source code** (exact perplexity 1.7969 / 1.1704 / 1.8862; bounds KL <= 0.00658 / 0.00191 /
+0.01153, top-1 >= 94.9 / 98.0 / 94.9%):
+
+| caches | 4K | 32K | 128K |
+|---|---|---|---|
+| **noise: exact on the B65** | 0.00526 / 96.9% / 1.7781 (0.1023) | 0.00153 / 100.0% / 1.1742 (0.0538) | 0.00922 / 96.9% / 1.8820 (0.4024) |
+| tq4 | 0.01179 / 98.4% / 1.8106 (0.5720) | 0.00357 / 99.2% / 1.1728 (0.1605) | 0.01315 / 96.5% / 1.8869 (0.3055) |
+| tq6 | 0.00693 / 97.3% / 1.8032 (0.1704) | 0.00315 / 99.2% / 1.1679 (0.1072) | 0.00708 / 97.7% / 1.8809 (0.1071) |
+| tq8 | 0.00741 / 98.0% / 1.8229 (0.1509) | 0.00242 / 99.6% / 1.1717 (0.1541) | 0.00655 / 98.0% / 1.8816 (0.1038) |
+| tq4, slot 5 exact | 0.00833 / 97.3% / 1.8269 (0.4470) | 0.00383 / 99.6% / 1.1745 (0.2731) | 0.01248 / 96.9% / 1.9098 (0.2896) |
+| **tq6, slot 5 exact** | 0.00414 / 98.8% / 1.7969 (0.0778) | 0.00080 / 100.0% / 1.1698 (0.0293) | 0.00559 / 98.0% / 1.8901 (0.2407) |
+| tq8, slot 5 exact | 0.00347 / 98.0% / 1.7972 (0.1003) | 0.00088 / 99.2% / 1.1721 (0.0476) | 0.00379 / 97.7% / 1.8890 (0.0584) |
+
+**UD-Q8_K_XL, the B70, docs** (exact perplexity 6.2132 / 4.4783 / 6.7786; bounds KL <= 0.00524 / 0.00296 / 0.00796, top-1
+>= 94.9 / 96.4 / 95.7%):
+
+| caches | 4K | 32K | 128K | greedy code; story (agreement) |
+|---|---|---|---|---|
+| **noise: exact on the B65** | 0.00419 / 96.9% / 6.2722 (0.1794) | 0.00237 / 98.4% / 4.5076 (0.0551) | 0.00637 / 97.7% / 6.8102 (0.0899) | 56 (0.167); 41 (0.136) (99.22%) |
+| tq4 | 0.01099 / 93.4% / 6.2405 (0.4332) | 0.00946 / 97.7% / 4.4716 (0.1093) | 0.01586 / 93.8% / 6.8409 (0.2729) | 4 (1.168); 41 (0.136) (97.07%) |
+| tq6 | 0.00618 / 94.1% / 6.1224 (0.2837) | 0.00434 / 98.4% / 4.5722 (0.0699) | 0.00815 / 96.1% / 6.7212 (0.1000) | 64 (0.005); 89 (0.115) (98.83%) |
+| tq8 | 0.00444 / 96.1% / 6.2254 (0.2677) | 0.00330 / 97.7% / 4.5525 (0.1694) | 0.00602 / 98.4% / 6.7292 (0.0643) | 237 (0.035); 95 (0.079) (99.02%) |
+| **tq6, slot 5 exact** | 0.00394 / 95.7% / 6.2248 (0.2485) | 0.00204 / 98.4% / 4.5195 (0.0386) | 0.00440 / 98.4% / 6.7645 (0.0535) | 56 (0.167); 58 (0.079) (98.63%) |
+| tq8, slot 5 exact | 0.00338 / 97.3% / 6.2053 (0.2546) | 0.00130 / 98.4% / 4.5017 (0.0243) | 0.00286 / 96.9% / 6.8530 (0.0548) | 56 (0.167); 253 (0.031) (99.02%) |
+
+**UD-Q8_K_XL, the B70, source code** (exact perplexity 1.7922 / 1.1692 / 1.8937; bounds KL <= 0.00611 / 0.00353 /
+0.00786, top-1 >= 96.8 / 97.6 / 95.7%):
+
+| caches | 4K | 32K | 128K |
+|---|---|---|---|
+| **noise: exact on the B65** | 0.00489 / 98.8% / 1.8150 (0.0671) | 0.00282 / 99.6% / 1.1687 (0.1575) | 0.00629 / 97.7% / 1.8930 (0.1400) |
+| tq4 | 0.00950 / 98.8% / 1.8163 (0.1122) | 0.00444 / 98.4% / 1.1626 (0.1176) | 0.01679 / 96.9% / 1.8994 (0.4637) |
+| tq6 | 0.00939 / 98.0% / 1.8307 (0.3845) | 0.00393 / 99.2% / 1.1765 (0.1436) | 0.01113 / 97.7% / 1.8888 (0.6906) |
+| tq8 | 0.00713 / 98.0% / 1.8263 (0.1694) | 0.00344 / 99.2% / 1.1748 (0.1394) | 0.00477 / 98.8% / 1.8880 (0.0911) |
+| **tq6, slot 5 exact** | 0.00409 / 98.0% / 1.8079 (0.1647) | 0.00230 / 99.6% / 1.1729 (0.1127) | 0.00517 / 98.4% / 1.9107 (0.1700) |
+| tq8, slot 5 exact | 0.00223 / 98.4% / 1.7988 (0.0336) | 0.00120 / 100.0% / 1.1742 (0.0463) | 0.00239 / 98.8% / 1.9024 (0.0483) |
+
+**Verdict.** With every full slot quantized nothing passes: tq8 fails only the source code at 4K and 32K on UD-Q4_K_XL
+(0.00741 against 0.00658, 0.00242 against 0.00191) and the docs at 32K and code at 4K on UD-Q8_K_XL - narrowly, so the
+brief's ideas were tried. **Per-slot widths** decided it (`sens.sh`: tq8 on one slot at a time, the other seven exact,
+UD-Q4_K_XL source code, KL at 4K / 32K):
+
+| quantized slot | 5 | 11 | 17 | 23 | 29 | 35 | 41 | 47 | all eight |
+|---|---|---|---|---|---|---|---|---|---|
+| KL | 0.00634 / 0.00314 | 0.00377 / 0.00082 | 0.00176 / 0.00062 | 0.00001 / 0.00000 | 0.00051 / 0.00022 | 0.00022 / 0.00007 | 0.00009 / 0.00004 | 0.00005 / 0.00002 | 0.00741 / 0.00242 |
+
+Slot 5 - layer 5, the first full-attention layer, in the prelude before the loop - alone moves the distributions about
+as much as all eight (its error runs through the 42 layer applications after it); the slots of the loop's later
+passes and the coda hardly count. With slot 5 exact, **tq8 and tq6 pass on both cards** (every length, both texts; the
+greedy texts part only at near ties, < 0.25), tq4 still fails. The smallest passing width, tq6 with slot 5 exact, is the
+default. Not tried: mean-centring keys (the sink logit would need the same shift), keys at 8 with values exact (not needed
+once slot 5 was found).
+
+### Speed and memory (the default, tq6 with slot 5 exact; pp = prompt, tg = generation, tok/s)
+
+Paired runs (`spd.sh` in /var/mnt/4TBSSD/tq2-work: each round each length off then the default, `llm generate --ids
+<N - 456 tokens of the docs, then the code> --max 128 --ignore-eos --no-mtp`; pp the prompt's tokens a second, tg the
+128 tokens after it; n = 4 rounds, the mean paired difference and its 95% t interval):
+
+| card | context | pp off | pp tq6 (default) | pp change | tg off | tg tq6 | tg change |
+|---|---:|---:|---:|---|---:|---:|---|
+| UD-Q4_K_XL, B70 | 4K | 2,011 | 1,991 | -1.0% [-1.4, -0.7] | 63.71 | 63.38 | -0.8% [-1.8, +0.2] |
+| | 32K | 1,651 | 1,606 | -2.7% [-3.1, -2.3] | 45.41 | 44.70 | -1.6% [-1.7, -1.4] |
+| | 128K | 944 | 894 | -5.0% [-6.1, -3.9] | 22.96 | 22.37 | -2.6% [-2.7, -2.5] |
+| | 256K | 598 | 560 | -6.5% [-6.9, -6.1] | 13.01 | 12.70 | -2.4% [-2.9, -1.9] |
+| UD-Q8_K_XL, B65 | 4K | 1,329 | 1,309 | -0.1% [-4.2, +4.0] | 42.70 | 42.50 | -0.6% [-1.5, +0.3] |
+| | 32K | 1,033 | 998 | -2.8% [-4.4, -1.2] | 29.80 | 29.18 | -2.0% [-2.5, -1.4] |
+| | 128K | 563 | 525 | -6.6% [-7.1, -6.1] | 14.35 | 13.79 | -3.9% [-3.9, -3.9] |
+
+The caches cost a few percent: every cached row a tile reads is decoded (a codebook lookup a coordinate) in the prompt
+and decode attention, and long contexts are attention-bound here (tg 63 at 4K, 13 at 256K). One-run probes on the B70
+(32K / 128K, pp / tg): tq8 1,583 / 43.6 and 857 / 21.8, tq4 1,640 / 44.6 and 921 / 22.7 - 8 bits is the slowest of the
+widths at long context (its 256-entry codebook in local memory). The gain is memory:
+
+| card | exact (the cards today) | tq6, slot 5 exact (default) |
+|---|---|---|
+| UD-Q4_K_XL, B70 (+ drafter) | 256K + 32K (the card; ~334K in all by the plan) | **512K + 32K** loads and serves (16.4 GiB loaded); 768K + 32K needs 33.3 GiB of 31.8; 640K + 32K loads with prompt chunks of 1,024 (512K + 32K keeps 2,048) |
+| UD-Q8_K_XL, B65 (+ drafter) | 128K + 32K (the card); 256K alone just fits | **256K + 32K** loads and serves (20.9 GiB loaded): the new card `model-cards/llm/inkling-2-mini-q8kxl-256k.yml` (not registered); 384K + 32K loads but its 32K session does not fit |
+
+**Live, a test server with the defaults** (`srv.sh`: the card's own shape, the drafter on): UD-Q4_K_XL on the B70 at
+262144,32768 - a tool call through /v1/chat/completions right (`get_weather` with `{"city":"Paris"}`), a second turn
+reused 95 of its 108 prompt tokens (directive 1), and the needles (`needle7.py`, three vaults in one document, effort
+low) **3 of 3 at 250,394 prompt tokens** (pp 570-575, tg 11.6-12.1 after, drafts accepted). (No checkpoint was saved
+at that length: 250K positions are ~3.6 GiB of caches with these rows, ~4 GiB with the rings and the drafter's, over the
+prompt cache's 4,096 MiB default - so each vault's request read the document again.) UD-Q8_K_XL on the B65 at
+262144,32768 (the new card's shape): the tool call and the reuse (95 of 108) right, **needles 3 of 3 at 250,395 prompt
+tokens** (pp 328-331, tg 6.7-7.0 after).
+
+**Toward 4 bits** (the user's request after these numbers): with slot 5 exact, k6v4 (13.2 KiB a token) and k5v4
+(12.3) fail the gate as tq4 does - docs/kv-quant.md "Toward 4 bits" has the numbers and the other ideas tried.
+
 ## Quantization choice
 
 - **UD-Q4_K_XL** (17.6 GB, the fast card): the experts in their native NVFP4 (the checkpoint's own format: no loss),

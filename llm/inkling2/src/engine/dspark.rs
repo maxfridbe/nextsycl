@@ -319,8 +319,8 @@ impl Inkling2<'_> {
         let Some(d) = &self.ds else { return Ok(()) };
         for (dl, ((dk, dv, dc), (sk, sv, sc))) in d.layers.iter().zip(dst.caches.iter().zip(&src.caches)) {
             let from = Self::kept(dl.win, pos);
-            self.copy_ring(dk, *dc, sk, *sc, d.heads_kv, from, pos)?;
-            self.copy_ring(dv, *dc, sv, *sc, d.heads_kv, from, pos)?;
+            self.copy_ring(dk, *dc, sk, *sc, d.heads_kv, self.g.head * 2, from, pos)?;
+            self.copy_ring(dv, *dc, sv, *sc, d.heads_kv, self.g.head * 2, from, pos)?;
         }
         dst.frnn.copy_within(0, &src.frnn, 0, src.frnn.len)?;
         // (src's waiting features were fed first: copy_session)

@@ -347,9 +347,11 @@ int ns_ink2s_post_qkv(ns_gpu* g, const Ink2sQkv* pp) {
                         y = v * f;
                     }
                     (isv ? p.vout : p.kout)[t * KD + c] = y;
-                    const int64_t slot = (p.p0 + t) % p.cap;
-                    half* cache = (half*) (isv ? p.vc : p.kc);
-                    cache[(hh * p.cap + slot) * 128 + tid] = half(y);
+                    if (p.kc) {
+                        const int64_t slot = (p.p0 + t) % p.cap;
+                        half* cache = (half*) (isv ? p.vc : p.kc);
+                        cache[(hh * p.cap + slot) * 128 + tid] = half(y);
+                    }
                 }
                 return;
             }

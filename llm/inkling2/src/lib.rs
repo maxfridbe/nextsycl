@@ -24,6 +24,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "drafts", env: "NS_INK2_DRAFTS", value: "N", help: "tokens drafted a step (default 5; at most 7; 0: none)", at: nextsycl_llm::At::Load },
     EngineOption { name: "draft-pmin", env: "NS_INK2_DRAFT_PMIN", value: "P", help: "drop a draft (and those after it) the drafter gives less than this probability (default 0.8)", at: nextsycl_llm::At::Load },
     EngineOption { name: "draft-lazy", env: "NS_INK2_DRAFT_LAZY", value: "0|1", help: "decode passes leave their drafter features until the next drafter pass feeds them (default 1; 0: every pass feeds the drafter's caches)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "kv-quant", env: "NS_KV_QUANT", value: "off|tq8|tq6|tq4|kNvM", help: "the full-attention slots' caches as TurboQuant rows (keys / values at N / M bits; crates/kvquant, docs/kv-quant.md) or exact halves (off)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "kv-exact", env: "NS_INK2_KV_EXACT", value: "SLOTS", help: "full-attention slots (comma-separated, of 5 11 17 23 29 35 41 47) whose caches stay exact halves under kv-quant (none: none; default the engine's DEFAULT_KV_EXACT)", at: nextsycl_llm::At::Load },
     EngineOption { name: "draft-backoff", env: "NS_INK2_DRAFT_BACKOFF", value: "N", help: "after N drafter passes in a row that drafted nothing, skip the next 1, 3, 7, 15 steps' passes (default 0: a pass every step)", at: nextsycl_llm::At::Load },
 ];
 
@@ -114,7 +116,10 @@ impl Engine for engine::Inkling2<'_> {
         engine::Inkling2::max_verify(self)
     }
     fn cache_fingerprint(&self) -> String {
-        format!("inkling2 f16-kv conv-state nsink-1 chunk={}{}", self.prefill_chunk(), if self.has_draft() { " dspark" } else { "" })
+        // (exact caches keep the old string: their checkpoints stay readable; TurboQuant rows name their bits)
+        let exact = engine::kv_exact_slots();
+        let kv = self.kvq.map_or("f16-kv".to_string(), |q| if exact.is_empty() { format!("{q}-kv") } else { format!("{q}-kv-exact{exact:?}") });
+        format!("inkling2 {kv} conv-state nsink-1 chunk={}{}", self.prefill_chunk(), if self.has_draft() { " dspark" } else { "" })
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
         Ok(Session::new(engine::Inkling2::session(self, max_ctx)?))

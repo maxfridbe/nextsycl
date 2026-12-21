@@ -127,7 +127,7 @@ typedef struct Ink2sQkv {
     float inv, inv_dyn;  /* 1 / sqrt(taps + 1), 1 / sqrt(2 taps + 1) */
     float* kout;         /* the rows as cached, float */
     float* vout;
-    void* kc;            /* [Hkv, cap, D] half */
+    void* kc;            /* [Hkv, cap, D] half; null: not written (TurboQuant caches: ns_ink2s_tq_store from kout / vout) */
     void* vc;
     float* q;            /* [T, Hq, D], in place */
     float* r;            /* [T, Hq, R], in place */
@@ -177,6 +177,31 @@ int ns_ink2s_attn_part(ns_gpu* g, const float* q, const void* kc, const void* vc
 int ns_ink2s_attn_prompt_supported(int64_t Hq, int64_t Hkv, int64_t D, int64_t R);
 int ns_ink2s_attn_prompt(ns_gpu* g, const float* q, const void* kc, const void* vc, const float* r, const float* relb, int64_t E, int64_t R, const float* sink,
                          float* out, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0, int64_t win);
+
+/* ---- TurboQuant caches (tq.cpp; crates/kvquant, docs/kv-quant.md) for the full-attention slots ---- */
+/* a cached row of d values at `bits`: d bits / 8 bytes of codes, then the float32 scale (the crate's row_bytes) */
+int64_t ns_ink2s_tq_row_bytes(int64_t d, int bits);
+/* whether the kernels below take keys at kb and values at vb bits */
+int ns_ink2s_tq_supported(int kb, int vb);
+/* k, v [T, Hkv, 128] (float, as cached) rotated, coded and scaled into the caches [Hkv, cap, row] at positions p0..
+ * (slot = position % cap); ktab / vtab the crate's tables (signs, centroids, bounds) of the keys' / values' role */
+int ns_ink2s_tq_store(ns_gpu* g, int kb, int vb, const float* k, const float* v, int64_t T, int64_t Hkv, int64_t cap, int64_t p0, const float* ktab,
+                      const float* vtab, void* kc, void* vc);
+/* n vectors of 128 in place: rotated (y = H D x / sqrt(128)) or back (inverse) by a table's signs */
+int ns_ink2s_tq_rotate(ns_gpu* g, float* x, int64_t n, const float* tab, int inverse);
+/* ns_ink2s_attn_part over the quantized caches: q rotated by the keys' table already (ns_ink2s_tq_rotate), part as for
+ * it but in the values' rotated space; merged by ns_ink2s_tq_merge_gate_xq (ns_ink2s_merge_gate_xq with the merged rows
+ * rotated back by vtab's signs before the gate) */
+int ns_ink2s_tq_merge_gate_xq(ns_gpu* g, const float* part, const float* sink, const float* gate, float* out, void* xq, int64_t T, int64_t Hq, int64_t ns,
+                              const float* vtab);
+int ns_ink2s_tq_attn_part(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, const float* r, const float* relb, int64_t E, int64_t R,
+                          float* part, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0, int64_t win, float scale, const float* ktab,
+                          const float* vtab);
+/* ns_ink2s_attn_prompt over the quantized caches: q rotated by the keys' table already, out in the values' rotated
+ * space (ns_ink2s_tq_rotate both) */
+int ns_ink2s_tq_attn_prompt(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, const float* r, const float* relb, int64_t E, int64_t R,
+                            const float* sink, float* out, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0, int64_t win, const float* ktab,
+                            const float* vtab);
 
 #ifdef __cplusplus
 }

@@ -146,6 +146,28 @@ pub struct Silo {
     pub attn_prompt_supported: unsafe extern "C" fn(i64, i64, i64, i64) -> c_int,
     /// (q, kc, vc, r, relb, E, R, sink, out, T, Hq, Hkv, cap, p0, win)
     pub attn_prompt: unsafe extern "C" fn(G, *const f32, P, P, *const f32, *const f32, i64, i64, *const f32, *mut f32, i64, i64, i64, i64, i64, i64) -> c_int,
+    pub tq: Tq,
+}
+
+/// The silo's TurboQuant caches (tq.cpp) for the full-attention slots
+#[allow(clippy::type_complexity)]
+pub struct Tq {
+    /// (d, bits)
+    pub row_bytes: unsafe extern "C" fn(i64, c_int) -> i64,
+    /// (key bits, value bits)
+    pub supported: unsafe extern "C" fn(c_int, c_int) -> c_int,
+    /// (kb, vb, k, v, T, Hkv, cap, p0, ktab, vtab, kc, vc)
+    pub store: unsafe extern "C" fn(G, c_int, c_int, *const f32, *const f32, i64, i64, i64, i64, *const f32, *const f32, M, M) -> c_int,
+    /// (x, n, tab, inverse)
+    pub rotate: unsafe extern "C" fn(G, *mut f32, i64, *const f32, c_int) -> c_int,
+    /// (kb, vb, q, kc, vc, r, relb, E, R, part, T, Hq, Hkv, cap, p0, win, scale, ktab, vtab)
+    pub attn_part: unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, *const f32, *const f32, i64, i64, *mut f32, i64, i64, i64, i64, i64, i64, f32,
+                                        *const f32, *const f32) -> c_int,
+    /// (part, sink, gate, out, xq, T, Hq, ns, vtab)
+    pub merge_gate_xq: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, *mut f32, M, i64, i64, i64, *const f32) -> c_int,
+    /// (kb, vb, q, kc, vc, r, relb, E, R, sink, out, T, Hq, Hkv, cap, p0, win, ktab, vtab)
+    pub attn_prompt: unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, *const f32, *const f32, i64, i64, *const f32, *mut f32, i64, i64, i64, i64, i64,
+                                          i64, *const f32, *const f32) -> c_int,
 }
 
 /// silo.h's Ink2sQkv: the attention's inputs after their projections (ns_ink2s_post_qkv)
@@ -313,6 +335,15 @@ fn bind(lib: &nextsycl_core::SiloLib) -> std::result::Result<Silo, String> {
             moe_down_union: sym!("ns_ink2s_moe_down_union"),
             attn_prompt_supported: sym!("ns_ink2s_attn_prompt_supported"),
             attn_prompt: sym!("ns_ink2s_attn_prompt"),
+            tq: Tq {
+                row_bytes: sym!("ns_ink2s_tq_row_bytes"),
+                supported: sym!("ns_ink2s_tq_supported"),
+                store: sym!("ns_ink2s_tq_store"),
+                rotate: sym!("ns_ink2s_tq_rotate"),
+                attn_part: sym!("ns_ink2s_tq_attn_part"),
+                merge_gate_xq: sym!("ns_ink2s_tq_merge_gate_xq"),
+                attn_prompt: sym!("ns_ink2s_tq_attn_prompt"),
+            },
             draft: Draft {
                 feat_put: sym!("ns_ink2s_feat_put"),
                 feat_norm: sym!("ns_ink2s_feat_norm"),

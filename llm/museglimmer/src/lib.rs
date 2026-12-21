@@ -23,6 +23,9 @@ pub const ARCH: &str = "muse-glimmer";
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "draft", env: "NS_MG_DRAFT", value: "FILE", help: "the DFlash drafter's GGUF (default: the smallest dflash-*.gguf beside the model)", at: nextsycl_llm::At::Load },
     EngineOption { name: "drafts", env: "NS_MG_DRAFTS", value: "N", help: "tokens drafted a step (default the drafter's block less one: 15; 0: none)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "kv-quant", env: "NS_KV_QUANT", value: "off|tq8|tq6|tq4|kNvM", help: "the full-attention layers' caches as TurboQuant rows (keys / values at N / M bits; crates/kvquant, docs/kv-quant.md) or exact halves (off)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "kv-exact", env: "NS_MG_KV_EXACT", value: "LAYERS", help: "full-attention layers (comma-separated layer numbers) whose caches stay exact halves under kv-quant (none: none; default the engine's DEFAULT_KV_EXACT)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "kv-center", env: "NS_MG_KV_CENTER", value: "FILE", help: "under kv-quant, the full-attention layers' keys less their calibrated means (float32 [full layers][kv heads][128]; tooling/kv-center.py) before they are quantized (exact for the attention: no sink)", at: nextsycl_llm::At::Load },
     EngineOption { name: "chunk", env: "NS_MG_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 2048 when it fits beside the weights and a session, else 1024 or 512)", at: nextsycl_llm::At::Load },
 ];
 
@@ -121,7 +124,11 @@ impl Engine for engine::MuseGlimmer<'_> {
         engine::MuseGlimmer::max_verify(self)
     }
     fn cache_fingerprint(&self) -> String {
-        format!("museglimmer f16-kv nsmg-2 chunk={}{}", self.prefill_chunk(), if self.has_draft() { " dflash" } else { "" })
+        // (exact caches keep the old string: their checkpoints stay readable; TurboQuant rows name their bits)
+        let exact = engine::kv_exact_layers();
+        let center = engine::kv_center_tag();
+        let kv = self.kvq.map_or("f16-kv".to_string(), |q| if exact.is_empty() { format!("{q}{center}-kv") } else { format!("{q}{center}-kv-exact{exact:?}") });
+        format!("museglimmer {kv} nsmg-2 chunk={}{}", self.prefill_chunk(), if self.has_draft() { " dflash" } else { "" })
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
         Ok(Session::new(engine::MuseGlimmer::session(self, max_ctx)?))

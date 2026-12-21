@@ -178,6 +178,150 @@ card with the vision tower (`NS_MG_VISION: '{vision}'`), the drafter by `NS_MG_D
 
 The B65 has the B70's 32 GB, so its plan is the same; it was not run. None is registered with the live server.
 
+## KV quantization (TurboQuant, 2026-12-20)
+
+The user's directive: TurboQuant KV caches on every LLM engine, the default where they pass the quality gate
+(docs/kv-quant.md). **Result for Muse Glimmer 1.5: no width passes the noise-relative gate on any quant, so every card
+keeps the exact caches** (`NS_KV_QUANT=off`; `DEFAULT_KV_QUANT = None` in `llm/museglimmer/src/engine.rs`, no card sets
+the variable). The caches are there behind the switch (`NS_KV_QUANT=tq8` etc., `--opt-kv-quant`) and they are very close:
+8 bits moves the next-token distributions by KL 0.0002-0.001 (top-1 the same 98-100%), 40x under the first gate's
+bound - but this engine's own rounding noise is smaller still (below). The user's call (docs/kv-quant.md "Phase 2a").
+
+**What was built** (`llm/museglimmer/src/engine.rs` `layer_tq` / `layer_rows` / the TurboQuant branch of `attention`,
+the silo's `kernels/llm/museglimmer/silo/tq.cpp`, the host side in `crates/kvquant`):
+- only the 13 **full-attention layers** (3, 7, ..., 51: no positions) - the 13 KiB a token of context; the 39 windowed
+  layers' rings (2,048 + a chunk) stay half;
+- a key or value row of 128 as a TurboQuant row at 2-6 or 8 bits (keys and values the same, or 8/6, 6/8, 6/4, 4/6,
+  5/4, 4/5); the store from the normed keys and the values as the engine caches them; the queries rotated by the keys'
+  rotation and the output rotated back by the values' (`ns_mg_tq_rotate`, two launches a full layer); the attention a
+  copy of the silo's `attn.cpp` flash attention - prompt rows and the split form for decode rows (the same splits,
+  chunks and merge: a verify row is still its one-row pass's, bit for bit) - whose staging decodes a tile's codes;
+- every layout: one card, two cards (each GPU its tables), the vision tower's pictures (their positions cached like any
+  other), sessions, `copy_session`, checkpoints and the prompt cache's fingerprint (`museglimmer tq8-kv nsmg-2 ...`;
+  exact caches keep the old `f16-kv` string); the DFlash drafter's own caches stay half (its context is injected target
+  features, and its drafts are verified exactly) - with tq8 the drafted text is the exact build's (96 of 96 tokens after
+  4K of code, drafts 92 of 102 accepted, as exact);
+- `NS_MG_KV_EXACT=LAYERS`: full layers kept exact under a width (the per-layer idea below);
+- `off`: the old path untouched - greedy records (2 x 128 tokens) and drafted generations (96 tokens after 4K of docs
+  and of code) identical to main's build (INT4, the B65).
+
+A token of context: exact 13.00 KiB, tq8 6.70, tq6 5.08, tq4 3.45.
+
+### The gate
+
+As docs/kv-quant.md "The gate" (and inkling2's: the same texts, this model's tokenizer with its BOS first): each cell KL
+mean / top-1 the same / perplexity (worst row's KL); one card (the B65, no drafter, the vision tower loaded).
+
+**The noise floor is zero on the other card.** This engine's exact caches give the same logits bit for bit on the B70
+as on the B65 (INT4: KL 0.00000, top-1 100% at every length of both texts), so "the exact caches on the other card",
+the one-card noise run, cannot hold any width. The other rounding-only runs (the exact caches, the same card):
+
+| INT4-Q4_K, exact caches run another way | docs 4K | 32K | 128K | code 4K | 32K | 128K |
+|---|---|---|---|---|---|---|
+| on the B70 (the gate's noise run) | 0 / 100% | 0 / 100% | 0 / 100% | 0 / 100% | 0 / 100% | 0 / 100% |
+| prompt chunks of 1,024 (the cards' 2,048) | 0.00029 / 99.2% | 0.00027 / 99.6% | 0.00022 / 99.2% | 0.00031 / 99.6% | 0.00018 / 100% | 0.00022 / 99.6% |
+| the scored text through the prompt path (`NS_SCORE_ROWS=32`) | 0.00021 / 99.6% | 0.00020 / 99.6% | 0.00019 / 98.8% | 0.00025 / 98.8% | 0.00018 / 100% | 0.00017 / 100% |
+| Q6_K, prompt chunks of 1,024 | 0 / 100% | 0 / 100% | 0 / 100% | 0 / 100% | 0 / 100% | 0 / 100% |
+
+Even against the largest of these, nothing passes:
+
+**INT4-Q4_K, docs** (exact perplexity 8.4516 / 6.4789 / 3.7463):
+
+| caches | 4K | 32K | 128K | greedy code; story (agreement) |
+|---|---|---|---|---|
+| tq4 | 0.00641 / 96.5% / 8.4514 (0.0475) | 0.00669 / 97.7% / 6.5572 (0.0745) | 0.00352 / 97.7% / 3.7595 (0.0536) | 20 (0.288); 24 (0.242) (97.41%) |
+| tq6 | 0.00113 / 98.8% / 8.4506 (0.0114) | 0.00079 / 99.6% / 6.4781 (0.0050) | 0.00049 / 99.2% / 3.7359 (0.0079) | 168 (all); 118 (0.081) (98.82%) |
+| tq8 | 0.00052 / 98.8% / 8.4619 (0.0069) | 0.00034 / 99.2% / 6.4776 (0.0018) | 0.00027 / 99.2% / 3.7409 (0.0058) | 168 (all); 118 (0.081) (99.76%) |
+
+**INT4-Q4_K, source code** (exact perplexity 2.4905 / 1.5360 / 3.3501):
+
+| caches | 4K | 32K | 128K |
+|---|---|---|---|
+| tq4 | 0.00885 / 95.7% / 2.4743 (0.1626) | 0.00449 / 98.4% / 1.5236 (0.2820) | 0.00619 / 94.9% / 3.3407 (0.1449) |
+| tq6 | 0.00157 / 98.8% / 2.4833 (0.0748) | 0.00053 / 99.6% / 1.5333 (0.0106) | 0.00064 / 100.0% / 3.3445 (0.0074) |
+| tq8 | 0.00064 / 98.4% / 2.4853 (0.0181) | 0.00025 / 100.0% / 1.5365 (0.0093) | 0.00024 / 99.6% / 3.3530 (0.0018) |
+
+**Q6_K, docs** (exact perplexity 8.1018 / 6.0707 / 3.6840):
+
+| caches | 4K | 32K | 128K | greedy code; story (agreement) |
+|---|---|---|---|---|
+| tq4 | 0.00978 / 93.4% / 8.1629 (0.1523) | 0.01192 / 95.7% / 5.9938 (0.6075) | 0.00579 / 96.9% / 3.7182 (0.1666) | 38 (0.129); 44 (0.250) (97.28%) |
+| tq6 | 0.00190 / 98.0% / 8.1533 (0.0402) | 0.00137 / 98.4% / 6.0645 (0.0282) | 0.00089 / 98.8% / 3.6984 (0.0120) | 149 (all); 169 (0.088) (99.51%) |
+| tq8 | 0.00096 / 98.4% / 8.0975 (0.0398) | 0.00058 / 98.0% / 6.0354 (0.0082) | 0.00043 / 99.6% / 3.6867 (0.0042) | 149 (all); 91 (0.059) (99.51%) |
+
+**Q6_K, source code** (exact perplexity 2.3924 / 1.4969 / 3.3013):
+
+| caches | 4K | 32K | 128K |
+|---|---|---|---|
+| tq4 | 0.01076 / 95.3% / 2.3551 (0.1724) | 0.00598 / 97.3% / 1.5059 (0.1840) | 0.00728 / 97.3% / 3.2867 (0.1566) |
+| tq6 | 0.00177 / 98.4% / 2.3990 (0.0312) | 0.00089 / 99.6% / 1.4908 (0.0475) | 0.00126 / 97.7% / 3.2846 (0.0216) |
+| tq8 | 0.00080 / 98.8% / 2.3809 (0.0178) | 0.00042 / 100.0% / 1.4958 (0.0085) | 0.00078 / 98.8% / 3.3037 (0.0249) |
+
+**Q8_0, docs** (exact perplexity 8.1145 / 6.0361 / 3.6643):
+
+| caches | 4K | 32K | 128K | greedy code; story (agreement) |
+|---|---|---|---|---|
+| tq4 | 0.00921 / 95.3% / 8.2280 (0.0840) | 0.01052 / 97.3% / 6.0831 (0.5911) | 0.00557 / 96.9% / 3.7588 (0.1335) | 12 (0.326); 17 (0.008) (98.00%) |
+| tq6 | 0.00174 / 97.7% / 8.0834 (0.0524) | 0.00115 / 99.2% / 6.0447 (0.0135) | 0.00105 / 99.2% / 3.6705 (0.0201) | 21 (0.009); 17 (0.008) (98.25%) |
+| tq8 | 0.00099 / 98.0% / 8.0917 (0.0449) | 0.00064 / 99.2% / 6.0575 (0.0104) | 0.00061 / 98.8% / 3.6705 (0.0286) | 21 (0.009); 82 (0.161) (99.00%) |
+
+**Q8_0, source code** (exact perplexity 2.3759 / 1.5151 / 3.2993):
+
+| caches | 4K | 32K | 128K |
+|---|---|---|---|
+| tq4 | 0.00962 / 94.9% / 2.3824 (0.1876) | 0.00664 / 96.9% / 1.5052 (0.2750) | 0.00636 / 96.5% / 3.3243 (0.0705) |
+| tq6 | 0.00249 / 99.2% / 2.3853 (0.0734) | 0.00143 / 98.8% / 1.5074 (0.0749) | 0.00125 / 98.8% / 3.3047 (0.0315) |
+| tq8 | 0.00163 / 99.2% / 2.3784 (0.0694) | 0.00051 / 99.6% / 1.5047 (0.0253) | 0.00046 / 99.2% / 3.3096 (0.0081) |
+
+**Verdict.** Against the larger INT4 noise run (chunks of 1,024; bounds at 1.25x: KL <= 0.00036 / 0.00034 / 0.00028 on
+the docs, 0.00039 / 0.00023 / 0.00028 on the code), tq8 is within them at 128K only: over at 4K (0.00052 docs, 0.00064
+code: 1.4-1.6x the bound), at the code's 32K (0.00025 against 0.00023) and at the docs' 32K by a hair (0.00034 against
+0.00034); tq6 is 2-4x the bounds, tq4 10-20x.
+Q6_K and Q8_0 move more (tq8 0.0004-0.0016) and their noise floors are zero. **No width passes; every card stays
+exact.** Against the first gate (KL <= 0.02, top-1 >= 95%, perplexity +1%) tq8 and tq6 would pass on every quant with
+room to spare (tq8: KL 0.0002-0.0016, top-1 98-100%, perplexity within 0.6%); tq4 fails top-1 there too.
+
+**Per-layer widths do not help here** (`sensm.sh`: tq8 on one full layer at a time, the twelve others exact, INT4 docs,
+KL at 4K / 32K): layer 3 0.00036 / 0.00026, 7 0.00052 / 0.00029, 11 0.00027 / 0.00027, 15 0.00027 / 0.00028, 19 0.00023 at
+4K - any one layer quantized moves the distributions about as much as all thirteen (0.00052 / 0.00034) and as much as
+the prompt chunk does: ~0.0003 is this model's floor for *any* change to the context's caches, and the gate's 1.25x of
+a rounding-only run sits right on it. (Inkling's sensitivity was concentrated in one slot; Muse's is not.) Keys at 8
+with values exact was not tried: a single quantized layer already reaches the floor. The question for the user: whether
+Muse's bit-reproducible numerics should hold it to a floor no other change to its caches can meet (docs/kv-quant.md
+"Phase 2a").
+
+### Speed, memory and the live checks (tq8, not the default; pp = prompt, tg = generation, tok/s)
+
+Paired runs (`spd.sh`, INT4-Q4_K on the B65, no drafter, as inkling2's: n = 4 rounds, the mean paired difference and its
+95% t interval):
+
+| context | pp off | pp tq8 | pp change | tg off | tg tq8 | tg change |
+|---:|---:|---:|---|---:|---:|---|
+| 4K | 1,051 | 1,045 | -0.6% [-1.1, -0.0] | 18.05 | 17.99 | -0.1% [-1.1, +1.0] |
+| 32K | 831 | 812 | -2.2% [-2.7, -1.8] | 16.16 | 16.04 | -0.7% [-0.9, -0.6] |
+| 128K | 470 | 440 | -6.5% [-6.6, -6.3] | 12.97 | 12.60 | -2.8% [-2.9, -2.7] |
+
+**What fits with tq8** (a test server at each card's shape, a request served, the 1.5 GiB spare kept; the B65, which
+has the B70's 32 GB):
+
+| quant | exact (the cards today) | tq8 |
+|---|---|---|
+| INT4-Q4_K + drafter, chunks of 2,048 | 928K + 32K | **1,048,576 + 32K** (the trained context; 15.6 GiB loaded) |
+| Q6_K + drafter, chunks of 2,048 | 448K + 32K | **768K + 32K** (22.0 GiB loaded); 1M + 32K drops the drafter |
+| Q6_K plain | 608K + 32K | 1M + 32K |
+| Q8_0 + drafter, chunks of 512 | 48K + 16K | **128K + 16K** (28.0 GiB loaded); 192K + 16K drops the drafter |
+
+**Live with tq8** (a test server, INT4-Q4_K + drafter + vision on the B65 at 262144,32768): a tool call right
+(`get_weather` `{"city":"Paris"}`), the chart read right (Apples 12, Bananas 7, Cherries 15, Dates 4), a second turn
+reused 229 of its 246 prompt tokens, drafts accepted as usual (70/76, 100/107 on the short requests), and the needles
+**3 of 3 at 248,717 prompt tokens** (pp 283, tg 18-32; each vault's request read the document again - its checkpoint,
+with the DFlash drafter's whole-context caches, is over the prompt cache's 4 GiB, as with exact caches: the exact INT4
+card's needles above, at 121,800 tokens, read 164 s each too).
+
+**Toward 4 bits** (the user's request after these numbers): asymmetric widths, key centring (`NS_MG_KV_CENTER`), the
+outlier split and per-layer widths, each measured - docs/kv-quant.md "Toward 4 bits". None reaches tq8's quality near 4
+bits; the best ~4.75-bit point (keys 5, values 4) is about tq5's.
+
 ## Open items
 
 - Video input (above).

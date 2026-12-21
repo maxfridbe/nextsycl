@@ -69,6 +69,26 @@ int ns_mg_kr_f16(ns_gpu* g, int type, const void* w, int64_t rows, int64_t n_in,
 /* Repacked Q8_0 rows expanded to half (a prompt pass's GEMMs): dst [rows, n_in] */
 int ns_mg_q8r_f16(ns_gpu* g, const void* wq, const void* ws, int64_t rows, int64_t n_in, uint16_t* dst);
 
+/* ---- TurboQuant caches (tq.cpp; crates/kvquant, docs/kv-quant.md) for the full-attention layers ---- */
+/* a cached row of d values at `bits`: d bits / 8 bytes of codes, then the float32 scale (the crate's row_bytes) */
+int64_t ns_mg_tq_row_bytes(int64_t d, int bits);
+/* whether the kernels below take keys at kb and values at vb bits */
+int ns_mg_tq_supported(int kb, int vb);
+/* k, v [T, Hkv, 128] (float, as cached) rotated, coded and scaled into the caches [Hkv, cap, row] at positions p0..
+ * (slot = position % cap); ktab / vtab the crate's tables (signs, centroids, bounds) of the keys' / values' role; kmu
+ * (nullable) [Hkv, 128]: each key head's mean, taken from the keys first (centring: without a sink the softmax ignores
+ * the constant q . mean it takes from a row's scores) */
+int ns_mg_tq_store(ns_gpu* g, int kb, int vb, const float* k, const float* v, const float* kmu, int64_t T, int64_t Hkv, int64_t cap, int64_t p0,
+                   const float* ktab, const float* vtab, void* kc, void* vc);
+/* n vectors of 128 in place: rotated (y = H D x / sqrt(128)) or back (inverse) by a table's signs */
+int ns_mg_tq_rotate(ns_gpu* g, float* x, int64_t n, const float* tab, int inverse);
+/* ns_mg_attn_prompt / ns_mg_attn_decode over the quantized caches (the same rows, splits and scratch): q rotated by the
+ * keys' table already, out in the values' rotated space (ns_mg_tq_rotate both) */
+int ns_mg_tq_attn_prompt(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap,
+                         int64_t p0, int64_t win, float* out, const float* ktab, const float* vtab);
+int ns_mg_tq_attn_decode(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap,
+                         int64_t p0, int64_t win, float* out, float* scratch, const float* ktab, const float* vtab);
+
 #ifdef __cplusplus
 }
 #endif
