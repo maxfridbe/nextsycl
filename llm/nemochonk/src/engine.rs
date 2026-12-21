@@ -2484,7 +2484,13 @@ impl<'g> NemoChonk<'g> {
             let full = (max_ctx * rows.all() * na) as u64 + gdp;
             let (total, free) = d.gpu.memory()?;
             let free = free.unwrap_or(total);
-            let fits = full + SPARE <= free;
+            // the long session (more than half the tokens the load was told of) in VRAM whole only when the server's
+            // other sessions still fit beside it - else one that just fits leaves the next nothing (the Q4_K_M 700K card
+            // with tq8 caches: the 32K session found 1.50 GiB on the B65 and was refused). Equal sessions (131072 x 2)
+            // and the short ones are planned as before
+            let others = self.kv_total.checked_sub(max_ctx).filter(|o| *o > 0 && max_ctx > *o)
+                .map_or(0, |o| kv_reserve(Some(o), na * rows.all(), gdp));
+            let fits = full + SPARE + others <= free;
             let tier = na > 0 && (mode == KvMode::Host || (mode == KvMode::Auto && !fits));
             if !tier {
                 if !fits {

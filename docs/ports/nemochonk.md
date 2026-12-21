@@ -439,9 +439,10 @@ Left: DFlash2 (above); the Q4_K_M + MTP memory (above); multi-work-group top-K /
 ## KV quantization (TurboQuant, 2026-12-20)
 
 The user's directive: TurboQuant KV caches, the default where they pass the quality gate (docs/kv-quant.md: the design,
-the switch, the gate, the survey of the other engines). **Result for NemoChonk: no width passes the gate, so the
-default stays the exact caches (`NS_KV_QUANT=off`, `DEFAULT_KV_QUANT = None`)**; the caches are there behind the switch
-(`NS_KV_QUANT=tq8i4` etc., `--opt-kv-quant`), checked exact against the CPU reference, and every number is below.
+the switch, the gate, the survey of the other engines). **Result for NemoChonk: no width passes the gate on any card -
+neither the first gate nor the noise-relative one the user accepted after it - so every card keeps the exact caches
+(`NS_KV_QUANT=off`; `DEFAULT_KV_QUANT = None`, no card sets the variable).** The caches are there behind the switch
+(`NS_KV_QUANT=tq8` etc., `--opt-kv-quant`), checked against the CPU reference; every number is below.
 
 **What was built** (`llm/nemochonk/src/engine.rs` `attention_tq` / `attend_staged_tq` / `KvRows`, the silo's
 `kernels/llm/nemochonk/silo/tq.cpp`, the host side in `crates/kvquant`):
@@ -453,76 +454,209 @@ default stays the exact caches (`NS_KV_QUANT=off`, `DEFAULT_KV_QUANT = None`)**;
 - every tier as before: VRAM, the pinned host tier read in place by decode, the prompt pass's stage (rows copied as
   codes; `NS_NC_KV_STAGE_MIB` now counts exact rows, so the same 262,144 rows take 66 MiB at tq4, 130 MiB at tq8), the
   MTP block's caches, checkpoints (`save` / `restore` check each buffer against the rows; the prompt cache's fingerprint
-  names the bits: `nemochonk tq8-kv tq4-idx ...`), session copies;
-- `off`: the old code path untouched (the greedy ids of code 128 and doc3k 64 tokens identical to main's build, IQ2_XXS
-  B70), and the old fingerprint (checkpoints on disk stay readable).
+  names the bits: `nemochonk tq8-kv f16-idx ...`), session copies;
+- `off`: the old code path untouched - the greedy ids of code (128) and doc3k (64 tokens) identical to main's build on
+  the IQ2_XXS B70, the exact runs' logits bit-identical run to run (KL 0.00000 twice) - and the old fingerprint.
 
 **Kernels against the CPU reference** (`crates/kvquant/examples/kvcheck.rs`: a real pass's layer-3 queries, keys and
 values tapped, `nextsycl_kvquant::quantize` / `dequantize` and float attention on the CPU, against the GPU's attention
-output): relative error GPU vs the CPU TurboQuant reference 1.5-2.5e-4 at tq4 / tq5 / k6v4 / tq8 (the half staging), against
-exact float attention 0.0676 (tq4), 0.0342 (tq5), 0.0638 (k6v4), 0.0043 (tq8) - the codebooks' own error; and over two
-prompt chunks (1,024 + 976 rows) 2.5e-4. The exact path's own error against float: 1.5e-4.
+output): relative error GPU vs the CPU TurboQuant reference 1.5-2.5e-4 at tq4 / tq5 / k6v4 / tq8 (the half staging),
+against exact float attention 0.0676 (tq4), 0.0342 (tq5), 0.0638 (k6v4), 0.0043 (tq8) - the codebooks' own error; over
+two prompt chunks (1,024 + 976 rows) 2.5e-4. The exact path's own error against float: 1.5e-4. Every TurboQuant run is
+deterministic (four runs, the same logits).
 
 **TurboQuant_mse, not _prod** (the paper's QJL stage; docs/kv-quant.md has the table): on these keys at the same bits the
 1-bit sketch made the attention weights' KL 3.4-5.8x worse.
 
-### The gate (thresholds written before the runs: docs/kv-quant.md "The gate", `nextsycl_kvquant::gate`)
+**Memory** (a position of an attention layer, bytes; 8 layers a token, 9 with the MTP block):
 
-Against the exact caches on the same card and split; KL mean / top-1 the same / perplexity (the exact run's in the
-header) over 256 held-out tokens (the repository's docs, `corpus.ids`) after 4K, 32K and 128K of context; greedy: the
-code and story prompts' greedy text the same for N tokens (the exact run's top-1 / top-2 gap where it parts), and the
-teacher-forced top-1 agreement over those 512 positions. **noise** rows: the EXACT caches run another way - rounding
-alone - against the same exact run: IQ2_XXS on the B65 instead of the B70; Q4_K_M with layer 20 moved to the B65
-(`NS_SPLIT=21`; at 128K that also took prompt chunks of 1,024).
+| caches | keys | values | indexer keys | a layer | a token (8 layers) |
+|---|---:|---:|---:|---:|---:|
+| exact (off) | 512 | 512 | 256 | 1,280 | 10.0 KiB |
+| tq8 | 260 | 260 | 256 | 776 | 6.06 KiB |
+| tq8i4 | 260 | 260 | 68 | 588 | 4.59 KiB |
+| tq6 | 196 | 196 | 256 | 648 | 5.06 KiB |
+| tq4i4 | 132 | 132 | 68 | 332 | 2.59 KiB |
 
-**IQ2_XXS, the B70** (exact perplexity 118.29 / 224.90 / 22.04):
+### The gate
 
-| caches | bytes a position of a layer | 4K | 32K | 128K | greedy code; story (agreement) |
-|---|---:|---|---|---|---|
-| noise: exact on the B65 | 1,280 | 0.055 / 93.0% / 114.9 | 0.330 / 82.0% / 225.6 | 0.274 / 87.5% / 24.26 | 256; 118 (0.030) (99.41%) |
-| tq2 | 392 | 0.661 / 73.4% / 126.9 | 1.549 / 56.6% / 287.1 | 1.300 / 66.0% / 29.58 | 48 (0.084); 3 (0.302) (93.95%) |
-| tq3 | 456 | 0.233 / 84.4% / 124.6 | 1.040 / 64.5% / 254.0 | 0.730 / 75.8% / 26.45 | 37 (0.483); 12 (2.380) (95.31%) |
-| tq3i4 | 268 | 0.263 / 82.0% / 124.7 | 0.928 / 64.5% / 229.3 | 0.676 / 76.2% / 26.11 | 37 (0.483); 12 (2.380) (95.31%) |
-| k4v3 | 488 | 0.235 / 84.4% / 130.3 | 0.770 / 69.9% / 243.6 | 0.465 / 80.1% / 24.66 | 48 (0.084); 3 (0.302) (95.70%) |
-| tq4 | 520 | 0.206 / 85.5% / 113.2 | 0.759 / 71.9% / 232.6 | 0.449 / 84.0% / 21.90 | 2 (0.203); 45 (0.071) (97.46%) |
-| tq4i4 | 332 | 0.179 / 89.5% / 116.2 | 0.661 / 71.5% / 226.4 | 0.417 / 84.8% / 23.56 | 2 (0.203); 45 (0.071) (97.46%) |
-| tq4i3 | 316 | 0.178 / 89.8% / 116.0 | 0.721 / 68.8% / 219.3 | 0.446 / 84.4% / 23.22 | 2 (0.203); 45 (0.071) (97.46%) |
-| k4v6i4 | 396 | 0.163 / 88.7% / 126.1 | 0.718 / 72.3% / 252.7 | 0.472 / 82.8% / 28.58 | 181 (0.352); 45 (0.071) (98.83%) |
-| tq5i4 | 396 | 0.118 / 88.3% / 127.7 | 0.500 / 77.3% / 232.6 | 0.396 / 85.2% / 24.97 | 181 (0.352); 45 (0.071) (98.24%) |
-| tq6i4 | 460 | 0.088 / 92.6% / 112.5 | 0.350 / 79.7% / 210.8 | 0.353 / 86.7% / 23.20 | 203 (0.017); 137 (0.077) (98.63%) |
-| k6v8i4 | 524 | 0.059 / 92.2% / 115.1 | 0.345 / 80.1% / 223.4 | 0.315 / 85.5% / 23.17 | 203 (0.017); 58 (0.134) (99.22%) |
-| tq8i4 | 588 | 0.053 / 91.8% / 116.8 | 0.331 / 80.5% / 220.0 | 0.252 / 85.9% / 23.81 | 203 (0.017); 96 (0.017) (98.83%) |
+Against the exact caches on the same card and split; per length: KL mean / top-1 the same / perplexity (the exact run's
+in the header) over 256 held-out tokens after 4K, 32K and 128K of context; greedy: the code and story prompts' greedy
+text the same for N tokens (the exact run's top-1 / top-2 gap where it parts), and the teacher-forced top-1 agreement over
+those 512 positions. Two texts: the repository's **docs** (`corpus.ids`: tables and numbers, perplexity 22-856) and its
+**source code** (`code-*.ids`: Rust / SYCL, perplexity 1.4-3.2: the low-entropy text the revised gate added). **noise**
+rows: the EXACT caches run another way - rounding alone - against the same exact run (IQ2_XXS on the B65 instead of the
+B70; Q4_K_M with layer 20 moved to the B65, `NS_SPLIT=21`). The revised gate (accepted by the user after the first
+round): a width passes when at every length of both texts its KL <= 1.25x the noise run's and its top-1 >= the noise
+run's - 2 points (and the greedy, needle, tool, picture and caching checks hold).
 
-**Q4_K_M, B65 (layers 0-19) + B70 (20-39)** (exact perplexity 138.60 / 855.72 / 143.70; every TurboQuant run kept the
-same split and prompt chunks of 2,048):
+**IQ2_XXS, the B70, docs** (exact perplexity 118.29 / 224.90 / 22.04; the revised gate's bounds: KL <= 0.068 / 0.412 /
+0.343, top-1 >= 91.0 / 80.0 / 85.5%):
 
 | caches | 4K | 32K | 128K | greedy code; story (agreement) |
 |---|---|---|---|---|
-| noise: exact, layer 20 on the B65 | 0.020 / 96.1% / 139.1 | 0.038 / 89.8% / 874.4 | 0.395 / 79.3% / 146.6 (chunks of 1,024) | 33 (0.020); 96 (0.028) (98.83%) |
+| **noise: exact on the B65** | 0.055 / 93.0% / 114.9 | 0.330 / 82.0% / 225.6 | 0.274 / 87.5% / 24.26 | 256; 118 (0.030) (99.41%) |
+| tq2 | 0.661 / 73.4% / 126.9 | 1.549 / 56.6% / 287.1 | 1.300 / 66.0% / 29.58 | 48 (0.084); 3 (0.302) (93.95%) |
+| tq3 | 0.233 / 84.4% / 124.6 | 1.040 / 64.5% / 254.0 | 0.730 / 75.8% / 26.45 | 37 (0.483); 12 (2.380) (95.31%) |
+| tq3i4 | 0.263 / 82.0% / 124.7 | 0.928 / 64.5% / 229.3 | 0.676 / 76.2% / 26.11 | 37 (0.483); 12 (2.380) (95.31%) |
+| k4v3 | 0.235 / 84.4% / 130.3 | 0.770 / 69.9% / 243.6 | 0.465 / 80.1% / 24.66 | 48 (0.084); 3 (0.302) (95.70%) |
+| tq4 | 0.206 / 85.5% / 113.2 | 0.759 / 71.9% / 232.6 | 0.449 / 84.0% / 21.90 | 2 (0.203); 45 (0.071) (97.46%) |
+| tq4i4 | 0.179 / 89.5% / 116.2 | 0.661 / 71.5% / 226.4 | 0.417 / 84.8% / 23.56 | 2 (0.203); 45 (0.071) (97.46%) |
+| tq4i3 | 0.178 / 89.8% / 116.0 | 0.721 / 68.8% / 219.3 | 0.446 / 84.4% / 23.22 | 2 (0.203); 45 (0.071) (97.46%) |
+| k4v6i4 | 0.163 / 88.7% / 126.1 | 0.718 / 72.3% / 252.7 | 0.472 / 82.8% / 28.58 | 181 (0.352); 45 (0.071) (98.83%) |
+| tq5i4 | 0.118 / 88.3% / 127.7 | 0.500 / 77.3% / 232.6 | 0.396 / 85.2% / 24.97 | 181 (0.352); 45 (0.071) (98.24%) |
+| tq6i4 | 0.088 / 92.6% / 112.5 | 0.350 / 79.7% / 210.8 | 0.353 / 86.7% / 23.20 | 203 (0.017); 137 (0.077) (98.63%) |
+| tq6 | 0.069 / 92.2% / 111.9 | 0.367 / 78.9% / 206.1 | 0.271 / 87.9% / 25.24 | 203 (0.017); 137 (0.077) (98.63%) |
+| k6v8i4 | 0.059 / 92.2% / 115.1 | 0.345 / 80.1% / 223.4 | 0.315 / 85.5% / 23.17 | 203 (0.017); 58 (0.134) (99.22%) |
+| tq8i4 | 0.053 / 91.8% / 116.8 | 0.331 / 80.5% / 220.0 | 0.252 / 85.9% / 23.81 | 203 (0.017); 96 (0.017) (98.83%) |
+| tq8 | 0.054 / 93.4% / 112.3 | 0.279 / 84.4% / 215.2 | 0.151 / 90.6% / 23.70 | 203 (0.017); 96 (0.017) (98.83%) |
+
+**IQ2_XXS, the B70, source code** (exact perplexity 2.80 / 1.39 / 3.16; bounds KL <= 0.0016 / 0.00045 / 0.0018, top-1
+>= 95.7 / 97.2 / 96.0%):
+
+| caches | 4K | 32K | 128K |
+|---|---|---|---|
+| **noise: exact on the B65** | 0.00129 / 97.7% / 2.805 | 0.00036 / 99.2% / 1.380 | 0.00147 / 98.0% / 3.173 |
+| tq6 | 0.00304 / 94.5% / 2.802 | 0.00075 / 99.2% / 1.386 | 0.00229 / 98.4% / 3.171 |
+| k6v8i4 | 0.00171 / 96.9% / 2.806 | 0.0388 (max 9.8) / 98.8% / 1.440 | 0.00264 / 98.0% / 3.192 |
+| tq8i4 | 0.00152 / 96.9% / 2.812 | 0.0395 (max 10.0) / 99.6% / 1.435 | 0.00180 / 98.8% / 3.180 |
+| tq8 | 0.00204 / 95.7% / 2.806 | 0.0388 (max 9.8) / 98.8% / 1.436 | 0.00136 / 99.2% / 3.151 |
+| (tq8 on the B65 against the B70's exact run) | - | 0.00043 / 99.6% / 1.380 | - |
+
+**Q4_K_M, B65 (layers 0-19) + B70 (20-39), docs** (exact perplexity 138.60 / 855.72 / 143.70; every TurboQuant run kept
+the same split and prompt chunks of 2,048; bounds KL <= 0.024 / 0.048 / 0.493):
+
+| caches | 4K | 32K | 128K | greedy code; story (agreement) |
+|---|---|---|---|---|
+| **noise: exact, layer 20 on the B65** | 0.020 / 96.1% / 139.1 | 0.038 / 89.8% / 874.4 | 0.395 / 79.3% / 146.6 (chunks of 1,024) | 33 (0.020); 96 (0.028) (98.83%) |
 | tq4i4 | 0.311 / 84.4% / 129.4 | 1.043 / 60.2% / 804.3 | 0.660 / 69.9% / 130.3 | 33 (0.020); 58 (0.067) (98.63%) |
 | tq6i4 | 0.227 / 88.3% / 133.4 | 0.559 / 68.4% / 870.7 | 0.406 / 79.7% / 138.4 | 256; 137 (0.048) (99.02%) |
 | tq8i4 | 0.113 / 86.7% / 128.6 | 0.660 / 68.4% / 745.1 | 0.439 / 78.1% / 149.4 | 33 (0.020); 78 (0.104) (98.63%) |
+| tq8 | 0.192 / 88.3% / 120.8 | 0.506 / 69.5% / 763.3 | 0.393 / 80.9% / 151.7 | 33 (0.020); 78 (0.104) (98.63%) |
 
-**Verdict against the thresholds as written: every width fails** - KL mean <= 0.02 and top-1 >= 95% hold nowhere,
-and the perplexity bound fails at some length for each. **The exact caches fail them too when only the rounding moves**
-(IQ2_XXS on the other card: KL 0.055 / 0.330 / 0.274, top-1 93.0 / 82.0 / 87.5%): this held-out text (dense tables and
-numbers; perplexity 22-856) is so uncertain that the thresholds sit below the model's own rounding noise on it - a gate
-that nothing but bit-exact caches could pass. The greedy criterion (>= 64 tokens or a near tie < 0.25) holds from 4 bits
-up (tq3, k4v3 and tq2 part early at a clear margin).
+**Verdict.** The first gate (KL <= 0.02, top-1 >= 95%, perplexity +1%) failed everywhere, and so did the exact caches
+with nothing but the rounding changed (IQ2_XXS on the other card: 0.055 / 0.330 / 0.274): thresholds below the model's own
+noise on the docs. Under the accepted noise-relative gate:
+- **IQ2_XXS**: on the docs **tq8** passes (0.054 / 0.279 / 0.151 against bounds 0.068 / 0.412 / 0.343; top-1 93.4 / 84.4 /
+  90.6%) and so does tq8i4; tq6 fails (4K KL 0.069 just over 0.068, 32K top-1 78.9% < 80.0%). **On the source code nothing
+  passes**: at 4K tq8's KL is 0.00204 against a bound of 0.0016 (tq8i4 0.00152 passes there), and at 32K tq8, tq8i4 and
+  k6v8i4 all lose one position completely (row 236: the exact run is certain of the next token, p = 1.000; these runs give
+  it p ~ 0 from an almost flat distribution, KL ~10, mean 0.039 against a bound of 0.00045). tq6 keeps that position but
+  fails 4K (0.00304, top-1 94.5%).
+- **Q4_K_M**: nothing passes on the docs (its noise run moves one layer only, a small perturbation: tq8 is 9.8x / 13x its
+  KL at 4K / 32K, within it only at 128K), so its source-code run was not needed.
+So every card stays exact.
 
-Read against the noise rows (a reading made after the numbers, **not** the gate): on IQ2_XXS tq8i4 is the exact cache's
-own rounding (0.053 / 0.331 / 0.252 against 0.055 / 0.330 / 0.274), tq6i4 1.6x / 1.06x / 1.29x it, tq4i4 3.3x / 2x /
-1.5x; on Q4_K_M, whose noise run moved one layer only (a much smaller perturbation), tq8i4 is 5.8x / 17x / 1.1x its noise
-and tq6i4 11.6x / 14.5x / 1.03x. On the natural text of the greedy runs the teacher-forced agreement is 98.6-99.2% at 6-8
-bits (the noise run: 99.41%), every difference at a near tie. So: TurboQuant at 8 bits is near-exact on the IQ2_XXS card
-and measurably not on the Q4_K_M, and below 8 bits it moves the distributions on hard text by more than rounding does.
-**The default stays off; making tq8i4 (or tq6i4) the default is the user's call** - see "What next" below.
+**The lost position is the model, not a kernel** (taps of that pass, `NS_SCORE_TAP_PASS=30`, exact against tq8 on the B70,
+row 3 of the pass): the first attention layer's output differs by 0.47% (the codebook's error), the streams by 0.5% after
+it; the gap grows through the delta-product layers (2% by layer 11, 5% at layer 12's attention) and then breaks open at
+layers 15-16 (two delta-product layers: the streams 19% then 70% apart, the mixer's output 106%) - a bifurcation of the
+recurrent state, after which the row is a different, near-flat prediction; the next row is right again. The same row
+survives tq6 and tq8 on the B65: which perturbation tips it is chaotic, not monotone in the bits. Every run is
+deterministic (four tq8 runs: the same 0.0388).
 
-**The indexer's keys**: quantized to 4 or 3 bits they cost nothing measurable (tq4 against tq4i4 / tq4i3: the same or
-better on every row; greedy identical) - every TurboQuant mode above that names `i4` keeps them at 68 bytes instead of
-256 a position, the part that is in VRAM for the whole session in two-tier mode.
+**The indexer's keys stay exact**: quantized (i4 / i3) they looked free on the docs at 4 bits, but at 8 bits tq8 beats
+tq8i4 at every length (0.054 / 0.279 / 0.151 against 0.053 / 0.331 / 0.252; top-1 93.4 / 84.4 / 90.6% against 91.8 / 80.5 /
+85.9%): the top-2,048 picks change with them.
 
-SPEED_AND_FIT_TBD
+### Speed and memory (tq8, the closest to passing; labelled pp = prompt, tg = generation, tok/s)
+
+Paired server runs against production's binary (8b238008, `prod-dist`; `pair.sh` in /var/mnt/4TBSSD/tq-work: each round
+the servers in turn on the same cards, `speed.py` 2 reps a server, 2 rounds, n = 4; the mean paired difference and its
+95% t interval; tg@N = the 32 tokens after the N-token prompt). This build also carries speed pass 3 (not deployed), so
+"off" (this build, exact) is the fair baseline for the caches themselves.
+
+IQ2_XXS, the B70, 131072 x 2 sessions (one tier):
+
+| test | prod median (n) | off vs prod | tq8 vs prod |
+|---|---:|---|---|
+| pp 128000 | 1266.6 (4) | -0.3% [-0.8, +0.1] (median 1261.4) | -2.0% [-2.2, -1.8] (median 1241.3) |
+| pp 32000 | 1351.6 (4) | +0.1% [-1.5, +1.7] (median 1346.4) | -1.4% [-2.4, -0.5] (median 1328.4) |
+| pp 4000 | 1312.4 (4) | +0.8% [-2.5, +4.0] (median 1309.3) | -0.2% [-3.1, +2.7] (median 1299.2) |
+| tg code | 60.2 (4) | +6.7% [+4.8, +8.6] (median 64.2) | +5.3% [+4.2, +6.4] (median 63.3) |
+| tg doc | 58.0 (4) | +6.0% [+5.3, +6.7] (median 61.3) | +4.1% [+3.3, +4.8] (median 60.2) |
+| tg short | 60.2 (4) | +7.4% [+6.0, +8.7] (median 64.6) | +5.6% [+4.7, +6.5] (median 63.6) |
+| tg@128000 | 52.9 (4) | +4.4% [-0.4, +9.2] (median 54.9) | +4.2% [+1.1, +7.3] (median 55.6) |
+| tg@32000 | 58.6 (4) | +6.1% [-1.9, +14.2] (median 62.2) | +6.4% [+1.5, +11.4] (median 61.6) |
+| tg@4000 | 59.7 (4) | +6.8% [+5.1, +8.4] (median 63.4) | +4.5% [+3.1, +6.0] (median 62.1) |
+
+Q4_K_M, B65 + B70, 131072 x 2 sessions:
+
+| test | prod median (n) | tq8 vs prod |
+|---|---:|---|
+| pp 128000 | 1743.2 (4) | -2.5% [-4.0, -1.1] (median 1691.6) |
+| pp 32000 | 1806.6 (4) | -0.0% [-3.8, +3.7] (median 1806.3) |
+| pp 4000 | 1556.5 (4) | +0.0% [-4.6, +4.7] (median 1538.6) |
+| tg code | 60.9 (4) | +0.0% [-4.5, +4.6] (median 59.5) |
+| tg doc | 55.6 (4) | +0.5% [-2.7, +3.7] (median 56.5) |
+| tg short | 59.4 (4) | +2.7% [+1.9, +3.6] (median 61.1) |
+| tg@128000 | 52.1 (4) | +3.4% [+2.3, +4.6] (median 53.8) |
+| tg@32000 | 58.1 (4) | +2.6% [+1.6, +3.6] (median 59.5) |
+| tg@4000 | 58.9 (4) | -6.3% [-30.7, +18.1] (median 59.9) |
+
+IQ2_XXS, the B70, the 256K card's shape without drafts (262144,4096: two tiers for both):
+
+| test | prod median (n) | tq8 vs prod |
+|---|---:|---|
+| pp 210000 | 1163.1 (4) | -1.3% [-1.5, -1.2] (median 1148.5) |
+| tg code | 60.5 (4) | +5.2% [+4.7, +5.7] (median 63.7) |
+| tg doc | 58.0 (4) | +4.7% [+3.5, +5.9] (median 60.6) |
+| tg short | 60.5 (4) | +4.9% [+3.7, +6.2] (median 63.5) |
+| tg@210000 | 49.2 (4) | +4.0% [-4.7, +12.7] (median 51.6) |
+
+(pp at 233,110 / 220,555 prompt tokens in the two reps; tg@ the 32 tokens after them.)
+
+So at 128K and below, where the caches all fit in VRAM, TurboQuant costs ~1-2.5% of pp at 128K and ~1.5% of tg against
+this build's exact caches (the store and the rotations), and buys nothing: decode at these lengths is bound by the
+weights and the indexer, not by the cache reads. Its gain is capacity (below).
+
+**VRAM tiers** (the server's session lines; `probe.sh`):
+
+| card shape | caches | positions in VRAM | pinned host memory | free VRAM after the session |
+|---|---|---:|---:|---:|
+| IQ2_XXS B70, 716800,32768 | exact | 109,430 | 4.63 GiB | 1.90 GiB |
+| | tq8 | 279,007 | 1.70 GiB | 1.78 GiB |
+| | tq8i4 | 550,004 | 0.65 GiB | 1.78 GiB |
+| | tq6i4, tq4i4 | all 716,800 (one tier) | 0 | >= the 1.5 GiB spare |
+| Q4_K_M B65 + B70, 716800,32768 | exact | B65 236,402 / B70 75,088 | 1.83 + 2.45 GiB | 1.73 / 1.73 GiB |
+| | tq8 | B65 560,783 / B70 243,121 | 0.30 + 0.92 GiB | 1.72 / 1.67 GiB (with the fix below; before it the 32K session was refused) |
+| | tq8i4 | B65 all (one tier) / B70 514,121 | 0.39 GiB | - / 1.68 GiB |
+| | tq6i4, tq4i4 | all, both cards | 0 | >= the spare |
+| IQ2_XXS B70 + MTP, 262144,4096 | exact | 16,362 | 2.11 GiB | 1.65 GiB |
+| | tq8 | 64,414 | 0.86 GiB | 1.65 GiB |
+| | tq8i4 | 160,673 | 0.44 GiB | 1.69 GiB |
+
+**Q4_K_M + MTP at 256K with prompt chunks of 2,048 still does not fit** with any width: layers 0-20 need 28.8 GiB on the
+B65 with 28.7-28.8 left (exact: 29.0 against 28.6). A two-tier plan charges the K / V caches only for a first VRAM tier
+(8,192 positions) and the indexer's keys; the rest is the MTP block's 1.7 GiB, the weights and the arena - TurboQuant
+saves ~0.2 GiB of it, not the 0.4 needed. At chunks of 1,024 it loads (exact: B65 53,328 positions in VRAM, 0.80 GiB
+pinned). No new card.
+
+**Needles with tq8** (`needle7.py`: one document, vaults at 10 / 50 / 90 %, effort low; test servers on the B70):
+
+| card shape | prompt tokens | found | first read | pp | tg after | the other two |
+|---|---:|---|---:|---:|---:|---|
+| IQ2_XXS + MTP, 262144,4096 | 120,092 | 3 of 3 | 105.4 s | 1,139 | 77-78 | mounted from the host prompt cache: 2.0 / 1.9 s wall |
+| IQ2_XXS + MTP, 262144,4096 | 240,838 | 3 of 3 | 234.7 s | 1,026 | 66-80 | mounted: 2.0 / 2.9 s (exact caches at 252,709: each question read the document again - their 2.6 GB checkpoint did not fit the 4 GiB host cache) |
+| IQ2_XXS, 716800,32768 | 678,226 | 3 of 3 | 833.7 s | 814 | 34-36 | read again, 833.8 / 833.9 s (a 3.9 GiB checkpoint: still past the test server's host cache, no disk cache) |
+
+(The exact caches on the same card shapes, speed pass 3 / 700K: pp 1,035-1,046 at 252,709, 807 at 696,230 - the same.)
+
+**Functions** (IQ2_XXS on the B65, a test server, `func.py`; tq4i4 and tq8i4): the tool call (`get_weather`, Paris) came
+back as OpenAI tool_calls; the chart's four values right (Apples 12, Bananas 7, Cherries 15, Dates 4); prompt caching:
+the second turn reused 94 of 103 prompt tokens (9 fed).
+
+**Fixed on the way** (engine.rs `session`): the long session of a server (more than half of the tokens the load was told
+of) goes into VRAM whole only when the other sessions' reserve still fits beside it - with tq8 caches the Q4_K_M 700K
+card's 716,800-token session just fit on the B65 in one tier and the 32K session was then refused there ("no room for
+2048 positions ... 1.50 GiB free"). Equal sessions (131072 x 2) and the short ones are planned as before; the exact
+caches' plans on the cards are unchanged (probes after the fix: Q4_K_M 700K exact B65 236,399 / B70 75,086 positions, IQ2_XXS 700K exact 109,430 - as before, to a few positions of free VRAM).
+
+**What next** (the user's call): TurboQuant does not pay on NemoChonk as the gate stands - its recurrent layers turn the
+caches' small errors into lost positions on low-entropy text. Ideas not built: key / value mean-centring (an exact
+transform for attention; kvsim: the attention weights' KL -35% at 4 bits), the paper's outlier-channel split, a width per
+layer (the first attention layers count most), or 8-bit keys with exact values. The switch and kernels stay for that
+work and for phase 2's engines.
 
 ## Vision (pictures in chat)
 
