@@ -3,10 +3,10 @@
 // part): it is the key (scored against the absorbed query q~) and the value (u = sum p c) at once, so it has ONE
 // rotation - the keys' role. A row: the latent rotated by a randomized Hadamard transform (512), each coordinate coded
 // with the Lloyd-Max codebook of its distribution (2-6 or 8 bits), one float32 scale. Attention reads a row as the scale
-// times a centroid in the rotated space: the absorbed queries rotated once before (ns_llm_glm5next_tq_rotate), the
-// weighted latents u left in the rotated space and rotated back once after. The decode attention is a copy of the
-// shared mla_dec (glm.cpp, which stays as it is) whose only change is the row's load: a lane's 32 values are its B
-// aligned 4-byte words of codes and the row's scale. The prompt path gathers the selected rows to half
+// times a centroid in the rotated space: the absorbed queries come rotated (the engine folds R into k_b at load), the
+// weighted latents u stay in the rotated space (v_b R^T reads them); ns_llm_glm5next_tq_rotate is there for tools.
+// The decode attention is a copy of the shared mla_dec (glm.cpp, which stays as it is) whose only change is the row's
+// load: a lane's 32 values are its B aligned 4-byte words of codes and the row's scale. The prompt path gathers the selected rows to half
 // (ns_llm_glm5next_tq_gather_h) for its GEMMs, as it does the q8 rows. The indexer's pooled keys (128) can be passed
 // through a row's round trip in place (ns_llm_glm5next_tq_roundtrip): what a quantized pooled key would score, for the
 // gate, kept as float32. Every loop has its arguments' bound.

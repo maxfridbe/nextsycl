@@ -291,13 +291,17 @@ token of context with q8 latents (6,528 latent + 1,536 pooled keys).
 **What was built** (`llm/glm5next/src/engine.rs` `Lat` / `KvPlan` / `lat_row` / `put_latents` / `attend` /
 `gather_lat` / `tq_rotate`; `kernels/llm/glm5next/silo/tq.cpp`; the host side `crates/kvquant`):
 - `NS_KV_QUANT=tq<N>` (N 2-6 or 8): every latent cache as TurboQuant rows of 512 (`d N / 8 + 4` bytes: 516 / 388 / 324
-  / 260 at 8 / 6 / 5 / 4 bits) with ONE rotation (the keys' role): the absorbed queries are rotated into it once a row
-  and head, attention scores and sums in the rotated space, and the weighted latents `u` are rotated back before `v_b`
-  (`q~ . c = (R q~) . (R c)`, `u = R^T sum p (R c)`). `k<N>v<M>` with N != M is refused: there is one vector.
+  / 260 at 8 / 6 / 5 / 4 bits) with ONE rotation R (the keys' role): attention scores and sums in the rotated space
+  (`q~ . c = (R q~) . (R c)`, `u = R^T sum p (R c)`), and R is folded into the layer's weights at load - `k_b` becomes
+  `R k_b` (the absorbed queries come out rotated) and `v_b` becomes `v_b R^T` (it reads the rotated weighted latents) -
+  so nothing is rotated at run time (the first build rotated the queries and the sums: +2 s of a 128K prompt's 126).
+  `k<N>v<M>` with N != M is refused: there is one vector.
 - decode rows (1-8: decode, verify passes, scoring): `tq_attend`, a copy of the shared `mla_dec` (glm.cpp, untouched)
   whose only change is a cell's load - a lane's 32 coordinates are its N aligned 4-byte words of codes, the centroids
   from local memory, the row's scale applied once a dot product and once a weighted sum; prompt chunks: `tq_gather_h`
-  decodes the selected cells to half for the existing GEMMs (as `gather_q8_h` does the q8 rows);
+  decodes the selected cells to half for the existing GEMMs, a work-item 8 values from two aligned words with the
+  centroids read from global memory (as `gather_q8_h` does the q8 rows; the first form - 32 values a work-item, the
+  centroids staged in local memory - took a 128K prompt's gather from 7.7 to 15.6 s, this one 9.7 s);
 - `NS_GLM_KV_LAYERS=L=off|tq<N>,...`: per-layer widths over it (the sensitivity runs; `off` keeps a layer's q8 rows);
 - `...i<L>`: the indexer's pooled keys passed through a 128-wide TurboQuant row's round trip as they are pooled (still
   float32 - a quality probe; no memory is saved by it);
@@ -385,3 +389,37 @@ Greedy (code; story) against the q8 record: noise 95 (0.715); 93 (0.198) - f16 0
 dominated by a few rows (max KL 6-10 for every run there, the noise run 0.0115 mean) and has tq8 at 1.8x q8's KL. The
 story's greedy text with tq8 parts from q8's at token 56 where q8 was sure (margin 0.87) - a strict greedy failure,
 as the fp16 latents' own record also parts at its first token (a near tie).
+
+### Exactness, drafts
+
+- `NS_KV_QUANT=off` against main's build (5e431600, the deployed dist), REAP-50 IQ3_M `--gpu 0,1`: greedy text of the
+  prose and code prompts (256 tokens, MTP on and off) and of the 4K docs prompt (128 tokens, MTP) the same md5
+  (a5437fbd, 66225161, 2689ddc2), drafts accepted the same (55 of 66, 105 of 110, 16 of 17), the audit records (2
+  prompts, 232 + 256 tokens) followed exactly (100%). Every exact run is deterministic (the q8 scoring run again: KL 0).
+- tq8 (the default) with MTP: drafts 47 of 60 (prose), 109 of 112 (code), 13 of 13 (4K docs) - about q8's rate - and the
+  drafted text is the same as tq8's greedy text without drafts (md5 4a4b4639, 90677a61): the verify rows read the
+  caches as one-token passes do.
+
+### Memory (the load plan's reserve for a 1M + 32K card, both GPUs)
+
+12 latent caches and the pooled keys: 8,064 bytes a token of context with q8 latents, 7,728 with tq8 (-4%), 4,656 with
+tq4. REAP-50 IQ3_M at `--ctx 1048576,32768`: held for the sessions 3.38 + 4.74 GiB (q8), 3.24 + 4.54 (tq8: +33 experts in
+VRAM of 3,240), 1.95 + 2.74 (tq4: +312). The uncensored IQ2 file loads and serves at 512K + 32K and at 1M + 32K with
+either cache (q8: 3.38 + 4.74 GiB held, experts 2,631 + 2,299 in VRAM; tq8 3.24 + 4.54, 2,652 + 2,328): its cards
+stopped at 256K for want of a test, not of memory. tq8 buys no new context - it is the form the user chose.
+
+### Speed (tq8 against production's q8 latents, paired; pp = prompt, tg = generation, tok/s)
+
+`llm generate --ids <docs and code> --max 128 --ignore-eos`, MTP on (as served), `--gpu 0,1`, pinned mirror 30 GiB,
+each round each length each cache in turn, n = 4, the mean paired change with its 95% t interval. With MTP the tg
+change follows the drafts the two texts happen to take (accepted drafts a run, q8 / tq8: 9 / 14 at 4K, 31 / 30 at 32K,
+38 / 32 at 128K, 13 / 17 at 256K - the same every round); the no-MTP rows below are the caches' own cost.
+
+REAP-50 IQ3_M:
+
+| context | q8 pp | q8 tg | tq8 pp | tq8 tg | pp change | tg change |
+|---:|---:|---:|---:|---:|---|---|
+| 4K | 753.1 | 17.38 | 748.1 | 16.73 | -0.7% [-4.0, +2.6] | -3.8% [-4.6, -2.9] |
+| 32K | 1,108.8 | 19.17 | 1,093.0 | 18.83 | -1.1% [-2.1, -0.2] | -2.1% [-3.5, -0.7] |
+| 128K | 1,078.4 | 17.12 | 1,060.2 | 16.09 | -1.8% [-2.0, -1.5] | -6.0% [-6.6, -5.5] |
+| 256K | 925.8 | 14.88 | 913.5 | 15.10 | -1.3% [-1.5, -1.0] | +1.4% [+0.8, +2.1] |

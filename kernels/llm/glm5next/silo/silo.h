@@ -97,7 +97,7 @@ int ns_llm_glm5next_tq_rotate(ns_gpu* g, float* x, int64_t n, int64_t d, const f
 /* out [n, d] half (the rotated space) = the rows idx[i] of src decoded (the prompt path's gathered cells; d 512) */
 int ns_llm_glm5next_tq_gather_h(ns_gpu* g, int bits, const void* src, const int32_t* idx, uint16_t* out, int64_t n, int64_t d, const float* tab);
 /* glm.h's ns_mla_attend_sel_q8 over TurboQuant latent rows (decode widths, 1..8 rows, d 512): qa [T, H, 512] the
- * absorbed queries rotated already (ns_llm_glm5next_tq_rotate), u [T, H, 512] in the rotated space (rotate it back) */
+ * absorbed queries in the rows' rotation (the engine rotates k_b at load), u [T, H, 512] left in it (v_b R^T reads it) */
 int ns_llm_glm5next_tq_attend(ns_gpu* g, int bits, const float* qa, const void* c, float* u, int64_t T, int64_t H, int64_t d, int64_t pos0, float scale,
                               const int32_t* sel, const int32_t* sel_cnt, int64_t K, const float* tab);
 
