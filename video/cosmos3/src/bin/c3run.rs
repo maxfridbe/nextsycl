@@ -31,6 +31,8 @@ fn main() {
     files.insert("vae".to_string(), m.join("vae/diffusion_pytorch_model.safetensors"));
     files.insert("audio-vae".to_string(), m.join("sound_tokenizer/diffusion_pytorch_model.safetensors"));
     files.insert("tokenizer".to_string(), m.join("text_tokenizer/tokenizer.json"));
+    // the shards, when they are there (the generation pathway exact)
+    files.insert("transformer-index".to_string(), m.join("transformer/diffusion_pytorch_model.safetensors.index.json"));
     let gpus: Vec<_> = a[1].split(',').filter(|s| !s.is_empty()).map(|g| {
         nextsycl_core::Gpu::open(g.parse().unwrap_or(0)).unwrap_or_else(|e| {
             eprintln!("{}", e.0);

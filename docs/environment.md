@@ -426,6 +426,8 @@ The video daemon and the studio (`nextsycl video`) and the H3 engine (`video/h3`
 | `NS_C3_SCHEDULE` | karras | Cosmos3-Nano's sigmas: `karras` (the shipped scheduler config: karras 200 -> 0.147 as flow sigmas, what the diffusers example runs) or `flow` (linspace shifted by NS_C3_SHIFT: the served defaults'); a request's `schedule` first (--opt-schedule) | video cosmos3 |
 | `NS_C3_SHIFT` | 10 | Cosmos3-Nano's flow-schedule shift (karras ignores it, as diffusers does) (--opt-shift) | video cosmos3 |
 | `NS_C3_SOUND` | on | Cosmos3-Nano makes the clip's sound with the video (`off`: video alone, no sound tokens) (--opt-sound) | video cosmos3 |
+| `NS_C3_GEN` | exact | Cosmos3-Nano's generation-pathway weights: `exact` (the official bfloat16 shards as half, when the card's shards are there) or `int8` (the packed file's int8 rows); the prompt pathway is int8 either way (--opt-gen) | video cosmos3 |
+| `NS_C3_MM` | half | Cosmos3-Nano's generation-pathway products: `half` or `int8` (the packed int8 rows on the int8 matrix engine, activations quantized a row at a time - nsd_int8_linear: faster, approximate; 7 GB less on the card) (--opt-mm) | video cosmos3 |
 | `NS_C3_FPS` | 24 | Cosmos3-Nano's frame rate (it sets the vision tokens' time positions and the duration sentence) (--opt-fps) | video cosmos3 |
 | `NS_C3_TEMPLATES` | on | Cosmos3-Nano appends the pipeline's duration and resolution sentences to both prompts (`off` for NVIDIA's JSON prompts) (--opt-templates) | video cosmos3 |
 | `NS_MR_MODE` | distilled | MovieRoll's sampling chain, the card's file's: `distilled` (the 5-step ladder, no guidance) or `base` (50 steps, 10 a round, AnnealCFG 4 -> 1 over an empty negative prompt) (--opt-mode) | video movieroll |
@@ -1332,6 +1334,7 @@ Inputs of the checks and unit tests that need files outside the repository (unse
 | `QIL_GGUF` | the Q8_0 file under MODEL_DIR | qilcheck: another transformer GGUF (the Q4_K_M card's) | image qwen-image-layered (qilcheck) |
 | `C3_REF` | unset | the cosmos3 engine's ignored host-side test (`cargo test -p nextsycl-video-cosmos3 -- --ignored`): a reference/cosmos3/ref.py run's dump folder (ids, positions, noise compared) | video cosmos3 (test) |
 | `C3_TOK` | unset | the same test: Cosmos3-Nano's text_tokenizer/tokenizer.json | video cosmos3 (test) |
+| `C3_UNIPC` | unset | the cosmos3 scheduler's ignored test: a JSON of diffusers' UniPCMultistepScheduler on random velocities (its sigmas, inputs and outputs) | video cosmos3 (test) |
 | `QIL_BENCH` | 640:4:2 | qilcheck bench: SIZE:LAYERS:STEPS of random tokens through the denoiser (s/step); qilcheck gemm: SIZE:LAYERS, block 0's image products at one pass's rows and at both passes' (batched guidance) | image qwen-image-layered (qilcheck) |
 | `QIL_DUMP_BLOCK` | off | qilcheck dit: keep block N's streams of the first pass for the block-0 comparison | image qwen-image-layered (qilcheck) |
 | `QIL_DUMP_DIR` | none | qilcheck dit: also write the kept block's streams there as raw float32 | image qwen-image-layered (qilcheck) |

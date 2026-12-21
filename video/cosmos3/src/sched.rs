@@ -207,6 +207,26 @@ mod tests {
         assert_eq!(s.timesteps[34], 128);
     }
 
+    /// against diffusers' UniPCMultistepScheduler on random velocities (C3_UNIPC=a JSON of its sigmas, inputs and
+    /// outputs: docs/ports/cosmos3-nano.md)
+    #[test]
+    #[ignore]
+    fn unipc_matches_diffusers() {
+        let j: serde_json::Value = serde_json::from_slice(&std::fs::read(std::env::var("C3_UNIPC").expect("C3_UNIPC")).expect("file")).expect("json");
+        let f = |v: &serde_json::Value| v.as_array().expect("list").iter().map(|x| x.as_f64().expect("num") as f32).collect::<Vec<f32>>();
+        let n = j["timesteps"].as_array().expect("t").len();
+        let s = super::schedule(n);
+        assert_eq!(s.sigmas, f(&j["sigmas"]));
+        let mut u = super::UniPc::new(&s);
+        let mut x = f(&j["x0"]);
+        for i in 0..n {
+            x = u.step(&f(&j["v"][i]), &x);
+            let want = f(&j["x"][i]);
+            let err = x.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(err < 1e-4, "step {i}: {x:?} vs {want:?}");
+        }
+    }
+
     #[test]
     fn the_last_step_lands_on_x0() {
         // one step from sigma s to 0 is x0 = x - s v

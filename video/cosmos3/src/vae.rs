@@ -66,6 +66,8 @@ pub struct Vae {
     mean: Vec<f32>,
     std: Vec<f32>,
     pub bytes: u64,
+    /// the card's memory in use at its highest through the last decode (sampled at each latent frame's end)
+    pub peak: std::sync::atomic::AtomicU64,
 }
 
 /// The decode's running state: each stream convolution's last two input frames, by its order in the pass
@@ -140,7 +142,7 @@ impl Vae {
         }
         gpu.sync()?;
         log(format!("cosmos3 vae: decoder {:.2} GiB half on {} in {:.1} s", bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64()));
-        Ok(Vae { k, pq, conv_in, mid: (m0, ag, aq, ap, m1), blocks, norm_out, conv_out, mean, std, bytes })
+        Ok(Vae { k, pq, conv_in, mid: (m0, ag, aq, ap, m1), blocks, norm_out, conv_out, mean, std, bytes, peak: Default::default() })
     }
 
     fn nsd(&self, nsd: &Nsd) -> Result<()> {
@@ -264,6 +266,7 @@ impl Vae {
         let mut out = vec![0f32; 3 * frames * oh * ow];
         let mut s = Streams { prev: Vec::new(), at: 0 };
         let mut done = 0usize;
+        self.peak.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut started = [false; 3];
         for i in 0..t {
             s.at = 0;
@@ -331,6 +334,9 @@ impl Vae {
             let y = DevBuf::new(gpu, n * self.norm_out.len / 4 * 2)?;
             self.k.rms_channels(x.ptr(), n, self.norm_out.len / 4, self.norm_out.ptr(), true, y.ptr())?;
             let o = self.causal(nsd, &self.conv_out, &mut s, &y, ft, fh, fw)?;
+            if let Ok((tot, Some(free))) = gpu.memory() {
+                self.peak.fetch_max(tot - free, std::sync::atomic::Ordering::Relaxed);
+            }
             let px = DevBuf::new(gpu, 3 * ft * 4 * fh * fw * 4)?;
             self.k.unpatch_out(o.ptr(), ft, fh, fw, px.ptr())?;
             let v = px.to_f32()?;

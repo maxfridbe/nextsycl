@@ -48,6 +48,12 @@ pub const OPTIONS: &[EngineOption] = &[
                    at: At::Both },
     EngineOption { name: "shift", env: "NS_C3_SHIFT", value: "X", help: "the flow schedule's shift (default 10; karras ignores it, as diffusers does)", at: At::Both },
     EngineOption { name: "sound", env: "NS_C3_SOUND", value: "on|off", help: "make the clip's sound with it (default on)", at: At::Both },
+    EngineOption { name: "gen", env: "NS_C3_GEN", value: "exact|int8",
+                   help: "the generation pathway's weights: exact (the bfloat16 shards, when the card has them; the default) or int8 (the packed file's rows)",
+                   at: At::Load },
+    EngineOption { name: "mm", env: "NS_C3_MM", value: "half|int8",
+                   help: "the generation pathway's products: half (the default) or int8 (the packed rows on the int8 matrix engine, activations quantized a row at a time: faster, approximate)",
+                   at: At::Load },
     EngineOption { name: "fps", env: "NS_C3_FPS", value: "X", help: "the clip's frame rate (default 24)", at: At::Both },
     EngineOption { name: "negative", env: "", value: "TEXT", help: "the negative prompt (default empty, as the pipeline)", at: At::Request },
     EngineOption { name: "templates", env: "NS_C3_TEMPLATES", value: "on|off",
@@ -182,8 +188,17 @@ impl Cosmos3 {
         let mut cards = Vec::new();
         let mut host = None;
         // one transformer a card (two cards: the guidance's two passes side by side)
+        // the generation pathway exact (the bfloat16 shards beside their index), unless NS_C3_GEN=int8 or no shards
+        let gen_exact = o.setting("NS_C3_GEN").is_none_or(|v| v.trim() != "int8");
+        let shards = match files.get("transformer-index").filter(|p| p.exists() && gen_exact) {
+            Some(ix) => Some(dit::Shards::open(ix)?),
+            None => None,
+        };
+        let int8_mm = o.setting("NS_C3_MM").is_some_and(|v| v.trim() == "int8");
+        let shards = if int8_mm { None } else { shards };
+        log(format!("cosmos3: generation pathway {}", if int8_mm { "int8 rows, int8 products" } else if shards.is_some() { "bfloat16 (the shards), as half" } else { "int8 rows (the packed file), as half" }));
         for g in gpus.iter().take(2) {
-            let (d, h) = dit::Dit::load(&packed, g, log)?;
+            let (d, h) = dit::Dit::load(&packed, shards.as_ref(), int8_mm, g, log)?;
             cards.push(Card { dit: d });
             host.get_or_insert(h);
         }
@@ -219,6 +234,17 @@ impl Cosmos3 {
             load_s,
             loaded: Instant::now(),
         })
+    }
+
+    /// Each card's memory in use (the whole card, every process: the driver's count)
+    fn memory(&self) -> String {
+        self.cards.iter().map(|c| {
+            let g = &c.dit.nsd.gpu;
+            match g.memory() {
+                Ok((t, Some(f))) => format!("card {} {:.1} of {:.1} GiB in use", g.index, (t - f) as f64 / GIB, t as f64 / GIB),
+                _ => format!("card {} ?", g.index),
+            }
+        }).collect::<Vec<_>>().join(", ")
     }
 
     /// The prompt's ids (cond, uncond)
@@ -290,6 +316,7 @@ impl Cosmos3 {
         let t1 = Instant::now();
         for (i, ts) in sch.timesteps.iter().enumerate() {
             progress("denoise", i, a.steps)?;
+            let t_step = Instant::now();
             let temb = host.temb(*ts);
             let vis = patchify(&lat, t, h, w);
             let snd_tok: Vec<f32> = (0..ns).flat_map(|k| (0..SOUND_DIM).map(move |c| (k, c))).map(|(k, c)| prompt::bf16(slat[c * ns + k])).collect();
@@ -297,9 +324,23 @@ impl Cosmos3 {
                 std::thread::scope(|s| {
                     let hs: Vec<_> = branches.iter().zip(&caches).zip(&tabs).map(|(((c, _), cache), (cs, sc))| {
                         let (vis, snd_tok, temb) = (&vis, &snd_tok, &temb);
-                        s.spawn(move || c.dit.velocity(host, cache, vis, nv, snd_tok, ns, cs, temb, sc))
+                        s.spawn(move || {
+                            let t = Instant::now();
+                            let r = c.dit.velocity(host, cache, vis, nv, snd_tok, ns, cs, temb, sc);
+                            (r, t.elapsed().as_secs_f64())
+                        })
                     }).collect();
-                    hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(Error("a pass panicked".into())))).collect::<Result<Vec<_>>>()
+                    let mut times = Vec::new();
+                    let r = hs.into_iter().map(|h| {
+                        let (r, t) = h.join().unwrap_or_else(|_| (Err(Error("a pass panicked".into())), 0.0));
+                        times.push(t);
+                        r
+                    }).collect::<Result<Vec<_>>>();
+                    if i < 2 {
+                        log(format!("cosmos3: step {i}: the passes {:.2} s (card 0) / {:.2} s (card 1), the step {:.2} s", times[0], times.get(1).unwrap_or(&0.0),
+                                    t_step.elapsed().as_secs_f64()));
+                    }
+                    r
                 })?
             } else {
                 let mut v = Vec::new();
@@ -311,6 +352,7 @@ impl Cosmos3 {
             let vvis: Vec<Vec<f32>> = outs.iter().map(|(v, _)| unpatchify(v, t, h, w)).collect();
             let vsnd: Vec<Vec<f32>> = outs.iter().map(|(_, s)| (0..SOUND_DIM).flat_map(|c| (0..ns).map(move |k| (k, c))).map(|(k, c)| s[k * SOUND_DIM + c]).collect()).collect();
             if i == 0 {
+                log(format!("cosmos3: after the first step {}", self.memory()));
                 dump("call0_v", &vvis[0]);
                 dump("call0_s", &vsnd[0]);
                 if guided {
@@ -362,7 +404,8 @@ impl Cosmos3 {
             Some((a, s)) => (Some(a), s),
             None => (None, 0.0),
         };
-        log(format!("cosmos3: decoded {} frames in {decode_s:.1} s (sound {sound_s:.1} s)", a.frames));
+        log(format!("cosmos3: decoded {} frames in {decode_s:.1} s (sound {sound_s:.1} s); the VAE's card at most {:.1} GiB in use", a.frames,
+                    self.vae.peak.load(std::sync::atomic::Ordering::Relaxed) as f64 / GIB));
         Ok(Made { px, frames: a.frames, width: a.width, height: a.height, audio, latents: lat, sound_latents: slat, tokens: nv + ns, prompt_s, denoise_s,
                   decode_s, sound_s })
     }
@@ -455,7 +498,15 @@ impl Cosmos3 {
                           if same("uncond", &ui) { "exact" } else { "DIFFER" }, ui.len()));
         table.insert("ids_exact".into(), json!(same("cond", &ci) && same("uncond", &ui)));
         let mut got: std::collections::BTreeMap<String, Vec<f32>> = std::collections::BTreeMap::new();
+        // `save`: a folder for this run's stages too (float32 .npy, flat)
+        let save = s("save").map(PathBuf::from);
+        if let Some(d) = &save {
+            std::fs::create_dir_all(d).map_err(|e| Error(format!("{}: {e}", d.display())))?;
+        }
         let m = self.make(&a, &mut |_, _, _| Ok(()), &mut |l| log(l), &mut |n, v| {
+            if let Some(d) = &save {
+                let _ = write_npy(&d.join(format!("{n}.npy")), v);
+            }
             got.insert(n.to_string(), v.to_vec());
         })?;
         let names = ["noise", "noise_sound", "pos_cond", "call0_v", "call0_s", "call1_v", "call1_s"];
@@ -550,6 +601,20 @@ pub fn psnr(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len()).max(1);
     let mse: f64 = a.iter().zip(b).map(|(x, y)| ((*x - *y) as f64).powi(2)).sum::<f64>() / n as f64;
     10.0 * (1.0 / mse.max(1e-12)).log10()
+}
+
+/// A flat float32 .npy
+pub fn write_npy(p: &Path, v: &[f32]) -> std::io::Result<()> {
+    let mut head = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}", v.len());
+    while (10 + head.len() + 1) % 64 != 0 {
+        head.push(' ');
+    }
+    head.push('\n');
+    let mut b = b"\x93NUMPY\x01\x00".to_vec();
+    b.extend_from_slice(&(head.len() as u16).to_le_bytes());
+    b.extend_from_slice(head.as_bytes());
+    b.extend_from_slice(f32_bytes(v));
+    std::fs::write(p, b)
 }
 
 /// A float32 .npy (little-endian, C order) as a flat vector

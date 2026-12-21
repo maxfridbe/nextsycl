@@ -9,10 +9,10 @@ license: openmdw-1.1
 commercial: true
 license_note: 'OpenMDW License Agreement 1.1 (nvidia/Cosmos3-Nano): free to use, modify and share, commercially too; a redistribution keeps the agreement and the notices of origin; rights end for whoever sues claiming the model infringes a patent or copyright; no restriction on the outputs. The weights are the official ones (rev 2cb71cf6): the transformer packed by `nextsycl video cosmos3-pack` (int8 rows, docs/ports/cosmos3-nano.md), the Wan2.2 VAE and the sound tokenizer as shipped.'
 title: 'Cosmos3-Nano (text to video with sound, int8 rows; OpenMDW 1.1)'
-summary: 'NVIDIA''s 16B omni world model: a 5 s 480p clip with its sound from a prompt. Two cards run the guidance''s two passes side by side; one card works, slower.'
-about: NVIDIA's Cosmos3-Nano - a mixture-of-transformers on Qwen3-VL-8B (36 layers, an understanding pathway for the prompt and a generation pathway for the video and sound tokens with joint attention), Wan2.2's video VAE and an Oobleck sound decoder (48 kHz stereo); the transformer's matrices as int8 rows dequantized to half on the card
-gpus: '0,1'
-vram_gib: 26.0                   # a card's peak (TODO: measured on the B70 at 832x480, 121 frames, with sound)
+summary: 'NVIDIA''s 16B omni world model makes a 5 s 480p clip with its sound from a prompt. About 3 minutes on the B70 and 5 on the B65; OpenMDW 1.1.'
+about: NVIDIA's Cosmos3-Nano - a mixture-of-transformers on Qwen3-VL-8B (36 layers, an understanding pathway for the prompt and a generation pathway for the video and sound tokens with joint attention), Wan2.2's video VAE and an Oobleck sound decoder (48 kHz stereo); the generation pathway exact (the bfloat16 shards as half), the prompt pathway as int8 rows (the packed file), run once a prompt
+gpus: '0'                        # one card (the B70): its two passes in turn; '0,1' runs them side by side (5.25 s a step against 4.67 on the B70 alone today: docs/ports/cosmos3-nano.md)
+vram_gib: 26.0                   # the card's peak: 19.4 GiB of weights + both prompts' keys + a pass's activations (22-23 GiB in use measured after the first step at 832x480x121) + the decoders (1.0 + 1.8 GiB; the VAE's decode peaks at 23.7 GiB in use)
 defaults:
   steps: 35
   seconds: 5.0

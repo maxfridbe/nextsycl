@@ -54,6 +54,9 @@ pub struct Mat {
     pub n: usize,
     pub k: usize,
     pub bias: Option<DevBuf>,
+    /// int8 rows and their scales instead of `w`: products on the int8 matrix engine, the activations quantized a row
+    /// at a time (nsd_int8_linear; NS_C3_MM=int8)
+    pub q8: Option<(DevBuf, DevBuf)>,
 }
 
 /// int8 rows on the card and their scales
@@ -108,6 +111,45 @@ impl Packed {
             s.extend(self.f32(&format!("{name}_scale"))?);
         }
         Ok((q, s, n, k))
+    }
+}
+
+/// The official bfloat16 shards (beside their index): the generation pathway's matrices read exactly, as half
+pub struct Shards {
+    map: std::collections::BTreeMap<String, String>,
+    files: std::collections::BTreeMap<String, SafeTensors>,
+}
+
+impl Shards {
+    pub fn open(index: &std::path::Path) -> Result<Shards> {
+        let dir = index.parent().ok_or_else(|| Error("the index's folder".into()))?;
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(index).map_err(|e| Error(format!("{}: {e}", index.display())))?)
+            .map_err(|e| Error(format!("{}: {e}", index.display())))?;
+        let mut map = std::collections::BTreeMap::new();
+        let mut files = std::collections::BTreeMap::new();
+        for (k, f) in v["weight_map"].as_object().ok_or_else(|| Error("the index has no weight_map".into()))? {
+            let f = f.as_str().unwrap_or_default().to_string();
+            if !files.contains_key(&f) {
+                files.insert(f.clone(), SafeTensors::open(&dir.join(&f)).map_err(se)?);
+            }
+            map.insert(k.clone(), f);
+        }
+        Ok(Shards { map, files })
+    }
+
+    /// Several matrices stacked by rows, as half (bfloat16 values: exact in half within its range)
+    pub fn half_rows(&self, names: &[String]) -> Result<(Vec<u16>, usize, usize)> {
+        let mut out = Vec::new();
+        let (mut n, mut k) = (0, 0);
+        for name in names {
+            let f = self.map.get(name).ok_or_else(|| Error(format!("the shards have no {name}")))?;
+            let st = &self.files[f];
+            let t = st.need(name).map_err(se)?;
+            k = t.shape[1] as usize;
+            n += t.shape[0] as usize;
+            out.extend(st.f32(name).map_err(se)?.iter().map(|v| f32_to_f16(*v)));
+        }
+        Ok((out, n, k))
     }
 }
 
@@ -240,7 +282,9 @@ pub fn f32_to_f16(v: f32) -> u16 {
 
 impl Dit {
     /// The transformer from the packed file onto `gpu`: the generation pathway dequantized, the understanding int8
-    pub fn load(file: &Arc<Packed>, gpu: &Arc<Gpu>, log: &mut dyn FnMut(String)) -> Result<(Dit, Host)> {
+    /// `shards`: the generation pathway from the official bfloat16 shards (exact) instead of the packed int8 rows
+    /// `int8_mm`: the generation pathway's products in int8 (its packed rows kept, no half copy)
+    pub fn load(file: &Arc<Packed>, shards: Option<&Shards>, int8_mm: bool, gpu: &Arc<Gpu>, log: &mut dyn FnMut(String)) -> Result<(Dit, Host)> {
         let t0 = std::time::Instant::now();
         let nsd = Nsd::new(gpu)?;
         let k = K::new(gpu)?;
@@ -262,17 +306,32 @@ impl Dit {
                 let w = DevBuf::new(gpu, m.n * m.k * 2)?;
                 k.i8_rows_half(m.q.ptr(), m.s.ptr(), m.n, m.k, w.ptr())?;
                 gpu.sync()?;
-                Ok(Mat { w, n: m.n, k: m.k, bias: None })
+                Ok(Mat { w, n: m.n, k: m.k, bias: None, q8: None })
+            };
+            let gm = |names: &[String]| -> Result<Mat> {
+                if int8_mm {
+                    let m = mat8(names)?;
+                    return Ok(Mat { w: DevBuf::new(gpu, 2)?, n: m.n, k: m.k, bias: None, q8: Some((m.q, m.s)) });
+                }
+                match shards {
+                    Some(sh) => {
+                        let (h, n, kk) = sh.half_rows(names)?;
+                        let w = DevBuf::new(gpu, h.len() * 2)?;
+                        w.write(0, bytes_of(&h))?;
+                        Ok(Mat { w, n, k: kk, bias: None, q8: None })
+                    }
+                    None => deq(mat8(names)?),
+                }
             };
             let g = Pw {
                 ln_in: f32buf(&p("input_layernorm_moe_gen.weight"))?,
                 ln_post: f32buf(&p("post_attention_layernorm_moe_gen.weight"))?,
                 q_norm: f32buf(&p("self_attn.norm_added_q.weight"))?,
                 k_norm: f32buf(&p("self_attn.norm_added_k.weight"))?,
-                qkv: deq(mat8(&[p("self_attn.add_q_proj.weight"), p("self_attn.add_k_proj.weight"), p("self_attn.add_v_proj.weight")])?)?,
-                o: deq(mat8(&[p("self_attn.to_add_out.weight")])?)?,
-                gu: deq(mat8(&[p("mlp_moe_gen.gate_proj.weight"), p("mlp_moe_gen.up_proj.weight")])?)?,
-                down: deq(mat8(&[p("mlp_moe_gen.down_proj.weight")])?)?,
+                qkv: gm(&[p("self_attn.add_q_proj.weight"), p("self_attn.add_k_proj.weight"), p("self_attn.add_v_proj.weight")])?,
+                o: gm(&[p("self_attn.to_add_out.weight")])?,
+                gu: gm(&[p("mlp_moe_gen.gate_proj.weight"), p("mlp_moe_gen.up_proj.weight")])?,
+                down: gm(&[p("mlp_moe_gen.down_proj.weight")])?,
             };
             bytes += ((g.qkv.n * g.qkv.k + g.o.n * g.o.k + g.gu.n * g.gu.k + g.down.n * g.down.k) * 2) as u64;
             let u = Pw {
@@ -294,7 +353,7 @@ impl Dit {
             let (n, kk) = (t.shape[0] as usize, t.shape[1] as usize);
             let wb = DevBuf::new(gpu, n * kk * 2)?;
             wb.write(0, bytes_of(&half_of(&f.f32(w)?)))?;
-            Ok(Mat { w: wb, n, k: kk, bias: Some(f32buf(b)?) })
+            Ok(Mat { w: wb, n, k: kk, bias: Some(f32buf(b)?), q8: None })
         };
         let heads = Heads {
             proj_in: mat16("proj_in.weight", "proj_in.bias")?,
@@ -322,6 +381,9 @@ impl Dit {
 
     fn lin(&self, x: P, m: usize, w: &Mat, out: M, out_dt: Dt) -> Result<()> {
         let bias = w.bias.as_ref().map_or(none(), |b| b.ptr() as P);
+        if let Some((q, sc)) = &w.q8 {
+            return self.nsd.int8_linear(x, Dt::F16, m, w.k, q.ptr(), w.n, sc.ptr(), w.n, bias, out, out_dt, 0);
+        }
         self.nsd.linear(x, Dt::F16, m, w.k, w.w.ptr(), w.n, bias, out, out_dt)
     }
 
@@ -387,10 +449,10 @@ impl Dit {
             ln_post: DevBuf::new(gpu, 4)?,
             q_norm: DevBuf::new(gpu, 4)?,
             k_norm: DevBuf::new(gpu, 4)?,
-            qkv: Mat { w: DevBuf::new(gpu, QKV * HID * 2)?, n: QKV, k: HID, bias: None },
-            o: Mat { w: DevBuf::new(gpu, HID * HID * 2)?, n: HID, k: HID, bias: None },
-            gu: Mat { w: DevBuf::new(gpu, 2 * FF * HID * 2)?, n: 2 * FF, k: HID, bias: None },
-            down: Mat { w: DevBuf::new(gpu, HID * FF * 2)?, n: HID, k: FF, bias: None },
+            qkv: Mat { w: DevBuf::new(gpu, QKV * HID * 2)?, n: QKV, k: HID, bias: None, q8: None },
+            o: Mat { w: DevBuf::new(gpu, HID * HID * 2)?, n: HID, k: HID, bias: None, q8: None },
+            gu: Mat { w: DevBuf::new(gpu, 2 * FF * HID * 2)?, n: 2 * FF, k: HID, bias: None, q8: None },
+            down: Mat { w: DevBuf::new(gpu, HID * FF * 2)?, n: HID, k: FF, bias: None, q8: None },
         };
         for (l, u) in self.und.iter().enumerate() {
             let last = l + 1 == LAYERS;
@@ -458,7 +520,7 @@ impl Dit {
 impl Mat {
     /// The same matrix through a second handle (the buffer is not owned twice: a view)
     fn alias(&self) -> Result<Mat> {
-        Ok(Mat { w: self.w.view(0, self.w.len)?, n: self.n, k: self.k, bias: None })
+        Ok(Mat { w: self.w.view(0, self.w.len)?, n: self.n, k: self.k, bias: None, q8: None })
     }
 }
 

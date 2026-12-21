@@ -15,7 +15,9 @@ UniPC scheduler (karras sigmas between 200 and 0.147, flow sigmas), the VAE and 
 box has no room to hold them), in bfloat16 as the pipeline loads it (torch_dtype=torch.bfloat16).
 --weights int8 rounds every matrix of the decoder layers and the token embedding the way the engine stores them
 (int8 per output row over a float32 scale max|w| / 127, rounded half to even, dequantized to bfloat16), so a
-difference from the engine is the engine's arithmetic; bf16 runs the checkpoint as it is (the rounding's own effect).
+difference from the engine is the engine's arithmetic; und8 rounds only the understanding pathway's (and the
+embedding: the engine's default, its generation pathway exact from the shards); bf16 runs the checkpoint as it is.
+--compute f32 runs the transformer in float32 (the weights' values unchanged: a yardstick for both bfloat16 runs).
 --layers N stops the stack after N layers (a quick check of the first layers; the outputs are then meaningless).
 
 Dumps (npy, float32 unless named):
@@ -64,7 +66,7 @@ def int8_round(w):
     return (q * s).to(torch.bfloat16)
 
 
-def build_transformer(repo, weights, max_layers, dumps):
+def build_transformer(repo, weights, max_layers, dumps, compute="bf16"):
     from diffusers import Cosmos3OmniTransformer
     from diffusers.models.transformers.transformer_cosmos3 import Cosmos3VLTextMoTDecoderLayer
     tdir = os.path.join(repo, "transformer")
@@ -73,18 +75,19 @@ def build_transformer(repo, weights, max_layers, dumps):
     tf = Cosmos3OmniTransformer.from_config({**cfg, "num_hidden_layers": 0})
     idx, get = lazy_shards(tdir)
     top = {k: get(k) for k in idx if not k.startswith("layers.")}
-    if weights == "int8":
+    if weights in ("int8", "und8"):
         top["embed_tokens.weight"] = int8_round(top["embed_tokens.weight"])
     missing, unexpected = tf.load_state_dict(top, strict=False)
     if missing:
         sys.exit(f"top-level weights missing: {missing}")
-    tf.to(torch.bfloat16)
+    dt = torch.float32 if compute == "f32" else torch.bfloat16
+    tf.to(dt)
     tf.time_embedder.to(torch.float32)  # _keep_in_fp32_modules
     tf.eval()
     layer = Cosmos3VLTextMoTDecoderLayer(hidden_size=cfg["hidden_size"], head_dim=cfg["head_dim"], num_attention_heads=cfg["num_attention_heads"],
                                          num_key_value_heads=cfg["num_key_value_heads"], intermediate_size=cfg["intermediate_size"],
                                          attention_bias=cfg["attention_bias"], rms_norm_eps=cfg["rms_norm_eps"], hidden_act=cfg["hidden_act"],
-                                         qk_norm_for_text=cfg.get("qk_norm_for_text", True)).to(torch.bfloat16).eval()
+                                         qk_norm_for_text=cfg.get("qk_norm_for_text", True)).to(dt).eval()
     names = {i: [k for k in idx if k.startswith(f"layers.{i}.")] for i in range(n_layers)}
     state = {"call": 0}
 
@@ -96,9 +99,10 @@ def build_transformer(repo, weights, max_layers, dumps):
             sd = {}
             for k in names[i]:
                 t = get(k)
-                if weights == "int8" and t.ndim == 2:
+                is_gen = any(g in k for g in ("add_q_proj", "add_k_proj", "add_v_proj", "to_add_out", "mlp_moe_gen"))
+                if t.ndim == 2 and (weights == "int8" or (weights == "und8" and not is_gen)):
                     t = int8_round(t)
-                sd[k[len(f"layers.{i}."):]] = t
+                sd[k[len(f"layers.{i}."):]] = t.to(dt)
             layer.load_state_dict(sd, strict=True)
             und, gen = layer(und, gen, rot)
             if call == 0 and i == 0:
@@ -142,7 +146,7 @@ def cmd_run(a):
     from diffusers import Cosmos3OmniPipeline, UniPCMultistepScheduler
     from transformers import AutoTokenizer
     os.makedirs(a.out, exist_ok=True)
-    tf = build_transformer(a.repo, a.weights, a.layers, a.out)
+    tf = build_transformer(a.repo, a.weights, a.layers, a.out, a.compute)
     tok = AutoTokenizer.from_pretrained(os.path.join(a.repo, "text_tokenizer"))
     sched = UniPCMultistepScheduler.from_pretrained(os.path.join(a.repo, "scheduler"))
     pipe = Cosmos3OmniPipeline(transformer=tf, text_tokenizer=tok, vae=load_vae(a.repo), scheduler=sched,
@@ -239,8 +243,9 @@ def main():
     r.add_argument("--cfg", type=float, default=6.0)
     r.add_argument("--seed", type=int, default=7)
     r.add_argument("--sound", action="store_true")
-    r.add_argument("--weights", choices=["bf16", "int8"], default="bf16")
+    r.add_argument("--weights", choices=["bf16", "int8", "und8"], default="bf16")
     r.add_argument("--layers", type=int, default=None)
+    r.add_argument("--compute", choices=["bf16", "f32"], default="bf16")
     for name in ("vae", "snd"):
         s = sub.add_parser(name)
         s.add_argument("--repo", required=True)
