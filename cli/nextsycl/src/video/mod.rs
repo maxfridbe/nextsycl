@@ -186,12 +186,21 @@ fn repeated(args: &[String], name: &str) -> Result<Vec<String>, String> {
 fn daemon(cfg: &Config, args: &[String]) -> Result<(), String> {
     use nextsycl_serve::video::daemon::{serve, Options};
     let num = |v: &str, what: &str| v.parse::<usize>().map_err(|_| format!("{what} {v}: a number"));
+    // an engine's key file: its denoiser, else (an engine without one: Cosmos3's transformer) its transformer's index,
+    // else its first file by role. The daemon names engines by it; the worker finds its files by the id
     let file_of = |id: &str| -> Result<(String, PathBuf), String> {
         let (_, files) = model(cfg, Some(id))?;
-        Ok((id.to_string(), files.get("denoiser").cloned().ok_or_else(|| format!("{id}: no denoiser file"))?))
+        let key = files.get("denoiser").or_else(|| files.get("transformer-index")).cloned()
+            .or_else(|| files.iter().min_by(|a, b| a.0.cmp(b.0)).map(|(_, p)| p.clone()));
+        Ok((id.to_string(), key.ok_or_else(|| format!("{id}: no files"))?))
     };
     let (name, path) = file_of(opt(args, "--model").ok_or("daemon needs --model ID")?)?;
-    let engines = repeated(args, "--engine")?.iter().map(|e| file_of(e)).collect::<Result<Vec<_>, _>>()?;
+    // an engine that cannot be resolved is left out with a warning: one bad entry must not take every video model down
+    let engines = repeated(args, "--engine")?.iter().filter_map(|e| match file_of(e) {
+        Ok(x) if x.1.exists() => Some(x),
+        Ok(x) => { eprintln!("[daemon] {e}: {}: no such file - left out", x.1.display()); None }
+        Err(err) => { eprintln!("[daemon] {err} - left out"); None }
+    }).collect::<Vec<_>>();
     let gpus = repeated(args, "--gpu")?.iter().map(|g| num(g, "--gpu")).collect::<Result<Vec<_>, _>>()?;
     let shared = repeated(args, "--shared-gpu")?.iter().map(|g| num(g, "--shared-gpu")).collect::<Result<Vec<_>, _>>()?;
     let idle = opt(args, "--idle").map_or(Ok(600), |v| num(v, "--idle"))?;
