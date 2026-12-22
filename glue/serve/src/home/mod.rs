@@ -791,7 +791,16 @@ impl Home {
                 }
                 let studio = http::Target::Tcp(format!("127.0.0.1:{}", self.o.ports.video));
                 // a model with a page of its own in the studio (one page a model): Cosmos3's /cosmos3
-                let sub = if (sub.is_empty() || sub == "index.html") && crate::video::studio::queue::quant_of(id) == "C3" { "cosmos3" } else { sub };
+                let sub = if sub.is_empty() || sub == "index.html" {
+                    match crate::video::studio::queue::quant_of(id) {
+                        "C3" => "cosmos3",
+                        // MovieRoll's films: their own page (wfe/roll), opened for this model
+                        "MR" | "MR-I2V" | "MR-BASE" => return http::respond_bytes(s, 302, "text/plain; charset=utf-8", b"", &format!("Location: /open/{id}/roll{query}\r\nCache-Control: no-cache\r\n")),
+                        _ => sub,
+                    }
+                } else {
+                    sub
+                };
                 if let Err(e) = http::forward_to(&mut *s, &studio, req, &format!("/{sub}{query}")) {
                     http::respond(s, 502, &err(format!("the video studio does not answer: {e}")));
                 }
