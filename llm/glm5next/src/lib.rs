@@ -48,7 +48,7 @@ pub type ModelResult<T> = std::result::Result<T, Error>;
 /// The options it takes (`--opt-NAME`; each sets the variable named, which the engine reads at load)
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "kv", env: "NS_KV", value: "q8|f16", help: "the latent cache's exact type with kv-quant off (default q8)", at: At::Load },
-    EngineOption { name: "kv-quant", env: "NS_KV_QUANT", value: "off|tq8|tq6|tq4|tqNiL", help: "the MLA latent caches as TurboQuant rows of N bits (default tq8) (the silo's kernels; crates/kvquant, docs/kv-quant.md) or NS_KV's exact rows (off); iL: the indexer's pooled keys through an L-bit row's round trip", at: At::Load },
+    EngineOption { name: "kv-quant", env: "NS_KV_QUANT", value: "off|tq8|tq6|tq4|tqNiL", help: "the MLA latent caches as TurboQuant rows of N bits (default off: production's q8 latents) (the silo's kernels; crates/kvquant, docs/kv-quant.md) or NS_KV's exact rows (off); iL: the indexer's pooled keys through an L-bit row's round trip", at: At::Load },
     EngineOption { name: "kv-layers", env: "NS_GLM_KV_LAYERS", value: "L=off|tqN,..", help: "per-layer latent widths over kv-quant (MLA layer numbers, 45 the MTP block's; off: that layer's exact rows)", at: At::Load },
     EngineOption { name: "prefill-chunk", env: "NS_PREFILL_CHUNK", value: "TOKENS", help: "a prompt chunk's tokens", at: At::Load },
     EngineOption { name: "pipeline", env: "NS_PIPELINE", value: "0|1", help: "a long prompt's chunks pipelined over two GPUs (default 1)", at: At::Load },

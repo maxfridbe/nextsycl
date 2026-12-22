@@ -17,7 +17,7 @@ ctx: 131072,32768
 tools: true                     # GLM's <tool_call> form: nextsycl_tok::glm_chat / glm_tool_calls
 tasks: false
 env: {}
-silo:                           # kernels/llm/glm5next/silo: the TurboQuant latent caches (the engine's default tq8)
+silo:                           # kernels/llm/glm5next/silo: the TurboQuant latent caches (NS_KV_QUANT=tq8; default off)
   name: glm5next
   required: true
 files:

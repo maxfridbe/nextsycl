@@ -341,8 +341,9 @@ reference was sure.)
 **Verdict.** Against production's q8 latents nothing passes - not even fp16 latents: q8 itself is KL 0.012-0.12 from
 fp16, 10-100x the rounding noise. Read relative to production instead (against fp16, a width no further than 1.25x q8's
 own KL and 2 points of its top-1 - a reading proposed here, not the accepted gate): **tq8 passes every cell**, tq6 fails
-one (code 32K: 0.0175 against 0.0152), tq5 and tq4 most. **The user's decision (2026-12-21): "8 bit is fine" - tq8 is
-the default** (`DEFAULT_KV_QUANT = Some("tq8")`; `NS_KV_QUANT=off` = production's q8 latents exactly).
+one (code 32K: 0.0175 against 0.0152), tq5 and tq4 most. **The user's decision (2026-12-21, after the speed and memory
+numbers): production's q8 latents stay the default** (`DEFAULT_KV_QUANT = None`); tq8 is an option (`NS_KV_QUANT=tq8`):
+4% less memory, pp 1-2% slower.
 
 **Each layer alone** (`sens.sh`: one MLA layer quantized, the other ten q8; 4K, KL / top-1 against q8): the sensitivity
 sits in the first MLA layers - layer 3 alone at tq8 moves the distributions as much as all eleven - and falls off along

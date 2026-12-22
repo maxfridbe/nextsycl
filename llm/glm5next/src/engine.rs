@@ -77,11 +77,11 @@ pub fn kv_q8() -> bool {
 }
 
 /// The latent caches as TurboQuant rows when NS_KV_QUANT is unset or `default` (a value nextsycl_kvquant::parse takes;
-/// None: the exact caches, NS_KV's q8 or f16). A card may set its own (`env: NS_KV_QUANT`). tq8 by the user's decision
-/// (2026-12-21, "8 bit is fine"): no width passes the noise-relative gate against production's q8 latents - those are
-/// themselves 10-100x the rounding noise away from fp16 latents - and tq8 is as close to fp16 as q8 is (docs/kv-quant.md
+/// None: the exact caches, NS_KV's q8 or f16). A card may set its own (`env: NS_KV_QUANT`). None (production's q8 latents) by
+/// the user's decision (2026-12-21, after phase 2b): tq8 is as close to fp16 as q8 is but saves only 4% (7,728 against
+/// 8,064 bytes a token, no new context) and costs pp 1-2%, so it stays an option (NS_KV_QUANT=tq8) (docs/kv-quant.md
 /// "Phase 2b: GLM", docs/ports/glm53-reap50.md "KV quantization"). The indexer's pooled keys stay exact float32.
-const DEFAULT_KV_QUANT: Option<&str> = Some("tq8");
+const DEFAULT_KV_QUANT: Option<&str> = None;
 
 /// A layer's latent cache form: fp16, q8 (NS_KV; the exact caches) or TurboQuant rows of `bits` (NS_KV_QUANT)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
