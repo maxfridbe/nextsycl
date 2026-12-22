@@ -1,7 +1,7 @@
 ## Cosmos3-Nano (NVIDIA): the port
 
 NVIDIA's 16B omni world model - text, pictures and video in; video with its sound, pictures, actions and text out -
-ported for **text to video with sound** on the B70 / B65. `nvidia/Cosmos3-Nano` @ 2cb71cf6 (rev of 2026-12-15),
+ported for **text, image or video to video with sound** on the B70 / B65. `nvidia/Cosmos3-Nano` @ 2cb71cf6 (rev of 2026-12-15),
 reference: its own Diffusers pipeline (`Cosmos3OmniPipeline`, diffusers 0a0bdb3, transformers 5.27.1). Engine
 `video/cosmos3` (arch `cosmos3`), kernels `kernels/video/cosmos3`, card `model-cards/video/cosmos3-nano-int8.yml` (not
 registered), page `wfe/cosmos3` (the studio's `/cosmos3`; `/open/<cosmos3 model>/` through the front door), reference
@@ -66,6 +66,44 @@ k_norm_und_for_gen, theta 5e6, and **the sound head and the sound decoder** (Edg
   stride-5 block is the extra output length), the engine's SnakeBeta. It runs on the last card while card 0 decodes
   the video.
 
+### Image to video, video to video (the VAE's encoder)
+
+- **The encoder** (`vae.rs` `encode`): Wan2.2's WanEncoder3d with residual down blocks - patchify (2 x 2: 12
+  channels), conv_in, four down blocks of two residual blocks (160 -> 160 -> 320 -> 640 -> 640), a stride-2 3 x 3
+  downsample after zero padding right / below (blocks 0-2) and, in blocks 1 and 2, a time downsample (kernel 3, stride
+  2, over the stream's last frame and the chunk; the first chunk passes as it is), each block plus AvgDown3D's
+  shortcut (channel-grouped means, zero frames in front to a whole factor; block 3's an identity); the mid block (res,
+  one-head attention, res), RMS norm + SiLU, conv_out to 96 channels, quant_conv; the posterior's mean (the first 48),
+  normalized. A chunk at a time as `_encode`: the first frame alone, then 4 at a time - every causal convolution over
+  its stream as the decoder's. New kernels: `patch_in`, `pad_rb`, `avgdown_add` (c3.cpp).
+- **Image to video** (`image` / `first_frame`): the picture as `_preprocess_conditioning_image` makes it - scaled to
+  cover the canvas (antialiased bilinear in float, PyTorch's / PIL's triangle filter), cropped in the middle, rounded
+  to whole levels -, repeated over every frame, encoded; latent frame 0 held clean.
+- **Video to video** (`video`, `cond_frames` default `0,1`, `keep first|last`): the clip's frames resized to the
+  canvas as the pipeline's VideoProcessor does (PIL's bilinear, `Picture::resize_bilinear`), the first (or last)
+  `4 max(cond) + 1` placed at the start and the last repeated after them, encoded; the latent frames in `cond_frames`
+  held clean.
+- **Held frames** as the pipeline: their latents stay the encoder's (UniPC leaves a frame with zero velocity where it
+  is), their tokens take no timestep embedding, their velocity is zeroed.
+
+| check (448x256, 17 frames, 2 steps, B65) | image to video | video to video |
+|---|---|---|
+| the encoder's input (our preprocessing vs the pipeline's) | cos 0.999994, rel 3.4e-3 | equal (rel 0) |
+| the encoder alone on the pipeline's own input | cos 0.999983, rel 5.9e-3 | cos 0.999959, rel 9.1e-3 |
+| step 0 velocity, cond / uncond (vision) | cos 0.99982 / 0.99976 | cos 0.99948 / 0.99962 |
+| the VAE decoder alone | 55.6 dB | 59.3 dB |
+| the clip end to end (2 guided steps) | 28.7 dB | 26.5 dB |
+
+### The negative prompt
+
+NVIDIA's examples pass their recommended negative prompt, `assets/negative_prompt.json` (a JSON description of what
+to avoid, ~3,500 tokens) as `json.dumps` writes it; the pipeline's own default is empty. The file is part of the
+model repository - OpenMDW 1.1's "Model Materials" (the agreement covers the related artifacts, with no restriction on
+use) - so the card ships it (`negative-prompt`) and the engine takes it when a request gives no negative
+(`NS_C3_NEGATIVE=nvidia`, the default; `empty` for the pipeline's own). `prompt::py_compact` writes it as Python's
+`json.dumps` does, checked against Python's own output (`C3_NEG`). Its cost in clip time (a longer prompt pass and
+~3,500 more keys in the uncond pass's attention) is queued to be measured (`out/q-nvneg` against `out/q-base` on hardac1).
+
 ### Checked against the reference
 
 `reference/cosmos3/ref.py run` drives `Cosmos3OmniPipeline.__call__` itself on brainiac's CPU (the transformer's 36
@@ -116,7 +154,8 @@ hardac1, 2026-12-21, 832 x 480, 121 frames (5 s at 24 fps) with sound, 35 steps,
 |---|---|---|---|---|---|---|
 | B65 alone | 26 s | 0.3 s | 259.6 s (7.42 s a step) | 34.3 s | 15.7 s (after the VAE) | **294.7 s** |
 | B70 + B65 (cond on the B70, uncond on the B65; the VAE on the B70, the sound on the B65 side by side) | 94 s (two cards) | 0.2 s | 183.7 s (5.25 s a step) | 15.6 s | 15.6 s (beside it) | **~200 s** |
-| B70 alone (3 steps measured: 4.67 s a step) | 45 s | - | 163 s calculated (35 x 4.67) | 15.6 s (measured on the B70 above) | ~16 s more on the same card | **~195 s** calculated |
+| B70 alone | 53 s | 0.3 s | 166.5 s (4.76 s a step) | 20.6 s with the sound | 8.5 s (beside it, the same card) | **187.7 s** |
+| B65 alone with the silo (sound 15.7 -> 1.5 s) | 50 s | 0.3 s | 260.7 s (7.45 s a step) | 18.5 s with the sound | 1.5 s | **280.1 s** |
 | B65 alone, `NS_C3_MM=int8` (int8 products) | | | 211.5 s (6.04 s a step: 1.23x) | 34.3 s | 15.7 s | 246 s |
 
 - **A pass**: B70 2.33 s, B65 3.7 s for 12,217 tokens: the products are 2 x 6.95B x 12,217 = 170 TFLOP and the
@@ -137,28 +176,71 @@ hardac1, 2026-12-21, 832 x 480, 121 frames (5 s at 24 fps) with sound, 35 steps,
 Prompt: "A red fox trots across a snowy meadow at sunrise, its breath steaming in the cold air. Snow crunches under
 its paws and a crow calls from the pines. The camera tracks it from the side." Seed 7.
 
-#### Faster: ideas, not done
+#### Two cards
 
-1. **Two cards in two processes** (or find the in-process contention): the B70 + B65 step would be max(2.33, 3.7) =
-   3.7 s, 1.26x the B70 alone; or split the generation tokens (not the passes) across the cards.
-2. **int8 products** (`NS_C3_MM=int8`, built and measured above: 1.23x on the B65 - its quality is a take of the same
-   scene, not the reference's numbers); a silo GEMM with int8 weights and half activations (weight-only) would keep
-   the exactness and halve the weights' bandwidth.
-3. **Fewer steps**: the served defaults' flow schedule (`NS_C3_SCHEDULE=flow`, shift 10-12) at 20 steps (NVIDIA's
-   served default for Edge) is 1.75x; not judged by eye yet.
-4. **Step caching** (DeepCache / TeaCache over the 36 layers) and **SageAttention** (int8 q / k: the attention is a
-   third of a pass): as HunyuanVideo-1.5's (1.9x and 1.3x there).
-5. **The VAE's convolutions in the silo** (nextcuda's implicit GEMM made its decode 2.4x): 15.6 s on the B70 now.
-6. **The sound decoder's convolutions** as GEMMs (the shared `nsd_conv1d` is a direct loop: 15.6 s of float32).
+In one process the two cards' passes slow each other down: run side by side from two threads, the B70's pass took
+4.2 s and the B65's 4.7-5.9 s (alone 2.33 / 3.7). Two processes, one a card, the same 4-step run side by side: the
+B70 3.78 s a step, the B65 7.35 s - each as fast as alone. So the slowdown is inside the process (the two devices'
+submissions through one SYCL / Level Zero runtime: not the cards, the bus or the host), and the engine can put the
+second card in **a process of its own** (`NS_C3_SPLIT=process`, `worker.rs`: the engine starts its own program again
+with NS_C3_WORKER=1 and sends it the prompt, the rotary table and each step's tokens over pipes - 9 MB each way a
+step at 480p, the velocity back). The pass with the longer prompt (NVIDIA's negative prompt: ~3,500 tokens of keys
+more) stays on card 0 (the B70), the other goes to the worker. Its end-to-end run on both cards is queued (`chainE`: `diag1proc` against `diag1t`,
+threads); until it is measured the split stays opt-in and the card runs on one card.
+
+#### The silo
+
+`kernels/video/cosmos3/silo` (oneDNN on the GPU's queue; `NS_SILO=0` turns it off):
+
+- **The sound decoder's convolutions** on oneDNN's direct convolution (1-D conv with dilation, the transposed conv
+  with its output padding) in place of the shared kernels' loops: the same result against the reference (cos 0.999493
+  with and without the silo), the 5 s clip's sound **15.7 s -> 1.5 s** on the B65; the whole clip (832x480x121, 35
+  steps, B65 alone) **294.7 s -> 280.1 s**.
+- **Weight-only int8** (`NS_C3_MM=w8`): the packed int8 rows widened to half inside oneDNN's product (weight
+  decompression, one float32 scale a row) - no half copy of the generation pathway (6.5 GB less on the card). At
+  12,217 tokens a pass the products are compute-bound, so this saves memory, not time; its clip time and picture
+  against the exact run are queued (`q-w8`). `NS_C3_MM=int8` (int8 x int8, nsd_int8_linear) is the one that is faster
+  (1.23x, B65), a take of the same scene at 19.6 dB against the exact clip (two runs of the exact engine on the two
+  cards differ by 25.0 dB: the trajectory carries rounding).
+- **The VAE's convolutions**: already oneDNN's convolution primitive (`nsd_conv3d_ex`: a JIT implicit GEMM on Xe2,
+  the weights reordered once) - unlike nextcuda's Edge port, whose shared path unfolded the windows (im2col) first,
+  which is what its silo removed. Profiled on the B65 (121 frames): 4,365 allocations (3.05 s) and 712 waits (13.7 s,
+  the GPU's work included) of an 18.5 s decode; the engine now frees a residual block's buffers at its one wait
+  rather than waiting a convolution (2 of every 3 waits gone).
+- **Step caching** (`NS_C3_CACHE=deepcache`, off by default): DeepCache over the layer stack - from 30% to 90% of the
+  steps every 3rd step runs every layer and keeps layers 1-34's change of the residual stream, the others add it back
+  and run only the first and the last layer. Approximate by construction; its clip time and picture against the exact
+  run are queued (`q-dc`); it stays off unless that holds.
+- **The 20-step flow schedule** (`schedule: flow`, shift 10, steps 20: the served defaults') is an option; its
+  comparison with the card's 35 karras steps is queued (`q-flow20`).
+
+### Left out, and why
+
+- **The guardrail** (`cosmos_guardrail`: a separate package of its own models - a text classifier and a video
+  content filter on top of other checkpoints): not a part of Cosmos3-Nano's weights, a port of its own; the pipeline
+  runs with it off when asked (`enable_safety_checker=False`). Not cheap.
+- **The action modes** (forward / inverse dynamics, policy): their DomainAware heads are in the shards (left out of
+  the packed file), but each mode needs the action JSON caption the action model was trained on, the resolution tiers
+  with padded canvases and the latents cropped back, action tokens with their own positions (start offset 1) and
+  schedulers, and the actions written out - a robotics interface of its own beside the clip API. Not cheap; the
+  encoder they need (the first frame, the clip) is now here.
+- **The reasoner** (text out): the understanding pathway with lm_head and a KV-cached decode, plus the Qwen3-VL vision
+  tower for pictures - an llm engine (the llm kind's contract: sessions, prompt caching) rather than a video one. Not
+  cheap; the understanding pathway's code is here to start from.
+- **SageAttention**: int8 queries and keys - approximate by construction, so it cannot keep the parity the user asked
+  for; not tried (the joint attention is a third of a pass: ~1.1x at best from HunyuanVideo-1.5's 1.3x on its
+  attention).
 
 ### Open
 
-- **Not ported**: image to video and video to video (the VAE's encoder: Wan2.2's, 1.4 GB file holds it), the action
-  modes, the reasoner (text out: lm_head is left out of the packed file), the cosmos guardrail, NVIDIA's prompt
-  upsampler and recommended negative prompt (the card leaves the negative empty, as the pipeline's default).
-- **Not registered, not deployed**; no gate baseline yet (`tooling/gate-baselines.json` has the run, no cards: record
-  one once it is registered: `NS_GATE_RECORD=1`).
-- The two-card contention above; the B70-alone full clip measured end to end (only its 3-step run and its decode).
-- The page (`wfe/cosmos3`, the studio's `/cosmos3`) and engine C3 on video.generate are built and type-checked, not
-  yet exercised through the front door (the model is not registered).
+- **Queued on hardac1** (the GPUs were held by the GLM / Muse context runs for most of the day; each waits for its
+  cards' lock, then writes `/var/mnt/4TBSSD/cosmos3-work/out/<name>.{run,log,json,mp4}`): `q-w8`, `q-dc`, `q-flow20`,
+  `q-nvneg` (chainA, card 1: clip time and `compare.sh q-base ...` PSNR / contact sheet against `q-base`), `diag1t` /
+  `diag1proc` (chainB2 / chainE: the two cards in one process against the worker), and the test front door
+  (`testdoor.sh`: not started yet).
+- **The test front door** (`testdoor.sh`, the build copy's nextsycl.conf: its own registry with cosmos3-nano-int8
+  pulled `--from` the 4TB, ports 8300-8309, sockets and studio folders under cosmos3-work, containers `c3test-*`,
+  its own GPU lock file; card 1 held from production with gpu_lock while it runs): video.generate, video.status and
+  `/open/cosmos3-nano-int8/` through it. Not run yet.
+- Production runs 002b41d9 (cosmos3-nano-int8 registered by the coordinator); a gate baseline once the user says.
 - Run statistics: through the studio as every video model's (rule 9), nothing engine-specific.
