@@ -172,11 +172,11 @@ card with the vision tower (`NS_MG_VISION: '{vision}'`), the drafter by `NS_MG_D
 
 | quant | b70 (run) | b70-nodraft (run) | b65, b65-nodraft (not run) | both (not run) |
 |---|---|---|---|---|
-| int4q4k | 928K + 32K | 1M + 32K | as the B70's | - (one card holds the trained context) |
-| q6k | 448K + 32K | 608K + 32K | as the B70's | - |
-| q80 | 48K + 16K (chunks of 512) | 128K + 32K | as the B70's | 1M + 32K with the drafter (planned, not measured) |
+| int4q4k | 1M + 32K (was 928K) | 1M + 32K | as the B70's (run) | - (one card holds the trained context) |
+| q6k | 768K + 32K (was 448K) | 1M + 32K (was 608K) | as the B70's (run) | - |
+| q80 | 128K + 32K (was 48K + 16K; chunks of 512) | 160K + 32K (was 128K) | as the B70's (run) | 1M + 32K with the drafter (planned, not measured) |
 
-The B65 has the B70's 32 GB, so its plan is the same; it was not run. None is registered with the live server.
+The B65 has the B70's 32 GB, so its plan is the same; each B65 card was run at its length too (the table under "What fits with tq8"). None is registered with the live server.
 
 ## KV quantization (TurboQuant, 2026-12-20)
 
@@ -305,12 +305,35 @@ Paired runs (`spd.sh`, INT4-Q4_K on the B65, no drafter, as inkling2's: n = 4 ro
 **What fits with tq8** (a test server at each card's shape, a request served, the 1.5 GiB spare kept; the B65, which
 has the B70's 32 GB):
 
-| quant | exact (the cards today) | tq8 |
+| quant | exact (the cards until 2026-12-21) | tq8 (the cards now) |
 |---|---|---|
 | INT4-Q4_K + drafter, chunks of 2,048 | 928K + 32K | **1,048,576 + 32K** (the trained context; 15.6 GiB loaded) |
-| Q6_K + drafter, chunks of 2,048 | 448K + 32K | **768K + 32K** (22.0 GiB loaded); 1M + 32K drops the drafter |
-| Q6_K plain | 608K + 32K | 1M + 32K |
-| Q8_0 + drafter, chunks of 512 | 48K + 16K | **128K + 16K** (28.0 GiB loaded); 192K + 16K drops the drafter |
+| Q6_K + drafter, chunks of 2,048 | 448K + 32K | **768K (786,432) + 32K** (22.0 GiB loaded); 1M + 32K drops the drafter |
+| Q6_K plain | 608K + 32K | **1,048,576 + 32K** |
+| Q8_0 + drafter, chunks of 512 | 48K + 16K | **128K (131,072) + 32K** (28.0 GiB loaded) |
+| Q8_0 plain, chunks of 2,048 | 128K + 32K | **160K (163,840) + 32K**; 192K, 224K and 256K do not load |
+
+**Each card at its new length, 2026-12-21/22** (`nextsycl llm serve --ctx` of the card, tq8, vision on; one request filled to
+the prompt context less ~3K tokens with three passphrases at 10 / 50 / 90% depth, asked for together; a request that is
+not read before it generates, so pp is the whole read's average and tg the generation straight after it; the cards
+shared the box with other runs, which is why the B65 reads slower than the B70):
+
+| card | ctx (prompt, reply) | prompt tokens | VRAM free at peak | needles | pp | tg |
+|---|---|---|---|---|---|---|
+| INT4 + drafter, B70 | 1,048,576, 32,768 | 1,040,255 | 7.2 GiB | 3 of 3 | 153 | 18.0 |
+| INT4 + drafter, B65 | 1,048,576, 32,768 | 1,040,254 | 6.9 GiB | 3 of 3 | 84 | 11.2 |
+| Q6_K + drafter, B70 | 786,432, 32,768 | 779,238 | 2.9 GiB | 3 of 3 | 196 | 27.1 |
+| Q6_K + drafter, B65 | 786,432, 32,768 | 779,241 | 2.9 GiB | 3 of 3 | 110 | 14.0 |
+| Q6_K plain, B70 | 1,048,576, 32,768 | 1,040,255 | 3.0 GiB | 3 of 3 | 152 | 6.8 |
+| Q6_K plain, B65 | 1,048,576, 32,768 | 1,040,254 | 3.2 GiB | 3 of 3 | 84 | 3.9 |
+| Q8_0 + drafter, B70 | 131,072, 32,768 | 128,883 | 2.1 GiB | 3 of 3 | 561 | 52.6 |
+| Q8_0 + drafter, B65 | 131,072, 32,768 | 128,883 | 2.1 GiB | 3 of 3 | 334 | 39.3 |
+| Q8_0 plain, B70 | 163,840, 32,768 | 161,361 | 2.3 GiB | 3 of 3 | 639 | 13.9 |
+| Q8_0 plain, B65 | 163,840, 32,768 | 161,361 | 2.3 GiB | 3 of 3 | 382 | 10.9 |
+
+(The INT4 plain cards already had the trained 1M + 32K and are unchanged. Free VRAM is the card's 32 GiB less the most
+the box's gpustat sampler saw used during the run, every 15 s. The B65 has the B70's 32 GB, so both cards take the same
+lengths. The DFlash drafter stayed loaded on every drafter card.)
 
 **Live with tq8** (a test server, INT4-Q4_K + drafter + vision on the B65 at 262144,32768): a tool call right
 (`get_weather` `{"city":"Paris"}`), the chart read right (Apples 12, Bananas 7, Cherries 15, Dates 4), a second turn
