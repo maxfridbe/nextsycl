@@ -1,6 +1,6 @@
-//! A saved voice enrolled for a speech model without an encoder (Voxtral TTS: its open weights have none, so a voice
-//! is fitted through its decoder - `nextsycl audio voice enroll`, experimental; Libra-TTS: its voice row fitted
-//! through the frozen model on the card, `--arch libra-tts`) as a front-door job:
+//! A saved voice enrolled for a speech model without an encoder (Voxtral TTS: its open weights have none, so a voice's
+//! codes are fitted through its decoder on the card - `nextsycl audio voice enroll`, experimental; Libra-TTS: its voice
+//! row fitted through the frozen model on the card, `--arch libra-tts`; both Rust + SYCL) as a front-door job:
 //! `audio.voices.enroll {name}` (the audio page's "enroll for Voxtral" too). The job asks for a card like any load:
 //! one of the model's cards (or `gpu`) with the fit's memory and 1.5 GiB more free - idle work there stops for it -,
 //! never one a load is under way on, nothing while a GPU run holds the cards (crate::gpulock); while it runs its
@@ -18,8 +18,9 @@ use super::{now, Home};
 
 type Fail = (u16, String);
 
-/// What a fit takes on its card, MiB (a 15 s clip through the decoder on a B65: ~6 GiB; the command's ENROLL_GIB)
-pub(super) const ENROLL_MB: u64 = 8192;
+/// What Voxtral's fit takes on its card, MiB (the decoder in float32 and a 15 s clip's activations: voxtraltts::enrol's
+/// need_bytes, ~1.5 GiB, and oneMKL's work)
+pub(super) const ENROLL_MB: u64 = 3072;
 
 /// What Libra-TTS's fit takes (its float32 weights and a 15 s clip's activations: ~2.5 GiB)
 pub(super) const LIBRA_ENROLL_MB: u64 = 4096;
@@ -37,7 +38,7 @@ const STEPS: u64 = 2000;
 const LIBRA_STEPS: u64 = 150;
 const MAX_STEPS: u64 = 20000;
 
-/// The step a line of the fit's output reports (enroll.py prints {"step": N, "loss": ...} every 50)
+/// The step a line of the fit's output reports (the fit prints {"step": N, "loss": ...} every 50)
 pub(super) fn step_of(line: &str) -> Option<u64> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     v["step"].as_u64()
@@ -202,10 +203,14 @@ impl Home {
                 }
             }
             if !stopped && job.is_some_and(|j| self.job_cancelled(j)) {
-                // its container (the command names it nextsycl-enroll-<gpu>) stopped; the command then ends
+                // its container (the command names it nextsycl-enroll-<gpu>) stopped; the command then ends - or, when
+                // the fit runs in the command itself (a door with the GPU runtime), the command this job started
                 let ce = self.o.cfg.get("NS_CONTAINER_ENGINE").unwrap_or_else(|| "podman".into());
                 let _ = std::process::Command::new(ce).args(["stop", "-t", "5", &format!("nextsycl-enroll-{gpu}")])
                     .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                }
                 stopped = true;
             }
             std::thread::sleep(Duration::from_secs(1));

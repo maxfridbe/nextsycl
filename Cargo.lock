@@ -1202,6 +1202,7 @@ name = "nextsycl-audio-voxtraltts"
 version = "0.0.0"
 dependencies = [
  "nextsycl-audio",
+ "nextsycl-codec12hz",
  "nextsycl-core",
  "nextsycl-diffusion",
  "nextsycl-gguf",

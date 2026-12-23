@@ -30,12 +30,16 @@ nextsycl audio voice add NAME --sample FILE [--text \"what it says\"] [--descrip
 nextsycl audio voice design NAME --instructions \"the voice\" [--text \"what the sample says\"] [--language L] [--seed N] [--replace]
                    a voice made up from a description (the front door's voice-design model reads a sample)
 nextsycl audio voice enroll NAME [--arch voxtral-tts|libra-tts] [--gpu N] [--steps 2000] [--replace] [--direct]
-                   a saved voice fitted for Voxtral TTS (experimental: no encoder in its open weights; PyTorch XPU) - a front-door
+                   a saved voice fitted for Voxtral TTS (experimental: no encoder in its open weights; its codes fitted through the
+                   decoder on GPU N, Rust + SYCL; [--relax 0.5] [--lr 0.05] [--commit 0.25] [--seconds 15] [--seed 0]) - a front-door
                    job that waits for a card like a load (audio.voices.enroll); --direct: here, now (the door runs that). --arch libra-tts:
-                   Libra-TTS's voice row fitted on GPU N in seconds (Rust + SYCL; [--lr 0.01] [--residual 0.5] [--init-voice V] [--python: enroll.py on the CPU])
+                   Libra-TTS's voice row fitted on GPU N in seconds (Rust + SYCL; [--lr 0.01] [--residual 0.5] [--init-voice V])
+nextsycl audio voxtral-fit --audio FILE --out CODES.npy [--report R.json] [--steps 2000] [--relax 0.5] [--lr 0.05] [--seconds 15] [--seed 0]
+                   [--mode 0] [--gpu N] [--dir D | --model ID | --gguf FILE]   (Voxtral's enrolment of any recording; CODES.wav: the decoder's
+                   speech of the codes) | --decode CODES.npy --out FILE.wav [--audio REF] (the fit's decoder on given codes) | --check-kernels
 nextsycl audio libra-fit --clips CLIPS.json --out ROW.npy [--report R.json] [--codes DIR] [--save-codes DIR] [--plan P.json] [--init X.npy | --init-voice V]
                    [--steps 150] [--lr 0.01] [--residual 0.5] [--frames-per-step 1500] [--seed 0] [--gpu N] [--dir D | --model ID]
-                   (Libra's enrolment over recordings, enroll.py's command line on the GPU)
+                   (Libra's enrolment over recordings: the reference fit's command line, on the GPU)
 nextsycl audio voice rm NAME            (addvoice / clonevoice NAME ... = voice add; designvoice = voice design)
 nextsycl audio transcribe FILE [--model ID | --dir DIR] [--language L] [--translate] [--no-words] [--prompt TEXT] [--opt-NAME VALUE]...
                    [--json] [--gpu N]   (speech to text: a recogniser, whisper-large-v3-turbo; any rate, WAV, MP3, FLAC, Ogg, M4A)
@@ -919,12 +923,49 @@ fn enroll_via_door(cfg: &Config, name: &str, args: &[String]) -> Result<(), Stri
     }
 }
 
-/// The card memory an enrolment takes (GiB; the decoder's fit of a 15 s clip on a B65: ~6), and the margin kept free
-const ENROLL_GIB: f64 = 8.0;
+/// Voxtral's files for an enrolment: --gguf FILE, --dir or --model, else the first registered voxtral-tts model
+fn vxt_files(cfg: &Config, args: &[String]) -> Result<ModelFiles, String> {
+    let arch = nextsycl_audio_voxtraltts::ARCH;
+    if let Some(f) = opt(args, "--gguf") {
+        return Ok([("model".to_string(), PathBuf::from(f))].into_iter().collect());
+    }
+    if opt(args, "--dir").is_some() || opt(args, "--model").is_some() {
+        let (m, f) = model(cfg, args)?;
+        if m["arch"] != arch {
+            return Err(format!("{}: not a {arch} model", m["id"].as_str().unwrap_or("?")));
+        }
+        return Ok(f);
+    }
+    let m = models::all(cfg)?.into_iter().find(|m| m["arch"] == arch).ok_or_else(|| format!("no {arch} model: --gguf FILE, --dir DIR or --model ID"))?;
+    Ok(m["files"].as_object().into_iter().flatten().filter_map(|(r, p)| Some((r.clone(), PathBuf::from(p.as_str()?)))).collect())
+}
+
+/// Voxtral's fit settings from the command line (enroll.py's flags)
+fn vxt_options(args: &[String]) -> Result<nextsycl_audio_voxtraltts::enrol::Options, String> {
+    let mut o = nextsycl_audio_voxtraltts::enrol::Options::default();
+    o.steps = num(args, "--steps")?.unwrap_or(o.steps);
+    o.relax = num(args, "--relax")?.unwrap_or(o.relax);
+    o.lr = num(args, "--lr")?.unwrap_or(o.lr);
+    o.commit = num(args, "--commit")?.unwrap_or(o.commit);
+    o.seconds = num(args, "--seconds")?.unwrap_or(o.seconds);
+    o.seed = num(args, "--seed")?.unwrap_or(o.seed);
+    o.mode = num(args, "--mode")?.unwrap_or(o.mode);
+    if o.steps == 0 || !(0.0..=1.0).contains(&o.relax) || o.lr <= 0.0 || o.seconds <= 0.0 || !(0..=3).contains(&o.mode) {
+        return Err("--steps above 0, --relax 0 to 1, --lr and --seconds above 0, --mode 0 to 3".into());
+    }
+    Ok(o)
+}
+
+/// The GGUF of Voxtral's files
+fn vxt_gguf(files: &ModelFiles) -> Result<PathBuf, String> {
+    files.get("model").cloned().ok_or_else(|| format!("{}: no model file", nextsycl_audio_voxtraltts::ARCH))
+}
 
 /// `nextsycl audio voice enroll NAME`: a saved voice fitted for Voxtral TTS (experimental; no encoder in its open
-/// weights) - reference/voxtraltts/enroll.py in the build image with PyTorch XPU on one card, its codes kept with the
-/// voice (`<voice>/enrolled/voxtral-tts.npy`, the report and the decoder's reconstruction beside them)
+/// weights) - its codes fitted through the codec's decoder on a GPU in Rust (voxtraltts::enrol: the frozen decoder's
+/// backward pass on the voxtraltts silo's kernels), kept with the voice (`<voice>/enrolled/voxtral-tts.npy`, the report
+/// and the decoder's reconstruction beside them). From a host without the GPU runtime: this command again in the image
+/// as container nextsycl-enroll-<gpu> (the front door's job stops it by that name)
 fn enroll(cfg: &Config, lib: &nextsycl_serve::voices::Library, name: &str, args: &[String]) -> Result<(), String> {
     let arch = opt(args, "--arch").unwrap_or(nextsycl_audio_voxtraltts::ARCH);
     if arch == nextsycl_audio_qwen3tts::libra::ARCH {
@@ -939,59 +980,78 @@ fn enroll(cfg: &Config, lib: &nextsycl_serve::voices::Library, name: &str, args:
     }
     // (--direct is itself GPU work: the door runs it once it has the card; by hand, hold the GPU run lock around it)
     let sample = lib.sample_path(name).ok_or_else(|| format!("no saved voice {name:?} (nextsycl audio voice list)"))?;
-    let dir = |k: &str, what: &str| -> Result<PathBuf, String> {
-        cfg.get(k).map(PathBuf::from).filter(|p| p.is_dir()).ok_or_else(|| format!("{k}: {what} (nextsycl.conf)"))
-    };
-    let ckpt = dir("NS_VXT_CHECKPOINT", "the mistralai/Voxtral-4B-TTS-2603 checkout (consolidated.safetensors, params.json)")?;
-    let omni = dir("NS_VXT_VLLM_OMNI", "a vllm-omni checkout (its voxtral_tts code is the decoder enroll.py runs)")?;
-    let torch = dir("NS_VXT_TORCH", "PyTorch with XPU, installed with pip --target (the image's Python)")?;
-    let tool = cfg.get("NS_VXT_ENROLL_TOOL").map(PathBuf::from).unwrap_or_else(|| cfg.dist.join("../reference/voxtraltts"));
-    if !tool.join("enroll.py").is_file() {
-        return Err(format!("{}: no enroll.py (NS_VXT_ENROLL_TOOL: the repository's reference/voxtraltts)", tool.display()));
+    let o = vxt_options(args)?;
+    let files = vxt_files(cfg, args)?;
+    let gpu_n: usize = num(args, "--gpu")?.unwrap_or(0);
+    if !gpu_here(cfg, args) {
+        return enroll_in_image(cfg, lib, name, args, arch, &files, gpu_n);
     }
-    let gpu: usize = num(args, "--gpu")?.unwrap_or(0);
-    // the card's memory by the front door's count: the fit runs only with its share and 1.5 GiB more free
-    let port = cfg.get("NS_SERVE_PORT").unwrap_or_else(|| "8000".into());
-    let st = nextsycl_serve::http::call_for(&nextsycl_serve::http::Target::Tcp(format!("127.0.0.1:{port}")), "GET", "/internal_api/state", None, 5)
-        .map_err(|e| format!("the front door (:{port}) did not answer ({e}): its card count is the memory check"))?;
-    let card = st["cards"].as_array().and_then(|c| c.get(gpu)).ok_or_else(|| format!("no GPU {gpu}"))?;
-    let free = (card["vram_total_mb"].as_f64().unwrap_or(0.0) - card["vram_used_mb"].as_f64().unwrap_or(0.0)) / 1024.0;
-    if free < ENROLL_GIB + 1.5 {
-        return Err(format!("GPU {gpu} has {free:.1} GiB free; an enrolment needs {ENROLL_GIB} + 1.5 (another card: --gpu N)"));
-    }
+    let gguf = vxt_gguf(&files)?;
     let vdir = sample.parent().ok_or("the voice's directory")?.to_path_buf();
     let out = vdir.join("enrolled");
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let ce = crate::container::Ce::new(cfg)?;
-    ce.need_image()?;
-    let mut a: Vec<String> = vec!["run".into(), "--rm".into(), "--name".into(), format!("nextsycl-enroll-{gpu}"), "--security-opt".into(), "label=disable".into()];
-    a.extend(ce.gpu_args());
-    for (host, inside, ro) in [(&tool, "/tool", true), (&ckpt, "/ckpt", true), (&omni, "/omni", true), (&torch, "/torch", true), (&vdir, "/voice", false)] {
-        a.extend(crate::container::mount(host, inside, ro));
-    }
-    for e in [format!("ZE_AFFINITY_MASK={gpu}"), "PYTHONPATH=/torch".into(), "PYTHONDONTWRITEBYTECODE=1".into(), "OMP_NUM_THREADS=8".into()] {
-        a.extend(["-e".into(), e]);
-    }
-    let steps = num::<u32>(args, "--steps")?.unwrap_or(2000).to_string();
-    let seconds = opt(args, "--seconds").unwrap_or("15").to_string();
-    a.extend([ce.image.clone(), "bash".into(), "-c".into(), "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; exec python3 \"$@\"".into(), "enroll".into(),
-              "/tool/enroll.py".into(), "/ckpt".into(), "--code".into(), "/omni".into(), "--audio".into(), "/voice/sample.wav".into(),
-              "--out".into(), format!("/voice/enrolled/.{arch}.npy"), "--report".into(), format!("/voice/enrolled/.{arch}.json"),
-              "--device".into(), "xpu".into(), "--steps".into(), steps, "--seconds".into(), seconds]);
-    eprintln!("enrolling {name} for {arch} on GPU {gpu} (PyTorch XPU; a minute or two) ...");
+    let b = std::fs::read(&sample).map_err(|e| format!("{}: {e}", sample.display()))?;
+    let (samples, rate) = nextsycl_audio::decode_audio(&b).map_err(|e| format!("{}: {e}", sample.display()))?;
+    nextsycl_core::use_kind("audio");
+    let g = gpu(args)?;
+    eprintln!("enrolling {name} for {arch} on {} ({} steps) ...", g.name, o.steps);
     let t0 = std::time::Instant::now();
-    let st = ce.cmd().args(&a).status().map_err(|e| e.to_string())?;
-    if !st.success() {
-        return Err(format!("the enrolment ended ({st})"));
-    }
+    let (codes, wave, rep) = nextsycl_audio_voxtraltts::enrol::enroll(&gguf, &g, &samples, rate, &o, &mut |s| eprintln!("{s}"), &mut |l| println!("{l}"))
+        .map_err(|e| e.0)?;
+    let (tmp, tmp_rep, tmp_wav) = (out.join(format!(".{arch}.npy")), out.join(format!(".{arch}.json")), out.join(format!(".{arch}.wav")));
+    nextsycl_audio_voxtraltts::enrol::write_codes(&tmp, &codes).map_err(|e| e.0)?;
+    std::fs::write(&tmp_rep, serde_json::to_string_pretty(&rep).unwrap_or_default()).map_err(|e| format!("{}: {e}", tmp_rep.display()))?;
+    nextsycl_audio::Audio { rate: nextsycl_audio_voxtraltts::RATE, channels: 1, samples: wave }.write_wav(&tmp_wav, &[])?;
     for ext in ["npy", "json", "wav"] {
         let (from, to) = (out.join(format!(".{arch}.{ext}")), out.join(format!("{arch}.{ext}")));
-        if from.exists() {
-            std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-        }
+        std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
     }
-    println!("enrolled {name} for {arch} in {:.0} s: {} (experimental: Voxtral speaks it as \"voice\": \"{name}\")", t0.elapsed().as_secs_f64(),
-             out.join(format!("{arch}.npy")).display());
+    println!("enrolled {name} for {arch} on {} in {:.1} s (fit {} s): {} (experimental: Voxtral speaks it as \"voice\": \"{name}\")", g.name,
+             t0.elapsed().as_secs_f64(), rep["fit_s"], out.join(format!("{arch}.npy")).display());
+    Ok(())
+}
+
+/// `nextsycl audio voxtral-fit ...`: Voxtral's enrolment of any recording (enroll.py's command line on the GPU: the
+/// codes, the report, the decoder's speech of them), the fit's decoder on given codes (`--decode`: a check against
+/// enroll.py's reconstruction), or the fit's kernels against the host's (`--check-kernels`)
+fn voxtral_fit(cfg: &Config, args: &[String]) -> Result<(), String> {
+    use nextsycl_audio_voxtraltts::enrol;
+    nextsycl_core::use_kind("audio");
+    let g = gpu(args)?;
+    if args.iter().any(|a| a == "--check-kernels") {
+        let r = enrol::check_kernels(&g, &mut |s| eprintln!("{s}")).map_err(|e| e.0)?;
+        println!("{r}");
+        return Ok(());
+    }
+    let read = |p: &str| -> Result<(Vec<f32>, u32), String> {
+        let b = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+        nextsycl_audio::decode_audio(&b).map_err(|e| format!("{p}: {e}"))
+    };
+    let gguf = vxt_gguf(&vxt_files(cfg, args)?)?;
+    let out = PathBuf::from(opt(args, "--out").ok_or("--out FILE")?);
+    if let Some(c) = opt(args, "--decode") {
+        let codes = enrol::read_codes(Path::new(c)).map_err(|e| e.0)?;
+        let reference = opt(args, "--audio").map(read).transpose()?;
+        let (w, parts) = enrol::decode_codes(&gguf, &g, &codes, reference.as_ref().map(|(s, r)| (s.as_slice(), *r)), num(args, "--mode")?.unwrap_or(0))
+            .map_err(|e| e.0)?;
+        nextsycl_audio::Audio { rate: nextsycl_audio_voxtraltts::RATE, channels: 1, samples: w }.write_wav(&out, &[])?;
+        if let Some(p) = parts {
+            println!("{}", serde_json::json!({"wave": p.wave, "stft": p.stft, "mel": p.mel}));
+        }
+        return Ok(());
+    }
+    let (samples, rate) = read(opt(args, "--audio").ok_or("--audio FILE: the recording")?)?;
+    let o = vxt_options(args)?;
+    let (codes, wave, mut rep) = enrol::enroll(&gguf, &g, &samples, rate, &o, &mut |s| eprintln!("{s}"), &mut |l| println!("{l}")).map_err(|e| e.0)?;
+    enrol::write_codes(&out, &codes).map_err(|e| e.0)?;
+    nextsycl_audio::Audio { rate: nextsycl_audio_voxtraltts::RATE, channels: 1, samples: wave }.write_wav(&out.with_extension("wav"), &[])?;
+    if let Some(r) = opt(args, "--report") {
+        std::fs::write(r, serde_json::to_string_pretty(&rep).unwrap_or_default()).map_err(|e| format!("{r}: {e}"))?;
+    }
+    if let Some(h) = rep.as_object_mut() {
+        h.remove("history");
+    }
+    eprintln!("{}: {rep}", out.display());
     Ok(())
 }
 
@@ -1064,12 +1124,8 @@ fn gpu_here(cfg: &Config, args: &[String]) -> bool {
 /// codec's encoder, its transcript as the prompt, started from the recording's x-vector when
 /// `<voice>/enrolled/libra-tts.xvec.npy` is there, else from the nearest built-in voice; kept as
 /// `<voice>/enrolled/libra-tts.npy` with its report beside it (enroll.py's). From a host without the GPU runtime: this
-/// command again in the image as container nextsycl-enroll-<gpu> (the front door's job stops it by that name).
-/// `--python`: reference/libratts/enroll.py on the CPU instead (PyTorch)
+/// command again in the image as container nextsycl-enroll-<gpu> (the front door's job stops it by that name)
 fn enroll_libra(cfg: &Config, lib: &nextsycl_serve::voices::Library, name: &str, args: &[String]) -> Result<(), String> {
-    if args.iter().any(|a| a == "--python") {
-        return enroll_libra_python(cfg, lib, name, args);
-    }
     let arch = nextsycl_audio_qwen3tts::libra::ARCH;
     let sample = lib.sample_path(name).ok_or_else(|| format!("no saved voice {name:?} (nextsycl audio voice list)"))?;
     let rec = lib.get(name).ok_or_else(|| format!("no saved voice {name:?}"))?;
@@ -1078,7 +1134,7 @@ fn enroll_libra(cfg: &Config, lib: &nextsycl_serve::voices::Library, name: &str,
     let files = libra_files(cfg, args)?;
     let gpu_n: usize = num(args, "--gpu")?.unwrap_or(0);
     if !gpu_here(cfg, args) {
-        return enroll_libra_in_image(cfg, lib, name, args, &files, gpu_n);
+        return enroll_in_image(cfg, lib, name, args, arch, &files, gpu_n);
     }
     let vdir = sample.parent().ok_or("the voice's directory")?.to_path_buf();
     let out = vdir.join("enrolled");
@@ -1111,10 +1167,11 @@ fn enroll_libra(cfg: &Config, lib: &nextsycl_serve::voices::Library, name: &str,
 }
 
 /// The GPU enrolment from a host without the GPU runtime: this command in the image (container nextsycl-enroll-<gpu>,
-/// that card alone), the program, the model's files and the voices mounted at their own paths
-fn enroll_libra_in_image(cfg: &Config, lib: &nextsycl_serve::voices::Library, name: &str, args: &[String], files: &ModelFiles, gpu: usize)
-                         -> Result<(), String> {
+/// that card alone, memory capped), the program, the model's files and the voices mounted at their own paths
+fn enroll_in_image(cfg: &Config, lib: &nextsycl_serve::voices::Library, name: &str, args: &[String], arch: &str, files: &ModelFiles, gpu: usize)
+                   -> Result<(), String> {
     use crate::container::{mount, Ce};
+    let libra = arch == nextsycl_audio_qwen3tts::libra::ARCH;
     let ce = Ce::new(cfg)?;
     ce.need_image()?;
     let cname = format!("nextsycl-enroll-{gpu}");
@@ -1122,17 +1179,17 @@ fn enroll_libra_in_image(cfg: &Config, lib: &nextsycl_serve::voices::Library, na
         return Err(format!("{cname} is running already (an enrolment on GPU {gpu})"));
     }
     let root = lib.dir.parent().ok_or("the voices' directory")?.to_path_buf();
-    let model = files.get("model").and_then(|p| p.parent()).ok_or("libra-tts: no model file")?.to_path_buf();
-    let codec = files.get("codec").ok_or("libra-tts: no codec file")?.clone();
+    let model = files.get("model").ok_or_else(|| format!("{arch}: no model file"))?.clone();
     let mut a: Vec<String> = vec!["run".into(), "--rm".into(), "--name".into(), cname, "--memory".into(), "16g".into()];
     a.extend(ce.user_args());
     a.extend(ce.gpu_args());
     a.extend(mount(&cfg.dist, "/app", true));
-    // the files where they really are (a download's links: the codec is Qwen3-TTS's file); a directory inside one
+    // the files where they really are (a download's links: Libra's codec is Qwen3-TTS's file); a directory inside one
     // mounted already is there (a mount under a read-only one could not be made)
-    let codec = codec.canonicalize().unwrap_or(codec);
-    let mut dirs: Vec<PathBuf> = vec![model.clone()];
-    for f in files.values().map(|p| p.canonicalize().unwrap_or(p.clone())).chain([codec.clone()]) {
+    let codec = if libra { Some(files.get("codec").ok_or("libra-tts: no codec file")?.clone()) } else { None };
+    let codec = codec.map(|c| c.canonicalize().unwrap_or(c));
+    let mut dirs: Vec<PathBuf> = if libra { model.parent().map(Path::to_path_buf).into_iter().collect() } else { Vec::new() };
+    for f in files.values().map(|p| p.canonicalize().unwrap_or(p.clone())).chain(codec.clone()) {
         if let Some(c) = f.parent().filter(|c| !dirs.iter().any(|d| c.starts_with(d))) {
             dirs.push(c.to_path_buf());
         }
@@ -1141,18 +1198,26 @@ fn enroll_libra_in_image(cfg: &Config, lib: &nextsycl_serve::voices::Library, na
         a.extend(mount(d, &d.to_string_lossy(), true));
     }
     a.extend(mount(&root, &root.to_string_lossy(), false));
-    for e in [format!("ONEAPI_DEVICE_SELECTOR=level_zero:{gpu}"), format!("NS_LIBRA_CODEC={}", codec.display()), "NS_IN_IMAGE=1".into()] {
-        a.extend(["-e".into(), e]);
-    }
-    for (k, v) in cfg.with_prefix("NS_LIBRA_") {
-        if k != "NS_LIBRA_CODEC" {
-            a.extend(["-e".into(), format!("{k}={v}")]);
+    a.extend(["-e".into(), format!("ONEAPI_DEVICE_SELECTOR=level_zero:{gpu}"), "-e".into(), "NS_IN_IMAGE=1".into()]);
+    if let Some(c) = &codec {
+        a.extend(["-e".into(), format!("NS_LIBRA_CODEC={}", c.display())]);
+        for (k, v) in cfg.with_prefix("NS_LIBRA_") {
+            if k != "NS_LIBRA_CODEC" {
+                a.extend(["-e".into(), format!("{k}={v}")]);
+            }
         }
     }
     a.extend([ce.image.clone(), "bash".into(), "-c".into(), "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; exec /app/nextsycl audio voice enroll \"$@\"".into(),
-              "nextsycl".into(), name.into(), "--arch".into(), nextsycl_audio_qwen3tts::libra::ARCH.into(), "--here".into(), "--gpu".into(), "0".into(),
-              "--out".into(), root.to_string_lossy().into_owned(), "--dir".into(), model.to_string_lossy().into_owned()]);
-    for k in ["--steps", "--lr", "--residual", "--frames-per-step", "--seed", "--init-voice", "--init-scale"] {
+              "nextsycl".into(), name.into(), "--arch".into(), arch.into(), "--direct".into(), "--here".into(), "--gpu".into(), "0".into(),
+              "--out".into(), root.to_string_lossy().into_owned()]);
+    let flags: &[&str] = if libra {
+        a.extend(["--dir".into(), model.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()]);
+        &["--steps", "--lr", "--residual", "--frames-per-step", "--seed", "--init-voice", "--init-scale"]
+    } else {
+        a.extend(["--gguf".into(), model.canonicalize().unwrap_or(model.clone()).to_string_lossy().into_owned()]);
+        &["--steps", "--relax", "--lr", "--commit", "--seconds", "--seed", "--mode"]
+    };
+    for k in flags {
         if let Some(v) = opt(args, k) {
             a.extend([k.to_string(), v.to_string()]);
         }
@@ -1210,66 +1275,6 @@ fn libra_fit(cfg: &Config, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `nextsycl audio voice enroll NAME --arch libra-tts --python`: the row fitted on the CPU by
-/// reference/libratts/enroll.py (PyTorch) in the build image (memory capped) - the reference the GPU fit is checked
-/// against
-fn enroll_libra_python(cfg: &Config, lib: &nextsycl_serve::voices::Library, name: &str, args: &[String]) -> Result<(), String> {
-    let arch = nextsycl_audio_qwen3tts::libra::ARCH;
-    let sample = lib.sample_path(name).ok_or_else(|| format!("no saved voice {name:?} (nextsycl audio voice list)"))?;
-    let rec = lib.get(name).ok_or_else(|| format!("no saved voice {name:?}"))?;
-    let text = rec["text"].as_str().filter(|t| !t.trim().is_empty())
-        .ok_or_else(|| format!("voice {name}: no transcript (nextsycl audio voice add {name} --sample ... --text ... --replace)"))?;
-    let dir = |k: &str, what: &str| -> Result<PathBuf, String> {
-        cfg.get(k).map(PathBuf::from).filter(|p| p.is_dir()).ok_or_else(|| format!("{k}: {what} (nextsycl.conf)"))
-    };
-    let model = dir("NS_LIBRA_CHECKPOINT", "the Ekam/Libra-TTS download (model.safetensors, config.json, tokenizer.json, frontend/)")?;
-    let code = dir("NS_LIBRA_CODE", "a github.com/ekambrar100/Libra-TTS checkout (its libra_tts package: the model enroll.py runs)")?;
-    let site = dir("NS_LIBRA_PYTHON", "PyTorch, safetensors, tokenizers, librosa and qwen-tts installed with pip --target (the image's Python)")?;
-    let tokz = dir("NS_LIBRA_TOKENIZER", "Qwen3-TTS's speech_tokenizer directory (the 12 Hz codec's encoder)")?;
-    let tool = cfg.get("NS_LIBRA_ENROLL_TOOL").map(PathBuf::from).unwrap_or_else(|| cfg.dist.join("../reference/libratts"));
-    if !tool.join("enroll.py").is_file() {
-        return Err(format!("{}: no enroll.py (NS_LIBRA_ENROLL_TOOL: the repository's reference/libratts)", tool.display()));
-    }
-    let vdir = sample.parent().ok_or("the voice's directory")?.to_path_buf();
-    let out = vdir.join("enrolled");
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let lang = libra_lang(&rec);
-    let clips = serde_json::json!([{"wav": "/voice/sample.wav", "text": text, "lang": lang}]);
-    std::fs::write(out.join(format!(".{arch}.clips.json")), clips.to_string()).map_err(|e| e.to_string())?;
-    let ce = crate::container::Ce::new(cfg)?;
-    ce.need_image()?;
-    let mut a: Vec<String> = vec!["run".into(), "--rm".into(), "--memory".into(), "16g".into(), "--security-opt".into(), "label=disable".into()];
-    for (host, inside, ro) in [(&tool, "/tool", true), (&model, "/model", true), (&code, "/code", true), (&site, "/site", true), (&tokz, "/tokenizer", true),
-                               (&vdir, "/voice", false)] {
-        a.extend(crate::container::mount(host, inside, ro));
-    }
-    for e in ["PYTHONPATH=/site", "PYTHONDONTWRITEBYTECODE=1", "OMP_NUM_THREADS=16"] {
-        a.extend(["-e".into(), e.into()]);
-    }
-    let steps = num::<u32>(args, "--steps")?.unwrap_or(150).to_string();
-    a.extend([ce.image.clone(), "python3".into(), "/tool/enroll.py".into(), "/model".into(), "--code".into(), "/code".into(), "--clips".into(),
-              format!("/voice/enrolled/.{arch}.clips.json"), "--tokenizer".into(), "/tokenizer".into(), "--out".into(), format!("/voice/enrolled/.{arch}.npy"),
-              "--report".into(), format!("/voice/enrolled/.{arch}.json"), "--steps".into(), steps, "--frames-per-step".into(), "400".into()]);
-    if out.join(format!("{arch}.xvec.npy")).is_file() {
-        a.extend(["--init".into(), format!("/voice/enrolled/{arch}.xvec.npy")]);
-    }
-    eprintln!("enrolling {name} for {arch} on the CPU (a few minutes) ...");
-    let t0 = std::time::Instant::now();
-    let st = ce.cmd().args(&a).status().map_err(|e| e.to_string())?;
-    if !st.success() {
-        return Err(format!("the enrolment ended ({st})"));
-    }
-    for ext in ["npy", "json"] {
-        let (from, to) = (out.join(format!(".{arch}.{ext}")), out.join(format!("{arch}.{ext}")));
-        if from.exists() {
-            std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-        }
-    }
-    println!("enrolled {name} for {arch} in {:.0} s: {} (Libra speaks it as \"voice\": \"{name}\")", t0.elapsed().as_secs_f64(),
-             out.join(format!("{arch}.npy")).display());
-    Ok(())
-}
-
 /// `nextsycl audio <command>`
 pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result<(), String>) -> Result<(), String> {
     let rest = args.get(1..).unwrap_or(&[]);
@@ -1284,6 +1289,7 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("isolate") => isolate(cfg, rest),
         Some("convert" | "styletransfer") => convert(cfg, rest),
         Some("libra-fit") => libra_fit(cfg, rest),
+        Some("voxtral-fit") => voxtral_fit(cfg, rest),
         Some("check") => check(cfg, rest),
         Some("voice" | "voices") => voice(cfg, rest),
         Some("addvoice" | "clonevoice") => voice(cfg, &[&["add".to_string()], rest].concat()),

@@ -44,6 +44,11 @@
 //!
 //! And every model card has a summary of two sentences (model-cards/README.md), shown on the front door's page:
 //! `every_model_card_has_a_two_sentence_summary` (and `the_sentence_count_reads_versions_and_abbreviations`).
+//!
+//! And no runtime path runs PyTorch (the user's directive of 2026-12-23: every command, engine and front-door job is Rust +
+//! SYCL; Python - torch included - lives only in reference/'s check scripts): `no_runtime_path_runs_python` (no Rust outside
+//! reference/ launches python or an enroll.py, sets a PYTHONPATH, or reads an NS_*_TORCH / NS_*_PYTHON setting) and
+//! `the_python_scan_reads_each_shape`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1576,4 +1581,116 @@ fn the_kv_quant_switch_is_one_and_off_is_exact() {
         }
     }
     assert!(bad.is_empty(), "the KV quantization switch (docs/kv-quant.md):\n  {}", bad.join("\n  "));
+}
+
+/// Why a line of Rust (its comment cut) would run Python, if it would: a python interpreter launched (a literal naming
+/// it in a command - `Command::new`, an argument list, a shell line), a script `.py` handed to one, an enroll.py, a
+/// PYTHONPATH, or an NS_*_TORCH / NS_*_PYTHON setting
+fn python_launch(code: &str) -> Option<String> {
+    let is_python = |w: &str| {
+        let base = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '/').rsplit('/').next().unwrap_or("");
+        base.strip_prefix("python").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    };
+    // a literal in a command: the program, an argument, a line of an argument list
+    let launching = ["Command::new(", ".arg(", ".args(", ".into()", ".to_string()", ".push(", "extend(", "vec!["].iter().any(|t| code.contains(t));
+    for lit in literals(code) {
+        let words: Vec<&str> = lit.split_whitespace().collect();
+        if words.len() > 1 && words.iter().any(|w| is_python(w)) {
+            return Some(format!("a shell line runs python: {lit:?}"));
+        }
+        if launching && words.len() == 1 && (is_python(words[0]) || words[0].ends_with(".py")) {
+            return Some(format!("a command runs {lit:?}"));
+        }
+    }
+    if code.contains("enroll.py") {
+        return Some("names an enroll.py".into());
+    }
+    if code.contains("PYTHONPATH") {
+        return Some("sets a PYTHONPATH".into());
+    }
+    let b = code.as_bytes();
+    for (i, _) in code.match_indices("NS_") {
+        if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
+            continue;
+        }
+        let name: String = code[i..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
+        if name.split('_').any(|w| w == "TORCH" || w == "PYTHON") {
+            return Some(format!("reads {name}"));
+        }
+    }
+    None
+}
+
+/// The user's rule (2026-12-23): no PyTorch in any runtime path. Every CLI command, engine and front-door job is Rust +
+/// SYCL (Voxtral's and Libra's enrolments fit on the GPU in Rust: audio/voxtraltts/src/enrol.rs, audio/qwen3tts/src/libra/enrol.rs);
+/// the Python check scripts under reference/ may import torch and are the only Python. Over every Rust source outside
+/// reference/ and vendor/ (tests included, this file aside: it spells the patterns out)
+#[test]
+fn no_runtime_path_runs_python() {
+    let root = root();
+    let mut bad = Vec::new();
+    let mut files = 0;
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !matches!(name.as_str(), "target" | "dist" | "node_modules" | "reference" | "vendor") && !name.starts_with('.') {
+                    stack.push(p);
+                }
+                continue;
+            }
+            let rel = p.strip_prefix(&root).unwrap().display().to_string();
+            if p.extension().and_then(|x| x.to_str()) != Some("rs") || rel == "cli/nextsycl/tests/architecture.rs" {
+                continue;
+            }
+            files += 1;
+            for (n, l) in std::fs::read_to_string(&p).unwrap_or_default().lines().enumerate() {
+                // the line without its comment: `//` outside a string literal
+                let (mut in_str, mut cut) = (false, l.len());
+                let b = l.as_bytes();
+                for i in 0..b.len() {
+                    match b[i] {
+                        b'"' if i == 0 || b[i - 1] != b'\\' => in_str = !in_str,
+                        b'/' if !in_str && b.get(i + 1) == Some(&b'/') => {
+                            cut = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(why) = python_launch(&l[..cut]) {
+                    bad.push(format!("{rel}:{}: {why}", n + 1));
+                }
+            }
+        }
+    }
+    assert!(files > 500, "only {files} Rust files found: is the scan broken?");
+    assert!(bad.is_empty(), "Python in a runtime path (the user's rule: Rust + SYCL only; Python only in reference/):\n  {}", bad.join("\n  "));
+}
+
+/// The scan's shapes: the PyTorch enrolments it replaced are caught, a process table naming python is not
+#[test]
+fn the_python_scan_reads_each_shape() {
+    for line in [
+        r#"    a.extend([ce.image.clone(), "python3".into(), "/tool/enroll.py".into(), "/model".into()]);"#,
+        r#"    a.extend([ce.image.clone(), "bash".into(), "-c".into(), "source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1; exec python3 \"$@\"".into()]);"#,
+        r#"    let site = dir("NS_LIBRA_PYTHON", "PyTorch installed with pip --target")?;"#,
+        r#"    let torch = dir("NS_VXT_TORCH", "PyTorch with XPU")?;"#,
+        r#"    for e in ["PYTHONPATH=/site", "OMP_NUM_THREADS=16"] {"#,
+        r#"    let st = std::process::Command::new("python").arg("x.py").status();"#,
+        r#"    let c = std::process::Command::new("/usr/bin/python3.12");"#,
+        r#"    cmd.args(["run", "ref.py"]);"#,
+    ] {
+        assert!(python_launch(line).is_some(), "not caught: {line}");
+    }
+    for line in [
+        r#"        let what = if matches!(prog.as_str(), "python" | "python3" | "node") { args.get(1).map(|a| base(a)).unwrap_or(prog) } else { prog };"#,
+        r#"    log(format!("bake: no texture.npy yet - run ref_paint.py bake --mesh {}", obj.display()));"#,
+        r#"    fn json_as_python_dumps_it() {"#,
+        r#"    let mut o = Options { steps: 800, ..Default::default() };"#,
+    ] {
+        assert!(python_launch(line).is_none(), "caught wrongly: {line} ({:?})", python_launch(line));
+    }
 }

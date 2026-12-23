@@ -18,13 +18,15 @@
 //! from a recording (vllm-omni refuses ref_audio for it: "The open-source variant only supports preset voices"); its
 //! prompt has no instruction, so no voice is designed or directed, and no vocal events are read. A request's style is
 //! its preset voice (casual, cheerful, neutral; a language's own speakers) and the guidance. Experimental: a saved
-//! voice's codes fitted through the decoder (reference/voxtraltts/enroll.py; `nextsycl audio voice enroll`), handed in
-//! as the `enrolled` option, are its prompt instead of a preset's rows - docs/ports/voxtraltts.md has the gate.
+//! voice's codes fitted through the decoder on the GPU (enrol.rs, the method of reference/voxtraltts/enroll.py;
+//! `nextsycl audio voice enroll`), handed in as the `enrolled` option, are its prompt instead of a preset's rows -
+//! docs/ports/voxtraltts.md has the gate.
 //!
 //! License: the weights, the voices and what they make are CC BY-NC 4.0 (non-commercial).
 
 pub mod check;
 pub mod codec;
+pub mod enrol;
 mod ffi;
 pub mod flow;
 pub mod lm;
@@ -68,7 +70,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "steps", env: "NS_VXT_STEPS", value: "7", help: "the flow's Euler steps a frame (upstream's 7; fewer is faster, the model is trained for 7)",
                    at: At::Both },
     EngineOption { name: "enrolled", env: "NS_VXT_ENROLLED", value: "FILE.npy",
-                   help: "experimental: a voice's fitted codes [F, 37] (reference/voxtraltts/enroll.py) as the voice instead of a preset", at: At::Both },
+                   help: "experimental: a voice's fitted codes [F, 37] (nextsycl audio voice enroll) as the voice instead of a preset", at: At::Both },
 ];
 
 /// The languages it speaks, each with the preset voice a request in it that names none gets
@@ -414,7 +416,7 @@ impl AudioEngine for VoxtralTts {
     }
 }
 
-/// An enrolled voice's codes: a .npy [F, 37] of whole numbers (enroll.py's), each in its codebook's range
+/// An enrolled voice's codes: a .npy [F, 37] of whole numbers (enrol.rs's, or enroll.py's), each in its codebook's range
 pub fn enrolled_codes(path: &Path) -> Result<Vec<Vec<i32>>> {
     let (shape, v) = check::read_npy(path)?;
     if shape.len() != 2 || shape[1] != 1 + ACOUSTIC || shape[0] == 0 || shape[0] > 1000 {

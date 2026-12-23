@@ -86,3 +86,84 @@ pub fn check(rc: c_int, what: &str) -> nextsycl_core::Result<()> {
     let why = nextsycl_core::api().map(|a| a.error()).unwrap_or_default();
     Err(nextsycl_core::Error(format!("{what}: {why}")))
 }
+
+/// The enrolment kernels (kernels/audio/voxtraltts/silo/vxf.h, the silo dist/silo/libnextsycl-voxtraltts.so): the
+/// codec decoder's forward pass with its activations kept, its backward pass, and the STFT / mel losses, float32
+#[allow(clippy::type_complexity)]
+pub struct Vxf {
+    pub supported: unsafe extern "C" fn(i64, i64) -> c_int,
+    pub gemm: unsafe extern "C" fn(G, c_int, c_int, i64, i64, i64, f32, *const f32, i64, *const f32, i64, f32, *mut f32, i64, c_int) -> c_int,
+    pub rms: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *const f32, f32, *mut f32, i64, *mut f32) -> c_int,
+    pub rms_bwd: unsafe extern "C" fn(G, *const f32, i64, *const f32, i64, i64, i64, *const f32, *const f32, *mut f32, i64, c_int) -> c_int,
+    pub attn: unsafe extern "C" fn(G, *const f32, i64, *const f32, i64, *const f32, i64, i64, i64, i64, i64, *mut f32, *mut f32) -> c_int,
+    pub attn_bwd: unsafe extern "C" fn(G, *const f32, *const f32, i64, *const f32, i64, *const f32, i64, *const f32, i64, i64, i64, i64, *mut f32, *mut f32,
+                                       i64, *mut f32, i64, *mut f32, i64) -> c_int,
+    pub swiglu: unsafe extern "C" fn(G, *const f32, i64, i64, *mut f32) -> c_int,
+    pub swiglu_bwd: unsafe extern "C" fn(G, *const f32, *const f32, i64, i64, *mut f32) -> c_int,
+    pub scale_add: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, i64, i64, *mut f32) -> c_int,
+    pub scale: unsafe extern "C" fn(G, *const f32, *const f32, i64, i64, *mut f32) -> c_int,
+    pub unfold: unsafe extern "C" fn(G, *const f32, i64, i64, i64, i64, c_int, *mut f32) -> c_int,
+    pub fold: unsafe extern "C" fn(G, *const f32, i64, i64, i64, i64, c_int, *mut f32) -> c_int,
+    pub up_fold: unsafe extern "C" fn(G, *const f32, i64, i64, i64, i64, *mut f32) -> c_int,
+    pub up_unfold: unsafe extern "C" fn(G, *const f32, i64, i64, i64, i64, *mut f32) -> c_int,
+    pub frames: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *const f32, i64, *mut f32) -> c_int,
+    pub frames_bwd: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *const f32, i64, *mut f32, c_int) -> c_int,
+    pub mag: unsafe extern "C" fn(G, *const f32, *const f32, i64, f32, *mut f32) -> c_int,
+    pub mag_bwd: unsafe extern "C" fn(G, *const f32, *const f32, *const f32, i64, f32, *mut f32, *mut f32) -> c_int,
+    pub sum: unsafe extern "C" fn(G, c_int, *const f32, *const f32, i64, f32, *mut f32) -> c_int,
+    pub grad: unsafe extern "C" fn(G, c_int, *const f32, *const f32, i64, f32, f32, *mut f32, c_int) -> c_int,
+    pub log: unsafe extern "C" fn(G, *const f32, i64, f32, *mut f32) -> c_int,
+    pub argmin: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *const f32, *mut i32) -> c_int,
+}
+
+// SAFETY: function pointers into the silo library, which stays loaded for the process.
+unsafe impl Send for Vxf {}
+unsafe impl Sync for Vxf {}
+
+/// The enrolment kernels (an error without the silo: enrolment has no shared fallback)
+pub fn vxf() -> nextsycl_core::Result<&'static Vxf> {
+    static VXF: OnceLock<std::result::Result<Vxf, String>> = OnceLock::new();
+    VXF.get_or_init(|| {
+        let lib = nextsycl_core::silo("voxtraltts").map_err(|e| e.0)?
+            .ok_or("Voxtral's enrolment runs on the voxtraltts silo (dist/silo/libnextsycl-voxtraltts.so: ./build.sh kernels; not with NS_SILO=0)")?;
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = lib.symbol($name);
+                if p.is_null() {
+                    return Err(format!("{}: no {} (rebuild it: ./build.sh kernels)", lib.path.display(), $name));
+                }
+                // SAFETY: the symbol is declared in vxf.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }
+            }};
+        }
+        Ok(Vxf {
+            supported: sym!("ns_audio_vxt_fit_supported"),
+            gemm: sym!("ns_audio_vxt_fit_gemm"),
+            rms: sym!("ns_audio_vxt_fit_rms"),
+            rms_bwd: sym!("ns_audio_vxt_fit_rms_bwd"),
+            attn: sym!("ns_audio_vxt_fit_attn"),
+            attn_bwd: sym!("ns_audio_vxt_fit_attn_bwd"),
+            swiglu: sym!("ns_audio_vxt_fit_swiglu"),
+            swiglu_bwd: sym!("ns_audio_vxt_fit_swiglu_bwd"),
+            scale_add: sym!("ns_audio_vxt_fit_scale_add"),
+            scale: sym!("ns_audio_vxt_fit_scale"),
+            unfold: sym!("ns_audio_vxt_fit_unfold"),
+            fold: sym!("ns_audio_vxt_fit_fold"),
+            up_fold: sym!("ns_audio_vxt_fit_up_fold"),
+            up_unfold: sym!("ns_audio_vxt_fit_up_unfold"),
+            frames: sym!("ns_audio_vxt_fit_frames"),
+            frames_bwd: sym!("ns_audio_vxt_fit_frames_bwd"),
+            mag: sym!("ns_audio_vxt_fit_mag"),
+            mag_bwd: sym!("ns_audio_vxt_fit_mag_bwd"),
+            sum: sym!("ns_audio_vxt_fit_sum"),
+            grad: sym!("ns_audio_vxt_fit_grad"),
+            log: sym!("ns_audio_vxt_fit_log"),
+            argmin: sym!("ns_audio_vxt_fit_argmin"),
+        })
+    })
+    .as_ref()
+    .map_err(|e| nextsycl_core::Error(e.clone()))
+}
