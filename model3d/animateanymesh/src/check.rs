@@ -11,6 +11,11 @@
 //!   ode     noise + f0 + tokens           -> traj_S.npy, samples.npy (the whole flow)
 //!   dec     samples + embed_nb            -> out.npy (16 frames)
 //! ```
+//!
+//! And one stage that needs no dumps, `kernels` (any mesh: --mesh FILE): the farthest points of the engine's chunked
+//! kernel, of its one-group kernel (the old one) and of the CPU (`fps::plain`) must be the same rows, as far as each
+//! goes; the silo's attention against the engine's own kernel and the CPU (float64) on every attention shape the model
+//! runs, at the mesh's sizes (random inputs, at most KERNEL_ROWS query rows of each: the rows are independent).
 
 use std::path::Path;
 use std::time::Instant;
@@ -129,6 +134,13 @@ pub fn run(m: &AnimateAnyMesh, dir: &Path, stages: &[&str], mesh: Option<&Path>,
         let (_, want) = read_npy(&dir.join("f0.npy"))?;
         note(line("enc f0", &f0.to_f32()?, &want, log));
     }
+    if stages.contains(&"kernels") {
+        let path = mesh.ok_or_else(|| Error("the kernels stage reads a mesh: --mesh FILE".into()))?;
+        note(kernels(m, path, log)?);
+    }
+    if !stages.iter().any(|s| ["clip", "dit", "ode", "dec"].contains(s)) {
+        return Ok(worst);
+    }
     let (_, tokens) = read_npy(&dir.join("tokens.npy"))?;
     let ids: Vec<u32> = tokens.iter().map(|x| *x as u32).collect();
     if stages.contains(&"clip") {
@@ -216,6 +228,139 @@ pub fn run(m: &AnimateAnyMesh, dir: &Path, stages: &[&str], mesh: Option<&Path>,
         }
         let (_, want) = read_npy(&dir.join("out.npy"))?;
         note(line("dec frames", &got, &want, log));
+    }
+    Ok(worst)
+}
+
+/// An attention shape the kernels stage runs: (what, sequences, query rows, key rows, heads, head width, row stride,
+/// head stride, out row)
+type Shape = (&'static str, usize, usize, usize, usize, usize, usize, usize, usize);
+
+/// Query rows of each attention shape the kernels stage compares (all of them are timed)
+pub const KERNEL_ROWS: usize = 4096;
+/// Picks the one-group farthest-points kernel makes in the kernels stage (its picks are a prefix of the full walk's)
+pub const ONE_GROUP_PICKS: usize = 1024;
+/// Picks the CPU makes there
+pub const CPU_PICKS: usize = 24;
+/// Query rows of each attention shape the CPU computes there
+pub const CPU_ROWS: usize = 4;
+
+/// The picks of `got` against `want`: how many agree from the start, and a line saying so
+fn agree(got: &[i32], want: &[i32]) -> (usize, String) {
+    let same = got.iter().zip(want).take_while(|(a, b)| a == b).count();
+    let n = got.len().min(want.len());
+    (same, if same == n { "the same rows".to_string() } else { format!("DIFFERENT from pick {same}: {} here, {} there", got[same], want[same]) })
+}
+
+/// The silo's kernels against the engine's own on a mesh's own sizes: 0 when the picks are the same, else 1; at
+/// least the attention's worst difference (of the output's largest value)
+pub fn kernels(m: &AnimateAnyMesh, path: &Path, log: &mut dyn FnMut(String)) -> Result<f64> {
+    let bytes = std::fs::read(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    let mesh = nextsycl_model3d::read_mesh(&bytes).map_err(Error)?;
+    let p = prep::prepare(&mesh);
+    let (sh, _) = m.shape(&p)?;
+    let (n, l) = (sh.n, sh.l);
+    let k = m.trajectory_tokens(n, None)?.min(n);
+    log(format!("kernels      {n} vertices ({l} rows), {k} trajectory tokens; silo {}",
+                m.ops.k.silo().map_or("none".to_string(), |s| s.path.display().to_string())));
+    let mut worst = 0f64;
+    let sync = || m.ops.gpu.sync();
+    // the farthest points
+    sync()?;
+    let t0 = Instant::now();
+    let eng = m.farthest(&sh, k, &mut |_, _| Ok(()))?;
+    log(format!("fps chunked  {k} picks in chunks of {}: {:.2} s", crate::FPS_CHUNK, t0.elapsed().as_secs_f64()));
+    let k1 = k.min(ONE_GROUP_PICKS);
+    let dist = m.ops.buf(n)?;
+    let idx = DevBuf::new(&m.ops.gpu, k1 * 4)?;
+    sync()?;
+    let t0 = Instant::now();
+    m.ops.k.fps_one(&sh.embed, n, vae::DIM, k1, &dist, &idx)?;
+    let mut b = vec![0u8; k1 * 4];
+    idx.read(0, &mut b)?;
+    let one: Vec<i32> = b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let (same, line) = agree(&one, &eng);
+    log(format!("fps one      {k1} picks in one work-group (the old kernel): {:.2} s; against the chunked kernel's: {line}", t0.elapsed().as_secs_f64()));
+    if same < k1 {
+        worst = worst.max(1.0);
+    }
+    let x = sh.embed.to_f32()?;
+    let k2 = k.min(CPU_PICKS);
+    let cpu = crate::fps::plain(&x[..n * vae::DIM], n, vae::DIM, k2);
+    let (same, line) = agree(&cpu, &eng);
+    log(format!("fps cpu      {k2} picks: {line}"));
+    if same < k2 {
+        worst = worst.max(1.0);
+    }
+    // every attention shape: (what, sequences, query rows, key rows, heads, head width, row stride, head stride, out row)
+    let s = k + crate::clip::CTX;
+    let shapes: [Shape; 4] = [
+        ("dit", 2, s, s, 8, 64, 3 * dit::WIDTH, 3 * 64, dit::WIDTH),
+        ("vae enc", 1, k, l, 1, vae::DIM, vae::DIM, vae::DIM, vae::DIM),
+        ("vae dec", 1, k, k, 8, 64, 8 * 64, 64, 8 * 64),
+        ("vae final", 1, n, k, 1, 2 * vae::DIM, 2 * vae::DIM, 2 * vae::DIM, 2 * vae::DIM),
+    ];
+    for (i, &(what, nb, sq, skv, h, d, row, head, orow)) in shapes.iter().enumerate() {
+        // the DiT's q, k and v packed in one buffer (k one head width on, v two), the others three buffers
+        let i = i as u64;
+        // (a view does not own its memory: qkv lives to the loop's end)
+        let qkv = DevBuf::from_f32(&m.ops.gpu, &crate::ops::noise(11 + i, if what == "dit" { nb * skv * row } else { 1 }))?;
+        let (q, kb, vb) = if what == "dit" {
+            (qkv.view(0, qkv.len)?, qkv.view(d * 4, qkv.len - d * 4)?, qkv.view(2 * d * 4, qkv.len - 2 * d * 4)?)
+        } else {
+            (DevBuf::from_f32(&m.ops.gpu, &crate::ops::noise(11 + i, nb * sq * row))?,
+             DevBuf::from_f32(&m.ops.gpu, &crate::ops::noise(21 + i, nb * skv * row))?,
+             DevBuf::from_f32(&m.ops.gpu, &crate::ops::noise(31 + i, nb * skv * row))?)
+        };
+        let scale = 1.0 / (d as f32).sqrt();
+        let scratch = m.ops.buf((nb * h * sq * skv).min(64 << 20).max(skv))?;
+        let full = m.ops.buf(nb * sq * orow)?;
+        let run = || m.ops.k.attention((&q, row, head), (&kb, row, head), (&vb, row, head), nb, sq, skv, h, d, d, scale, false, &scratch, (&full, orow));
+        run()?;
+        sync()?;
+        let t0 = Instant::now();
+        run()?;
+        sync()?;
+        let tn = t0.elapsed().as_secs_f64();
+        // the engine's kernel on the first rows of the first sequence (each row on its own: the same rows as the full run's)
+        let r = sq.min(KERNEL_ROWS);
+        let want = m.ops.buf(r * orow)?;
+        let t0 = Instant::now();
+        m.ops.k.attention_engine((&q, row, head), (&kb, row, head), (&vb, row, head), 1, r, skv, h, d, d, scale, false, &scratch, (&want, orow))?;
+        sync()?;
+        let to = t0.elapsed().as_secs_f64() * (nb * sq) as f64 / r as f64;
+        let got = full.to_f32()?;
+        let want = want.to_f32()?;
+        let got = &got[..r * orow];
+        let peak = want.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-30) as f64;
+        let max_diff = got.iter().zip(&want).fold(0f64, |a, (g, w)| a.max((g - w).abs() as f64));
+        let (rel, _, _) = compare(got, &want);
+        // and both against the CPU (float64) on a few rows
+        let (qh, kh, vh) = (q.to_f32()?, kb.to_f32()?, vb.to_f32()?);
+        let mut cpu_worst = [0f64; 2];
+        for i in (0..r).step_by((r / CPU_ROWS).max(1)).take(CPU_ROWS) {
+            for hh in 0..h {
+                let qr = &qh[i * row + hh * head..][..d];
+                let sc: Vec<f64> = (0..skv).map(|j| {
+                    let kr = &kh[j * row + hh * head..][..d];
+                    qr.iter().zip(kr).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() * scale as f64
+                }).collect();
+                let mx = sc.iter().fold(f64::MIN, |a, &b| a.max(b));
+                let e: Vec<f64> = sc.iter().map(|s| (s - mx).exp()).collect();
+                let sum: f64 = e.iter().sum();
+                for c in 0..d {
+                    let o = (0..skv).map(|j| e[j] * vh[j * row + hh * head + c] as f64).sum::<f64>() / sum;
+                    for (w, v) in cpu_worst.iter_mut().zip([got[i * orow + hh * d + c], want[i * orow + hh * d + c]]) {
+                        *w = w.max((v as f64 - o).abs() / peak);
+                    }
+                }
+            }
+        }
+        log(format!("attn {what:<9} against the CPU on {CPU_ROWS} rows: the silo's {:.2e}, the engine's {:.2e} (of the peak)", cpu_worst[0], cpu_worst[1]));
+        worst = worst.max(cpu_worst[0]);
+        log(format!("attn {what:<9} {nb} x {sq} over {skv}, {h} x {d}: {:.1} ms (the engine's kernel ~{:.1} ms, {:.1}x); max diff {:.2e} of the peak, rel rms {rel:.2e}",
+                    tn * 1e3, to * 1e3, to / tn, max_diff / peak));
+        worst = worst.max(max_diff / peak);
     }
     Ok(worst)
 }

@@ -40,8 +40,19 @@ int ns_model3d_aam_csr_attention(ns_gpu* g, const float* q, const float* k, cons
                                  const int32_t* cols, float scale, float* out);
 /* Farthest point sampling of x [N, D] (pytorch3d's: start at row 0; each next the row farthest, by squared distance
  * summed feature by feature in float32, from those taken; the first such row on ties). idx [K] int32 (K <= N);
- * dist: N floats of scratch. One work-group. */
+ * dist: N floats of scratch. One work-group, every pick in one launch: the plain reference the chunked one below
+ * is checked against (a 150K-vertex mesh's 19K picks take minutes in it, and nothing can stop it). */
 int ns_model3d_aam_fps(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t K, float* dist, int32_t* idx);
+/* The same picks in chunks the host drives: the floats of work memory it needs for (N, D, K) (-1: shapes it does not
+ * take: 0 < K <= N < 2^31, 0 < D <= 1024) */
+int64_t ns_model3d_aam_fps_work(int64_t N, int64_t D, int64_t K);
+/* Starts it: x transposed into the work memory (work: ns_model3d_aam_fps_work floats, 8-byte aligned), every distance
+ * at FLT_MAX, idx[0] = 0. */
+int ns_model3d_aam_fps_begin(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t K, float* work, int32_t* idx);
+/* Picks from .. to - 1 (1 <= from <= to <= K), a launch a pick over the whole GPU (a work-item a row); each pick's
+ * row is idx[pick], written by the next pick's launch, the last one's when to = K. Only queued: the caller syncs
+ * between chunks (and may stop there: a cancel). Calls with from = the last call's to, in order. */
+int ns_model3d_aam_fps_steps(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t K, float* work, int32_t* idx, int64_t from, int64_t to);
 /* out [R, C] = x[idx[r]] for idx int32 [R] */
 int ns_model3d_aam_gather(ns_gpu* g, const float* x, const int32_t* idx, int64_t R, int64_t C, float* out);
 /* The flow's model input, both halves of the CFG batch: out [2K, C] rows k and K + k = (f0[k] [F] | y[k][F:]) */

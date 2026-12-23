@@ -8,6 +8,7 @@
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 #include <limits>
 
 namespace {
@@ -15,6 +16,25 @@ inline float gelu_erf(float v) {
     return 0.5f * v * (1.0f + sycl::erf(v * 0.7071067811865476f));
 }
 }  // namespace
+
+// The chunked farthest points: work = xt [D, N] (x transposed: a sub-group's loads one run of a row) | dist [N] |
+// (a float to align) | keys uint64 [K]. A pick's key is the atomic max over the work-groups' best of (the distance's
+// bits << 32 | 0xffffffff - row): distances are never negative, so their bits order as they do, and on a tie the
+// first row wins - the one-group kernel's choice.
+namespace fps {
+inline int64_t keys_at(int64_t N, int64_t D) {
+    return (N * D + N + 1) / 2 * 2;
+}
+inline uint64_t key(float d, int64_t row) {
+    return ((uint64_t) sycl::bit_cast<uint32_t>(d) << 32) | (uint64_t) (0xffffffffu - (uint32_t) row);
+}
+inline int32_t row_of(uint64_t k) {
+    return (int32_t) (0xffffffffu - (uint32_t) (k % 0x100000000ull));
+}
+inline bool takes(int64_t N, int64_t D, int64_t K) {
+    return N > 0 && N < INT_MAX && D > 0 && D <= 1024 && K > 0 && K <= N;
+}
+}  // namespace fps
 
 extern "C" {
 
@@ -247,6 +267,67 @@ int ns_model3d_aam_fps(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t 
             }
         });
     });
+    return 0;
+    NS_CATCH
+}
+
+int64_t ns_model3d_aam_fps_work(int64_t N, int64_t D, int64_t K) {
+    return fps::takes(N, D, K) ? fps::keys_at(N, D) + 2 * K : -1;
+}
+
+int ns_model3d_aam_fps_begin(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t K, float* work, int32_t* idx) {
+    NS_TRY
+    if (!fps::takes(N, D, K)) return ns_fail("ns_model3d_aam_fps_begin: 0 < K <= N < 2^31, 0 < D <= 1024");
+    if (((uintptr_t) work & 7) != 0) return ns_fail("ns_model3d_aam_fps_begin: work memory not 8-byte aligned");
+    float* xt = work;
+    float* dist = work + N * D;
+    uint64_t* keys = reinterpret_cast<uint64_t*>(work + fps::keys_at(N, D));
+    g->q.parallel_for(sycl::range<2>((size_t) D, (size_t) N), [=](sycl::id<2> i) { xt[i[0] * N + i[1]] = x[i[1] * D + i[0]]; });
+    g->q.parallel_for(sycl::range<1>((size_t) std::max(N, K)), [=](sycl::id<1> i) {
+        const int64_t p = i[0];
+        if (p < N) dist[p] = std::numeric_limits<float>::max();
+        if (p < K) keys[p] = p == 0 ? fps::key(0.0f, 0) : 0;
+        if (p == 0) idx[0] = 0;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_model3d_aam_fps_steps(ns_gpu* g, const float* x, int64_t N, int64_t D, int64_t K, float* work, int32_t* idx, int64_t from, int64_t to) {
+    NS_TRY
+    if (!fps::takes(N, D, K) || from < 1 || from > to || to > K) return ns_fail("ns_model3d_aam_fps_steps: 1 <= from <= to <= K <= N, 0 < D <= 1024");
+    constexpr int WG = 256;
+    const int64_t nwg = (N + WG - 1) / WG;
+    const float* xt = work;
+    float* dist = work + N * D;
+    uint64_t* keys = reinterpret_cast<uint64_t*>(work + fps::keys_at(N, D));
+    for (int64_t kk = from; kk < to; ++kk) {
+        g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (nwg * WG)), sycl::range<1>(WG)), [=](sycl::nd_item<1> it) {
+#pragma clang fp contract(off) reassociate(off)
+            const int64_t p = it.get_global_id(0);
+            const int64_t cur = fps::row_of(keys[kk - 1]);
+            if (p == 0) idx[kk - 1] = (int32_t) cur;
+            const float* sel = x + cur * D;
+            uint64_t best = 0;
+            if (p < N) {
+                float s = 0.0f;
+                for (int64_t d = 0; d < D; ++d) {
+                    const float diff = sel[d] - xt[d * N + p];
+                    const float sq = diff * diff;
+                    s = s + sq;
+                }
+                const float dd = sycl::fmin(s, dist[p]);
+                dist[p] = dd;
+                best = fps::key(dd, p);
+            }
+            const uint64_t m = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<uint64_t>());
+            if (it.get_local_id(0) == 0) {
+                sycl::atomic_ref<uint64_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> a(keys[kk]);
+                a.fetch_max(m);
+            }
+        });
+    }
+    if (to == K) g->q.single_task([=]() { idx[K - 1] = fps::row_of(keys[K - 1]); });
     return 0;
     NS_CATCH
 }

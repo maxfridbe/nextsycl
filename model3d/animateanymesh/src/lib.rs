@@ -18,6 +18,7 @@ pub mod check;
 pub mod clip;
 pub mod dit;
 mod ffi;
+pub mod fps;
 pub mod ops;
 pub mod prep;
 pub mod prof;
@@ -143,17 +144,48 @@ impl AnimateAnyMesh {
         Ok((vae::Shape { n, l, embed }, e0))
     }
 
+    /// The trajectory tokens for `n` vertices: a request's `traj`, else the engine's setting, else the reference's
+    /// max(512, n / 8)
+    pub fn trajectory_tokens(&self, n: usize, traj: Option<&str>) -> Result<usize> {
+        Ok(match traj {
+            Some(v) => v.parse::<usize>().map_err(|_| Error(format!("traj: {v:?} is not a count")))?,
+            None => self.traj.unwrap_or_else(|| MIN_TRAJ.max(n / 8)),
+        }.max(1))
+    }
+
     /// The trajectory tokens of a shape: farthest points of its vertices' embeddings, the first one replaced by a
     /// random vertex (as the reference's replace_negative_indices does: it takes index 0 for "none"), and random
     /// vertices past the vertex count
     pub fn sample_tokens(&self, sh: &vae::Shape, k: usize, seed: u64) -> Result<(Vec<i32>, Vec<i32>)> {
-        let kk = k.min(sh.n);
-        let dist = self.ops.buf(sh.n)?;
+        self.sample_tokens_with(sh, k, seed, &mut |_, _| Ok(()))
+    }
+
+    /// The farthest points alone (the raw picks), in chunks of FPS_CHUNK picks with a wait for the GPU between,
+    /// `picked(done, of)` told after each (its error stops the sampling there: a cancel)
+    pub fn farthest(&self, sh: &vae::Shape, k: usize, picked: &mut dyn FnMut(usize, usize) -> Result<()>) -> Result<Vec<i32>> {
+        let (n, d) = (sh.n, vae::DIM);
+        let kk = k.min(n);
+        if kk == 0 {
+            return Ok(Vec::new());
+        }
+        let work = self.ops.buf(self.ops.k.fps_work(n, d, kk)?)?;
         let idx = DevBuf::new(&self.ops.gpu, kk * 4)?;
-        self.ops.k.fps(&sh.embed, sh.n, vae::DIM, kk, &dist, &idx)?;
+        self.ops.k.fps_begin(&sh.embed, n, d, kk, &work, &idx)?;
+        for (from, to) in fps_chunks(kk) {
+            self.ops.k.fps_steps(&sh.embed, n, d, kk, &work, &idx, from, to)?;
+            self.ops.gpu.sync()?;
+            picked(to, kk)?;
+        }
         let mut b = vec![0u8; kk * 4];
         idx.read(0, &mut b)?;
-        let raw: Vec<i32> = b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        Ok(b.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+
+    /// sample_tokens with the farthest points' progress as `farthest` takes it
+    pub fn sample_tokens_with(&self, sh: &vae::Shape, k: usize, seed: u64, picked: &mut dyn FnMut(usize, usize) -> Result<()>)
+                              -> Result<(Vec<i32>, Vec<i32>)> {
+        let kk = k.min(sh.n);
+        let raw = self.farthest(sh, k, picked)?;
         let mut rng = ops::Rng::new(seed ^ 0x5eed_f00d);
         let mut out = raw.clone();
         out.resize(k, 0);
@@ -236,6 +268,18 @@ impl AnimateAnyMesh {
     }
 }
 
+/// Picks a farthest-points chunk takes: the host waits for the GPU between chunks and may stop there (a cancel)
+pub const FPS_CHUNK: usize = 256;
+
+/// The chunks (from, to) of the picks 1 .. k (pick 0 is row 0): every pick once, in order, at most FPS_CHUNK each;
+/// one empty chunk (1, 1) when k = 1, so the last index is still written
+pub fn fps_chunks(k: usize) -> Vec<(usize, usize)> {
+    if k <= 1 {
+        return vec![(1, 1)];
+    }
+    (1..k).step_by(FPS_CHUNK).map(|a| (a, (a + FPS_CHUNK).min(k))).collect()
+}
+
 /// torch.linspace(0, 1, n) in float32: the first half counted up from 0, the rest down from 1 (one rounding each:
 /// PyTorch's vector kernel fuses the product and the sum)
 pub fn linspace(n: usize) -> Vec<f32> {
@@ -291,15 +335,15 @@ impl Model3dEngine for AnimateAnyMesh {
         }
         let p = prep::prepare(&req.mesh);
         let n = p.verts.len();
-        let k = match req.extra.get("traj") {
-            Some(v) => v.parse::<usize>().map_err(|_| Error(format!("traj: {v:?} is not a count")))?,
-            None => self.traj.unwrap_or_else(|| MIN_TRAJ.max(n / 8)),
-        }.max(1);
+        let k = self.trajectory_tokens(n, req.extra.get("traj").map(String::as_str))?;
         progress(Step { phase: "encode", at: 0, of: 1, seconds: t0.elapsed().as_secs_f64() })?;
         prof::reset_clock(&self.ops.nsd)?;
         let (sh, _) = self.shape(&p)?;
         prof::mark(&self.ops.nsd, "vae shape")?;
-        let (_, idx) = self.sample_tokens(&sh, k, req.seed)?;
+        let (_, idx) = self.sample_tokens_with(&sh, k, req.seed, &mut |at, of| {
+            // (the encode phase counting the picks: the page knows its phases by name)
+            progress(Step { phase: "encode", at: at as u32, of: of as u32, seconds: t0.elapsed().as_secs_f64() })
+        })?;
         prof::mark(&self.ops.nsd, "vae farthest points")?;
         let f0 = self.f0(&sh, &idx)?;
         prof::mark(&self.ops.nsd, "vae encode")?;
@@ -354,6 +398,19 @@ mod tests {
         assert_eq!(t[62], 1.0 - 1.0 / 63.0);
         // where a separate product and sum round twice, torch's (and this) rounds once
         assert_eq!(t[41], 0.650_793_6);
+    }
+
+    #[test]
+    fn farthest_point_chunks_cover_every_pick_once() {
+        for k in [1, 2, 255, 256, 257, 513, 19_000] {
+            let c = fps_chunks(k);
+            assert_eq!(c.first().unwrap().0, 1);
+            assert_eq!(c.last().unwrap().1, k.max(1));
+            for w in c.windows(2) {
+                assert_eq!(w[0].1, w[1].0);
+            }
+            assert!(c.iter().all(|(a, b)| a <= b && b - a <= FPS_CHUNK));
+        }
     }
 
     #[test]

@@ -21,6 +21,9 @@ struct Api {
     attention: unsafe extern "C" fn(G, F, i64, i64, F, i64, i64, F, i64, i64, i64, i64, i64, i64, i64, i64, f32, c_int, O, i64, O, i64) -> c_int,
     csr_attention: unsafe extern "C" fn(G, F, F, F, i64, i64, I, I, f32, O) -> c_int,
     fps: unsafe extern "C" fn(G, F, i64, i64, i64, O, *mut i32) -> c_int,
+    fps_work: unsafe extern "C" fn(i64, i64, i64) -> i64,
+    fps_begin: unsafe extern "C" fn(G, F, i64, i64, i64, O, *mut i32) -> c_int,
+    fps_steps: unsafe extern "C" fn(G, F, i64, i64, i64, O, *mut i32, i64, i64) -> c_int,
     gather: unsafe extern "C" fn(G, F, I, i64, i64, O) -> c_int,
     flow_in: unsafe extern "C" fn(G, F, F, i64, i64, i64, O) -> c_int,
     cfg: unsafe extern "C" fn(G, F, i64, f32, O) -> c_int,
@@ -56,6 +59,9 @@ fn api() -> Result<&'static Api> {
             attention: sym!("ns_model3d_aam_attention"),
             csr_attention: sym!("ns_model3d_aam_csr_attention"),
             fps: sym!("ns_model3d_aam_fps"),
+            fps_work: sym!("ns_model3d_aam_fps_work"),
+            fps_begin: sym!("ns_model3d_aam_fps_begin"),
+            fps_steps: sym!("ns_model3d_aam_fps_steps"),
             gather: sym!("ns_model3d_aam_gather"),
             flow_in: sym!("ns_model3d_aam_flow_in"),
             cfg: sym!("ns_model3d_aam_cfg"),
@@ -99,8 +105,6 @@ pub struct Silo {
     pub path: std::path::PathBuf,
     attention_supported: unsafe extern "C" fn(i64, i64, c_int) -> c_int,
     attention: unsafe extern "C" fn(G, F, i64, i64, F, i64, i64, F, i64, i64, i64, i64, i64, i64, i64, i64, f32, c_int, O, i64, O, i64) -> c_int,
-    fps_supported: unsafe extern "C" fn(i64, i64, i64) -> c_int,
-    fps: unsafe extern "C" fn(G, F, i64, i64, i64, O, *mut i32) -> c_int,
 }
 
 // SAFETY: function pointers into a library that stays loaded for the process.
@@ -129,8 +133,6 @@ pub fn silo() -> Result<Option<&'static Silo>> {
             path: lib.path.clone(),
             attention_supported: sym!("ns_model3d_aam_silo_attention_supported"),
             attention: sym!("ns_model3d_aam_silo_attention"),
-            fps_supported: sym!("ns_model3d_aam_silo_fps_supported"),
-            fps: sym!("ns_model3d_aam_silo_fps"),
         }))
     })
     .as_ref()
@@ -205,6 +207,18 @@ impl K {
         }, "attention")
     }
 
+    /// `attention` in the engine's own kernel, whatever the silo takes (the reference `check` holds the silo to)
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_engine(&self, q: (&DevBuf, usize, usize), k: (&DevBuf, usize, usize), v: (&DevBuf, usize, usize), b: usize, sq: usize, skv: usize,
+                            h: usize, d: usize, dv: usize, scale: f32, causal: bool, scratch: &DevBuf, out: (&DevBuf, usize)) -> Result<()> {
+        // SAFETY: the strides and counts the caller names stay inside its buffers; the scratch's size is passed.
+        check(unsafe {
+            (self.k.attention)(self.g, q.0.fp(), q.1 as i64, q.2 as i64, k.0.fp(), k.1 as i64, k.2 as i64, v.0.fp(), v.1 as i64, v.2 as i64, b as i64,
+                               sq as i64, skv as i64, h as i64, d as i64, dv as i64, scale, causal as c_int, scratch.fp(), scratch.floats() as i64,
+                               out.0.fp(), out.1 as i64)
+        }, "attention")
+    }
+
     /// Attention of each row over its neighbours (`rowptr` [N + 1], `cols` int32 device buffers)
     #[allow(clippy::too_many_arguments)]
     pub fn csr_attention(&self, q: &DevBuf, k: &DevBuf, v: &DevBuf, n: usize, d: usize, rowptr: &DevBuf, cols: &DevBuf, scale: f32, out: &DevBuf) -> Result<()> {
@@ -214,13 +228,40 @@ impl K {
         }, "neighbour attention")
     }
 
-    /// Farthest points of x [N, D]: `k` int32 indices into `idx` (dist: N floats of scratch)
-    pub fn fps(&self, x: &DevBuf, n: usize, d: usize, k: usize, dist: &DevBuf, idx: &DevBuf) -> Result<()> {
-        // SAFETY (both): x holds n d floats, dist n, idx k int32.
-        if let Some(s) = self.silo.filter(|s| unsafe { (s.fps_supported)(n as i64, d as i64, k as i64) } == 1) {
-            return check(unsafe { (s.fps)(self.g, x.fp(), n as i64, d as i64, k as i64, dist.fp(), idx.ptr().cast()) }, "farthest point sampling (silo)");
+    /// Farthest points of x [N, D] in the engine's one-group kernel, every pick in one launch: `k` int32 indices into
+    /// `idx` (dist: N floats of scratch). The reference the chunked kernels are checked against (`check`).
+    pub fn fps_one(&self, x: &DevBuf, n: usize, d: usize, k: usize, dist: &DevBuf, idx: &DevBuf) -> Result<()> {
+        // SAFETY: x holds n d floats, dist n, idx k int32.
+        check(unsafe { (self.k.fps)(self.g, x.fp(), n as i64, d as i64, k as i64, dist.fp(), idx.ptr().cast()) }, "farthest point sampling (one group)")
+    }
+
+    /// The work memory (floats) the chunked farthest points need for x [n, d] and k picks
+    pub fn fps_work(&self, n: usize, d: usize, k: usize) -> Result<usize> {
+        // SAFETY: a pure function of three numbers.
+        let w = unsafe { (self.k.fps_work)(n as i64, d as i64, k as i64) };
+        usize::try_from(w).map_err(|_| Error(format!("farthest point sampling: {k} of {n} rows of {d} is not a shape it takes")))
+    }
+
+    /// Starts the chunked farthest points (`work`: fps_work floats; idx: k int32, idx[0] = 0)
+    #[allow(clippy::too_many_arguments)]
+    pub fn fps_begin(&self, x: &DevBuf, n: usize, d: usize, k: usize, work: &DevBuf, idx: &DevBuf) -> Result<()> {
+        if work.floats() < self.fps_work(n, d, k)? || idx.len < k * 4 || x.floats() < n * d {
+            return Err(Error("farthest point sampling: buffers too small".into()));
         }
-        check(unsafe { (self.k.fps)(self.g, x.fp(), n as i64, d as i64, k as i64, dist.fp(), idx.ptr().cast()) }, "farthest point sampling")
+        // SAFETY: the sizes were checked above.
+        check(unsafe { (self.k.fps_begin)(self.g, x.fp(), n as i64, d as i64, k as i64, work.fp(), idx.ptr().cast()) }, "farthest point sampling")
+    }
+
+    /// Queues picks from .. to - 1 (after fps_begin, in order; idx[k - 1] is written when to = k)
+    #[allow(clippy::too_many_arguments)]
+    pub fn fps_steps(&self, x: &DevBuf, n: usize, d: usize, k: usize, work: &DevBuf, idx: &DevBuf, from: usize, to: usize) -> Result<()> {
+        if work.floats() < self.fps_work(n, d, k)? || idx.len < k * 4 || x.floats() < n * d {
+            return Err(Error("farthest point sampling: buffers too small".into()));
+        }
+        // SAFETY: the sizes were checked above; the kernel checks 1 <= from <= to <= k.
+        check(unsafe {
+            (self.k.fps_steps)(self.g, x.fp(), n as i64, d as i64, k as i64, work.fp(), idx.ptr().cast(), from as i64, to as i64)
+        }, "farthest point sampling")
     }
 
     pub fn gather(&self, x: &DevBuf, idx: &DevBuf, r: usize, c: usize, out: &DevBuf) -> Result<()> {
