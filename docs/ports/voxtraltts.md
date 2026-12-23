@@ -149,14 +149,24 @@ end-of-audio frame) exactly as upstream's `encode_waveforms` + `encode_tokens` w
 ```sh
 nextsycl audio voice enroll NAME [--gpu N] [--steps 2000]     # -> <voices>/NAME/enrolled/voxtral-tts.npy (+ .json, .wav)
 nextsycl audio gen "..." --model voxtral-4b-tts --voice NAME    # (or audio.speak with voice NAME)
+nextsycl audio voxtral-fit --audio FILE --out CODES.npy [--report R.json] [--seed N]   # any recording (parity runs)
+nextsycl audio voxtral-fit --decode CODES.npy --out FILE.wav [--audio REF]           # the fit's decoder on given codes
+nextsycl audio voxtral-fit --check-kernels                                          # the GPU's kernels against the host's
 ```
 
-- **Tool**: `reference/voxtraltts/enroll.py`, PyTorch 2.14 with XPU (`torch.xpu`) on one card, in the build image
-  (its Python 3.14; the wheels installed with `pip install --target`, `NS_VXT_TORCH`), the decoder being vllm-omni's own
-  `VoxtralTTSAudioTokenizer` from the safetensors (`NS_VXT_CHECKPOINT`, `NS_VXT_VLLM_OMNI`). The codec's flash-attn
-  path is stood in by the same ALiBi / causal / window attention on SDPA (its SDPA fallback's `.view` fails on XPU's
-  non-contiguous result). The CLI checks the card's free memory by the front door's count (8 + 1.5 GiB); the front
-  door has no "enroll" button or job placement yet.
+- **Where it runs** (since 2026-12-23): Rust + SYCL on one card, `audio/voxtraltts/src/enrol.rs` on the Voxtral silo's
+  kernels (`kernels/audio/voxtraltts/silo/vxf.h`, `dist/silo/libnextsycl-voxtraltts.so`; enrolment has no shared
+  fallback). The codec decoder's forward pass is written out with its activations kept and its backward pass to the
+  activations (the weights frozen, from the model's own GGUF, expanded to float32 on the card): the causal and
+  transposed convolutions as columns times oneMKL float32 products, the RMS norms, the windowed ALiBi attention and
+  SwiGLU as plain kernels with their backwards. The STFT is torch.stft's (centred, reflect padding, periodic Hann) as a
+  product with the one-sided DFT's cosine and sine tables; the losses and their gradients are kernels. Adam (torch's)
+  and the straight-through quantizers on the host; the nearest codeword on the card. The same math runs on the host in
+  plain Rust (`CpuDev`): the unit tests check the gradient by finite differences on a tiny random decoder, and
+  `--check-kernels` compares the card with it. The PyTorch tool (`reference/voxtraltts/enroll.py`) stays as the parity
+  reference only; no runtime path runs Python (the user's rule, 2026-12-23; an architecture test enforces it). The
+  front door's `audio.voices.enroll` job runs the same command (`--direct`; in the image as `nextsycl-enroll-<gpu>`
+  from a host without oneAPI), reserving 3 GiB on its card.
 - **Parameters**: per 80 ms frame (1,920 samples) a continuous 256-d semantic vector (the decoder sees its nearest VQ
   codeword, straight through; a commitment term 0.25 pulls it there) and 36 continuous acoustic values (tanh, scaled
   to the 21 levels, rounded straight through). Initialised from random codewords and the middle level.
@@ -164,10 +174,34 @@ nextsycl audio gen "..." --model voxtral-4b-tts --voice NAME    # (or audio.spea
   (80 bins); magnitudes floored at 1e-4 (a gated recording's digital silence - 36 % exact zeros in one voice - otherwise
   dominates the log terms).
 - **Schedule**: 2,000 Adam steps, lr 0.05 with a 5 % warm-up and a cosine to 10 %, the first half relaxed (the decoder
-  sees the continuous vectors and unrounded levels), then quantized. Float32 (bf16 autocast is an option).
-- **Time** (B65, 2026-10-17): 61 s for a 6.4 s clip, 90 s for 9.9 s, 131 s for 15 s (the clip is cut at 15 s), plus
-  ~3 s to load; 64 s end to end through `nextsycl audio voice enroll` for the 6.4 s voice. Under the 5-minute goal on
-  the slower card; stage B (a trained encoder) was not needed.
+  sees the continuous vectors and unrounded levels), then quantized (`--steps`, `--relax`, `--lr`, `--commit`,
+  `--seconds`, `--seed`). Float32 (`--mode` 1-3: oneMKL's bf16x3 / bf16x2 / tf32 products, unmeasured). 800 steps
+  with 0.3 relaxed was tried and measured lower (below).
+- **Time** (B70, Rust, 2026-12-23): 2,000 steps take 31 s for a 6.4 s clip, 43 s for 9.9 s, 66 s for 15 s (the clip is
+  cut at 15 s), plus 0.3 s to load the decoder; 800 steps 13 / 17 / 26 s. The PyTorch tool took 61 / 90 / 131 s on the
+  B65 (2,000 steps) and 20 / 23 / 34 s on the B70 (800 steps). Card memory: ~1.5 GiB by the fit's own count.
+
+### The Rust fit against the PyTorch one (2026-12-23)
+
+- **Decoder parity**: the gate's PyTorch codes for keeper decoded by the fit's forward pass from the f16 GGUF match
+  enroll.py's reconstruction to rel 2.4e-4 (max 3e-5), and the losses against the recording to 6-7 digits (log-mel
+  0.37622988 vs 0.37622997); from the q8_0 GGUF (the served file, the fit's default) rel 1.3e-2.
+- **Kernels**: `--check-kernels` on the B70, card against host on the tiny decoder: waveform 5e-7, loss 8e-8, gradient
+  1.5e-4 (relaxed) / 3e-5 (quantized) relative.
+- **Likeness** (WavLM x-vector cosine against the voice's recording, `reference/voxtraltts/gate.py`; Voxtral Q8_0, four
+  English sentences each, seed 1; WER 0 throughout but one word in one keeper line):
+
+| voice | Rust 2,000 seed 0 | Rust 2,000 seed 1 | PyTorch 2,000 (the gate's codes) | Rust 800 / relax 0.3 | PyTorch 800 / relax 0.3 |
+|---|---|---|---|---|---|
+| keeper (6.4 s) | 0.973 | 0.970 | 0.967 | 0.964 | 0.959 |
+| narrator (9.9 s, designed) | 0.917 | 0.965 | 0.960 | 0.899 | 0.935 |
+| cp-631c… (15 s) | 0.947 | 0.952 | 0.937 | 0.935 | 0.944 |
+
+  The Rust fit matches the PyTorch one: within the spread a fit's random start gives (narrator: 0.917 with seed 0,
+  0.965 with seed 1 - and 0.966 fitted through the f16 decoder with seed 0), above the nearest presets (0.952 / 0.902 /
+  0.813 in the gate). The fit's own reconstruction (log-mel) is the PyTorch fit's: 0.374 / 0.368 / 0.618 at 2,000 steps
+  against enroll.py's 0.376 / 0.341 / 0.602. Listen before relying on a voice; a weak one may enroll better with
+  another `--seed`.
 
 ### The gate
 

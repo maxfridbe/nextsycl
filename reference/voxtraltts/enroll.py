@@ -1,5 +1,6 @@
 """Encoderless enrolment for Voxtral 4B TTS (experimental): a voice's codes fitted to its recording through the codec's
-released decoder, on the GPU (PyTorch XPU) - docs/proposals/voxtral-encoderless-clone.md, stage A.
+released decoder, on the GPU (PyTorch XPU) - docs/proposals/voxtral-encoderless-clone.md, stage A. A check script
+only: nextsycl's enrolment is the Rust + SYCL port of this fit (audio/voxtraltts/src/enrol.rs), measured against it.
 
 The open checkpoint has the codec's decoder but not its encoder, so a recording cannot be turned into the frames of
 codes the backbone is prompted with. Here the codes are searched for instead: per 80 ms frame (1,920 samples) a continuous 256-d

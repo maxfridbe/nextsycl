@@ -1,7 +1,9 @@
 # Goal: voice cloning for Voxtral TTS without its encoder, on the GPU
 
 Status: **stage A done, shipped as experimental** (2026-10-17): `nextsycl audio voice enroll`, the gate's table and the
-prior's sweep in `docs/ports/voxtraltts.md`. Stage B not needed (A takes 1-2 minutes a voice on a B65).
+prior's sweep in `docs/ports/voxtraltts.md`. Stage B not needed (A takes 1-2 minutes a voice on a B65). Since
+2026-12-23 the fit is Rust + SYCL (`audio/voxtraltts/src/enrol.rs`, 31-66 s a voice on a B70); the PyTorch plan below
+is how it was first done, and enroll.py stays as the parity reference.
 Source of the idea: <https://bbioon.com/blog/fixing-voxtral-voice-cloning-without-an-encoder>.
 
 ## The problem

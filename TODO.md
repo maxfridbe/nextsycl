@@ -727,7 +727,8 @@ of IQ2_XXS instead could win twice.
       20 preset voices (no clone / design / instructions: the open weights have no encoder); Tekken in nextsycl_tok;
       checked against vllm-omni's code (f16: teacher-forced hidden 3-6e-4, flow 1e-6, codec 5.5e-4). B70 30 frames/s
       (2.4x real time). Encoderless enrolment (experimental, stage A of docs/proposals/voxtral-encoderless-clone.md):
-      `audio voice enroll` fits a saved voice's codes with PyTorch XPU (1-2 min a voice, B65); likeness 0.956-0.968 vs
+      `audio voice enroll` fits a saved voice's codes on the GPU (Rust + SYCL since 2026-12-23, 31-66 s a voice on a B70;
+      first PyTorch XPU, 1-2 min a voice, B65); likeness 0.956-0.968 vs
       the nearest preset's 0.813-0.952, WER 0. Next: an "enroll" button / job placement in the front door; the flow in
       int8 or a per-frame graph
 - [x] Qwen3.8-27B (llm/qwen35, 2026-10-10): the dense qwen35 graph (gated DeltaNet + gated full attention, dense

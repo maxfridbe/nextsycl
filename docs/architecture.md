@@ -736,7 +736,8 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   layer-scaled residuals Qwen3-TTS's. Decoded in 375-frame chunks. Per-request option: `NS_VXT_STEPS` (`--opt-steps`,
   or a request's `steps`), `NS_VXT_ENROLLED` (a saved voice's fitted codes, set by the audio server for an enrolled
   voice). No clone from a recording, design or instructions: the open weights have no audio encoder; saved voices are
-  enrolled by `nextsycl audio voice enroll` (PyTorch XPU, `reference/voxtraltts/enroll.py`: experimental).
+  enrolled by `nextsycl audio voice enroll` (experimental: their codes fitted through the decoder on the GPU,
+  `audio/voxtraltts/src/enrol.rs` on the voxtraltts silo's `vxf.h` kernels; reference/voxtraltts/enroll.py the parity check).
 
 - **YuE2** (`audio/yue2`; [ports/yue2.md](ports/yue2.md)): an AR-NAR Mixture-of-Transformers (28 layers of 2048) writing a
   score and semantic codes, then flow-matched latents, YuE2-Vae's 48 kHz stereo, SheetSage2 for a recording's score. Its

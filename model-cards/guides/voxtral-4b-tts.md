@@ -26,7 +26,7 @@ voices speak more loosely than the neutral ones.
 
 ## Enrolled voices (experimental)
 A saved voice enrolled for Voxtral (`nextsycl audio voice enroll NAME`: its codes fitted to its recording through the
-codec's decoder, a minute or two on a GPU) is spoken with `voice: NAME`. It sounds closer to the speaker than any
+codec's decoder, about a minute on a GPU) is spoken with `voice: NAME`. It sounds closer to the speaker than any
 preset, but less close than a model that clones from the recording (VoxCPM2, Breeze TTS 2); a voice not enrolled is
 refused here. Only enroll voices you have the speaker's consent for.
 

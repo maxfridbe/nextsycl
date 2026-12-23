@@ -231,7 +231,8 @@ nextsycl audio check <reference dump dir> --model libra-tts [--stages prompt,fra
   (cosine 1.000000; the loss curve within 1e-4) on five fits; a 15 s saved voice's 150 steps take 5.5 s on the B70
   and 9 s on the B65 (enroll.py: 64-78 s on 16 CPU threads), ~7 s from the command on the host with the container's
   start. The recording's codes are the codec's encoder's (identical to the reference tokenizer's in 2,375 of 2,377
-  frames checked). The CPU fit stays as `--python`. The front door's job takes it too (`audio.voices.enroll`
+  frames checked). The CPU fit is reference/libratts/enroll.py, a check script (no `--python` path: no PyTorch in a
+  runtime path since 2026-12-23). The front door's job takes it too (`audio.voices.enroll`
   with a libra-tts model: wired, not tried on the live door).
 
 ## Breeze TTS 2
@@ -524,7 +525,7 @@ picks that language's voice. **What it does not do**: the open checkpoint ships 
 (no `audio_tokenizer.encoder_blocks` / `input_proj` tensors; vllm-omni refuses `ref_audio` for it), and its prompt has
 no instruction - so **no cloning from a recording, no voice design or direction, no vocal events**. **Experimental:**
 a saved voice can be **enrolled** (`nextsycl audio voice enroll NAME`: its codes fitted through the released decoder
-with PyTorch XPU, ~1-2 minutes a voice on a B65) and is then spoken as `--voice NAME`; it measured closer to the
+on the GPU in Rust + SYCL, 31-66 s a voice on a B70) and is then spoken as `--voice NAME`; it measured closer to the
 speaker than the nearest preset for all four voices tried, a little below Breeze's and VoxCPM2's clones
 (`docs/ports/voxtraltts.md`). **License: CC BY-NC 4.0** - the weights, the preset voices and the speech they make are
 non-commercial.
@@ -535,7 +536,7 @@ nextsycl audio gen "The quick brown fox jumps over the lazy dog." --model voxtra
 nextsycl audio gen "Le soleil se couchait lentement sur la mer." --model voxtral-4b-tts --language french \
                    [--cfg 1.2] [--steps 7] [--seed N]
 nextsycl audio check <reference dump dir> --dir <f16 GGUF dir> [--stages prompt,frames,flow,codec]
-nextsycl audio voice enroll NAME [--gpu N]          # experimental; NS_VXT_CHECKPOINT / NS_VXT_VLLM_OMNI / NS_VXT_TORCH
+nextsycl audio voice enroll NAME [--gpu N]          # experimental; the codes fitted on the GPU (the model's GGUF)
 nextsycl audio gen "..." --model voxtral-4b-tts --voice NAME
 ```
 

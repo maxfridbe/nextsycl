@@ -169,7 +169,8 @@ recordings: aliya, sofia, bob, omar).
 
 Method 2 runs in nextsycl itself (2026-12-04): `nextsycl audio voice enroll NAME --arch libra-tts [--gpu N]` (a saved
 voice), `nextsycl audio libra-fit --clips CLIPS.json --out ROW.npy` (enroll.py's command line, several recordings).
-No Python; enroll.py stays as the reference (`--python`).
+No Python: enroll.py stays in reference/ as the check the GPU fit was measured against (the CLI's `--python` path that
+ran it was removed 2026-12-23 - no PyTorch in any runtime path).
 
 - **What runs** (`audio/qwen3tts/src/libra/enrol.rs`): each recording's 12 Hz codes from the codec's encoder (on the
   card), its transcript's prompt (enroll.py's: words joined, the English lexicon's hints, the voice slot empty), the
