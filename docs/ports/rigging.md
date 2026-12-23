@@ -182,3 +182,35 @@ The networks are tiny. The hard part is the geometry: 4000² Dijkstra, ray casti
 | AnimateAnyMesh | about 952 MB | Apache-2.0 |
 
 **Shared porting need:** none of the three writes FBX or GLB without Blender or Maya, so the Rust side needs its own glTF writer (skins for UniRig and RigNet, morph targets for AnimateAnyMesh).
+### AnimateAnyMesh speed notes (2026-12-22, B70)
+
+nextcuda's AnimateAnyMesh (ported from our aam.cpp) had two bugs: farthest points in one work-group (7 minutes on a
+159K-vertex mesh, and no way to cancel) and dense attention one work-group a query row. Here the silo already had a
+fused float32 attention for the 64-wide heads and a launch-a-pick farthest point kernel (since 1772559f); what was left:
+
+- **Cancel.** The silo's farthest points were one call that waited for every pick. They are now the engine's own
+  `ns_model3d_aam_fps_work / _begin / _steps` (aam.h): the host queues 256 picks, waits, reports encode at/of and
+  stops there if the request was cancelled. The silo's copy is gone (it was no faster: 150,816 rows, 18,852 picks,
+  6.95 s either way - memory-bound, 154 MB a pick at ~420 GB/s). Picks are the same rows as the one-group kernel
+  (check stage `kernels`).
+- **Skipping groups does not work on these embeddings.** A tried bound (each 256-row group's ball against the new
+  pick, exact) skipped nothing: mesh neighbours are 7.4 apart in the 256-d embedding against 26 for random pairs, a
+  group's radius is ~19 whatever the order (mesh or Morton), and the covering radius at the end is 8-12. A per-point
+  bound (Elkan: |c - a(p)| >= 2 sqrt(d_p)) might skip late picks; not tried (farthest points are 3% of a 150K run).
+- **XMX attention, float32-exact, not yet faster.** A DPAS flash for 64-wide heads with every operand split into two
+  halves (hi.hi + hi.lo + lo.hi, products exact in the float32 accumulator; 1.1e-6 of the peak against float64, better
+  than the float32 kernels) ran 128-250 ms against the float32 kernel's 122-155 ms on the MMDiT's 2 x 18,929 rows
+  (variants: per-group split and staging; a split pre-pass with operands loaded from memory; keys shared through local
+  memory; lane-per-row softmax). The DPAS floor is ~25 ms; the scores alone took 70 ms, the softmax and the weights'
+  path the rest. Not committed; the float32 kernel (~12 of 22.9 TFLOP/s) stays. Next try: a profile (unitrace) of the
+  pre-pass variant, larger row tiles per sub-group with q kept in local memory.
+
+| B70, 63 steps | vertices | tokens | encode | farthest points | s a step | total |
+|---|---|---|---|---|---|---|
+| before | 19,884 | 2,485 | 0.45 s | 0.11 s | 0.13 | ~8.8 s (3-step run x 63) |
+| after | 19,884 | 2,485 | 0.45 s | 0.11 s | 0.13 | 8.4 s |
+| before | 150,816 | 18,852 | 10.9 s | 7.2 s | 3.35 | ~223 s (3-step run x 63) |
+| after | 150,816 | 18,852 | 10.7 s | 7.0 s | 3.5 | 234 s |
+
+Outputs: the same picks; before against after 4.6e-7 relative RMS over the GLB's floats at 3 steps (20K), the same
+as two runs of one build (6.1e-7: the pipeline is not bit-reproducible run to run).

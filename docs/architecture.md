@@ -789,10 +789,12 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   (`kernels/model3d/animateanymesh`): layer norms with two streams (the MMDiT's x and text tokens, each with its
   adaLN modulation), gated residual adds, GELU / GEGLU / quick GELU, dense attention with any row and head strides
   (the qkv packed per head, the sync blocks' two value streams), attention over a CSR of each vertex's mesh
-  neighbours (the reference builds a dense N x N mask), farthest point sampling of the 256-d embeddings in one
-  work-group (the distances summed feature by feature, unfused, as pytorch3d), and the flow's guidance and midpoint
-  steps; the linear layers are the shared kernels' float32 oneDNN product. Its silo runs the attention as two
-  oneDNN products and a softmax. Settings: `NS_M3D_AAM_TRAJ` (`--opt-traj`), `NS_M3D_AAM_PROFILE`.
+  neighbours (the reference builds a dense N x N mask), farthest point sampling of the 256-d embeddings (the distances
+  summed feature by feature, unfused, as pytorch3d; a launch a pick over the whole GPU, the pick an atomic max of each
+  work-group's (distance bits, -row) key, in chunks of 256 the host waits on, checks for a cancel and reports; the
+  one-work-group kernel kept as the reference), and the flow's guidance and midpoint steps; the linear layers are the
+  shared kernels' float32 oneDNN product. Its silo runs 64-wide heads in one float32 pass (scores in registers) and
+  the other attention as two oneDNN products and a softmax. Settings: `NS_M3D_AAM_TRAJ` (`--opt-traj`), `NS_M3D_AAM_PROFILE`.
 
 - **unirig** - UniRig from its two Lightning checkpoints, read without Python (the skin one's optimizer state skipped),
   float32. Its kernels (`kernels/model3d/unirig`): layer norms, per-head norms (PTv3's q / k), GELU / ReLU, dense
