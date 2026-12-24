@@ -130,6 +130,21 @@ if (app === "audio") {
     if (!html.includes(w)) { console.log("RENDER FAIL: the minimaxmusic3 page lacks", w); process.exit(1); }
   }
   for (const w of ["saved voice", "Isolate", "Conversation", "[sigh]", "record"]) if (html.includes(w)) { console.log("RENDER FAIL: the minimaxmusic3 page shows", w); process.exit(1); }
+} else if (app === "mosssfx") {
+  // MOSS-SoundEffect's page: description with examples, length to a tenth, seed, steps, guidance and its options; no lyrics, voices, language or recording
+  const options = ["negative", "shift", "duration-suffix", "decode-margin"].map((name) => ({ name, value: "1", help: name }));
+  state.info = { model: "moss-soundeffect-v2", arch: "mosssfx", lyrics: false, speech: null, defaults: { seconds: 10, max_seconds: 30, steps: 100, cfg: 4, max_steps: 100, max_cfg: 20, rate: 48000 }, options };
+  state.historyLoaded = true;
+  state.panels.advanced = true;
+  state.progress = { busy: true, phase: "flow", at: 40, of: 100, seconds: 12 };
+  const sound = { url: "/v1/audio/files/x.wav", prompt: "rain on a roof", lyrics: "", seed: 7, steps: 100, cfg: 4, seconds: 10, took: 20, created: 0, model: "moss-soundeffect-v2" };
+  state.result = sound;
+  state.history = [sound];
+  const html = JSON.stringify(App());
+  for (const w of ["description", "examples", "seconds", "seed", "steps", "guidance", "negative", "shift", "30 s", "shaping the sound"]) {
+    if (!html.includes(w)) { console.log("RENDER FAIL: the mosssfx page lacks", w); process.exit(1); }
+  }
+  for (const w of ["lyrics", "saved voice", "Isolate", "Conversation", "[chorus]", "record"]) if (html.includes(w)) { console.log("RENDER FAIL: the mosssfx page shows", w); process.exit(1); }
 } else if (app === "acestep") {
   // ACE-Step's page: each checkpoint shows its own controls (the turbo: the planner, no guidance, no lego; the base: guidance and lego, no planner); no voices
   const names = ["bpm", "key", "time-signature", "language", "task", "track", "source-lyrics", "edit-n-min", "edit-n-max", "edit-n-avg", "cover-strength", "cover-noise", "repaint-start", "repaint-end", "repaint-mode", "repaint-strength", "planner", "shift", "dcw", "normalize"];

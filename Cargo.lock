@@ -871,6 +871,7 @@ dependencies = [
  "nextsycl-audio-haru",
  "nextsycl-audio-ming3",
  "nextsycl-audio-minimaxmusic3",
+ "nextsycl-audio-mosssfx",
  "nextsycl-audio-omnivoice",
  "nextsycl-audio-qwen3tts",
  "nextsycl-audio-s2pro",
@@ -1089,6 +1090,18 @@ dependencies = [
  "nextsycl-diffusion",
  "nextsycl-gguf",
  "nextsycl-qwen3vl",
+ "nextsycl-tok",
+ "serde_json",
+]
+
+[[package]]
+name = "nextsycl-audio-mosssfx"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
  "nextsycl-tok",
  "serde_json",
 ]

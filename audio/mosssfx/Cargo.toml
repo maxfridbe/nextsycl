@@ -1,0 +1,14 @@
+[package]
+name = "nextsycl-audio-mosssfx"
+description = "MOSS-SoundEffect v2.0 on SYCL: sound effects from a description (a 1.3B Wan flow DiT over the DAC VAE's 48 kHz latents, Qwen3-1.7B text conditions)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-tok.workspace = true
+nextsycl-audio.workspace = true
+serde_json.workspace = true

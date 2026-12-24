@@ -447,7 +447,7 @@ The video daemon and the studio (`nextsycl video`) and the H3 engine (`video/h3`
 
 ## Audio
 
-ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-TTS (`NS_Q3T_`), Libra-TTS (`NS_LIBRA_`), Sophon-Realtime (`NS_SOPHON_`), Haru-4B (`NS_HARU_`), VoxCPM2 (`NS_VCP_`), AuK (`NS_AUK_`), Whisper (`NS_WH_`). A per-request option's variable is only its name: it rides in the request (`"options"`), the engine does not read the environment for it.
+ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-TTS (`NS_Q3T_`), Libra-TTS (`NS_LIBRA_`), Sophon-Realtime (`NS_SOPHON_`), Haru-4B (`NS_HARU_`), VoxCPM2 (`NS_VCP_`), AuK (`NS_AUK_`), Whisper (`NS_WH_`), MOSS-SoundEffect (`NS_MSFX_`). A per-request option's variable is only its name: it rides in the request (`"options"`), the engine does not read the environment for it.
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
@@ -460,6 +460,13 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_YUE2_MIN_CODES` | 200 | Debug: the song may not end before this many codes: the worst case (15000, the 600 s cap; 9000 = 360 s), for measuring memory | audio yue2 |
 | `NS_YUE2_SS2_ANGLES` | bf16 | Debug: SheetSage2's rotary table: bf16 (upstream's transcribe, under bf16 autocast), or fp32 (a reference dumped without autocast) | audio yue2 |
 | `NS_YUE2_COT` | full | what YuE2 writes before the music: full (a melody and chords score), melody, off (--opt-cot; a request's `cot` wins) | audio yue2 |
+| `NS_MSFX_SHIFT` | 5.0 | MOSS-SoundEffect: the flow-match schedule's shift (sigma_shift: s' = k s / (1 + (k - 1) s)) (--opt-shift; a request's `shift` first) | audio mosssfx |
+| `NS_MSFX_SUFFIX` | 1 | MOSS-SoundEffect: 0 leaves the prompt without the " duration: X.Xs" the pipeline appends (as in training) (--opt-duration-suffix) | audio mosssfx |
+| `NS_MSFX_DECODE_MARGIN` | 16 | MOSS-SoundEffect: latent frames past the seconds asked that the VAE decodes (its receptive field: the same samples as the whole latent's decode, docs/ports/moss-soundeffect.md); `full` decodes the whole 30 s latent as the pipeline does (--opt-decode-margin) | audio mosssfx |
+| `NS_MSFX_DT` | f16 | MOSS-SoundEffect: the DiT's matrices and products on the card, `f16` (half, from the checkpoint's float32) or `bf16` (as the reference's bfloat16 autocast) (--opt-dit-dtype) | audio mosssfx |
+| `NS_MSFX_TE_DT` | f16 | MOSS-SoundEffect: the text encoder's matrices and products, `f16` (converted to half from the bfloat16 checkpoint: rel 8e-4 against the float32 reference, bf16 1.2e-2) or `bf16` (as shipped); the products into the residual stream write float32 either way (--opt-te-dtype) | audio mosssfx |
+| `NS_MSFX_VAE_SILO` | 1 | MOSS-SoundEffect: 0 runs the DAC decoder's convolutions on the shared kernels' plain loops instead of the silo's oneDNN primitives (for an A/B; much slower) | audio mosssfx |
+| `NS_MSFX_VAE_FPMATH` | strict | MOSS-SoundEffect's silo: the DAC decoder's oneDNN convolutions computed in `strict` float32 (default), or `tf32`, `bf16`, `f16` (narrower, faster, not checked) | audio mosssfx |
 | `NS_AUK_TILES` | 1 | the VAE's decoder and encoder over windows of one fixed length, so their kernels are made once (at load) and not for every request's and recording's length (~1 s each); 0: all at once | audio auk |
 | `NS_AUK_CACHE` | 8 | recordings whose audio-tower rows and VAE statistics are kept (a repeat voice skips ~1.4 s of its prompt); 0: none | audio auk |
 | `NS_AUK_FUSE` | 1 | the flow's small element-wise ops in the silo's fused kernels (a gated add with the next adaptive layer norm and the product's half result read as it is; q and k's norm and rotary rotation in one launch); 0: the shared kernels (the silo's convolution stays) | audio auk |

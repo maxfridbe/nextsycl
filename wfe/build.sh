@@ -18,7 +18,7 @@ TSC="vendor/typescript/tsc.js"
 OUT=../dist/wfe
 check=0; test=0; apps=()
 for a in "$@"; do case "$a" in --check) check=1;; --test) test=1;; *) apps+=("$a");; esac; done
-[ ${#apps[@]} -eq 0 ] && apps=(home image ocr svg layers ideogram cutout depth jeveration janus mingimage mossimage ph3image minimaxh3 olmocr paddleocr unlimitedocr starvector unlimitedsvg qwenimage zimage hunyuanimage qwen3vl upscale audio qwen3tts minimaxmusic3 breezetts2 omnivoice s2pro acestep yue2 gepard voxtraltts vibevoice auk dotstts fireredtts3 voxcpm2 ming3 zonos3 libratts whisper voiceisolator haru sophonrealtime cosyvoice3vc seedvcsing model3d trellis2 pixal3d hunyuan3d hunyuan3dpaint budget3d hi3d rignet unirig skintokens animateanymesh unimate video roll cosmos3)
+[ ${#apps[@]} -eq 0 ] && apps=(home image ocr svg layers ideogram cutout depth jeveration janus mingimage mossimage ph3image minimaxh3 olmocr paddleocr unlimitedocr starvector unlimitedsvg qwenimage zimage hunyuanimage qwen3vl upscale audio qwen3tts minimaxmusic3 breezetts2 omnivoice s2pro acestep yue2 gepard voxtraltts vibevoice auk dotstts fireredtts3 voxcpm2 ming3 zonos3 libratts whisper voiceisolator haru sophonrealtime cosyvoice3vc seedvcsing mosssfx model3d trellis2 pixal3d hunyuan3d hunyuan3dpaint budget3d hi3d rignet unirig skintokens animateanymesh unimate video roll cosmos3)
 mkdir -p "$OUT/vendor" "$OUT/static"
 rm -rf build
 for app in "${apps[@]}"; do

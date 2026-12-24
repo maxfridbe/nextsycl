@@ -521,6 +521,8 @@ pub(crate) fn capabilities(m: &Value) -> (Vec<&'static str>, Vec<&'static str>) 
             }
             (c, methods)
         }
+        // sound effects from a description (MOSS-SoundEffect): audio.generate without lyrics, no music
+        "audio" if arch == "mosssfx" => (vec!["sound_effects", "48khz"], vec!["audio.generate"]),
         "audio" => (vec!["song", "lyrics", "instrumental"], vec!["audio.generate"]),
         "model3d" => {
             // what its card says it does (`does`): generate (meshes from pictures), texture, views (several), rig, animate,

@@ -1,0 +1,61 @@
+# MOSS-SoundEffect v2.0 (sound effects from a description: 48 kHz mono, up to 30 s)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+# License: Apache-2.0 (OpenMOSS's weights and code; the text encoder is Qwen3-1.7B's, Apache-2.0)
+id: moss-soundeffect-v2
+kind: audio
+family: MOSS
+released: 2026-05-25             # Hugging Face createdAt of OpenMOSS-Team/MOSS-SoundEffect-v2.0 (the original model)
+arch: mosssfx
+license: apache-2.0
+commercial: true
+license_note: 'OpenMOSS / MOSS AI release the DiT, the DAC VAE and the Qwen3-1.7B text encoder under Apache-2.0.'
+title: 'MOSS-SoundEffect v2.0 (sound effects from a description; 48 kHz, up to 30 s; Apache-2.0)'
+summary: 'MOSS-SoundEffect v2.0 makes sound effects from a description in English or Chinese - nature, city, creatures, human actions, short musical clips - at 48 kHz, up to 30 seconds. The only sound-effects model here: a 1.3B flow DiT that always shapes a 30-second latent at 100 steps, so a clip of any length costs about the same.'
+about: 'OpenMOSS''s MOSS-SoundEffect v2.0: a Wan 2.1-shaped 1.3B DiT trained by flow matching over a DAC VAE''s latents (50 a second, 48 kHz mono), conditioned on Qwen3-1.7B''s hidden states of the prompt (with " duration: X.Xs" appended, as in training) - the checkpoint''s own files: the text encoder bfloat16, the DiT half from its float32, the VAE float32. audio.generate: instructions the description, seconds the length (0.1 to 30), steps (100), cfg (4), seed; options negative (a negative prompt), shift (5), duration-suffix, decode-margin'
+gpus: '0,1'                      # whole on one of them, the first with room (the B70 first)
+vram_gib: 12.0                   # weights 7.9 GiB (text encoder 3.8, DiT 2.6 in half, VAE decoder 0.6 + oneDNN copies); a request's DiT work and context keys ~0.6 GiB, the VAE's buffers ~1.5 GiB for a 30 s decode (a 10 s clip ~0.5)
+headroom_gib: 3.0
+defaults:
+  seconds: 10.0
+  steps: 100
+  cfg: 4.0
+max_seconds: 30
+env: {}
+files:
+  transformer:
+    key: msfx2-transformer
+    url: https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0/resolve/517659da401f2702565ddafda9379efc7ccfc6ab/transformer/diffusion_pytorch_model.safetensors
+    size: 5664274560
+    sha256: bda86e4d6730ff47cea47851d219880191e9d21d4d264b21a6ffe7cb2db9dfb0
+    path: moss-soundeffect-v2/transformer/diffusion_pytorch_model.safetensors
+  text_encoder-1:
+    key: msfx2-te-1
+    url: https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0/resolve/517659da401f2702565ddafda9379efc7ccfc6ab/text_encoder/model-00001-of-00002.safetensors
+    size: 3441185608
+    sha256: 169ad53ec313c3a34b06c0809216e4fc072cce444a5d4ff2b59690d064130ed5
+    path: moss-soundeffect-v2/text_encoder/model-00001-of-00002.safetensors
+  text_encoder-2:
+    key: msfx2-te-2
+    url: https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0/resolve/517659da401f2702565ddafda9379efc7ccfc6ab/text_encoder/model-00002-of-00002.safetensors
+    size: 622329984
+    sha256: 912becff8d60672aa8628ef08c05898d9adf17c2ad4ae3caf99b065622fdeff9
+    path: moss-soundeffect-v2/text_encoder/model-00002-of-00002.safetensors
+  text_config:
+    key: msfx2-te-config
+    url: https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0/resolve/517659da401f2702565ddafda9379efc7ccfc6ab/text_encoder/config.json
+    size: 726
+    sha256: 1ddb5b89ebc90dcb417a45c213d818577e65976454d29385c8f6140771d95197
+    path: moss-soundeffect-v2/text_encoder/config.json
+  tokenizer:
+    key: msfx2-tokenizer
+    url: https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0/resolve/517659da401f2702565ddafda9379efc7ccfc6ab/tokenizer/tokenizer.json
+    size: 11422654
+    sha256: aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4
+    path: moss-soundeffect-v2/tokenizer/tokenizer.json
+  vae:
+    key: msfx2-vae
+    url: https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0/resolve/517659da401f2702565ddafda9379efc7ccfc6ab/vae/vae_128d_48k.pth
+    size: 1486465965
+    sha256: 07e6139ff33bd21ba8a7a7f40ed24aab13ac0d100cd686f8a9f3e03dc5251cb1
+    path: moss-soundeffect-v2/vae/vae_128d_48k.pth
+guide: guides/moss-soundeffect.md

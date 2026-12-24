@@ -66,6 +66,7 @@ nextsycl-audio-voxcpm2.workspace = true
 nextsycl-audio-fireredtts3.workspace = true
 nextsycl-audio-gepard.workspace = true
 nextsycl-audio-dotstts.workspace = true
+nextsycl-audio-mosssfx.workspace = true
 nextsycl-audio-ming3.workspace = true
 nextsycl-audio-cosyvoice.workspace = true
 nextsycl-audio-seedvc.workspace = true

@@ -105,7 +105,7 @@ pub(crate) fn tags(m: &Value, card: Option<&Value>) -> Vec<String> {
             for (c, tag) in [("speech", "speech"), ("clone", "clone"), ("voice_design", "design"), ("builtin_voices", "voices"),
                              ("voice_direction", "direction"), ("vocal_events", "events"), ("multi_speaker", "multi-speaker"),
                              ("speech_edit", "speech edit"), ("realtime", "realtime"), ("transcribe", "transcribe"), ("isolate", "isolate"), ("voice_conversion", "voice conversion"),
-                             ("song", "music")] {
+                             ("song", "music"), ("sound_effects", "sound effects")] {
                 if cap(c) {
                     add(tag);
                 }

@@ -55,7 +55,7 @@ pub fn engines() -> Vec<nextsycl_audio::AudioKind> {
     vec![nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_cosyvoice::kind(), nextsycl_audio_seedvc::kind(), nextsycl_audio_breezetts2::kind(),
          nextsycl_audio_vibevoice::kind(), nextsycl_audio_s2pro::kind(), nextsycl_audio_omnivoice::kind(),
          nextsycl_audio_voxtraltts::kind(), nextsycl_audio_whisper::kind(), nextsycl_audio_acestep::kind(), nextsycl_audio_yue2::kind(), nextsycl_audio_sophon::kind(), nextsycl_audio_haru::kind(),
-         nextsycl_audio_zonos3::kind(), nextsycl_audio_voiceisolator::kind(), nextsycl_audio_fireredtts3::kind(), nextsycl_audio_gepard::kind(), nextsycl_audio_dotstts::kind(), nextsycl_audio_example::kind()]
+         nextsycl_audio_zonos3::kind(), nextsycl_audio_voiceisolator::kind(), nextsycl_audio_fireredtts3::kind(), nextsycl_audio_gepard::kind(), nextsycl_audio_dotstts::kind(), nextsycl_audio_mosssfx::kind(), nextsycl_audio_example::kind()]
 }
 
 fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
@@ -79,7 +79,10 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
         let seedvc = dir.join("DiT_f0_44k.pth").is_file() && dir.join("rmvpe.pt").is_file();
         let gepard = dir.join("gepard_config.json").is_file();
         let dotstts = dir.join("latent_stats.pt").is_file() && dir.join("vocoder.safetensors").is_file();
-        let (arch, files) = if gepard {
+        let mosssfx = dir.join("vae/vae_128d_48k.pth").is_file() && dir.join("transformer").is_dir();
+        let (arch, files) = if mosssfx {
+            (nextsycl_audio_mosssfx::ARCH, nextsycl_audio_mosssfx::files_in(dir).map_err(|e| e.0)?)
+        } else if gepard {
             (nextsycl_audio_gepard::ARCH, nextsycl_audio_gepard::files_in(dir).map_err(|e| e.0)?)
         } else if dotstts {
             (nextsycl_audio_dotstts::ARCH, nextsycl_audio_dotstts::files_in(dir).map_err(|e| e.0)?)
@@ -600,6 +603,10 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("tokens,speaker,vae,prefill,patches,codec").split(',').collect();
         let e = nextsycl_audio_dotstts::DotsTts::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextsycl_audio_dotstts::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextsycl_audio_mosssfx::ARCH {
+        let stages: Vec<&str> = opt(args, "--stages").unwrap_or("tokens,noise,sigmas,te,ctx,time,dit,steps,vae").split(',').collect();
+        let e = nextsycl_audio_mosssfx::MossSfx::load(&files, &gpus(args)?, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
+        nextsycl_audio_mosssfx::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
     } else if m["arch"] == nextsycl_audio_auk::ARCH {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("mel,tower,ids,text,vae,dit,sample").split(',').collect();
         let e = nextsycl_audio_auk::Auk::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
