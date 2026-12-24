@@ -135,7 +135,7 @@ pub fn torch_randn(seed: u64, n: usize) -> Vec<f32> {
         fill16(&mut d[i..i + 16]);
         i += 16;
     }
-    if n % 16 != 0 && n >= 16 {
+    if !n.is_multiple_of(16) && n >= 16 {
         let tail = n - 16;
         for v in d[tail..].iter_mut() {
             *v = uni(&mut g);

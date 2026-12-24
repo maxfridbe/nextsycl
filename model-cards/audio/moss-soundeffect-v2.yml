@@ -10,11 +10,11 @@ license: apache-2.0
 commercial: true
 license_note: 'OpenMOSS / MOSS AI release the DiT, the DAC VAE and the Qwen3-1.7B text encoder under Apache-2.0.'
 title: 'MOSS-SoundEffect v2.0 (sound effects from a description; 48 kHz, up to 30 s; Apache-2.0)'
-summary: 'MOSS-SoundEffect v2.0 makes sound effects from a description in English or Chinese - nature, city, creatures, human actions, short musical clips - at 48 kHz, up to 30 seconds. The only sound-effects model here: a 1.3B flow DiT that always shapes a 30-second latent at 100 steps, so a clip of any length costs about the same.'
-about: 'OpenMOSS''s MOSS-SoundEffect v2.0: a Wan 2.1-shaped 1.3B DiT trained by flow matching over a DAC VAE''s latents (50 a second, 48 kHz mono), conditioned on Qwen3-1.7B''s hidden states of the prompt (with " duration: X.Xs" appended, as in training) - the checkpoint''s own files: the text encoder bfloat16, the DiT half from its float32, the VAE float32. audio.generate: instructions the description, seconds the length (0.1 to 30), steps (100), cfg (4), seed; options negative (a negative prompt), shift (5), duration-suffix, decode-margin'
+summary: 'MOSS-SoundEffect v2.0 makes sound effects from a description in English or Chinese - nature, city, creatures, human actions, short musical clips - at 48 kHz, up to 30 seconds. The only sound-effects model here: its 1.3B flow DiT always shapes a 30-second latent at 100 steps, so any clip takes about 14 seconds on a B70 (21 on a B65).'
+about: 'OpenMOSS''s MOSS-SoundEffect v2.0: a Wan 2.1-shaped 1.3B DiT trained by flow matching over a DAC VAE''s latents (50 a second, 48 kHz mono), conditioned on Qwen3-1.7B''s hidden states of the prompt (with " duration: X.Xs" appended, as in training) - the checkpoint''s own files: the text encoder in half from its bfloat16, the DiT in half from its float32, the VAE float32. audio.generate: instructions the description, seconds the length (0.1 to 30), steps (100), cfg (4), seed; options negative (a negative prompt), shift (5), duration-suffix, decode-margin'
 gpus: '0,1'                      # whole on one of them, the first with room (the B70 first)
-vram_gib: 12.0                   # weights 7.9 GiB (text encoder 3.8, DiT 2.6 in half, VAE decoder 0.6 + oneDNN copies); a request's DiT work and context keys ~0.6 GiB, the VAE's buffers ~1.5 GiB for a 30 s decode (a 10 s clip ~0.5)
-headroom_gib: 3.0
+vram_gib: 8.5                    # measured through `audio serve`, B70 and B65 alike: 5.8 GB on the card loaded (text encoder 2.8 GB in half, DiT 2.9 in half, VAE decoder 0.3), 8.3 GB at the peak of a 30 s clip (the VAE's buffers and oneDNN copies, the DiT's work and the two contexts' keys)
+headroom_gib: 2.5
 defaults:
   seconds: 10.0
   steps: 100

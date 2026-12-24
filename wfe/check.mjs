@@ -62,8 +62,13 @@ const state = stateModule.state ?? stateModule.page;
 // the 3D pages (wfe/kit3d, docs/wfe-3d-pages.md): the model3d server's own routes
 const THREED = ["trellis2", "pixal3d", "hunyuan3d", "hunyuan3dpaint", "budget3d", "hi3d", "rignet", "unirig", "skintokens", "animateanymesh", "unimate"];
 const three = THREED.includes(app);
-state.info = await (await fetch(base + (three ? "/internal_api/info" : "/api/info"))).json();
-state.gpu = await (await fetch(base + (three ? "/internal_api/gpu" : "/api/gpu"))).json();
+// the servers' routes are under /internal_api/ (docs/api-standard.md); an older server's /api/ when that is all it has
+const read = async (what) => {
+  const r = await fetch(base + "/internal_api/" + what);
+  return (r.ok ? r : await fetch(base + "/api/" + what)).json();
+};
+state.info = await read("info");
+state.gpu = await read("gpu");
 state.busy = true;
 if (app === "audio") {
   state.progress = { busy: true, phase: "tokens", at: 300, of: 750, seconds: 15.2 };

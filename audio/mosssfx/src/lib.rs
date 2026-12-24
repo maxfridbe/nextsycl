@@ -193,7 +193,7 @@ impl MossSfx {
 
     /// The latents [1500, 128] for a request from `noise`, reporting each step; `at_step` sees each step's input and
     /// velocities (a check)
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn denoise(&self, s: &mut Scratch, ctx: &Context, guided: bool, x: &mut [f32], sfx: &Sfx, t0: Instant, progress: &mut dyn FnMut(Step) -> Result<()>,
                    at_step: &mut dyn FnMut(usize, &[f32], &[f32]) -> Result<()>) -> Result<()> {
         let sig = sample::sigmas(sfx.steps, sfx.shift);

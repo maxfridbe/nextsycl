@@ -85,6 +85,23 @@ beside the CLI's WAV); give it as `abc` with the same seed and style and new lyr
 **Checked against upstream on the B65** ([ports/yue2.md](ports/yue2.md)): prompts identical; AR logits rel at most 5.1e-4, argmax all rows; first velocity 6.6e-4; 8 flow steps 3.9e-4 (cot off 1.9e-3); VAE 1.5e-6; SheetSage2 end to end identical with float32 angles (its bf16 rotary table has no reference here). Songs are sung as written (Whisper's reading) in English and Mandarin.
 Speed on 142 s of Mandarin: B70 39 s (tg 207 codes/s), B65 54 s (tg 152 codes/s). One card holds it: 8.3 GiB at the 360 s cap.
 
+## MOSS-SoundEffect
+
+`audio.generate` with `model: moss-soundeffect-v2`: OpenMOSS's MOSS-SoundEffect v2.0 (Apache-2.0) in Rust and SYCL
+(`audio/mosssfx`; its record: [ports/moss-soundeffect.md](ports/moss-soundeffect.md)) - sound effects from a description
+(`instructions`; English or Chinese), 48 kHz mono, `seconds` 0.1 to 30. Qwen3-1.7B reads the prompt (with the
+" duration: X.Xs" the model was trained with), a 1.3B Wan DiT shapes a 30 s DAC latent in 100 flow-match steps (guidance 4
+against an empty prompt), the DAC decoder makes the frames asked for. Options: `negative`, `shift`, `duration-suffix`,
+`decode-margin`. The guide: `model-cards/guides/moss-soundeffect.md`; the page: `wfe/mosssfx`.
+
+```sh
+nextsycl audio gen "Heavy rain on a tin roof, distant thunder rolling." --dir <MOSS-SoundEffect-v2.0 dir> --seconds 8 --seed 3
+```
+
+**Checked against upstream on the B70**: with a seed the engine draws torch's own noise, so the whole 10 s clip is the
+reference's (100 steps: latents rel 6.9e-4, the waveform 2.2e-3); text encoder 8.2e-4, velocities 3.5e-4, VAE 5.5e-7.
+Any clip takes ~14 s on a B70, ~21 s on a B65 (the model always shapes 30 s); 5.8 GB on the card, 8.3 GB at the peak.
+
 ## Speech
 
 Qwen3-TTS (`audio/qwen3tts`, the 12 Hz 1.7B checkpoints): text to speech in Chinese, English, Japanese, Korean, German,

@@ -82,8 +82,11 @@ pub struct Dit {
 /// A request's context on the card: each block's cross-attention keys (normed) and values for each branch,
 /// [branch][block] -> ([CTX, 1536], [CTX, 1536]) in the DiT's type
 pub struct Context {
-    kv: Vec<Vec<(DevBuf, DevBuf)>>,
+    kv: Vec<Kv>,
 }
+
+/// One branch's cross-attention keys and values, a block each
+pub type Kv = Vec<(DevBuf, DevBuf)>;
 
 /// One step's conditioning: the timestep's t [1536] and t_mod [6 x 1536] (host, float32)
 #[derive(Clone)]
@@ -250,7 +253,7 @@ impl Dit {
     }
 
     /// The text embedding of a context (float32 [CTX, 2048] on the host) and each block's cross keys and values
-    pub fn context_branch(&self, nsd: &Nsd, s: &mut Scratch, ctx: &[f32]) -> Result<(Vec<(DevBuf, DevBuf)>, Vec<f32>)> {
+    pub fn context_branch(&self, nsd: &Nsd, s: &mut Scratch, ctx: &[f32]) -> Result<(Kv, Vec<f32>)> {
         if ctx.len() != CTX * TEXT {
             return Err(Error(format!("a context of {} values ({CTX} x {TEXT} expected)", ctx.len())));
         }
@@ -374,7 +377,7 @@ impl Dit {
         let out = s.get(&g, "out", r * IN * 4)?;
         self.head.run(nsd, h, r, out, Dt::F32)?;
         let v = read_f32(s.buf("out"), r * IN)?;
-        if let Some(d) = dump.as_deref_mut() {
+        if let Some(d) = dump {
             d.push(("head0".into(), v[..t * IN].to_vec()));
         }
         Ok(v)

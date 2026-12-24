@@ -171,13 +171,13 @@ pub fn run(e: &MossSfx, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)
         }
     }
     if on("steps") {
-        for i in 0..sfx.steps {
+        for (i, time) in times.iter().enumerate() {
             if !dir.join(format!("step_{i}_x.npy")).is_file() {
                 continue;
             }
             let x = transpose(&f32s(dir, &format!("step_{i}_x.npy"))?, IN, FRAMES);
             let t0 = Instant::now();
-            let v = e.dit.forward(&e.nsd, &mut s, &ctx, &x, &times[i], None)?;
+            let v = e.dit.forward(&e.nsd, &mut s, &ctx, &x, time, None)?;
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             let vp = transpose(&f32s(dir, &format!("step_{i}_vp.npy"))?, IN, FRAMES);
             line(log, &format!("step {i} velocity, prompt ({ms:.0} ms)"), &v[..half], &vp);

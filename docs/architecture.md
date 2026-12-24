@@ -745,6 +745,12 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   attention, the flow's fixed-order heads; the flow's attention is the shared flash kernel, the VAE MiniMax Music's
   convolutions and ACE-Step's snake. Its silo repacks the Q8_0 matrices (decode 3x, the same samples). Checked against upstream's dumps on the B65.
 
+- **MOSS-SoundEffect** (`audio/mosssfx`, arch `mosssfx`; [ports/moss-soundeffect.md](ports/moss-soundeffect.md)): sound
+  effects from a description - Qwen3-1.7B's normed last state of the prompt (half), a 1.3B Wan DiT (half, on the shared
+  diffusion kernels: q / k reordered per head for their half-split rotary; both guidance branches one batch) over a 30 s
+  DAC latent, the DAC decoder in float32 on its silo's oneDNN convolutions (a copy of ACE-Step's), torch's seeded CPU
+  noise rebuilt. Checked against upstream's pipeline on the B70 (the whole clip rel 2.2e-3).
+
 - **Sophon-Realtime** (`audio/sophon`, arch `sophon-realtime`; [ports/sophon-realtime.md](ports/sophon-realtime.md)): a
   full-duplex voice conversation, the contract's `Conversation` (`AudioEngine::realtime` / `converse`), served as
   `/v1/realtime` (OpenAI Realtime's events, [api/realtime.md](api/realtime.md); glue/serve `realtime.rs`). The brain
