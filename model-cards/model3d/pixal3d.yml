@@ -14,11 +14,7 @@ about: Tencent ARC's Pixal3D from Aero-Ex's GGUFs - TRELLIS.2's pipeline whose f
 gpus: '0'
 vram_gib: 6.0                    # its memory on the card when it runs: the peak measured 4.6 GiB on a B70 (models load stage by stage)
 does: [generate, texture]
-env:                             # the multi-view flows as Q8_0 (local below), over the float32 originals the entry's files name
-  NS_M3D_PX_SS_FLOW_MV: '{ss_flow_mv_q8}'
-  NS_M3D_PX_SHAPE_FLOW_512_MV: '{shape_flow_512_mv_q8}'
-  NS_M3D_PX_SHAPE_FLOW_1024_MV: '{shape_flow_1024_mv_q8}'
-  NS_M3D_PX_TEX_FLOW_1024_MV: '{tex_flow_1024_mv_q8}'
+env: {}
 files:
   pipeline:
     key: pixal3d-pipeline
@@ -68,7 +64,7 @@ optional_files:                  # the options' files (`nextsycl models pull pix
     size: 1305030700
     sha256: 3eefd4abb2102f38f12b2d1992e5ff15e4923e5431c67dd494afe157e0111cd5
     path: pixal3d-opt/moge2/model.pt
-  ss_flow_mv:                    # --opt-multiview: the official multi-view flows (TencentARC/Pixal3D, MIT; float32: the Q8_0 GGUFs below are made from them, and run)
+  ss_flow_mv:                    # --opt-multiview: the official multi-view flows (TencentARC/Pixal3D, MIT; float32 in the file, half on the card: full precision by the user's decision 2026-12-24)
     key: pixal3d-ss-flow-mv
     url: https://huggingface.co/TencentARC/Pixal3D/resolve/b0cb2e1b794cab9aa0ac38a95d794a4d9337437f/ckpts/ss_flow_img_dit_1_3B_64_bf16_mv.safetensors
     size: 5359822584
@@ -92,41 +88,4 @@ optional_files:                  # the options' files (`nextsycl models pull pix
     size: 5546960656
     sha256: 887fed6155fea44afbdab7130858984765d04a5b809b0993db0d3f0195060d86
     path: pixal3d-opt/mv/ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv.safetensors
-local:                           # the multi-view flows as the single-view ones are stored (Q8_0, ComfyUI-GGUF's layout): 5.9 GB for the four, loaded as stored
-  ss_flow_mv_q8:
-    # made on the machine, deterministic: 1,426,916,512 bytes, sha256 83ccf3b37736c06793880d395c0917a7c4a26247b20a1916dd4f5a865894e4b6
-    path: pixal3d-opt/mv/q8_0/ss_flow_img_dit_1_3B_64_bf16_mv_Q8_0.gguf
-    about: 'the multi-view sparse-structure flow as Q8_0 (1.4 GB), made by `nextsycl model3d flow-q8` from the float32 file (no GPU, ~10 s): `models pull --optional` and `models refresh` make it (make below); without it the multi-view runs read the float32 file (as half, ~9 s a load)'
-    make:                        # deterministic: the same bytes on every machine
-      from: ss_flow_mv
-      run: [model3d, flow-q8, '{from}', '{out}']
-      size: 1426916512
-      sha256: 83ccf3b37736c06793880d395c0917a7c4a26247b20a1916dd4f5a865894e4b6
-  shape_flow_512_mv_q8:
-    # made on the machine, deterministic: 1,477,129,920 bytes, sha256 4bb757ad08cd289b00466269b9b0e416986c94ff7e6e0b8fa7895df6775e30b7
-    path: pixal3d-opt/mv/q8_0/slat_flow_img2shape_dit_1_3B_512_bf16_mv_Q8_0.gguf
-    about: 'the multi-view 512 shape flow as Q8_0 (1.5 GB), made by `nextsycl model3d flow-q8` (as above)'
-    make:
-      from: shape_flow_512_mv
-      run: [model3d, flow-q8, '{from}', '{out}']
-      size: 1477129920
-      sha256: 4bb757ad08cd289b00466269b9b0e416986c94ff7e6e0b8fa7895df6775e30b7
-  shape_flow_1024_mv_q8:
-    # made on the machine, deterministic: 1,477,129,920 bytes, sha256 9c23fca4d7cdce0960ccb61e179bc8e1afb6680a616cc1d25d8a7b46f08a9b77
-    path: pixal3d-opt/mv/q8_0/slat_flow_img2shape_dit_1_3B_1024_bf16_mv_Q8_0.gguf
-    about: 'the multi-view 1024 shape flow as Q8_0 (1.5 GB), made by `nextsycl model3d flow-q8` (as above)'
-    make:
-      from: shape_flow_1024_mv
-      run: [model3d, flow-q8, '{from}', '{out}']
-      size: 1477129920
-      sha256: 9c23fca4d7cdce0960ccb61e179bc8e1afb6680a616cc1d25d8a7b46f08a9b77
-  tex_flow_1024_mv_q8:
-    # made on the machine, deterministic: 1,477,182,144 bytes, sha256 70d07bcc3714a273b88a343c5e5250ae9988de4a5960cabe72814f2c16991c45
-    path: pixal3d-opt/mv/q8_0/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv_Q8_0.gguf
-    about: 'the multi-view texture flow as Q8_0 (1.5 GB), made by `nextsycl model3d flow-q8` (as above)'
-    make:
-      from: tex_flow_1024_mv
-      run: [model3d, flow-q8, '{from}', '{out}']
-      size: 1477182144
-      sha256: 70d07bcc3714a273b88a343c5e5250ae9988de4a5960cabe72814f2c16991c45
 guide: guides/pixal3d.md

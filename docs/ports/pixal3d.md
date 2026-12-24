@@ -120,7 +120,7 @@ view). Since 2026-12-24 the cascade re-quantizes Pixal3D's way (`cascade_coords_
 |---|---|---|
 | `--opt-naf` | NAF, the image-guided upsampler the shape and texture stages were trained on (`naf.rs`, `kernels/model3d/trellis2/naf.cpp`) | `naf/naf_release.pth`, 2.7 MB (valeoai/NAF, Apache-2.0) |
 | `--opt-fov auto` | MoGe-2 ViT-L estimates the field of view, as inference.py does (`moge.rs`) | `moge2/model.pt`, 1.3 GB (microsoft/moge-2-vitl, **CC BY-NC-SA 4.0, non-commercial**) |
-| `--opt-multiview views` / `N` | the official multi-view flows: several views, or a turnaround sheet of N panels (`pixal.rs`: `split_views`, `prepare_views`, `Conds::views`) | `mv/ckpts/*_mv.safetensors`, 4 files, 22 GB (TencentARC/Pixal3D, MIT; float32), run as `mv/q8_0/*_mv_Q8_0.gguf`, 4 files, 5.9 GB, made from them (below) |
+| `--opt-multiview views` / `N` | the official multi-view flows: several views, or a turnaround sheet of N panels (`pixal.rs`: `split_views`, `prepare_views`, `Conds::views`) | `mv/ckpts/*_mv.safetensors`, 4 files, 22 GB (TencentARC/Pixal3D, MIT; float32 in the file, half on the card; Q8_0 GGUFs as an opt-in, below) |
 | `resolution: 1536` | Pixal3D's 1536 cascade (Pixal3D's re-quantization, `cascade_coords_pixal`, as the 1024 default since 2026-12-24) | none |
 
 **Upstream code.** NAF is not ComfyUI's: Pixal3D's `DinoV3ProjFeatureExtractor` loads it with
@@ -163,10 +163,9 @@ ComfyUI-GGUF's layout (arch "flux", the original tensor names), every matrix Q8_
 max|x| / 127 in half, values rounded half away from zero; a matrix with rows too narrow for 32-value blocks reshaped to
 rows of 256, its shape in `comfy.gguf.orig_shape.<name>`), the rest float32 (the gammas exact, where Aero-Ex's have half;
 the structure flow's complex `rope_phases` buffer left out: the engine computes it). 245 matrices Q8_0 and 455 tensors
-float32 a file, as Aero-Ex's 245 / 456; deterministic (a second conversion has the same SHA-256). The card's `local`
-parts (`ss_flow_mv_q8` ...) make them from the safetensors (`models pull --optional`, `models refresh`) and its settings
-`NS_M3D_PX_<ROLE>` hand them to the engine over the float32 roles; without them it reads the float32 files as before.
-The safetensors stay until the user says they may go (then the GGUFs need nothing else).
+float32 a file, as Aero-Ex's 245 / 456; deterministic (a second conversion has the same SHA-256). **The card does not use them:
+by the user's decision (2026-12-24) the multi-view flows run at full precision** (the float32 files, half on the card).
+To run them as Q8_0, make the four GGUFs and set `NS_M3D_PX_<ROLE>` (docs/environment.md) on the entry.
 
 | the `_mv` flows, first calls on the reference's conditions (`--stages mv`, B65) | float32 as half | Q8_0 |
 |---|---:|---:|
@@ -220,9 +219,8 @@ stage):
 The 1536 cascade fits the B65 (32 GiB) with 22 GiB to spare; at the budget's 49151 tokens the attention alone is about
 3x the helmet's (quadratic), the peak still far under the card.
 
-**What is left.** The float32 multi-view safetensors (22 GB under `pixal3d-opt/mv/ckpts/`) stay until the user
-confirms they may go: the GGUFs are made from them (the card's `make`) and nothing reads them once the GGUFs are
-registered. The 1024 cascade used TRELLIS.2's re-quantization (`trunc((c + 0.5) / 512 * res / 16)`) until 2026-12-24;
+**What is left.** The multi-view flows run from the float32 safetensors (22 GB under `pixal3d-opt/mv/ckpts/`): the
+user chose full precision over the Q8_0 GGUFs' 21 s saving (2026-12-24). The 1024 cascade used TRELLIS.2's re-quantization (`trunc((c + 0.5) / 512 * res / 16)`) until 2026-12-24;
 by the user's decision it now rounds to `res / 16 - 1` steps as Pixal3D's pipeline does, like the 1536 option
 (TRELLIS.2 itself keeps its own). Per-view fields of view (upstream's transforms.json can give each frame its own) are
 not taken: one field of view for every view.

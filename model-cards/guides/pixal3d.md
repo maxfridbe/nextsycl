@@ -30,5 +30,5 @@ sheet's panels, renders of one camera rig): each is cut out and squared around i
 The field of view applies to every view.
 
 **Speed and memory** (a B70, the helmet example, 1024 cascade): 30 s end to end, 4.6 GiB at the peak (models load
-stage by stage). NAF, the multi-view flows (Q8_0, as the single-view ones) and the 1536 cascade cost more:
+stage by stage). NAF, the multi-view flows (full precision, half on the card) and the 1536 cascade cost more:
 docs/ports/pixal3d.md has the B65 numbers.
