@@ -207,8 +207,9 @@ export class Page3d<F extends object> {
 
 /** The pictures of a form: add the files chosen or dropped (sides guessed in order), up to what the model takes; one only
  *  replaces the one before */
-export async function addPictures(page: { form: { pictures: Pic[] }; info: Info | null; render(): void }, files: FileList | File[], side: (p: Pic[]) => string): Promise<void> {
-  const max = Math.max(page.info?.abilities?.views ?? 1, 1);
+export async function addPictures(page: { form: { pictures: Pic[] }; info: Info | null; render(): void }, files: FileList | File[], side: (p: Pic[]) => string,
+                                  most?: number): Promise<void> {
+  const max = Math.max(most ?? page.info?.abilities?.views ?? 1, 1);
   for (const f of Array.from(files)) {
     if (!f.type.startsWith("image/")) continue;
     if (max === 1) page.form.pictures = [];

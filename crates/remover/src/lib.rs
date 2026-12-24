@@ -19,7 +19,7 @@ use nextsycl_diffusion::Picture;
 use nextsycl_gguf::safetensors::SafeTensors;
 
 pub use net::Probe;
-pub use prep::{has_alpha, prepare, prepare_margin};
+pub use prep::{has_alpha, prepare, prepare_margin, resize_rgba};
 
 /// The side BiRefNet sees
 pub const SIDE: usize = 1024;

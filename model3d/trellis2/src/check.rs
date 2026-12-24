@@ -15,6 +15,17 @@
 //!   tdec     tex_slat with the shape's tree       -> tdec
 //! ```
 //! (`--full` runs the samplers' steps too; without it a stage checks its first call.)
+//!
+//! Pixal3D (`--model pixal3d`; reference/pixal3d/ref.py and ref_opts.py's dumps):
+//!
+//! ```text
+//!   pixal      px_<stage>_global / _proj / _noise    -> each stage's projected condition and its flow's first calls
+//!   naf        px_naf_<stage>_pix / _enc / _hr       -> NAF's encoder and map at probe pixels; the [low-res | NAF] conditions;
+//!                                                       the flows' first calls on the reference's (--opt-naf)
+//!   mv         px_mv_info.json (views, cameras)      -> each stage's averaged condition, the _mv flows' first calls (--opt-multiview)
+//!   moge       moge_in / _feat / _points / _mask     -> MoGe-2's resized input, features, maps and field of view (--opt-fov auto)
+//!   pxcascade  px_cascade.json (hr_up, res, budget)  -> the 1536 cascade's re-quantization
+//! ```
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -113,6 +124,52 @@ fn align(ours: &[[i32; 3]], of: &[f32], theirs: &[[i32; 3]], tf: &[f32], c: usiz
     }
     let missing = theirs.len() - (ours.len() - extra);
     (a, b, missing, extra)
+}
+
+/// A half buffer's values as float32
+fn half_to_f32(e: &Trellis2, b: &DevBuf) -> Result<Vec<f32>> {
+    let f = DevBuf::f32(&e.cx.gpu, b.len / 2)?;
+    e.cx.k.convert(b.ptr(), nextsycl_diffusion::kernels::Dt::F16, b.len / 2, f.ptr(), nextsycl_diffusion::kernels::Dt::F32)?;
+    f.to_f32()
+}
+
+/// A Pixal3D flow's first two calls (the condition, then zeros) on the reference's own condition (`{prefix}_global`,
+/// `_proj`, `_noise` and the texture's `_concat`), against its dumps; the multi-view flow when `mv`
+fn px_flow(l: &mut Log, e: &Trellis2, dir: &Path, name: &str, prefix: &str, coords: &[[i32; 3]], mv: bool) -> Result<()> {
+    let (cx, g) = (&e.cx, &e.cx.gpu);
+    let role = match name {
+        "ss" => "ss_flow",
+        "shape512" => "shape_flow_512",
+        "shape1024" => "shape_flow_1024",
+        _ => "tex_flow_1024",
+    };
+    let m = e.flow_of(role, mv)?;
+    let gl = crate::w::dev_half(g, &npy(dir, &format!("{prefix}_global"))?)?;
+    let pj = crate::w::dev_half(g, &npy(dir, &format!("{prefix}_proj"))?)?;
+    let n = coords.len();
+    let noise = npy(dir, &format!("{prefix}_noise"))?;
+    let x = if name == "ss" { chw_to_hwc(&noise, 8) } else { noise };
+    let input: Vec<f32> = if name == "tex" {
+        let cc = npy(dir, &format!("{prefix}_concat"))?;
+        (0..n).flat_map(|i| x[i * 32..(i + 1) * 32].iter().chain(&cc[i * 32..(i + 1) * 32]).copied().collect::<Vec<_>>()).collect()
+    } else {
+        x
+    };
+    let w = m.work(g, n, 5)?;
+    let cs = DevBuf::from_f32(g, &dit::rope(coords))?;
+    let mut probe = dit::Probe::default();
+    let v = m.forward(cx, &w, &input, 1000.0, &gl, 5, &cs, Some(&pj), Some(&mut probe))?;
+    let to_ref = |v: &[f32]| if name == "ss" { hwc_to_chw(v, 8) } else { v.to_vec() };
+    let p = prefix;
+    l.line(&format!("{p} block 0"), &probe.block0, &npy(dir, &format!("{p}_blk0"))?);
+    l.line(&format!("{p} block 29"), &probe.last, &npy(dir, &format!("{p}_blk29"))?);
+    l.line(&format!("{p} call 0"), &to_ref(&v), &npy(dir, &format!("{p}_call0"))?);
+    let (zg, zp) = (DevBuf::new(g, gl.len)?, DevBuf::new(g, pj.len)?);
+    zg.fill(0)?;
+    zp.fill(0)?;
+    let v1 = m.forward(cx, &w, &input, 1000.0, &zg, 5, &cs, Some(&zp), None)?;
+    l.line(&format!("{p} call 1"), &to_ref(&v1), &npy(dir, &format!("{p}_call1"))?);
+    Ok(())
 }
 
 /// Every stage in `stages` against the dumps in `dir`; the worst relative error
@@ -278,7 +335,7 @@ pub fn run(e: &Trellis2, dir: &Path, picture: Option<&Picture>, stages: &[&str],
                 "shape512" => coords.clone(),
                 _ => coords_npy(dir, "hr_coords")?,
             };
-            let (glob, proj) = conds.project(e, size, &coords, grid, wide)?;
+            let (glob, proj) = conds.project(e, size, &coords, grid, wide, if name == "tex" { 1024 } else { 512 })?;
             let half_f32 = |b: &DevBuf| -> Result<Vec<f32>> {
                 let f = DevBuf::f32(g, b.len / 2)?;
                 cx.k.convert(b.ptr(), nextsycl_diffusion::kernels::Dt::F16, b.len / 2, f.ptr(), nextsycl_diffusion::kernels::Dt::F32)?;
@@ -287,37 +344,119 @@ pub fn run(e: &Trellis2, dir: &Path, picture: Option<&Picture>, stages: &[&str],
             l.line(&format!("px {name} global"), &half_f32(&glob.unwrap().0)?, &npy(dir, &format!("px_{name}_global"))?);
             l.line(&format!("px {name} proj"), &half_f32(proj.as_ref().unwrap())?, &npy(dir, &format!("px_{name}_proj"))?);
             // the flow on the reference's own condition
-            let m = match name {
-                "ss" => e.ss_flow()?,
-                "shape512" => e.shape_flow(false)?,
-                "shape1024" => e.shape_flow(true)?,
-                _ => e.tex_flow(true)?,
+            px_flow(&mut l, e, dir, name, &format!("px_{name}"), &coords, false)?;
+        }
+    }
+    if stages.contains(&"naf") && dir.join("px_naf_info.json").exists() {
+        // reference/pixal3d/ref_opts.py naf: NAF's encoder and map at probe pixels, each stage's [low-res | NAF]
+        // condition, and the flows' first calls on the reference's own
+        let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("px_naf_info.json")).map_err(|e| Error(e.to_string()))?)
+            .map_err(|e| Error(e.to_string()))?;
+        let cam = crate::pixal::Camera::new(info["fov"].as_f64().unwrap_or(crate::pixal::DEFAULT_FOV));
+        let ghr = info["grid_hr"].as_u64().unwrap_or(64) as usize;
+        let nf = e.naf_model()?;
+        let d = e.dino()?;
+        let pic = crate::pixal::Pic::Rgb(pre.clone());
+        let conds = crate::pixal::Conds::views(e, &[(pic.clone(), cam)], true, Some(nf.clone()))?;
+        for (name, size, o, grid) in [("shape512", 512usize, 512usize, 32usize), ("shape1024", 1024, 512, ghr), ("tex", 1024, 1024, ghr)] {
+            let gd = nf.encode(cx, &pic.rgb01(size), size)?;
+            let pix: Vec<[usize; 2]> = npy(dir, &format!("px_naf_{name}_pix"))?.chunks_exact(2).map(|c| [c[0] as usize, c[1] as usize]).collect();
+            // the encoder pooled to the map's size at the probes (the rotation comes after)
+            let f = size / o;
+            let enc: Vec<f32> = pix.iter().flat_map(|&[i, j]| (0..256).map(move |c| (i, j, c))).map(|(i, j, c)| {
+                let mut s = 0f32;
+                for y in 0..f {
+                    for x in 0..f {
+                        s += gd.feats[((i * f + y) * size + j * f + x) * 256 + c];
+                    }
+                }
+                s / (f * f) as f32
+            }).collect();
+            l.line(&format!("naf {name} encoder"), &enc, &npy(dir, &format!("px_naf_{name}_enc"))?);
+            let feats = d.encode(cx, &pic.dino_input(size), size)?;
+            let np = size / 16;
+            let (q, k) = nf.qk(cx, &gd, o, np)?;
+            let uv: Vec<f32> = pix.iter().flat_map(|&[i, j]| [(j as f32 + 0.5) / o as f32 * 2.0 - 1.0, (i as f32 + 0.5) / o as f32 * 2.0 - 1.0]).collect();
+            let uvd = DevBuf::from_f32(g, &uv)?;
+            let out = DevBuf::f32(g, pix.len() * dino::DIM)?;
+            // SAFETY: the patch rows after CLS and the 4 registers.
+            cx.k.naf_sample(q.fp(), o, k.fp(), unsafe { feats.fp().add(5 * dino::DIM) }, np, np, crate::naf::HEADS, crate::naf::DQ, dino::DIM / crate::naf::HEADS,
+                            crate::naf::KS, 1.0 / (crate::naf::DQ as f32).sqrt(), uvd.fp(), pix.len(), out.fp(), dino::DIM)?;
+            l.line(&format!("naf {name} map"), &out.to_f32()?, &npy(dir, &format!("px_naf_{name}_hr"))?);
+            let coords = coords_npy(dir, if name == "shape512" { "px_coords512" } else { "px_coords1024" })?;
+            let (glob, proj) = conds.project(e, size, &coords, grid, true, o)?;
+            l.line(&format!("px {name} global"), &half_to_f32(e, &glob.unwrap().0)?, &npy(dir, &format!("px_{name}_global"))?);
+            let (mine, want) = (half_to_f32(e, proj.as_ref().unwrap())?, npy(dir, &format!("px_{name}_proj"))?);
+            l.line(&format!("px {name} proj"), &mine, &want);
+            let half = |v: &[f32], hi: bool| -> Vec<f32> { v.chunks_exact(2 * dino::DIM).flat_map(|r| (if hi { &r[dino::DIM..] } else { &r[..dino::DIM] }).to_vec()).collect() };
+            l.line(&format!("px {name} proj NAF"), &half(&mine, true), &half(&want, true));
+            if has(&format!("px_{name}_call0")) {
+                px_flow(&mut l, e, dir, name, &format!("px_{name}"), &coords, false)?;
+            }
+        }
+    }
+    if stages.contains(&"mv") && dir.join("px_mv_info.json").exists() {
+        // reference/pixal3d/ref_opts.py mv: the views as given (inference_mv.py's to_cond_tensor), their cameras from
+        // transforms.json, each stage's averaged condition, the _mv flows' first calls
+        let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("px_mv_info.json")).map_err(|e| Error(e.to_string()))?)
+            .map_err(|e| Error(e.to_string()))?;
+        let num = |k: &str, i: usize| info[k][i].as_f64().unwrap_or(0.0);
+        let files: Vec<String> = info["views"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        let mut views = Vec::new();
+        for (i, f) in files.iter().enumerate() {
+            let p = Picture::decode(&std::fs::read(f).map_err(|e| Error(format!("{f}: {e}")))?).map_err(Error)?;
+            let cam = crate::pixal::Camera { fov: num("fov", i) as f32, distance: num("distance", 0) as f32,
+                                             azimuth: (num("azimuth", i) - num("azimuth", 0)).to_radians() as f32 };
+            views.push((crate::pixal::Pic::Rgba(p.rgba()), cam));
+        }
+        let nf = if info["naf"].as_bool().unwrap_or(false) { Some(e.naf_model()?) } else { None };
+        let conds = crate::pixal::Conds::views(e, &views, true, nf)?;
+        for (name, size, grid, wide, o) in [("ss", 512usize, 16usize, false, 0usize), ("shape512", 512, 32, true, 512), ("shape1024", 1024, 64, true, 512),
+                                            ("tex", 1024, 64, true, 1024)] {
+            let coords = match name {
+                "ss" => sconv::grid(16),
+                "shape512" => coords_npy(dir, "px_coords512")?,
+                _ => coords_npy(dir, "px_coords1024")?,
             };
-            let gl = crate::w::dev_half(g, &npy(dir, &format!("px_{name}_global"))?)?;
-            let pj = crate::w::dev_half(g, &npy(dir, &format!("px_{name}_proj"))?)?;
-            let n = coords.len();
-            let noise = npy(dir, &format!("px_{name}_noise"))?;
-            let x = if name == "ss" { chw_to_hwc(&noise, 8) } else { noise };
-            let input: Vec<f32> = if name == "tex" {
-                let cc = npy(dir, "px_tex_concat")?;
-                (0..n).flat_map(|i| x[i * 32..(i + 1) * 32].iter().chain(&cc[i * 32..(i + 1) * 32]).copied().collect::<Vec<_>>()).collect()
-            } else {
-                x
-            };
-            let w = m.work(g, n, 5)?;
-            let cs = DevBuf::from_f32(g, &dit::rope(&coords))?;
-            let mut probe = dit::Probe::default();
-            let v = m.forward(cx, &w, &input, 1000.0, &gl, 5, &cs, Some(&pj), Some(&mut probe))?;
-            let to_ref = |v: &[f32]| if name == "ss" { hwc_to_chw(v, 8) } else { v.to_vec() };
-            let p = format!("px_{name}");
-            l.line(&format!("{p} block 0"), &probe.block0, &npy(dir, &format!("{p}_blk0"))?);
-            l.line(&format!("{p} block 29"), &probe.last, &npy(dir, &format!("{p}_blk29"))?);
-            l.line(&format!("{p} call 0"), &to_ref(&v), &npy(dir, &format!("{p}_call0"))?);
-            let (zg, zp) = (DevBuf::new(g, gl.len)?, DevBuf::new(g, pj.len)?);
-            zg.fill(0)?;
-            zp.fill(0)?;
-            let v1 = m.forward(cx, &w, &input, 1000.0, &zg, 5, &cs, Some(&zp), None)?;
-            l.line(&format!("{p} call 1"), &to_ref(&v1), &npy(dir, &format!("{p}_call1"))?);
+            let (glob, proj) = conds.project(e, size, &coords, grid, wide, o)?;
+            l.line(&format!("mv {name} global"), &half_to_f32(e, &glob.unwrap().0)?, &npy(dir, &format!("px_mv_{name}_global"))?);
+            l.line(&format!("mv {name} proj"), &half_to_f32(e, proj.as_ref().unwrap())?, &npy(dir, &format!("px_mv_{name}_proj"))?);
+            if has(&format!("px_mv_{name}_call0")) {
+                px_flow(&mut l, e, dir, name, &format!("px_mv_{name}"), &coords, true)?;
+            }
+        }
+    }
+    if stages.contains(&"moge") && dir.join("moge.json").exists() {
+        // ref_opts.py moge: MoGe-2 on Pixal3D's prepared picture - its resized input, the encoder's features, the heads'
+        // maps, and the field of view (the solver on the reference's own maps too: the solvers' difference alone)
+        let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("moge.json")).map_err(|e| Error(e.to_string()))?)
+            .map_err(|e| Error(e.to_string()))?;
+        let m = e.moge_model()?;
+        let est = m.estimate(cx, &pre)?;
+        l.line("moge input", &est.input, &chw_to_hwc(&npy(dir, "moge_in")?, 3));
+        l.line("moge features", &est.feat, &chw_to_hwc(&npy(dir, "moge_feat")?, 1024));
+        let (rp, rm) = (chw_to_hwc(&npy(dir, "moge_points")?, 3), npy(dir, "moge_mask")?);
+        l.line("moge points", &est.points, &rp);
+        l.line("moge mask", &est.mask, &rm);
+        let flips = est.mask.iter().zip(&rm).filter(|(a, b)| (**a > 0.0) != (**b > 0.0)).count();
+        let (rfov, rf, rs) = crate::moge::fov_from_maps(&rp, &rm, est.side, pre.width as usize, pre.height as usize);
+        let want = info["fov"].as_f64().unwrap_or(0.0);
+        l.say(format!("moge mask          {flips} of {} pixels on the other side of 0.5", rm.len()));
+        l.say(format!("moge fov           {:.3} degrees here (focal {:.5}, shift {:.5}); {:.3} in the reference (focal {:.5}, shift {:.5})",
+                      est.fov.to_degrees(), est.focal, est.shift, want.to_degrees(), info["focal"].as_f64().unwrap_or(0.0), info["shift"].as_f64().unwrap_or(0.0)));
+        l.say(format!("moge fov (solver)  {:.3} degrees from this solver on the reference's maps (focal {rf:.5}, shift {rs:.5})", rfov.to_degrees()));
+    }
+    if stages.contains(&"pxcascade") && has("px_cascade") {
+        // ref_opts.py cascade: Pixal3D's re-quantization above 1024 on the upsampled coordinates
+        let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("px_cascade.json")).map_err(|e| Error(e.to_string()))?)
+            .map_err(|e| Error(e.to_string()))?;
+        let up = coords_npy(Path::new(info["hr_up_dir"].as_str().unwrap_or(".")), "hr_up")?;
+        let (q, r) = crate::cascade_coords_pixal(&up, 512, info["asked"].as_u64().unwrap_or(1536) as usize, info["max_tokens"].as_u64().unwrap_or(49152) as usize);
+        let want = coords_npy(dir, "px_cascade")?;
+        let same = q == want;
+        l.say(format!("pixal cascade      {} voxels at {r} here, {} at {} in the reference ({})", q.len(), want.len(), info["res"], if same { "the same" } else { "different" }));
+        if !same || r as u64 != info["res"].as_u64().unwrap_or(0) {
+            l.worst = f64::INFINITY;
         }
     }
     if stages.contains(&"sdec") || stages.contains(&"tdec") {

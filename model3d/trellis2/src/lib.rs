@@ -23,6 +23,8 @@ pub mod dino;
 pub mod dit;
 mod ffi;
 pub mod mesh;
+pub mod moge;
+pub mod naf;
 pub mod pixal;
 pub mod sampler;
 mod sconv;
@@ -51,7 +53,11 @@ pub const ARCH_PIXAL: &str = "pixal3d";
 /// The files by role (`?`: optional - the 512 flows serve the 512 path and the cascade's first pass, the 1024 ones the
 /// cascade's second; a model has the ones its paths need)
 pub const ROLES: &[&str] = &["pipeline", "dino", "ss_flow", "ss_dec", "shape_flow_512", "shape_flow_1024?", "shape_dec", "tex_flow_512?", "tex_flow_1024?",
-                             "tex_dec", "remover?"];
+                             "tex_dec", "remover?", "naf?", "moge?", "ss_flow_mv?", "shape_flow_512_mv?", "shape_flow_1024_mv?", "tex_flow_1024_mv?"];
+
+/// Pixal3D's multi-view flows (`--opt-multiview`), by the single-view role they stand in for
+const MV_ROLES: &[(&str, &str)] = &[("ss_flow", "ss_flow_mv"), ("shape_flow_512", "shape_flow_512_mv"), ("shape_flow_1024", "shape_flow_1024_mv"),
+                                    ("tex_flow_1024", "tex_flow_1024_mv")];
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -61,7 +67,10 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "profile", env: "NS_M3D_T2_PROFILE", value: "", help: "each stage's time and the card's memory, on stderr", at: At::Load },
     EngineOption { name: "max-tokens", env: "", value: "N", help: "the cascade's token budget for the second shape pass (49152): the resolution steps down by 128 until it fits", at: At::Request },
     EngineOption { name: "remesh", env: "", value: "", help: "remesh the surface isotropically before decimating it (slower)", at: At::Request },
-    EngineOption { name: "fov", env: "", value: "DEGREES", help: "pixal3d: the picture's horizontal field of view (default 40)", at: At::Request },
+    EngineOption { name: "fov", env: "", value: "DEGREES|auto", help: "pixal3d: the picture's horizontal field of view (default 49.1, Blender's 35 mm lens); auto: MoGe-2 estimates it from the picture (the card's moge file)", at: At::Request },
+    EngineOption { name: "naf", env: "", value: "", help: "pixal3d: NAF's image-guided upsampled features for the shape and texture stages (the card's naf file; default: the low-res features twice)", at: At::Request },
+    EngineOption { name: "multiview", env: "", value: "views|N", help: "pixal3d: several views with the multi-view flows (the card's *_mv files): views = the request's pictures (each side front/left/back/right or degrees), N = the one picture is a turnaround sheet of N panels side by side", at: At::Request },
+    EngineOption { name: "azimuths", env: "", value: "A,B,...", help: "pixal3d multiview: each view's azimuth in degrees, left to right (default: the sides given, else evenly spaced from 0: 90 sees the object's left side)", at: At::Request },
     EngineOption { name: "bake-push", env: "", value: "VOXELS", help: "the bake looks for each texel's surface point from this far outside along its normal (default 2)", at: At::Both },
 ];
 
@@ -71,7 +80,7 @@ pub fn kind() -> Model3dKind {
 }
 
 pub fn kind_pixal() -> Model3dKind {
-    Model3dKind { archs: &[ARCH_PIXAL], name: "Pixal3D (TRELLIS.2 with pixel-aligned projected DINOv3 features; manual FOV)", roles: ROLES, load: load_pixal,
+    Model3dKind { archs: &[ARCH_PIXAL], name: "Pixal3D (TRELLIS.2 with pixel-aligned projected DINOv3 features; manual or MoGe-2 FOV, NAF, multi-view)", roles: ROLES, load: load_pixal,
                   options: OPTIONS }
 }
 
@@ -194,6 +203,12 @@ struct Models {
     tex1024: Slot<dit::Dit>,
     tex_dec: Slot<vae::Decoder>,
     remover: Slot<Remover>,
+    naf: Slot<naf::Naf>,
+    moge: Slot<moge::Moge>,
+    ss_mv: Slot<dit::Dit>,
+    shape512_mv: Slot<dit::Dit>,
+    shape1024_mv: Slot<dit::Dit>,
+    tex1024_mv: Slot<dit::Dit>,
 }
 
 pub struct Trellis2 {
@@ -223,6 +238,47 @@ pub struct Trace {
     pub stages: Vec<(&'static str, f64, f64)>,
     /// the card's most memory in use during the run (every process's), GiB, when the driver says
     pub peak_gib: f64,
+    /// Pixal3D: the field of view the run used (radians)
+    pub fov: f64,
+}
+
+/// Pixal3D's request options: `fov` (degrees, or auto: MoGe-2), `naf`, `multiview` (views, or a sheet of N panels)
+pub struct PixalOpts {
+    pub fov: Option<f64>,
+    pub auto_fov: bool,
+    pub naf: bool,
+    /// None: one picture; Some(None): the request's pictures; Some(Some(n)): a turnaround sheet of n panels
+    pub multiview: Option<Option<usize>>,
+    azimuths: Mutex<Vec<f32>>,
+    fov_used: Mutex<f64>,
+}
+
+impl PixalOpts {
+    pub fn parse(e: &Trellis2, req: &MeshRequest) -> Result<PixalOpts> {
+        let fov = pixal::Camera::request_fov(req)?;
+        let auto_fov = req.extra.get("fov").is_some_and(|v| v == "auto");
+        if auto_fov && !e.files.contains_key("moge") {
+            return Err(Error(format!("{}: fov auto needs MoGe-2 (the card's moge file: nextsycl models pull {} --optional)", e.arch, e.arch)));
+        }
+        let naf = req.extra.contains_key("naf");
+        if naf && !e.files.contains_key("naf") {
+            return Err(Error(format!("{}: naf needs NAF's weights (the card's naf file: nextsycl models pull {} --optional)", e.arch, e.arch)));
+        }
+        let multiview = match req.extra.get("multiview").map(String::as_str) {
+            None => None,
+            Some("views") => Some(None),
+            Some(v) => Some(Some(v.parse::<usize>().map_err(|_| Error(format!("multiview: {v}? (views, or the number of panels in a turnaround sheet)")))?)),
+        };
+        if multiview.is_some() {
+            let missing: Vec<&str> = MV_ROLES.iter().filter(|(_, r)| !e.files.contains_key(*r)).map(|(_, r)| *r).collect();
+            if !missing.is_empty() {
+                return Err(Error(format!("{}: multiview needs the multi-view flows ({}: nextsycl models pull {} --optional)", e.arch, missing.join(", "), e.arch)));
+            }
+        } else if req.extra.contains_key("azimuths") {
+            return Err(Error("azimuths: only with multiview".into()));
+        }
+        Ok(PixalOpts { fov, auto_fov, naf, multiview, azimuths: Mutex::new(Vec::new()), fov_used: Mutex::new(pixal::DEFAULT_FOV) })
+    }
 }
 
 /// Watches the card's free memory every 50 ms until dropped: the run's peak
@@ -294,6 +350,12 @@ impl Trellis2 {
                 tex1024: Slot::new(),
                 tex_dec: Slot::new(),
                 remover: Slot::new(),
+                naf: Slot::new(),
+                moge: Slot::new(),
+                ss_mv: Slot::new(),
+                shape512_mv: Slot::new(),
+                shape1024_mv: Slot::new(),
+                tex1024_mv: Slot::new(),
             },
             resident: flag("NS_M3D_T2_RESIDENT"),
             profile: flag("NS_M3D_T2_PROFILE"),
@@ -336,7 +398,9 @@ impl Trellis2 {
 
     fn dit(&self, slot: &Slot<dit::Dit>, r: &str) -> Result<Arc<dit::Dit>> {
         slot.get(self.resident, || {
-            self.room(r, 1.6 * GIB)?;
+            // a Q8_0 flow is 1.5 GiB on the card, a float one (the multi-view flows) 2.6 GiB as half
+            let float = self.files.get(r).is_some_and(|p| p.extension().is_none_or(|e| e != "gguf"));
+            self.room(r, if float { 2.7 } else { 1.6 } * GIB)?;
             dit::Dit::load(&self.file(r)?, &self.cx.gpu)
         })
     }
@@ -349,6 +413,28 @@ impl Trellis2 {
     }
     pub fn ss_flow(&self) -> Result<Arc<dit::Dit>> {
         self.dit(&self.models.ss_flow, "ss_flow")
+    }
+    /// A flow by its single-view role, the multi-view one when `mv`
+    pub fn flow_of(&self, role: &str, mv: bool) -> Result<Arc<dit::Dit>> {
+        if !mv {
+            return match role {
+                "ss_flow" => self.ss_flow(),
+                "shape_flow_512" => self.shape_flow(false),
+                "shape_flow_1024" => self.shape_flow(true),
+                _ => self.tex_flow(true),
+            };
+        }
+        let (_, r) = MV_ROLES.iter().find(|(s, _)| *s == role).ok_or_else(|| Error(format!("{}: no multi-view flow for {role}", self.arch)))?;
+        let slot = match role {
+            "ss_flow" => &self.models.ss_mv,
+            "shape_flow_512" => &self.models.shape512_mv,
+            "shape_flow_1024" => &self.models.shape1024_mv,
+            _ => &self.models.tex1024_mv,
+        };
+        self.dit(slot, r)
+    }
+    pub fn naf_model(&self) -> Result<Arc<naf::Naf>> {
+        self.models.naf.get(self.resident, || naf::Naf::load(&self.file("naf")?, &self.cx.gpu))
     }
     pub fn ss_dec(&self) -> Result<Arc<ssdec::SsDecoder>> {
         self.models.ss_dec.get(self.resident, || ssdec::SsDecoder::load(&self.file("ss_dec")?, &self.cx.gpu))
@@ -372,7 +458,27 @@ impl Trellis2 {
             vae::Decoder::load(&self.file("tex_dec")?, &self.cx.gpu)
         })
     }
-    fn remover(&self) -> Result<Option<Arc<Remover>>> {
+    /// MoGe-2's estimate of a prepared picture's horizontal field of view (radians): `fov auto`
+    pub fn moge_fov(&self, pre: &Picture) -> Result<f64> {
+        let m = self.moge_model()?;
+        let est = m.estimate(&self.cx, pre)?;
+        drop(m);
+        if !self.resident {
+            drop(self.models.moge.0.lock().unwrap().take());
+        }
+        if !(0.01..3.0).contains(&est.fov) {
+            return Err(Error(format!("{}: MoGe-2 estimated a field of view of {:.1} degrees (set --opt-fov instead)", self.arch, est.fov.to_degrees())));
+        }
+        Ok(est.fov)
+    }
+    pub fn moge_model(&self) -> Result<Arc<moge::Moge>> {
+        self.models.moge.get(self.resident, || {
+            self.room("MoGe-2", 2.5 * GIB)?;
+            moge::Moge::load(&self.file("moge")?, &self.cx.gpu)
+        })
+    }
+
+    pub fn remover(&self) -> Result<Option<Arc<Remover>>> {
         let Some(p) = self.files.get("remover") else { return Ok(None) };
         Ok(Some(self.models.remover.get(self.resident, || {
             self.room("the background remover", 1.5 * GIB)?;
@@ -473,15 +579,51 @@ impl Trellis2 {
         report("image", 0, 1)?;
         let tex = &view.image;
         let pic = Picture { width: tex.width, height: tex.height, channels: 4, data: tex.rgba.clone() };
-        let pre = self.prepare(&pic, req.remove_background.unwrap_or(true))?;
-        self.mark(&mut tr, "prepare", &mut t0);
-        let pix = if self.arch == ARCH_PIXAL { Some(pixal::Camera::from_request(req)?) } else { None };
-        let cond512 = self.cond(&pre, 512)?;
-        let cond1024 = if cascade { Some(self.cond(&pre, 1024)?) } else { None };
-        let pcond = match &pix {
-            Some(cam) => Some(pixal::Conds::new(self, &pre, cam, cascade)?),
-            None => None,
+        let px = if self.arch == ARCH_PIXAL { Some(PixalOpts::parse(self, req)?) } else { None };
+        let cut = req.remove_background.unwrap_or(true);
+        // Pixal3D's views: one picture (the default), or several (--opt-multiview), each prepared and given its camera
+        let pre: Vec<pixal::Pic> = match px.as_ref().and_then(|o| o.multiview) {
+            None => vec![pixal::Pic::Rgb(self.prepare(&pic, cut)?)],
+            Some(sheet) => {
+                let v = pixal::split_views(req, sheet)?;
+                let pics: Vec<Picture> = v.iter().map(|x| x.0.clone()).collect();
+                let pre = pixal::prepare_views(self, &pics, cut, 1.1)?;
+                if let Some(o) = px.as_ref() {
+                    o.azimuths.lock().unwrap().extend(v.iter().map(|x| (x.1 - v[0].1).to_radians() as f32));
+                }
+                pre.into_iter().map(pixal::Pic::Rgba).collect()
+            }
         };
+        self.mark(&mut tr, "prepare", &mut t0);
+        let mut pcond = None;
+        if let Some(o) = &px {
+            let fov = match o.fov {
+                Some(f) => f,
+                None if o.auto_fov => {
+                    let f = self.moge_fov(&pre[0].rgb())?;
+                    if self.profile {
+                        eprintln!("{}: MoGe-2's field of view {:.2} degrees", self.arch, f.to_degrees());
+                    }
+                    self.mark(&mut tr, "moge", &mut t0);
+                    f
+                }
+                None => pixal::DEFAULT_FOV,
+            };
+            *o.fov_used.lock().unwrap() = fov;
+            let az = o.azimuths.lock().unwrap().clone();
+            let views: Vec<(pixal::Pic, pixal::Camera)> = pre.iter().enumerate()
+                .map(|(i, p)| (p.clone(), pixal::Camera { azimuth: az.get(i).copied().unwrap_or(0.0), ..pixal::Camera::new(fov) })).collect();
+            let nf = if o.naf { Some(self.naf_model()?) } else { None };
+            pcond = Some(pixal::Conds::views(self, &views, cascade, nf)?);
+            if !self.resident {
+                drop(self.models.naf.0.lock().unwrap().take());
+            }
+        }
+        let pre = pre[0].rgb();
+        let mv = px.as_ref().is_some_and(|o| o.multiview.is_some());
+        // TRELLIS.2's whole-picture tokens (Pixal3D's flows read its own global tokens instead)
+        let cond512 = if px.is_none() { self.cond(&pre, 512)? } else { (DevBuf::new(&self.cx.gpu, 2)?, 0) };
+        let cond1024 = if cascade && px.is_none() { Some(self.cond(&pre, 1024)?) } else { None };
         if !self.resident {
             drop(self.models.dino.0.lock().unwrap().take());
         }
@@ -494,7 +636,7 @@ impl Trellis2 {
         };
         // the sparse structure
         let grid = sconv::grid(16);
-        let ss = self.ss_flow()?;
+        let ss = self.flow_of("ss_flow", mv)?;
         let (c_ss, p_ss) = match &pcond {
             Some(pc) => pc.structure(self, &grid)?,
             None => (None, None),
@@ -515,7 +657,7 @@ impl Trellis2 {
             Some(pc) => pc.shape(self, &coords, 512)?,
             None => (None, None),
         };
-        let m = self.shape_flow(false)?;
+        let m = self.flow_of("shape_flow_512", mv)?;
         let mut slat = self.flow(&m, &shp, &coords, draw(coords.len() * 32), c_sh.as_ref().unwrap_or(&cond512), None, p_sh.as_ref(), |i, of| report("shape", i, of))?;
         drop(m);
         norm(&mut slat, &self.cfg.shape_mean, &self.cfg.shape_std);
@@ -523,7 +665,11 @@ impl Trellis2 {
         if cascade {
             let up = self.shape_dec()?.run(&self.cx, &coords, &slat, &vae::Plan { guide: None, upsample: Some(4), keep_ups: false, profile: self.profile }, |_, _| Ok(()))?;
             let budget = req.extra.get("max-tokens").and_then(|v| v.parse().ok()).unwrap_or(49152usize);
-            let (hc, r) = cascade_coords(&up.coords, 512, res_req as usize, budget);
+            // Pixal3D's own re-quantization above 1024 (its pipeline's: round((c + 0.5) / 512 (res / 16 - 1))); the 1024
+            // cascade keeps TRELLIS.2's (the port's first behaviour)
+            let (hc, r) = if px.is_some() && res_req > 1024 { cascade_coords_pixal(&up.coords, 512, res_req as usize, budget) } else {
+                cascade_coords(&up.coords, 512, res_req as usize, budget)
+            };
             res = r;
             coords = hc;
             tr.tokens.push(coords.len());
@@ -532,8 +678,8 @@ impl Trellis2 {
                 Some(pc) => pc.shape(self, &coords, res)?,
                 None => (None, None),
             };
-            let m = self.shape_flow(true)?;
-            slat = self.flow(&m, &shp, &coords, draw(coords.len() * 32), c_hr.as_ref().unwrap_or(cond1024.as_ref().unwrap()), None, p_hr.as_ref(),
+            let m = self.flow_of("shape_flow_1024", mv)?;
+            slat = self.flow(&m, &shp, &coords, draw(coords.len() * 32), c_hr.as_ref().or(cond1024.as_ref()).unwrap(), None, p_hr.as_ref(),
                              |i, of| report("shape", i, of))?;
             drop(m);
             norm(&mut slat, &self.cfg.shape_mean, &self.cfg.shape_std);
@@ -607,8 +753,8 @@ impl Trellis2 {
                     Some(pc) => pc.texture(self, &coords, res)?,
                     None => (None, None),
                 };
-                let tm = self.tex_flow(cascade)?;
-                let cond = c_tx.as_ref().unwrap_or(if cascade { cond1024.as_ref().unwrap() } else { &cond512 });
+                let tm = if mv { self.flow_of("tex_flow_1024", true)? } else { self.tex_flow(cascade)? };
+                let cond = c_tx.as_ref().unwrap_or_else(|| if cascade { cond1024.as_ref().unwrap() } else { &cond512 });
                 let mut t = self.flow(&tm, &txp, &coords, draw(coords.len() * 32), cond, Some(&sn), p_tx.as_ref(), |i, of| report("texture", i, of))?;
                 drop(tm);
                 drop((c_tx, p_tx));
@@ -652,6 +798,9 @@ impl Trellis2 {
         }
         m.normals.clear();
         m.compute_normals();
+        if let Some(o) = &px {
+            tr.fov = *o.fov_used.lock().unwrap();
+        }
         if let Some(p) = &peak {
             tr.peak_gib = p.gib();
             eprintln!("{}: total      {:>7.2} s   the card's peak {:.1} GiB in use (every process)", self.arch, start.elapsed().as_secs_f64(), tr.peak_gib);
@@ -677,12 +826,29 @@ pub fn cascade_coords(up: &[[i32; 3]], lr: usize, res: usize, budget: usize) -> 
     }
 }
 
+/// `cascade_coords` as Pixal3D's pipeline re-quantizes (round((c + 0.5) / lr (res / 16 - 1))): its 1536 cascade
+pub fn cascade_coords_pixal(up: &[[i32; 3]], lr: usize, res: usize, budget: usize) -> (Vec<[i32; 3]>, usize) {
+    let mut r = res;
+    loop {
+        let g = (r / 16 - 1) as f32;
+        let mut q: Vec<[i32; 3]> = up.iter().map(|c| c.map(|v| ((v as f32 + 0.5) / lr as f32 * g).round_ties_even() as i32)).collect();
+        q.sort_unstable();
+        q.dedup();
+        if q.len() < budget || r == 1024 || r <= 128 {
+            return (q, r);
+        }
+        r -= 128;
+    }
+}
+
 impl Model3dEngine for Trellis2 {
     fn arch(&self) -> &'static str {
         self.arch
     }
     fn abilities(&self) -> Abilities {
-        Abilities { generate: true, texture: true, views: 1, rig: false, animate: false, splats: false, refine: false }
+        // Pixal3D with its multi-view flows takes up to 8 views (--opt-multiview views)
+        let views = if self.arch == ARCH_PIXAL && MV_ROLES.iter().all(|(_, r)| self.files.contains_key(*r)) { 8 } else { 1 };
+        Abilities { generate: true, texture: true, views, rig: false, animate: false, splats: false, refine: false }
     }
     fn defaults(&self) -> Defaults {
         let hr = self.files.contains_key("shape_flow_1024") && self.files.contains_key("tex_flow_1024");

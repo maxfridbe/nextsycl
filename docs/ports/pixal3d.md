@@ -109,3 +109,76 @@ Use TencentARC/Pixal3D `inference.py --image X --fov <rad> --seed 42` with `ATTN
   - `decode_latent`
 - For multi-view, use `inference_mv.py` with `pipeline_mv.json`.
 - Aero-Ex's `trellis2_gguf/` package reproduces the quantised path.
+## The options beside the port (2026-12-24)
+
+ComfyUI's Pixal3D tutorial runs four things the first port left out. Each is now an option; a request that sets none of
+them runs exactly as before (the same code path: one view, the low-res features twice, the manual or default field of
+view, TRELLIS.2's cascade re-quantization at 1024). Their files are the card's `optional_files`
+(`nextsycl models pull pixal3d --optional`), under `pixal3d-opt/` in a models folder.
+
+| option | what it is | file (licence) |
+|---|---|---|
+| `--opt-naf` | NAF, the image-guided upsampler the shape and texture stages were trained on (`naf.rs`, `kernels/model3d/trellis2/naf.cpp`) | `naf/naf_release.pth`, 2.7 MB (valeoai/NAF, Apache-2.0) |
+| `--opt-fov auto` | MoGe-2 ViT-L estimates the field of view, as inference.py does (`moge.rs`) | `moge2/model.pt`, 1.3 GB (microsoft/moge-2-vitl, **CC BY-NC-SA 4.0, non-commercial**) |
+| `--opt-multiview views` / `N` | the official multi-view flows: several views, or a turnaround sheet of N panels (`pixal.rs`: `split_views`, `prepare_views`, `Conds::views`) | `mv/ckpts/*_mv.safetensors`, 4 files, 22 GB (TencentARC/Pixal3D, MIT; float32 in the file, half on the card) |
+| `resolution: 1536` | Pixal3D's 1536 cascade: Pixal3D's own re-quantization (`cascade_coords_pixal`) | none |
+
+**Upstream code.** NAF is not ComfyUI's: Pixal3D's `DinoV3ProjFeatureExtractor` loads it with
+`torch.hub.load("valeoai/NAF", "naf")`, and valeoai/NAF (Apache-2.0, at 37f2dfc) defines it - an image encoder (two
+branches of a 1x1 / 3x3 reflect-padded conv and two GroupNorm-SiLU-conv blocks, 128 channels each), the encoder pooled
+to the output size and given DINOv3's axial rotary embedding (4 heads of 64: the queries), the keys the queries pooled
+to the patch grid, the values the DINOv3 patches (4 heads of 256), and NATTEN's 9 x 9 neighbourhood attention with the
+upsampling factor as its dilation. With keys and values resized nearest-exact from the grid, that attention is: each
+output pixel attends to the 9 x 9 grid cells of NATTEN's window around its cell (shifted to stay inside). Our SYCL
+kernel (`naf_sample`) evaluates it only at the bilinear corners of the points Pixal3D samples - the map (up to 1024 x
+1024 x 1024 floats) is never made. The reference computes the attention by that definition, checked against NATTEN
+0.21.7's own flex backend (`ref_opts.py natten-selftest`: 7e-7). MoGe-2 is microsoft/MoGe's v2 model (DINOv2 ViT-L/14
+with its 37 x 37 position embedding resized bicubically by (60 + 0.1) / 37, four layers projected and summed, the
+ConvStack neck and the points and mask heads, the focal from `recover_focal_shift`'s problem - solved here to
+convergence). Nothing is taken from ComfyUI.
+
+**Multi-view.** `DinoV3ProjMultiViewFeatureExtractor` projects the grid through each view's `calc_mat = F inv(C_0)
+C_i`; with every camera the front camera turned about z by its azimuth (as the example rig is), that is the front
+projection of the grid turned back by the azimuth (`Camera::azimuth`). Each view's projected features (both halves) and
+global tokens are averaged ("average" fusion). Views keep their RGBA through the resize and are premultiplied in
+float32 after it (inference_mv.py's `to_cond_tensor`). The views we make: a sheet's equal panels left to right, or the
+request's pictures with their sides (front 0, left 90 - the object's left side -, back 180, right 270, or degrees;
+`--opt-azimuths` overrides), each cut out (BiRefNet when opaque) and squared around its alpha box at the views' common
+scale (the object's height being the same in every view, a view's square is 1.1 x max(its height, each view's width at
+its height)); one field of view for all, the distance from it as for one picture. The first view is the main one.
+
+**Parity** (`reference/pixal3d/ref_opts.py`, the official modules on the CPU in float32; `nextsycl model3d check DIR
+--model pixal3d --stages naf|mv|moge|pxcascade`, B65):
+
+- NAF on the helmet: the encoder 8.2e-7 (512) / 2.2e-6 (1024, pooled to 512 and not), NAF's map at 52 probe pixels
+  1.0-1.1e-4, each stage's NAF half 2.3e-4 (the whole condition 2.4-2.7e-4: DINOv3's own 2-3e-4), the flows' first
+  calls on the reference's NAF conditions 3.5-6.0e-4.
+- Multi-view on the upstream example (assets/mv_images/example: 4 views, fov 20 degrees, cameras from transforms.json,
+  NAF on): the averaged global tokens 2.3-3.6e-4, the conditions 2.1-3.1e-4, the four `_mv` flows' first calls
+  2.8-5.6e-4.
+- MoGe-2 on the helmet's prepared picture: the antialiased resize 3.7e-6, the encoder's features 3.7e-4, the points
+  map 3.3e-4, the mask 1.2e-4 (no pixel on the other side of 0.5); the field of view 32.368 degrees against the
+  reference's 32.363 (its float16 autocast on CUDA aside; this solver on the reference's own maps gives its 32.363).
+- The 1536 cascade's re-quantization on the TRELLIS.2 helmet's upsampled coordinates: the same 41379 voxels at 1408
+  (1536 passes the 49152 budget), and with a budget of 30000 the same 26234 at 1152.
+- The default path is unchanged: `--stages pixal` on the October dumps gives the same numbers (flows <= 4.4e-4).
+
+**B65** (the helmet, seed 42, the card's peak with every process; the flash-attention library, models loaded stage by
+stage):
+
+| run | total | where the time differs | peak |
+|---|---:|---|---:|
+| default (1024 cascade, 2331 / 11074 tokens) | 41.2 s | | 4.7 GiB |
+| `--opt-naf` | 42.2 s | the encoders +0.9 s (DINO stage 0.75 -> 1.62 s); the sampling is lost in the noise | 4.8 GiB |
+| `--opt-fov auto` (32.37 degrees) | 46.4 s | MoGe-2 2.3 s with its load; another shape (2535 / 11975 tokens) | 5.3 GiB |
+| `--opt-multiview 4`, the example sheet, fov 20 (3714 / 15189 tokens) | 83.2 s | 28 s of it loading the four float32 flows (converted to half) | 4.7 GiB |
+| `--opt-multiview views` + `--opt-naf`, the same 4 views | 90.8 s | as above | 4.6 GiB |
+| `resolution: 1536` (27837 tokens at 1536) | 121.2 s | the second shape pass 62.9 s (attention 42.5 s) and the texture 37.0 s at 27837 tokens | 10.1 GiB |
+
+The 1536 cascade fits the B65 (32 GiB) with 22 GiB to spare; at the budget's 49151 tokens the attention alone is about
+3x the helmet's (quadratic), the peak still far under the card.
+
+**What is left.** The multi-view flows load in 6-9 s each from float32 (a Q8_0 GGUF would halve their memory and
+their load). `--opt-fov auto` in multi-view mode estimates from the main view only. The 1024 cascade still uses
+TRELLIS.2's re-quantization (`trunc((c + 0.5) / 512 * res / 16)`) where Pixal3D's pipeline rounds to `res / 16 - 1`
+steps (the first port's choice, kept so the default does not change); the 1536 option uses Pixal3D's.

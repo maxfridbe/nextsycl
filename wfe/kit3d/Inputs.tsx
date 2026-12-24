@@ -15,9 +15,9 @@ export interface PicHost {
   render(): void;
 }
 
-export function Pictures(props: { page: PicHost; label?: string; hint?: string }) {
+export function Pictures(props: { page: PicHost; label?: string; hint?: string; max?: number }) {
   const page = props.page;
-  const max = Math.max(page.info?.abilities?.views ?? 1, 1);
+  const max = Math.max(props.max ?? page.info?.abilities?.views ?? 1, 1);
   const multi = max > 1;
   const label = props.label ?? (multi ? `pictures of the object (up to ${max} views)` : "a picture of the object");
   return (
@@ -39,10 +39,10 @@ export function Pictures(props: { page: PicHost; label?: string; hint?: string }
       <label class="drop" on={{
         dragover: (e: DragEvent) => { e.preventDefault(); (e.currentTarget as HTMLElement).classList.add("over"); },
         dragleave: (e: DragEvent) => (e.currentTarget as HTMLElement).classList.remove("over"),
-        drop: (e: DragEvent) => { e.preventDefault(); (e.currentTarget as HTMLElement).classList.remove("over"); if (e.dataTransfer) void addPictures(page, e.dataTransfer.files, nextSide); },
+        drop: (e: DragEvent) => { e.preventDefault(); (e.currentTarget as HTMLElement).classList.remove("over"); if (e.dataTransfer) void addPictures(page, e.dataTransfer.files, nextSide, max); },
       }}>
         <input attrs={{ type: "file", accept: "image/png,image/jpeg,image/webp", multiple: multi }} style={{ display: "none" }}
-               on={{ change: (e: Event) => { const fl = (e.target as HTMLInputElement).files; if (fl) void addPictures(page, fl, nextSide); } }} />
+               on={{ change: (e: Event) => { const fl = (e.target as HTMLInputElement).files; if (fl) void addPictures(page, fl, nextSide, max); } }} />
         drop {multi ? "pictures" : "a picture"} here, or click to choose (PNG, JPEG, WebP)
       </label>
     </div>

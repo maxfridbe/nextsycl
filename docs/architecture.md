@@ -837,7 +837,9 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   clustering to ~4x the budget, the quadric decimation, `tools::unwrap` and the bake (renormalized trilinear voxel
   samples at each texel, snapped to the decoded surface from two voxels outside). Pixal3D's blocks add `proj_linear`
   of DINOv3 patch features `grid_sample`d at each voxel's projection (`pixal.rs`: a manual field of view; NAF's half
-  taken as the low-res samples). Each stage loads its model and drops it after (`NS_M3D_T2_RESIDENT=1` keeps them);
+  taken as the low-res samples unless `--opt-naf`: `naf.rs`, NAF's encoder and its neighbourhood attention at the
+  sampled points only; `--opt-fov auto`: MoGe-2, `moge.rs`; `--opt-multiview`: the `_mv` flows, each view's features
+  averaged; resolution 1536: Pixal3D's own cascade re-quantization). Each stage loads its model and drops it after (`NS_M3D_T2_RESIDENT=1` keeps them);
   a stage refuses to start when the card has less than its need plus 1.5 GiB free. `NS_M3D_T2_PROFILE=1`: stage times,
   the DiT's parts, the card's peak. Checked against `reference/trellis2/ref.py` / `reference/pixal3d/ref.py`: every
   stage rel <= 6e-4 on the reference's inputs (the guided samplers' 12 steps 5.8e-3); B70: the 1024 cascade 80 s

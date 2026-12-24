@@ -146,4 +146,4 @@ running in daily use here, with its speed measured. **Listed**: in the catalog, 
 |---|---|---|---|---|
 | `trellis2` | TRELLIS.2 4B Q8_0: DINOv3, four 1.3B flows (structure, shape 512 + 1024, texture 1024), the sparse decoders; the 1024 cascade, PBR textures; BiRefNet cuts opaque pictures out | `trellis2` | 8.8 GiB (9.1 GiB peak on the card) | checked |
 | `trellis2-512` | the same, the 512 path only (the 512 shape and texture flows) | `trellis2` | 7.4 GiB (2.9 GiB peak) | checked |
-| `pixal3d` | Pixal3D Q8_0: TRELLIS.2 with pixel-aligned DINOv3 features (manual field of view; NAF not ported) | `pixal3d` | 8.9 GiB (4.5 GiB peak) | checked |
+| `pixal3d` | Pixal3D Q8_0: TRELLIS.2 with pixel-aligned DINOv3 features (manual field of view; options: NAF, MoGe-2's field of view, the multi-view flows, the 1536 cascade - their files optional) | `pixal3d` | 8.9 GiB (4.5 GiB peak; 10.1 GiB at 1536) | checked |

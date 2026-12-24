@@ -29,6 +29,15 @@ pub struct Api {
     c2s_skip: unsafe extern "C" fn(G, *const f32, i64, *const i32, *const i32, i64, i64, i64, *mut f32) -> c_int,
     pixel_shuffle3d: unsafe extern "C" fn(G, P, i64, i64, M) -> c_int,
     grid_sample2d: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *const f32, i64, *mut f32, i64) -> c_int,
+    im2col3: unsafe extern "C" fn(G, *const f32, i64, i64, i64, i64, i64, c_int, *mut f32) -> c_int,
+    relu: unsafe extern "C" fn(G, *mut f32, i64) -> c_int,
+    space2: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *mut f32) -> c_int,
+    up2: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *mut f32) -> c_int,
+    naf_gn_partial: unsafe extern "C" fn(G, *const f32, i64, i64, i64, i64, *mut f32) -> c_int,
+    naf_gn_silu: unsafe extern "C" fn(G, *const f32, i64, i64, i64, *const f32, *const f32, *const f32, *const f32, *mut f32) -> c_int,
+    naf_concat_pool: unsafe extern "C" fn(G, *const f32, i64, *const f32, i64, i64, i64, i64, *mut f32) -> c_int,
+    naf_rope: unsafe extern "C" fn(G, *mut f32, i64, i64, i64, i64, *const f32) -> c_int,
+    naf_sample: unsafe extern "C" fn(G, *const f32, i64, *const f32, *const f32, i64, i64, i64, i64, i64, i64, f32, *const f32, i64, *mut f32, i64) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -67,6 +76,15 @@ pub fn api() -> Result<&'static Api> {
             c2s_skip: sym!("ns_model3d_trellis2_c2s_skip"),
             pixel_shuffle3d: sym!("ns_model3d_trellis2_pixel_shuffle3d"),
             grid_sample2d: sym!("ns_model3d_trellis2_grid_sample2d"),
+            im2col3: sym!("ns_model3d_trellis2_im2col3"),
+            relu: sym!("ns_model3d_trellis2_relu"),
+            space2: sym!("ns_model3d_trellis2_space2"),
+            up2: sym!("ns_model3d_trellis2_up2"),
+            naf_gn_partial: sym!("ns_model3d_trellis2_naf_gn_partial"),
+            naf_gn_silu: sym!("ns_model3d_trellis2_naf_gn_silu"),
+            naf_concat_pool: sym!("ns_model3d_trellis2_naf_concat_pool"),
+            naf_rope: sym!("ns_model3d_trellis2_naf_rope"),
+            naf_sample: sym!("ns_model3d_trellis2_naf_sample"),
         })
     })
     .as_ref()
@@ -256,4 +274,53 @@ impl K {
         // SAFETY: sizes as named (t2.h).
         check(unsafe { (self.k.grid_sample2d)(self.g, feat, hf as i64, wf as i64, c as i64, uv, n as i64, out, stride as i64) }, "grid sample")
     }
+    /// 3 x 3 patches (padding: 0 reflect, NAF's; 1 replicate, MoGe-2's) of pixel rows [row0, row0 + rows) of x [h, w, c]: out [rows, 9 c]
+    #[allow(clippy::too_many_arguments)]
+    pub fn im2col3(&self, x: *const f32, h: usize, w: usize, c: usize, row0: usize, rows: usize, pad: i32, out: *mut f32) -> Result<()> {
+        // SAFETY: sizes as named (t2.h).
+        check(unsafe { (self.k.im2col3)(self.g, x, h as i64, w as i64, c as i64, row0 as i64, rows as i64, pad, out) }, "3 x 3 patches")
+    }
+    pub fn relu(&self, x: *mut f32, n: usize) -> Result<()> {
+        // SAFETY: n values.
+        check(unsafe { (self.k.relu)(self.g, x, n as i64) }, "relu")
+    }
+    /// A 2 x 2 stride-2 transposed convolution's product x [h, w, 2, 2, c] to out [2h, 2w, c]
+    pub fn space2(&self, x: *const f32, h: usize, w: usize, c: usize, out: *mut f32) -> Result<()> {
+        // SAFETY: sizes as named (t2.h).
+        check(unsafe { (self.k.space2)(self.g, x, h as i64, w as i64, c as i64, out) }, "space2")
+    }
+    /// x [h, w, c] upsampled 2x (bilinear, align_corners=False) into out [2h, 2w, c]
+    pub fn up2(&self, x: *const f32, h: usize, w: usize, c: usize, out: *mut f32) -> Result<()> {
+        // SAFETY: sizes as named (t2.h).
+        check(unsafe { (self.k.up2)(self.g, x, h as i64, w as i64, c as i64, out) }, "up2")
+    }
+    /// partial [g, b, 2]: each group's and block's sum and sum of squares over x [n, c]
+    pub fn naf_gn_partial(&self, x: *const f32, n: usize, c: usize, groups: usize, blocks: usize, partial: *mut f32) -> Result<()> {
+        // SAFETY: sizes as named (t2.h).
+        check(unsafe { (self.k.naf_gn_partial)(self.g, x, n as i64, c as i64, groups as i64, blocks as i64, partial) }, "NAF group sums")
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn naf_gn_silu(&self, x: *const f32, n: usize, c: usize, groups: usize, mean: *const f32, rstd: *const f32, gamma: *const f32, beta: *const f32,
+                       out: *mut f32) -> Result<()> {
+        // SAFETY: sizes as named (t2.h).
+        check(unsafe { (self.k.naf_gn_silu)(self.g, x, n as i64, c as i64, groups as i64, mean, rstd, gamma, beta, out) }, "NAF group norm")
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn naf_concat_pool(&self, a: *const f32, ca: usize, b: *const f32, cb: usize, h: usize, w: usize, f: usize, out: *mut f32) -> Result<()> {
+        // SAFETY: sizes as named (t2.h).
+        check(unsafe { (self.k.naf_concat_pool)(self.g, a, ca as i64, b, cb as i64, h as i64, w as i64, f as i64, out) }, "NAF pool")
+    }
+    pub fn naf_rope(&self, x: *mut f32, h: usize, w: usize, heads: usize, d: usize, periods: *const f32) -> Result<()> {
+        // SAFETY: sizes as named (t2.h).
+        check(unsafe { (self.k.naf_rope)(self.g, x, h as i64, w as i64, heads as i64, d as i64, periods) }, "NAF rope")
+    }
+    /// NAF's upsampled map (o x o) sampled at uv [n, 2] without making it: q [o, o, heads dq], k [h, w, heads dq], v [h, w, heads dv]
+    #[allow(clippy::too_many_arguments)]
+    pub fn naf_sample(&self, q: *const f32, o: usize, k: *const f32, v: *const f32, h: usize, w: usize, heads: usize, dq: usize, dv: usize, ks: usize,
+                      scale: f32, uv: *const f32, n: usize, out: *mut f32, stride: usize) -> Result<()> {
+        // SAFETY: sizes as named (t2.h).
+        check(unsafe { (self.k.naf_sample)(self.g, q, o as i64, k, v, h as i64, w as i64, heads as i64, dq as i64, dv as i64, ks as i64, scale, uv, n as i64,
+                                            out, stride as i64) }, "NAF sample")
+    }
 }
+

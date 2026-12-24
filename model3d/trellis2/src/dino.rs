@@ -48,6 +48,17 @@ pub fn input(pic: &Picture, size: usize) -> Vec<f32> {
     out
 }
 
+/// A picture in [0, 1] ([size, size, 3], channels-last) normalized as `input` does: [3, size, size] planes
+pub fn normalize(rgb01: &[f32], size: usize) -> Vec<f32> {
+    let mut out = vec![0f32; 3 * size * size];
+    for (i, px) in rgb01.chunks_exact(3).enumerate() {
+        for c in 0..3 {
+            out[c * size * size + i] = (px[c] - MEAN[c]) / STD[c];
+        }
+    }
+    out
+}
+
 impl Dino {
     pub fn load(f: &File, cx: &Ctx) -> Result<Dino> {
         let g = &cx.gpu;

@@ -49,6 +49,35 @@ int ns_model3d_trellis2_pixel_shuffle3d(ns_gpu* g, const void* x, int64_t D, int
 int ns_model3d_trellis2_grid_sample2d(ns_gpu* g, const float* feat, int64_t Hf, int64_t Wf, int64_t C, const float* uv, int64_t n, float* out,
                                       int64_t stride);
 
+/* NAF, Pixal3D's image-guided feature upsampler (naf.cpp), all float32, maps channels-last:
+ * im2col3: rows [row0, row0 + rows) of the pixels of x [H, W, C] as 3 x 3 patches, padding 0 reflect / 1 replicate, out
+ *   [rows, 9 C] in a convolution weight's (c, ky, kx) order (NAF's and MoGe-2's convolutions);
+ * gn_partial: for each of G channel groups and B blocks of the N pixels of x [N, C], the sum and the sum of squares of
+ *   the block's values in the group: partial [G, B, 2];
+ * gn_silu: out = silu((x - mean[g]) rstd[g] gamma[c] + beta[c]) over x [N, C] (out may be x);
+ * concat_pool: out [H / f, W / f, Ca + Cb] = the f x f means of [a | b] (a [H, W, Ca], b [H, W, Cb]);
+ * rope: in place on x [H, W, heads D]: each head's features d < D/4 turned by its pixel's row centre in [-1, 1], D/4 <=
+ *   d < D/2 by its column's, angle 2 pi centre / periods[d mod D/4], each paired with feature d + D/2 (DINOv3's axial
+ *   rotary embedding);
+ * sample: NAF's upsampled map at n grid_sample points (uv [n, 2] in [-1, 1], align_corners=False, border) without the
+ *   map: each bilinear corner pixel of the O x O map attends (softmax of q.k scale) to the ks x ks cells of the h x w
+ *   grid of NATTEN's window around its cell (dilation O / h), q [O, O, heads dq], k [h, w, heads dq], values v
+ *   [h, w, heads dv]; out [n, heads dv], rows `stride` apart. */
+int ns_model3d_trellis2_im2col3(ns_gpu* g, const float* x, int64_t H, int64_t W, int64_t C, int64_t row0, int64_t rows, int pad, float* out);
+int ns_model3d_trellis2_naf_gn_partial(ns_gpu* g, const float* x, int64_t N, int64_t C, int64_t G, int64_t B, float* partial);
+int ns_model3d_trellis2_naf_gn_silu(ns_gpu* g, const float* x, int64_t N, int64_t C, int64_t G, const float* mean, const float* rstd,
+                                    const float* gamma, const float* beta, float* out);
+int ns_model3d_trellis2_naf_concat_pool(ns_gpu* g, const float* a, int64_t Ca, const float* b, int64_t Cb, int64_t H, int64_t W, int64_t f,
+                                        float* out);
+int ns_model3d_trellis2_naf_rope(ns_gpu* g, float* x, int64_t H, int64_t W, int64_t heads, int64_t D, const float* periods);
+/* MoGe-2's: relu in place over n values; space2: a 2 x 2 transposed convolution's product x [H, W, 2, 2, C] (rows (a, b, c))
+ * to out [2H, 2W, C] (pixel (2i + a, 2j + b)); up2: out [2H, 2W, C] = x [H, W, C] upsampled 2x, bilinear, align_corners=False */
+int ns_model3d_trellis2_relu(ns_gpu* g, float* x, int64_t n);
+int ns_model3d_trellis2_space2(ns_gpu* g, const float* x, int64_t H, int64_t W, int64_t C, float* out);
+int ns_model3d_trellis2_up2(ns_gpu* g, const float* x, int64_t H, int64_t W, int64_t C, float* out);
+int ns_model3d_trellis2_naf_sample(ns_gpu* g, const float* q, int64_t O, const float* k, const float* v, int64_t h, int64_t w, int64_t heads,
+                                   int64_t dq, int64_t dv, int64_t ks, float scale, const float* uv, int64_t n, float* out, int64_t stride);
+
 #ifdef __cplusplus
 }
 #endif

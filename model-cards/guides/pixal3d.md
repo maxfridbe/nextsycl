@@ -6,21 +6,29 @@ silhouette and proportions closely; the hidden sides are still invented.
 
 **Give it one picture of one object**, as for TRELLIS.2 (a transparent background is the outline; an opaque one is
 cut out by BiRefNet). The object is squared with a tenth to spare. The picture is taken as seen by a camera in
-front of the object - set its horizontal field of view when you know it:
+front of the object - set its horizontal field of view when you know it, or let MoGe-2 estimate it:
 
 | setting | default | what it does |
 |---|---|---|
-| `--opt-fov DEGREES` | 49.1 (Blender's 35 mm lens) | the picture's horizontal field of view; small values (10-20) for orthographic-looking product shots and renders, 50-70 for phone photos. A wrong value bends the shape (Pixal3D's own pipeline estimates it with MoGe-2, not ported here) |
-| `resolution` | 1024 | the cascade (Pixal3D has no 512-only path) |
+| `--opt-fov DEGREES` | 49.1 (Blender's 35 mm lens) | the picture's horizontal field of view; small values (10-20) for orthographic-looking product shots and renders, 50-70 for phone photos. A wrong value bends the shape |
+| `--opt-fov auto` | off | MoGe-2 estimates the field of view from the picture, as Pixal3D's own pipeline does (needs the card's optional `moge` file; **MoGe-2's weights are CC BY-NC-SA 4.0, non-commercial**) |
+| `--opt-naf` | off | NAF, the learned image-guided upsampler the shape and texture stages were trained with: finer pixel-aligned detail (thin parts, sharp texture edges). Without it both halves of those stages' features are the 16-pixel patches (needs the optional `naf` file) |
+| `--opt-multiview views` / `N` | off | the official multi-view flows: `views` = the request's pictures (each with its side: front, left = the object's left side, back, right, or an azimuth in degrees; the first is the main view), `N` = the one picture is a turnaround sheet of N panels side by side, left to right, front first (needs the optional `*_mv` files) |
+| `--opt-azimuths A,B,...` | the sides, else evenly spaced | multiview: each view's azimuth in degrees (90 sees the object's left side) |
+| `resolution` | 1024 | 1024: the cascade; 1536: Pixal3D's 1536 cascade (stepping down by 128 while the second pass passes `max-tokens`) |
 | `faces`, `texture_size`, `steps`, `cfg`, `seed` | as TRELLIS.2 | |
 
 ```sh
 nextsycl model3d gen helmet.png --model pixal3d --opt-fov 30 --seed 42 --out helmet.glb
+nextsycl model3d gen helmet.png --model pixal3d --opt-fov auto --opt-naf --resolution 1536
+nextsycl model3d gen sheet.png --model pixal3d --opt-multiview 4 --opt-fov 20
+nextsycl model3d gen front.png:front left.png:left back.png:back --model pixal3d --opt-multiview views
 ```
 
-The GLB faces the picture along +z, y up. **Quality note:** the shape and texture stages were trained on two
-copies of the projected features, the low-resolution DINOv3 patches and the same features upsampled by NAF (a
-learned, image-guided upsampler); NAF is not ported, so both halves carry the 16-pixel patch features. Fine detail
-that NAF would align to the picture's edges (thin parts, sharp texture boundaries) comes out softer.
+The GLB faces the picture along +z, y up. Several views must show the object at one scale and height (a turnaround
+sheet's panels, renders of one camera rig): each is cut out and squared around its box at the views' common extent.
+The field of view applies to every view.
 
-**Speed and memory** (a B70, the helmet example): 45 s end to end, 4.6 GiB at the peak (models load stage by stage).
+**Speed and memory** (a B70, the helmet example, 1024 cascade): 30 s end to end, 4.6 GiB at the peak (models load
+stage by stage). NAF, the multi-view flows (half-precision weights, about 1.2 GiB more than the Q8_0 ones) and the 1536
+cascade cost more: docs/3d.md has the B65 numbers.

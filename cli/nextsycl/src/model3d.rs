@@ -55,10 +55,14 @@ fn num<T: std::str::FromStr>(args: &[String], k: &str) -> Result<Option<T>, Stri
 fn positional(args: &[String]) -> Vec<String> {
     const FLAGS: &[&str] = &["--texture", "--no-texture", "--keep-background", "--here", "--wfe", "-f", "--full"];
     let mut out = Vec::new();
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
         if a.starts_with("--") || a == "-f" {
-            if !FLAGS.contains(&a.as_str()) {
+            // an engine option without a value (`--opt-naf`, `--opt-profile`) before another option or at the end: a flag
+            // (nextsycl_core::options::given's rule)
+            let opt = a.starts_with(nextsycl_core::options::PREFIX);
+            let flag = opt && (a.contains('=') || it.peek().is_none_or(|n| n.starts_with("--")));
+            if !FLAGS.contains(&a.as_str()) && !flag {
                 it.next();
             }
             continue;
@@ -556,5 +560,9 @@ mod tests {
     fn files_are_told_from_options() {
         let a: Vec<String> = ["a.png", "--seed", "4", "b.png:back", "--texture", "c.png", "--out", "x.glb"].iter().map(|s| s.to_string()).collect();
         assert_eq!(positional(&a), vec!["a.png", "b.png:back", "c.png"]);
+        // an engine flag takes no value before another option or at the end; one with a value (or NAME=VALUE) keeps it
+        let a: Vec<String> = ["a.png", "--opt-naf", "--out", "x.glb", "--opt-fov", "30", "b.png", "--opt-max-tokens=9", "c.png", "--opt-profile"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(positional(&a), vec!["a.png", "b.png", "c.png"]);
     }
 }

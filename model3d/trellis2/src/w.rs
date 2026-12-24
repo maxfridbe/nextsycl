@@ -33,6 +33,9 @@ impl File {
     pub fn open(path: &std::path::Path) -> Result<File> {
         if path.extension().is_some_and(|e| e == "gguf") {
             Ok(File::Gguf(Gguf::open(path).map_err(ge)?))
+        } else if path.extension().is_some_and(|e| e == "pt" || e == "pth") {
+            // a PyTorch checkpoint (NAF's, MoGe-2's): its float tensors read as a safetensors table (nothing unpickled but the table)
+            Ok(File::St(nextsycl_gguf::pthst::open(path).map_err(ge)?))
         } else {
             Ok(File::St(SafeTensors::open(path).map_err(ge)?))
         }
