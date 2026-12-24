@@ -113,7 +113,7 @@ Use TencentARC/Pixal3D `inference.py --image X --fov <rad> --seed 42` with `ATTN
 
 ComfyUI's Pixal3D tutorial runs four things the first port left out. Each is now an option; a request that sets none of
 them runs exactly as before (the same code path: one view, the low-res features twice, the manual or default field of
-view, TRELLIS.2's cascade re-quantization at 1024). Their files are the card's `optional_files`
+view). Since 2026-12-24 the cascade re-quantizes Pixal3D's way (`cascade_coords_pixal`) at 1024 too. Their files are the card's `optional_files`
 (`nextsycl models pull pixal3d --optional`), under `pixal3d-opt/` in a models folder.
 
 | option | what it is | file (licence) |
@@ -121,7 +121,7 @@ view, TRELLIS.2's cascade re-quantization at 1024). Their files are the card's `
 | `--opt-naf` | NAF, the image-guided upsampler the shape and texture stages were trained on (`naf.rs`, `kernels/model3d/trellis2/naf.cpp`) | `naf/naf_release.pth`, 2.7 MB (valeoai/NAF, Apache-2.0) |
 | `--opt-fov auto` | MoGe-2 ViT-L estimates the field of view, as inference.py does (`moge.rs`) | `moge2/model.pt`, 1.3 GB (microsoft/moge-2-vitl, **CC BY-NC-SA 4.0, non-commercial**) |
 | `--opt-multiview views` / `N` | the official multi-view flows: several views, or a turnaround sheet of N panels (`pixal.rs`: `split_views`, `prepare_views`, `Conds::views`) | `mv/ckpts/*_mv.safetensors`, 4 files, 22 GB (TencentARC/Pixal3D, MIT; float32 in the file, half on the card) |
-| `resolution: 1536` | Pixal3D's 1536 cascade: Pixal3D's own re-quantization (`cascade_coords_pixal`) | none |
+| `resolution: 1536` | Pixal3D's 1536 cascade (Pixal3D's re-quantization, `cascade_coords_pixal`, as the 1024 default since 2026-12-24) | none |
 
 **Upstream code.** NAF is not ComfyUI's: Pixal3D's `DinoV3ProjFeatureExtractor` loads it with
 `torch.hub.load("valeoai/NAF", "naf")`, and valeoai/NAF (Apache-2.0, at 37f2dfc) defines it - an image encoder (two
@@ -179,6 +179,6 @@ The 1536 cascade fits the B65 (32 GiB) with 22 GiB to spare; at the budget's 491
 3x the helmet's (quadratic), the peak still far under the card.
 
 **What is left.** The multi-view flows load in 6-9 s each from float32 (a Q8_0 GGUF would halve their memory and
-their load). `--opt-fov auto` in multi-view mode estimates from the main view only. The 1024 cascade still uses
-TRELLIS.2's re-quantization (`trunc((c + 0.5) / 512 * res / 16)`) where Pixal3D's pipeline rounds to `res / 16 - 1`
-steps (the first port's choice, kept so the default does not change); the 1536 option uses Pixal3D's.
+their load). `--opt-fov auto` in multi-view mode estimates from the main view only. The 1024 cascade used
+TRELLIS.2's re-quantization (`trunc((c + 0.5) / 512 * res / 16)`) until 2026-12-24; by the user's decision it now
+rounds to `res / 16 - 1` steps as Pixal3D's pipeline does, like the 1536 option (TRELLIS.2 itself keeps its own).

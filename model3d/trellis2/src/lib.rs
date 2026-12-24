@@ -665,9 +665,9 @@ impl Trellis2 {
         if cascade {
             let up = self.shape_dec()?.run(&self.cx, &coords, &slat, &vae::Plan { guide: None, upsample: Some(4), keep_ups: false, profile: self.profile }, |_, _| Ok(()))?;
             let budget = req.extra.get("max-tokens").and_then(|v| v.parse().ok()).unwrap_or(49152usize);
-            // Pixal3D's own re-quantization above 1024 (its pipeline's: round((c + 0.5) / 512 (res / 16 - 1))); the 1024
-            // cascade keeps TRELLIS.2's (the port's first behaviour)
-            let (hc, r) = if px.is_some() && res_req > 1024 { cascade_coords_pixal(&up.coords, 512, res_req as usize, budget) } else {
+            // Pixal3D's own re-quantization at every cascade resolution (its pipeline's: round((c + 0.5) / 512 (res / 16 - 1)));
+            // TRELLIS.2's for TRELLIS.2 (user decision 2026-12-24: the 1024 default follows Pixal3D's pipeline too)
+            let (hc, r) = if px.is_some() { cascade_coords_pixal(&up.coords, 512, res_req as usize, budget) } else {
                 cascade_coords(&up.coords, 512, res_req as usize, budget)
             };
             res = r;
