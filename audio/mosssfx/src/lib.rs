@@ -50,8 +50,48 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "duration-suffix", env: "NS_MSFX_SUFFIX", value: "1|0", help: "the prompt ends with \" duration: X.Xs\" as in training (on, as the pipeline)", at: At::Both },
     EngineOption { name: "decode-margin", env: "NS_MSFX_DECODE_MARGIN", value: "16|full", help: "latent frames past the seconds asked that the VAE decodes (its receptive field; full: the whole 30 s latent, as the pipeline)", at: At::Both },
     EngineOption { name: "te-dtype", env: "NS_MSFX_TE_DT", value: "f16|bf16", help: "the text encoder's matrices and products on the card (half, converted from the bfloat16 checkpoint: 14x closer to the reference; or bfloat16 as shipped)", at: At::Load },
-    EngineOption { name: "dit-dtype", env: "NS_MSFX_DT", value: "f16|bf16", help: "the DiT's matrices and products on the card (half, or bfloat16 as the reference's autocast)", at: At::Load },
+    EngineOption { name: "dit-dtype", env: "NS_MSFX_DT", value: "f16|bf16|int8", help: "the DiT's matrices and products on the card (half; bfloat16 as the reference's autocast; or int8 rows for the step's products, Hadamard-turned, half activations: 1.1 GiB less on the card, 6x less exact, and measured no faster)", at: At::Load },
+    EngineOption { name: "dit-kernels", env: "NS_MSFX_DIT_KERNELS", value: "silo|shared", help: "a DiT step on the silo's kernels (one q k v product, the GELU and gated residual adds fused into the products, the norms and rotary positions fused; half or int8) or the shared ones (a pass each)", at: At::Load },
+    EngineOption { name: "attention", env: "NS_MSFX_ATTN", value: "flash|batch", help: "the DiT's self-attention through the flash kernel a branch at a time, or oneDNN's batched kernel (both branches at once, copied to its layout)", at: At::Load },
+    EngineOption { name: "graph", env: "NS_MSFX_GRAPH", value: "0|1", help: "1: a DiT step recorded as a command graph once a request and replayed (needs the silo; measured no faster: the step is the card's work, its launches already hidden)", at: At::Load },
+    EngineOption { name: "profile", env: "NS_MSFX_PROFILE", value: "", help: "where a DiT step's time goes (each part synced: slower; no graph), on stderr after each request", at: At::Load },
 ];
+
+/// How the DiT runs, from the options (each default the fastest measured: docs/ports/moss-soundeffect.md); the silo's
+/// parts only where the silo is there
+fn plan(o: &LoadOptions, gpu: &Arc<Gpu>) -> Result<dit::Plan> {
+    let get = |n: &str| o.setting(n).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let (dt, int8) = match get("NS_MSFX_DT").as_deref() {
+        None | Some("f16") => (Dt::F16, false),
+        Some("bf16") => (Dt::BF16, false),
+        Some("int8") => (Dt::F16, true),
+        Some(v) => return Err(Error(format!("NS_MSFX_DT {v}: f16, bf16 or int8"))),
+    };
+    // SAFETY: the silo's own check on this card.
+    let silo = ffi::silo().map_err(|e| Error(e.0))?.filter(|k| unsafe { (k.supported)(gpu.raw()) == 1 });
+    // SAFETY: the silo's checks of what its step kernels take (plain functions of their arguments).
+    let takes = silo.is_some_and(|k| unsafe {
+        (k.linear_supported)(ffi::RESID, 0) == 1 && (k.linear_supported)(ffi::GELU, 1) == 1 && (k.ln_supported)(dit::DIM as i64) == 1
+            && (k.rms_rope_supported)(dit::DIM as i64) == 1
+    });
+    let silo = silo.is_some();
+    let kernels = match get("NS_MSFX_DIT_KERNELS").as_deref() {
+        None | Some("silo") => takes && dt == Dt::F16,
+        Some("shared") => false,
+        Some(v) => return Err(Error(format!("NS_MSFX_DIT_KERNELS {v}: silo or shared"))),
+    };
+    let flash = match get("NS_MSFX_ATTN").as_deref() {
+        None | Some("flash") => true,
+        Some("batch") => false,
+        Some(v) => return Err(Error(format!("NS_MSFX_ATTN {v}: flash or batch"))),
+    };
+    let graph = match get("NS_MSFX_GRAPH").as_deref() {
+        Some("1") => silo,
+        None | Some("0") => false,
+        Some(v) => return Err(Error(format!("NS_MSFX_GRAPH {v}: 1 or 0"))),
+    };
+    Ok(dit::Plan { dt, int8, silo: kernels, flash, graph })
+}
 
 pub fn kind() -> AudioKind {
     AudioKind { archs: &[ARCH], name: "MOSS-SoundEffect v2.0 (sound effects from a description: a 1.3B Wan flow DiT over a DAC VAE, 48 kHz, up to 30 s)", roles: ROLES, load,
@@ -120,11 +160,7 @@ impl MossSfx {
     pub fn load(files: &ModelFiles, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<MossSfx> {
         let t0 = Instant::now();
         let gpu = gpus.first().ok_or_else(|| Error("no GPU".into()))?.clone();
-        let dt = match o.setting("NS_MSFX_DT").as_deref().map(str::trim) {
-            None | Some("") | Some("f16") => Dt::F16,
-            Some("bf16") => Dt::BF16,
-            Some(v) => return Err(Error(format!("NS_MSFX_DT {v}: f16 or bf16"))),
-        };
+        let plan = plan(o, &gpu)?;
         let nsd = Nsd::new(&gpu)?;
         let tok = Tokenizer::from_hf_json(&role(files, "tokenizer")?).map_err(Error)?;
         let cfg_path = role(files, "text_config")?;
@@ -143,8 +179,11 @@ impl MossSfx {
         };
         let te = TextEncoder::load(&shards, cfg, te_dt, &gpu)?;
         log(format!("{ARCH}: text encoder ({} layers) on {}: {:.2} GB", te.cfg.layers, gpu.name, te.bytes as f64 / 1e9));
-        let dit = Dit::load(&role(files, "transformer")?, dt, &gpu)?;
-        log(format!("{ARCH}: DiT ({} blocks, {}) {:.2} GB", dit.layers(), if dt == Dt::F16 { "half" } else { "bfloat16" }, dit.bytes as f64 / 1e9));
+        let mut dit = Dit::load(&role(files, "transformer")?, plan, &gpu)?;
+        if o.setting("NS_MSFX_PROFILE").is_some_and(|v| !v.is_empty() && v != "0") {
+            dit.profile = Some(Mutex::new((0, [0.0; dit::PARTS.len()])));
+        }
+        log(format!("{ARCH}: DiT ({} blocks; {}) {:.2} GB", dit.layers(), dit.describe(), dit.bytes as f64 / 1e9));
         let vae = Vae::load(&role(files, "vae")?, &gpu)?;
         log(format!("{ARCH}: VAE decoder {:.2} GB, convolutions on the {} kernels", vae.bytes as f64 / 1e9, vae.convs()));
         let load_s = t0.elapsed().as_secs_f64();
@@ -199,6 +238,7 @@ impl MossSfx {
         let sig = sample::sigmas(sfx.steps, sfx.shift);
         let ts: Vec<f32> = sig.iter().map(|v| v * 1000.0).collect();
         let times = self.dit.times(&self.nsd, s, &ts)?;
+        self.dit.new_request();
         let n = x.len();
         for (i, time) in times.iter().enumerate() {
             let v = self.dit.forward(&self.nsd, s, ctx, x, time, None)?;
@@ -250,6 +290,9 @@ impl MossSfx {
         progress(Step { phase: "prompt", at: 1, of: 1, seconds: t0.elapsed().as_secs_f64() })?;
         let mut x = sample::noise(sfx.seed, FRAMES);
         self.denoise(&mut s, &ctx, guided, &mut x, sfx, t0, progress, &mut |_, _, _| Ok(()))?;
+        if let Some(p) = self.dit.profile_report() {
+            eprintln!("{p}");
+        }
         drop(ctx);
         progress(Step { phase: "decode", at: 0, of: 1, seconds: t0.elapsed().as_secs_f64() })?;
         let y = self.decode(&x, sfx)?;

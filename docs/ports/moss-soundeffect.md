@@ -64,7 +64,9 @@ Findings on the way (also sent to the CUDA port's agent):
   into it written float32 (a Qwen3's residual leaves half's range); a non-finite output is refused with a pointer to
   bfloat16.
 - **DiT** (`dit.rs`): the shared kernels (nsd: oneDNN products and fused attention, layer / RMS norms, rotary, gated
-  adds) in half from the float32 checkpoint (`NS_MSFX_DT=bf16` for the reference's own autocast type). The adaLN's
+  adds) in half from the float32 checkpoint (`NS_MSFX_DT=bf16` for the reference's own autocast type); since the speed
+  round (below) the silo's fused products, norms and rotaries and the flash self-attention by default
+  (`--opt-dit-kernels shared --opt-attention batch` is the path described here). The adaLN's
   modulated norm is the shared layer norm with weight 1 + scale and bias shift. The shared rotary rotates the halves (i,
   64 + i), Wan the adjacent pairs: the self-attention's q / k rows (weights, biases, norm weights) are reordered in each
   head at load (evens first), which leaves q . k unchanged. The two guidance branches run as one batch of 3,000 rows
@@ -125,14 +127,87 @@ sees it, the WAV written), a warm server:
 | load (files in the page cache) | ~10 s | |
 
 A DiT step is ~8.6 TFLOP (two branches x 30 blocks x 144 GFLOP: the MLP 83, q / k / v / o 28, the cross q / o 14, the
-self-attention 14, the cross-attention 5): 132 ms is ~65 TFLOPS of half products, most of the B70's rate - the products
-are the limit, not the small kernels.
+self-attention 14, the cross-attention 5): 132 ms is ~65 TFLOPS of half products, about a third of the B70's 183.5
+(the speed round below found a quarter of the step in the small kernels).
+
+## Speed round (2026-12-24, the B65)
+
+A DiT step's parts on the shared kernels, each synced (`--opt-profile`, `NS_MSFX_PROFILE`), ms a step on the B65:
+
+| part | shared kernels (before) | silo (after) |
+|---|---:|---:|
+| small kernels: 4 layer norms, the q / k / cross-q RMS norms, 2 rotaries, 3 gated adds a block | **51.7** | 11.7 (no gated adds: fused) |
+| q k v products | 15.5 (three) | 15.4 (one of 4,608) |
+| self-attention | 18.1 (oneDNN's batched kernel, both branches copied to its layout) | 14.5 (the flash kernel a branch, q k v where the product left them) |
+| o product + the gated residual add | 9.6 | 7.1 (the add an epilogue) |
+| cross q product / cross-attention | 5.4 / 5.6 | 5.6 / 5.6 |
+| cross o product + the residual add | 9.0 | 7.1 |
+| MLP up + GELU | **53.3** | 30.2 (GELU an epilogue, before the rounding to half) |
+| MLP down + the gated residual add | 32.5 | 31.8 |
+| patch, head, copies, the host | 0.8 | 0.4 |
+| **a step (synced / as it runs)** | 201.4 / 200 | 129.5 / **124** |
+
+The shared layer norm gives a row one work-item looping over its 1,536 values twice (3,000 rows: a few thousand
+work-items for the card); the shared product writes the 8,960-wide MLP middle in half for a GELU pass to read and write
+again, and every residual add reads the product's half output back. The silo (`kernels/audio/mosssfx/silo/dit.cpp`,
+`dit.rs` `Plan`) does what the profile asked:
+
+- **products with fused epilogues** (the trellis2 silo's `mm.cpp`, copied and changed): oneDNN with the bias, then
+  GELU-tanh before the rounding to half (MLP up), or binary_mul by the gate and a sum into the float32 stream (o, cross
+  o, MLP down: the residual add, the output never written in half); one q k v product of 4,608 (q and k reordered as
+  before, then concatenated with v at load);
+- **a fused modulated layer norm**: a sub-group of 32 a row, the row in registers (the trellis2 silo's `norm.cpp`),
+  weight 1 + scale and bias shift as before;
+- **Wan's q / k RMS norms and the rotary positions in one pass** over the fused product's rows (q and k at once, in place,
+  in float32 between them: one rounding to half instead of two), the rotary table one row a position (made once a
+  request, no longer a host computation and a 1.5 MB upload every step);
+- **the self-attention through the flash kernel** (`nsd_attention_qk`, libnextsycl-flash.so) a branch at a time on q k v
+  at their offsets in the fused rows (stride 4,608), instead of oneDNN's batched kernel and its three layout copies.
+
+Both guidance branches were already one batch of 3,000 rows. Each change on its own, a 10 s clip through `audio check
+--stages dit,steps,clip` (no server; the whole clip from the prompt to the waveform, the seed's own noise; B65):
+
+| configuration (`dit-kernels`, `attention`, `graph`, `dit-dtype`) | s a clip | ms a step | whole clip vs upstream | DiT step 0 head / step 99 guided |
+|---|---:|---:|---:|---|
+| shared, batch (as before; the rotary table now made once) | 20.53 | 199-200 | 2.46e-3 | 3.5e-4 / 6.7e-3 |
+| shared, flash | 20.09 | 195 | 2.19e-3 | 3.5e-4 / 6.7e-3 |
+| silo, batch | 13.55 | 128 | 2.44e-3 | 3.1e-4 / 4.9e-3 |
+| **silo, flash (the default)** | **13.25 - 13.37** | **124** | **2.48e-3** (2.25e-3 another run) | 3.2e-4 / 4.9e-3 |
+| silo, flash, a command graph | 13.27 - 13.30 | 124 | 2.48e-3 | as above |
+| int8 rows (shared int8 product, per-row activations), silo, flash | 19.28 | 188 | 1.36e-1 | 3.2e-2 / 4.3e-1 |
+| int8 rows turned by Hadamard blocks of 256 (ConvRot), silo, flash | 15.54 | 150 | 1.43e-2 | 5.9e-3 / 7.4e-2 |
+
+(The whole clip's error moves by ~1e-4 between runs of one configuration: oneDNN's and the attention's summation
+order. The silo's DiT step is closer to the reference than the shared one's - block 0 8.5e-5 against 1.6e-4, the last
+block 3.4e-5 against 2.0e-4 - from the half roundings it drops.)
+
+- **The command graph** (`--opt-graph 1`): the step recorded at the second step of a request and replayed (oneDNN's
+  products and the flash kernel record fine) gains nothing measurable on the B65 (four alternating runs: 13.25 / 13.27
+  without, 13.27 / 13.30 with): the step is 124 ms of the card's work, its ~400 launches already hidden behind it. Off by
+  default; kept for cards where the step is shorter.
+- **int8** (`--opt-dit-dtype int8`, an option, not the default): the step's products (q k v, o, cross q and o, the MLP)
+  as int8 rows over a float32 scale a row, through the shared int8 product (activations quantized a row on the card),
+  the context's keys and values and the head in half. With plain per-row activations the activations' outliers cost
+  1.4e-1 on the whole clip; turned by the shared product's Hadamard blocks of 256 (the matrices turned the same way at
+  load: ConvRot, `nn.rs` `hadamard_rows`) 1.4e-2 - six times the half path's error - and still **slower** on the B65
+  (15.5 s against 13.3): the shared int8 product's GEMM at these shapes (3,000 rows) runs at roughly 70-110 TOPS (estimated from the parts below),
+  no faster than half's 75-82 TFLOPS here, and its GELU and residual adds are passes again (int8 products: q k v 12.5, o 11.7,
+  cross q 7.2, cross o 10.9, MLP up 45.0, down 33.3 ms a step). It saves 1.06 GiB on the card (4.82 / 6.05 GiB before
+  the clip / at its peak, against 5.88 / 7.11).
+- **Memory** is unchanged by the round: 5.88 GiB in use before a 10 s clip and 7.11 GiB at its peak (`audio check`,
+  every process), shared and silo alike; through `audio serve` 6.0 GB loaded, 8.4 GB at the peak of a 30 s clip.
+
+Through `audio serve` on the B65 (`--opt` defaults, a warm server, the WAV written): **an 8 s clip 13.5 s, a 30 s clip
+13.4 s** (they were 21.2 / 20.6 s). The products are now 97 ms of the 124 (7.5 TFLOP: 77 TFLOPS, 78% of the B65's 98.3),
+the attention 20 ms, the norms 12 ms. The B70 was not measured in this round (its card was in use).
 
 ## Not done / left
 
-- **No tuning round**: the DiT runs on the shared kernels (the silo holds the VAE's convolutions only). Small kernels
-  (four layer norms a block, the norm-and-rotary passes) are a few percent at most; graphs, a fused modulated norm and
-  int8 products are the candidates.
+- **The B70's numbers after the speed round** (its card was busy): the shared path's 132 ms a step there should drop as
+  on the B65 (the same kernels, a card with 1.6x the units).
+- **int8 that pays**: the step's activations quantized inside the layer norm and the GELU's epilogue, and an int8
+  product of the silo's own with the residual adds as its epilogues - worth it only if oneDNN's int8 GEMM at 3,000 rows
+  reaches its large-matrix rate (164-189 TOPS on the B65); today's shared int8 product does not (above).
 - The 30 s latent is upstream's design; denoising only the frames asked for would be faster for short clips but is
   not what the model does (not offered).
 - ftfy's mojibake repair; batching several requests (the pipeline takes a list of prompts; the engine makes one at a

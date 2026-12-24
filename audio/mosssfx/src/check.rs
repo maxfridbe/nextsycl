@@ -27,6 +27,8 @@ use crate::nn::Scratch;
 use crate::vae::RATE;
 use crate::{sample, MossSfx, Sfx, FRAMES};
 
+const GIB: f64 = (1u64 << 30) as f64;
+
 /// A little-endian .npy of float32, int32 or int64 (C order): (shape, values as f64)
 pub fn read_npy(path: &Path) -> Result<(Vec<usize>, Vec<f64>)> {
     let b = std::fs::read(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
@@ -223,9 +225,30 @@ pub fn run(e: &MossSfx, dir: &Path, stages: &[&str], log: &mut dyn FnMut(String)
         log(format!("margin decode against the whole latent's: largest difference {most:.2e}"));
     }
     if on("clip") || on("speed") {
+        // the card's memory in use (every process) before the clip and at its peak (the free memory watched every 50 ms)
+        let used = |g: &nextsycl_core::Gpu| g.memory().ok().and_then(|(t, f)| f.map(|f| t.saturating_sub(f)));
+        let before = used(&e.gpu);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = {
+            let (stop, g) = (stop.clone(), e.gpu.clone());
+            std::thread::spawn(move || {
+                let mut peak = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    peak = peak.max(used(&g).unwrap_or(0));
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                peak
+            })
+        };
         let t0 = Instant::now();
-        let y = e.run(&sfx, &mut |_| Ok(()))?;
+        let y = e.run(&sfx, &mut |_| Ok(()));
         let secs = t0.elapsed().as_secs_f64();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let peak = watch.join().unwrap_or(0);
+        let y = y?;
+        if let Some(b) = before {
+            log(format!("the card's memory in use (every process): {:.2} GiB before the clip, {:.2} GiB at its peak", b as f64 / GIB, peak as f64 / GIB));
+        }
         let want = f32s(dir, "audio.npy")?;
         line(log, "the whole clip (prompt to waveform)", &y, &want);
         log(format!("clip: {:.1} s of sound in {secs:.2} s ({:.2}x real time; {} steps, cfg {})", y.len() as f64 / RATE as f64, y.len() as f64 / RATE as f64 / secs,

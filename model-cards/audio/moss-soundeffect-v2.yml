@@ -10,10 +10,10 @@ license: apache-2.0
 commercial: true
 license_note: 'OpenMOSS / MOSS AI release the DiT, the DAC VAE and the Qwen3-1.7B text encoder under Apache-2.0.'
 title: 'MOSS-SoundEffect v2.0 (sound effects from a description; 48 kHz, up to 30 s; Apache-2.0)'
-summary: 'MOSS-SoundEffect v2.0 makes sound effects from a description in English or Chinese - nature, city, creatures, human actions, short musical clips - at 48 kHz, up to 30 seconds. The only sound-effects model here: its 1.3B flow DiT always shapes a 30-second latent at 100 steps, so any clip takes about 14 seconds on a B70 (21 on a B65).'
+summary: 'MOSS-SoundEffect v2.0 makes sound effects from a description in English or Chinese - nature, city, creatures, human actions, short musical clips - at 48 kHz, up to 30 seconds. The only sound-effects model here: its 1.3B flow DiT always shapes a 30-second latent at 100 steps, so any clip takes about 13 seconds on a B65.'
 about: 'OpenMOSS''s MOSS-SoundEffect v2.0: a Wan 2.1-shaped 1.3B DiT trained by flow matching over a DAC VAE''s latents (50 a second, 48 kHz mono), conditioned on Qwen3-1.7B''s hidden states of the prompt (with " duration: X.Xs" appended, as in training) - the checkpoint''s own files: the text encoder in half from its bfloat16, the DiT in half from its float32, the VAE float32. audio.generate: instructions the description, seconds the length (0.1 to 30), steps (100), cfg (4), seed; options negative (a negative prompt), shift (5), duration-suffix, decode-margin'
 gpus: '0,1'                      # whole on one of them, the first with room (the B70 first)
-vram_gib: 8.5                    # measured through `audio serve`, B70 and B65 alike: 5.8 GB on the card loaded (text encoder 2.8 GB in half, DiT 2.9 in half, VAE decoder 0.3), 8.3 GB at the peak of a 30 s clip (the VAE's buffers and oneDNN copies, the DiT's work and the two contexts' keys)
+vram_gib: 8.5                    # measured through `audio serve`, B70 and B65 alike: 5.8 GB on the card loaded (text encoder 2.8 GB in half, DiT 2.9 in half, VAE decoder 0.3), 8.3 GB at the peak of a 30 s clip (the VAE's buffers and oneDNN copies, the DiT's work and the two contexts' keys) - the B65 after the 2026-12-24 speed round: 6.0 / 8.4 GB
 headroom_gib: 2.5
 defaults:
   seconds: 10.0

@@ -100,7 +100,8 @@ nextsycl audio gen "Heavy rain on a tin roof, distant thunder rolling." --dir <M
 
 **Checked against upstream on the B70**: with a seed the engine draws torch's own noise, so the whole 10 s clip is the
 reference's (100 steps: latents rel 6.9e-4, the waveform 2.2e-3); text encoder 8.2e-4, velocities 3.5e-4, VAE 5.5e-7.
-Any clip takes ~14 s on a B70, ~21 s on a B65 (the model always shapes 30 s); 5.8 GB on the card, 8.3 GB at the peak.
+Any clip takes ~13.3 s on a B65 since the speed round of 2026-12-24 (it was ~21 s; the B70's ~14 s was measured before
+it; the model always shapes 30 s); ~6 GB on the card, 8.4 GB at the peak.
 
 ## Speech
 

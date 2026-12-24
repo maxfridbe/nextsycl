@@ -752,10 +752,14 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   convolutions and ACE-Step's snake. Its silo repacks the Q8_0 matrices (decode 3x, the same samples). Checked against upstream's dumps on the B65.
 
 - **MOSS-SoundEffect** (`audio/mosssfx`, arch `mosssfx`; [ports/moss-soundeffect.md](ports/moss-soundeffect.md)): sound
-  effects from a description - Qwen3-1.7B's normed last state of the prompt (half), a 1.3B Wan DiT (half, on the shared
-  diffusion kernels: q / k reordered per head for their half-split rotary; both guidance branches one batch) over a 30 s
-  DAC latent, the DAC decoder in float32 on its silo's oneDNN convolutions (a copy of ACE-Step's), torch's seeded CPU
-  noise rebuilt. Checked against upstream's pipeline on the B70 (the whole clip rel 2.2e-3).
+  effects from a description - Qwen3-1.7B's normed last state of the prompt (half), a 1.3B Wan DiT (half: q / k reordered
+  per head for their half-split rotary; both guidance branches one batch) over a 30 s DAC latent, the DAC decoder in
+  float32 on its silo's oneDNN convolutions (a copy of ACE-Step's), torch's seeded CPU noise rebuilt. The DiT step on its
+  silo (`dit.cpp`, the `Plan` in `dit.rs`): one q k v product, the GELU and gated residual adds as the products'
+  oneDNN epilogues, the layer norms a sub-group a row, the q / k RMS norms and rotaries one pass, the self-attention on
+  the flash kernel (`--opt-dit-kernels shared` / `--opt-attention batch`: the shared path; `--opt-dit-dtype int8`,
+  `--opt-graph 1` options). Checked against upstream's pipeline (the whole clip rel 2.2-2.5e-3); B65 124 ms a step,
+  13.3 s a clip (was 200 ms, 20.5 s).
 
 - **Sophon-Realtime** (`audio/sophon`, arch `sophon-realtime`; [ports/sophon-realtime.md](ports/sophon-realtime.md)): a
   full-duplex voice conversation, the contract's `Conversation` (`AudioEngine::realtime` / `converse`), served as

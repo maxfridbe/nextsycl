@@ -77,7 +77,7 @@ fn lin_dt(w: &Shards, gpu: &Arc<Gpu>, names: &[String], dt: Dt, count: &mut u64)
         k = shape[1] as usize;
         all.extend(w.bytes(name, dt)?);
     }
-    Ok(Lin { w: upload(gpu, &all, count)?, b: None, n, k, dt })
+    Ok(Lin { w: upload(gpu, &all, count)?, b: None, n, k, dt, scale: None, group: 0 })
 }
 
 fn float(w: &Shards, gpu: &Arc<Gpu>, name: &str, count: &mut u64) -> Result<DevBuf> {

@@ -104,13 +104,59 @@ pub fn upload(gpu: &Arc<Gpu>, bytes: &[u8], count: &mut u64) -> Result<DevBuf> {
     Ok(b)
 }
 
-/// A linear layer on the card: its matrix [n, k] in `dt`, its float32 bias [n]
+/// A linear layer on the card: its matrix [n, k] in `dt`, its float32 bias [n]; or (`scale`) int8 rows over float32
+/// scales [n], the activations in `dt` (half) quantized a row at a time by the shared int8 product - turned by
+/// Hadamard blocks of `group` (256; 0: not) first, as the matrix was (ConvRot: the outliers spread over their block)
 pub struct Lin {
     pub w: DevBuf,
     pub b: Option<DevBuf>,
     pub n: usize,
     pub k: usize,
     pub dt: Dt,
+    pub scale: Option<DevBuf>,
+    pub group: usize,
+}
+
+/// The shared int8 product's rotation block (nsd: Kronecker powers of a 4 x 4 Hadamard, each halved)
+pub const ROT: usize = 256;
+
+/// Each block of 256 of `v` times the shared int8 product's rotation H (symmetric and orthogonal: H[i][j] the product
+/// over the base-4 digits of i and j of h4[i_t][j_t] / 2, h4 = [[1,1,1,-1],[1,1,-1,1],[1,-1,1,1],[-1,1,1,1]]): a
+/// matrix's rows so turned make x H . (W H)^T = x W^T
+pub fn hadamard_rows(v: &mut [f32]) {
+    for blk in v.chunks_exact_mut(ROT) {
+        let mut d = 1;
+        while d < ROT {
+            for e0 in 0..ROT {
+                if (e0 / d) % 4 != 0 {
+                    continue;
+                }
+                let (a0, a1, a2, a3) = (blk[e0], blk[e0 + d], blk[e0 + 2 * d], blk[e0 + 3 * d]);
+                let t = a0 + a1 + a2 + a3;
+                blk[e0] = (t - 2.0 * a3) * 0.5;
+                blk[e0 + d] = (t - 2.0 * a2) * 0.5;
+                blk[e0 + 2 * d] = (t - 2.0 * a1) * 0.5;
+                blk[e0 + 3 * d] = (t - 2.0 * a0) * 0.5;
+            }
+            d *= 4;
+        }
+    }
+}
+
+/// int8 rows of a [rows, cols] matrix and the rows' scales: max |w| / 127, values rounded half to even
+pub fn int8_rows(w: &[f32], rows: usize, cols: usize) -> (Vec<i8>, Vec<f32>) {
+    let mut q = vec![0i8; rows * cols];
+    let mut s = vec![0f32; rows];
+    for r in 0..rows {
+        let row = &w[r * cols..][..cols];
+        let m = row.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+        let m = if m > 0.0 { m } else { 1.0 };
+        s[r] = m;
+        for (o, v) in q[r * cols..][..cols].iter_mut().zip(row) {
+            *o = (v / m).round_ties_even().clamp(-127.0, 127.0) as i8;
+        }
+    }
+    (q, s)
 }
 
 impl Lin {
@@ -121,19 +167,51 @@ impl Lin {
         }
         let wd = upload(gpu, &bytes_as(w, dt), count)?;
         let bd = b.map(|b| upload(gpu, f32_bytes(b), count)).transpose()?;
-        Ok(Lin { w: wd, b: bd, n, k, dt })
+        Ok(Lin { w: wd, b: bd, n, k, dt, scale: None, group: 0 })
+    }
+
+    /// int8 rows from host values (rows of k), for activations in half; turned by Hadamard blocks (ConvRot) when the
+    /// rows are whole blocks
+    pub fn int8(gpu: &Arc<Gpu>, w: &[f32], b: Option<&[f32]>, n: usize, k: usize, count: &mut u64) -> Result<Lin> {
+        if w.len() != n * k || b.is_some_and(|b| b.len() != n) {
+            return Err(Error(format!("a linear layer of {} values (bias {:?}), {n} x {k} expected", w.len(), b.map(|b| b.len()))));
+        }
+        let group = if k.is_multiple_of(ROT) { ROT } else { 0 };
+        let mut wr = w.to_vec();
+        if group > 0 {
+            // the rows turned on all cores (a 1.3B model's matrices: ~1 s)
+            let per = n.div_ceil(std::thread::available_parallelism().map_or(1, |c| c.get())).max(1) * k;
+            std::thread::scope(|sc| {
+                for part in wr.chunks_mut(per) {
+                    sc.spawn(move || hadamard_rows(part));
+                }
+            });
+        }
+        let (q, s) = int8_rows(&wr, n, k);
+        // SAFETY: int8 values as bytes.
+        let qb = unsafe { std::slice::from_raw_parts(q.as_ptr().cast::<u8>(), q.len()) };
+        let wd = upload(gpu, qb, count)?;
+        let sd = upload(gpu, f32_bytes(&s), count)?;
+        let bd = b.map(|b| upload(gpu, f32_bytes(b), count)).transpose()?;
+        Ok(Lin { w: wd, b: bd, n, k, dt: Dt::F16, scale: Some(sd), group })
     }
 
     /// out [m, n] = x [m, k] (in the layer's type) . W^T + b, out in `odt`
     pub fn run(&self, nsd: &Nsd, x: P, m: usize, out: M, odt: Dt) -> Result<()> {
-        nsd.linear(x, self.dt, m, self.k, self.w.ptr(), self.n, self.b.as_ref().map_or(none(), |b| b.ptr() as P), out, odt)
+        let bias = self.b.as_ref().map_or(none(), |b| b.ptr() as P);
+        match &self.scale {
+            Some(s) => nsd.int8_linear(x, self.dt, m, self.k, self.w.ptr(), self.n, s.ptr(), self.n, bias, out, odt, self.group),
+            None => nsd.linear(x, self.dt, m, self.k, self.w.ptr(), self.n, bias, out, odt),
+        }
     }
 }
 
-/// Scratch buffers that grow to the largest request seen (one engine runs one request at a time)
+/// Scratch buffers that grow to the largest request seen (one engine runs one request at a time), and what is made
+/// once a request's shape: the rotary table's (frames, branches)
 #[derive(Default)]
 pub struct Scratch {
     bufs: std::collections::BTreeMap<&'static str, DevBuf>,
+    pub rope_for: Option<(usize, usize)>,
 }
 
 impl Scratch {
@@ -151,6 +229,7 @@ impl Scratch {
 
     pub fn clear(&mut self) {
         self.bufs.clear();
+        self.rope_for = None;
     }
 
     /// the bytes held
@@ -193,5 +272,24 @@ mod tests {
         let h = bytes_as(&[1.0, -2.0], Dt::F16);
         assert_eq!(h, vec![0x00, 0x3c, 0x00, 0xc0]);
         assert_eq!(bytes_as(&[1.5], Dt::F32), 1.5f32.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn the_rotation_is_the_shared_products_hadamard() {
+        // H[i][j] as nsd's hadamard_matrix makes it: the product over base-4 digits of h4[i_t][j_t], halved each
+        let h4 = [[1.0f32, 1.0, 1.0, -1.0], [1.0, 1.0, -1.0, 1.0], [1.0, -1.0, 1.0, 1.0], [-1.0, 1.0, 1.0, 1.0]];
+        let h = |i: usize, j: usize| (0..4).map(|t| h4[(i >> (2 * t)) & 3][(j >> (2 * t)) & 3] * 0.5).product::<f32>();
+        let x: Vec<f32> = (0..2 * ROT).map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0).collect();
+        let mut y = x.clone();
+        hadamard_rows(&mut y);
+        for b in 0..2 {
+            for j in [0, 1, 5, 64, 200, 255] {
+                let want: f32 = (0..ROT).map(|i| x[b * ROT + i] * h(i, j)).sum();
+                assert!((y[b * ROT + j] - want).abs() < 1e-4, "block {b} column {j}: {} vs {want}", y[b * ROT + j]);
+            }
+        }
+        // orthogonal and symmetric: twice is the identity
+        hadamard_rows(&mut y);
+        assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() < 1e-4));
     }
 }
