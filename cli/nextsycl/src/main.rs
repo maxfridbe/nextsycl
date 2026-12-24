@@ -115,8 +115,8 @@ language models (nextsycl llm ...; the names without `llm` still work):
   nextsycl llm info <model.gguf>      the architecture and geometry, every tensor checked by role, bytes by group
   nextsycl llm tokenize <model.gguf> <text>
   nextsycl llm check <model.gguf> <dump dir> [--gpu N[,M]]    the forward pass against a reference dump
-  nextsycl llm spec-check <model.gguf> --prompt TEXT [--n N] [--rows R (2..5)] [--gpu 0,1] [--prefill | --prompt-decode]
-                                verify passes against one-token decode, logits compared
+  nextsycl llm spec-check <model.gguf> --prompt TEXT [--n N] [--rows R (2..5)] [--gpu 0,1] [--prefill | --prompt-decode | --tree]
+                                verify passes against one-token decode, logits compared (--tree: draft trees of R nodes, up to 32)
   nextsycl llm requant-draft <dspark.gguf> <out.gguf>   a DSpark drafter's MXFP4 experts as Q2_K (read with NS_DS41_DRAFTER)
   nextsycl llm requant-draft <dspark.gguf> <out.gguf> --type q4_k|q5_k   MiniMax-M3.1's Q8_0 DSpark drafter smaller (NS_MM31_DRAFT)
   nextsycl llm requant-draft <dflash.gguf> <out.gguf> --type q4_k|q3_k|q2_k   Muse Glimmer's DFlash drafter smaller (NS_MG_DRAFT)
@@ -1081,8 +1081,63 @@ fn spec_check(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let mut b = eng.session(ids.len() + n + 4).map_err(e)?;
+    let mut b = eng.session(ids.len() + n + 40).map_err(e)?;
     eng.feed(&mut b, &ids, &mut none).map_err(e)?;
+    if args.iter().any(|a| a == "--tree") {
+        // draft trees (an engine's tree_rows): a tree of --rows R nodes (default 16, at most 32) whose one path is the
+        // greedy text, the others side branches between its nodes; each path node's logits against the one-token pass
+        let size: usize = opt("--rows").and_then(|v| v.parse().ok()).unwrap_or(16).clamp(2, 32);
+        let (mut worst, mut flips, mut diff_rows, mut rows_n) = (0f32, 0usize, 0usize, 0usize);
+        println!("{:>4} {:>5} {:>5} {:>12} {:>10} {:>6}", "pos", "depth", "node", "max |diff|", "max |ref|", "top1");
+        let mut i = 0;
+        while i + 2 <= n {
+            // the path toks[i..i + len], a side branch (and sometimes its child) before each of its nodes
+            let (mut tk, mut par, mut on_path) = (vec![toks[i]], vec![-1i32], vec![Some(0usize)]);
+            let mut last = 0i32;
+            let mut d = 1;
+            while i + d < n && tk.len() < size {
+                if tk.len() + 2 <= size {
+                    tk.push((toks[i + d] + 7 + d as u32) % 1000);
+                    par.push(last);
+                    on_path.push(None);
+                    if d % 3 == 0 && tk.len() + 2 <= size {
+                        let sib = tk.len() as i32 - 1;
+                        tk.push((toks[i + d] + 3) % 1000);
+                        par.push(sib);
+                        on_path.push(None);
+                    }
+                }
+                tk.push(toks[i + d]);
+                par.push(last);
+                on_path.push(Some(d));
+                last = tk.len() as i32 - 1;
+                d += 1;
+            }
+            let Some(rows) = eng.tree_rows(&mut b, &tk, &par, &mut none) else { return Err("this engine verifies no draft trees".into()) };
+            let rows = rows.map_err(e)?;
+            for (u, dep) in on_path.iter().enumerate() {
+                let Some(dep) = dep else { continue };
+                let (got, want) = (&rows[u], &refs[i + dep]);
+                let dd = got.iter().zip(want.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                let mx = want.iter().map(|x| x.abs()).fold(0f32, f32::max);
+                let same = argmax(got) == argmax(want);
+                worst = worst.max(dd / mx);
+                flips += usize::from(!same);
+                diff_rows += usize::from(dd > 0.0);
+                rows_n += 1;
+                if !same || dd > 0.0 || i == 0 {
+                    println!("{:>4} {:>5} {:>5} {:>12.5} {:>10.3} {:>6}", i + dep, dep, u, dd, mx, if same { "same" } else { "FLIP" });
+                }
+            }
+            // back to the tree's root, then the path fed as a verify pass (the next tree starts after it)
+            eng.rollback(&mut b, 0).map_err(e)?;
+            let len = d;
+            eng.forward_rows(&mut b, &toks[i..i + len], 1, &mut none).map_err(e)?;
+            i += len;
+        }
+        println!("tree passes of {size} nodes: {rows_n} path rows compared, {diff_rows} with any difference; worst max|diff| / max|ref| {worst:.2e}; top-1 differs in {flips}");
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--layers") {
         // a verify pass's row against a one-token pass from the same state, step by step; --at N: N one-token passes
         // first

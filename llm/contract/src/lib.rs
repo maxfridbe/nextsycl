@@ -280,6 +280,11 @@ pub trait Engine: Send + Sync {
     fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>>;
     /// keeps the first `keep` tokens of the last (verify) pass
     fn rollback(&self, s: &mut Session, keep: usize) -> Result<()>;
+    /// a draft tree's verify pass (`nextsycl llm spec-check --tree`): the nodes' tokens and parents (-1: the root; parents
+    /// first), each node's logits as if its ancestors alone had been fed before it; None: the engine verifies no trees
+    fn tree_rows(&self, _s: &mut Session, _tokens: &[u32], _parents: &[i32], _tap: Tap) -> Option<Result<Vec<Vec<f32>>>> {
+        None
+    }
     /// a decode step of several conversations at once: `tokens[i]` the next of `sessions[i]`, each one's logits
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>>;
 

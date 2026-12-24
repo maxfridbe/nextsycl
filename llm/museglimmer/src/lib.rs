@@ -8,6 +8,7 @@ pub mod engine;
 mod ffi;
 pub mod requant;
 mod tools;
+pub mod tree;
 pub mod vision;
 
 use std::any::Any;
@@ -27,6 +28,13 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "kv-exact", env: "NS_MG_KV_EXACT", value: "LAYERS", help: "full-attention layers (comma-separated layer numbers) whose caches stay exact halves under kv-quant (none: none; default the engine's DEFAULT_KV_EXACT)", at: nextsycl_llm::At::Load },
     EngineOption { name: "kv-center", env: "NS_MG_KV_CENTER", value: "FILE", help: "under kv-quant, the full-attention layers' keys less their calibrated means (float32 [full layers][kv heads][128]; tooling/kv-center.py) before they are quantized (exact for the attention: no sink)", at: nextsycl_llm::At::Load },
     EngineOption { name: "chunk", env: "NS_MG_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 2048 when it fits beside the weights and a session, else 1024 or 512)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "tree", env: "NS_MG_TREE", value: "N", help: "draft trees: a step verifies up to N drafted nodes (2..32; default 16) built from DFlash2's selector lattice (and the echo), in one tree-attention pass, verified exactly (0 or 1: the drafts' one line)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "echo", env: "NS_MG_ECHO", value: "0|1", help: "the draft trees' echo: the conversation's earlier continuations of the last tokens as candidates (default 0)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "tree-floor", env: "NS_MG_TREE_FLOOR", value: "P", help: "a draft tree grows past 16 nodes only for nodes reached with at least this chance (default 0.02)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "echo-base", env: "NS_MG_ECHO_BASE", value: "B", help: "the echo's weight against the selector: 1 - B^(match length - 1) (default 0.7)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "tree-accept", env: "NS_MG_TREE_ACCEPT", value: "pq|match", help: "a draft tree at a temperature: a drawn child accepted with min(1, p/q) (pq, default) or the token drawn as plain sampling and matched (match)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "wide", env: "NS_MG_WIDE", value: "interleave|split", help: "a draft tree's 17..32 rows in the silo's products: one launch whose neighbouring work-groups share the weights (interleave, default) or two products of 16 (split)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "sel-scale", env: "NS_MG_SEL_SCALE", value: "0|1", help: "the DFlash2 selector's logits through the target's multiplier and cap first (1; default 0: raw, as llama.cpp)", at: nextsycl_llm::At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -154,6 +162,9 @@ impl Engine for engine::MuseGlimmer<'_> {
     }
     fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
         engine::MuseGlimmer::rollback(self, sess_mut(s)?, keep)
+    }
+    fn tree_rows(&self, s: &mut Session, tokens: &[u32], parents: &[i32], tap: Tap) -> Option<Result<Vec<Vec<f32>>>> {
+        Some(sess_mut(s).and_then(|s| engine::MuseGlimmer::tree_rows(self, s, tokens, parents, tap)))
     }
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
         let mut own: Vec<&mut engine::Session> = Vec::with_capacity(sessions.len());

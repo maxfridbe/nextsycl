@@ -16,6 +16,7 @@
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <dpct/dpct.hpp>
 #include <cstdlib>
+#include <string>
 
 namespace {
 using half = sycl::half;
@@ -39,65 +40,86 @@ inline auto gpm(T* p) {
     return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p);
 }
 
-template <int RT, int SK, int KB = 1>
-void mmvq_xmx(sycl::queue& q, const int8_t* wq, const half* ws, const int8_t* xq, const float* xs, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
+// NB groups of 16 columns (a draft tree's 17..32: the second group's activations gs bytes on), each work-group one
+// group's, the NB work-groups of a block of rows next to each other in the launch (they run together: the weights come
+// from memory once, from L2 for the other) - a column's arithmetic the 16-column pass's
+template <int RT, int SK, int KB = 1, int NB = 1>
+void mmvq_xmx(sycl::queue& q, const int8_t* wq, const half* ws, const int8_t* xq0, const float* xs0, float* y0, int64_t n_in, int64_t n_out, int64_t ncols0,
+              int64_t gs = 0) {
     const int64_t nb = n_in / 32;
     constexpr int ROWS = RT * 8;
     const int64_t groups = (n_out + ROWS - 1) / ROWS;
     q.submit([&](sycl::handler& h) {
         // the sums to add [SK][RT][8][16]
         sycl::local_accessor<float, 1> red(sycl::range<1>(SK * RT * 8 * 16), h);
-        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) groups * SK * SG), sycl::range<1>(SK * SG)),
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) groups * NB * SK * SG), sycl::range<1>(SK * SG)),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
             const int lane = (int) sg.get_local_linear_id(), sgi = (int) sg.get_group_linear_id();
-            const int64_t row0 = it.get_group(0) * ROWS;
-            float acc[RT][8];
+            // this work-group's rows and column group
+            const int64_t gsel = (int64_t) it.get_group(0) % NB, row0 = ((int64_t) it.get_group(0) / NB) * ROWS;
+            const int8_t* xq = xq0 + gsel * gs;
+            const float* xs = (const float*) ((const uint8_t*) xs0 + gsel * gs);
+            float* y = y0 + gsel * 16 * n_out;
+            const int64_t ncols = sycl::min<int64_t>(16, ncols0 - gsel * 16);
+            constexpr int NBW = 1;
+            float acc[NBW][RT][8];
+#pragma unroll
+            for (int gb = 0; gb < NBW; ++gb)
 #pragma unroll
             for (int t = 0; t < RT; ++t)
 #pragma unroll
-                for (int e = 0; e < 8; ++e) acc[t][e] = 0.0f;
-            const bool col = lane < ncols;
+                for (int e = 0; e < 8; ++e) acc[gb][t][e] = 0.0f;
             // KB consecutive blocks an iteration (KB = 2: a weight row's whole 64-byte line)
             for (int64_t k0 = sgi * KB; k0 < nb; k0 += SK * KB)
 #pragma unroll
             for (int kk = 0; kk < KB; ++kk) {
                 const int64_t k = k0 + kk;
                 if (k >= nb) break;
-                jm::joint_matrix<sycl::sub_group, int8_t, jm::use::b, 32, 16, jm::layout::ext_intel_packed> bm;
-                jm::joint_matrix_load(sg, bm, gpm(xq + k * 512), (size_t) 64);
-                const float xsc = col ? xs[k * 16 + lane] : 0.0f;
+                jm::joint_matrix<sycl::sub_group, int8_t, jm::use::b, 32, 16, jm::layout::ext_intel_packed> bm[NBW];
+                float xsc[NBW];
+#pragma unroll
+                for (int gb = 0; gb < NBW; ++gb) {
+                    jm::joint_matrix_load(sg, bm[gb], gpm(xq + gb * gs + k * 512), (size_t) 64);
+                    xsc[gb] = gb * 16 + lane < ncols ? ((const float*) ((const uint8_t*) xs + gb * gs))[k * 16 + lane] : 0.0f;
+                }
 #pragma unroll
                 for (int t = 0; t < RT; ++t) {
                     const int64_t r = row0 + t * 8;
                     if (r >= n_out) break;
                     jm::joint_matrix<sycl::sub_group, int8_t, jm::use::a, 8, 32, jm::layout::row_major> am;
                     jm::joint_matrix_load(sg, am, gpm(wq + r * n_in + 32 * k), (size_t) n_in);
-                    jm::joint_matrix<sycl::sub_group, int32_t, jm::use::accumulator, 8, 16> cm;
-                    jm::joint_matrix_fill(sg, cm, 0);
-                    jm::joint_matrix_mad(sg, cm, am, bm, cm);
                     // the 8 rows' scales of this block, each lane one, then to every lane
                     const float wl = lane < 8 ? (float) ws[(r + lane) * nb + k] : 0.0f;
-                    float wr[8];
 #pragma unroll
-                    for (int e = 0; e < 8; ++e) wr[e] = sycl::group_broadcast(sg, wl, e) * xsc;
-                    int e = 0;
-                    jm::joint_matrix_apply(sg, cm, [&](int32_t& v) { acc[t][e] += (float) v * wr[e]; ++e; });
+                    for (int gb = 0; gb < NBW; ++gb) {
+                        jm::joint_matrix<sycl::sub_group, int32_t, jm::use::accumulator, 8, 16> cm;
+                        jm::joint_matrix_fill(sg, cm, 0);
+                        jm::joint_matrix_mad(sg, cm, am, bm[gb], cm);
+                        float wr[8];
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) wr[e] = sycl::group_broadcast(sg, wl, e) * xsc[gb];
+                        int e = 0;
+                        jm::joint_matrix_apply(sg, cm, [&](int32_t& v) { acc[gb][t][e] += (float) v * wr[e]; ++e; });
+                    }
                 }
             }
             // the sub-groups' sums added in order: element (row e, column lane) of each tile
             float* rd = red.get_multi_ptr<sycl::access::decorated::no>().get();
+            constexpr int NC = 16 * NBW;
+#pragma unroll
+            for (int gb = 0; gb < NBW; ++gb)
 #pragma unroll
             for (int t = 0; t < RT; ++t)
 #pragma unroll
-                for (int e = 0; e < 8; ++e) rd[((sgi * RT + t) * 8 + e) * 16 + lane] = acc[t][e];
+                for (int e = 0; e < 8; ++e) rd[((sgi * RT + t) * 8 + e) * NC + gb * 16 + lane] = acc[gb][t][e];
             sycl::group_barrier(it.get_group());
-            for (int i = (int) it.get_local_id(0); i < RT * 8 * 16; i += SK * SG) {
-                const int c = i % 16, re = i / 16;
+            for (int i = (int) it.get_local_id(0); i < RT * 8 * NC; i += SK * SG) {
+                const int c = i % NC, re = i / NC;
                 const int64_t row = row0 + re;
                 if (c >= ncols || row >= n_out) continue;
                 float v = 0.0f;
-                for (int s2 = 0; s2 < SK; ++s2) v += rd[(s2 * RT * 8 + re) * 16 + c];
+                for (int s2 = 0; s2 < SK; ++s2) v += rd[(s2 * RT * 8 + re) * NC + c];
                 y[c * n_out + row] = v;
             }
         });
@@ -151,16 +173,15 @@ int ns_mg_q8r_from_f32(ns_gpu* g, const float* x, int64_t rows, int64_t n_in, vo
     NS_CATCH
 }
 
-size_t ns_mg_xq_bytes(int64_t n_in, int64_t ncols) { return mgxq::bytes(n_in); }
+// 16 columns a group (more than 16: a draft tree's verify pass), the groups one after another
+size_t ns_mg_xq_bytes(int64_t n_in, int64_t ncols) { return mgxq::bytes(n_in) * (size_t) mgxq::groups(ncols); }
 
 int ns_mg_xq(ns_gpu* g, const float* a, const float* b, int op, void* xq, int64_t n_in, int64_t ncols) {
     NS_TRY
-    if (n_in % 32 != 0 || ncols > XCOLS) return ns_fail("ns_mg_xq: n_in a multiple of 32, at most 16 columns");
+    if (n_in % 32 != 0 || ncols > mgxq::MAXCOLS) return ns_fail("ns_mg_xq: n_in a multiple of 32, at most 32 columns");
     if (op != 0 && !b) return ns_fail("ns_mg_xq: op needs b");
-    int8_t* oq = (int8_t*) xq;
-    float* os = (float*) ((uint8_t*) xq + xq_scales(n_in));
-    float* osum = (float*) ((uint8_t*) xq + mgxq::sums(n_in));
-    int8_t* oa = (int8_t*) xq + mgxq::rowq(n_in);
+    uint8_t* xb = (uint8_t*) xq;
+    const size_t gbytes = mgxq::bytes(n_in), at_s = xq_scales(n_in), at_u = mgxq::sums(n_in), at_r = mgxq::rowq(n_in);
     const int64_t nbc = n_in / 32;
     const int64_t nb = ncols * (n_in / 32);
     // a sub-group of 32 a block (ggml's quantize_q8_1: d = amax / 127, q = round(x / d), d kept as half)
@@ -176,12 +197,15 @@ int ns_mg_xq(ns_gpu* g, const float* a, const float* b, int op, void* xq, int64_
         const float d = amax / 127.0f;
         const float id = d != 0.0f ? 1.0f / d : 0.0f;
         const int qi = (int) sycl::round(v * id);
-        oq[xq_at(blk / nbc, (blk % nbc) * 32 + i)] = (int8_t) qi;
-        oa[mgxq::at_a(blk / nbc, (blk % nbc) * 32 + i)] = (int8_t) qi;
+        // column c: group c / 16, its column c % 16 there
+        const int64_t c = blk / nbc, cc = c % XCOLS;
+        uint8_t* gb = xb + (size_t) (c / XCOLS) * gbytes;
+        ((int8_t*) gb)[xq_at(cc, (blk % nbc) * 32 + i)] = (int8_t) qi;
+        ((int8_t*) (gb + at_r))[mgxq::at_a(cc, (blk % nbc) * 32 + i)] = (int8_t) qi;
         const int qs = sycl::reduce_over_group(sg, qi, sycl::plus<int>());
         if (i == 0) {
-            os[(blk % nbc) * 16 + blk / nbc] = (float) (half) d;
-            osum[(blk % nbc) * 16 + blk / nbc] = (float) (half) d * (float) qs;
+            ((float*) (gb + at_s))[(blk % nbc) * 16 + cc] = (float) (half) d;
+            ((float*) (gb + at_u))[(blk % nbc) * 16 + cc] = (float) (half) d * (float) qs;
         }
     });
     return 0;
@@ -190,11 +214,9 @@ int ns_mg_xq(ns_gpu* g, const float* a, const float* b, int op, void* xq, int64_
 
 int ns_mg_rms_xq(ns_gpu* g, const float* x, const float* w, float* y, void* xq, int64_t rows, int64_t C, float eps) {
     NS_TRY
-    if (C % 32 != 0 || rows > XCOLS) return ns_fail("ns_mg_rms_xq: C a multiple of 32, at most 16 rows");
-    int8_t* oq = (int8_t*) xq;
-    float* os = (float*) ((uint8_t*) xq + xq_scales(C));
-    float* osum = (float*) ((uint8_t*) xq + mgxq::sums(C));
-    int8_t* oa = (int8_t*) xq + mgxq::rowq(C);
+    if (C % 32 != 0 || rows > mgxq::MAXCOLS) return ns_fail("ns_mg_rms_xq: C a multiple of 32, at most 32 rows");
+    uint8_t* xb = (uint8_t*) xq;
+    const size_t gbytes = mgxq::bytes(C), at_s = xq_scales(C), at_u = mgxq::sums(C), at_r = mgxq::rowq(C);
     const int64_t nb = C / 32;
     constexpr int W = 1024, S = 32;
     // a work-group a row: the sum of squares, then a sub-group a block at a time
@@ -214,12 +236,15 @@ int ns_mg_rms_xq(ns_gpu* g, const float* x, const float* w, float* y, void* xq, 
             const float d = amax / 127.0f;
             const float id = d != 0.0f ? 1.0f / d : 0.0f;
             const int qi = (int) sycl::round(v * id);
-            oq[xq_at(r, i)] = (int8_t) qi;
-            oa[mgxq::at_a(r, i)] = (int8_t) qi;
+            // row r: group r / 16, its column r % 16 there
+            const int64_t rc = r % XCOLS;
+            uint8_t* gb = xb + (size_t) (r / XCOLS) * gbytes;
+            ((int8_t*) gb)[xq_at(rc, i)] = (int8_t) qi;
+            ((int8_t*) (gb + at_r))[mgxq::at_a(rc, i)] = (int8_t) qi;
             const int qs = sycl::reduce_over_group(sg, qi, sycl::plus<int>());
             if (lane == 0) {
-                os[b * 16 + r] = (float) (half) d;
-                osum[b * 16 + r] = (float) (half) d * (float) qs;
+                ((float*) (gb + at_s))[b * 16 + rc] = (float) (half) d;
+                ((float*) (gb + at_u))[b * 16 + rc] = (float) (half) d * (float) qs;
             }
         }
     });
@@ -229,11 +254,9 @@ int ns_mg_rms_xq(ns_gpu* g, const float* x, const float* w, float* y, void* xq, 
 
 int ns_mg_post_rms_xq(ns_gpu* g, const float* out, const float* wp, float ep, float* x, const float* wn, float en, void* xq, int64_t rows, int64_t C) {
     NS_TRY
-    if (C % 32 != 0 || rows > XCOLS) return ns_fail("ns_mg_post_rms_xq: C a multiple of 32, at most 16 rows");
-    int8_t* oq = (int8_t*) xq;
-    float* os = (float*) ((uint8_t*) xq + xq_scales(C));
-    float* osum = (float*) ((uint8_t*) xq + mgxq::sums(C));
-    int8_t* oa = (int8_t*) xq + mgxq::rowq(C);
+    if (C % 32 != 0 || rows > mgxq::MAXCOLS) return ns_fail("ns_mg_post_rms_xq: C a multiple of 32, at most 32 rows");
+    uint8_t* xb = (uint8_t*) xq;
+    const size_t gbytes = mgxq::bytes(C), at_s = xq_scales(C), at_u = mgxq::sums(C), at_r = mgxq::rowq(C);
     const int64_t nb = C / 32;
     constexpr int W = 1024, S = 32;
     // a work-group a row: out's sum of squares, x updated (each work-item its own elements), x's sum of squares, then
@@ -262,12 +285,15 @@ int ns_mg_post_rms_xq(ns_gpu* g, const float* out, const float* wp, float ep, fl
             const float d = amax / 127.0f;
             const float id = d != 0.0f ? 1.0f / d : 0.0f;
             const int qi = (int) sycl::round(v * id);
-            oq[xq_at(r, i)] = (int8_t) qi;
-            oa[mgxq::at_a(r, i)] = (int8_t) qi;
+            // row r: group r / 16, its column r % 16 there
+            const int64_t rc = r % XCOLS;
+            uint8_t* gb = xb + (size_t) (r / XCOLS) * gbytes;
+            ((int8_t*) gb)[xq_at(rc, i)] = (int8_t) qi;
+            ((int8_t*) (gb + at_r))[mgxq::at_a(rc, i)] = (int8_t) qi;
             const int qs = sycl::reduce_over_group(sg, qi, sycl::plus<int>());
             if (lane == 0) {
-                os[b * 16 + r] = (float) (half) d;
-                osum[b * 16 + r] = (float) (half) d * (float) qs;
+                ((float*) (gb + at_s))[b * 16 + rc] = (float) (half) d;
+                ((float*) (gb + at_u))[b * 16 + rc] = (float) (half) d * (float) qs;
             }
         }
     });
@@ -277,14 +303,33 @@ int ns_mg_post_rms_xq(ns_gpu* g, const float* out, const float* wp, float ep, fl
 
 int ns_mg_mmvq(ns_gpu* g, const void* w, const void* wsc, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
     NS_TRY
-    if (ncols < 1 || ncols > XCOLS || n_in % 32 != 0 || n_out % 8 != 0) return ns_fail("ns_mg_mmvq: 1..16 columns, n_in a multiple of 32, n_out of 8");
+    if (ncols < 1 || ncols > mgxq::MAXCOLS || n_in % 32 != 0 || n_out % 8 != 0) return ns_fail("ns_mg_mmvq: 1..32 columns, n_in a multiple of 32, n_out of 8");
     const int8_t* wq = (const int8_t*) w;
     const half* ws = (const half*) wsc;
-    const int8_t* xqq = (const int8_t*) xq;
-    const float* xs = (const float*) ((const uint8_t*) xq + xq_scales(n_in));
     // NS_MG_XMX_SHAPE: tiles a sub-group, sub-groups a work-group, blocks an iteration (default 7: 1, 4, 2 - B70, a
     // 19968 x 6656 matrix: 576 GB/s against 474 for 2, 4, 1)
     static const int shape = [] { const char* v = std::getenv("NS_MG_XMX_SHAPE"); return v ? std::atoi(v) : 7; }();
+    // NS_MG_WIDE=split: more than 16 columns as two products of 16 (each reading the weights); default one launch whose
+    // neighbouring work-groups take the two groups (the default shape's: its columns' sums the 16-column products', bit
+    // for bit)
+    static const bool split = [] { const char* v = std::getenv("NS_MG_WIDE"); return v && std::string(v) == "split"; }();
+    if (ncols > XCOLS && !split && (shape < 0 || shape == 7 || shape > 11)) {
+        const int8_t* xqq = (const int8_t*) xq;
+        const float* xs = (const float*) ((const uint8_t*) xq + xq_scales(n_in));
+        mmvq_xmx<1, 4, 2, 2>(g->q, wq, ws, xqq, xs, y, n_in, n_out, ncols, (int64_t) mgxq::bytes(n_in));
+        return 0;
+    }
+    if (ncols > XCOLS) {
+        // a group of 16 columns at a time (each column's arithmetic its own: the same sums)
+        for (int64_t g0 = 0; g0 < ncols; g0 += XCOLS) {
+            const int r = ns_mg_mmvq(g, w, wsc, (const uint8_t*) xq + (size_t) (g0 / XCOLS) * mgxq::bytes(n_in), y + g0 * n_out, n_in, n_out,
+                                     ncols - g0 < XCOLS ? ncols - g0 : XCOLS);
+            if (r) return r;
+        }
+        return 0;
+    }
+    const int8_t* xqq = (const int8_t*) xq;
+    const float* xs = (const float*) ((const uint8_t*) xq + xq_scales(n_in));
     switch (shape) {
         case 1: mmvq_xmx<4, 4>(g->q, wq, ws, xqq, xs, y, n_in, n_out, ncols); break;
         case 2: mmvq_xmx<2, 8>(g->q, wq, ws, xqq, xs, y, n_in, n_out, ncols); break;

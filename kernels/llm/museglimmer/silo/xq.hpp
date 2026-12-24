@@ -10,6 +10,9 @@
 
 namespace mgxq {
 constexpr int64_t XCOLS = 16;
+// a draft tree's verify pass: up to 32 columns, as groups of 16 (each group this layout, bytes() apart)
+constexpr int64_t MAXCOLS = 32;
+inline int64_t groups(int64_t ncols) { return ncols <= XCOLS ? 1 : (ncols + XCOLS - 1) / XCOLS; }
 inline size_t align256(size_t n) { return (n + 255) / 256 * 256; }
 // where column c's element i goes, where the scales and the sums start
 inline int64_t at(int64_t c, int64_t i) { return (i / 32) * 512 + ((i % 32) / 4) * 64 + c * 4 + (i % 4); }

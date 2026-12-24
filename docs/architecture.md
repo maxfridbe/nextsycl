@@ -408,7 +408,13 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   memory) and the vision tower (`vision.rs` / `vit.rs`: Meta's 50-block ViT run in the first GPU's prompt arena from
   the mmproj's blocks expanded to half a matrix at a time, windows of 32 x 32 patches with a global block every 4th,
   2D rotary positions, the pixel shuffle and the adapter; a picture is `<|image_start|>` + its positions +
-  `<|image_end|>`, its rows written over the embedding rows). docs/ports/muse-glimmer-1.5.md.
+  `<|image_end|>`, its rows written over the embedding rows). docs/ports/muse-glimmer-1.5.md. Its drafts are verified as
+  a tree (`tree.rs`, after Sneo's four techniques, 2026-12-24): up to 16 nodes (NS_MG_TREE, 32 possible) built from
+  the selector's lattice (and, NS_MG_ECHO=1, the conversation's earlier continuations), one pass with the silo's tree
+  attention (each node its context and its ancestors, staged a row at a time where they sit: a node's logits are its
+  one-row pass's, bit for bit), the path's rows moved down after; at a temperature a drawn child is kept with
+  min(1, p/q), the residual drawn otherwise. B70 INT4 + drafter, 5 tasks x 256 tokens: tg 72.5 -> 81.0 at temperature
+  0, 62.2 -> 77.0 at temperature 1 (plain 28.5); a 16-row pass costs 1.26 one-row passes, 32 rows 1.86.
 - **inkling2_loop** (`llm/inkling2`) - Thinking Machines' Inkling 2 Mini (Apache-2.0; Unsloth's GGUFs, the
   Mainline_Support layout): a looped MoE of 24 layers of 2,304 whose middle twelve run three times (48 applications a
   token, each its own caches), 128 experts (8 a token, sigmoid routing with a bias, SiTU, NVFP4 with a scale an

@@ -165,6 +165,91 @@ Q4_K_M's 25.8; drafted prose 47 (1.0: 42-43), code 140-158 (mean 7.6 tokens a st
 prompts it is the prompt chunk (above). Q8_0 plain tg is level with 1.0 (17.9 / 18.1): the same 8-bit weights through the
 same silo products (~570 GB/s of the B70's 608); 1.5 is faster there only with its drafter.
 
+## Draft trees (2026-12-24: Sneo's four techniques)
+
+The user asked to try the four decode techniques of Sneo's Muse Glimmer work (github.com/oscarsantanaarias/Sneo,
+`linux-port`: `src/muse.h`, `src/drafttree.h`, `src/flash.h`, `src/draftodds.h`; MIT - read for the ideas, the code here
+is our own; Sneo's reported numbers: 225 tok/s mean at temperature 1 on an RTX 3090, 54 without drafts). Each is behind
+a switch (`--opt-NAME` / its variable):
+
+| technique | what was built | switch | default |
+|---|---|---|---|
+| 1. selector lattice | `tree::Lattice`: any (row, predecessor) scored on the host from the selector's BF16 codebooks, `<prev[p] * gate[row], next[c]> + logit[c]` - the same arithmetic as before (the line drafts are bit-identical); the tree builder reads any node's children from it (an echoed predecessor gets scores too). Sneo's shortlist puts the target's multiplier (x 0.196) and cap (20) on the logits first: an A/B switch | `NS_MG_SEL_SCALE=1` | 0 (raw, as llama.cpp's `build_dflash2_selector`; the drafter's file has no cap key) |
+| 2. tree verify | `tree::build` (best-first: a child's value = the chance of reaching its parent x the selector's softmax; at a temperature a node's first child is drawn from that q, decided before the draw), one pass over up to 32 nodes with tree attention (silo `ns_mg_attn_tree` / `ns_mg_tq_attn_tree`, positions by depth `ns_mg_tree_rope`), the path's rows moved down (`ns_mg_keep_path`), the drafter fed the path's features. Greedy: each node's argmax, down the child it names. A temperature: a drawn child kept with min(1, p/q), else a draw from the residual max(0, p - q) (p: plain sampling's top-256 / top-p distribution from `ns_mg_top256`) - every committed token is distributed as plain sampling's | `NS_MG_TREE=N` (0: the old line), `NS_MG_TREE_ACCEPT=match` (the old draw-and-match rule), `NS_MG_TREE_FLOOR` | 16 nodes, min(1, p/q) |
+| 3. echo | `tree::Echo`: each pair of tokens' places in the conversation (kept in step with the session's tokens), the next token voted by the square of the match's length; a match of 3+ tokens adds a fixed child weighted 1 - 0.7^(len - 1) x its share | `NS_MG_ECHO=1`, `NS_MG_ECHO_BASE` | off (below) |
+| 4. multi-row verify | the activations' layout as groups of 16 columns, the products up to 32 columns (`ns_mg_mmvq`, `ns_mg_kr_mmvq`): one launch whose neighbouring work-groups take the two groups of the same rows (the weights from memory once) | `NS_MG_WIDE=interleave|split` | interleave |
+
+**Exactness.** A tree node's logits are its one-row pass's, bit for bit: the tree attention stages the chunks that hold
+positions from p0 on a row at a time with that row's ancestors placed at their depths (its scores and its P V taken
+alone, the other rows' P zero; the context's chunks shared as always), and the 32-column products are each column's
+16-column product. `llm spec-check --tree` (a tree whose one path is the greedy text, side branches between its nodes):
+0 of 64 path rows differ at 16 and at 32 nodes; linear `spec-check --rows 16` 0 of 400. Greedy text is byte-identical
+to the old line's in every configuration below (5 tasks x 256 tokens, and edit / code at 900). `llm kernels`: 32 columns
+== 2 x 16 for every matrix.
+
+**The cost of rows** (the B70, the INT4 card, a verify pass a step as `llm generate` reports it, prose):
+
+| rows | 1 (plain) | 2 | 4 | 8 | 12 | 16 | 24 | 32 | 32 (`split`) |
+|---|---|---|---|---|---|---|---|---|---|
+| verify pass, ms | 34.7 | 37.0 | 37.7 | 39.1 | 42.5 | 43.6 | 63.8 | 64.6 | 70.0 |
+| x one row | 1.00 | 1.07 | 1.09 | 1.13 | 1.22 | 1.26 | 1.84 | 1.86 | 2.02 |
+| tokens kept a step | 1 | 1.79 | 2.63 | 3.31 | 4.06 | 4.09 | 4.37 | 4.37 | 4.37 |
+
+(Sneo on the 3090: 8 rows ~1.9 x one.) Products (`llm kernels`, GB/s of weights, Q4_K): 16 columns ~400 (ffn), 32
+columns interleaved ~235, two products of 16 ~210; 1-8 columns ~480. Past 16 the weight unpack (shifts and masks into
+local memory a row of tiles at a time) bounds them, and both groups' work-groups unpack. Two attempts at unpacking once
+for 32 tokens (a second group of A tiles in the same work-group; four tiles of 8) ran at ~50 GB/s: their accumulators
+left the registers. So 32 nodes keep more tokens a step but cost more than they keep (below), and the default is 16.
+
+**Speed** (`nextsycl llm serve` of the build copy, INT4-Q4_K + drafter, the B70 alone, tq8 caches, chunks of 2,048;
+five tasks: code writing, an edit of a given 100-line file (reply = the whole file), prose, Q&A, a 10K-token document
+question; 256 new tokens; temperature 0 once, temperature 1 (top_p 0.95) seeds 7, 8, 9 averaged; tg = generation
+tok/s from the server's timings, "len" = mean accepted length, tokens committed a step; each configuration run twice
+on different servers, the numbers within 1-2%):
+
+| config | code | edit | prose | Q&A | long doc | mean tg |
+|---|---|---|---|---|---|---|
+| **temperature 0** | tg / len | | | | | |
+| plain (no drafts) | 28.9 / 1 | 28.7 / 1 | 28.9 / 1 | 28.9 / 1 | 26.9 / 1 | 28.5 |
+| the line (before) | 72.1 / 4.27 | 95.8 / 6.56 | 50.8 / 2.53 | 60.3 / 2.98 | 83.8 / 5.22 | 72.5 |
+| tree 16 | 81.8 / 4.13 | 101.5 / 7.53 | 64.0 / 3.24 | 68.2 / 3.56 | 89.5 / 6.10 | **81.0** (+12%) |
+| tree 16 + echo | 80.3 / 4.06 | 99.3 / 7.11 | 63.2 / 3.20 | 68.2 / 3.56 | 85.9 / 5.22 | 79.4 |
+| tree 32 + echo | 55.6 / 4.57 | 71.9 / 8.53 | 43.1 / 3.51 | 43.7 / 3.66 | 56.9 / 6.56 | 54.2 |
+| tree 16, `sel-scale` | 50.9 / 2.61 | 63.7 / 3.46 | 42.1 / 2.15 | 49.5 / 2.53 | 49.3 / 3.05 | 51.1 |
+| the line, `sel-scale` | 49.6 / 2.81 | 70.1 / 3.82 | 41.6 / 2.05 | 46.5 / 2.33 | 57.8 / 3.46 | 53.1 |
+| **temperature 1** | | | | | | |
+| the line (before: draw, then match) | 51.8 / 2.67 | 84.5 / 4.54 | 46.8 / 2.36 | 65.5 / 3.43 | 62.2 / 3.57 | 62.2 |
+| tree 16 (min(1, p/q)) | 74.0 / 4.06 | 100.6 / 6.19 | 61.4 / 3.11 | 75.7 / 4.11 | 73.2 / 5.22 | **77.0** (+24%) |
+| tree 16, `tree-accept=match` | 66.1 / 3.52 | 94.0 / 5.26 | 53.4 / 2.87 | 73.5 / 3.90 | 76.5 / 5.02 | 72.7 |
+| tree 16 + echo | 70.5 / 4.02 | 101.0 / 5.33 | 56.0 / 2.95 | 67.6 / 3.66 | 72.9 / 4.65 | 73.6 |
+| tree 32 + echo | 48.9 / 4.06 | 62.0 / 6.74 | 40.9 / 3.37 | 45.3 / 3.82 | 46.5 / 4.88 | 48.7 |
+| tree 16, `sel-scale` | 47.5 / 2.50 | 55.3 / 2.98 | 43.8 / 2.31 | 45.4 / 2.37 | 43.8 / 2.75 | 47.2 |
+
+The edit and the code task again with 900 new tokens (the 256 above are half reasoning; the file's copy barely starts):
+
+| config | code t0 | edit t0 | code t1 | edit t1 |
+|---|---|---|---|---|
+| the line | 78.3 / 3.93 | 183.7 / 10.34 | 82.4 / 4.26 | 166.2 / 9.54 |
+| tree 16 | 91.1 / 4.74 | 186.7 / 11.11 | 103.3 / 5.40 | 186.8 / 10.98 |
+| tree 16 + echo | 85.5 / 4.46 | 180.6 / 10.23 | 88.9 / 4.85 | 200.9 / 11.20 |
+| tree 32 + echo | 59.3 / 5.00 | 155.5 / 13.43 | 58.6 / 4.96 | 137.0 / 11.07 |
+
+What it says:
+- **Trees** are the gain: +12% at temperature 0, +24% at temperature 1 (min(1, p/q) keeps more drafts than drawing p and
+  matching: 77.0 vs 72.7 with the same tree).
+- **The lattice**: llama.cpp's raw logits are right for this drafter; Sneo's scaled and capped ones halve the accepted
+  length here (2.61 vs 4.13).
+- **The echo** gains edits at a temperature (201 vs 187 at 900 tokens) and loses a few percent elsewhere: the DFlash
+  drafter sees the target's features of the whole context and copies a file well already (the line alone reaches 10
+  tokens a step on the edit), and in 16 nodes an echo child displaces a selector child. Off by default.
+- **32 nodes** keep 5-30% more tokens a step (an edit 13.4 vs 11.1) but a 32-row pass costs 1.5 x a 16-row one: slower
+  until the products unpack once for both groups (open).
+- Against Sneo's 3090 numbers: our plain decode is 28.5 tg (Sneo 54: the 3090's 936 GB/s against the B70's 608, and its
+  CUDA products), the tree 77 at temperature 1 (Sneo 225, with 32 cheap rows and a fitted planner).
+
+The tree is built in 0.04-0.08 ms a step (host); the rows' move-down runs in ~half the steps (a path off the first
+children). Runs: hardac1 `~/src/mgtree-bench` (run.sh, ask.py, table.py; results-*.jsonl).
+
 ## Cards
 
 `model-cards/llm/museglimmer_museglimmer_30b_<quant>_muse-glimmer-1.5-abliterated-<placement>[-nodraft].yml`, every
@@ -348,6 +433,11 @@ bits; the best ~4.75-bit point (keys 5, values 4) is about tq5's.
 
 ## Open items
 
+- Draft trees past 16 nodes: a product that unpacks the weights once for 32 tokens (two attempts spilled their
+  accumulators to memory, ~50 GB/s); then 32 nodes (and the echo's long chains) would pay. A fitted planner (Sneo's
+  draftodds MLP) instead of the hand rule; the echo kept only where it helps (edits at a temperature).
+- Draft trees on the Q6_K / Q8_0 cards and the B65: built (the same paths; Q8_0's 32 columns through `ns_mg_mmvq`) and
+  not measured.
 - Video input (above).
 - Meta's top_k 64: the server takes temperature (1.0) and top_p (0.95), Meta's defaults; the engine samples from the
   top 256 then top-p, so top_k 64 is not applied.

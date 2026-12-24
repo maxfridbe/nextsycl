@@ -175,6 +175,20 @@ pub struct Silo {
     /// (kb, vb, q, kc, vc, T, Hq, Hkv, D, cap, p0, win, out, scratch, ktab, vtab)
     pub tq_attn_decode: unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const f32, *const f32)
                                              -> c_int,
+    // draft trees (tree.cpp)
+    /// (x, xs, y, ys, T, H, D, w, eps, rope, theta, p0, depths on the device)
+    pub tree_rope: unsafe extern "C" fn(G, *const f32, i64, *mut f32, i64, i64, i64, i64, *const f32, f32, c_int, f32, i64, *const i32) -> c_int,
+    /// (T, Hq, Hkv, D, p0, win, depths in host memory)
+    pub attn_tree_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, *const i32) -> i64,
+    /// (q, kc, vc, T, Hq, Hkv, D, cap, p0, win, out, scratch, depths (host), table (device))
+    pub attn_tree: unsafe extern "C" fn(G, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const i32, *const i32) -> c_int,
+    /// (kb, vb, q, kc, vc, T, Hq, Hkv, D, cap, p0, win, out, scratch, ktab, vtab, depths (host), table (device))
+    pub tq_attn_tree: unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const f32, *const f32,
+                                           *const i32, *const i32) -> c_int,
+    /// (kc, vc, heads, cap, key bytes, value bytes, p0, path (device), m)
+    pub keep_path: unsafe extern "C" fn(G, M, M, i64, i64, i64, i64, i64, *const i32, i64) -> c_int,
+    /// (x, ids, vals, T, n)
+    pub top256: unsafe extern "C" fn(G, *const f32, *mut i32, *mut f32, i64, i64) -> c_int,
 }
 
 /// The silo's library: named after the engine's directory (the architecture's name has a dash)
@@ -228,6 +242,12 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             tq_rotate: sym!("ns_mg_tq_rotate"),
             tq_attn_prompt: sym!("ns_mg_tq_attn_prompt"),
             tq_attn_decode: sym!("ns_mg_tq_attn_decode"),
+            tree_rope: sym!("ns_mg_tree_rope"),
+            attn_tree_scratch: sym!("ns_mg_attn_tree_scratch"),
+            attn_tree: sym!("ns_mg_attn_tree"),
+            tq_attn_tree: sym!("ns_mg_tq_attn_tree"),
+            keep_path: sym!("ns_mg_keep_path"),
+            top256: sym!("ns_mg_top256"),
         }))
     })
     .as_ref()

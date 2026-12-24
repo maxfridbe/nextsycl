@@ -1,5 +1,5 @@
 //! `nextsycl llm kernels <model.gguf> [--gpu N]`: the silo's decode products timed on the model's own matrices (layer
-//! 0's and the head, repacked), at the column counts a pass has - one row, and a verify pass's 2 .. 16 - as GB/s of
+//! 0's and the head, repacked), at the column counts a pass has - one row, a verify pass's 2 .. 16 and a draft tree's 24 and 32 - as GB/s of
 //! weights (NS_MG_XMX_SHAPE picks Q8_0's shape, NS_MG_KQ_SHAPE the K-quants': run it once a shape). A K-quant's
 //! product is checked too: against the dequantized matrix times the quantized columns on the host (its first rows),
 //! and a 16-column pass's first column against the one-column pass's (bit for bit).
@@ -35,7 +35,7 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
     let s = ffi::silo().map_err(e)?.ok_or("the silo is not built")?;
     println!("gpu: {}  shape {} (Q8_0) / {} (K-quants)", g.name, std::env::var("NS_MG_XMX_SHAPE").unwrap_or_else(|_| "7".into()),
              std::env::var("NS_MG_KQ_SHAPE").unwrap_or_else(|_| "0".into()));
-    println!("{:<26} {:>5} {:>14} {:>9} {:>9} {:>9} {:>9} {:>9}", "matrix", "type", "rows x cols", "1", "2", "4", "8", "16");
+    println!("{:<26} {:>5} {:>14} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}", "matrix", "type", "rows x cols", "1", "2", "4", "8", "16", "24", "32");
     let mut names: Vec<String> = ["blk.0.ffn_gate.weight", "blk.0.ffn_down.weight", "blk.0.attn_q.weight", "blk.0.attn_output.weight", "blk.0.attn_k.weight",
                                   "blk.0.attn_v.weight", "output.weight"].iter().map(|x| x.to_string()).collect();
     // a layer's matrices of another type (Q4_K_M: some ffn_down / attn_v Q6_K)
@@ -77,16 +77,17 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
             println!("{name:<26} {:>5?}  not the silo's", t.ty);
             continue;
         };
-        let x = DevBuf::f32(&g, 16 * cols).map_err(e)?;
-        let xv: Vec<u8> = (0..16 * cols).flat_map(|i| (((i * 7919) % 1000) as f32 / 500.0 - 1.0).to_le_bytes()).collect();
+        let x = DevBuf::f32(&g, 32 * cols).map_err(e)?;
+        let xv: Vec<u8> = (0..32 * cols).flat_map(|i| (((i * 7919) % 1000) as f32 / 500.0 - 1.0).to_le_bytes()).collect();
         x.write(0, &xv).map_err(e)?;
-        let y = DevBuf::f32(&g, 16 * rows).map_err(e)?;
+        let y = DevBuf::f32(&g, 32 * rows).map_err(e)?;
         // SAFETY: arithmetic only.
-        let xq = DevBuf::new(&g, unsafe { (s.xq_bytes)(cols as i64, 16) }).map_err(e)?;
+        let xq = DevBuf::new(&g, unsafe { (s.xq_bytes)(cols as i64, 32) }).map_err(e)?;
         let mut line = format!("{name:<26} {:>5} {:>14}", format!("{:?}", t.ty), format!("{rows} x {cols}"));
         let mut one = Vec::new();
         let mut check = String::new();
-        for n in [1usize, 2, 4, 8, 16] {
+        let mut wide = String::new();
+        for n in [1usize, 2, 4, 8, 16, 24, 32] {
             // SAFETY: x [n, cols] -> its split form; the product into y [n, rows].
             ffi::check(unsafe { (s.xq)(g.raw(), x.fp(), std::ptr::null(), 0, xq.ptr(), cols as i64, n as i64) }, "xq").map_err(e)?;
             let run = || -> Result<(), String> {
@@ -101,6 +102,32 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
             };
             run()?;
             g.sync().map_err(e)?;
+            if n == 32 {
+                // a draft tree's 32 columns (two groups of 16 in one product): each column the 16-column pass's, bit for bit
+                let mut yb = vec![0u8; 32 * rows * 4];
+                y.read(0, &mut yb).map_err(e)?;
+                let y32 = floats(&yb);
+                let mut same = true;
+                for half in 0..2 {
+                    let xh = x.view(half * 16 * cols * 4, 16 * cols * 4).map_err(e)?;
+                    // SAFETY: 16 columns of x -> its split form (group 0); the product into y's first 16 rows.
+                    ffi::check(unsafe { (s.xq)(g.raw(), xh.fp(), std::ptr::null(), 0, xq.ptr(), cols as i64, 16) }, "xq").map_err(e)?;
+                    ffi::check(unsafe {
+                        if kq {
+                            (s.kr_mmvq)(g.raw(), ty, w.ptr(), xq.ptr(), y.fp(), cols as i64, rows as i64, 16)
+                        } else {
+                            (s.mmvq)(g.raw(), w.ptr(), w.ptr().cast::<u8>().add(at).cast(), xq.ptr(), y.fp(), cols as i64, rows as i64, 16)
+                        }
+                    }, "mmvq").map_err(e)?;
+                    g.sync().map_err(e)?;
+                    let mut yb16 = vec![0u8; 16 * rows * 4];
+                    y.read(0, &mut yb16).map_err(e)?;
+                    same &= floats(&yb16).iter().zip(&y32[half * 16 * rows..(half + 1) * 16 * rows]).all(|(a, b)| a.to_bits() == b.to_bits());
+                }
+                wide = format!("  32 columns == 2 x 16: {same}");
+                // x's 32 columns again for the timing
+                ffi::check(unsafe { (s.xq)(g.raw(), x.fp(), std::ptr::null(), 0, xq.ptr(), cols as i64, 32) }, "xq").map_err(e)?;
+            }
             if kq && (n == 1 || n == 16) {
                 let mut yb = vec![0u8; n * rows * 4];
                 y.read(0, &mut yb).map_err(e)?;
@@ -163,7 +190,7 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
             let dt = t0.elapsed().as_secs_f64() / reps as f64;
             line += &format!(" {:>9.0}", wb as f64 / dt / 1e9);
         }
-        println!("{line}  GB/s{check}");
+        println!("{line}  GB/s{check}{wide}");
     }
     Ok(())
 }

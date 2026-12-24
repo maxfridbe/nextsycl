@@ -89,6 +89,29 @@ int ns_mg_tq_attn_prompt(ns_gpu* g, int kb, int vb, const float* q, const void* 
 int ns_mg_tq_attn_decode(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap,
                          int64_t p0, int64_t win, float* out, float* scratch, const float* ktab, const float* vtab);
 
+/* ---- Draft trees (tree.cpp; the engine's tree.rs): a verify pass over a tree of drafted tokens. Node r of T (at most 32)
+ * is row r of the pass, its keys and values at slot p0 + r, its position p0 + dep[r]; `tree` (on the device) holds [32]
+ * depths, then [32][32] ancestors (node r's ancestor at depth k, for k <= dep[r]; its own index at its depth), parents
+ * before their children. More than 16 rows: the activations' layout (ns_mg_xq) is two groups of 16 columns, and the
+ * decode products above take up to 32 columns. ---- */
+/* q / k norms and rotations as mg.h's ns_mg_qk_norm_rope, row t at position p0 + dep[t] (dep on the device) */
+int ns_mg_tree_rope(ns_gpu* g, const float* x, int64_t xs, float* y, int64_t ys, int64_t T, int64_t H, int64_t D, const float* w, float eps, int rope,
+                    float theta, int64_t p0, const int32_t* dep);
+/* ns_mg_attn_decode over a tree's nodes: node r sees the context's keys and its ancestors' in place of positions p0 ..
+ * p0 + dep[r] (a node's result its one-row pass's at its position, bit for bit); dep: the depths in host memory (the
+ * splits), tree: the table on the device; scratch: ns_mg_attn_tree_scratch floats */
+int64_t ns_mg_attn_tree_scratch(int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t p0, int64_t win, const int32_t* dep);
+int ns_mg_attn_tree(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap, int64_t p0,
+                    int64_t win, float* out, float* scratch, const int32_t* dep, const int32_t* tree);
+/* the same over TurboQuant caches (as ns_mg_tq_attn_decode: q rotated already, out in the values' rotated space) */
+int ns_mg_tq_attn_tree(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap,
+                       int64_t p0, int64_t win, float* out, float* scratch, const float* ktab, const float* vtab, const int32_t* dep, const int32_t* tree);
+/* the accepted path's rows moved down: path[0..m] ascending (path[0] = 0), row (p0 + path[i]) % cap to (p0 + i) % cap
+ * in each of `heads` heads of the key and value caches ([heads][cap] rows of kb / vb bytes); path on the device */
+int ns_mg_keep_path(ns_gpu* g, void* kc, void* vc, int64_t heads, int64_t cap, int64_t kb, int64_t vb, int64_t p0, const int32_t* path, int64_t m);
+/* each row's 256 largest values (x [T][n]) and their indices, in order: a larger value first, then a lower index */
+int ns_mg_top256(ns_gpu* g, const float* x, int32_t* ids, float* vals, int64_t T, int64_t n);
+
 #ifdef __cplusplus
 }
 #endif

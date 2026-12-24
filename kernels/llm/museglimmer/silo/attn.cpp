@@ -41,11 +41,12 @@ inline auto gp(T* p) {
 // local memory, in 4-byte words: K packed [D/2][CH], V packed [CH/2][D], the partial scores [G][2][M][CH] float, P
 // [G][M][CHP] half, the row stats [G][M] x 3; Q staged as half [G][M][64] before the first chunk, over the K / V /
 // score words
-template <int G>
+template <int G, bool TREE = false>
 struct Slm {
     static constexpr int k = D / 2 * KS, v = CH / 2 * D, s = G * 2 * M * CH, p = G * M * CHP / 2, st = 3 * G * M;
     static constexpr int q = G * M * HALF_D / 2;
-    static constexpr int words = (k + v + s > q ? k + v + s : q) + p + st;
+    // TREE: P again, one row of it at a time (the others zero), after the row stats
+    static constexpr int words = (k + v + s > q ? k + v + s : q) + p + st + (TREE ? p : 0);
 };
 
 // SPLIT (decode rows, at most 16 - a verify pass): the rows' keys cut at absolute positions, multiples of kbs from
@@ -53,11 +54,17 @@ struct Slm {
 // units, sum) into `part` [T][Hq][ns][D + 2], merged after. A row's splits and the arithmetic in them do not depend on
 // the other rows (the DPAS rows are independent, a row masks its own keys; a split with none of its keys leaves an
 // empty partial the merge adds as zeros): a verify row is its one-row pass's, bit for bit.
-template <int G, bool SPLIT, bool CAUSAL = true>
+// TREE (decode rows, a draft tree's nodes - silo.h ns_mg_attn_tree): `tree` holds [32] depths, then [32][32] ancestors
+// (node r's at depth k; its own at its depth), the launch's rows from node rbase; node r's keys and values are at slot
+// p0 + r, its position p0 + its depth, and it sees the context's keys and its ancestors' as if they sat at positions
+// p0 .. p0 + depth. The chunks holding positions from p0 on are staged a row at a time with that row's ancestors in
+// their places (its scores and its P V taken alone: the other rows' P zero), so a node's arithmetic is the one-row
+// pass's at its position, bit for bit; chunks before p0 are the context, shared as always.
+template <int G, bool SPLIT, bool CAUSAL = true, bool TREE = false>
 void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
-                int64_t win, float* out, int64_t kbs, int64_t sp0, int64_t ns, float* part) {
+                int64_t win, float* out, int64_t kbs, int64_t sp0, int64_t ns, float* part, const int32_t* tree = nullptr, int64_t rbase = 0) {
     constexpr int NSG = 2 * G, WG = NSG * SG;
-    using L = Slm<G>;
+    using L = Slm<G, TREE>;
     const int64_t blocks = ((T + M - 1) / M) * (SPLIT ? ns : 1), groups = Hq / G, per_kv = Hq / Hkv;
     const int64_t qs = Hq * D;
     const float qscale = 1.0f / sycl::sqrt((float) D) * 1.4426950408889634f;
@@ -79,12 +86,29 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
             float* mrow = (float*) ((uint32_t*) pp + L::p);
             float* lrow = mrow + G * M;
             float* crow = lrow + G * M;
+            half* pm = (half*) (crow + G * M);   // TREE only
             half* qh = (half*) base;
             // the block's keys: from the first row's first to the last row's last (rows past T take the last valid row)
             const int64_t rl = sycl::min(r0 + M, T) - 1;
+            // a row's position (its last key): TREE p0 + its depth
+            auto rpos = [&](int64_t r) -> int64_t {
+                const int64_t rr = sycl::min(r, T - 1);
+                if constexpr (TREE) return p0 + tree[rbase + rr];
+                else return p0 + rr;
+            };
             // causal: to the block's last row; not (the DFlash drafter's noise block): to the pass's last row
             int64_t jend = CAUSAL ? p0 + rl + 1 : p0 + T;
             int64_t jbeg = win > 0 ? sycl::max<int64_t>(0, p0 + r0 - win + 1) : 0;
+            if constexpr (TREE) {
+                // the block's rows in any order of depth: the latest last, the earliest first
+                jend = 0;
+                jbeg = INT64_MAX;
+                for (int64_t r = r0; r <= rl; ++r) {
+                    const int64_t ps = rpos(r);
+                    jend = sycl::max(jend, ps + 1);
+                    jbeg = sycl::min(jbeg, win > 0 ? sycl::max<int64_t>(0, ps - win + 1) : (int64_t) 0);
+                }
+            }
             if constexpr (SPLIT) {
                 // this split's keys (the block's rows mask their own)
                 jbeg = sycl::max(jbeg, (sp0 + spl) * kbs);
@@ -117,24 +141,26 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
 
             const half* kb = kc + hk * cap * D;
             const half* vb = vc + hk * cap * D;
-            // chunks at absolute multiples of CH (a row's grouping the same whatever rows share its block: the decode
-            // rows' exactness), keys before jbeg zeros
-            for (int64_t j0 = jbeg / CH * CH; j0 < jend; j0 += CH) {
-                // ---- 1. the chunk's keys packed (keys past the block's last are zeros: masked below)
+            // ---- 1. a chunk's keys / values packed from the slot each of its positions reads (-1: none, zeros: masked below)
+            auto stage_k = [&](int64_t j0, auto slot) {
                 for (int i = tid; i < CH * (D / 8); i += WG) {   // K: key n, features 8c .. 8c + 7 -> words [4c .. 4c + 3][n]
                     const int n = i / (D / 8), c = i % (D / 8);
                     sycl::uint4 w(0, 0, 0, 0);
-                    if (j0 + n < jend && j0 + n >= jbeg) w = *reinterpret_cast<const sycl::uint4*>(kb + ((j0 + n) % cap) * D + 8 * c);
+                    const int64_t sl = slot(j0 + n);
+                    if (sl >= 0) w = *reinterpret_cast<const sycl::uint4*>(kb + sl * D + 8 * c);
                     kp[(4 * c + 0) * KS + n] = w.x();
                     kp[(4 * c + 1) * KS + n] = w.y();
                     kp[(4 * c + 2) * KS + n] = w.z();
                     kp[(4 * c + 3) * KS + n] = w.w();
                 }
+            };
+            auto stage_v = [&](int64_t j0, auto slot) {
                 for (int i = tid; i < (CH / 2) * (D / 8); i += WG) {   // V: keys 2p, 2p + 1, features 8c .. -> words [p][8c ..]
                     const int pr = i / (D / 8), c = i % (D / 8);
                     sycl::uint4 a(0, 0, 0, 0), b(0, 0, 0, 0);
-                    if (j0 + 2 * pr < jend && j0 + 2 * pr >= jbeg) a = *reinterpret_cast<const sycl::uint4*>(vb + ((j0 + 2 * pr) % cap) * D + 8 * c);
-                    if (j0 + 2 * pr + 1 < jend && j0 + 2 * pr + 1 >= jbeg) b = *reinterpret_cast<const sycl::uint4*>(vb + ((j0 + 2 * pr + 1) % cap) * D + 8 * c);
+                    const int64_t sa = slot(j0 + 2 * pr), sb = slot(j0 + 2 * pr + 1);
+                    if (sa >= 0) a = *reinterpret_cast<const sycl::uint4*>(vb + sa * D + 8 * c);
+                    if (sb >= 0) b = *reinterpret_cast<const sycl::uint4*>(vb + sb * D + 8 * c);
                     const uint32_t av[4] = {a.x(), a.y(), a.z(), a.w()}, bv[4] = {b.x(), b.y(), b.z(), b.w()};
                     uint32_t* dst = vp + pr * D + 8 * c;
 #pragma unroll
@@ -143,8 +169,22 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
                         dst[2 * e + 1] = (av[e] >> 16) | (bv[e] & 0xffff0000u);
                     }
                 }
-                sycl::group_barrier(it.get_group());
-                // ---- 2. partial scores over this sub-group's features
+            };
+            // the block's keys: a position's own slot within [jbeg, jend)
+            auto plain = [&](int64_t j) -> int64_t { return j < jend && j >= jbeg ? j % cap : -1; };
+            // TREE: node (rbase + row)'s view - from p0 on, its ancestors' slots at their depths
+            auto node_slot = [&](int64_t row) {
+                const int dep = TREE ? tree[rbase + row] : 0;
+                const int32_t* anc = TREE ? tree + 32 + (rbase + row) * 32 : nullptr;
+                return [=](int64_t j) -> int64_t {
+                    if (j >= jend || j < jbeg) return -1;
+                    if (j < p0) return j % cap;
+                    const int64_t k = j - p0;
+                    return k <= dep ? (p0 + anc[k]) % cap : -1;
+                };
+            };
+            // ---- 2. partial scores over this sub-group's features (`only` >= 0: that row's alone, into its row)
+            auto scores = [&](int only) {
                 const half* kph = (const half*) kp;
 #pragma unroll
                 for (int nt = 0; nt < CH / 16; ++nt) {
@@ -156,13 +196,39 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
                         jm::joint_matrix_load(sg, kbm, lp(kph + ((hd * HALF_D + k * 16) / 2) * (KS * 2) + nt * 16 * 2), (size_t) (KS * 2));
                         jm::joint_matrix_mad(sg, s, qa[k], kbm, s);
                     }
-                    jm::joint_matrix_store(sg, s, lp(sp + ((hg * 2 + hd) * M) * CH + nt * 16), (size_t) CH, jm::layout::row_major);
+                    if (only < 0) {
+                        jm::joint_matrix_store(sg, s, lp(sp + ((hg * 2 + hd) * M) * CH + nt * 16), (size_t) CH, jm::layout::row_major);
+                    } else {
+                        // element e of a lane: (row e, column lane)
+                        float* dst = sp + ((hg * 2 + hd) * M + only) * CH + nt * 16 + lane;
+                        int e = 0;
+                        jm::joint_matrix_apply(sg, s, [&](float& x) { if (e == only) *dst = x; ++e; });
+                    }
+                }
+            };
+            // chunks at absolute multiples of CH (a row's grouping the same whatever rows share its block: the decode
+            // rows' exactness), keys before jbeg zeros
+            for (int64_t j0 = jbeg / CH * CH; j0 < jend; j0 += CH) {
+                // TREE: a chunk with positions from p0 on is staged and scored a row at a time
+                const bool tail = TREE && j0 + CH > p0;
+                if (!tail) {
+                    stage_k(j0, plain);
+                    stage_v(j0, plain);
+                    sycl::group_barrier(it.get_group());
+                    scores(-1);
+                } else {
+                    for (int rr = 0; rr < M && r0 + rr < T; ++rr) {
+                        stage_k(j0, node_slot(r0 + rr));
+                        sycl::group_barrier(it.get_group());
+                        scores(rr);
+                        sycl::group_barrier(it.get_group());
+                    }
                 }
                 sycl::group_barrier(it.get_group());
                 // ---- 3. softmax: sub-group (g, h) takes rows 4h .. 4h + 3 of head g, 4 lanes a row, CH / 4 keys a lane
                 {
                     const int r = hd * 4 + lane / 4, part = lane % 4;
-                    const int64_t pos = p0 + sycl::min(r0 + r, T - 1);   // the row's position: its last key
+                    const int64_t pos = rpos(r0 + r);   // the row's position: its last key
                     const int64_t first = win > 0 ? pos - win + 1 : 0;
                     const float* s0 = sp + ((hg * 2 + 0) * M + r) * CH;
                     const float* s1 = sp + ((hg * 2 + 1) * M + r) * CH;
@@ -204,16 +270,31 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
                         int e = 0;
                         jm::joint_matrix_apply(sg, o[t], [&](float& x) { x *= cr[e]; ++e; });
                     }
-                    const half* vph = (const half*) vp;
+                    // O += P V (P from `pr`: G M rows of CHP)
+                    auto pv = [&](const half* pr) {
+                        const half* vph = (const half*) vp;
 #pragma unroll
-                    for (int ks = 0; ks < CH / 16; ++ks) {
-                        jm::joint_matrix<sycl::sub_group, half, jm::use::a, M, 16, jm::layout::row_major> pa;
-                        jm::joint_matrix_load(sg, pa, lp(pp + (hg * M) * CHP + ks * 16), (size_t) CHP);
+                        for (int ks = 0; ks < CH / 16; ++ks) {
+                            jm::joint_matrix<sycl::sub_group, half, jm::use::a, M, 16, jm::layout::row_major> pa;
+                            jm::joint_matrix_load(sg, pa, lp(pr + (hg * M) * CHP + ks * 16), (size_t) CHP);
 #pragma unroll
-                        for (int t = 0; t < HALF_D / 16; ++t) {
-                            jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> vbm;
-                            jm::joint_matrix_load(sg, vbm, lp(vph + (ks * 16 / 2) * (D * 2) + (hd * HALF_D + t * 16) * 2), (size_t) (D * 2));
-                            jm::joint_matrix_mad(sg, o[t], pa, vbm, o[t]);
+                            for (int t = 0; t < HALF_D / 16; ++t) {
+                                jm::joint_matrix<sycl::sub_group, half, jm::use::b, 16, 16, jm::layout::ext_intel_packed> vbm;
+                                jm::joint_matrix_load(sg, vbm, lp(vph + (ks * 16 / 2) * (D * 2) + (hd * HALF_D + t * 16) * 2), (size_t) (D * 2));
+                                jm::joint_matrix_mad(sg, o[t], pa, vbm, o[t]);
+                            }
+                        }
+                    };
+                    if (!tail) {
+                        pv(pp);
+                    } else {
+                        // a row at a time: its values in its ancestors' places, its P row alone (the others' rows add zeros)
+                        for (int rr = 0; rr < M && r0 + rr < T; ++rr) {
+                            sycl::group_barrier(it.get_group());
+                            stage_v(j0, node_slot(r0 + rr));
+                            for (int i = tid; i < G * M * CHP; i += WG) pm[i] = (i / CHP) % M == rr ? pp[i] : (half) 0.0f;
+                            sycl::group_barrier(it.get_group());
+                            pv(pm);
                         }
                     }
                 }
@@ -273,6 +354,47 @@ int64_t dec_kbs(int64_t keys, int64_t groups) {
 }
 // row r's first and last + 1 key
 inline int64_t row_first(int64_t pos, int64_t win) { return win > 0 ? sycl::max<int64_t>(0, pos - win + 1) : 0; }
+// the splits of a decode pass merged a (row, head) (their maxima in log2 units; empty ones add zeros)
+void merge(sycl::queue& q, const float* part, float* oo, int64_t rows, int64_t Hq, int64_t ns) {
+    q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (rows * Hq) * D), sycl::range<1>(D)), [=](sycl::nd_item<1> it) {
+        const int64_t rh = it.get_group(0), d = it.get_local_id(0);
+        const float* pr = part + rh * ns * (D + 2);
+        float mx = -INFINITY;
+        for (int64_t s2 = 0; s2 < ns; ++s2) mx = sycl::fmax(mx, pr[s2 * (D + 2) + D]);
+        float Ls = 0.0f, A = 0.0f;
+        if (mx != -INFINITY) {
+            for (int64_t s2 = 0; s2 < ns; ++s2) {
+                const float e = sycl::exp2(pr[s2 * (D + 2) + D] - mx);
+                Ls += pr[s2 * (D + 2) + D + 1] * e;
+                A += pr[s2 * (D + 2) + d] * e;
+            }
+        }
+        oo[rh * D + d] = Ls > 0.0f ? A / Ls : 0.0f;
+    });
+}
+// a draft tree's pass (ns_mg_attn_tree): whether its rows' split sizes agree (then one launch: kb, from split sp0, ns of
+// them), and the most splits a row needs either way (the scratch's stride a row: nsa)
+struct TreePlan {
+    bool same;
+    int64_t kb, sp0, ns, nsa;
+};
+TreePlan tree_plan(int64_t T, const int32_t* dep, int64_t p0, int64_t win, int64_t groups) {
+    auto pos = [&](int64_t r) { return p0 + dep[r]; };
+    auto kb_of = [&](int64_t r) { const int64_t ps = pos(r); return dec_kbs(ps + 1 - row_first(ps, win), groups); };
+    TreePlan pl{true, kb_of(0), 0, 0, 1};
+    int64_t lo = pos(0), hi = pos(0);
+    for (int64_t r = 0; r < T; ++r) {
+        const int64_t ps = pos(r), kb = kb_of(r);
+        pl.same = pl.same && kb == pl.kb;
+        lo = sycl::min(lo, ps);
+        hi = sycl::max(hi, ps);
+        pl.nsa = sycl::max(pl.nsa, ps / kb - row_first(ps, win) / kb + 1);
+    }
+    pl.sp0 = row_first(lo, win) / pl.kb;
+    pl.ns = hi / pl.kb - pl.sp0 + 1;
+    if (pl.same) pl.nsa = sycl::max(pl.nsa, pl.ns);
+    return pl;
+}
 }  // namespace
 
 extern "C" {
@@ -374,6 +496,37 @@ int ns_mg_attn_decode(ns_gpu* g, const float* q, const void* kc, const void* vc,
     NS_CATCH
 }
 
+
+int64_t ns_mg_attn_tree_scratch(int64_t T, int64_t Hq, int64_t Hkv, int64_t Dh, int64_t p0, int64_t win, const int32_t* dep) {
+    if (T < 1 || Hkv <= 0 || Hq != 16 * Hkv || !dep) return 0;
+    return T * Hq * tree_plan(T, dep, p0, win, Hq / 16).nsa * (Dh + 2);
+}
+
+int ns_mg_attn_tree(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dh, int64_t cap, int64_t p0,
+                    int64_t win, float* out, float* scratch, const int32_t* dep, const int32_t* tree) {
+    NS_TRY
+    if (T < 1 || T > 32 || Dh != D || Hkv <= 0 || Hq != 16 * Hkv) return ns_fail("ns_mg_attn_tree: 1..32 rows, heads of 128, 16 query heads a key head");
+    if (!scratch || !dep || !tree) return ns_fail("ns_mg_attn_tree: no scratch or no tree");
+    const int64_t need = win > 0 ? sycl::min(p0 + T, win + T - 1) : p0 + T;
+    if (need > cap) return ns_fail("ns_mg_attn_tree: the cache's ring is shorter than the window and the tree");
+    const half* k = (const half*) kc;
+    const half* v = (const half*) vc;
+    const TreePlan pl = tree_plan(T, dep, p0, win, Hq / 16);
+    if (pl.same) {
+        attn_flash<16, true, true, true>(g->q, q, k, v, T, Hq, Hkv, cap, p0, win, out, pl.kb, pl.sp0, pl.ns, scratch, tree, 0);
+        merge(g->q, scratch, out, T, Hq, pl.ns);
+    } else {
+        // a row at a time, each its own split size (as its one-row pass)
+        for (int64_t r = 0; r < T; ++r) {
+            const int64_t ps = p0 + dep[r], kb = dec_kbs(ps + 1 - row_first(ps, win), Hq / 16), sp0 = row_first(ps, win) / kb, ns = ps / kb - sp0 + 1;
+            float* part = scratch + r * Hq * pl.nsa * (D + 2);
+            attn_flash<16, true, true, true>(g->q, q + r * Hq * D, k, v, 1, Hq, Hkv, cap, p0, win, out + r * Hq * D, kb, sp0, ns, part, tree, r);
+            merge(g->q, part, out + r * Hq * D, 1, Hq, ns);
+        }
+    }
+    return 0;
+    NS_CATCH
+}
 
 int ns_mg_attn_prompt_supported(int64_t T, int64_t Hq, int64_t Hkv, int64_t Dh) {
     return T > 16 && Dh == D && Hkv > 0 && Hq == 16 * Hkv;

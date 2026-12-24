@@ -20,7 +20,7 @@ use nextsycl_core::{Arena, DevBuf, Gpu};
 use nextsycl_gguf::{GType, Gguf, Tensor};
 use nextsycl_llm::{Error, GpuInfo, Result, Sampler, Tap};
 
-use crate::{ffi, vision};
+use crate::{ffi, tree, vision};
 use nextsycl_kvquant::{KvQuant, Role};
 
 /// The full-attention layers' TurboQuant bits when NS_KV_QUANT is unset or `default` (a value nextsycl_kvquant::parse
@@ -59,6 +59,8 @@ pub struct Geometry {
 
 /// The most rows the silo's decode path takes in a pass (a verify pass of the drafter's block); prompt rows beyond
 const MAXV: usize = 16;
+/// A draft tree's pass: the most rows (tree::MAX_NODES)
+const MAXV_TREE: usize = 32;
 
 /// The post-attention and post-FFN norms' epsilon (llama.cpp's graph: not the file's)
 const POST_EPS: f32 = 1e-8;
@@ -173,6 +175,56 @@ pub struct Session {
     draft: Vec<(DevBuf, DevBuf, usize)>,
     /// rows of the last pass (a rollback keeps some of them)
     last_rows: usize,
+    /// the tokens at positions hist_base.. (the draft trees' echo reads them; a restored checkpoint has none before it)
+    hist: Vec<u32>,
+    hist_base: usize,
+    /// the echo's index of hist (valid for its first echo_valid tokens; brought up to date when a tree asks)
+    echo: tree::Echo,
+    echo_valid: usize,
+}
+
+impl Session {
+    /// The tokens kept to position `pos` (a rollback, a step's rejected rows)
+    fn keep_hist(&mut self, pos: usize) {
+        let n = pos.saturating_sub(self.hist_base);
+        if n < self.hist.len() {
+            self.hist.truncate(n);
+            self.echo_valid = self.echo_valid.min(n);
+        }
+    }
+
+    /// The tokens of rows at p0..
+    fn put_hist(&mut self, p0: usize, toks: &[u32]) {
+        if p0 < self.hist_base || p0 > self.hist_base + self.hist.len() {
+            self.hist.clear();
+            self.hist_base = p0;
+            self.echo = tree::Echo::default();
+            self.echo_valid = 0;
+        }
+        self.keep_hist(p0);
+        self.hist.extend_from_slice(toks);
+    }
+
+    /// No tokens known before position `pos` (a reset, a restored checkpoint)
+    fn clear_hist(&mut self, pos: usize) {
+        self.hist.clear();
+        self.hist_base = pos;
+        self.echo = tree::Echo::default();
+        self.echo_valid = 0;
+    }
+
+    /// The echo brought up to the tokens
+    fn echo_now(&mut self) -> &tree::Echo {
+        if self.echo.len() > self.echo_valid {
+            self.echo.truncate(self.echo_valid);
+        }
+        let from = self.echo.len();
+        if from < self.hist.len() {
+            self.echo.extend(&self.hist[from..]);
+        }
+        self.echo_valid = self.hist.len();
+        &self.echo
+    }
 }
 
 /// The DFlash drafter (llama.cpp's src/models/dflash.cpp, common/speculative.cpp; its own GGUF beside the model):
@@ -210,6 +262,12 @@ struct Selector {
     next: Vec<u8>,
     rank: usize,
     top_k: usize,
+}
+
+impl Selector {
+    fn books(&self) -> tree::Books<'_> {
+        tree::Books { prev: &self.prev, next: &self.next, rank: self.rank }
+    }
 }
 
 /// DFlash2's local convolutions of a drafter layer (`build_dflash2_conv`): the attention's input and output by one
@@ -311,10 +369,12 @@ fn tick(c: &std::sync::atomic::AtomicU64, t0: Instant) {
     c.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A pass's result: its rows' logits, or their argmaxes
+/// A pass's result: its rows' logits, their argmaxes (or draws), or each one's 256 likeliest tokens ([rows][256]) with their
+/// capped logits
 enum Out {
     Logits(Vec<Vec<f32>>),
     Ids(Vec<u32>),
+    Top(Vec<i32>, Vec<f32>),
 }
 
 /// Generation from a fed prompt: the logits to draw the next token from, or the committed token not fed yet
@@ -325,21 +385,84 @@ pub struct Decoder {
     draft: bool,
     /// the drafts for the positions after `next`
     drafts: Vec<u32>,
+    /// DFlash2's lattice for those positions (a draft tree's candidates)
+    lattice: Option<tree::Lattice>,
     pub drafted: u64,
     pub accepted: u64,
 }
 
 impl Decoder {
     pub fn new(logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder { logits: Some(logits), next: None, draft, drafts: Vec::new(), drafted: 0, accepted: 0 }
+        Decoder { logits: Some(logits), next: None, draft, drafts: Vec::new(), lattice: None, drafted: 0, accepted: 0 }
     }
     pub fn after(next: u32, draft: bool) -> Decoder {
-        Decoder { logits: None, next: Some(next), draft, drafts: Vec::new(), drafted: 0, accepted: 0 }
+        Decoder { logits: None, next: Some(next), draft, drafts: Vec::new(), lattice: None, drafted: 0, accepted: 0 }
     }
     pub fn pending(&mut self) -> Option<u32> {
         self.drafts.clear();
+        self.lattice = None;
         self.next.take()
     }
+}
+
+/// What a pass hands back of its last rows
+#[derive(Clone, Copy)]
+enum Pick {
+    /// their logits
+    Logits,
+    /// each one's argmax, picked on the GPU
+    Argmax,
+    /// a draw each (the device's sampling)
+    Sample(nextsycl_llm::DeviceSampling),
+    /// each one's 256 likeliest tokens and their (capped) logits
+    Top,
+}
+
+/// The draft trees' settings (read at load)
+#[derive(Clone, Debug)]
+pub struct TreeCfg {
+    /// NS_MG_TREE: a step verifies a tree of up to this many nodes (2..32); 0 or 1: the drafts' one line, as before
+    pub nodes: usize,
+    /// NS_MG_ECHO=1: the echo's candidates in the trees (default off: on the B70 at 16 nodes it gained only edits at a
+    /// temperature, and cost code a few percent - the DFlash drafter copies the context well already)
+    pub echo: bool,
+    /// NS_MG_TREE_FLOOR: past 16 nodes, the least value a node is added for
+    pub floor16: f32,
+    /// NS_MG_ECHO_BASE: the echo's weight 1 - base^(match - 1)
+    pub echo_base: f32,
+    /// NS_MG_TREE_ACCEPT=match: at a temperature, a node's token drawn as plain sampling draws it and its children
+    /// matched (no drawn child, no min(1, p / q)) - the line's old rule, for comparison
+    pub accept_match: bool,
+    /// NS_MG_SEL_SCALE=1: the selector's logits through the target's multiplier and cap first (Sneo's shortlist);
+    /// default raw logits as llama.cpp's build_dflash2_selector (the drafter's file has no cap of its own)
+    pub sel_scale: bool,
+}
+
+impl TreeCfg {
+    pub fn from_env() -> TreeCfg {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        TreeCfg {
+            nodes: var("NS_MG_TREE").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_TREE).min(tree::MAX_NODES),
+            echo: var("NS_MG_ECHO").is_some_and(|v| v == "1"),
+            floor16: var("NS_MG_TREE_FLOOR").and_then(|v| v.parse().ok()).unwrap_or(0.02),
+            echo_base: var("NS_MG_ECHO_BASE").and_then(|v| v.parse().ok()).unwrap_or(0.7),
+            accept_match: var("NS_MG_TREE_ACCEPT").is_some_and(|v| v == "match"),
+            sel_scale: var("NS_MG_SEL_SCALE").is_some_and(|v| v == "1"),
+        }
+    }
+}
+
+/// Draft-tree steps: steps, nodes verified, path rows kept, rows moved down (the tree's report line)
+static TREE_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TREE_NODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TREE_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TREE_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_TREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A tree pass's tables on each GPU (depths and ancestors: tree::Tree::table) and its depths in host memory
+struct TreeDev {
+    dep: Vec<i32>,
+    table: Vec<Option<DevBuf>>,
 }
 
 /// One GPU's share: its layers [lb, le), a prompt chunk's work memory and the half buffer its products expand into
@@ -393,7 +516,17 @@ pub struct MuseGlimmer<'g> {
     pub(crate) vision: Option<vision::Vision>,
     /// TurboQuant caches on the full-attention layers (NS_KV_QUANT)
     pub kvq: Option<KvQuant>,
+    /// the most rows the decode path (the silo's split Q8 products and split attention) takes in this pass: 16, a draft
+    /// tree's pass 32 (set under `work`)
+    maxv: std::sync::atomic::AtomicUsize,
+    /// the draft trees (NS_MG_TREE ...)
+    pub tree: TreeCfg,
 }
+
+/// NS_MG_TREE's default: the most nodes a draft tree has (0: the drafts' one line). 16 on the B70 (2026-12-24, the INT4
+/// card, docs/ports/muse-glimmer-1.5.md "Draft trees"): a 16-row tree pass costs what the 16-row line did, 32 rows
+/// ~1.5x for ~7% more tokens a step
+const DEFAULT_TREE: usize = 16;
 
 /// NS_MG_CHUNK when set; otherwise chosen at load (2,048 rows when they fit)
 fn chunk_setting() -> Option<usize> {
@@ -797,7 +930,7 @@ impl<'g> MuseGlimmer<'g> {
         Ok(MuseGlimmer { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(Vec::new()), k, silo, layers, ones, output_norm, output, embd, chunk,
                          work: Mutex::new(()), prof: std::env::var("NS_MG_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), dflash,
                          drafts, xq_ok, load_s,
-                         load_bytes: loaded, vision, kvq })
+                         load_bytes: loaded, vision, kvq, maxv: MAXV.into(), tree: TreeCfg::from_env() })
     }
 
     /// A kernel call, its return code checked (NS_MG_PROFILE=1: timed, the queue drained before and after)
@@ -821,6 +954,12 @@ impl<'g> MuseGlimmer<'g> {
         let ms = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed) as f64 / 1e6 / steps;
         let mut out = vec![format!("[steps {}: verify pass {:.1} ms (its injection {:.1}), draft {:.1} ms a step]", STEPS.load(Relaxed), ms(&T_VERIFY), ms(&T_INJECT),
                                    ms(&T_DRAFT))];
+        let ts = TREE_STEPS.load(Relaxed);
+        if ts > 0 {
+            let f = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed) as f64 / ts as f64;
+            out.push(format!("[tree steps {ts}: {:.1} nodes, {:.2} tokens kept a step (mean accepted length), rows moved in {:.0}%, built in {:.2} ms]", f(&TREE_NODES),
+                             f(&TREE_KEPT), 100.0 * f(&TREE_MOVED), T_TREE.load(Relaxed) as f64 / 1e6 / ts as f64));
+        }
         let Some(p) = &self.prof else { return out };
         let m = p.lock().unwrap();
         let mut v: Vec<_> = m.iter().collect();
@@ -837,6 +976,11 @@ impl<'g> MuseGlimmer<'g> {
     }
     pub fn prefill_chunk(&self) -> usize {
         self.chunk
+    }
+
+    /// The most rows the decode path takes in this pass
+    fn maxv(&self) -> usize {
+        self.maxv.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The GPU the kernels go to now
@@ -905,7 +1049,7 @@ impl<'g> MuseGlimmer<'g> {
         }
         if let (true, Some(s)) = (w.kr, self.silo) {
             let ty = w.ty.code() as c_int;
-            if t <= MAXV {
+            if t <= self.maxv() {
                 let own;
                 let xqb = match xq {
                     Some(q) => q,
@@ -929,7 +1073,7 @@ impl<'g> MuseGlimmer<'g> {
             });
         }
         if let (Some(sc), Some(s)) = (&w.scales, self.silo) {
-            if t <= MAXV {
+            if t <= self.maxv() {
                 let own;
                 let xqb = match xq {
                     Some(q) => q,
@@ -1042,8 +1186,9 @@ impl<'g> MuseGlimmer<'g> {
     /// Layer `l`'s attention on h [t, n_embd] (normed; or `xq`, its split Q8 form, for decode rows with the silo): its
     /// output [t, n_embd], before the post norm
     #[allow(clippy::too_many_arguments)]
-    fn attention(&self, l: usize, a: &Layer, kc: &DevBuf, vc: &DevBuf, cap: usize, h: &DevBuf, xq: Option<&DevBuf>, t: usize, p0: usize, tap: Tap)
-                 -> Result<DevBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn attention(&self, l: usize, a: &Layer, kc: &DevBuf, vc: &DevBuf, cap: usize, h: &DevBuf, xq: Option<&DevBuf>, t: usize, p0: usize, tap: Tap,
+                 tree: Option<&TreeDev>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let (hq, hk, d) = (g.heads, g.heads_kv, g.head);
         let (qd, kd) = (hq * d, hk * d);
@@ -1078,11 +1223,29 @@ impl<'g> MuseGlimmer<'g> {
         let win = g.win(l) as i64;
         let att = self.arena().f32(t * qd)?;
         // SAFETY: the rows and caches as named in mg.h.
+        // a tree's rows: its table on this GPU (positions by depth)
+        let tt = match tree {
+            Some(tr) => Some((tr, tr.table[self.cur.load(std::sync::atomic::Ordering::Relaxed)].as_ref().ok_or_else(|| e("a tree's table on this GPU"))?,
+                              self.silo.ok_or_else(|| e("draft trees need the silo"))?)),
+            None => None,
+        };
         unsafe {
-            self.op("q norm rope", || (k.qk_norm_rope)(self.raw(), q.fp(), qd as i64, q.fp(), qd as i64, t as i64, hq as i64, d as i64, a.q_norm.fp(), g.eps,
-                                                       rope, g.theta, p0 as i64))?;
-            self.op("k norm rope", || (k.qk_norm_rope)(self.raw(), kr.fp(), kd as i64, kr.fp(), kd as i64, t as i64, hk as i64, d as i64, a.k_norm.fp(), g.eps,
-                                                       rope, g.theta, p0 as i64))?;
+            match tt {
+                Some((_, tab, s)) => {
+                    // SAFETY: as qk_norm_rope, the depths [t] int32 first in the table.
+                    let dp = tab.ptr() as *const i32;
+                    self.op("q norm rope tree", || (s.tree_rope)(self.raw(), q.fp(), qd as i64, q.fp(), qd as i64, t as i64, hq as i64, d as i64, a.q_norm.fp(),
+                                                                  g.eps, rope, g.theta, p0 as i64, dp))?;
+                    self.op("k norm rope tree", || (s.tree_rope)(self.raw(), kr.fp(), kd as i64, kr.fp(), kd as i64, t as i64, hk as i64, d as i64, a.k_norm.fp(),
+                                                                  g.eps, rope, g.theta, p0 as i64, dp))?;
+                }
+                None => {
+                    self.op("q norm rope", || (k.qk_norm_rope)(self.raw(), q.fp(), qd as i64, q.fp(), qd as i64, t as i64, hq as i64, d as i64, a.q_norm.fp(),
+                                                               g.eps, rope, g.theta, p0 as i64))?;
+                    self.op("k norm rope", || (k.qk_norm_rope)(self.raw(), kr.fp(), kd as i64, kr.fp(), kd as i64, t as i64, hk as i64, d as i64, a.k_norm.fp(),
+                                                               g.eps, rope, g.theta, p0 as i64))?;
+                }
+            }
             // llama.cpp's names: after the rotation on the windowed layers, after the norm on the full ones
             let stage = if g.swa[l] { "rope" } else { "normed" };
             tap(&format!("Qcur_{stage}-{l}"), &q)?;
@@ -1097,7 +1260,12 @@ impl<'g> MuseGlimmer<'g> {
                 self.op("tq store", || (s.tq_store)(self.raw(), kb, vb, kr.fp(), vr.fp(), kmp, t as i64, hk as i64, cap as i64, p0 as i64, kt, vt, kc.ptr(),
                                                     vc.ptr()))?;
                 self.op("tq rotate", || (s.tq_rotate)(self.raw(), q.fp(), (t * hq) as i64, kt, 0))?;
-                if (s.attn_prompt_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0 {
+                if let Some((tr, tab, _)) = tt {
+                    let part = self.arena().f32((s.attn_tree_scratch)(t as i64, hq as i64, hk as i64, d as i64, p0 as i64, win, tr.dep.as_ptr()) as usize)?;
+                    self.op("attention tree tq", || (s.tq_attn_tree)(self.raw(), kb, vb, q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
+                                                                   cap as i64, p0 as i64, win, att.fp(), part.fp(), kt, vt, tr.dep.as_ptr(),
+                                                                   tab.ptr() as *const i32))?;
+                } else if (s.attn_prompt_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0 {
                     self.op("attention tq", || (s.tq_attn_prompt)(self.raw(), kb, vb, q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
                                                                  cap as i64, p0 as i64, win, att.fp(), kt, vt))?;
                 } else {
@@ -1108,6 +1276,12 @@ impl<'g> MuseGlimmer<'g> {
                 self.op("tq rotate", || (s.tq_rotate)(self.raw(), att.fp(), (t * hq) as i64, vt, 1))?;
             } else {
                 self.op("kv store", || (k.kv_store)(self.raw(), kr.fp(), vr.fp(), t as i64, hk as i64, d as i64, cap as i64, p0 as i64, kc.ptr(), vc.ptr()))?;
+                if let Some((tr, tab, s)) = tt {
+                    // a tree's nodes: each its context and its ancestors
+                    let part = self.arena().f32((s.attn_tree_scratch)(t as i64, hq as i64, hk as i64, d as i64, p0 as i64, win, tr.dep.as_ptr()) as usize)?;
+                    self.op("attention tree", || (s.attn_tree)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64, cap as i64,
+                                                               p0 as i64, win, att.fp(), part.fp(), tr.dep.as_ptr(), tab.ptr() as *const i32))?;
+                } else {
                 match self.silo.filter(|s| (s.attn_prompt_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0) {
                     // the silo's flash attention on XMX (prompt rows)
                     Some(s) => self.op("attention silo", || (s.attn_prompt)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
@@ -1126,11 +1300,12 @@ impl<'g> MuseGlimmer<'g> {
                                                          win, 1, att.fp(), part.as_ref().map_or(std::ptr::null_mut(), |p| p.fp())))?;
                     }
                 }
+                }
             }
         }
         tap(&format!("attn_out-{l}"), &att)?;
         let out = self.arena().f32(t * g.n_embd)?;
-        match self.silo.filter(|_| t <= MAXV && a.o.packed()) {
+        match self.silo.filter(|_| t <= self.maxv() && a.o.packed()) {
             Some(s) => {
                 // the gate applied as the output projection's input is quantized
                 // SAFETY: arithmetic only.
@@ -1154,7 +1329,7 @@ impl<'g> MuseGlimmer<'g> {
     fn post_norm(&self, out: &DevBuf, w: &DevBuf, x: &DevBuf, next: &DevBuf, eps: f32, h: &DevBuf, t: usize, into: Option<&DevBuf>)
                  -> Result<Option<DevBuf>> {
         let ne = self.g.n_embd;
-        match self.silo.filter(|_| t <= MAXV && self.xq_ok) {
+        match self.silo.filter(|_| t <= self.maxv() && self.xq_ok) {
             Some(s) => {
                 // SAFETY: arithmetic only.
                 let bytes = unsafe { (s.xq_bytes)(ne as i64, t as i64) };
@@ -1185,7 +1360,7 @@ impl<'g> MuseGlimmer<'g> {
     /// x [t, n_embd] normed by w: as floats into h, or (decode rows with the silo) straight to its split Q8 form
     fn norm_in(&self, x: &DevBuf, w: &DevBuf, h: &DevBuf, t: usize) -> Result<Option<DevBuf>> {
         let ne = self.g.n_embd;
-        match self.silo.filter(|_| t <= MAXV && self.xq_ok) {
+        match self.silo.filter(|_| t <= self.maxv() && self.xq_ok) {
             Some(s) => {
                 // SAFETY: arithmetic only.
                 let xq = self.arena().bytes(unsafe { (s.xq_bytes)(ne as i64, t as i64) })?;
@@ -1225,7 +1400,7 @@ impl<'g> MuseGlimmer<'g> {
             }
         };
         let nf = t * g.n_ff;
-        match self.silo.filter(|_| t <= MAXV && ly.ffn_down.packed()) {
+        match self.silo.filter(|_| t <= self.maxv() && ly.ffn_down.packed()) {
             Some(s) => {
                 // SAFETY: arithmetic only.
                 let xd = self.arena().bytes(unsafe { (s.xq_bytes)(g.n_ff as i64, t as i64) })?;
@@ -1249,20 +1424,36 @@ impl<'g> MuseGlimmer<'g> {
 
     /// `pass` with the work lock held; with the drafter the target's features of every row go into its caches
     fn pass_in(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
-        match self.pass_out(s, tokens, n_out, None, tap)? {
+        match self.pass_out(s, tokens, n_out, Pick::Logits, tap, None)?.0 {
             Out::Logits(l) => Ok(l),
-            Out::Ids(_) => Err(e("a pass's logits")),
+            _ => Err(e("a pass's logits")),
         }
     }
 
     /// A pass's last `n_out` rows: their logits, or (`pick`: a decoder whose logits nothing reads) only each one's token,
-    /// picked on the GPU - the argmax (greedy), or a draw (`Some(sampling)`)
-    fn pass_out(&self, s: &mut Session, tokens: &[u32], n_out: usize, pick: Option<Option<nextsycl_llm::DeviceSampling>>, tap: Tap) -> Result<Out> {
+    /// picked on the GPU - the argmax (greedy), or a draw - or each one's 256 likeliest. `tree`: the rows are a draft
+    /// tree's nodes (tree::Tree; at most 32): their positions by depth, each attending to its ancestors, and the
+    /// drafter's features are not injected but handed back (the step injects the accepted path's)
+    fn pass_out(&self, s: &mut Session, tokens: &[u32], n_out: usize, pick: Pick, tap: Tap, tree: Option<&tree::Tree>) -> Result<(Out, Option<DevBuf>)> {
         let g = &self.g;
         let t = tokens.len();
         if t == 0 {
             return Err(e("an empty pass"));
         }
+        if tree.is_some_and(|tr| tr.nodes.len() != t || t > MAXV_TREE) {
+            return Err(e(format!("a tree pass of {t} rows")));
+        }
+        // a tree's pass: the decode path for its rows (up to 32), restored after
+        struct Rows<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Rows<'_> {
+            fn drop(&mut self) {
+                self.0.store(MAXV, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _rows = tree.map(|_| {
+            self.maxv.store(MAXV_TREE, std::sync::atomic::Ordering::Relaxed);
+            Rows(&self.maxv)
+        });
         if t > self.chunk {
             return Err(e(format!("a pass of {t} rows; it takes {}", self.chunk)));
         }
@@ -1276,6 +1467,24 @@ impl<'g> MuseGlimmer<'g> {
         for d in &self.devs {
             d.arena.reset();
         }
+        // a tree's table on each GPU of the layers (before any layer's arena mark)
+        let tdev = match tree {
+            Some(tr) => {
+                let tab: Vec<u8> = tr.table().iter().flat_map(|v| v.to_le_bytes()).collect();
+                let mut table = Vec::with_capacity(self.devs.len());
+                for (i, d) in self.devs.iter().enumerate() {
+                    if self.layer_dev.contains(&i) {
+                        let b = d.arena.bytes(tab.len())?;
+                        b.write(0, &tab)?;
+                        table.push(Some(b));
+                    } else {
+                        table.push(None);
+                    }
+                }
+                Some(TreeDev { dep: tr.depths(), table })
+            }
+            None => None,
+        };
         self.on(self.layer_dev[0]);
         let p0 = s.pos;
         let ne = g.n_embd;
@@ -1318,7 +1527,7 @@ impl<'g> MuseGlimmer<'g> {
                 }
             }
             // where this layer's last step leaves the next layer's normed input (outside this layer's share of the arena)
-            let dec = self.silo.filter(|_| t <= MAXV);
+            let dec = self.silo.filter(|_| t <= self.maxv());
             let carry = match dec {
                 // SAFETY: arithmetic only.
                 Some(sl) => Some(self.arena().bytes(unsafe { (sl.xq_bytes)(ne as i64, t as i64) })?),
@@ -1330,7 +1539,7 @@ impl<'g> MuseGlimmer<'g> {
                 Some(q) => Some(q),
                 None => self.norm_in(&x, &ly.attn_norm, &h, t)?,
             };
-            let out = self.attention(l, ly, kc, vc, *cap, &h, xq.as_ref(), t, p0, &mut *tap)?;
+            let out = self.attention(l, ly, kc, vc, *cap, &h, xq.as_ref(), t, p0, &mut *tap, tdev.as_ref())?;
             let xf = self.post_norm(&out, &ly.post_attn, &x, &ly.ffn_norm, g.eps, &h, t, None)?;
             tap(&format!("ffn_inp-{l}"), &x)?;
             self.ffn(ly, xf, &h, &ffn_g, &ffn_u, &out, t)?;
@@ -1348,15 +1557,20 @@ impl<'g> MuseGlimmer<'g> {
             if !held.is_empty() {
                 self.bring(d, f, &mut held, t)?;
             }
-            self.inject(d, f, &s.draft, t, p0)?;
-            if t <= MAXV {
-                self.dev().gpu.sync()?;
-                tick(&T_INJECT, ti);
+            // (a tree's: the step injects its path's rows)
+            if tree.is_none() {
+                self.inject(d, f, &s.draft, t, p0)?;
+                if t <= self.maxv() {
+                    self.dev().gpu.sync()?;
+                    tick(&T_INJECT, ti);
+                }
             }
             self.on(self.layer_dev[g.layers - 1]);
         }
+        s.put_hist(p0, tokens);
         s.pos += t;
         s.last_rows = t;
+        let feats = if tree.is_some() { feats } else { None };
         let n = n_out.clamp(1, t);
         let last = x.view((t - n) * ne * 4, n * ne * 4)?;
         let normed = self.arena().f32(n * ne)?;
@@ -1365,30 +1579,45 @@ impl<'g> MuseGlimmer<'g> {
         let v = self.output.rows;
         let logits = self.arena().f32(n * v)?;
         self.matmul(&self.output, &normed, None, n, &logits)?;
-        if let Some(how) = pick {
-            let best = self.arena().bytes(n * 4)?;
-            match how {
-                // the multiplier and the cap change no argmax
-                // SAFETY: logits [n, vocab] -> n int32.
-                None => self.op("argmax", || unsafe { (self.k.argmax)(self.raw(), logits.fp(), best.ptr().cast(), n as i64, v as i64) })?,
-                Some(ds) => {
-                    // SAFETY: n x vocab floats; then each row's draw (row i at its position) into n int32.
-                    self.op("softcap", || unsafe { (self.k.softcap)(self.raw(), logits.fp(), (n * v) as i64, g.logit_scale, g.softcap) })?;
-                    let pos0 = (s.pos - n) as i64;
-                    self.op("sample", || unsafe {
-                        (self.k.sample)(self.raw(), logits.fp(), best.ptr().cast(), n as i64, v as i64, ds.temperature, ds.top_p, ds.seed, pos0)
-                    })?;
+        let ints = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+        match pick {
+            Pick::Argmax | Pick::Sample(_) => {
+                let best = self.arena().bytes(n * 4)?;
+                match pick {
+                    Pick::Sample(ds) => {
+                        // SAFETY: n x vocab floats; then each row's draw (row i at its position) into n int32.
+                        self.op("softcap", || unsafe { (self.k.softcap)(self.raw(), logits.fp(), (n * v) as i64, g.logit_scale, g.softcap) })?;
+                        let pos0 = (s.pos - n) as i64;
+                        self.op("sample", || unsafe {
+                            (self.k.sample)(self.raw(), logits.fp(), best.ptr().cast(), n as i64, v as i64, ds.temperature, ds.top_p, ds.seed, pos0)
+                        })?;
+                    }
+                    // the multiplier and the cap change no argmax
+                    // SAFETY: logits [n, vocab] -> n int32.
+                    _ => self.op("argmax", || unsafe { (self.k.argmax)(self.raw(), logits.fp(), best.ptr().cast(), n as i64, v as i64) })?,
                 }
+                let mut b = vec![0u8; n * 4];
+                best.read(0, &mut b)?;
+                Ok((Out::Ids(ints(&b)), feats))
             }
-            let mut b = vec![0u8; n * 4];
-            best.read(0, &mut b)?;
-            return Ok(Out::Ids(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()));
+            Pick::Top => {
+                let sl = self.silo.ok_or_else(|| e("a pass's top tokens need the silo"))?;
+                let (ids, vals) = (self.arena().bytes(n * 256 * 4)?, self.arena().f32(n * 256)?);
+                // SAFETY: n x vocab floats capped; then each row's 256 largest into ids / vals [n][256].
+                self.op("softcap", || unsafe { (self.k.softcap)(self.raw(), logits.fp(), (n * v) as i64, g.logit_scale, g.softcap) })?;
+                self.op("top256", || unsafe { (sl.top256)(self.raw(), logits.fp(), ids.ptr().cast(), vals.fp(), n as i64, v as i64) })?;
+                let mut b = vec![0u8; n * 256 * 4];
+                ids.read(0, &mut b)?;
+                Ok((Out::Top(ints(&b).into_iter().map(|x| x as i32).collect(), vals.to_f32()?), feats))
+            }
+            Pick::Logits => {
+                // the output multiplier, then the soft cap
+                // SAFETY: n x vocab floats.
+                self.op("softcap", || unsafe { (self.k.softcap)(self.raw(), logits.fp(), (n * v) as i64, g.logit_scale, g.softcap) })?;
+                let all = logits.to_f32()?;
+                Ok((Out::Logits(all.chunks(v).map(|c| c.to_vec()).collect()), feats))
+            }
         }
-        // the output multiplier, then the soft cap
-        // SAFETY: n x vocab floats.
-        self.op("softcap", || unsafe { (self.k.softcap)(self.raw(), logits.fp(), (n * v) as i64, g.logit_scale, g.softcap) })?;
-        let all = logits.to_f32()?;
-        Ok(Out::Logits(all.chunks(v).map(|c| c.to_vec()).collect()))
     }
 
     /// Rows x [t, n_embd] (of the GPU the pass is on) into columns k of the drafter's features (on its GPU)
@@ -1424,7 +1653,7 @@ impl<'g> MuseGlimmer<'g> {
         let gx = self.arena().f32(t * ne)?;
         self.matmul(&d.fc, f, None, t, &gx)?;
         let gn = self.arena().f32(t * ne)?;
-        let gq = match self.silo.filter(|_| t <= MAXV) {
+        let gq = match self.silo.filter(|_| t <= self.maxv()) {
             Some(sl) => {
                 // SAFETY: arithmetic only.
                 let xq = self.arena().bytes(unsafe { (sl.xq_bytes)(ne as i64, t as i64) })?;
@@ -1454,12 +1683,12 @@ impl<'g> MuseGlimmer<'g> {
     }
 
     /// Drafts for the positions after `tail` (committed at s.pos, not fed): one pass of the drafter over [tail, MASK..]
-    /// at s.pos.., the block's argmaxes after its first
-    fn draft_in(&self, s: &Session, tail: u32) -> Result<Vec<u32>> {
-        let Some(d) = &self.dflash else { return Ok(Vec::new()) };
+    /// at s.pos.., the block's argmaxes after its first (DFlash2: the selector's walk, and its lattice for a tree)
+    fn draft_in(&self, s: &Session, tail: u32) -> Result<(Vec<u32>, Option<tree::Lattice>)> {
+        let Some(d) = &self.dflash else { return Ok((Vec::new(), None)) };
         let nd = self.drafts.min(s.max_ctx.saturating_sub(s.pos + 1));
         if nd == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let (g, k) = (&self.g, self.k);
         let sl = self.silo.ok_or_else(|| e("drafts need the silo"))?;
@@ -1583,14 +1812,24 @@ impl<'g> MuseGlimmer<'g> {
             let mut ib = vec![0u8; nd * tk * 4];
             idx.read(0, &mut ib)?;
             let cands: Vec<i32> = ib.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            return Ok(walk(tail, &cands, &val.to_f32()?, &gv.to_f32()?, &sel.prev, &sel.next, sel.rank, tk));
+            let mut unary = val.to_f32()?;
+            if self.tree.sel_scale {
+                // (Sneo's shortlist: the target's multiplier and cap on the drafter's logits)
+                let (sc, cap) = (self.g.logit_scale, self.g.softcap);
+                for u in unary.iter_mut() {
+                    *u = if cap > 0.0 { cap * (*u * sc / cap).tanh() } else { *u * sc };
+                }
+            }
+            let lat = tree::Lattice { cands, unary, gate: gv.to_f32()?, rows: nd, k: tk, rank: sel.rank };
+            let line = lat.walk(&sel.books(), tail);
+            return Ok((line, Some(lat)));
         }
         let best = self.arena().bytes(nd * 4)?;
         // SAFETY: logits [nd, vocab] -> nd int32.
         self.op("argmax", || unsafe { (k.argmax)(self.raw(), logits.fp(), best.ptr().cast(), nd as i64, self.output.rows as i64) })?;
         let mut b = vec![0u8; nd * 4];
         best.read(0, &mut b)?;
-        Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok((b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(), None))
     }
 
     pub fn has_draft(&self) -> bool {
@@ -1631,12 +1870,13 @@ impl<'g> MuseGlimmer<'g> {
                 draft.push((DevBuf::new(gpu, n)?, DevBuf::new(gpu, n)?, cap));
             }
         }
-        Ok(Session { pos: 0, max_ctx, layers, draft, last_rows: 0 })
+        Ok(Session { pos: 0, max_ctx, layers, draft, last_rows: 0, hist: Vec::new(), hist_base: 0, echo: tree::Echo::default(), echo_valid: 0 })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
         s.pos = 0;
         s.last_rows = 0;
+        s.clear_hist(0);
         Ok(())
     }
 
@@ -1683,6 +1923,8 @@ impl<'g> MuseGlimmer<'g> {
         }
         dst.pos = src.pos;
         dst.last_rows = 0;
+        dst.clear_hist(src.hist_base);
+        dst.hist = src.hist.clone();
         Ok(())
     }
 
@@ -1711,6 +1953,7 @@ impl<'g> MuseGlimmer<'g> {
         }
         s.pos -= s.last_rows - keep;
         s.last_rows = keep;
+        s.keep_hist(s.pos);
         Ok(())
     }
 
@@ -1727,8 +1970,13 @@ impl<'g> MuseGlimmer<'g> {
     pub fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let _w = self.work.lock().unwrap();
         let drafting = d.draft && self.drafts > 0;
+        // a draft tree: the lattice there, room for its rows, and a decoder the tree's acceptance serves (greedy, or
+        // the device's sampling: nothing reads the logits)
+        let treeing = drafting && self.tree.nodes >= 2 && d.lattice.is_some() && d.next.is_some() && d.logits.is_none() && !smp.forced()
+            && (smp.greedy() || smp.device().is_some()) && s.pos + tree::MAX_NODES < s.max_ctx;
         let out = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => vec![smp.sample(&l)],
+            (None, Some(x)) if treeing => self.tree_step(s, d, x, smp, tap)?,
             (None, Some(x)) => {
                 let mut rows = vec![x];
                 if drafting {
@@ -1740,8 +1988,8 @@ impl<'g> MuseGlimmer<'g> {
                 let picks: Vec<Option<u32>>;
                 let tv = Instant::now();
                 // greedy: the argmaxes; a sampled request nothing reads the logits of: its draws (same distribution)
-                let pick = if smp.greedy() { Some(None) } else { smp.device().map(Some) };
-                let res = self.pass_out(s, &rows, rows.len(), pick, tap)?;
+                let pick = if smp.greedy() { Pick::Argmax } else { smp.device().map_or(Pick::Logits, Pick::Sample) };
+                let res = self.pass_out(s, &rows, rows.len(), pick, tap, None)?.0;
                 tick(&T_VERIFY, tv);
                 STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let logits = match res {
@@ -1753,6 +2001,7 @@ impl<'g> MuseGlimmer<'g> {
                         picks = v.into_iter().map(Some).collect();
                         vec![Vec::new(); picks.len()]
                     }
+                    Out::Top(..) => return Err(e("a verify pass's top tokens")),
                 };
                 let mut out = Vec::with_capacity(rows.len());
                 for (i, l) in logits.iter().enumerate() {
@@ -1770,6 +2019,7 @@ impl<'g> MuseGlimmer<'g> {
                 // the rejected rows' cache slots are written again later
                 s.pos = p0 + out.len();
                 s.last_rows = out.len();
+                s.keep_hist(s.pos);
                 out
             }
             (None, None) => return Err(e("a decoder with nothing to draw from")),
@@ -1778,10 +2028,137 @@ impl<'g> MuseGlimmer<'g> {
         d.next = Some(tail);
         if drafting {
             let td = Instant::now();
-            d.drafts = self.draft_in(s, tail)?;
+            (d.drafts, d.lattice) = self.draft_in(s, tail)?;
             tick(&T_DRAFT, td);
         }
         Ok(out)
+    }
+
+    /// A draft tree's step (`step` with NS_MG_TREE): the tree from the lattice and the echo, one pass over its nodes, the
+    /// path the target takes (greedy: its argmaxes; sampling: tree::walk_sample), the path's rows moved down to p0..
+    /// and its features injected into the drafter's caches. The committed tokens
+    fn tree_step(&self, s: &mut Session, d: &mut Decoder, x: u32, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let df = self.dflash.as_ref().ok_or_else(|| e("a tree step without the drafter"))?;
+        let sel = df.selector.as_ref().ok_or_else(|| e("a tree step without DFlash2's selector"))?;
+        let lat = d.lattice.take();
+        d.drafts.clear();
+        let ds = if smp.greedy() { None } else { smp.device() };
+        let o = tree::Opts { nodes: self.tree.nodes, floor16: self.tree.floor16, temp: ds.map_or(0.0, |x| x.temperature), echo: self.tree.echo,
+                             echo_base: self.tree.echo_base };
+        let tb = Instant::now();
+        let books = sel.books();
+        let echo = if self.tree.echo { Some(s.echo_now()) } else { None };
+        let match_rule = ds.is_some() && self.tree.accept_match;
+        // (the old rule at a temperature: no drawn child - the tree's children all fixed, as greedy builds them)
+        let ob = if match_rule { tree::Opts { temp: 0.0, ..o.clone() } } else { o.clone() };
+        let tr = tree::build(x, lat.as_ref(), Some(&books), echo, &ob, &mut || smp.uniform());
+        tick(&T_TREE, tb);
+        let p0 = s.pos;
+        let rows = tr.tokens();
+        let n = rows.len();
+        let tv = Instant::now();
+        let pick = if ds.is_some() { Pick::Top } else { Pick::Argmax };
+        let (res, feats) = self.pass_out(s, &rows, n, pick, tap, Some(&tr))?;
+        tick(&T_VERIFY, tv);
+        STEPS.fetch_add(1, Relaxed);
+        let (path, out) = match (res, ds) {
+            (Out::Ids(best), _) => tree::walk_greedy(&tr, &best),
+            (Out::Top(ids, vals), Some(ds)) => {
+                let dists: Vec<Vec<(u32, f32)>> = (0..n).map(|r| tree::dist_top(&ids[r * 256..(r + 1) * 256], &vals[r * 256..(r + 1) * 256], ds.temperature, ds.top_p))
+                    .collect();
+                if match_rule {
+                    // each node's token drawn from p, its child followed when it names one
+                    let plain = tree::Tree { nodes: tr.nodes.clone(), drawn: vec![None; n] };
+                    tree::walk_sample(&plain, &dists, &mut || smp.uniform())
+                } else {
+                    tree::walk_sample(&tr, &dists, &mut || smp.uniform())
+                }
+            }
+            _ => return Err(e("a tree pass's result")),
+        };
+        let m = path.len();
+        d.drafted += (n - 1) as u64;
+        d.accepted += (m - 1) as u64;
+        TREE_STEPS.fetch_add(1, Relaxed);
+        TREE_NODES.fetch_add(n as u64, Relaxed);
+        TREE_KEPT.fetch_add(m as u64, Relaxed);
+        // the path's rows down to p0, p0 + 1, .. (each layer's caches, on its GPU)
+        let moved = path.iter().enumerate().any(|(i, &u)| u != i);
+        if moved {
+            TREE_MOVED.fetch_add(1, Relaxed);
+            let sl = self.silo.ok_or_else(|| e("draft trees need the silo"))?;
+            let pb: Vec<u8> = path.iter().flat_map(|&u| (u as i32).to_le_bytes()).collect();
+            let mut on: Vec<Option<DevBuf>> = (0..self.devs.len()).map(|_| None).collect();
+            for (l, (kc, vc, cap)) in s.layers.iter().enumerate() {
+                let dv = self.layer_dev[l];
+                self.on(dv);
+                if on[dv].is_none() {
+                    let b = self.arena().bytes(pb.len())?;
+                    b.write(0, &pb)?;
+                    on[dv] = Some(b);
+                }
+                let pd = on[dv].as_ref().map_or(std::ptr::null(), |b| b.ptr() as *const i32);
+                let (kr, vr) = layer_rows(&self.g, l, self.kvq);
+                // SAFETY: the layer's caches [heads][cap] rows of kr / vr bytes; the path m int32 on this GPU.
+                self.op("keep path", || unsafe {
+                    (sl.keep_path)(self.raw(), kc.ptr(), vc.ptr(), self.g.heads_kv as i64, *cap as i64, kr as i64, vr as i64, p0 as i64, pd, m as i64)
+                })?;
+            }
+        }
+        // the drafter's caches: the path's features, in order
+        if let Some(f) = feats {
+            let ti = Instant::now();
+            self.on(df.dev);
+            let row = df.targets.len() * self.g.n_embd * 4;
+            let fx = if moved {
+                let y = self.arena().bytes(m * row)?;
+                for (i, &u) in path.iter().enumerate() {
+                    y.copy_within(i * row, &f, u * row, row)?;
+                }
+                y
+            } else {
+                f
+            };
+            let _rows = {
+                self.maxv.store(MAXV_TREE, Relaxed);
+                struct Back<'a>(&'a std::sync::atomic::AtomicUsize);
+                impl Drop for Back<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(MAXV, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Back(&self.maxv)
+            };
+            self.inject(df, &fx, &s.draft, m, p0)?;
+            self.dev().gpu.sync()?;
+            tick(&T_INJECT, ti);
+            self.on(self.layer_dev[self.g.layers - 1]);
+        }
+        s.pos = p0 + m;
+        s.last_rows = m;
+        let kept: Vec<u32> = path.iter().map(|&u| rows[u]).collect();
+        s.put_hist(p0, &kept);
+        Ok(out)
+    }
+
+    /// A tree's rows' logits from the current state (`nextsycl llm spec-check --tree`): the rows of `tree` (tokens and
+    /// parents) in one tree pass, each row's logits; the session is left as after the pass (roll it back)
+    pub fn tree_rows(&self, s: &mut Session, toks: &[u32], parents: &[i32], tap: Tap) -> Result<Vec<Vec<f32>>> {
+        let _w = self.work.lock().unwrap();
+        let mut tr = tree::Tree::default();
+        for (i, (&t, &p)) in toks.iter().zip(parents).enumerate() {
+            if p >= i as i32 || (i > 0 && p < 0) {
+                return Err(e(format!("a tree's node {i} with parent {p}")));
+            }
+            let depth = if p < 0 { 0 } else { tr.nodes[p as usize].depth + 1 };
+            tr.nodes.push(tree::Node { tok: t, parent: p, depth });
+            tr.drawn.push(None);
+        }
+        match self.pass_out(s, toks, toks.len(), Pick::Logits, tap, Some(&tr))?.0 {
+            Out::Logits(l) => Ok(l),
+            _ => Err(e("a tree pass's logits")),
+        }
     }
 
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {
@@ -1835,6 +2212,7 @@ impl<'g> MuseGlimmer<'g> {
         }
         s.pos = ck.pos;
         s.last_rows = 0;
+        s.clear_hist(ck.pos);
         Ok(())
     }
 
@@ -2008,40 +2386,6 @@ fn dmat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo, name: &str, loade
     gpu.sync()?;
     let scales = own.view(at, rows * (cols / 32) * 2)?;
     Ok(Mat { buf: own, ty: GType::Q8_0, rows, cols, scales: Some(scales), kr: false })
-}
-
-/// DFlash2's greedy walk over the selector's lattice (llama.cpp common/speculative.cpp, its greedy path): row i's candidates
-/// `cands[i][..k]` with their logits `unary`, scored `sum_r next[c][r] pred[p][r] gate[i][r] + unary[c]` with p the token
-/// taken at the row before (`anchor` for the first), the best taken (the first of equals). The codebooks are BF16
-/// [vocab][rank]
-#[allow(clippy::too_many_arguments)]
-fn walk(anchor: u32, cands: &[i32], unary: &[f32], gate: &[f32], prev: &[u8], next: &[u8], rank: usize, k: usize) -> Vec<u32> {
-    let row = |book: &[u8], t: usize| -> Vec<f32> {
-        book[t * rank * 2..(t + 1) * rank * 2].chunks_exact(2).map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect()
-    };
-    let vocab = prev.len() / (rank * 2);
-    let n = cands.len() / k;
-    let mut out = Vec::with_capacity(n);
-    let mut pred = anchor as usize;
-    for i in 0..n {
-        let g = &gate[i * rank..(i + 1) * rank];
-        let cond: Vec<f32> = if pred < vocab { row(prev, pred).iter().zip(g).map(|(a, b)| a * b).collect() } else { vec![0.0; rank] };
-        let (mut best, mut best_s) = (0usize, f32::NEG_INFINITY);
-        for c in 0..k {
-            let t = cands[i * k + c];
-            if t < 0 || t as usize >= vocab {
-                continue;
-            }
-            let s = row(next, t as usize).iter().zip(&cond).map(|(a, b)| a * b).sum::<f32>() + unary[i * k + c];
-            if s > best_s {
-                best = c;
-                best_s = s;
-            }
-        }
-        pred = cands[i * k + best].max(0) as usize;
-        out.push(pred as u32);
-    }
-    out
 }
 
 /// The DFlash drafter from its file, on GPU `dev` (the target's last)
