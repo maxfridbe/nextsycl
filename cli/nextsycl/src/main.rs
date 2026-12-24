@@ -151,6 +151,7 @@ audio (nextsycl audio ...):
   nextsycl model3d rig MESH.glb [--model ID] [--prompt \"the motion\"]   a skeleton and skin weights, or motion
   nextsycl model3d serve [MODEL] [--wfe] [--port 8088] [--out DIR]    the 3D API (/v1/model3d/generate, /rig) in a container
   nextsycl model3d tool decimate|remesh|uv|convert IN OUT [...]       the CPU mesh tools (no GPU)
+  nextsycl model3d flow-q8 IN.safetensors OUT.gguf    a TRELLIS.2 / Pixal3D float flow as Q8_0 (a card's make; no GPU)
   nextsycl model3d engines | selftest [--gpu N]
 
 settings (environment, or NAME=value lines in nextsycl.conf beside the repository or ~/.config/nextsycl.conf):

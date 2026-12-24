@@ -26,6 +26,7 @@ pub mod mesh;
 pub mod moge;
 pub mod naf;
 pub mod pixal;
+pub mod q8;
 pub mod sampler;
 mod sconv;
 pub mod sparse;
@@ -58,6 +59,19 @@ pub const ROLES: &[&str] = &["pipeline", "dino", "ss_flow", "ss_dec", "shape_flo
 /// Pixal3D's multi-view flows (`--opt-multiview`), by the single-view role they stand in for
 const MV_ROLES: &[(&str, &str)] = &[("ss_flow", "ss_flow_mv"), ("shape_flow_512", "shape_flow_512_mv"), ("shape_flow_1024", "shape_flow_1024_mv"),
                                     ("tex_flow_1024", "tex_flow_1024_mv")];
+
+/// A multi-view flow's file from the settings (the card's Q8_0 GGUFs, made locally from the float32 originals by
+/// `nextsycl model3d flow-q8`: its `local` parts), over the role's file when set
+fn mv_setting(o: &LoadOptions, role: &str) -> Option<String> {
+    match role {
+        "ss_flow_mv" => o.setting("NS_M3D_PX_SS_FLOW_MV"),
+        "shape_flow_512_mv" => o.setting("NS_M3D_PX_SHAPE_FLOW_512_MV"),
+        "shape_flow_1024_mv" => o.setting("NS_M3D_PX_SHAPE_FLOW_1024_MV"),
+        "tex_flow_1024_mv" => o.setting("NS_M3D_PX_TEX_FLOW_1024_MV"),
+        _ => None,
+    }
+    .filter(|p| !p.trim().is_empty())
+}
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -104,6 +118,18 @@ pub struct Ctx {
 impl Ctx {
     pub fn new(gpu: &Arc<Gpu>) -> Result<Ctx> {
         Ok(Ctx { gpu: gpu.clone(), nsd: Nsd::new(gpu)?, k: ffi::K::new(gpu)? })
+    }
+}
+
+/// The median of some values (the mean of the middle two for an even count); None for none
+pub fn median(v: &[f64]) -> Option<f64> {
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let n = s.len();
+    match n {
+        0 => None,
+        _ if n % 2 == 1 => Some(s[n / 2]),
+        _ => Some((s[n / 2 - 1] + s[n / 2]) / 2.0),
     }
 }
 
@@ -334,9 +360,15 @@ impl Trellis2 {
         let cfg = Config::read(role(files, "pipeline")?)?;
         let cx = Ctx::new(gpu)?;
         let flag = |n: &str| o.setting(n).is_some_and(|v| v != "0" && !v.is_empty());
+        let mut files = files.clone();
+        for (_, r) in MV_ROLES {
+            if let Some(p) = mv_setting(o, r) {
+                files.insert(r.to_string(), p.into());
+            }
+        }
         let e = Trellis2 {
             arch,
-            files: files.clone(),
+            files,
             cx,
             cfg,
             models: Models {
@@ -364,7 +396,7 @@ impl Trellis2 {
             run: Mutex::new(()),
         };
         // the files are opened (and checked) when their stage runs; here only what every path needs is looked at
-        let f = File::open(role(files, "ss_flow")?)?;
+        let f = File::open(role(&e.files, "ss_flow")?)?;
         if !f.has("blocks.0.modulation") {
             return Err(Error(format!("{}: not a TRELLIS flow model", f.path())));
         }
@@ -460,16 +492,29 @@ impl Trellis2 {
     }
     /// MoGe-2's estimate of a prepared picture's horizontal field of view (radians): `fov auto`
     pub fn moge_fov(&self, pre: &Picture) -> Result<f64> {
+        Ok(self.moge_fovs(std::slice::from_ref(pre))?.0)
+    }
+
+    /// `fov auto` over several views (`--opt-multiview`): MoGe-2's estimate of each prepared view, and the one field of
+    /// view they share - the median of the estimates (the mean of the middle two for an even count). Upstream's
+    /// inference_mv.py estimates nothing (each view's camera_angle_x comes with it in transforms.json); our views share
+    /// one camera (one field of view, the distance from it), so every view's estimate counts, and the median keeps one
+    /// view's poor estimate (a back view with little to go on) from moving it. Returns (the field of view, each view's)
+    pub fn moge_fovs(&self, views: &[Picture]) -> Result<(f64, Vec<f64>)> {
         let m = self.moge_model()?;
-        let est = m.estimate(&self.cx, pre)?;
+        let est = views.iter().map(|v| m.estimate(&self.cx, v).map(|e| e.fov)).collect::<Result<Vec<f64>>>();
         drop(m);
         if !self.resident {
             drop(self.models.moge.0.lock().unwrap().take());
         }
-        if !(0.01..3.0).contains(&est.fov) {
-            return Err(Error(format!("{}: MoGe-2 estimated a field of view of {:.1} degrees (set --opt-fov instead)", self.arch, est.fov.to_degrees())));
+        let est = est?;
+        let fov = median(&est).ok_or_else(|| Error(format!("{}: fov auto with no picture", self.arch)))?;
+        if !(0.01..3.0).contains(&fov) {
+            let each: Vec<String> = est.iter().map(|f| format!("{:.1}", f.to_degrees())).collect();
+            return Err(Error(format!("{}: MoGe-2 estimated a field of view of {:.1} degrees ({}; set --opt-fov instead)", self.arch, fov.to_degrees(),
+                                     each.join(", "))));
         }
-        Ok(est.fov)
+        Ok((fov, est))
     }
     pub fn moge_model(&self) -> Result<Arc<moge::Moge>> {
         self.models.moge.get(self.resident, || {
@@ -600,9 +645,13 @@ impl Trellis2 {
             let fov = match o.fov {
                 Some(f) => f,
                 None if o.auto_fov => {
-                    let f = self.moge_fov(&pre[0].rgb())?;
-                    if self.profile {
-                        eprintln!("{}: MoGe-2's field of view {:.2} degrees", self.arch, f.to_degrees());
+                    // every view's estimate (one picture: its own), their median shared by all
+                    let views: Vec<Picture> = pre.iter().map(pixal::Pic::rgb).collect();
+                    let (f, each) = self.moge_fovs(&views)?;
+                    if self.profile || each.len() > 1 {
+                        let each: Vec<String> = each.iter().map(|e| format!("{:.2}", e.to_degrees())).collect();
+                        let of = if each.len() > 1 { format!(" (the median of the views' {})", each.join(", ")) } else { String::new() };
+                        eprintln!("{}: MoGe-2's field of view {:.2} degrees{of}", self.arch, f.to_degrees());
                     }
                     self.mark(&mut tr, "moge", &mut t0);
                     f
@@ -901,5 +950,28 @@ mod tests {
         let mean = a.iter().map(|v| *v as f64).sum::<f64>() / a.len() as f64;
         let var = a.iter().map(|v| (*v as f64 - mean).powi(2)).sum::<f64>() / a.len() as f64;
         assert!(mean.abs() < 0.02 && (var - 1.0).abs() < 0.02, "{mean} {var}");
+    }
+
+    #[test]
+    fn the_views_share_the_median_field_of_view() {
+        assert_eq!(median(&[]), None);
+        assert_eq!(median(&[0.5]), Some(0.5));
+        // one view far off does not move it
+        assert_eq!(median(&[0.35, 0.36, 1.2]), Some(0.36));
+        assert_eq!(median(&[0.40, 0.30, 0.90, 0.34]), Some(0.37));
+    }
+
+    #[test]
+    fn the_multiview_q8_settings_name_each_flow() {
+        let mut o = LoadOptions::default();
+        assert_eq!(mv_setting(&o, "ss_flow_mv"), None);
+        for (var, role) in [("NS_M3D_PX_SS_FLOW_MV", "ss_flow_mv"), ("NS_M3D_PX_SHAPE_FLOW_512_MV", "shape_flow_512_mv"),
+                            ("NS_M3D_PX_SHAPE_FLOW_1024_MV", "shape_flow_1024_mv"), ("NS_M3D_PX_TEX_FLOW_1024_MV", "tex_flow_1024_mv")] {
+            o.settings.insert(var.into(), format!("/m/{role}.gguf"));
+            assert_eq!(mv_setting(&o, role), Some(format!("/m/{role}.gguf")));
+        }
+        assert!(MV_ROLES.iter().all(|(_, r)| mv_setting(&o, r).is_some()), "a multi-view role without its setting");
+        o.settings.insert("NS_M3D_PX_SS_FLOW_MV".into(), " ".into());
+        assert_eq!(mv_setting(&o, "ss_flow_mv"), None);
     }
 }

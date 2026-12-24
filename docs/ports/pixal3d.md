@@ -120,7 +120,7 @@ view). Since 2026-12-24 the cascade re-quantizes Pixal3D's way (`cascade_coords_
 |---|---|---|
 | `--opt-naf` | NAF, the image-guided upsampler the shape and texture stages were trained on (`naf.rs`, `kernels/model3d/trellis2/naf.cpp`) | `naf/naf_release.pth`, 2.7 MB (valeoai/NAF, Apache-2.0) |
 | `--opt-fov auto` | MoGe-2 ViT-L estimates the field of view, as inference.py does (`moge.rs`) | `moge2/model.pt`, 1.3 GB (microsoft/moge-2-vitl, **CC BY-NC-SA 4.0, non-commercial**) |
-| `--opt-multiview views` / `N` | the official multi-view flows: several views, or a turnaround sheet of N panels (`pixal.rs`: `split_views`, `prepare_views`, `Conds::views`) | `mv/ckpts/*_mv.safetensors`, 4 files, 22 GB (TencentARC/Pixal3D, MIT; float32 in the file, half on the card) |
+| `--opt-multiview views` / `N` | the official multi-view flows: several views, or a turnaround sheet of N panels (`pixal.rs`: `split_views`, `prepare_views`, `Conds::views`) | `mv/ckpts/*_mv.safetensors`, 4 files, 22 GB (TencentARC/Pixal3D, MIT; float32), run as `mv/q8_0/*_mv_Q8_0.gguf`, 4 files, 5.9 GB, made from them (below) |
 | `resolution: 1536` | Pixal3D's 1536 cascade (Pixal3D's re-quantization, `cascade_coords_pixal`, as the 1024 default since 2026-12-24) | none |
 
 **Upstream code.** NAF is not ComfyUI's: Pixal3D's `DinoV3ProjFeatureExtractor` loads it with
@@ -146,6 +146,46 @@ request's pictures with their sides (front 0, left 90 - the object's left side -
 `--opt-azimuths` overrides), each cut out (BiRefNet when opaque) and squared around its alpha box at the views' common
 scale (the object's height being the same in every view, a view's square is 1.1 x max(its height, each view's width at
 its height)); one field of view for all, the distance from it as for one picture. The first view is the main one.
+
+**`--opt-fov auto` with several views** (since 2026-12-24). Upstream defines no estimate for this: inference_mv.py reads
+each view's `camera_angle_x` from transforms.json (per frame, else the file's) and never runs MoGe-2. Our views share one
+camera (one field of view, the distance from it, each view squared at the common scale), so MoGe-2 estimates every
+prepared view and the run takes the **median** of the estimates (the mean of the middle two for an even count): every
+view counts, and one view MoGe-2 reads poorly (a back view with little to go on) cannot move it far. The log has each
+view's estimate. On the upstream example's 4 views (rendered at 20 degrees): 28.73, 25.50, 27.45, 26.05 -> 26.75 degrees
+(MoGe-2 reads these narrow renders a little wide; the main view alone gave 28.73). One picture is unchanged (the
+helmet: 32.37 degrees, as before).
+
+**The multi-view flows as Q8_0** (since 2026-12-24). TencentARC ships them as float32 safetensors (5.4-5.5 GB each);
+converted to half at every load, the four took 23 s of a warm sheet run (6-10 s each cold). `nextsycl model3d flow-q8
+IN.safetensors OUT.gguf` (`q8.rs`, no GPU, 6-12 s a file) stores them the way Aero-Ex stores the single-view flows -
+ComfyUI-GGUF's layout (arch "flux", the original tensor names), every matrix Q8_0 (ggml's `quantize_row_q8_0_ref`: d =
+max|x| / 127 in half, values rounded half away from zero; a matrix with rows too narrow for 32-value blocks reshaped to
+rows of 256, its shape in `comfy.gguf.orig_shape.<name>`), the rest float32 (the gammas exact, where Aero-Ex's have half;
+the structure flow's complex `rope_phases` buffer left out: the engine computes it). 245 matrices Q8_0 and 455 tensors
+float32 a file, as Aero-Ex's 245 / 456; deterministic (a second conversion has the same SHA-256). The card's `local`
+parts (`ss_flow_mv_q8` ...) make them from the safetensors (`models pull --optional`, `models refresh`) and its settings
+`NS_M3D_PX_<ROLE>` hand them to the engine over the float32 roles; without them it reads the float32 files as before.
+The safetensors stay until the user says they may go (then the GGUFs need nothing else).
+
+| the `_mv` flows, first calls on the reference's conditions (`--stages mv`, B65) | float32 as half | Q8_0 |
+|---|---:|---:|
+| sparse structure (call 0 / call 1) | 5.5e-4 / 2.8e-4 | 9.0e-3 / 9.1e-3 |
+| shape 512 | 4.5e-4 / 3.5e-4 | 1.4e-2 / 1.2e-2 |
+| shape 1024 | 4.5e-4 / 4.5e-4 | 1.4e-2 / 1.3e-2 |
+| texture | 5.4e-4 / 3.6e-4 | 1.2e-2 / 9.4e-3 |
+
+The Q8_0 rows are Q8_0 itself (32-value blocks with an amax scale: ~0.5% a weight, ~1% after 30 blocks, cosine
+0.9999), the class of every single-view Pixal3D and TRELLIS.2 flow this engine runs (Aero-Ex's Q8_0; their references
+were dequantized from the same files, hence 4e-4 there). On the example sheet (fov 20, seed 42) the structure stage keeps
+3677 of the half path's 3714 voxels (1%), then 14496 / 14613 tokens at 1024.
+
+| B65, `--opt-multiview 4`, the example sheet, fov 20, seed 42 (each run's files in the page cache) | float32 as half | Q8_0 |
+|---|---:|---:|
+| the four flows' loads | 3.3 + 5.0 + 7.8 + 6.5 = 22.6 s | 1.6 + 0.7 + 0.2 + 0.3 = 2.9 s |
+| their sampling (structure, upsample, shape, texture flows) | 4.2 + 3.8 + 22.4 + 13.2 = 43.5 s | 4.6 + 4.1 + 22.5 + 13.3 = 44.5 s (Q8_0 expanded to half before each product) |
+| total | 77.1 s | **56.3 s** |
+| a flow on the card / the run's peak (every process) | 2.6 GiB / 4.6 GiB | 1.5 GiB / 4.4 GiB |
 
 **Parity** (`reference/pixal3d/ref_opts.py`, the official modules on the CPU in float32; `nextsycl model3d check DIR
 --model pixal3d --stages naf|mv|moge|pxcascade`, B65):
@@ -173,12 +213,16 @@ stage):
 | `--opt-fov auto` (32.37 degrees) | 46.4 s | MoGe-2 2.3 s with its load; another shape (2535 / 11975 tokens) | 5.3 GiB |
 | `--opt-multiview 4`, the example sheet, fov 20 (3714 / 15189 tokens) | 83.2 s | 28 s of it loading the four float32 flows (converted to half) | 4.7 GiB |
 | `--opt-multiview views` + `--opt-naf`, the same 4 views | 90.8 s | as above | 4.6 GiB |
+| the sheet again, 2026-12-24 (the 1024 cascade's new re-quantization: 3714 / 14613), float32 flows / Q8_0 GGUFs | 77.1 / 56.3 s | the loads 22.6 / 2.9 s (above) | 4.6 / 4.4 GiB |
+| the 4 views + `--opt-naf` + `--opt-fov auto` (26.75 degrees, the views' median; Q8_0) | 64.0 s | MoGe-2 over 4 views 4.8 s with its load; 3479 / 13875 tokens | 4.3 GiB |
 | `resolution: 1536` (27837 tokens at 1536) | 121.2 s | the second shape pass 62.9 s (attention 42.5 s) and the texture 37.0 s at 27837 tokens | 10.1 GiB |
 
 The 1536 cascade fits the B65 (32 GiB) with 22 GiB to spare; at the budget's 49151 tokens the attention alone is about
 3x the helmet's (quadratic), the peak still far under the card.
 
-**What is left.** The multi-view flows load in 6-9 s each from float32 (a Q8_0 GGUF would halve their memory and
-their load). `--opt-fov auto` in multi-view mode estimates from the main view only. The 1024 cascade used
-TRELLIS.2's re-quantization (`trunc((c + 0.5) / 512 * res / 16)`) until 2026-12-24; by the user's decision it now
-rounds to `res / 16 - 1` steps as Pixal3D's pipeline does, like the 1536 option (TRELLIS.2 itself keeps its own).
+**What is left.** The float32 multi-view safetensors (22 GB under `pixal3d-opt/mv/ckpts/`) stay until the user
+confirms they may go: the GGUFs are made from them (the card's `make`) and nothing reads them once the GGUFs are
+registered. The 1024 cascade used TRELLIS.2's re-quantization (`trunc((c + 0.5) / 512 * res / 16)`) until 2026-12-24;
+by the user's decision it now rounds to `res / 16 - 1` steps as Pixal3D's pipeline does, like the 1536 option
+(TRELLIS.2 itself keeps its own). Per-view fields of view (upstream's transforms.json can give each frame its own) are
+not taken: one field of view for every view.

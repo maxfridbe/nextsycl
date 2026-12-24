@@ -34,6 +34,7 @@ nextsycl model3d check DUMP_DIR --model ID [--stages noise,ctx,layout,tokens,cal
                    Budget3D-Idol's stages against reference/budget3d/ref.py's dumps (pre,enc: encoders.py's; bench: timed objects from the zero condition)
 nextsycl model3d check DUMP_DIR --model ID [--stages pre,cond,vox,dit,steps,vae,mesh,post,full] [--structure 64|128] [--picture P] [--mesh COARSE.glb] [--seed N] [--gpu N]
                    Hi3D's stages against reference/hi3d/ref.py's dumps
+nextsycl model3d flow-q8 IN.safetensors OUT.gguf      a TRELLIS.2 / Pixal3D float flow as a Q8_0 GGUF (Pixal3D's multi-view flows: a card's make; no GPU)
 nextsycl model3d engines | selftest [--gpu N]";
 
 /// The 3D engines this program has (model3d/<arch>)
@@ -542,6 +543,9 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
         Some("refine") => gen_as(cfg, rest, true),
         Some("rig" | "animate") => rig(cfg, rest),
         Some("tool" | "tools") => tool(rest),
+        Some("flow-q8") if rest.len() == 2 => {
+            nextsycl_model3d_trellis2::q8::flow_q8(Path::new(&rest[0]), Path::new(&rest[1]), &mut |l| eprintln!("{l}")).map_err(|e| e.0)
+        }
         Some("check") => check(cfg, rest),
         Some("serve") => serve(cfg, rest, false),
         Some("start") => SERVED.start(cfg, rest, |d| serve(cfg, rest, d)),
