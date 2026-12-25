@@ -29,6 +29,7 @@ use nextsycl_llm::{GpuInfo, Sampler, Tap};
 
 /// speed round 8's pilot: two conversations' decode pipelined over the two parts (`nextsycl llm pair-check` only)
 mod admit;
+mod copy;
 mod pair;
 pub use admit::Yielder;
 pub use pair::{End as PairEndKind, PairEnd, PairJob, PairOut, Tick as PairTick};
@@ -3199,13 +3200,36 @@ pub struct Decoder {
     depth: usize,
     full_run: u32,
     rejected: u32,
+    /// copy drafts (NS_DS41_ECHO): the conversation indexed (its prompt and committed tokens, the pending one last; None: off,
+    /// or no context given), the copy chain planned for the next step and whether that plan is made, the echo's chain behind
+    /// it (the record), the planner's measurements
+    echo: Option<crate::echo::Echo>,
+    copy: Option<Vec<u32>>,
+    planned: bool,
+    chain: Vec<crate::echo::Vote>,
+    plan: copy::Plan,
 }
 
 impl Decoder {
     pub fn pending(&mut self) -> Option<u32> {
         self.drafts.clear();
+        self.copy = None;
+        self.planned = false;
         self.next.take()
     }
+
+    /// The conversation so far (its prompt and committed tokens: a pending token is the last), for copy drafts (NS_DS41_ECHO)
+    pub fn set_context(&mut self, tokens: &[u32]) {
+        if echo_on() {
+            self.echo = Some(crate::echo::Echo::new(tokens));
+        }
+    }
+}
+
+/// Whether decoders index their conversation for copy drafts (NS_DS41_ECHO=1; default off)
+fn echo_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_DS41_ECHO").is_ok_and(|v| v != "0"))
 }
 
 pub struct Ds41<'g> {
@@ -3233,6 +3257,14 @@ pub struct Ds41<'g> {
     gate_set: Option<GateSet>,
     /// the Looped adapter (NS_DS41_LOOP >= 2), when on
     pub looped: Option<crate::looped::Looped>,
+    /// copy drafts (NS_DS41_ECHO): the most rows a copy chain's verify pass has (NS_DS41_ECHO_ROWS, default MAX_VERIFY; 0
+    /// off), the timing aid's fixed rows (NS_DS41_ECHO_FIX), the steps / drafts / accepted so far, a line a step
+    /// (NS_DS41_STEPLOG=FILE), and whether a prompt read's stop is running (admission: its steps take no copies)
+    pub echo_rows: usize,
+    echo_fix: Option<usize>,
+    echo_count: Mutex<(u64, u64, u64)>,
+    steplog: Option<Mutex<std::fs::File>>,
+    in_stop: std::sync::atomic::AtomicBool,
 }
 
 /// the decode products' kernel variants (ds41.h: ns_ds41_vq_mmv): 0 a sub-group a row (float32 codebook), 1 a lane a row
@@ -3978,8 +4010,21 @@ impl<'g> Ds41<'g> {
         if let Some(sl) = mirror_src {
             log(format!("layers {}.. on the second GPU: kv source {sl}'s keys mirrored there", bounds[1]));
         }
+        // copy drafts: plain verify rows only (no margin gate, DRY or Looped adapter: they shape or redo rows; not with cold
+        // experts left out, the -fast card: which ones are left out follows the passes' order, so copies would move its text)
+        let echo_rows = if echo_on() && gate_set.is_none() && dry.is_none() && looped.is_none() && cold_skip() <= 0.0 {
+            env_usize("NS_DS41_ECHO_ROWS", MAX_VERIFY).min(MAX_VERIFY)
+        } else {
+            0
+        };
+        if echo_rows >= 2 {
+            log(format!("NS_DS41_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows"));
+        }
+        let echo_fix = std::env::var("NS_DS41_ECHO_FIX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 2).map(|v| v.min(echo_rows.max(2)));
+        let steplog = std::env::var("NS_DS41_STEPLOG").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new);
         Ok(Ds41 { m, parts, owner, load_seconds: t0.elapsed().as_secs_f64(), load_bytes, engram, prof, mtp, mirror_src, cand_q: Mutex::new(Default::default()),
-                  pipelining: std::sync::atomic::AtomicBool::new(false), vision, dry, gate_set, looped })
+                  pipelining: std::sync::atomic::AtomicBool::new(false), vision, dry, gate_set, looped, echo_rows, echo_fix, echo_count: Mutex::new((0, 0, 0)), steplog,
+                  in_stop: std::sync::atomic::AtomicBool::new(false) })
     }
 
     pub fn gpu_info(&self) -> Vec<GpuInfo> {
@@ -5709,11 +5754,17 @@ impl<'g> Ds41<'g> {
     }
 
     pub fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder { logits, next: None, drafts: Vec::new(), mtp: draft && self.mtp && !mtp_nodraft(), drafted: 0, accepted: 0, depth: draft_depth0(), full_run: 0, rejected: 0 }
+        Decoder { logits, next: None, drafts: Vec::new(), mtp: draft && self.mtp && !mtp_nodraft(), drafted: 0, accepted: 0, depth: draft_depth0(), full_run: 0, rejected: 0,
+                  echo: None, copy: None, planned: false, chain: Vec::new(), plan: copy::Plan::default() }
     }
 
     pub fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
-        Decoder { logits: Vec::new(), next: Some(next), drafts: Vec::new(), mtp: draft && self.mtp && !mtp_nodraft(), drafted: 0, accepted: 0, depth: draft_depth0(), full_run: 0, rejected: 0 }
+        Decoder { next: Some(next), ..self.decoder(Vec::new(), draft) }
+    }
+
+    /// Copy drafts' figures: steps, drafts verified, accepted (NS_DS41_ECHO)
+    pub fn copy_counts(&self) -> (u64, u64, u64) {
+        *self.echo_count.lock().unwrap()
     }
 
     /// The next committed token(s): the pending token with the towers' drafts in one pass, each draft kept exactly when
@@ -5746,10 +5797,30 @@ impl<'g> Ds41<'g> {
             }
         }
         let room = sess.max_ctx.saturating_sub(sess.pos + 1);
+        // copy drafts (NS_DS41_ECHO): the chain planned at the last step's end, else planned now; the towers' drafts made
+        // for this step are dropped when a copy chain goes instead
+        if !dec.planned && dec.next.is_some() {
+            dec.copy = self.plan_copy(sess, dec);
+        }
+        dec.planned = false;
+        let copy = dec.copy.take().filter(|_| dec.next.is_some() && room > 0 && !self.in_stop.load(std::sync::atomic::Ordering::Relaxed));
+        let step0 = Instant::now();
+        let (p0, chain, fed) = (sess.pos, std::mem::take(&mut dec.chain), dec.next.is_some());
+        let mut kind = copy::Kind::Plain;
+        let mut rows_n = 1;
         let (out, tail) = match dec.next {
-            Some(x) if dec.mtp && !dec.drafts.is_empty() && room > 0 => {
-                let mut dr = std::mem::take(&mut dec.drafts);
-                dr.truncate(room.min(mtp_drafts()));
+            Some(x) if (copy.is_some() || dec.mtp && !dec.drafts.is_empty()) && room > 0 => {
+                let copying = copy.is_some();
+                let mut dr = match copy {
+                    Some(c) => {
+                        dec.drafts.clear();
+                        c
+                    }
+                    None => std::mem::take(&mut dec.drafts),
+                };
+                dr.truncate(room.min(if copying { self.echo_rows - 1 } else { mtp_drafts() }));
+                kind = if copying { copy::Kind::Copy } else { copy::Kind::Towers };
+                rows_n = dr.len() + 1;
                 let mut toks = vec![x];
                 toks.extend_from_slice(&dr);
                 let rows = self.forward_rows(sess, &toks, toks.len(), &mut *tap)?;
@@ -5790,7 +5861,13 @@ impl<'g> Ds41<'g> {
                 if out.len() < toks.len() && !gated {
                     self.rollback(sess, out.len())?;
                 }
-                if draft_stop() {
+                if copying {
+                    let mut c = self.echo_count.lock().unwrap();
+                    c.0 += 1;
+                    c.1 += dr.len() as u64;
+                    c.2 += (out.len() - 1).min(dr.len()) as u64;
+                }
+                if draft_stop() && !copying {
                     // adaptive depth (nextcuda's): up after N full accepts in a row (N by depth), down after max(5 depth, 20)
                     // rejected drafts
                     let kept = out.len() - 1;
@@ -5841,10 +5918,35 @@ impl<'g> Ds41<'g> {
                 (vec![y], y)
             }
         };
+        // the planner's measurements (the step's verify pass) and the echo's record: this step's chain against what it committed
+        let ms = step0.elapsed().as_secs_f64() * 1e3;
+        let steplog = |dec: &Decoder, what: &str| {
+            if let Some(f) = &self.steplog {
+                use std::io::Write;
+                let _ = writeln!(f.lock().unwrap(), "{p0} {what} rows={rows_n} kept={} ms={ms:.2} trust={:.2}", out.len(), dec.plan.trust());
+            }
+        };
+        if let Some(ec) = dec.echo.as_mut() {
+            ec.extend(&out);
+        }
+        if dec.echo.is_some() {
+            // (a first step only draws from the prompt's logits: no pass to measure)
+            if fed {
+                dec.plan.record(&chain, &out);
+                dec.plan.note(kind, rows_n, out.len(), ms);
+                steplog(dec, kind.name());
+            }
+            // the next step's plan, before the towers draft for it: a copy chain goes instead of their drafts
+            dec.copy = self.plan_copy(sess, dec);
+            dec.planned = true;
+        }
         dec.drafts = match (dec.mtp, sess.mtp.as_ref()) {
-            (true, Some(ms)) if sess.pos + 2 <= sess.max_ctx => {
+            (true, Some(ms)) if sess.pos + 2 <= sess.max_ctx && dec.copy.is_none() => {
                 let k = if draft_stop() { dec.depth } else { mtp_drafts() };
-                self.timed(self.parts.last().unwrap(), "draft", || self.mtp_draft(ms, tail, sess.pos, k, &mut *tap))?
+                let t0 = Instant::now();
+                let d = self.timed(self.parts.last().unwrap(), "draft", || self.mtp_draft(ms, tail, sess.pos, k, &mut *tap))?;
+                dec.plan.note_draft(t0.elapsed().as_secs_f64() * 1e3);
+                d
             }
             _ => Vec::new(),
         };

@@ -90,7 +90,10 @@ impl Ds41<'_> {
             p.ops.kcopy(c, 0, &p.cand, 0, p.cand.len)?;
             p.ops.gpu.sync()?;
         }
+        // (the steps at a stop take no copy drafts: a stop's decode is one-token passes, as measured in round 10)
+        self.in_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let r = (y.between)();
+        self.in_stop.store(false, std::sync::atomic::Ordering::Relaxed);
         // put back even when the steps failed (the prompt's pass may still finish)
         for (p, (s, c)) in self.parts.iter().zip(&y.stash) {
             p.ops.gpu.sync()?;

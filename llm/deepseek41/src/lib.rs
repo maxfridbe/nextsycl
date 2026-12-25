@@ -10,6 +10,7 @@ pub const ARCH: &str = "deepseek41";
 
 pub mod breakdown;
 pub mod dry;
+pub mod echo;
 pub mod engine;
 pub mod engram;
 pub mod looped;
@@ -174,6 +175,9 @@ impl DecoderState for engine::Decoder {
     fn pending(&mut self) -> Option<u32> {
         engine::Decoder::pending(self)
     }
+    fn set_context(&mut self, tokens: &[u32]) {
+        engine::Decoder::set_context(self, tokens)
+    }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -218,7 +222,7 @@ impl Engine for engine::Ds41<'_> {
         engine::prefill_chunk()
     }
     fn max_verify(&self) -> usize {
-        if self.mtp { engine::mtp_drafts() + 1 } else { 1 }
+        (if self.mtp { engine::mtp_drafts() + 1 } else { 1 }).max(self.echo_rows)
     }
     fn cache_fingerprint(&self) -> String {
         format!("deepseek41 raw-ring={} nsd41{}{}", engine::raw_ring(), if self.mtp { " mtp" } else { "" }, self.looped.as_ref().map_or(String::new(), |l| l.fingerprint()))
@@ -326,6 +330,10 @@ impl Engine for engine::Ds41<'_> {
             v.push(format!("[profile {name:<34} {secs:>7.2} s  {calls:>6} calls  {:>8.2} ms/token]", secs * 1000.0 / (tokens + 1) as f64));
         }
         let ld = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9;
+        if self.echo_rows >= 2 {
+            let (st, d, a) = self.copy_counts();
+            v.push(format!("[copy drafts: {a} of {d} accepted, {st} copy steps]"));
+        }
         v.push(format!("[host waited {:.2} s for the routers' logits, chose the experts in {:.2} s; {} experts read from the file in {:.2} s; decode's turns from \
                         logits to products queued {:.2} s]", ld(&engine::ROUTER_WAIT_NS), ld(&engine::ROUTE_HOST_NS), self.file_reads(), ld(&engine::FILE_NS),
                        ld(&engine::TURN_NS)));
