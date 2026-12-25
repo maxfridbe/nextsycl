@@ -128,7 +128,7 @@ The 929K read at 90% was stopped (another 85 minutes of the B70); the 1M-class c
 
 `nextsycl llm bench` (benchy v1: the 20-token request and the document at 2K / 8K / 37K; greedy, 256 new tokens; a
 card's own server at its ctx; the 1.0 cards' prompts count more tokens because 1.0's template carries a long persona).
-These runs predate the draft trees (2026-12-24) and the verify products (2026-12-25): the drafted cards' tg is higher
+These runs predate the draft trees (2026-12-24), the verify products and round 3 (2026-12-25: edits +22-40% from the echo's deep tree, the 5 tasks +3% at temperature 0): the drafted cards' tg is higher
 now and plain decode on the K-quant cards up to ~10% higher (INT4 on a drafter card 27.7 -> 30.4; Q8_0 the same) (sections below); pp is unchanged (the prompt path's products are the same):
 
 | card (B70) | ctx | ~0.2-0.6K pp / tg | 2.2-2.5K pp / tg | 6.8-7.6K pp / tg | 32-37K pp / tg |
@@ -178,7 +178,7 @@ a switch (`--opt-NAME` / its variable):
 |---|---|---|---|
 | 1. selector lattice | `tree::Lattice`: any (row, predecessor) scored on the host from the selector's BF16 codebooks, `<prev[p] * gate[row], next[c]> + logit[c]` - the same arithmetic as before (the line drafts are bit-identical); the tree builder reads any node's children from it (an echoed predecessor gets scores too). Sneo's shortlist puts the target's multiplier (x 0.196) and cap (20) on the logits first: an A/B switch | `NS_MG_SEL_SCALE=1` | 0 (raw, as llama.cpp's `build_dflash2_selector`; the drafter's file has no cap key) |
 | 2. tree verify | `tree::build` (best-first: a child's value = the chance of reaching its parent x the selector's softmax; at a temperature a node's first child is drawn from that q, decided before the draw), one pass over up to 32 nodes with tree attention (silo `ns_mg_attn_tree` / `ns_mg_tq_attn_tree`, positions by depth `ns_mg_tree_rope`), the path's rows moved down (`ns_mg_keep_path`), the drafter fed the path's features. Greedy: each node's argmax, down the child it names. A temperature: a drawn child kept with min(1, p/q), else a draw from the residual max(0, p - q) (p: plain sampling's top-256 / top-p distribution from `ns_mg_top256`) - every committed token is distributed as plain sampling's | `NS_MG_TREE=N` (0: the old line), `NS_MG_TREE_ACCEPT=match` (the old draw-and-match rule), `NS_MG_TREE_FLOOR` | 16 nodes, min(1, p/q) |
-| 3. echo | `tree::Echo`: each pair of tokens' places in the conversation (kept in step with the session's tokens), the next token voted by the square of the match's length; a match of 3+ tokens adds a fixed child weighted 1 - 0.7^(len - 1) x its share | `NS_MG_ECHO=1`, `NS_MG_ECHO_BASE` | off (below) |
+| 3. echo | `tree::Echo`: each pair of tokens' places in the conversation (kept in step with the session's tokens), the next token voted by the square of the match's length; a match of 3+ tokens adds a fixed child weighted 1 - 0.7^(len - 1) x its share | `NS_MG_ECHO=1`, `NS_MG_ECHO_BASE`; `NS_MG_ECHO_DEEP` | off in the usual trees; its 32-node deep tree for long copies on (round 3, "Edits" below) |
 | 4. multi-row verify | the activations' layout as groups of 16 columns, the products up to 32 columns (`ns_mg_mmvq`, `ns_mg_kr_mmvq`): one launch whose neighbouring work-groups take the two groups of the same rows (the weights from memory once) | `NS_MG_WIDE=interleave|split` | interleave |
 
 **Exactness.** A tree node's logits are its one-row pass's, bit for bit: the tree attention stages the chunks that hold
@@ -393,7 +393,9 @@ a file 11 tokens a step at 16 nodes; a chain past the drafter's 15 rows needs a 
 with the echo is the only configuration that turns it into speed on the edit at temperature 0 (220 against 193, +14%)
 while it loses on code (91 against 100). With the max rule the echo gains 4% on the 5 tasks at temperature 0 (85.1 against
 81.8) but loses at temperature 1 (73.7 against 75.9 over seeds 7-11; the 900-token edit 168 against 180): **the echo stays
-off by default.**
+off by default.** (Later the same day: those temperature-1 runs had an echo with no text - every request after a task's
+first restored its prompt from the cache's checkpoint, which kept no tokens - and the 16-node cap, not the drafter, bounded
+the copy. "Edits: the echo's deep tree" below.)
 
 ### Acceptance at temperature 1 (16-node tree, the new products, seeds 7-11)
 
@@ -432,6 +434,204 @@ Trees pay on both cards: they stay on everywhere. (The Q8_0 card without its dra
 
 Runs: hardac1 `/var/mnt/4TBSSD/mgr2-work/bench` (run.sh, ask.py, table.py, ltable.py; results.jsonl, srv-*.log,
 text-*.txt), the pass costs `/var/mnt/4TBSSD/mgr2-work/passcost-*.txt`, the kernel tables `kernels2-*.txt`.
+
+## Edits: the echo's deep tree, joined kernels, the drafter's candidates (2026-12-25, round 3)
+
+A third round, on edits (nextcuda reaches ~13 x its plain decode on a file edit, this engine ~6 x) and on a verify pass's
+small kernels. As above: the B70 alone, the INT4-Q4_K card + drafter, tq8 caches, chunks of 2,048, every run in one UTC
+day, the baseline (ec392162) and the new build run interleaved; pp = prompt, tg = generation (tok/s). A step's parts
+come from the new step log (`NS_MG_STEPLOG=FILE`: a line a step - tree size and depth, tokens kept, the root's echo
+match, the wall time of the tree's building, the verify pass, the rows' move-down, the drafter's injection and the draft).
+
+### Why the echo did not pay for edits
+
+The 900-token edit at temperature 0, the step log of the 16-node tree: the reasoning (190 tokens) takes 42 steps of 4.5
+tokens (tg 65); the file's copy (719 tokens) 47 steps of 15.3 tokens (tg 291), **44 of the 47 keeping all 16 rows**. The
+copy was bound by the tree's size, not by the drafter. With 32 nodes and the echo (max) the copy took 27 steps of 26.6
+tokens (18 of them all 32 rows; tg 384) - but every other step paid for 32 rows too (the reasoning tg 55 against 65, the
+code task 80 against 97: the round above's "32 nodes lose").
+
+And at temperature 1 the echo had nothing to copy: a request whose prompt came from the prompt cache's checkpoint (every
+bench request after a task's first, any regenerate) started with no tokens - `restore` cleared the session's text and
+checkpoints kept none - so the root's echo match was 0 on nearly every copy step. The round above's temperature-1 echo
+numbers were measured so.
+
+nextcuda's echo is the same index and vote (every place of the last pair over prompt and generated text, the latest 64,
+each by its match's length squared, asked at every node with that node's path, the only offer past the drafter's rows);
+what differed was its default of 31 nodes (32 rows) - a 31-token copy a pass - and that its checkpoints keep the tokens.
+
+### The echo's deep tree (NS_MG_ECHO_DEEP, default 12)
+
+Each tree step first grows a 32-node tree with the echo (the max rule, every child fixed: no draws spent on it). Its nodes
+past the drafter's 15 rows can only come from the echo, so their count says whether this is a long copy; at least K of
+them and that tree is verified, else the step's usual 16-node tree (built as before, the echo off). Verification decides
+every token, so the output is exact by construction (greedy: the argmax walk; a temperature: a node without a drawn child
+draws from p and follows the child naming the token - exact in distribution like the drawn children's min(1, p / q)).
+Checkpoints now keep the session's tokens (one buffer after the rings; a checkpoint without it restores as before), so a
+restored prompt has its text.
+
+Which steps a deep tree pays on (the 32-node echo tree on the 900-token edit and code, t0; nodes past the 15 rows against
+the tokens the step kept):
+
+| nodes past row 15 | steps | tokens kept a step | steps keeping more than 16 |
+|---|---|---|---|
+| 0 | 199 | 4.91 | 0 |
+| 1-3 | 10 | 8.70 | 1 |
+| 4-7 | 7 | 12.71 | 2 |
+| 8-11 | 3 | 14.33 | 1 |
+| 12+ | 21 | 30.62 | 20 |
+
+K = 12 and 8 took the same steps on the edit at temperature 0 (231.6 both); 12, the stricter, is the default.
+In prose, Q&A and the long document a deep tree was taken in 2 of 2,135 tree steps (10 seeds at temperature 1).
+
+### Speed (the final build against the baseline, two interleaved rounds)
+
+The 900-token edit and code (t0; t1 seeds 7-12), tg / tokens a step:
+
+| build | edit t0 | edit t1 | code t0 | code t1 |
+|---|---|---|---|---|
+| baseline, round 1 | 197.0 / 11.25 | 185.8 / 10.55 | 102.5 / 5.03 | 87.8 / 4.46 |
+| **this round, round 1** | **239.6** / 14.06 | **242.0** / 16.36 | 105.9 / 5.06 | 100.0 / 5.00 |
+| this round, round 2 | 239.7 / 14.06 | 242.0 / 16.36 | 105.9 / 5.06 | 100.1 / 5.00 |
+| baseline, round 2 | 196.8 / 11.25 | 185.9 / 10.55 | 102.5 / 5.03 | 87.8 / 4.46 |
+| nextcuda (1,100-token edit, laptop RTX A5000, IQ3_XXS, plain ~17) | 228 | 249 | | |
+
+Plain decode (`llm generate`, no drafts, 300 tokens, twice each interleaved): tg 30.3 -> 30.5 (a pass 33.1 -> 32.9 ms:
+the joined kernels at one row). The edit is now 7.9 x plain decode at both temperatures (was 6.5 / 6.1).
+
+The deep tree is a default on every card, so the Q6_K and Q8_0 cards + drafter (Q8_0 at chunks of 512, as its card) ran
+the 900-token edit and code at temperature 0 too (tg / tokens a step; the greedy text the baseline's):
+
+| card | edit, baseline | edit, this round | code, baseline | code, this round |
+|---|---|---|---|---|
+| Q6_K | 160.7 / 11.54 | **199.3** / 20.93 | 101.2 / 7.03 | 105.3 / 7.09 |
+| Q8_0 | 172.1 / 14.75 | **241.3** / 21.43 | 82.7 / 5.73 | 85.6 / 5.73 |
+
+The 5 tasks at 256 tokens (t0; t1 seeds 7-11):
+
+| build | code | edit | prose | Q&A | long doc | mean tg |
+|---|---|---|---|---|---|---|
+| **temperature 0** | tg / len | | | | | |
+| baseline, round 1 | 84.3 / 5.33 | 108.3 / 7.76 | 64.8 / 3.32 | 78.0 / 3.76 | 94.4 / 5.95 | 86.0 |
+| **this round, round 1** | 87.5 / 5.45 | 114.2 / 16.00 | 66.5 / 3.32 | 80.0 / 3.76 | 95.9 / 5.95 | **88.8** (+3.3%) |
+| this round, round 2 | 87.6 / 5.45 | 114.2 / 16.00 | 66.5 / 3.32 | 80.0 / 3.76 | 95.9 / 5.95 | 88.9 |
+| baseline, round 2 | 84.3 / 5.33 | 108.3 / 7.76 | 64.8 / 3.32 | 78.0 / 3.76 | 94.4 / 5.95 | 86.0 |
+| **temperature 1** | | | | | | |
+| baseline, round 1 | 69.6 / 3.44 | 104.9 / 5.59 | 62.3 / 3.14 | 72.2 / 3.74 | 78.0 / 4.92 | 77.4 |
+| **this round, round 1** | 75.9 / 3.64 | 110.6 / 8.21 | 58.6 / 2.84 | 73.4 / 3.63 | 73.4 / 4.51 | **78.4** |
+| this round, round 2 | 75.9 / 3.64 | 110.7 / 8.21 | 58.6 / 2.84 | 73.4 / 3.63 | 73.4 / 4.51 | 78.4 |
+| baseline, round 2 | 70.5 / 3.47 | 110.2 / 5.92 | 61.9 / 3.10 | 71.9 / 3.73 | 75.8 / 4.71 | 78.1 |
+
+At temperature 1 a draft tree's acceptance draws from the server's own random numbers (one stream for every request), so
+a build that spends a different number of draws gets different texts from the same seeds: a task moves 5-10% from one set
+of texts to another (prose's per-request tg runs 48-79). Pooled over 15 independent texts each (seeds 7-16 and a second
+set), the baseline against this round: prose 58.8 / 61.5, Q&A 71.0 / 73.0, the long document 75.2 / 74.1 - no loss
+beyond that noise.
+
+Where the edit's time goes (t0, the step log; ms a step):
+
+| build | part | steps | tokens a step | verify | draft | step | tg of the part |
+|---|---|---|---|---|---|---|---|
+| baseline | reasoning (190 tokens) | 42 | 4.52 | 44.1 | 6.2 | 50.9 | 64.8 |
+| baseline | the file (719) | 47 | 15.30 | 45.7 | 6.3 | 52.5 | 291 |
+| this round | reasoning (190) | 42 | 4.52 | 42.1 | 6.0 | 48.7 | 67.4 |
+| this round | the file (715) | 27 | 26.48 | 56.4 (32 rows, 17 of 27 steps all kept) | 6.1 | 63.2 | 419 |
+
+The reasoning is now half the edit's time; what is left there is the drafter's acceptance (4.5 tokens a step), as in prose.
+
+### A verify pass's small kernels
+
+`NS_MG_PROFILE=1` (each kernel timed, the queue drained around it), prose, 160 tokens, 16-node trees; ms a step (a
+kernel's time over the tree steps; the products include the drafter's and the head's):
+
+| kernel | baseline | this round |
+|---|---|---|
+| the products (the target's, the drafter's, the head) | 41.2 | 41.0 |
+| post norms (with the next norm's quantize) | 2.25 | 2.32 (in registers: no gain) |
+| tree attention (window + TurboQuant layers) | 2.34 | 2.31 |
+| columns copied out of the stacked products (4 a layer) | 1.52 | - |
+| q / k norms + rotations, the caches' store | 0.96 | 0.59 (joined) |
+| SwiGLU's quantize | 0.73 | 0.78 (strided reads) |
+| the gate's quantize | 0.44 | 0.46 |
+| TurboQuant store + rotations | 0.34 | 0.34 |
+| rows moved down | 0.14 | 0.12 (35% of steps, was 42%) |
+| the drafter's 16 candidates | 0.29 | 0.07 |
+| **the small kernels above** | **6.67** | **4.68** |
+| the verify pass (profiled / not) | 46.8 / ~42.5 | 43.1 / ~41 |
+| the draft (profiled) | 7.1 | 6.5 |
+
+The joined kernels (fuse.cpp, `NS_MG_FUSE`, default on):
+- `ns_mg_qkv_rope`: the q and k norms with their rotations (at depths for a tree's rows), v, and the keys and values as
+  halves into the caches, from the stacked q / k / v / gate product's rows in place - one launch for the five a layer
+  had (two columns copied out, q norm, k norm, the store); a TurboQuant layer gets k and v out for its own store;
+- `ns_mg_xq_s`: the activations' quantize from strided rows - the attention's gate and SwiGLU's gate and up read where
+  the stacked products left them (the two copies of SwiGLU's columns a layer gone: 2.5 MB at 16 rows);
+- `ns_mg_post_rms_xq_r`: the post norm with a row's elements in registers and the updated row in local memory for the
+  quantize (no second read of the output, no read back of x).
+
+Each gives the bits of the launches it replaces (`llm kernels`: 1, 16 and 32 rows, every rotation and the depths, the
+caches' slots wrapping: all equal). Engine A/B (t0, 5 tasks, the same build with `NS_MG_FUSE=0 NS_MG_TOP16=0` interleaved):
+86.0 -> 88.3 tg (+2.6%), the greedy texts the same.
+
+Trees line first (`tree::line_first`, `NS_MG_TREE_LINE`, default on): the line of first children first, node k at depth k,
+the rest after it. A block of 8 such rows sees the positions p0 .. p0 + depth exactly as a plain pass's rows do, so the
+tree attention (attn.cpp / tq.cpp: `chain`) stages its tail chunks once for the block instead of a row at a time, and a
+step that keeps a prefix of the line moves no rows. The same logits (`spec-check --tree --line-first`); 88.3 -> 88.3 on
+the 5 tasks, the 900-token edit 238.0 -> 239.9: within noise, kept as it costs nothing.
+
+### The drafter
+
+| | baseline | this round |
+|---|---|---|
+| the draft (step log, ms a step) | 6.1-6.3 | 5.8-6.0 |
+| its 16 candidates a row (`llm kernels`, 12 logits-like rows of 202,048) | 0.231 ms (ns_topk + ns_mg_pick) | 0.049 ms (ns_mg_top16) |
+| its block attention (profile, ms a step) | 0.16 | 0.16 |
+
+`ns_mg_top16` (tree.cpp; `NS_MG_TOP16`, default on): the chunks' maxima (128 a row), the row's threshold the 16th largest
+of them (at least 16 values reach it, so every one of the 16 does), the values at or above it gathered and sorted by
+(value, the lower position), the first 16 in position order - ns_topk's selection exactly (`llm kernels` compares the ids,
+their order and the values on random rows, tied rows and a row of one value: equal). The drafter's attention is 0.16 ms of
+a ~6 ms draft (its 5 layers' products and the head over 15 rows are the rest), so it was not moved to XMX.
+
+### Long context (the default tree after a 4K and a 16K prompt)
+
+`llm generate` (a summary of a 4K / 16K-token document, 256 tokens, greedy, the default tree), the verify pass and tg; the
+attention's share of a pass from the profile (window layers + the 13 full layers' TurboQuant tree attention):
+
+| prompt | build | verify pass, ms | tg | attention, ms a step (share of the pass) |
+|---|---|---|---|---|
+| 5,100 tokens | baseline | 50.4 | 79.1 | 9.6 (18%) |
+| 5,100 tokens | this round | 48.4 | 82.5 | 9.8 (19%) |
+| 21,755 tokens | baseline | 57.3 | 79.0 | 16.8 (28%) |
+| 21,755 tokens | this round | 56.2 | 80.9 | 17.7 (30%) |
+
+(The "4K" and "16K" documents read as 5,100 and 21,755 tokens; the profiled passes run 2-3 ms longer.) The windowed layers'
+tree attention stays at ~5.8 ms a step past 4K (2,048 keys); the full layers' grows with the context (3.9 ms a step at
+5K, 11 ms at 22K). This round changed neither kernel's work; the passes are 1-2 ms shorter for the joined kernels.
+nextcuda halved its 16K verify attention by staging each tile of keys once for 4 rows (64 queries) a block; here a
+work-group holds 8 rows, so a 16-row pass stages the context twice - the next step for long contexts (exact: the matrix
+unit's rows are independent).
+
+### Exactness
+
+- `llm kernels`: every matrix's default == reference at 1..32 columns; ns_mg_top16 == ns_topk + ns_mg_pick; the joined
+  kernels == the launches they join (every case).
+- `llm spec-check --tree`: 16 and 32 nodes, the path interleaved and the path first (`--line-first`): 0 of 64 path rows
+  differ, each time.
+- The greedy text of every run (5 tasks x 256 tokens, the 900-token edit and code; the edit and code on the Q6_K and
+  Q8_0 cards too) byte for byte the baseline's.
+- `nstest.sh`: clippy clean, 208 test groups OK.
+
+### Tried and dropped
+
+- The echo (max) in the usual 16-node trees as well (`NS_MG_ECHO=1 NS_MG_ECHO_MIX=max` beside the deep tree): the edit
+  235 / 245 against 232 / 233, the 5 tasks 87.6 / 77.9 against 86.9 / 76.0 - within noise; off by default.
+- K = 8: the same steps as 12 at temperature 0; at temperature 1 lower on three seeds (166 against 186), measured before
+  the checkpoints kept their tokens, so not telling.
+
+Runs: hardac1 `/var/mnt/4TBSSD/mgr3-work/bench` (run.sh, ask.py, table.py, ltable.py; results.jsonl, steplog-*.txt,
+text-*.txt; b1.sh .. b9.sh), plain decode `plain-1.txt`, the profiles and long-context runs `/var/mnt/4TBSSD/mgr3-work/prof-*.txt` (p2.sh), the
+kernel checks `kernels-*.txt`, spec-check `spec-*.txt`, the step-log reader `stepana.py`.
 
 ## Cards
 
@@ -617,15 +817,19 @@ bits; the best ~4.75-bit point (keys 5, values 4) is about tq5's.
 ## Open items
 
 - Draft trees past 16 nodes: the products decode once for 32 tokens now (2026-12-25), a 32-row pass 1.24 x a 16-row one,
-  and 32 nodes keep only ~5% more tokens: still slower. What is left in a 16-32-token product is the float steps a token
+  and 32 nodes keep only ~5% more tokens: still slower (a long copy takes the echo's 32-node deep tree, round 3). What is left in a 16-32-token product is the float steps a token
   and row (fixed by the bits) and, for ffn_down (6656 rows), the last of its 3.25 waves of work-groups (a work-group's 16
   rows and its K split are fixed by the bits too). A cheaper pass past 16 rows would need other arithmetic (opt-in).
 - Planners: Sneo's network and the cut by measured costs are in (NS_MG_PLAN, NS_MG_TREE_GROW) and lose to the fixed
   16-node tree; a planner fitted on this engine's own lattice and costs is not done.
-- The echo (NS_MG_ECHO, NS_MG_ECHO_MIX=max): +4% at temperature 0, -3% at temperature 1 - off.
-- The small kernels of a 16-row pass (post norms ~2 ms in a profile, two column copies a layer, the gate and SwiGLU
-  quantizes): the norms' reductions fix their bits; v's and the gate's columns could be written by the stacked product
-  itself (~0.3 ms a pass).
+- The echo: its deep tree is on for long copies (NS_MG_ECHO_DEEP=12, round 3); in the usual 16-node trees it stays off
+  (NS_MG_ECHO, within noise). A copy past 31 tokens a pass (the edit's copy keeps all 32 rows in 17 of 27 steps) needs
+  48- or 64-row products and tree attention.
+- The edit's reasoning is now half its time (4.5 tokens a step, as prose): the drafter's acceptance, not the echo.
+- The small kernels of a 16-row pass (4.7 ms a step in a profile, round 3): the post norms (2.3 ms) are the largest - their
+  reductions fix their bits, and a row in registers did not help.
+- Long contexts: the tree attention stages the context once per 8 rows (a 16-row pass twice); at 22K it is 30% of a
+  pass. 16 rows a work-group would stage it once (exact: the matrix unit's rows are independent) - not done.
 - Draft trees on the B65 and two-card cards: built, not measured.
 - Video input (above).
 - Meta's top_k 64: the server takes temperature (1.0) and top_p (0.95), Meta's defaults; the engine samples from the
