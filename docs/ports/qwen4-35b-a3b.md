@@ -1345,3 +1345,201 @@ kernel at every decode / verify launch, tiled2 against the engine's kernel at ev
   token); a 4-row verify pass's attention 1.9 ms against 1.06 at 8K, which also grows in VRAM alone (224K, all cells on the
   card: 2.9 ms in round 9) - the scattered picks, not PCIe.
 - The prompt past ~200K: attention, the stage and the top-k (above) are now its long-context parts.
+
+## Round 11: copy drafts and wide verify passes (2026-12-25)
+
+The model: `qwen4_qwen4_35b-a3b_q4kxl_qwen4-35b-a3b`. Build copy `~/src/nextsycl-mgr3` (baseline = main 07f53d5b's
+`dist/nextsycl-q4base` + `silo-q4base/`), scripts `~/src/q4r11-{build,silo,locked,run}.sh`, work dir
+`/var/mnt/4TBSSD/q4r11-work` (`prize.sh` step 1, `t1.sh`..`t4.sh` the checks, `bench/` the server A/B: `run.sh`, `ask.py`,
+`ab.sh`, `table.py`, `mktasks.py`; prompts in `prompts/`, outputs `out/<tag>/`, `bench/results.jsonl`, `bench/text-*.txt`).
+The idea is the museglimmer engine's echo (docs/ports/muse-glimmer-1.5.md, round 3; Sneo's, MIT): when the answer
+repeats the conversation - an edited file, a quoted passage - the continuation of the earlier copy is a draft that costs
+no drafter pass, and a long one is worth a wide verify pass. pp = prompt tokens / s, tg = generated tokens / s.
+
+### Step 1: the prize
+
+The baseline with the card's env (MTP, 3 drafts, the stop), greedy, `llm generate`; the Muse bench's tasks (a 900-token
+edit of a 93-line Python file - "rename the class, add a method, reply with the whole file" -, code, prose, Q&A, a 12K
+document question) and the Qwen4 rounds' kinds (chat, Chinese chat, Rust code, summaries of a 16K and a 61K document).
+"copy >= 16": the share of generated positions whose next 16 tokens are somewhere in the context before them, verbatim;
+"in runs": tokens inside maximal verbatim runs of at least 8 / 16 / 32 (`prize.py`).
+
+| task | prompt | generated | copy >= 16 | copy >= 32 | in runs >= 8 / 16 / 32 | MTP tokens a step | tg |
+|---|---|---|---|---|---|---|---|
+| edit (900) | 898 | 885 | 84.6% | 77.3% | 824 / 824 / 780 | 3.86 | 174.3 |
+| long (12K doc question) | 12,386 | 256 | 10.2% | 0 | 144 / 79 / 0 | 2.93 | 144.9 |
+| code (Python) | 83 | 256 | 0 | 0 | 30 / 0 / 0 | 2.68 | 134.7 |
+| Rust code | 94 | 300 | 0 | 0 | 29 / 0 / 0 | 2.99 | 149.0 |
+| 16K summary | 15,821 | 256 | 0 | 0 | 43 / 0 / 0 | 2.68 | 136.1 |
+| 61K summary | 61,478 | 256 | 0 | 0 | 68 / 0 / 0 | 2.38 | 123.8 |
+| prose, Q&A, chat, zh | 47-110 | 200-256 | 0 | 0 | 0 | 1.89-2.35 | 106-121 |
+
+The echo's next-token guess at every position with the true prefix (2,066 guesses over these texts, `calib.py`), right
+by its match's length (`echo::chance`): 2 tokens 41% when its votes agree (9% when they do not), 3 65%, 4-5 72-93%, 6-11
+80-100%, 12-23 98-100%, 24+ 99.6-100% (677 guesses, nearly all the edit's).
+
+What a verify pass costs today (B70, the 16K document, eager passes, device stamps; 13-32 rows run the prompt path today:
+not row-invariant, so the last columns are only the bound a copy chain had to beat):
+
+| rows | 1 | 2 | 3 | 4 | 8 | 13 (prompt path) | 16 (prompt path, mean of a 16-row-chunk prompt) | 32 (the same) |
+|---|---|---|---|---|---|---|---|---|
+| ms | 12.04 | 14.85 | 17.66 | 20.30 | 31.18 | 57.0 | 64.3 | 75.8 |
+
+At 8 rows: routed experts 9.97 ms (+1.1 a row: each row reads its own 8 experts), DeltaNet 5.16, QSA 4.11, the mixes
+3.71, the routers 1.98 - the step-1 expectation of +2.7 ms a row past 8 with today's few-row kernels held (below).
+A replay of the logged texts under a planner (`sim.py`: per step the better of MTP's measured chain and an echo chain cut
+where its expected tokens a millisecond are most) gave the edit +35% with 8-row passes, +48-52% with 16 / 32 rows at
++2.7 ms a row, and +80-150% if wide rows cost 0.8-1.2 ms; the other tasks within +-2% with a calibrated chance (an
+uncalibrated echo - any chain of 4 - lost 15-60% on them).
+
+### What changed
+
+| change | file | switch | numerics |
+|---|---|---|---|
+| copy drafts: the decoder indexes its conversation (the server's `set_context`: prompt + committed tokens; a bigram index, 4 bytes a token and a map entry a distinct pair), a step asks the echo for a chain of guesses (each of the latest 64 earlier places of the last pair votes for its follower by its match length squared, up to 32 back) | `echo.rs`, engine `Decoder`, lib `set_context` / `drafts` | `NS_Q4_ECHO` (default 1 with `NS_Q4_MTP=1`) | none: the verify pass decides every token (greedy: the argmax; a temperature: draw-and-match with the sampler's own draws, one a committed token, as the drafter's) |
+| the planner: per step the drafter's chain or a copy chain cut where its expected tokens a millisecond are most - each guess's chance by its match length and share (`echo::chance`, the step-1 calibration), a pass's time from a table (round 11's B70 passes) scaled by the card's measured speed (the drafter's steps until copy steps are measured; steps that recorded a graph left out), against this conversation's measured drafter tokens a step / step time; the chances scaled by the echo's record in the conversation (each step's chain against the tokens it committed, copy step or not: (right + 3) / (claimed + 3)); a copy chain needs a 1.4 margin (1.15 once the echo has been right 16+ times and as often as claimed), a first guess at least 0.8 likely, at most 4 guesses + 2 for each right one so far, and pays 30% more for a size whose verify graph is not recorded yet; sizes 2-8, 10, 12, 16, 20, 24, 32 | engine `plan_copy`, `copy_ms`, `step` | `NS_Q4_ECHO_ROWS` (32), `NS_Q4_ECHO_FIX` (timing), `NS_Q4_STEPLOG` | none |
+| wide verify passes (more rows than the drafter's snapshots, up to 32): the few-row path's launches that take 8 rows at most run 8 rows at a time - the shared `ns_mmvq`, the silo's `q80_multi`, the indexer scores / top-k / split attention in groups of 8 with the recorded positions offset to each group's first row; the router's and indexer's one-row oneMKL products a row at a time as before | engine `few`, `wide_mode`, `mmvq_at`, `mm_many`, `qsa_layer` | (with `NS_Q4_ECHO`) | **bit for bit** a one-row pass a row (a column's sums do not depend on the others) |
+| a wide pass's rollback: each DeltaNet layer's state and convolution history before the pass kept with the pass's scan inputs (q, k, v, decay, beta) and convolution inputs - a rollback to row k restores the state and scans rows 0..k-1 again with the same kernel (the state after row k-1 the pass's, bit for bit), the history from the inputs; the engram history from the pass's rows; 0.16 GiB a session | engine `WideGdn`, `gdn_layer`, `ple_block`, `mtp_rollback` | - | bit for bit |
+| the indexer ring after a rollback of a pass of 5+ rows: row r + 4 takes row r's ring slot (the open pool's cells), so a rollback to fewer rows left the later row's raw key there - the rows' keys are kept and put back. This was the "7 drafts are not exact" of round 8: 4-7 MTP drafts are exact now | engine `qsa_layer` (`Cache::vk`), `mtp_rollback` | - | fixes an exactness bug of 5-8-row passes |
+| verify passes from `forward_rows` (2..32 rows with every row's logits, the drafter loaded) and `rollback` into them: `nextsycl llm spec-check --rows R` runs on qwen4 | engine `forward_rows`, `rollback`, `verify_rows`; lib `max_verify` | - | - |
+| copy passes recorded as graphs of their own (no draft before them: the drafter's rows from p0), graph kinds as u16, 48 recordings kept (16 thrashed with the copy sizes) | engine `verify_graphed`, `mtp_follow`, `GRAPHS_KEPT` | - | bit for bit |
+| a recorded pass at a temperature reads a row's logits when its token is drawn (a 32-row pass kept 12 rows deep reads 12 MB, not 32) | engine `Rows::Card` | - | none |
+| the head (Q6_K) of a wide pass 16 columns a launch: the shared wide Q6_K kernel copied (`ns_q4s_q6k_cols`); `ns_q4s_q80_multi` takes up to 16 columns (off by default: no gain) | silo `fuse.cpp` | `NS_Q4_WIDE_PROD` (1: Q6_K; 2: + Q8_0) | bit for bit (`NS_Q4_WIDE_VERIFY`) |
+| a wide pass's routed experts over the union of its rows' experts: a table of entries of up to 16 slots made on the card, each entry's weights decoded once a chunk of 4 columns | silo `moe.cpp` (`union_index_w`, `ns_q4s_experts_union_w`; the old union templated) | `NS_Q4_MOE_UNION_W` (from 16 rows) | bit for bit (`NS_Q4_WIDE_VERIFY`) |
+
+### A wide pass by part (B70, edit, eager passes, device stamps, ms a pass; `NS_Q4_ECHO_FIX` 16 / 32)
+
+| part | 4 rows (MTP) | 16 rows | 32 rows | 32 rows, union | a row past 4 |
+|---|---|---|---|---|---|
+| routed experts | 5.62 | 18.51 | 35.35 | 30.99 | +1.07 (union +0.91) |
+| DeltaNet | 3.73 | 7.92 | 14.46 | 14.47 | +0.38 |
+| QSA | 2.45 | 6.18 | 11.68 | 11.68 | +0.33 |
+| hyper-connection mixes | 2.41 | 5.64 | 10.23 | 10.23 | +0.28 |
+| routers + ids | 1.18 | 3.44 | 6.42 | 6.42 | +0.19 |
+| shared expert | 0.92 | 2.43 | 4.39 | 4.39 | +0.12 |
+| head (16 columns a launch) | 0.86 | 2.42 (2.24) | 4.81 (4.27) | 4.27 | +0.14 |
+| the MTP block's rows | 0.55 | 1.54 | 2.84 | 2.84 | +0.08 |
+| **whole pass** | **20.17** | **50.90** | **94.48** | **~89** | **+2.6** |
+
+A 32-row pass costs 4.7 one-row passes and keeps up to 32 tokens; the experts (each row its own 8 of 256) are a third of it.
+Tried on the way: the Q8_0 products 16 columns a launch (DeltaNet 7.92 -> 7.85 ms at 16 rows, the mixes 5.64 -> 6.68: their
+260-row matrices make 65 work-groups) - off; the union with 16 columns a lane at once (16 rows 18.5 -> 29.4 ms, 32 rows 35.4
+-> 45.6: its accumulators and column pointers left the registers) - replaced by 4 at a time; entries of 4 slots (32 rows
+31.7 ms) - no better than 16.
+
+### Speed: the baseline against this round (B70, GPU 0)
+
+`bench/ab.sh`: a server a build (`llm serve --ctx 1048576 --parallel 1`, the card's env `NS_Q4_MTP=1 NS_Q4_MTP_DRAFTS=3`),
+the tasks at t0 (code / edit / prose / Q&A / long = the Muse bench's five at 256 tokens; edit900 the 900-token edit; chat,
+zh 200; Rust code 300; doc8k / doc32k / doc110k summaries of 15,821 / 61,478 / 107,471 tokens, 256), then edit900 at t1
+(top_p 0.95, seeds 7 / 8 / 9), interleaved: round 18 the baseline first, round 19 this round first (the final build,
+5758c6ef). tg (round 18 / round 19):
+
+| task | baseline | this round | gain (means) | this round's drafts accepted / made (MTP + copy) |
+|---|---|---|---|---|
+| **edit900** | 174.9 / 174.2 | **260.9 / 261.7** | **+49.9%** | 815 / 873 |
+| **edit (256)** | 176.2 / 175.5 | **252.9 / 253.1** | **+43.9%** | 246 / 250 |
+| **edit900 t1, seed 7** | 162.1 / 162.8 | **233.8 / 236.9** | +44.9% | 816 |
+| **edit900 t1, seed 8** | 162.7 / 162.6 | **201.8 / 202.4** | +24.2% | 802 |
+| **edit900 t1, seed 9** | 162.1 / 162.8 | **249.5 / 249.6** | +53.6% | 816 |
+| code (Python) | 149.3 / 147.3 | 148.2 / 148.3 | 0.0% | 168 / 192 |
+| prose | 108.6 / 109.3 | 111.5 / 112.3 | +2.7% | 120 / 191 |
+| Q&A | 124.8 / 125.4 | 126.3 / 126.7 | +1.1% | 147 / 210 |
+| long (12K question) | 148.2 / 148.5 | 148.8 / 148.9 | +0.3% | 173 / 189 |
+| chat | 114.8 / 113.8 | 117.0 / 117.4 | +2.5% | 101 / 149 |
+| zh | 110.8 / 111.3 | 112.6 / 112.5 | +1.4% | 106 / 150 |
+| Rust code | 148.3 / 149.6 | 150.4 / 151.8 | +1.4% | 199 / 234 |
+| doc8k (16K) | 132.7 / 134.2 | 133.3 / 133.4 | -0.1% | 160 / 194 |
+| doc32k (61K) | 118.3 / 117.0 | 117.1 / 117.5 | -0.6% | 139 / 185 |
+| doc110k (107K) | 118.9 / 118.9 | 119.2 / 119.0 | +0.2% | 142 / 184 |
+
+Rounds 6-7 (the build before the card-speed scaling, the same tasks) agree within 1% on every row (edit900 261.7 / 261.9,
+code 148.5 / 148.3, doc32k 117.6 / 116.9). pp is unchanged: the prompt path is untouched, and the runs' pp moves 3-10%
+with their place in a pair, as rounds 9-10 found (doc110k 2,336 / 2,238 against 2,404 / 2,379). Rounds 3-4 ran a third
+server, this round's build with `NS_Q4_ECHO=0`: its tg is this round's on the tasks without copies (prose 111.1 / 114.8,
+chat 116.5 / 118.7) and the baseline's on the edits (176.0 / 175.6) - the +1-3% on the short tasks is not the echo but the
+graphs kept (48 recordings, not 16: the baseline re-recorded its decode / draft / verify graphs). Those rounds' planner (a
+1.2 margin, no record) lost 5.5% on code and 3.5% on doc32k (12-row copy chains whose first or second guess failed); the
+echo's record, the chain's ramp and the 1.4 margin took that out.
+
+Where the edit's time goes (`NS_Q4_STEPLOG`, `llm generate`, an earlier planner): 61 copy steps of 12-18 rows kept 731 of
+752 guesses (13 tokens a step at 45-60 ms), 14 MTP steps at the file's edit points (3.9 tokens at ~22 ms); the copy steps'
+time is 1.0-1.3 x the cost table (a size's first use records its graph).
+
+### The B65 (GPU 1)
+
+The same bench, the main rows (no doc110k), rounds 20 (baseline first) / 21 (this round first), tg:
+
+| task | baseline | this round | gain |
+|---|---|---|---|
+| **edit900** | 128.2 / 127.7 | **175.5 / 174.7** | **+36.8%** |
+| **edit (256)** | 129.1 / 129.1 | **171.0 / 172.1** | **+33.0%** |
+| edit900 t1, seeds 7 / 8 / 9 | 121.1 / 120.8 / 121.3, 121.3 / 121.2 / 121.8 | 135.9 / 168.5 / 164.1, 135.9 / 168.4 / 164.1 | +12% / +39% / +35% |
+| code (Python) | 107.8 / 108.1 | 108.1 / 108.3 | +0.2% |
+| chat | 79.8 / 79.3 | 81.0 / 81.4 | +1.9% |
+| zh | 93.3 / 93.5 | 94.4 / 94.6 | +1.2% |
+| Rust code | 109.0 / 108.8 | 109.2 / 109.7 | +0.5% |
+| doc8k | 99.3 / 99.3 | 99.1 / 99.4 | 0.0% |
+| doc32k | 95.8 / 95.9 | 95.4 / 96.8 | +0.3% |
+
+A copy step costs the B65 ~1.7 x the B70's where a drafter step costs ~1.4 x (fewer Xe cores for the wide passes), so the
+copy costs are scaled by the card's measured speed (the B70's table x the drafter steps' measured ratio until copy steps
+are measured, steps that recorded a graph left out) - with the B70's table as it was, the B65 lost 3% on code (copy steps
+that only looked cheap) - and a proven echo needs a 1.15 margin, not 1.4 (with 1.4 everywhere the B65's edit900 gained only
+13%: its copy steps' rate is ~1.4 x the drafter's there). Greedy texts: 9 of 11 the baseline's bytes in both rounds - all
+t0 tasks and t1 seed 7; seeds 8 / 9 move with the shared stream as on the B70 (below).
+
+### Exactness
+
+- **`nextsycl llm spec-check --rows R`** (the edit prompt, 40-48 greedy tokens one at a time as the reference, then every
+  offset's R-row verify pass rolled back to its first row, every row's logits compared): R = 4, 6, 8, 12, 16, 32 - **0 rows
+  with any difference** (worst max|diff| / max|ref| 0.00e0) at each width (180, 258, 328, 444, 528, 544 rows); again with
+  the wide kernels and `NS_Q4_WIDE_VERIFY` at 12 / 16 / 32 rows (348 / 400 / 288 rows: 0 differ), with the union of 4
+  columns a lane at 16 and 32 rows (400 / 288 rows: 0 differ).
+- **Kernel checks** (`NS_Q4_WIDE_VERIFY=1`, eager passes): every wide product (16-column Q8_0 `q80_multi`, `q6k_cols`) and
+  every union of experts (gate, up, down) against the 8-column / per-slot kernels on the same inputs: 5,858 + 5,050 + 1,818 +
+  2,025 + 729 comparisons, **0 outputs differ**.
+- **Greedy texts**: every server A/B round - B70 rounds 1-7 and 18-19 (12 tasks at t0), B65 rounds 8-9 and 20-21 (8 tasks)
+  - the same bytes as the baseline's for every t0 task (`table.py`; also this round's build with `NS_Q4_ECHO=0`); every `llm generate` pair in the checks (edit, code,
+  chat, 16K / 61K summaries: the same ids, md5 per run); the 400-token copy runs at fixed 16 / 32 rows the same ids with the
+  wide kernels on and off.
+- **Temperature 1**: `llm generate --temp 1 --seed 7/8/9` (each run its own seeded draws) on the 900-token edit: the same
+  ids as the baseline's at every seed (90daf48e, c2cc508e, 7b518c15). In the server bench the t1 texts of seeds 8 and 9
+  differ: the server draws every request's tokens from one stream, and a step that returns more tokens than the request
+  wants still spent their draws - a 32-row copy step overshoots `max_tokens` by up to 31 draws where the drafter's by 3, so
+  the next request starts at another point of the stream (the baseline's MTP already differs from plain decoding that way;
+  seed 7, the first request after the warm-up, is the same text). The acceptance rule is unchanged (draw-and-match, one draw
+  a committed token).
+- **4-7 MTP drafts** (5-8-row passes), round 8's open "not exact": the cause was the indexer ring (a later row's raw key in
+  a kept cell's slot); spec-check at 6 and 8 rows passes now. They still do not pay; the card keeps 3.
+
+### Tried and dropped
+
+- An uncalibrated echo (any chain of 4+ guesses verified): the replay of step 1 lost 15-60% on every task but the edit.
+- The planner without the echo's record (rounds 1-4: chances from the calibration alone, a 1.1-1.2 margin): -4% on the 16K
+  summary, -5.5% on the Python code task, -3.5% on the 61K summary (a vote of a 6+-token match whose first or second guess
+  failed, at 7-12 rows). A 0.8 charge for an unrecorded size: the edit fell back to 181 (every 256 positions a size records
+  again below 2,048 tokens).
+- The Q8_0 products 16 columns a launch, the union of experts 16 columns a lane (numbers in the table above); entries of 4
+  slots for the union.
+- A copy chain grown from the drafter's guesses (MTP's chain then the echo past it): not built - in the edit the drafter
+  already keeps 3.86 of 4 rows, the copy chain is what is long.
+
+### What is left after round 11
+
+- **A wide pass's routed experts**: a third of a 32-row pass (31 ms of ~89 with the union), the per-slot kernel at the
+  card's bandwidth. The union reads each distinct expert once but its work-groups do 4 columns at a time; a kernel that
+  decodes an expert's rows once for all its columns with the per-slot kernel's parallelism (or bit-exact DPAS on the
+  int8 dots, as museglimmer's kfrag) is what would make 32 rows cheap - the replay put the edit near +100-150% at 0.8-1.2
+  ms a row against today's 2.6.
+- The other per-row costs of a wide pass: DeltaNet +0.38 ms a row, QSA +0.33, the mixes +0.28, the routers +0.19 (the
+  router's and indexer's oneMKL products stay one row at a time: their one-row numbers are oneMKL's).
+- t1 in the server: a long copy step overshoots `max_tokens` by its draws (the shared stream: the next request's text
+  moves); a step told the request's remaining tokens would end the chain there.
+- The two-tier session (past ~166K cells): a wide pass's later row groups read their host picks over PCIe (the picked-pool
+  cache serves the first group only: its rows' bound is the pass's first position) - not measured; the doc110k prompt is
+  in the VRAM tier.
+- The cost table's shape (its 2.6 ms a row past 8) is the B70's on both cards, only its scale measured; the B65's wide
+  passes grow faster with the rows (a copy step ~1.7 x the B70's, a drafter step ~1.4 x).
+- Not measured: DFlash with the wide passes (its 8-row passes take the same few-row path; copy drafts are off with it),
+  pictures (a session with pictures runs eager passes; the echo works on its token ids, pictures' cells never match).
