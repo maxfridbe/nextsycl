@@ -592,6 +592,11 @@ pub struct Decoder {
     /// (Qwen4::plan_copy); 0: none measured yet
     mtp_tok: f64,
     mtp_ms: f64,
+    /// the echo's record in this conversation: the chances it claimed for the guesses that were tested (every step's chain
+    /// against the tokens the step committed, copy steps or not) and how many were right - the planner scales its chances
+    /// by (right + ECHO_PRIOR) / (claimed + ECHO_PRIOR)
+    echo_claimed: f64,
+    echo_right: f64,
 }
 
 /// Whether decoders index their conversation for copy drafts: NS_Q4_ECHO (default 1) with the MTP drafter on (NS_Q4_MTP:
@@ -603,10 +608,10 @@ fn echo_on() -> bool {
 
 impl Decoder {
     pub fn new(logits: Vec<f32>) -> Decoder {
-        Decoder { logits: Some(logits), next: None, echo: None, drafted: 0, accepted: 0, mtp_tok: 0.0, mtp_ms: 0.0 }
+        Decoder { logits: Some(logits), next: None, echo: None, drafted: 0, accepted: 0, mtp_tok: 0.0, mtp_ms: 0.0, echo_claimed: 0.0, echo_right: 0.0 }
     }
     pub fn after(next: u32) -> Decoder {
-        Decoder { logits: None, next: Some(next), echo: None, drafted: 0, accepted: 0, mtp_tok: 0.0, mtp_ms: 0.0 }
+        Decoder { logits: None, next: Some(next), echo: None, drafted: 0, accepted: 0, mtp_tok: 0.0, mtp_ms: 0.0, echo_claimed: 0.0, echo_right: 0.0 }
     }
     pub fn pending(&mut self) -> Option<u32> {
         self.next.take()
@@ -774,9 +779,13 @@ enum Rows {
 const PLAN_EMA: f64 = 0.05;
 /// a copy chain is verified instead of the drafter's when it is expected to keep this much more a millisecond (its tokens
 /// are guesses of a vote, the drafter's measured)
-const COPY_MARGIN: f64 = 1.2;
+const COPY_MARGIN: f64 = 1.4;
 /// a copy chain's first guess needs at least this chance (echo::chance: a match of 6+ tokens whose votes mostly agree)
 const COPY_FIRST: f32 = 0.8;
+/// a conversation's first copy chain has at most this many guesses, two more for every echo guess right in it so far
+const COPY_RAMP: usize = 4;
+/// the weight of the planner's prior trust in the echo (a claimed chance's worth of guesses right as claimed)
+const ECHO_PRIOR: f64 = 3.0;
 /// a copy step that records its size's verify graph first costs about this much of a pass more (B70: a 5-row step 31 ms with
 /// its recording, 22 without)
 const COPY_RECORD: f64 = 0.3;
@@ -4194,7 +4203,7 @@ impl<'g> Qwen4<'g> {
                 let k = self.drafting(s);
                 let step0 = std::time::Instant::now();
                 let p0 = s.pos;
-                let copy = self.plan_copy(s, d);
+                let (copy, chain) = self.plan_copy(s, d);
                 let drafted = copy.is_none();
                 let (drafts, pre) = match copy {
                     Some(c) => (c, false),
@@ -4309,9 +4318,22 @@ impl<'g> Qwen4<'g> {
                     let mut r = self.copy_ratio.lock().unwrap();
                     *r = ema(*r, ms / self.copy_ms(k + 1));
                 }
+                // the echo's record: its chain's likelier guesses (a chance of 0.5 or more: the ones a copy step is made of) against
+                // the committed tokens (guess i is the token after out[..i]), while they agree
+                for (v, &tk) in chain.iter().zip(out.iter()) {
+                    if echo::chance(v) < 0.5 {
+                        break;
+                    }
+                    d.echo_claimed += echo::chance(v) as f64;
+                    if v.tok != tk {
+                        break;
+                    }
+                    d.echo_right += 1.0;
+                }
                 if let Some(f) = &self.steplog {
                     use std::io::Write;
-                    let _ = writeln!(f.lock().unwrap(), "{p0} {} rows={} kept={} ms={ms:.2}", if drafted { "mtp" } else { "copy" }, k + 1, out.len());
+                    let _ = writeln!(f.lock().unwrap(), "{p0} {} rows={} kept={} ms={ms:.2} echo={:.2}", if drafted { "mtp" } else { "copy" }, k + 1, out.len(),
+                                     (d.echo_right + ECHO_PRIOR) / (d.echo_claimed + ECHO_PRIOR));
                 }
                 d.next = Some(y);
                 Ok(out)
@@ -4337,26 +4359,37 @@ impl<'g> Qwen4<'g> {
     /// is expected to keep a millisecond are most (each guess's chance echo::chance; a pass's time copy_ms x the measured
     /// ratio) - when that beats the drafter's chain (this conversation's measured tokens a step / step time; before any,
     /// MTP_TOK0 and the cost table). None: the drafter's chain
-    fn plan_copy(&self, s: &Session, d: &Decoder) -> Option<Vec<u32>> {
+    fn plan_copy(&self, s: &Session, d: &Decoder) -> (Option<Vec<u32>>, Vec<echo::Vote>) {
         if self.echo_rows < 2 || self.dflash.is_some() {
-            return None;
+            return (None, Vec::new());
         }
-        let ec = d.echo.as_ref()?;
-        let m = s.mtp.as_ref()?;
+        let (Some(ec), Some(m)) = (d.echo.as_ref(), s.mtp.as_ref()) else { return (None, Vec::new()) };
         let room = s.max_ctx.saturating_sub(s.pos + 1);
         // (without the room for wide passes: the snapshots' rows)
         let most = if m.wide.is_empty() { self.vmax() } else { self.echo_rows - 1 };
         let depth = most.min(room);
         if depth == 0 {
-            return None;
+            return (None, Vec::new());
         }
         let ch = ec.chain(depth);
-        if ch.first().is_none_or(|v| echo::chance(v) < COPY_FIRST && env_f64("NS_Q4_ECHO_FIX").is_none()) {
-            return None;
-        }
+        let pick = self.plan_chain(s, d, &ch);
+        (pick, ch)
+    }
+
+    /// plan_copy's cut of the echo's chain `ch` (None: the drafter's chain)
+    fn plan_chain(&self, s: &Session, d: &Decoder, ch: &[echo::Vote]) -> Option<Vec<u32>> {
         // (NS_Q4_ECHO_FIX=N: every chain of at least N - 1 guesses verified at N rows - a timing aid)
         if let Some(fix) = env_f64("NS_Q4_ECHO_FIX").map(|v| v as usize).filter(|v| *v >= 2) {
             return (ch.len() + 1 >= fix).then(|| ch[..fix - 1].iter().map(|v| v.tok).collect());
+        }
+        // the echo's chances scaled by its record in this conversation (a text that repeats phrases but not spans: down)
+        let trust = (d.echo_right + ECHO_PRIOR) / (d.echo_claimed + ECHO_PRIOR);
+        let chance = |v: &echo::Vote| (echo::chance(v) as f64 * trust).min(1.0);
+        // (a conversation's copy chains grow with the echo's right guesses in it: a text that only looks like a copy costs a
+        // short pass before its record says so)
+        let ch = &ch[..ch.len().min(COPY_RAMP + 2 * d.echo_right as usize)];
+        if ch.first().is_none_or(|v| chance(v) < COPY_FIRST as f64) {
+            return None;
         }
         let ratio = *self.copy_ratio.lock().unwrap();
         // (a size whose verify pass is not recorded for these positions yet: its first step also records it, about half a
@@ -4372,7 +4405,7 @@ impl<'g> Qwen4<'g> {
         };
         let (mut best, mut bk, mut reach, mut kept) = (0.0f64, 0usize, 1.0f64, 1.0f64);
         for (i, v) in ch.iter().enumerate() {
-            reach *= echo::chance(v) as f64;
+            reach *= chance(v);
             kept += reach;
             if !COPY_ROWS.contains(&(i + 2)) {
                 continue;
