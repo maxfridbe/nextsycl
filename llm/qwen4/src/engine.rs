@@ -777,9 +777,15 @@ enum Rows {
 
 /// the planner's running means' weight for a new step (plan_copy)
 const PLAN_EMA: f64 = 0.05;
+/// the card-speed ratios' weight for a new step (copy_scale: a few clean steps of a kind set it)
+const RATIO_EMA: f64 = 0.2;
 /// a copy chain is verified instead of the drafter's when it is expected to keep this much more a millisecond (its tokens
 /// are guesses of a vote, the drafter's measured)
 const COPY_MARGIN: f64 = 1.4;
+/// the margin once the echo has been right COPY_PROVEN times in the conversation and as often as it claimed (B65: a copy
+/// step costs 1.7 x the B70's where a drafter step 1.4 x - the 1.4 margin held the edit's copies back there)
+const COPY_MARGIN_PROVEN: f64 = 1.15;
+const COPY_PROVEN: f64 = 16.0;
 /// a copy chain's first guess needs at least this chance (echo::chance: a match of 6+ tokens whose votes mostly agree)
 const COPY_FIRST: f32 = 0.8;
 /// a conversation's first copy chain has at most this many guesses, two more for every echo guess right in it so far
@@ -953,8 +959,11 @@ pub struct Qwen4<'g> {
     /// copy drafts (NS_Q4_ECHO, on by default with the MTP drafter): the most rows a copy chain's verify pass has
     /// (NS_Q4_ECHO_ROWS, default 32; 0 off)
     echo_rows: usize,
-    /// copy steps' measured time against the cost table (Qwen4::copy_ms), a running mean
-    copy_ratio: Mutex<f64>,
+    /// copy steps' measured time against the cost table (Qwen4::copy_ms), a running mean, and the copy steps measured
+    copy_ratio: Mutex<(f64, u64)>,
+    /// the drafter's steps' measured time against the same table (its verify pass + its drafts): the card's speed before a
+    /// copy step is measured (the table is the B70's: the B65 runs ~1.4 x)
+    dev_ratio: Mutex<f64>,
     /// (copy steps, guesses verified, accepted)
     echo_count: Mutex<(u64, u64, u64)>,
     /// NS_Q4_STEPLOG=FILE: a line a drafting step (position, kind, rows, tokens kept, wall ms)
@@ -1413,7 +1422,8 @@ impl<'g> Qwen4<'g> {
             mtp_count: Mutex::new((0, 0, 0)),
             few_max: AtomicUsize::new(FEW),
             echo_rows,
-            copy_ratio: Mutex::new(1.0),
+            copy_ratio: Mutex::new((1.0, 0)),
+            dev_ratio: Mutex::new(1.0),
             echo_count: Mutex::new((0, 0, 0)),
             steplog: env_str("NS_Q4_STEPLOG").and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new),
             wide_prods: env_f64("NS_Q4_WIDE_PROD").map_or(1, |v| v as usize),
@@ -1559,8 +1569,8 @@ impl<'g> Qwen4<'g> {
         }))
         .chain((self.echo_rows > 1).then(|| {
             let (st, d, a) = *self.echo_count.lock().unwrap();
-            format!("[copy drafts: {st} steps, {a} of {d} guesses accepted ({:.2} tokens a step); a copy step's time {:.2} x the table's]", (a + st) as f64 / st.max(1) as f64,
-                    *self.copy_ratio.lock().unwrap())
+            format!("[copy drafts: {st} steps, {a} of {d} guesses accepted ({:.2} tokens a step); a copy step's time {:.2} x the table's, a drafter step's {:.2} x]",
+                    (a + st) as f64 / st.max(1) as f64, self.copy_ratio.lock().unwrap().0, *self.dev_ratio.lock().unwrap())
         }))
         .chain(self.mtp_prof.as_ref().map(|p| {
             let p = p.lock().unwrap();
@@ -4203,6 +4213,7 @@ impl<'g> Qwen4<'g> {
                 let k = self.drafting(s);
                 let step0 = std::time::Instant::now();
                 let p0 = s.pos;
+                let recs0 = self.graph_count.lock().unwrap().1;
                 let (copy, chain) = self.plan_copy(s, d);
                 let drafted = copy.is_none();
                 let (drafts, pre) = match copy {
@@ -4306,17 +4317,25 @@ impl<'g> Qwen4<'g> {
                 // copy steps' time against the cost table
                 let ms = step0.elapsed().as_secs_f64() * 1e3;
                 let ema = |old: f64, x: f64| if old > 0.0 { old + PLAN_EMA * (x - old) } else { x };
+                // (the card's speed from the steps that recorded no graph: a recording is an outlier of its own)
+                let clean = self.graph_count.lock().unwrap().1 == recs0;
+                let fast = |old: f64, x: f64| old + RATIO_EMA * (x - old);
                 if drafted {
                     // (from the prior: one step's luck moves the means little)
                     if d.mtp_ms <= 0.0 {
                         d.mtp_tok = MTP_TOK0;
-                        d.mtp_ms = self.copy_ms(self.mtp_drafts + 1) * *self.copy_ratio.lock().unwrap() + MTP_DRAFT_MS * self.mtp_drafts as f64;
+                        d.mtp_ms = self.mtp_prior_ms();
                     }
                     d.mtp_tok = ema(d.mtp_tok, out.len() as f64);
                     d.mtp_ms = ema(d.mtp_ms, ms);
-                } else {
+                    if clean {
+                        let mut r = self.dev_ratio.lock().unwrap();
+                        *r = fast(*r, ms / (self.copy_ms(k + 1) + MTP_DRAFT_MS * k as f64));
+                    }
+                } else if clean {
+                    let dev = *self.dev_ratio.lock().unwrap();
                     let mut r = self.copy_ratio.lock().unwrap();
-                    *r = ema(*r, ms / self.copy_ms(k + 1));
+                    *r = (fast(if r.1 > 0 { r.0 } else { dev }, ms / self.copy_ms(k + 1)), r.1 + 1);
                 }
                 // the echo's record: its chain's likelier guesses (a chance of 0.5 or more: the ones a copy step is made of) against
                 // the committed tokens (guess i is the token after out[..i]), while they agree
@@ -4346,6 +4365,18 @@ impl<'g> Qwen4<'g> {
             }
             (None, None) => Err(e("a decoder with nothing to draw from")),
         }
+    }
+
+    /// The cost table's scale for copy steps: their own measured ratio once there is one, before it the drafter steps' (the
+    /// card's speed)
+    fn copy_scale(&self) -> f64 {
+        let (r, n) = *self.copy_ratio.lock().unwrap();
+        if n > 0 { r } else { *self.dev_ratio.lock().unwrap() }
+    }
+
+    /// The drafter's step time a conversation assumes before measuring its own (ms)
+    fn mtp_prior_ms(&self) -> f64 {
+        (self.copy_ms(self.mtp_drafts + 1) + MTP_DRAFT_MS * self.mtp_drafts as f64) * *self.dev_ratio.lock().unwrap()
     }
 
     /// The time a copy chain's verify step of `t` rows takes on the B70 at ~16K tokens (ms: round 11's device-stamped passes
@@ -4391,7 +4422,7 @@ impl<'g> Qwen4<'g> {
         if ch.first().is_none_or(|v| chance(v) < COPY_FIRST as f64) {
             return None;
         }
-        let ratio = *self.copy_ratio.lock().unwrap();
+        let ratio = self.copy_scale();
         // (a size whose verify pass is not recorded for these positions yet: its first step also records it, about half a
         // pass more)
         let recorded = |t: usize| {
@@ -4417,9 +4448,11 @@ impl<'g> Qwen4<'g> {
             }
         }
         // the drafter's chain: this conversation's running means, from a prior of MTP_TOK0 tokens at the table's time
-        let prior = (MTP_TOK0, self.copy_ms(self.mtp_drafts + 1) * ratio + MTP_DRAFT_MS * self.mtp_drafts as f64);
+        let prior = (MTP_TOK0, self.mtp_prior_ms());
         let (mt, mm) = if d.mtp_ms > 0.0 { (d.mtp_tok, d.mtp_ms) } else { prior };
-        (bk > 0 && best > COPY_MARGIN * mt / mm).then(|| ch[..bk].iter().map(|v| v.tok).collect())
+        // (an echo this conversation has shown right - a copy in progress - needs a smaller margin)
+        let margin = if trust >= 0.95 && d.echo_right >= COPY_PROVEN { COPY_MARGIN_PROVEN } else { COPY_MARGIN };
+        (bk > 0 && best > margin * mt / mm).then(|| ch[..bk].iter().map(|v| v.tok).collect())
     }
 
     // ---- checkpoints
