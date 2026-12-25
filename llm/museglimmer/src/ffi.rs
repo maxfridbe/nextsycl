@@ -8,6 +8,9 @@ use std::sync::OnceLock;
 type G = *mut c_void;
 type P = *const c_void;
 type M = *mut c_void;
+/// ns_mg_top16_scratch (T) and ns_mg_top16 (x, ids, vals, T, n, scratch)
+type Top16Scratch = unsafe extern "C" fn(i64) -> usize;
+type Top16 = unsafe extern "C" fn(G, *const f32, *mut i32, *mut f32, i64, i64, M) -> c_int;
 
 #[allow(clippy::type_complexity)]
 pub struct Api {
@@ -203,7 +206,7 @@ pub struct Silo {
     /// post_rms_xq's arguments (C at most 8192)
     pub post_rms_xq_r: Option<unsafe extern "C" fn(G, *const f32, *const f32, f32, *mut f32, *const f32, f32, M, i64, i64) -> c_int>,
     /// the drafter's 16 candidates a row and their values (x, ids, vals, T, n, scratch: top16_scratch(T) bytes)
-    pub top16: Option<(unsafe extern "C" fn(i64) -> usize, unsafe extern "C" fn(G, *const f32, *mut i32, *mut f32, i64, i64, M) -> c_int)>,
+    pub top16: Option<(Top16Scratch, Top16)>,
 }
 
 /// The silo's library: named after the engine's directory (the architecture's name has a dash)

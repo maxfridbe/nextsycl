@@ -513,7 +513,7 @@ impl TreeCfg {
             echo_base: var("NS_MG_ECHO_BASE").and_then(|v| v.parse().ok()).unwrap_or(0.7),
             echo_max: var("NS_MG_ECHO_MIX").is_some_and(|v| v == "max"),
             echo_deep: var("NS_MG_ECHO_DEEP").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_ECHO_DEEP),
-            line_first: var("NS_MG_TREE_LINE").map_or(true, |v| v != "0"),
+            line_first: var("NS_MG_TREE_LINE").is_none_or(|v| v != "0"),
             accept_match: var("NS_MG_TREE_ACCEPT").is_some_and(|v| v == "match"),
             sel_scale: var("NS_MG_SEL_SCALE").is_some_and(|v| v == "1"),
             plan,
