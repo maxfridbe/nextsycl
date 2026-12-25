@@ -127,7 +127,9 @@ The 929K read at 90% was stopped (another 85 minutes of the B70); the 1M-class c
 ## Speed on the B70
 
 `nextsycl llm bench` (benchy v1: the 20-token request and the document at 2K / 8K / 37K; greedy, 256 new tokens; a
-card's own server at its ctx; the 1.0 cards' prompts count more tokens because 1.0's template carries a long persona):
+card's own server at its ctx; the 1.0 cards' prompts count more tokens because 1.0's template carries a long persona).
+These runs predate the draft trees (2026-12-24) and the verify products (2026-12-25): the drafted cards' tg is higher
+now and plain decode on the K-quant cards up to ~10% higher (INT4 on a drafter card 27.7 -> 30.4; Q8_0 the same) (sections below); pp is unchanged (the prompt path's products are the same):
 
 | card (B70) | ctx | ~0.2-0.6K pp / tg | 2.2-2.5K pp / tg | 6.8-7.6K pp / tg | 32-37K pp / tg |
 |---|---|---|---|---|---|
@@ -243,12 +245,193 @@ What it says:
   drafter sees the target's features of the whole context and copies a file well already (the line alone reaches 10
   tokens a step on the edit), and in 16 nodes an echo child displaces a selector child. Off by default.
 - **32 nodes** keep 5-30% more tokens a step (an edit 13.4 vs 11.1) but a 32-row pass costs 1.5 x a 16-row one: slower
-  until the products unpack once for both groups (open).
+  until the products unpack once for both groups (2026-12-25: they do, a 32-row pass 1.24 x a 16-row one, and 32 nodes
+  still lose - "Verify products, planners and the echo" below).
 - Against Sneo's 3090 numbers: our plain decode is 28.5 tg (Sneo 54: the 3090's 936 GB/s against the B70's 608, and its
   CUDA products), the tree 77 at temperature 1 (Sneo 225, with 32 cheap rows and a fitted planner).
 
 The tree is built in 0.04-0.08 ms a step (host); the rows' move-down runs in ~half the steps (a path off the first
 children). Runs: hardac1 `~/src/mgtree-bench` (run.sh, ask.py, table.py; results-*.jsonl).
+
+## Verify products, planners and the echo (2026-12-25)
+
+A round on the ideas of nextcuda's port of the same model (deepthought1's write-up; its code read for ideas only, nothing
+copied): products that decode the weights straight into the matrix unit's operands, Sneo's fitted planner, the echo.
+Every run below is from one UTC day (the template writes the date into the prompt), the B70 alone, the INT4-Q4_K card +
+drafter unless named, tq8 caches, chunks of 2,048. pp = prompt, tg = generation (tok/s).
+
+### The products at verify widths
+
+The K-quant product (kq.cpp kmmvq) unpacked each lane's weight row into local memory and loaded it back as the DPAS's B
+operand - an identity on the registers: the packed B layout holds a column's 32 values as 8 dwords, which is what the lane
+already has. The new one (`kfrag`, the default; NS_MG_KQ_FRAG=0 the old) hands the registers to the instruction through
+its built-in (`intel_sub_group_i8_i8_matrix_mad_k32`, cl_intel_subgroup_matrix_multiply_accumulate, declared in the
+silo's dpas.hpp; joint_matrix only loads operands from memory) and the tokens' quants as block reads: no tile, no
+barrier. Tokens in tiles of 8 rows, the last of 1, 2, 4 or 8 (a shorter instruction for fewer tokens: a 12-token pass is
+8 + 4), two sets of sub-groups a work-group from 2 tokens on (the second reads the tokens' quants from the cache). Q8_0
+(mmvq.cpp): 17-32 columns in one work-group, the weight tile loaded once for both groups of 16 (was two work-groups).
+
+**Exactness.** The same groups a sub-group in the same order, the same float steps (fma(dot, row scale x token scale,
+sum), the minimums apart, then the subtraction) and the same sum of the sub-groups' parts: every output is the old
+kernel's bit for bit at every count of tokens. `llm kernels` now times every distinct matrix of a file and compares the
+default to the reference (`ns_mg_kr_mmvq_ref`, `ns_mg_mmvq_ref`) at 1..32 columns: equal on every matrix of the INT4,
+Q6_K and Q8_0 files. `llm spec-check`: trees of 16, 21 and 32 nodes 0 of 64 path rows differ; the line at 12 rows 0 of
+348, at 16 rows 0 of 400. The greedy text of every run below (5 tasks x 256 tokens, edit and code x 900) is byte for byte
+the same with the old products and the new and in every tree configuration.
+
+`llm kernels` (GB/s of weights; kfrag / the old kernel, one session):
+
+| matrix | 1 | 2 | 8 | 16 | 24 | 32 |
+|---|---|---|---|---|---|---|
+| INT4 ffn_gate 19968 x 6656 | 522 / 482 | 527 / 480 | 500 / 472 | 453 / 403 | 379 / 236 | 350 / 233 |
+| INT4 ffn_down 6656 x 19968 | 451 / 467 | 444 / 475 | 427 / 473 | 375 / 401 | 307 / 235 | 289 / 234 |
+| INT4 output 202048 x 6656 | 569 / 522 | 570 / 521 | 545 / 513 | 502 / 430 | 415 / 235 | 377 / 232 |
+| Q6_K ffn_gate | 542 / 477 | 537 / 475 | 514 / 471 | 466 / 405 | 402 / 235 | 364 / 232 |
+| Q6_K ffn_down | 529 / 510 | 507 / 501 | 502 / 501 | 438 / 437 | 367 / 248 | 370 / 246 |
+| Q8_0 ffn_down | 554 / 554 | 555 / 553 | 549 / 548 | 547 / 546 | 519 / 441 | 516 / 440 |
+
+(The small matrices read faster than memory here: they stay in the cache over the bench's repeats.) The INT4 ffn_down
+is the one matrix the old kernel reads faster up to 16 tokens, so Q4_K rows of 16,384+ inputs (the target's down, the
+drafter's down and fc) keep it there (NS_MG_KQ_REF_K, default 16384; 0: kfrag everywhere; the same sums either way):
+every verify pass 0.2-0.9 ms faster, tg +2% at both temperatures (below). Past 16 tokens the products are still ~35%
+under one token's speed: per token and row the float steps (a conversion, the scale product, two fused multiply-adds)
+are fixed by the bits.
+
+**A verify pass** (`llm generate`, prose, a step's pass: 1 row without drafts, 2-16 the line, 24/32 trees grown full;
+ms, the old products -> the new):
+
+| rows | 1 | 2 | 4 | 8 | 12 | 16 | 24 | 32 |
+|---|---|---|---|---|---|---|---|---|
+| ms | 36.3 -> 33.1 | 36.9 -> 33.8 | 37.0 -> 34.7 | 38.0 -> 36.0 | 43.0 -> 38.6 | 44.2 -> 40.4 | 64.0 -> 47.2 | 64.8 -> 50.1 |
+| x one row (new) | 1.00 | 1.02 | 1.05 | 1.09 | 1.17 | 1.22 | 1.43 | 1.51 |
+
+(Rows past 1 also gain the pass's q and k normed straight from the stacked q/k/v/gate product, two copies a layer fewer.)
+Plain decode on a drafter card (NS_MG_DRAFTS=0): tg 27.7 -> 30.4.
+
+**Tried and dropped** (each checked bit for bit, timed in `llm kernels`): two row tiles a sub-group sharing the tokens'
+loads (spills: 16 tokens 434 -> 333 GB/s); the minimums' sums in a second pass to free registers for that (32 tokens 184);
+the scales read as words (5% slower to 16 tokens); the next step's weights loaded ahead (no gain to 16, spills past); four
+sets a work-group (as two).
+
+### Speed (5 tasks, 256 tokens, as "Draft trees" above; temperature 1 seeds 7, 8, 9)
+
+| config | code | edit | prose | Q&A | long doc | mean tg |
+|---|---|---|---|---|---|---|
+| **temperature 0** | tg / len | | | | | |
+| tree 16, the old products (the build before this round) | 77.0 / 5.33 | 101.0 / 7.76 | 59.7 / 3.32 | 72.1 / 3.76 | 86.3 / 5.95 | 79.2 |
+| tree 16, the old products (NS_MG_KQ_FRAG=0), the rest of this round (run beside the final) | 78.8 / 5.33 | 101.5 / 7.76 | 60.5 / 3.32 | 72.9 / 3.76 | 89.3 / 5.95 | 80.6 |
+| tree 16, the first new products (the rows below ran with them) | 80.1 / 5.33 | 103.0 / 7.76 | 61.5 / 3.32 | 74.1 / 3.76 | 90.4 / 5.95 | 81.8 |
+| tree 16, the final products, down on the reference (NS_MG_KQ_REF_K=0) | 82.7 / 5.33 | 106.3 / 7.76 | 63.5 / 3.32 | 76.5 / 3.76 | 93.0 / 5.95 | 84.4 |
+| **tree 16, the final products** | 84.3 / 5.33 | 108.3 / 7.76 | 64.8 / 3.32 | 78.0 / 3.76 | 94.4 / 5.95 | **86.0** (+8.6%) |
+| tree 8 | 77.2 / 3.82 | 99.1 / 5.02 | 65.0 / 3.08 | 72.3 / 3.24 | 87.4 / 4.65 | 80.2 |
+| tree 12 | 83.9 / 4.92 | 103.7 / 5.45 | 61.2 / 3.20 | 72.1 / 3.56 | 88.2 / 5.45 | 81.8 |
+| tree 24 | 74.2 / 4.57 | 98.1 / 6.74 | 57.1 / 3.51 | 70.7 / 4.06 | 79.0 / 6.40 | 75.8 |
+| tree 32 | 67.7 / 4.65 | 88.9 / 7.76 | 51.2 / 3.51 | 68.5 / 4.41 | 72.3 / 6.56 | 69.7 |
+| tree 32, Sneo's planner + floors | 75.3 / 4.92 | 95.2 / 6.24 | 56.5 / 3.08 | 68.0 / 3.76 | 74.2 / 5.12 | 73.8 |
+| tree 32 cut by measured costs | 80.3 / 4.41 | 105.8 / 7.31 | 60.5 / 3.32 | 74.4 / 3.88 | 87.0 / 5.95 | 81.6 |
+| the same, Sneo's planner | 77.2 / 4.65 | 98.0 / 4.92 | 55.9 / 2.61 | 68.8 / 3.28 | 78.0 / 4.34 | 75.6 |
+| tree 16 + echo (max) | 84.1 / 5.45 | 108.6 / 6.92 | 62.0 / 3.24 | 75.5 / 3.71 | 95.2 / 6.10 | 85.1 |
+| **temperature 1** | | | | | | |
+| tree 16, the old products (the build before this round) | 65.6 / 3.56 | 109.6 / 6.56 | 56.8 / 3.10 | 66.7 / 3.73 | 70.2 / 4.71 | 73.8 |
+| tree 16, the old products (NS_MG_KQ_FRAG=0), the rest of this round | 67.5 / 3.56 | 111.1 / 6.56 | 57.9 / 3.10 | 67.3 / 3.73 | 71.8 / 4.71 | 75.1 |
+| tree 16, the first new products | 68.6 / 3.56 | 112.6 / 6.56 | 58.8 / 3.10 | 68.4 / 3.73 | 72.7 / 4.71 | 76.2 |
+| tree 16, the final products, NS_MG_KQ_REF_K=0 | 70.8 / 3.56 | 116.1 / 6.56 | 60.7 / 3.10 | 70.6 / 3.73 | 74.7 / 4.71 | 78.6 |
+| **tree 16, the final products** | 72.2 / 3.56 | 118.4 / 6.56 | 61.9 / 3.10 | 71.9 / 3.73 | 75.8 / 4.71 | **80.0** (+8.4%) |
+| tree 8 | 73.2 / 3.38 | 100.7 / 5.05 | 59.7 / 2.80 | 70.9 / 3.35 | 82.0 / 4.29 | 77.3 |
+| tree 12 | 63.2 / 3.38 | 100.5 / 5.41 | 63.0 / 3.15 | 75.7 / 3.86 | 67.5 / 4.24 | 74.0 |
+| tree 24 | 65.9 / 4.27 | 109.4 / 6.92 | 53.6 / 3.13 | 63.1 / 3.90 | 63.2 / 5.61 | 71.0 |
+| tree 32 | 55.7 / 3.62 | 87.8 / 7.46 | 51.7 / 3.40 | 57.6 / 3.84 | 52.0 / 4.60 | 61.0 |
+| tree 32, Sneo's planner + floors | 66.7 / 3.78 | 93.6 / 6.56 | 55.8 / 3.12 | 68.7 / 4.00 | 64.1 / 5.15 | 69.8 |
+| tree 32 cut by measured costs | 74.1 / 3.94 | 83.8 / 5.37 | 49.8 / 2.61 | 64.0 / 3.48 | 73.8 / 4.54 | 69.1 |
+| the same, Sneo's planner | 70.5 / 3.41 | 110.3 / 6.10 | 64.3 / 3.12 | 71.6 / 3.71 | 65.1 / 3.78 | 76.4 |
+| tree 16 + echo (max) | 68.5 / 3.48 | 98.5 / 6.05 | 58.9 / 2.98 | 70.3 / 3.64 | 76.9 / 4.92 | 74.6 |
+
+(The final products against the old ones run side by side: +6.7% / +6.5%; against the build before this round +8.6% /
++8.4%, the rest being the q / k copies gone. Two runs of tree 16 on different servers: 81.6 / 81.8 and 76.0 / 76.2; the
+final build on two servers: every task within 0.02 tok/s. "The first new products" are kfrag before the
+partial last tile: rewriting it with the last tile apart compiled faster - the 16-row pass 42.7 -> 41.2 ms with the q / k
+copies gone - and the INT4 down on the reference added 2%.) At temperature 1 a task moves by 5-10% from one set of seeds
+to the next (tree 8's long doc 82.0 against 72.7 is a seed effect, not the tree): only differences of several percent in
+the mean count.
+
+What it says:
+- **The products** gain 8.6% at temperature 0 and 8.4% at 1 (the 16-row pass 44.2 -> 40.4 ms, the drafter's 16-row
+  products alike), the text unchanged.
+- **32 nodes still lose.** A 32-row pass now costs 1.24 x a 16-row one (was 1.47 x), but 32 nodes keep only ~5% more
+  tokens a step (prose 3.51 against 3.32, Q&A 4.41 against 3.76, code 4.65 against 5.33 - a step's boundary moves the next
+  draft), so 16 stays the default. Sizes 8-16 are within ~3%; 24 loses.
+- **Sneo's planner** (NS_MG_PLAN=net: its 15-32-4 network on the lattice's 16 candidates, the echo's vote and the
+  target's recent entropy, weights fitted for its own setup; floors 0.01 / 0.03 / 0.05 at 8 / 16 / 24 nodes) prices the
+  children worse than the selector's softmax here: shorter accepted runs (edit 6.24 against 7.76) in bigger trees.
+- **The cut by measured costs** (NS_MG_TREE_GROW=cost: grown to 32, cut at 8 / 16 / 24 / 32 rows where the expected
+  tokens a millisecond are most, the passes' costs measured as it runs) ties the 16-node tree at temperature 0 and loses
+  at temperature 1, where the drawn child's value (its acceptance guess) misprices the deeper nodes.
+
+### The echo
+
+Ours voted as nextcuda's (each earlier place of the last pair, by its match's length squared) but blended its token into
+the selector's chances, from 3 tokens on. NS_MG_ECHO_MIX=max (new) offers it at the larger of its own chance (0.3 / 0.5 /
+0.65 / 0.8 / 0.9 for a match of 2 / 3 / 4-5 / 6-11 / 12+ tokens, times its share of the votes) and the selector's, from a
+pair on, the other children untouched. The edit and the code task at 900 new tokens (tg / len; temperature 1 seeds 7, 8,
+9; the last two rows seeds 7 to 11):
+
+| config | edit t0 | edit t1 | code t0 | code t1 |
+|---|---|---|---|---|
+| tree 16 | 193.0 / 11.25 | 171.1 / 10.23 | 99.5 / 5.03 | 85.3 / 4.49 |
+| tree 16 + echo (blend) | 189.1 / 10.47 | 192.0 / 11.49 | 94.0 / 4.71 | 87.8 / 4.69 |
+| tree 16 + echo (max) | 195.6 / 11.39 | 204.3 / 11.89 | 100.6 / 5.03 | 97.7 / 5.09 |
+| tree 32 + echo (blend) | 200.5 / 13.43 | 150.7 / 9.93 | 81.4 / 5.17 | 79.8 / 5.20 |
+| tree 32 + echo (max) | 204.1 / 14.75 | 172.6 / 11.79 | 83.9 / 5.33 | 85.3 / 5.59 |
+| tree 32 cut by costs + echo (blend) | **220.4** / 13.04 | 181.7 / 10.76 | 90.7 / 4.86 | 92.6 / 4.83 |
+| tree 32 cut by costs + echo (max) | 209.7 / 14.29 | 193.0 / 12.05 | 94.2 / 5.14 | 111.1 / 5.76 |
+| tree 16 (seeds 7-11) | | 180.2 / 10.51 | | 88.4 / 4.62 |
+| tree 16 + echo (max) (seeds 7-11) | | 168.4 / 9.64 | | 84.0 / 4.42 |
+
+Why ours did not gain like nextcuda's (12-15 x on edits): their edits run echo chains up to 31 deep in 32-row passes, and
+their ratios are against a plain decode held to their tile products' arithmetic. Here the DFlash drafter already copies
+a file 11 tokens a step at 16 nodes; a chain past the drafter's 15 rows needs a 32-row pass (1.24 x), and the cut by costs
+with the echo is the only configuration that turns it into speed on the edit at temperature 0 (220 against 193, +14%)
+while it loses on code (91 against 100). With the max rule the echo gains 4% on the 5 tasks at temperature 0 (85.1 against
+81.8) but loses at temperature 1 (73.7 against 75.9 over seeds 7-11; the 900-token edit 168 against 180): **the echo stays
+off by default.**
+
+### Acceptance at temperature 1 (16-node tree, the new products, seeds 7-11)
+
+| rule | code | edit | prose | Q&A | long doc | mean tg |
+|---|---|---|---|---|---|---|
+| min(1, p/q), a drawn child (default) | 68.3 / 3.44 | 102.7 / 5.59 | 60.9 / 3.14 | 70.7 / 3.74 | 76.7 / 4.92 | 75.9 |
+| draw and match (NS_MG_TREE_ACCEPT=match) | 74.2 / 3.80 | 100.1 / 5.79 | 59.8 / 3.04 | 73.0 / 3.93 | 80.4 / 5.33 | 77.5 |
+| min(1, p/q) + echo (max) | 65.7 / 3.36 | 106.6 / 6.50 | 59.9 / 3.08 | 67.4 / 3.45 | 68.7 / 4.32 | 73.7 |
+| draw and match + echo (max) | 69.9 / 3.67 | 91.6 / 5.45 | 62.7 / 3.18 | 72.1 / 3.87 | 81.3 / 5.27 | 75.5 |
+
+Over these five seeds draw-and-match keeps a little more (77.5 against 75.9, +2%); the round before measured the
+opposite over seeds 7-9 (72.7 against 77.0) - within the seeds' spread. min(1, p/q) is exact in distribution; draw and
+match draws each committed token as plain sampling draws it from the same logits. The default is unchanged (the user's
+choice).
+
+### The Q6_K and Q8_0 cards with trees (the open question of the 2026-12-24 deploy)
+
+The B70, each card + drafter (Q8_0 at chunks of 512 as its card: at 2,048 the drafter does not fit beside a 32K
+context), the new products, 5 tasks x 256 tokens (temperature 1 seeds 7, 8, 9), tg / len:
+
+| card, config | code | edit | prose | Q&A | long doc | mean tg |
+|---|---|---|---|---|---|---|
+| **temperature 0** | | | | | | |
+| Q6_K, the line (NS_MG_TREE=0) | 53.1 / 3.32 | 72.9 / 4.65 | 39.6 / 2.44 | 45.7 / 2.81 | 48.4 / 3.51 | 51.9 |
+| Q6_K, tree 16 (default) | 67.3 / 4.34 | 92.6 / 6.10 | 45.8 / 2.94 | 54.3 / 3.51 | 55.2 / 4.27 | **63.0** (+21%) |
+| Q8_0, the line | 41.7 / 2.78 | 100.9 / 7.31 | 53.3 / 3.56 | 50.3 / 3.37 | 54.1 / 4.06 | 60.0 |
+| Q8_0, tree 16 (default) | 57.9 / 3.94 | 115.9 / 8.83 | 61.0 / 4.20 | 57.9 / 3.94 | 59.9 / 4.74 | **70.5** (+18%) |
+| **temperature 1** | | | | | | |
+| Q6_K, the line | 72.4 / 3.35 | 55.7 / 3.90 | 40.5 / 2.53 | 44.0 / 2.81 | 52.8 / 3.94 | 53.1 |
+| Q6_K, tree 16 | 62.0 / 3.75 | 70.5 / 4.92 | 44.1 / 2.91 | 54.6 / 3.62 | 55.8 / 4.41 | **57.4** (+8%) |
+| Q8_0, the line | 37.1 / 2.49 | 51.5 / 3.90 | 36.0 / 2.41 | 42.9 / 2.90 | 50.9 / 3.88 | 43.7 |
+| Q8_0, tree 16 | 45.3 / 3.13 | 67.5 / 6.14 | 41.7 / 3.00 | 50.8 / 3.59 | 50.8 / 4.11 | **51.2** (+17%) |
+
+Trees pay on both cards: they stay on everywhere. (The Q8_0 card without its drafter, the first attempt at chunks of
+2,048: tg 18.2 / 17.9, plain decode; its line and tree runs equal, as they should.)
+
+Runs: hardac1 `/var/mnt/4TBSSD/mgr2-work/bench` (run.sh, ask.py, table.py, ltable.py; results.jsonl, srv-*.log,
+text-*.txt), the pass costs `/var/mnt/4TBSSD/mgr2-work/passcost-*.txt`, the kernel tables `kernels2-*.txt`.
 
 ## Cards
 
@@ -433,11 +616,17 @@ bits; the best ~4.75-bit point (keys 5, values 4) is about tq5's.
 
 ## Open items
 
-- Draft trees past 16 nodes: a product that unpacks the weights once for 32 tokens (two attempts spilled their
-  accumulators to memory, ~50 GB/s); then 32 nodes (and the echo's long chains) would pay. A fitted planner (Sneo's
-  draftodds MLP) instead of the hand rule; the echo kept only where it helps (edits at a temperature).
-- Draft trees on the Q6_K / Q8_0 cards and the B65: built (the same paths; Q8_0's 32 columns through `ns_mg_mmvq`) and
-  not measured.
+- Draft trees past 16 nodes: the products decode once for 32 tokens now (2026-12-25), a 32-row pass 1.24 x a 16-row one,
+  and 32 nodes keep only ~5% more tokens: still slower. What is left in a 16-32-token product is the float steps a token
+  and row (fixed by the bits) and, for ffn_down (6656 rows), the last of its 3.25 waves of work-groups (a work-group's 16
+  rows and its K split are fixed by the bits too). A cheaper pass past 16 rows would need other arithmetic (opt-in).
+- Planners: Sneo's network and the cut by measured costs are in (NS_MG_PLAN, NS_MG_TREE_GROW) and lose to the fixed
+  16-node tree; a planner fitted on this engine's own lattice and costs is not done.
+- The echo (NS_MG_ECHO, NS_MG_ECHO_MIX=max): +4% at temperature 0, -3% at temperature 1 - off.
+- The small kernels of a 16-row pass (post norms ~2 ms in a profile, two column copies a layer, the gate and SwiGLU
+  quantizes): the norms' reductions fix their bits; v's and the gate's columns could be written by the stacked product
+  itself (~0.3 ms a pass).
+- Draft trees on the B65 and two-card cards: built, not measured.
 - Video input (above).
 - Meta's top_k 64: the server takes temperature (1.0) and top_p (0.95), Meta's defaults; the engine samples from the
   top 256 then top-p, so top_k 64 is not applied.

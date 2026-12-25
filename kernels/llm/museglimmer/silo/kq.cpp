@@ -584,6 +584,11 @@ static int kr_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y,
     static const int shape = [] { const char* v = std::getenv("NS_MG_KQ_SHAPE"); return v ? std::atoi(v) : 0; }();
     const uint8_t* wb = (const uint8_t*) w;
     const int64_t gs = (int64_t) mgxq::bytes(n_in);
+    // NS_MG_KQ_REF_K: Q4_K rows of at least this many inputs keep kmmvq up to 16 tokens (the B70: the INT4 ffn_down, 19968
+    // inputs, reads 470 GB/s there against kfrag's 451 at one token, 401 against 375 at 16; kfrag past 16; Q6_K's down is
+    // kfrag's at every width); 0: kfrag for every matrix
+    static const int64_t ref_k = [] { const char* v = std::getenv("NS_MG_KQ_REF_K"); return v ? std::atoll(v) : (int64_t) 16384; }();
+    if (frag && type == Q4K && ref_k > 0 && n_in >= ref_k && ncols <= mgxq::XCOLS) frag = false;
     if (frag) {
         const bool ng2 = wide == 2;
         if (type == Q4K ? kfrag_shape<Q4K>(fragv, shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols, gs, ng2)
