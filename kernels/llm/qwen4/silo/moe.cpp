@@ -138,6 +138,9 @@ void q6k_experts(sycl::queue& q, const uint8_t* base, int64_t stride, const int3
 // computes every slot's column with the one-slot kernel's lanes and order - the weight block decoded once, dotted with
 // each column - so each y[k] is the per-slot kernel's bit for bit.
 constexpr int UE = 10, UCOLS = 8, UMAXK = 64;
+// the columns a union work-group's lanes carry at once (an entry's more go in turn): 8 accumulators and pointers a lane spilled
+// (round 8's union, round 11's 16-column one: slower than the per-slot kernel)
+constexpr int UCH = 4;
 
 void union_index(sycl::queue& q, const int32_t* ids, int K, int32_t* uni) {
     q.submit([&](sycl::handler& h) {
@@ -235,30 +238,35 @@ void experts_union_launch(sycl::queue& q, const uint8_t* base, const uint8_t* ba
         const std::size_t bpr = std::size_t(n_in / QK);
         const int row = (gr * WARPS + int(it.get_local_id(0))) * R + lane / L;
         const typename F::Block* wr = W0 + std::size_t(sycl::min(row, n_out - 1)) * bpr;
-        const block_q8_1* xs[UC];
-        float acc[UC];
-#pragma unroll
-        for (int c = 0; c < UC; ++c) {
-            xs[c] = X0 + std::size_t((c < nc ? en[2 + c] : 0) / xdiv) * std::size_t(xstep);
-            acc[c] = 0.0f;
-        }
-        // (row_wide's loop, the weight decoded once a block)
-        const int g = l & 7, nb = n_in / QK;
-        for (int kb = l >> 3; kb < nb; kb += L / 8) {
-            const W w = wdot<F>(wr + kb, g, nullptr);
-#pragma unroll
-            for (int c = 0; c < UC; ++c)
-                if (c < nc) {
-                    const X xv = xdot<F>(xs[c] + 8 * kb, g);
-                    acc[c] += dot<F::OFF>(w, xv);
-                }
-        }
+        // (the entry's columns UCH at a time: UCH accumulators a lane, the weight block decoded once a chunk - re-read from
+        // the cache for the next)
+        constexpr int CH = UC < UCH ? UC : UCH;
         auto sg = it.get_sub_group();
+        const int g = l & 7, nb = n_in / QK;
+        for (int c0 = 0; c0 < nc; c0 += CH) {
+            const block_q8_1* xs[CH];
+            float acc[CH];
 #pragma unroll
-        for (int c = 0; c < UC; ++c) {
-            float a = acc[c];
-            for (int o = L / 2; o > 0; o >>= 1) a += sycl::permute_group_by_xor(sg, a, o);
-            if (c < nc && l == 0 && row < n_out) yo[std::size_t(en[2 + c]) * n_out + row] = a;
+            for (int c = 0; c < CH; ++c) {
+                xs[c] = X0 + std::size_t((c0 + c < nc ? en[2 + c0 + c] : en[2 + c0]) / xdiv) * std::size_t(xstep);
+                acc[c] = 0.0f;
+            }
+            // (row_wide's loop, the weight decoded once a block)
+            for (int kb = l >> 3; kb < nb; kb += L / 8) {
+                const W w = wdot<F>(wr + kb, g, nullptr);
+#pragma unroll
+                for (int c = 0; c < CH; ++c)
+                    if (c0 + c < nc) {
+                        const X xv = xdot<F>(xs[c] + 8 * kb, g);
+                        acc[c] += dot<F::OFF>(w, xv);
+                    }
+            }
+#pragma unroll
+            for (int c = 0; c < CH; ++c) {
+                float a = acc[c];
+                for (int o = L / 2; o > 0; o >>= 1) a += sycl::permute_group_by_xor(sg, a, o);
+                if (c0 + c < nc && l == 0 && row < n_out) yo[std::size_t(en[2 + c0 + c]) * n_out + row] = a;
+            }
         }
     });
 }
@@ -297,11 +305,14 @@ void q6k_union_t(sycl::queue& q, const uint8_t* base, int64_t stride, const int3
         const int scale_offset = 8 * (g >> 2) + (g & 3);
         const int bq8_offset = 4 * (g >> 2) + ((g & 3) >> 1);
         const int u_int4 = g & 1;
-        const block_q8_1* xc[UC];
-        float acc[UC];
+        constexpr int CH = UC < UCH ? UC : UCH;
+        auto sg = it.get_sub_group();
+        for (int c0 = 0; c0 < nc; c0 += CH) {
+        const block_q8_1* xc[CH];
+        float acc[CH];
 #pragma unroll
-        for (int c = 0; c < UC; ++c) {
-            xc[c] = X0 + std::size_t((c < nc ? en[2 + c] : 0) / xdiv) * std::size_t(xstep);
+        for (int c = 0; c < CH; ++c) {
+            xc[c] = X0 + std::size_t((c0 + c < nc ? en[2 + c0 + c] : en[2 + c0]) / xdiv) * std::size_t(xstep);
             acc[c] = 0.0f;
         }
         for (int kbx = sub; kbx < blocks_per_row; kbx += 4) {
@@ -318,8 +329,8 @@ void q6k_union_t(sycl::queue& q, const uint8_t* base, int64_t stride, const int3
                 vi1[p] = sub_bytes(((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030), 32);
             }
 #pragma unroll
-            for (int c = 0; c < UC; ++c)
-                if (c < nc) {
+            for (int c = 0; c < CH; ++c)
+                if (c0 + c < nc) {
                     const block_q8_1* xb = xc[c] + kby + bq8_offset;
                     const sycl::int4 u0 = load16_a4(xb[0].qs + 16 * u_int4), u1 = load16_a4(xb[2].qs + 16 * u_int4);
                     const float ds0 = (float) xb[0].ds[0], ds1 = (float) xb[2].ds[0];
@@ -327,13 +338,13 @@ void q6k_union_t(sycl::queue& q, const uint8_t* base, int64_t stride, const int3
                     acc[c] += ds0 * dsc0 * (float) s0 + ds1 * dsc1 * (float) s1;
                 }
         }
-        auto sg = it.get_sub_group();
 #pragma unroll
-        for (int c = 0; c < UC; ++c) {
+        for (int c = 0; c < CH; ++c) {
             float a = acc[c];
 #pragma unroll
             for (int o = (PAIR ? 16 : WARP) / 2; o > 0; o >>= 1) a += sycl::permute_group_by_xor(sg, a, o);
-            if (c < nc && lane == 0 && live) y[std::size_t(en[2 + c]) * n_out + row] = a;
+            if (c0 + c < nc && lane == 0 && live) y[std::size_t(en[2 + c0 + c]) * n_out + row] = a;
+        }
         }
     });
 }

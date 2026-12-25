@@ -774,10 +774,12 @@ enum Rows {
 const PLAN_EMA: f64 = 0.05;
 /// a copy chain is verified instead of the drafter's when it is expected to keep this much more a millisecond (its tokens
 /// are guesses of a vote, the drafter's measured)
-const COPY_MARGIN: f64 = 1.1;
+const COPY_MARGIN: f64 = 1.2;
+/// a copy chain's first guess needs at least this chance (echo::chance: a match of 6+ tokens whose votes mostly agree)
+const COPY_FIRST: f32 = 0.8;
 /// a copy step that records its size's verify graph first costs about this much of a pass more (B70: a 5-row step 31 ms with
 /// its recording, 22 without)
-const COPY_RECORD: f64 = 0.4;
+const COPY_RECORD: f64 = 0.3;
 /// the rows a copy chain's verify pass may have (each size its own recorded graph: few sizes, few recordings)
 const COPY_ROWS: [usize; 13] = [2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32];
 /// the drafter's tokens a step a conversation's planner assumes before measuring its own (round 8's chat: ~1.9, code ~2.7)
@@ -952,10 +954,10 @@ pub struct Qwen4<'g> {
     /// same sums). B70, a 16-row pass: the head 2.42 -> 2.24 ms; the Q8_0 matrices gained nothing (DeltaNet 7.92 -> 7.85 ms)
     /// or lost (the hyper-connection mixes 5.64 -> 6.68: their 260-row matrices make 65 work-groups) - round 11
     wide_prods: usize,
-    /// a wide verify pass's routed experts over their union (NS_Q4_MOE_UNION_W=1; the same sums). Off: B70 16 rows 18.5 ->
-    /// 29.4 ms, 32 rows 35.4 -> 45.6 (round 11: the per-slot kernel reads at the card's bandwidth, the union's 16 columns a
-    /// work-group run slower than the traffic they save)
-    wide_union: bool,
+    /// a wide verify pass of at least this many rows takes its routed experts over their union (NS_Q4_MOE_UNION_W, default
+    /// 16; 0 off; the same sums): entries of up to 16 slots, 4 columns a lane at a time. B70: 16 rows 18.5 -> 18.1 ms, 32
+    /// rows 35.4 -> 31.0 (round 11; 16 columns a lane at once spilled: 29.4 / 45.6)
+    wide_union: usize,
     /// NS_Q4_WIDE_VERIFY=1: eager wide passes run their wide products and experts twice, the second time the 8-column /
     /// per-slot kernels', every output compared (a check)
     wide_verify: bool,
@@ -1406,7 +1408,7 @@ impl<'g> Qwen4<'g> {
             echo_count: Mutex::new((0, 0, 0)),
             steplog: env_str("NS_Q4_STEPLOG").and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new),
             wide_prods: env_f64("NS_Q4_WIDE_PROD").map_or(1, |v| v as usize),
-            wide_union: env_str("NS_Q4_MOE_UNION_W").is_some_and(|v| v != "0"),
+            wide_union: env_f64("NS_Q4_MOE_UNION_W").map_or(16, |v| if v == 1.0 { FEW + 1 } else { v as usize }),
             wide_verify: env_str("NS_Q4_WIDE_VERIFY").is_some_and(|v| v != "0"),
             mtp_from: env_f64("NS_Q4_MTP_FROM").map_or(0, |v| v as usize),
             mtp_stop: MtpStop::from_env(),
@@ -2931,7 +2933,7 @@ impl<'g> Qwen4<'g> {
         let bad = |x: &[f32], y: &[f32]| x.iter().zip(y).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         // (a wide verify pass, NS_Q4_MOE_UNION_W: its rows' distinct experts each read once for up to 16 of the slots that
         // picked it - the same sums; NS_Q4_MOE_UNION: a few-row pass's the same way, 8 slots an entry)
-        if let Some(wd) = self.wide_prod(t).filter(|_| self.wide_union && ne_ <= 256) {
+        if let Some(wd) = self.wide_prod(t).filter(|_| self.wide_union > 0 && t >= self.wide_union && ne_ <= 256) {
             let uni = ar.bytes((1 + ne_ * 18) * 4)?;
             let up = uni.ptr().cast::<i32>();
             let nul = std::ptr::null_mut::<f32>();
@@ -4349,7 +4351,7 @@ impl<'g> Qwen4<'g> {
             return None;
         }
         let ch = ec.chain(depth);
-        if ch.is_empty() {
+        if ch.first().is_none_or(|v| echo::chance(v) < COPY_FIRST && env_f64("NS_Q4_ECHO_FIX").is_none()) {
             return None;
         }
         // (NS_Q4_ECHO_FIX=N: every chain of at least N - 1 guesses verified at N rows - a timing aid)
