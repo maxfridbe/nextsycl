@@ -28,6 +28,8 @@ pub struct SiloFns {
         unsafe extern "C" fn(Gpu, *const i32, i64, *mut i32) -> c_int,
         unsafe extern "C" fn(Gpu, c_int, *const c_void, *const c_void, i64, *const i32, *const c_void, i64, i64, *mut f32, *mut f32, i64, i64, i64) -> c_int,
     )>,
+    /// a wide verify pass's products (fuse.cpp, moe.cpp; None in a silo without them)
+    pub wide: Option<Wide>,
     /// the position-free decode kernels (gdec.cpp, attn.cpp; a decode pass as a graph)
     pub gdec: Option<GDec>,
     /// the router, a sub-group a row (gdec.cpp; ns_q4_route's numbers)
@@ -105,6 +107,17 @@ pub struct DFlash {
     pub attn: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, i64, *const f32, *const f32, i64, i64, i64, i64, i64, c_int, *mut f32) -> c_int,
     pub topk: unsafe extern "C" fn(Gpu, *const f32, i64, i64, *mut c_void, *mut f32, *mut i32) -> c_int,
     pub select: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const i32, *const i32, *const c_void, *const c_void, i64, i32, *mut i32, *mut f32) -> c_int,
+}
+
+/// The silo's products for a wide verify pass (q4s.h): Q8_0 (ns_q4s_q80_multi) and Q6_K (ns_q4s_q6k_cols) products of up to
+/// `cols` columns a launch, the routed experts over a table of up to 32 rows' distinct experts (entries of 16 slots) - each
+/// column / slot the one-column kernel's bit for bit
+#[allow(clippy::type_complexity)]
+pub struct Wide {
+    pub cols: usize,
+    pub q6k_cols: unsafe extern "C" fn(Gpu, *const c_void, *const c_void, *mut f32, i64, i64, i64) -> c_int,
+    pub union_index: unsafe extern "C" fn(Gpu, *const i32, i64, *mut i32) -> c_int,
+    pub union: unsafe extern "C" fn(Gpu, c_int, *const c_void, *const c_void, i64, *const i32, *const c_void, i64, i64, *mut f32, *mut f32, i64, i64, i64) -> c_int,
 }
 
 /// The silo's fused decode kernels (q4s.h, fuse.cpp): the plain launches' numbers bit for bit
@@ -406,6 +419,18 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
                         argmax: {
                             let p = s.symbol("ns_q4s_argmax");
                             (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+                        },
+                        wide: {
+                            let p = [s.symbol("ns_q4s_wide_cols"), s.symbol("ns_q4s_q6k_cols"), s.symbol("ns_q4s_experts_union_index_w"), s.symbol("ns_q4s_experts_union_w")];
+                            p.iter().all(|x| !x.is_null()).then(|| {
+                                let cols: unsafe extern "C" fn() -> c_int = std::mem::transmute::<*mut c_void, _>(p[0]);
+                                Wide {
+                                    cols: cols().max(1) as usize,
+                                    q6k_cols: std::mem::transmute::<*mut c_void, _>(p[1]),
+                                    union_index: std::mem::transmute::<*mut c_void, _>(p[2]),
+                                    union: std::mem::transmute::<*mut c_void, _>(p[3]),
+                                }
+                            })
                         },
                         gdec: {
                             let p = [s.symbol("ns_q4s_kv_store_pos"), s.symbol("ns_q4s_idx_pool_pos"), s.symbol("ns_q4s_idx_ring_pos"), s.symbol("ns_q4s_idx_score_pos"), s.symbol("ns_q4s_sattn_split_pos")];

@@ -5,6 +5,7 @@
 //! registry entry. Its own kernels are in `kernels/llm/qwen4/`; the dequantization, GEMMs and DeltaNet steps are the glm5next
 //! and qwen35 engines' generic kernels in the same library. docs/ports/qwen4-35b-a3b.md has the notes.
 
+mod echo;
 pub mod engine;
 mod ffi;
 pub mod model;
@@ -44,6 +45,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "mtp-stop", env: "NS_Q4_MTP_STOP", value: "P,Q[,S]", help: "with mtp-drafts > 1: a guess after the first is verified while the drafter's p >= P and the running product of (0.25 + 0.75 p) >= Q, the chain ends at the first that is not; the first guess is verified when p >= S (default 0,0.8,0; 0,0,0: every guess; the tokens are the same either way)", at: At::Load },
     EngineOption { name: "sattn-heads", env: "NS_Q4_SATTN_HEADS", value: "8|4|2|1", help: "the split decode attention's query heads a sub-group (default 2: the key head's 8 over 4 sub-groups; 8 = one sub-group, the old kernel; the same sums)", at: At::Load },
     EngineOption { name: "moe-union", env: "NS_Q4_MOE_UNION", value: "0|1", help: "a verify pass's routed experts over the union of its rows' experts, each read once for the rows that picked it (the same sums; default 0: measured tg -9%, the repeats hit the cache anyway)", at: At::Load },
+    EngineOption { name: "echo", env: "NS_Q4_ECHO", value: "0|1", help: "with mtp: copy drafts - a chain of guesses that follows an earlier copy of the text in the conversation (an edited file, a quoted passage), verified instead of the drafter's chain when it is expected to keep more tokens a millisecond (the same tokens either way); default 1", at: At::Load },
+    EngineOption { name: "echo-rows", env: "NS_Q4_ECHO_ROWS", value: "N", help: "with echo: the most rows a copy chain's verify pass has (2..32, default 32; past 8 rows the few-row kernels run 8 rows at a time)", at: At::Load },
     EngineOption { name: "mtp-vocab", env: "NS_Q4_MTP_VOCAB", value: "N", help: "with mtp: the drafter's head on the N most frequent ids (BPE ranks) + the control tokens (default 65536; a session mostly outside them drafts with the whole head; 0: always the whole head; the tokens are the same either way)", at: At::Load },
     EngineOption { name: "mtp-vocab-cjk", env: "NS_Q4_MTP_VOCAB_CJK", value: "N", help: "with mtp-vocab: the drafter's head part also takes the first N ids of the vocabulary's CJK block (a session mostly outside the part drafts with the whole head)", at: At::Load },
     EngineOption { name: "vision", env: "NS_Q4_VISION", value: "FILE|0", help: "the vision tower's mmproj GGUF (default: an mmproj*.gguf beside the model or in its folder's parent; 0: no pictures); not with dflash", at: At::Load },
@@ -90,7 +93,10 @@ impl SessionState for engine::Session {
 
 impl DecoderState for engine::Decoder {
     fn drafts(&self) -> (u64, u64) {
-        (0, 0)
+        engine::Decoder::drafts(self)
+    }
+    fn set_context(&mut self, tokens: &[u32]) {
+        engine::Decoder::set_context(self, tokens)
     }
     fn pending(&mut self) -> Option<u32> {
         engine::Decoder::pending(self)
@@ -139,7 +145,7 @@ impl Engine for engine::Qwen4<'_> {
         self.chunk
     }
     fn max_verify(&self) -> usize {
-        1
+        self.verify_rows()
     }
     fn cache_fingerprint(&self) -> String {
         "qwen4exp.fused kv=f16 pool=f16 q4ck1".to_string()

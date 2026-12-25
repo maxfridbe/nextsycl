@@ -18,6 +18,7 @@ use nextsycl_core::{Arena, DevBuf, Gpu, HostBuf, Result};
 use nextsycl_gguf::{GType, Gguf, Tensor};
 use nextsycl_llm::{GpuInfo, LoadOptions, Sampler, Tap};
 
+use crate::echo;
 use crate::ffi;
 use crate::model::Geometry;
 use crate::ple;
@@ -322,6 +323,9 @@ struct Cache {
     pooled: DevBuf,
     /// the raw indexer keys of the incomplete pool's cells, [4][128] float32 (a cell at position p in row p % 4)
     ring: DevBuf,
+    /// (a main layer of a session with drafts) a verify pass's rows' raw indexer keys, [IO_ROWS][128] float32: in a pass of
+    /// 5 or more rows row r + 4 takes row r's ring slot, which a rollback to fewer rows puts back from here
+    vk: Option<DevBuf>,
 }
 
 impl Cache {
@@ -383,6 +387,36 @@ struct GdnState {
     conv: DevBuf,
 }
 
+/// A DeltaNet layer's room for a wide verify pass (more rows than its snapshots, NS_Q4_ECHO): the state and convolution
+/// history before the pass, and the pass's scan inputs (q, k, v, decay [IO_ROWS][32][128] each, beta [IO_ROWS][32]) and
+/// convolution inputs (qkv [IO_ROWS][8192]) - a rollback to row k restores the state before the pass and scans rows 0..k
+/// again (the same kernel on the same rows: the same state), the history from the inputs
+struct WideGdn {
+    pre_s: DevBuf,
+    pre_conv: DevBuf,
+    scan: DevBuf,
+    qkv: DevBuf,
+}
+
+/// A WideGdn's scan inputs as views from row 0: q, k, v, decay [IO_ROWS][hv][d] float32 each, then beta [IO_ROWS][hv]
+struct WideScan {
+    q: DevBuf,
+    k: DevBuf,
+    v: DevBuf,
+    eg: DevBuf,
+    beta: DevBuf,
+}
+
+impl WideScan {
+    fn bytes(hv: usize, d: usize) -> usize {
+        IO_ROWS * (4 * hv * d + hv) * 4
+    }
+    fn of(w: &WideGdn, _t: usize, hv: usize, d: usize) -> Result<WideScan> {
+        let blk = IO_ROWS * hv * d * 4;
+        Ok(WideScan { q: w.scan.view(0, blk)?, k: w.scan.view(blk, blk)?, v: w.scan.view(2 * blk, blk)?, eg: w.scan.view(3 * blk, blk)?, beta: w.scan.view(4 * blk, IO_ROWS * hv * 4)? })
+    }
+}
+
 /// The rotary positions of a pass's cells on the card (`Qwen4::rope_rows`): [t][3] int32 (t, row, column), and the same for
 /// the first cell of each block of 4 the pass completes
 struct RopeRows {
@@ -440,10 +474,15 @@ struct MtpState {
     /// the main QSA layers' indexer rings ([layer][4][128]) as they were before the verify pass: a later row of a pass of
     /// three or more rows can take the slot of a kept cell of the open pool (cell c + 4), which a rollback puts back
     ring_back: DevBuf,
-    /// the next pass is a verify pass (2 ..= drafts + 1 rows: keep the snapshots)
+    /// the next pass is a verify pass (2 ..= drafts + 1 rows: keep the snapshots; more, up to IO_ROWS, with `wide`)
     verify: bool,
     /// the last verify pass: its first position, the tokens before it and its tokens
     before: Option<(usize, [i32; 2], Vec<u32>)>,
+    /// per DeltaNet layer, the room for wide verify passes (empty: no copy drafts, passes of at most drafts + 1 rows)
+    wide: Vec<WideGdn>,
+    /// a wide verify pass's engram convolution inputs, [IO_ROWS][4][2048]: its first rows are no longer in the 9-row
+    /// history a rollback rebuilds
+    ple_rows: Option<DevBuf>,
 }
 
 impl Drop for Qwen4<'_> {
@@ -543,17 +582,43 @@ impl Checkpoint {
 pub struct Decoder {
     logits: Option<Vec<f32>>,
     next: Option<u32>,
+    /// the conversation (its prompt and committed tokens, the pending one last) indexed for copy drafts (NS_Q4_ECHO; None:
+    /// off, or no context given)
+    echo: Option<echo::Echo>,
+    /// drafts verified and accepted (the drafter's and the copies'), for the server's request line
+    drafted: u64,
+    accepted: u64,
+    /// this conversation's MTP steps: tokens a step and the step's time (ms), running means - what a copy chain has to beat
+    /// (Qwen4::plan_copy); 0: none measured yet
+    mtp_tok: f64,
+    mtp_ms: f64,
+}
+
+/// Whether decoders index their conversation for copy drafts: NS_Q4_ECHO (default 1) with the MTP drafter on (NS_Q4_MTP:
+/// the verify machinery is the drafter's)
+fn echo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_str("NS_Q4_ECHO").is_none_or(|v| v != "0") && env_str("NS_Q4_MTP").is_some_and(|v| v != "0") && env_str("NS_Q4_DFLASH").is_none())
 }
 
 impl Decoder {
     pub fn new(logits: Vec<f32>) -> Decoder {
-        Decoder { logits: Some(logits), next: None }
+        Decoder { logits: Some(logits), next: None, echo: None, drafted: 0, accepted: 0, mtp_tok: 0.0, mtp_ms: 0.0 }
     }
     pub fn after(next: u32) -> Decoder {
-        Decoder { logits: None, next: Some(next) }
+        Decoder { logits: None, next: Some(next), echo: None, drafted: 0, accepted: 0, mtp_tok: 0.0, mtp_ms: 0.0 }
     }
     pub fn pending(&mut self) -> Option<u32> {
         self.next.take()
+    }
+    /// The conversation so far (prompt and committed tokens: a pending token is the last), for copy drafts
+    pub fn set_context(&mut self, tokens: &[u32]) {
+        if echo_on() {
+            self.echo = Some(echo::Echo::new(tokens));
+        }
+    }
+    pub fn drafts(&self) -> (u64, u64) {
+        (self.drafted, self.accepted)
     }
 }
 
@@ -567,6 +632,14 @@ struct Mtp {
     enorm: DevBuf,
     hnorm: DevBuf,
     head: Hc,
+}
+
+/// While it lives a wide verify pass runs (Qwen4::wide_mode); the few-row path's width goes back to 8 when it goes
+struct WideMode<'a>(&'a AtomicUsize);
+impl Drop for WideMode<'_> {
+    fn drop(&mut self) {
+        self.0.store(FEW, Relaxed);
+    }
 }
 
 // ---- decode passes as graphs
@@ -623,19 +696,26 @@ enum MtpOut {
 }
 
 /// The kinds of recorded passes (a graph is a (session, pools, kind)'s): a decode pass, the draft of chain step i
-/// (G_DRAFT + i), the verify pass of T rows (G_VERIFY + T)
-type GraphKey = (u64, usize, u8);
-const G_DECODE: u8 = 0;
-const G_DRAFT: u8 = 1;
-const G_VERIFY: u8 = 16;
+/// (G_DRAFT + i, below 64), the verify pass of T rows after a draft (G_VERIFY + T) or of a copy chain, no draft before it
+/// (G_VERIFY_COPY + T)
+type GraphKey = (u64, usize, u16);
+const G_DECODE: u16 = 0;
+const G_DRAFT: u16 = 1;
+const G_VERIFY: u16 = 64;
+const G_VERIFY_COPY: u16 = 128;
 /// a decode or verify pass that reads the cache of picked host pools (NS_Q4_KV_DCACHE): a recording of its own
-const G_DC: u8 = 128;
+const G_DC: u16 = 256;
 /// drafts a step at most (NS_Q4_MTP_DRAFTS): a verify pass is at most MTP_MAX + 1 rows (the few-row kernels take <= 8;
 /// more than 3 drafts never paid - 4..7 are for timing 5-8-row passes)
 const MTP_MAX: usize = 7;
+/// the most rows a verify pass has: a copy chain (NS_Q4_ECHO) of up to WIDE_MAX - 1 guesses. Past 8 rows (the few-row
+/// kernels' launches) a "wide" verify pass runs those launches 8 rows at a time, so each row's numbers are a one-row pass's
+const WIDE_MAX: usize = 32;
+/// the rows the few-row path takes outside a wide verify pass (Qwen4::few)
+const FEW: usize = 8;
 /// the rows a recorded pass's fixed buffers hold (the longest verify pass)
-/// (a DFlash2 verify pass: the pending token and 7 guesses, the few-row kernels' 8)
-const IO_ROWS: usize = DF_ROWS;
+const IO_ROWS: usize = WIDE_MAX;
+const _: () = assert!(IO_ROWS >= DF_ROWS && G_VERIFY_COPY as usize >= G_VERIFY as usize + IO_ROWS && G_DC as usize > G_VERIFY_COPY as usize + IO_ROWS);
 /// the drafter head's rows by default (NS_Q4_MTP_VOCAB; 0: the whole head): the BPE ranks below 65,536 + the control
 /// tokens (65,812 of 248,320 rows), 97-100% of the tokens of measured English prose, code and long documents. A session
 /// past NS_Q4_MTP_VOCAB_FALLBACK's 10% of its tokens outside (Chinese text: ~50%, Russian ~45%) drafts with the whole head
@@ -686,7 +766,28 @@ const MTP_STOP: &str = "0,0.8,0";
 enum Rows {
     Logits(Vec<Vec<f32>>),
     Ids(Vec<u32>),
+    /// in the recorded pass's logits buffer, a row read when its token is drawn (a long copy chain keeps a prefix)
+    Card,
 }
+
+/// the planner's running means' weight for a new step (plan_copy)
+const PLAN_EMA: f64 = 0.05;
+/// a copy chain is verified instead of the drafter's when it is expected to keep this much more a millisecond (its tokens
+/// are guesses of a vote, the drafter's measured)
+const COPY_MARGIN: f64 = 1.1;
+/// a copy step that records its size's verify graph first costs about this much of a pass more (B70: a 5-row step 31 ms with
+/// its recording, 22 without)
+const COPY_RECORD: f64 = 0.4;
+/// the rows a copy chain's verify pass may have (each size its own recorded graph: few sizes, few recordings)
+const COPY_ROWS: [usize; 13] = [2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32];
+/// the drafter's tokens a step a conversation's planner assumes before measuring its own (round 8's chat: ~1.9, code ~2.7)
+const MTP_TOK0: f64 = 2.2;
+/// a chained draft's time (ms, the B70: round 11's device stamps 0.66-0.69 + the host's turn)
+const MTP_DRAFT_MS: f64 = 0.8;
+/// a verify pass's time a row past 8 (ms, the B70): the 8-row launches in groups, routed experts +1.07 a row (each row its
+/// own 8 experts), DeltaNet +0.35, QSA +0.31, the mixes +0.27, the routers +0.19, the rest +0.4 (round 11: 16- and 32-row
+/// passes 50.9 and 94.5 ms by device stamps)
+const COPY_ROW_MS: f64 = 2.6;
 
 /// A fused decode FFN's parts, summed into the residual by combine_norm
 struct Tail {
@@ -721,8 +822,9 @@ fn graph_pools(pools: usize, top: usize) -> usize {
 /// pools a short recorded pass's scores and selection round up to (graph_pools)
 const GRAPH_SHORT: usize = 64;
 
-/// recordings kept (a few sessions' current ones: a decode, the drafts and a verify pass each)
-const GRAPHS_KEPT: usize = 16;
+/// recordings kept (a few sessions' current ones: a decode, the drafts and a verify pass each, and the copy chains' verify
+/// passes of their sizes, COPY_ROWS)
+const GRAPHS_KEPT: usize = 48;
 
 // ---- the engine
 
@@ -835,6 +937,28 @@ pub struct Qwen4<'g> {
     dflash: Option<Dflash>,
     /// (drafts made, accepted, verify passes)
     mtp_count: Mutex<(u64, u64, u64)>,
+    /// rows the few-row path takes now: FEW, or IO_ROWS while a wide verify pass runs (Qwen4::few; set under `work`)
+    few_max: AtomicUsize,
+    /// copy drafts (NS_Q4_ECHO, on by default with the MTP drafter): the most rows a copy chain's verify pass has
+    /// (NS_Q4_ECHO_ROWS, default 32; 0 off)
+    echo_rows: usize,
+    /// copy steps' measured time against the cost table (Qwen4::copy_ms), a running mean
+    copy_ratio: Mutex<f64>,
+    /// (copy steps, guesses verified, accepted)
+    echo_count: Mutex<(u64, u64, u64)>,
+    /// NS_Q4_STEPLOG=FILE: a line a drafting step (position, kind, rows, tokens kept, wall ms)
+    steplog: Option<Mutex<std::fs::File>>,
+    /// a wide verify pass's Q6_K products 16 columns a launch (NS_Q4_WIDE_PROD, default 1; 2: the Q8_0 ones too; 0 off; the
+    /// same sums). B70, a 16-row pass: the head 2.42 -> 2.24 ms; the Q8_0 matrices gained nothing (DeltaNet 7.92 -> 7.85 ms)
+    /// or lost (the hyper-connection mixes 5.64 -> 6.68: their 260-row matrices make 65 work-groups) - round 11
+    wide_prods: usize,
+    /// a wide verify pass's routed experts over their union (NS_Q4_MOE_UNION_W=1; the same sums). Off: B70 16 rows 18.5 ->
+    /// 29.4 ms, 32 rows 35.4 -> 45.6 (round 11: the per-slot kernel reads at the card's bandwidth, the union's 16 columns a
+    /// work-group run slower than the traffic they save)
+    wide_union: bool,
+    /// NS_Q4_WIDE_VERIFY=1: eager wide passes run their wide products and experts twice, the second time the 8-column /
+    /// per-slot kernels', every output compared (a check)
+    wide_verify: bool,
     /// which guesses a chain keeps and how far it goes (NS_Q4_MTP_STOP, NS_Q4_MTP_GATE: draft_policy)
     mtp_stop: MtpStop,
     /// no drafts before this position (NS_Q4_MTP_FROM, default 0: from the first pool; 2048 = round 5's start)
@@ -1155,7 +1279,7 @@ impl<'g> Qwen4<'g> {
                 mix && [&l.hc_attn, &l.hc_ffn].iter().all(|h| mm_ok(&h.down_inject) && mm_ok(&h.up) && h.inject) && [&l.moe.sh_gate, &l.moe.sh_up, &l.moe.sh_down].iter().all(|m| mm_ok(m))
             });
         // (NS_Q4_MOE_STATS reads the experts back a layer: no recorded passes)
-        let graphs = env_str("NS_Q4_GRAPHS").is_none_or(|v| v != "0") && env_str("NS_Q4_MOE_STATS").is_none() && env_str("NS_Q4_PICK_STATS").is_none_or(|v| v == "0") && silo_experts && mmvq_experts && split_part > 0 && k.silo.as_ref().is_some_and(|s| s.gdec.is_some());
+        let graphs = env_str("NS_Q4_GRAPHS").is_none_or(|v| v != "0") && env_str("NS_Q4_MOE_STATS").is_none() && env_str("NS_Q4_WIDE_VERIFY").is_none() && env_str("NS_Q4_PICK_STATS").is_none_or(|v| v == "0") && silo_experts && mmvq_experts && split_part > 0 && k.silo.as_ref().is_some_and(|s| s.gdec.is_some());
         let mtp_graphs = graphs && (mtp.is_some() || dflash.is_some()) && env_str("NS_Q4_MTP_GRAPHS").is_none_or(|v| v != "0") && k.silo.as_ref().is_some_and(|s| s.argmax.is_some());
         let mtp_drafts = env_f64("NS_Q4_MTP_DRAFTS").map_or(1, |v| v as usize).clamp(1, MTP_MAX);
         let nl = env_f64("NS_Q4_MTP_VOCAB").map_or(MTP_VOCAB, |v| v as usize);
@@ -1184,6 +1308,15 @@ impl<'g> Qwen4<'g> {
         };
         if mtp.is_some() && mtp_drafts > 1 {
             log(format!("NS_Q4_MTP_DRAFTS: {mtp_drafts} chained drafts a step, one verify pass of {} rows", mtp_drafts + 1));
+        }
+        // copy drafts: the drafter's verify machinery (its states kept a row) with wide passes, the decode graphs' kernels
+        let echo_rows = if echo_on() && mtp.is_some() && silo_experts && split_part > 0 && fuse {
+            env_f64("NS_Q4_ECHO_ROWS").map_or(WIDE_MAX, |v| v as usize).min(IO_ROWS)
+        } else {
+            0
+        };
+        if echo_rows > 1 {
+            log(format!("NS_Q4_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows (past 8 rows the few-row launches 8 rows at a time)"));
         }
         let graph_io = if graphs {
             let heads = g.ple_heads() * g.ple_dim;
@@ -1267,6 +1400,14 @@ impl<'g> Qwen4<'g> {
             mtp,
             dflash,
             mtp_count: Mutex::new((0, 0, 0)),
+            few_max: AtomicUsize::new(FEW),
+            echo_rows,
+            copy_ratio: Mutex::new(1.0),
+            echo_count: Mutex::new((0, 0, 0)),
+            steplog: env_str("NS_Q4_STEPLOG").and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new),
+            wide_prods: env_f64("NS_Q4_WIDE_PROD").map_or(1, |v| v as usize),
+            wide_union: env_str("NS_Q4_MOE_UNION_W").is_some_and(|v| v != "0"),
+            wide_verify: env_str("NS_Q4_WIDE_VERIFY").is_some_and(|v| v != "0"),
             mtp_from: env_f64("NS_Q4_MTP_FROM").map_or(0, |v| v as usize),
             mtp_stop: MtpStop::from_env(),
             mtp_drafts,
@@ -1405,6 +1546,11 @@ impl<'g> Qwen4<'g> {
             let (d, a, st) = *self.mtp_count.lock().unwrap();
             format!("[mtp drafts: {a} of {d} accepted, {st} verify passes]")
         }))
+        .chain((self.echo_rows > 1).then(|| {
+            let (st, d, a) = *self.echo_count.lock().unwrap();
+            format!("[copy drafts: {st} steps, {a} of {d} guesses accepted ({:.2} tokens a step); a copy step's time {:.2} x the table's]", (a + st) as f64 / st.max(1) as f64,
+                    *self.copy_ratio.lock().unwrap())
+        }))
         .chain(self.mtp_prof.as_ref().map(|p| {
             let p = p.lock().unwrap();
             let n = p[MPROF.len()].max(1.0);
@@ -1477,7 +1623,7 @@ impl<'g> Qwen4<'g> {
         let cap = max_ctx.max(16);
         let nc = g.n_qsa() + usize::from(self.mtp.is_some());
         let kv = kv_bytes(g, cap, nc);
-        let fixed = fixed_bytes(g, cap, nc, self.vmax()) + self.dflash.as_ref().map_or(0, |d| d.state_bytes());
+        let fixed = fixed_bytes(g, cap, nc, self.vmax()) + self.dflash.as_ref().map_or(0, |d| d.state_bytes()) + self.wide_bytes();
         let (total, free) = self.gpu.memory()?;
         let committed = self.committed.load(Relaxed);
         let fits = |extra: usize| committed + extra + self.spare <= total as usize && free.is_none_or(|x| extra + self.spare <= x as usize);
@@ -1542,7 +1688,8 @@ impl<'g> Qwen4<'g> {
                     (None, DevBuf::new(&self.gpu, per_kv)?, DevBuf::new(&self.gpu, per_kv)?)
                 };
                 let dev = if ndev > 0 { Some((DevBuf::new(&self.gpu, ndev * cell_bytes)?, DevBuf::new(&self.gpu, ndev * cell_bytes)?)) } else { None };
-                qsa.push(Cache { _host: host, k, v, dev, ndev, cap, pooled: DevBuf::new(&self.gpu, (cap / g.kpool + 2) * g.idx_dim * 2)?, ring: zeros(g.kpool * g.idx_dim * 4)? });
+                let vk = if l < g.n_layer && (self.mtp.is_some() || self.dflash.is_some()) { Some(DevBuf::new(&self.gpu, IO_ROWS * g.idx_dim * 4)?) } else { None };
+                qsa.push(Cache { _host: host, k, v, dev, ndev, cap, pooled: DevBuf::new(&self.gpu, (cap / g.kpool + 2) * g.idx_dim * 2)?, ring: zeros(g.kpool * g.idx_dim * 4)?, vk });
             }
         }
         let ple_hist = zeros((g.ple_conv - 1) * g.ple_ngram * g.hc * g.n_embd * 4)?;
@@ -1589,7 +1736,20 @@ impl<'g> Qwen4<'g> {
                 let k = self.vmax();
                 let snaps = gdn.iter().map(|st| Ok((DevBuf::new(&self.gpu, k * st.s.len)?, DevBuf::new(&self.gpu, k * st.conv.len)?))).collect::<Result<Vec<_>>>()?;
                 let ring_back = DevBuf::new(&self.gpu, g.n_qsa() * g.kpool * g.idx_dim * 4)?;
-                Some(MtpState { h: zeros(hb)?, hrows: zeros(8 * hb)?, pos: 0, snaps, ple_back: DevBuf::new(&self.gpu, ple_hist.len)?, hchain: zeros(hb)?, ring_back, verify: false, before: None })
+                // (copy drafts: the room for wide verify passes)
+                let wide_on = self.wide_rows() > k + 1;
+                let wide = if wide_on {
+                    gdn.iter()
+                        .map(|st| {
+                            Ok(WideGdn { pre_s: DevBuf::new(&self.gpu, st.s.len)?, pre_conv: DevBuf::new(&self.gpu, st.conv.len)?, scan: DevBuf::new(&self.gpu, WideScan::bytes(g.gdn_v, g.gdn_d))?,
+                                         qkv: DevBuf::new(&self.gpu, IO_ROWS * g.conv_dim() * 4)? })
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
+                let ple_rows = if wide_on { Some(DevBuf::new(&self.gpu, IO_ROWS * g.hc * g.n_embd * 4)?) } else { None };
+                Some(MtpState { h: zeros(hb)?, hrows: zeros(IO_ROWS * hb)?, pos: 0, snaps, ple_back: DevBuf::new(&self.gpu, ple_hist.len)?, hchain: zeros(hb)?, ring_back, verify: false, before: None, wide, ple_rows })
             }
             false => None,
         };
@@ -1694,11 +1854,59 @@ impl<'g> Qwen4<'g> {
         Ok(q)
     }
 
+    /// y [n, rows] = W . xq for n Q8_1 columns: the shared kernel takes 8 columns a launch, so a wide verify pass's columns
+    /// go 8 at a time - a column's sums do not depend on the others (each its own accumulator, the same lanes and order)
     #[allow(clippy::too_many_arguments)]
     fn mmvq_at(&self, ty: GType, w: *const u8, xq: *const u8, cols: usize, rows: usize, n: usize, y: *mut f32) -> Result<()> {
-        // SAFETY: w is a device matrix of rows * cols values, xq the n quantized columns, y n * rows floats (the callers' sizes).
-        let rc = unsafe { (self.k.mmvq)(self.raw(), ty.code() as i32, w.cast(), xq.cast(), y, cols as i64, rows as i64, n as i64) };
-        ffi::check(rc, "mmvq")
+        let cb = self.q8_bytes(cols, 1);
+        // (a wide pass: the shared kernels' Q8_0 (>= 1,024 inputs) and Q6_K rows copied in the silo with 16 columns a launch -
+        // the weights read once for twice the columns, each column's sums the same statements)
+        let wide = self.wide_prod(n);
+        let q80 = wide.and(self.fz(n)).filter(|_| self.wide_prods >= 2 && ty == GType::Q8_0 && cols >= 1024 && cols.is_multiple_of(32));
+        let q6k = wide.filter(|_| self.wide_prods >= 1 && ty == GType::Q6K && cols.is_multiple_of(256));
+        let (per, wide_on) = match (q80.is_some() || q6k.is_some(), wide) {
+            (true, Some(x)) => (x.cols, true),
+            _ => (FEW, false),
+        };
+        let launch = |y: *mut f32, per: usize, shared: bool| -> Result<()> {
+            let mut j = 0;
+            while j < n {
+                let c = (n - j).min(per);
+                // SAFETY: w is a device matrix of rows * cols values, xq the n quantized columns (cb bytes each), y n * rows floats (the callers' sizes).
+                unsafe {
+                    let (xj, yj) = (xq.add(j * cb), y.add(j * rows));
+                    match (q80.filter(|_| !shared), q6k.filter(|_| !shared)) {
+                        (Some(f), _) => {
+                            let (wp, yp, rp) = ([w.cast::<std::ffi::c_void>()], [yj], [rows as i64]);
+                            ffi::check((f.q80_multi)(self.raw(), 1, wp.as_ptr(), yp.as_ptr(), rp.as_ptr(), xj.cast(), cols as i64, c as i64), "q80_multi (wide)")?;
+                        }
+                        (None, Some(x)) => ffi::check((x.q6k_cols)(self.raw(), w.cast(), xj.cast(), yj, cols as i64, rows as i64, c as i64), "q6k_cols")?,
+                        _ => ffi::check((self.k.mmvq)(self.raw(), ty.code() as i32, w.cast(), xj.cast(), yj, cols as i64, rows as i64, c as i64), "mmvq")?,
+                    }
+                }
+                j += c;
+            }
+            Ok(())
+        };
+        launch(y, per, false)?;
+        if wide_on && self.wide_verify {
+            // (NS_Q4_WIDE_VERIFY, eager passes: the wide kernels again and the shared kernel 8 columns at a time into two
+            // buffers, every output compared)
+            let m = self.ar().mark();
+            let (y2, y3) = (self.ar().f32(n * rows)?, self.ar().f32(n * rows)?);
+            launch(y2.fp(), per, false)?;
+            launch(y3.fp(), FEW, true)?;
+            let (a, b) = (y2.to_f32()?, y3.to_f32()?);
+            let bad = a.iter().zip(&b).take(n * rows).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            eprintln!("[wide verify: {} {rows} x {cols}, {n} columns: {bad} of {} outputs differ]", if q80.is_some() { "Q8_0" } else { "Q6_K" }, n * rows);
+            self.ar().rewind(m);
+        }
+        Ok(())
+    }
+
+    /// The silo's wide products for a pass of `t` rows: a wide verify pass's (more than 8 rows), NS_Q4_WIDE_PROD
+    fn wide_prod(&self, t: usize) -> Option<&ffi::Wide> {
+        self.k.silo.as_ref().and_then(|x| x.wide.as_ref()).filter(|_| t > FEW && self.few(t))
     }
 
     /// y [t, rows] = x [t, cols] . W^T for the matrix of `rows` x `cols` stored values of type `ty` at `w`
@@ -1707,7 +1915,7 @@ impl<'g> Qwen4<'g> {
         let raw = self.raw();
         if ty == GType::F32 {
             // decode widths a row at a time: oneMKL picks its kernel by the row count, and a verify pass's rows must be the one-token passes' own
-            let per = if t <= 8 { 1 } else { t };
+            let per = if self.few(t) { 1 } else { t };
             for r0 in (0..t).step_by(per) {
                 // SAFETY: x holds t * cols floats, w rows * cols floats, y t * rows (the callers').
                 let rc = unsafe { (self.k.gemm)(raw, per as i64, rows as i64, cols as i64, x.add(r0 * cols), cols as i64, w.cast(), y.add(r0 * rows), rows as i64, 0) };
@@ -1734,7 +1942,7 @@ impl<'g> Qwen4<'g> {
             self.ar().rewind(m);
             return Ok(());
         }
-        if t <= 8 && cols.is_multiple_of(256) && Self::mmvq_type_ok(self.k, ty) {
+        if self.few(t) && cols.is_multiple_of(256) && Self::mmvq_type_ok(self.k, ty) {
             let m = self.ar().mark();
             let xq = self.quantize(x, t, cols)?;
             self.mmvq_at(ty, w, xq.ptr().cast_const().cast(), cols, rows, t, y)?;
@@ -1781,10 +1989,24 @@ impl<'g> Qwen4<'g> {
 
     /// The silo's fused decode kernels for a pass of `t` rows (None: the plain launches)
     fn fz(&self, t: usize) -> Option<&ffi::Fuse> {
-        if !self.fuse || t > 8 {
+        if !self.fuse || !self.few(t) {
             return None;
         }
         self.k.silo.as_ref().and_then(|s| s.fuse.as_ref())
+    }
+
+    /// Whether a pass of `t` rows takes the few-row (decode) path: up to 8 rows, or a wide verify pass's IO_ROWS while one
+    /// runs - its launches that take at most 8 rows then run 8 rows at a time (each row's numbers a one-row pass's)
+    fn few(&self, t: usize) -> bool {
+        t <= self.few_max.load(Relaxed)
+    }
+
+    /// The few-row path for a wide verify pass of `t` rows (more than 8) while the guard lives
+    fn wide_mode(&self, t: usize) -> WideMode<'_> {
+        if t > FEW {
+            self.few_max.store(IO_ROWS, Relaxed);
+        }
+        WideMode(&self.few_max)
     }
 
     fn q8_bytes(&self, cols: usize, t: usize) -> usize {
@@ -1814,10 +2036,20 @@ impl<'g> Qwen4<'g> {
                 return Err(e("mm_many: the input too small"));
             }
             let w: Vec<*const std::ffi::c_void> = ws.iter().map(|(m, _)| m.ptr().cast()).collect();
-            let y: Vec<*mut f32> = ws.iter().map(|(_, y)| y.fp()).collect();
             let rows: Vec<i64> = ws.iter().map(|(m, _)| m.rows as i64).collect();
-            // SAFETY: the matrices are rows x cols Q8_0 on the card, y each t * rows floats, xq t columns (checked above); the arrays are read at the call.
-            return ffi::check(unsafe { (f.q80_multi)(self.raw(), ws.len() as i32, w.as_ptr(), y.as_ptr(), rows.as_ptr(), xq.ptr().cast_const(), cols as i64, t as i64) }, "q80_multi");
+            // (8 columns a launch, 16 in a wide verify pass with the silo's wide products: each column's sums its own)
+            let cb = self.q8_bytes(cols, 1);
+            let per = self.wide_prod(t).filter(|_| self.wide_prods >= 2).map_or(FEW, |x| x.cols);
+            let mut j = 0;
+            while j < t {
+                let c = (t - j).min(per);
+                // SAFETY: column j's outputs inside each y (t * rows floats).
+                let y: Vec<*mut f32> = ws.iter().map(|(m, y)| unsafe { y.fp().add(j * m.rows) }).collect();
+                // SAFETY: the matrices are rows x cols Q8_0 on the card, y each t * rows floats, xq t columns (checked above); the arrays are read at the call.
+                ffi::check(unsafe { (f.q80_multi)(self.raw(), ws.len() as i32, w.as_ptr(), y.as_ptr(), rows.as_ptr(), xq.ptr().cast::<u8>().add(j * cb).cast_const().cast(), cols as i64, c as i64) }, "q80_multi")?;
+                j += c;
+            }
+            return Ok(());
         }
         for (m, y) in ws {
             self.mm_q(m, xq, t, y)?;
@@ -1962,6 +2194,10 @@ impl<'g> Qwen4<'g> {
             if let Some(m) = s.mtp.as_ref().filter(|m| m.verify && (2..=IO_ROWS).contains(&t)) {
                 // the history before the pass: a rollback to its first rows rebuilds the history from it
                 m.ple_back.copy_within(0, &s.ple_hist, 0, s.ple_hist.len)?;
+                if let (Some(pr), true) = (m.ple_rows.as_ref(), t > self.vmax() + 1) {
+                    // (a wide pass: its rows, which the 9-row history does not keep, for that rollback)
+                    pr.copy_within(0, &normed, 0, t * hcn * n * 4)?;
+                }
             }
             ffi::check((self.k.ple_conv)(rawp, normed.fp(), s.ple_hist.fp(), hist2.fp(), w.conv.fp(), conv.fp(), t as i64, (hcn * n) as i64, g.ple_conv as i64, g.ple_ngram as i64), "ple_conv")?;
             tap(&format!("ple_conv_out-{l}"), &conv)?;
@@ -1975,15 +2211,28 @@ impl<'g> Qwen4<'g> {
 
     /// A DeltaNet layer on h [t, n]: its output [t, n]
     #[allow(clippy::too_many_arguments)]
-    fn gdn_layer(&self, a: &Gdn, st: &GdnState, snap: Option<&(DevBuf, DevBuf)>, l: usize, h: &DevBuf, t: usize, tap: Tap, mq: Option<(&ffi::Fuse, &DevBuf)>) -> Result<DevBuf> {
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_layer(&self, a: &Gdn, st: &GdnState, snap: Option<&(DevBuf, DevBuf)>, wide: Option<&WideGdn>, l: usize, h: &DevBuf, t: usize, tap: Tap, mq: Option<(&ffi::Fuse, &DevBuf)>) -> Result<DevBuf> {
         let g = &self.g;
         let (hv, hk, d, cd, inner) = (g.gdn_v, g.gdn_k, g.gdn_d, g.conv_dim(), g.inner());
         let ar = self.ar();
         let out = ar.f32(t * g.n_embd)?;
         let m = ar.mark();
-        let qkv = ar.f32(t * cd)?;
+        // a wide verify pass: the convolution and scan inputs in the session's room (a rollback scans the kept rows again),
+        // the state and history before the pass copied there
+        let (qkv, wsc) = match wide {
+            Some(w) => {
+                w.pre_s.copy_within(0, &st.s, 0, st.s.len)?;
+                w.pre_conv.copy_within(0, &st.conv, 0, st.conv.len)?;
+                (w.qkv.view(0, t * cd * 4)?, Some(WideScan::of(w, t, hv, d)?))
+            }
+            None => (ar.f32(t * cd)?, None),
+        };
         let z = ar.f32(t * inner)?;
-        let beta = ar.f32(t * hv)?;
+        let beta = match &wsc {
+            Some(x) => x.beta.view(0, t * hv * 4)?,
+            None => ar.f32(t * hv)?,
+        };
         let alpha = ar.f32(t * hv)?;
         if let Some((f, hq)) = mq {
             self.mm_many(f, &[(&a.qkv, &qkv), (&a.z, &z), (&a.beta, &beta), (&a.alpha, &alpha)], hq, t)?;
@@ -1993,11 +2242,11 @@ impl<'g> Qwen4<'g> {
             self.matmul(&a.beta, h, t, &beta)?;
             self.matmul(&a.alpha, h, t, &alpha)?;
         }
-        let eg = ar.f32(t * hv * d)?;
+        let (eg, q, kk, v) = match &wsc {
+            Some(x) => (x.eg.view(0, t * hv * d * 4)?, x.q.view(0, t * hv * d * 4)?, x.k.view(0, t * hv * d * 4)?, x.v.view(0, t * hv * d * 4)?),
+            None => (ar.f32(t * hv * d)?, ar.f32(t * hv * d)?, ar.f32(t * hv * d)?, ar.f32(t * hv * d)?),
+        };
         let co = ar.f32(t * cd)?;
-        let q = ar.f32(t * hv * d)?;
-        let kk = ar.f32(t * hv * d)?;
-        let v = ar.f32(t * hv * d)?;
         let o = ar.f32(t * hv * d)?;
         let y = ar.f32(t * inner)?;
         let (raw, qd) = (self.raw(), hk * d);
@@ -2157,12 +2406,16 @@ impl<'g> Qwen4<'g> {
             // SAFETY: kraw t * id floats.
             ffi::check(unsafe { (self.k.round)(raw, kraw.fp(), kraw.fp(), (t * id) as i64, 0) }, "round half")?;
         }
+        if let (Some(vk), true) = (c.vk.as_ref(), (5..=IO_ROWS).contains(&t) && self.few(t)) {
+            // (a verify pass of 5+ rows: row r + 4 takes row r's ring slot - the rows' keys kept for a rollback to fewer rows)
+            vk.copy_within(0, &kraw, 0, t * id * 4)?;
+        }
         self.lap(11, &mut t1)?;
         // SAFETY: kraw t * 128 floats, the ring [4][128], pooled [cap / 4 + 2][128] half; iqp / qi t * 4 * 128.
         unsafe {
             if let (Some(gp), Some(gd)) = (gp, gd) {
                 ffi::check((gd.idx_pool_pos)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, gp.pos, id as i64, eps, n_rot, theta), "idx_pool_pos")?;
-                if (2..=8).contains(&t) {
+                if t >= 2 && self.few(t) {
                     // (a few-row pass - an MTP verify pass - writes every row's raw key as a one-row pass at its position
                     // would: a rollback to its first rows then finds the kept cells of the open pool; the slots of the
                     // last pool's cells end the same as one write of the pass's tail)
@@ -2179,7 +2432,7 @@ impl<'g> Qwen4<'g> {
                     Some(pp) => ffi::check((self.k.idx_pool_rows)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, p0 as i64, id as i64, eps, n_rot, theta, pp.ptr().cast(), s0, s1, s2), "idx_pool rows")?,
                     None => ffi::check((self.k.idx_pool)(raw, kraw.fp(), c.ring.fp(), a.ikn.fp(), c.pooled.ptr(), t as i64, p0 as i64, id as i64, eps, n_rot, theta), "idx_pool")?,
                 }
-                if (2..=8).contains(&t) {
+                if t >= 2 && self.few(t) {
                     for r in 0..t {
                         ffi::check((self.k.idx_ring)(raw, kraw.fp().add(r * id), c.ring.fp(), 1, (p0 + r) as i64, id as i64), "idx_ring")?;
                     }
@@ -2216,8 +2469,10 @@ impl<'g> Qwen4<'g> {
                 }
             }
         } else {
-            // the scores of a group of rows at a time (a row is `pools` floats: 1 MB at 262,144 pools)
+            // the scores of a group of rows at a time (a row is `pools` floats: 1 MB at 262,144 pools); a wide verify pass's
+            // groups of 8 rows (the few-row kernels' launches), each row's numbers a one-row pass's
             let per = ((256usize << 20) / (pools * 4)).clamp(1, t);
+            let per = if t > FEW && self.few(t) { per.min(FEW) } else { per };
             let scale = 1.0 / (id as f32).sqrt();
             let mut r0 = 0;
             while r0 < t {
@@ -2225,6 +2480,9 @@ impl<'g> Qwen4<'g> {
                 let m2 = ar.mark();
                 let score = ar.f32(gr * pools)?;
                 let sel = ar.bytes(gr * top * 4)?;
+                // (a recorded pass's positions from the group's first row on: the position buffers hold p0, p0 + 1, ..)
+                // SAFETY: the positions buffer holds IO_ROWS rows, r0 < t <= IO_ROWS.
+                let gpr = gp.map(|x| unsafe { GPass { pos: x.pos.add(r0), pos3: x.pos3.add(3 * r0), pools: x.pools } });
                 // SAFETY: qi rows r0.. (4 x 128), pooled's first `pools` rows, score gr * pools, sel gr * top ids, qn rows r0.., att rows r0...
                 let dec = self.k.silo.as_ref().and_then(|x| x.idx_dec).filter(|_| self.idx_tiled && gr <= 8 && ih == 4 && id == 128);
                 unsafe {
@@ -2236,7 +2494,7 @@ impl<'g> Qwen4<'g> {
                     }
                     .filter(|_| dec.is_some());
                     if let Some(dec2) = dec2 {
-                        let pp = gp.map_or(std::ptr::null(), |x| x.pos);
+                        let pp = gpr.map_or(std::ptr::null(), |x| x.pos);
                         ffi::check(dec2(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, pp, ih as i64, id as i64, scale,
                                         self.idx_dec_p as i64), "idx_score_dec2")?;
                         if let (Some(dec), None, true) = (dec, gp, env_str("NS_Q4_IDX_VERIFY").is_some()) {
@@ -2248,9 +2506,9 @@ impl<'g> Qwen4<'g> {
                             eprintln!("[idx dec verify: layer {l} rows {r0}+{gr} pools {pools}: {bad} scores differ]");
                         }
                     } else if let Some(dec) = dec {
-                        let pp = gp.map_or(std::ptr::null(), |x| x.pos);
+                        let pp = gpr.map_or(std::ptr::null(), |x| x.pos);
                         ffi::check(dec(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, (p0 + r0) as i64, pp, ih as i64, id as i64, scale), "idx_score_dec")?;
-                    } else if let (Some(gp), Some(gd)) = (gp, gd) {
+                    } else if let (Some(gp), Some(gd)) = (gpr, gd) {
                         ffi::check((gd.idx_score_pos)(raw, qi.fp().add(r0 * ih * id), c.pooled.ptr().cast_const(), score.fp(), gr as i64, pools as i64, pools as i64, gp.pos, ih as i64, id as i64, scale), "idx_score_pos")?;
                     } else if let Some((_, tiled)) = self.k.silo.as_ref().and_then(|x| x.idx_score).filter(|x| self.idx_tiled && gr > 8 && (x.0)(ih as i64, id as i64) != 0) {
                         let tiled = self.k.silo.as_ref().and_then(|x| x.idx_score2).filter(|_| self.idx_tiled2).unwrap_or(tiled);
@@ -2380,11 +2638,13 @@ impl<'g> Qwen4<'g> {
                             // (the silo reads the heads a sub-group from bits 16.. of the part: attn.cpp part_heads)
                             let part = (self.split_part | if self.sattn_heads < 8 { self.sattn_heads << 16 } else { 0 }) as i64;
                             let scratch = ar.bytes((sf.sattn_split_scratch)(gr as i64, hkv as i64, top as i64, part))?;
-                            if let (Some((dl, dst, slot0, per)), Some(dcf), true) = (dcl, sf.dcache.as_ref(), tiered) {
-                                // (the layer's cache of picked host pools: hits read from VRAM slots, misses copied there first)
+                            if let (Some((dl, dst, slot0, per)), Some(dcf), true) = (dcl.filter(|_| r0 == 0), sf.dcache.as_ref(), tiered) {
+                                // (the layer's cache of picked host pools: hits read from VRAM slots, misses copied there first;
+                                // a wide verify pass's first group only - the cache takes no pool with a cell at or past the
+                                // first row's position, which for a later group would be the pass's own rolled-back cells)
                                 let sel2 = ar.bytes(gr * top * 4)?;
                                 let list = ar.bytes(2 * gr * top * 4)?;
-                                let pp = gp.map_or(std::ptr::null(), |x| x.pos);
+                                let pp = gpr.map_or(std::ptr::null(), |x| x.pos);
                                 ffi::check((dcf.prepare)(raw, selp, top as i64, gr as i64, (p0 + r0) as i64, pp, ndev as i64, dl.map.ptr().cast(), dst.nmap as i64, dl.owner.ptr().cast(), dl.stamp.ptr().cast(),
                                                          dl.state.ptr().cast(), per as i64, sel2.ptr().cast(), list.ptr().cast()), "dc_prepare")?;
                                 let off = 4 * slot0 * d * 2;
@@ -2392,7 +2652,7 @@ impl<'g> Qwen4<'g> {
                                 ffi::check((dcf.copy)(raw, kh, vh, hcap as i64, hkv as i64, d as i64, ck, cv, dst.slots as i64, list.ptr().cast_const().cast(), dl.state.ptr().cast_const().cast(), (gr * top).min(per) as i64), "dc_copy")?;
                                 ffi::check((dcf.attn)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, sel2.ptr().cast_const().cast(), top as i64, gr as i64, hq as i64, hkv as i64,
                                                       d as i64, (p0 + r0) as i64, pp, att.fp().add(r0 * hq * d), scratch.ptr(), part, ck.cast_const(), cv.cast_const(), dst.slots as i64), "sattn_split_dc")?;
-                            } else if let (Some(gp), Some(gd)) = (gp, gd) {
+                            } else if let (Some(gp), Some(gd)) = (gpr, gd) {
                                 ffi::check((gd.sattn_split_pos)(raw, qn.fp().add(r0 * hq * d), (hq * d) as i64, kd, vd, ndev as i64, kh, vh, hcap as i64, selp, top as i64, gr as i64, hq as i64, hkv as i64,
                                                                 d as i64, gp.pos, att.fp().add(r0 * hq * d), scratch.ptr(), part), "sattn_split_pos")?;
                             } else {
@@ -2485,7 +2745,7 @@ impl<'g> Qwen4<'g> {
         // the routed experts' sum into `out`
         // SAFETY: plain size query.
         let col = unsafe { (self.k.q8_1_bytes)(ff as i64, 1) };
-        let on_card = t <= 8 && self.mmvq_experts && !self.exact && self.silo_experts && col.is_multiple_of(36);
+        let on_card = self.few(t) && self.mmvq_experts && !self.exact && self.silo_experts && col.is_multiple_of(36);
         let idv: Vec<usize> = if on_card {
             Vec::new()
         } else {
@@ -2540,7 +2800,7 @@ impl<'g> Qwen4<'g> {
             // SAFETY: out t * n floats, ys nu * n, wts nu.
             ffi::check(unsafe { (self.k.moe_combine)(raw, out.fp(), ys.fp(), wts.fp(), 1, nu as i64, n as i64) }, "moe_combine")?;
             ar.rewind(mm);
-        } else if let (true, Some(pm)) = (self.gmoe && t > 8 && !self.exact, self.k.silo.as_ref().and_then(|s| s.pmoe.as_ref())) {
+        } else if let (true, Some(pm)) = (self.gmoe && !self.few(t) && !self.exact, self.k.silo.as_ref().and_then(|s| s.pmoe.as_ref())) {
             self.experts_grouped(pm, w, h, t, &idv, &wts, &out)?;
         } else {
             let mut wb = vec![0u8; t * nu * 4];
@@ -2667,8 +2927,52 @@ impl<'g> Qwen4<'g> {
         let xcol = (n / 32) as i64;
         let dty = w.down.ty.code() as i32 | if self.q6_pair && w.down.ty == GType::Q6K { 0x100 } else { 0 };
         let col = self.q8_bytes(ff, 1);
-        // (NS_Q4_MOE_UNION: a few-row pass's distinct experts read once for every row that picked them - the same sums)
-        if let Some(un) = sf.union.filter(|_| self.moe_union && t > 1 && ne_ <= 64) {
+        let pair_ok = w.gate.ty == w.up.ty && w.gate.stride == w.up.stride && matches!(w.gate.ty, GType::Q4K | GType::Q5K);
+        let bad = |x: &[f32], y: &[f32]| x.iter().zip(y).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        // (a wide verify pass, NS_Q4_MOE_UNION_W: its rows' distinct experts each read once for up to 16 of the slots that
+        // picked it - the same sums; NS_Q4_MOE_UNION: a few-row pass's the same way, 8 slots an entry)
+        if let Some(wd) = self.wide_prod(t).filter(|_| self.wide_union && ne_ <= 256) {
+            let uni = ar.bytes((1 + ne_ * 18) * 4)?;
+            let up = uni.ptr().cast::<i32>();
+            let nul = std::ptr::null_mut::<f32>();
+            // SAFETY: as the per-slot calls below; uni 1 + ne_ x 18 ints (entries of 2 + 16).
+            unsafe {
+                ffi::check((wd.union_index)(raw, idp, ne_ as i64, up), "experts union index (wide)")?;
+                if pair_ok {
+                    ffi::check((wd.union)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.up.buf.ptr(), w.gate.stride as i64, up, hq.ptr(), xcol, nu as i64, yg.fp(), yu.fp(), n as i64, ff as i64, ne_ as i64), "experts union gate | up (wide)")?;
+                } else {
+                    ffi::check((wd.union)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), std::ptr::null(), w.gate.stride as i64, up, hq.ptr(), xcol, nu as i64, yg.fp(), nul, n as i64, ff as i64, ne_ as i64), "experts union gate (wide)")?;
+                    ffi::check((wd.union)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), std::ptr::null(), w.up.stride as i64, up, hq.ptr(), xcol, nu as i64, yu.fp(), nul, n as i64, ff as i64, ne_ as i64), "experts union up (wide)")?;
+                }
+            }
+            if self.wide_verify {
+                // (NS_Q4_WIDE_VERIFY: the per-slot kernels on the same inputs, every slot's outputs compared)
+                let mm = ar.mark();
+                let (g2, u2) = (ar.f32(ne_ * ff)?, ar.f32(ne_ * ff)?);
+                // SAFETY: as the per-slot calls below.
+                unsafe {
+                    ffi::check((sf.experts)(raw, w.gate.ty.code() as i32, w.gate.buf.ptr(), w.gate.stride as i64, idp, hq.ptr(), xcol, nu as i64, g2.fp(), n as i64, ff as i64, ne_ as i64), "experts gate")?;
+                    ffi::check((sf.experts)(raw, w.up.ty.code() as i32, w.up.buf.ptr(), w.up.stride as i64, idp, hq.ptr(), xcol, nu as i64, u2.fp(), n as i64, ff as i64, ne_ as i64), "experts up")?;
+                }
+                let (a1, a2, b1, b2) = (yg.to_f32()?, g2.to_f32()?, yu.to_f32()?, u2.to_f32()?);
+                eprintln!("[wide verify: experts of {t} rows ({ne_} slots): gate {} / up {} of {} outputs differ]", bad(&a1[..ne_ * ff], &a2), bad(&b1[..ne_ * ff], &b2), ne_ * ff);
+                ar.rewind(mm);
+            }
+            // SAFETY: as above.
+            unsafe {
+                ffi::check((f.swiglu_q)(raw, yg.fp(), yu.fp(), aq.ptr(), (ne_ * ff) as i64), "swiglu_q")?;
+                ffi::check((wd.union)(raw, dty, w.down.buf.ptr(), std::ptr::null(), w.down.stride as i64, up, aq.ptr(), (col / 36) as i64, 1, tail.ys.fp(), nul, ff as i64, n as i64, ne_ as i64), "experts union down (wide)")?;
+            }
+            if self.wide_verify {
+                let mm = ar.mark();
+                let d2 = ar.f32(ne_ * n)?;
+                // SAFETY: as the per-slot calls below.
+                ffi::check(unsafe { (sf.experts)(raw, dty, w.down.buf.ptr(), w.down.stride as i64, idp, aq.ptr(), (col / 36) as i64, 1, d2.fp(), ff as i64, n as i64, ne_ as i64) }, "experts down")?;
+                let (a1, a2) = (tail.ys.to_f32()?, d2.to_f32()?);
+                eprintln!("[wide verify: experts of {t} rows: down {} of {} outputs differ]", bad(&a1[..ne_ * n], &a2), ne_ * n);
+                ar.rewind(mm);
+            }
+        } else if let Some(un) = sf.union.filter(|_| self.moe_union && t > 1 && ne_ <= 64) {
             let uni = ar.bytes((1 + 64 * 10) * 4)?;
             let up = uni.ptr().cast::<i32>();
             let nul = std::ptr::null_mut::<f32>();
@@ -2888,10 +3192,10 @@ impl<'g> Qwen4<'g> {
         let ndev = s.qsa.first().map_or(0, |c| c.ndev);
         let Some(dc) = s.dc.as_mut() else { return Ok(()) };
         dc.on = false;
-        if t > 8 || p0 < dc.hi {
+        if !self.few(t) || p0 < dc.hi {
             dc.dirty = true;
         }
-        if t > 8 || ndev == 0 || p0 < ndev + self.g.kpool {
+        if !self.few(t) || ndev == 0 || p0 < ndev + self.g.kpool {
             return Ok(());
         }
         if dc.dirty {
@@ -2921,6 +3225,9 @@ impl<'g> Qwen4<'g> {
         if s.pos + t > s.max_ctx {
             return Err(e(format!("context full: {} + {t} past {}", s.pos, s.max_ctx)));
         }
+        // (a verify pass of more than 8 rows: the few-row path 8 rows at a time - each row a one-row pass's numbers)
+        let wide = s.mtp.as_ref().is_some_and(|m| m.verify) && t <= IO_ROWS;
+        let _wide = self.wide_mode(if wide { t } else { 1 });
         let n_out = n_out.min(t);
         // the pictures' rows (the tower in the arena) and spans first
         let pictures = tokens.iter().any(|x| vision::is_image(*x));
@@ -3055,13 +3362,15 @@ impl<'g> Qwen4<'g> {
             let cur = match &lw.mix {
                 Mixer::Gdn(a) => {
                     let snap = s.mtp.as_ref().filter(|m| m.verify && (2..=self.vmax() + 1).contains(&t)).map(|m| &m.snaps[gi]);
-                    let o = self.timed(2, || self.gdn_layer(a, &s.gdn[gi], snap, l, &mixed, t, &mut *tap, mq))?;
+                    // (a wide verify pass: more rows than snapshots - the state before it and the scan's inputs kept instead)
+                    let wide = s.mtp.as_ref().filter(|m| m.verify && t > self.vmax() + 1 && t <= IO_ROWS).and_then(|m| m.wide.get(gi));
+                    let o = self.timed(2, || self.gdn_layer(a, &s.gdn[gi], snap, wide, l, &mixed, t, &mut *tap, mq))?;
                     gi += 1;
                     tap(&format!("linear_attn_out-{l}"), &o)?;
                     o
                 }
                 Mixer::Qsa(a) => {
-                    let dcl = match (s.dc.as_ref().filter(|d| d.on && t <= 8), s.stage.as_ref()) {
+                    let dcl = match (s.dc.as_ref().filter(|d| d.on && self.few(t)), s.stage.as_ref()) {
                         (Some(d), Some(st)) => d.layers.get(qi).map(|x| (x, st, qi * d.per, d.per)),
                         _ => None,
                     };
@@ -3112,14 +3421,16 @@ impl<'g> Qwen4<'g> {
 
     /// After a main pass of t rows at p0 (streams `r`): the drafter's cache rows it has not got yet - row q is (token q, the
     /// main model's streams at q - 1) - and the streams kept for the next draft (and a rollback)
-    /// `dev`: a recorded verify pass's - the pass's embedding rows on the card and the positions of its second row (the
-    /// drafter's one row, at p0 + 1)
+    /// `dev`: a recorded verify pass's - the pass's embedding rows on the card and the positions of its first row; the
+    /// drafter's rows start one row in after a draft (the draft filled row p0), at the first after a copy chain (no draft)
     fn mtp_follow(&self, s: &mut Session, r: &DevBuf, t: usize, p0: usize, tokens: &[u32], dev: Option<(*const f32, GPass)>) -> Result<()> {
         let hb = self.g.hc * self.g.n_embd * 4;
         let q0 = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?.pos.max(p0);
-        if dev.is_some() && q0 != p0 + 1 {
-            return Err(e("a recorded verify pass needs the drafter one row behind"));
+        if dev.is_some() && q0 > p0 + 1 {
+            return Err(e("a recorded verify pass needs the drafter at most one row behind"));
         }
+        // SAFETY: the positions buffer holds IO_ROWS rows; q0 - p0 <= 1 < t.
+        let dev = dev.map(|(p, x)| (p, unsafe { GPass { pos: x.pos.add(q0 - p0), pos3: x.pos3.add(3 * (q0 - p0)), pools: x.pools } }));
         if q0 < p0 + t {
             let ar = self.ar();
             let mk = ar.mark();
@@ -3142,7 +3453,7 @@ impl<'g> Qwen4<'g> {
         }
         let m = s.mtp.as_mut().ok_or_else(|| e("no mtp state"))?;
         m.h.copy_within(0, r, (t - 1) * hb, hb)?;
-        if t <= 8 {
+        if t <= IO_ROWS {
             m.hrows.copy_within(0, r, 0, t * hb)?;
         }
         m.pos = p0 + t;
@@ -3259,6 +3570,26 @@ impl<'g> Qwen4<'g> {
         }
         ar.rewind(mk);
         Ok(res)
+    }
+
+    /// The most rows a verify pass has: a copy chain's (NS_Q4_ECHO_ROWS) or the drafter's (its snapshots' + 1)
+    fn wide_rows(&self) -> usize {
+        self.echo_rows.max(self.vmax() + 1)
+    }
+
+    /// VRAM a session's room for verify passes past the snapshots takes: per DeltaNet layer the state and history before the
+    /// pass and its scan / convolution inputs (WideGdn), the engram rows, the QSA layers' rows' keys, the rows' streams
+    fn wide_bytes(&self) -> usize {
+        let g = &self.g;
+        if self.mtp.is_none() && self.dflash.is_none() {
+            return 0;
+        }
+        let small = g.n_qsa() * IO_ROWS * g.idx_dim * 4 + IO_ROWS * g.hc * g.n_embd * 4;
+        if self.wide_rows() <= self.vmax() + 1 {
+            return small;
+        }
+        let per_gdn = g.gdn_v * g.gdn_d * g.gdn_d * 4 + (g.gdn_conv - 1) * g.conv_dim() * 4 + WideScan::bytes(g.gdn_v, g.gdn_d) + IO_ROWS * g.conv_dim() * 4;
+        small + (g.n_layer - g.n_qsa()) * per_gdn + IO_ROWS * g.hc * g.n_embd * 4
     }
 
     /// The most rows past the first a verify pass has (its DeltaNet snapshots): the DFlash2 drafter's guesses, the MTP
@@ -3390,7 +3721,7 @@ impl<'g> Qwen4<'g> {
 
     /// Replays the recording of (session, pools, kind), recording it first with `rec` when this session has none. A recording
     /// that fails ran nothing: graphs go off for the process (the caller runs the pass eager)
-    fn replay(&self, sid: u64, pools: usize, kind: u8, rec: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn replay(&self, sid: u64, pools: usize, kind: u16, rec: impl FnOnce() -> Result<()>) -> Result<()> {
         let key = (sid, pools, kind);
         let tick = self.graph_tick.fetch_add(1, Relaxed);
         let mut map = self.graph_map.lock().unwrap();
@@ -3461,7 +3792,7 @@ impl<'g> Qwen4<'g> {
             let chain = i + 1 < k;
             self.mprof(0, t0);
             t0 = std::time::Instant::now();
-            self.replay(s.id, pools, G_DRAFT + i as u8 + if chain { 8 } else { 0 } + if whole { 32 } else { 0 }, || {
+            self.replay(s.id, pools, G_DRAFT + i as u16 + if chain { 8 } else { 0 } + if whole { 32 } else { 0 }, || {
                 let ar = self.ar();
                 ar.reset();
                 let hin = ar.f32(hb / 4)?;
@@ -3520,8 +3851,9 @@ impl<'g> Qwen4<'g> {
     /// buffers, the main layers (the DeltaNet snapshots after each row but the last, the engram history kept), the
     /// drafter's rows from p0 + 1, the head on every row; the rows' logits read. The same kernels as the eager verify pass
     /// (positions from the card): the same numbers. `pre`: draft_graphed's pipelined inputs are on the card (the positions,
-    /// the embeddings of every row but the last, x's engram rows)
-    fn verify_graphed(&self, s: &mut Session, toks: &[u32], pre: bool, greedy: bool) -> Result<Rows> {
+    /// the embeddings of every row but the last, x's engram rows). `drafted`: the drafter ran before it (its rows from
+    /// p0 + 1; a copy chain's pass, no draft: from p0)
+    fn verify_graphed(&self, s: &mut Session, toks: &[u32], pre: bool, greedy: bool, drafted: bool) -> Result<Rows> {
         let _w = self.work.lock().unwrap();
         let g = &self.g;
         let io = self.graph_io.as_ref().ok_or_else(|| e("no graph buffers"))?;
@@ -3554,16 +3886,18 @@ impl<'g> Qwen4<'g> {
         }
         // (after the pass the two tokens before the next are its last two, as the eager pass shifts them)
         pv = if t == 1 { [prev[1], toks[0] as i32] } else { [toks[t - 2] as i32, toks[t - 1] as i32] };
-        let (gp, gp2) = (io.gpass(pools, 0), io.gpass(pools, 1));
+        let gp = io.gpass(pools, 0);
         let mpos = s.mtp.as_ref().ok_or_else(|| e("no mtp state"))?.pos;
         if let Some(m) = s.mtp.as_mut() {
             m.verify = true;
         }
         self.mprof(2, t0);
         let t0 = std::time::Instant::now();
+        let _wide = self.wide_mode(t);
         self.dc_begin(s, t, p0)?;
         let dk = if s.dc.as_ref().is_some_and(|d| d.on) { G_DC } else { 0 };
-        let res = self.replay(s.id, pools, (G_VERIFY + t as u8) | dk, || {
+        let kind = if drafted { G_VERIFY } else { G_VERIFY_COPY } + t as u16;
+        let res = self.replay(s.id, pools, kind | dk, || {
             let raw = self.raw();
             let ar = self.ar();
             ar.reset();
@@ -3571,7 +3905,7 @@ impl<'g> Qwen4<'g> {
             // SAFETY: emb t * n floats, r t * 4 * n.
             ffi::check(unsafe { (self.k.bcast)(raw, io.emb.fp(), r.fp(), t as i64, hcn as i64, n as i64) }, "bcast")?;
             self.layers_fwd(s, &r, t, p0, toks, &mut |_, _| Ok(()), Some(gp), Some(&io.ple), None)?;
-            let f = if self.mtp.is_some() { self.mtp_follow(s, &r, t, p0, toks, Some((io.emb.fp().cast_const(), gp2))) } else { Ok(()) };
+            let f = if self.mtp.is_some() { self.mtp_follow(s, &r, t, p0, toks, Some((io.emb.fp().cast_const(), gp))) } else { Ok(()) };
             // (mtp_follow moved the drafter's position on the host: the replay below is what fills its rows)
             if let Some(m) = s.mtp.as_mut() {
                 m.pos = mpos;
@@ -3601,9 +3935,8 @@ impl<'g> Qwen4<'g> {
             self.mprof(3, t0);
             return Ok(Rows::Ids(b.chunks_exact(8).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]).max(0) as u32).collect()));
         }
-        let all = self.read_floats(&io.logits, t * v)?;
         self.mprof(3, t0);
-        Ok(Rows::Logits(all.chunks(v).map(<[f32]>::to_vec).collect()))
+        Ok(Rows::Card)
     }
 
     /// A verify pass rolled back to its first `keep` rows: the DeltaNet states and convolution histories after row keep - 1
@@ -3617,24 +3950,60 @@ impl<'g> Qwen4<'g> {
         let m = s.mtp.as_mut().ok_or_else(|| e("no mtp state"))?;
         let (p0, prev, toks) = m.before.take().ok_or_else(|| e("a rollback without a verify pass"))?;
         let t = toks.len();
-        if keep == 0 || keep >= t || t > rows {
+        let wide = t > self.vmax() + 1;
+        if keep == 0 || keep >= t || t > IO_ROWS || (!wide && t > rows) || (wide && (m.wide.is_empty() || m.ple_rows.is_none())) {
             return Err(e(format!("a rollback to {keep} of a verify pass of {t} rows")));
         }
-        for (st, (ss, sc)) in s.gdn.iter().zip(&m.snaps) {
-            st.s.copy_within(0, ss, (keep - 1) * st.s.len, st.s.len)?;
-            st.conv.copy_within(0, sc, (keep - 1) * st.conv.len, st.conv.len)?;
-        }
-        // history after t rows: [old t.., x0 .. x(t-1)]; after keep: [old keep.., x0 .. x(keep-1)]
         let ar = self.ar();
         ar.reset();
-        let tmp = ar.bytes(keep * c)?;
-        tmp.copy_within(0, &s.ple_hist, (rows - t) * c, keep * c)?;
-        s.ple_hist.copy_within(0, &m.ple_back, keep * c, (rows - keep) * c)?;
-        s.ple_hist.copy_within((rows - keep) * c, &tmp, 0, keep * c)?;
+        if !wide {
+            for (st, (ss, sc)) in s.gdn.iter().zip(&m.snaps) {
+                st.s.copy_within(0, ss, (keep - 1) * st.s.len, st.s.len)?;
+                st.conv.copy_within(0, sc, (keep - 1) * st.conv.len, st.conv.len)?;
+            }
+            // history after t rows: [old t.., x0 .. x(t-1)]; after keep: [old keep.., x0 .. x(keep-1)]
+            let tmp = ar.bytes(keep * c)?;
+            tmp.copy_within(0, &s.ple_hist, (rows - t) * c, keep * c)?;
+            s.ple_hist.copy_within(0, &m.ple_back, keep * c, (rows - keep) * c)?;
+            s.ple_hist.copy_within((rows - keep) * c, &tmp, 0, keep * c)?;
+        } else {
+            // a wide pass: each DeltaNet layer's state before the pass, then its first `keep` rows scanned again (the same
+            // kernel on the same inputs, row after row: the state after row keep - 1 is the pass's, bit for bit); the
+            // convolution history the last k - 1 inputs before row `keep` (the pass's, or the history before it)
+            let g = &self.g;
+            let (hv, d, cd, k1) = (g.gdn_v, g.gdn_d, g.conv_dim(), g.gdn_conv - 1);
+            let o = ar.f32(keep * hv * d)?;
+            for (st, w) in s.gdn.iter().zip(&m.wide) {
+                st.s.copy_within(0, &w.pre_s, 0, st.s.len)?;
+                for j in 0..k1 {
+                    let src = keep as isize - k1 as isize + j as isize;
+                    if src >= 0 {
+                        st.conv.copy_within(j * cd * 4, &w.qkv, src as usize * cd * 4, cd * 4)?;
+                    } else {
+                        st.conv.copy_within(j * cd * 4, &w.pre_conv, (k1 as isize + src) as usize * cd * 4, cd * 4)?;
+                    }
+                }
+                let x = WideScan::of(w, keep, hv, d)?;
+                // SAFETY: the inputs hold IO_ROWS >= keep rows; o keep rows; the state its layer's.
+                ffi::check(unsafe { (self.k.kda_scan)(self.raw(), x.q.fp(), x.k.fp(), x.v.fp(), x.eg.fp(), x.beta.fp(), st.s.fp(), o.fp(), keep as i64, hv as i64, d as i64, std::ptr::null_mut()) },
+                           "delta rule (rollback)")?;
+            }
+            // the engram history: the last `rows` of [the history before the pass, the pass's first keep inputs]
+            let pr = m.ple_rows.as_ref().ok_or_else(|| e("no engram rows"))?;
+            for j in 0..rows {
+                let src = keep as isize - rows as isize + j as isize;
+                if src >= 0 {
+                    s.ple_hist.copy_within(j * c, pr, src as usize * c, c)?;
+                } else {
+                    s.ple_hist.copy_within(j * c, &m.ple_back, (rows as isize + src) as usize * c, c)?;
+                }
+            }
+        }
         m.h.copy_within(0, &m.hrows, (keep - 1) * c, c)?;
         if t > 2 {
             // the open pool's cells from before the pass (a later row's raw key may have taken their slots); its cells
-            // from the pass are where the pass wrote them (row by row, nothing after them in the pass shares a slot)
+            // from the pass are where the pass wrote them unless a row 4 later in the pass took the slot (5+ rows): those
+            // from the rows' keys
             let (kp, rb) = (self.g.kpool, self.g.kpool * self.g.idx_dim * 4);
             let sl = self.g.idx_dim * 4;
             let open = (p0 + keep) / kp * kp;
@@ -3642,6 +4011,14 @@ impl<'g> Qwen4<'g> {
                 for cell in open..p0 {
                     let j = cell % kp;
                     cache.ring.copy_within(j * sl, &m.ring_back, i * rb + j * sl, sl)?;
+                }
+                if t > kp {
+                    let vk = cache.vk.as_ref().ok_or_else(|| e("no rows' keys"))?;
+                    for cell in open.max(p0)..p0 + keep {
+                        if cell + kp < p0 + t {
+                            cache.ring.copy_within((cell % kp) * sl, vk, (cell - p0) * sl, sl)?;
+                        }
+                    }
                 }
             }
         }
@@ -3739,8 +4116,35 @@ impl<'g> Qwen4<'g> {
         Ok((done, logits))
     }
 
+    /// A pass of `tokens` with the last `n_out` rows' logits. With the drafter loaded, a pass of 2 ..= verify_rows() rows
+    /// with every row's logits is a verify pass (its states kept a row: `rollback` can keep any first rows - `nextsycl llm
+    /// spec-check`), its rows the one-row passes' numbers
     pub fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
-        self.pass(s, tokens, n_out, tap, false)
+        let t = tokens.len();
+        if let Some(m) = s.mtp.as_mut().filter(|_| t >= 2 && n_out >= t && t <= self.verify_rows()) {
+            m.verify = true;
+            m.before = None;
+            if t > 2 {
+                // (the indexer rings before the pass, as `step` keeps them: a rollback puts the open pool's cells back)
+                let rb = self.g.kpool * self.g.idx_dim * 4;
+                for (i, c) in s.qsa.iter().take(self.g.n_qsa()).enumerate() {
+                    m.ring_back.copy_within(i * rb, &c.ring, 0, rb)?;
+                }
+            }
+        }
+        let r = self.pass(s, tokens, n_out, tap, false);
+        if let Some(m) = s.mtp.as_mut() {
+            m.verify = false;
+        }
+        r
+    }
+
+    /// The most rows a verify pass (`forward_rows`, `rollback`) takes: the copy chains' or the drafter's; 1 without drafts
+    pub fn verify_rows(&self) -> usize {
+        if self.mtp.is_none() && self.dflash.is_none() {
+            return 1;
+        }
+        if self.wide_rows() > self.vmax() + 1 { self.wide_rows() } else { self.vmax() + 1 }
     }
 
     pub fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
@@ -3748,7 +4152,10 @@ impl<'g> Qwen4<'g> {
             return Err(e("rollback past the last pass"));
         }
         if keep < s.last_rows {
-            return Err(e(format!("qwen4 keeps no states inside a pass (a rollback to {keep} of {}): verify passes are not used", s.last_rows)));
+            if s.mtp.as_ref().is_some_and(|m| m.before.is_some()) {
+                return self.mtp_rollback(s, keep);
+            }
+            return Err(e(format!("qwen4 keeps the states inside a verify pass only (a rollback to {keep} of {})", s.last_rows)));
         }
         Ok(())
     }
@@ -3763,6 +4170,14 @@ impl<'g> Qwen4<'g> {
 
     /// The next committed token: drawn from the prompt's logits, or after feeding the one committed before
     pub fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
+        let out = self.step_inner(s, d, smp, tap)?;
+        if let Some(ec) = d.echo.as_mut() {
+            ec.extend(&out);
+        }
+        Ok(out)
+    }
+
+    fn step_inner(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         match (d.logits.take(), d.next.take()) {
             (Some(l), _) => {
                 let y = smp.sample(&l);
@@ -3770,21 +4185,27 @@ impl<'g> Qwen4<'g> {
                 Ok(vec![y])
             }
             (None, Some(x)) if self.drafting(s) > 0 => {
-                // the drafter's guesses, then x and them in one verify pass: the model's own token at each row (sampled as
-                // without drafts) keeps the next guess's row while they agree; the pass rolls back to the rows kept
-                // (recorded graphs when they can be: a recording that fails ran nothing, and the pass runs eager)
+                // the guesses - the drafter's chain, or a copy chain from the conversation when the planner expects it to keep
+                // more tokens a millisecond (NS_Q4_ECHO) - then x and them in one verify pass: the model's own token at each
+                // row (sampled as without drafts) keeps the next guess's row while they agree; the pass rolls back to the
+                // rows kept (recorded graphs when they can be: a recording that fails ran nothing, and the pass runs eager)
                 let k = self.drafting(s);
                 let step0 = std::time::Instant::now();
                 let p0 = s.pos;
-                let (drafts, pre) = match (self.dflash.is_none() && self.mtp_graphed(s)).then(|| self.draft_graphed(s, x, k)) {
-                    Some(Ok(d)) => (d, self.mtp_pipe),
-                    Some(Err(_)) if self.graphs_off.load(Relaxed) => (self.mtp_draft(s, x, k)?, false),
-                    Some(Err(x)) => return Err(x),
-                    None => {
-                        let d = if self.dflash.is_some() { self.df_draft(s, x, k)? } else { self.mtp_draft(s, x, k)? };
-                        self.mprof(1, step0);
-                        (d, false)
-                    }
+                let copy = self.plan_copy(s, d);
+                let drafted = copy.is_none();
+                let (drafts, pre) = match copy {
+                    Some(c) => (c, false),
+                    None => match (self.dflash.is_none() && self.mtp_graphed(s)).then(|| self.draft_graphed(s, x, k)) {
+                        Some(Ok(d)) => (d, self.mtp_pipe),
+                        Some(Err(_)) if self.graphs_off.load(Relaxed) => (self.mtp_draft(s, x, k)?, false),
+                        Some(Err(x)) => return Err(x),
+                        None => {
+                            let d = if self.dflash.is_some() { self.df_draft(s, x, k)? } else { self.mtp_draft(s, x, k)? };
+                            self.mprof(1, step0);
+                            (d, false)
+                        }
+                    },
                 };
                 // (a gated chain may stop early: the drafts made)
                 let k = drafts.len();
@@ -3799,7 +4220,7 @@ impl<'g> Qwen4<'g> {
                     }
                 }
                 let greedy = smp.greedy();
-                let graphed = match self.mtp_graphed(s).then(|| self.verify_graphed(s, &toks, pre, greedy)) {
+                let graphed = match self.mtp_graphed(s).then(|| self.verify_graphed(s, &toks, pre, greedy, drafted)) {
                     Some(Ok(rows)) => Some(rows),
                     Some(Err(_)) if self.graphs_off.load(Relaxed) => None,
                     Some(Err(x)) => return Err(x),
@@ -3818,27 +4239,42 @@ impl<'g> Qwen4<'g> {
                     }
                 };
                 let t0 = std::time::Instant::now();
-                let mut pick = |i: usize| match &rows {
-                    Rows::Logits(r) => smp.sample(&r[i]),
-                    Rows::Ids(ids) => ids[i],
+                let v = self.g.n_vocab;
+                let mut pick = |i: usize| -> Result<u32> {
+                    Ok(match &rows {
+                        Rows::Logits(r) => smp.sample(&r[i]),
+                        Rows::Ids(ids) => ids[i],
+                        // (a recorded pass at a temperature: a row's logits read when its token is drawn)
+                        Rows::Card => {
+                            let io = self.graph_io.as_ref().ok_or_else(|| e("no graph buffers"))?;
+                            smp.sample(&io.logits.view(i * v * 4, v * 4)?.to_f32()?)
+                        }
+                    })
                 };
-                let mut y = pick(0);
+                let mut y = pick(0)?;
                 let mut out = vec![y];
                 let mut acc = 0;
                 while acc < k && y == drafts[acc] {
                     acc += 1;
-                    y = pick(acc);
+                    y = pick(acc)?;
                     out.push(y);
                 }
                 if env_str("NS_Q4_DRAFT_DEBUG").is_some() {
-                    eprintln!("[draft at {p0}: guesses {drafts:?} p {:?}, the model's {out:?}]", s.dprobs);
+                    eprintln!("[draft at {p0}{}: guesses {drafts:?} p {:?}, the model's {out:?}]", if drafted { "" } else { " (copy)" }, if drafted { &s.dprobs[..] } else { &[] });
                 }
-                {
+                if drafted {
                     let mut c = self.mtp_count.lock().unwrap();
                     c.0 += k as u64;
                     c.1 += acc as u64;
                     c.2 += 1;
+                } else {
+                    let mut c = self.echo_count.lock().unwrap();
+                    c.0 += 1;
+                    c.1 += k as u64;
+                    c.2 += acc as u64;
                 }
+                d.drafted += k as u64;
+                d.accepted += acc as u64;
                 self.mprof(4, t0);
                 let t0 = std::time::Instant::now();
                 if acc < k {
@@ -3855,6 +4291,26 @@ impl<'g> Qwen4<'g> {
                 if let Some(p) = &self.mtp_prof {
                     p.lock().unwrap()[MPROF.len()] += 1.0;
                 }
+                // the planner's measurements: the drafter's steps (this conversation's tokens a step and their time), the
+                // copy steps' time against the cost table
+                let ms = step0.elapsed().as_secs_f64() * 1e3;
+                let ema = |old: f64, x: f64| if old > 0.0 { old + PLAN_EMA * (x - old) } else { x };
+                if drafted {
+                    // (from the prior: one step's luck moves the means little)
+                    if d.mtp_ms <= 0.0 {
+                        d.mtp_tok = MTP_TOK0;
+                        d.mtp_ms = self.copy_ms(self.mtp_drafts + 1) * *self.copy_ratio.lock().unwrap() + MTP_DRAFT_MS * self.mtp_drafts as f64;
+                    }
+                    d.mtp_tok = ema(d.mtp_tok, out.len() as f64);
+                    d.mtp_ms = ema(d.mtp_ms, ms);
+                } else {
+                    let mut r = self.copy_ratio.lock().unwrap();
+                    *r = ema(*r, ms / self.copy_ms(k + 1));
+                }
+                if let Some(f) = &self.steplog {
+                    use std::io::Write;
+                    let _ = writeln!(f.lock().unwrap(), "{p0} {} rows={} kept={} ms={ms:.2}", if drafted { "mtp" } else { "copy" }, k + 1, out.len());
+                }
                 d.next = Some(y);
                 Ok(out)
             }
@@ -3866,6 +4322,69 @@ impl<'g> Qwen4<'g> {
             }
             (None, None) => Err(e("a decoder with nothing to draw from")),
         }
+    }
+
+    /// The time a copy chain's verify step of `t` rows takes on the B70 at ~16K tokens (ms: round 11's device-stamped passes
+    /// + the step's host work; past 8 rows COPY_ROW_MS a row), which plan_copy scales by the copy steps' measured ratio
+    fn copy_ms(&self, t: usize) -> f64 {
+        const MS: [f64; 9] = [0.0, 12.0, 14.9, 17.7, 20.3, 23.0, 25.7, 28.5, 31.2];
+        0.4 + if t <= FEW { MS[t.max(1)] } else { MS[FEW] + COPY_ROW_MS * (t - FEW) as f64 }
+    }
+
+    /// A copy chain for this step (NS_Q4_ECHO): the echo's line of guesses after the conversation, cut where the tokens it
+    /// is expected to keep a millisecond are most (each guess's chance echo::chance; a pass's time copy_ms x the measured
+    /// ratio) - when that beats the drafter's chain (this conversation's measured tokens a step / step time; before any,
+    /// MTP_TOK0 and the cost table). None: the drafter's chain
+    fn plan_copy(&self, s: &Session, d: &Decoder) -> Option<Vec<u32>> {
+        if self.echo_rows < 2 || self.dflash.is_some() {
+            return None;
+        }
+        let ec = d.echo.as_ref()?;
+        let m = s.mtp.as_ref()?;
+        let room = s.max_ctx.saturating_sub(s.pos + 1);
+        // (without the room for wide passes: the snapshots' rows)
+        let most = if m.wide.is_empty() { self.vmax() } else { self.echo_rows - 1 };
+        let depth = most.min(room);
+        if depth == 0 {
+            return None;
+        }
+        let ch = ec.chain(depth);
+        if ch.is_empty() {
+            return None;
+        }
+        // (NS_Q4_ECHO_FIX=N: every chain of at least N - 1 guesses verified at N rows - a timing aid)
+        if let Some(fix) = env_f64("NS_Q4_ECHO_FIX").map(|v| v as usize).filter(|v| *v >= 2) {
+            return (ch.len() + 1 >= fix).then(|| ch[..fix - 1].iter().map(|v| v.tok).collect());
+        }
+        let ratio = *self.copy_ratio.lock().unwrap();
+        // (a size whose verify pass is not recorded for these positions yet: its first step also records it, about half a
+        // pass more)
+        let recorded = |t: usize| {
+            if !self.mtp_graphed(s) {
+                return true;
+            }
+            let pools = graph_pools((s.pos + t) / self.g.kpool, self.g.idx_top / self.g.kpool);
+            let map = self.graph_map.lock().unwrap();
+            let kind = G_VERIFY_COPY + t as u16;
+            map.contains_key(&(s.id, pools, kind)) || map.contains_key(&(s.id, pools, kind | G_DC))
+        };
+        let (mut best, mut bk, mut reach, mut kept) = (0.0f64, 0usize, 1.0f64, 1.0f64);
+        for (i, v) in ch.iter().enumerate() {
+            reach *= echo::chance(v) as f64;
+            kept += reach;
+            if !COPY_ROWS.contains(&(i + 2)) {
+                continue;
+            }
+            let rate = kept / (self.copy_ms(i + 2) * ratio * if recorded(i + 2) { 1.0 } else { 1.0 + COPY_RECORD });
+            if rate > best {
+                best = rate;
+                bk = i + 1;
+            }
+        }
+        // the drafter's chain: this conversation's running means, from a prior of MTP_TOK0 tokens at the table's time
+        let prior = (MTP_TOK0, self.copy_ms(self.mtp_drafts + 1) * ratio + MTP_DRAFT_MS * self.mtp_drafts as f64);
+        let (mt, mm) = if d.mtp_ms > 0.0 { (d.mtp_tok, d.mtp_ms) } else { prior };
+        (bk > 0 && best > COPY_MARGIN * mt / mm).then(|| ch[..bk].iter().map(|v| v.tok).collect())
     }
 
     // ---- checkpoints

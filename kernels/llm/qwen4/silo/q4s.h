@@ -46,6 +46,14 @@ int ns_q4s_experts_pair(ns_gpu* g, int type, const void* base, const void* base2
 int ns_q4s_experts_union_index(ns_gpu* g, const int32_t* ids, int64_t K, int32_t* uni);
 int ns_q4s_experts_union(ns_gpu* g, int type, const void* base, const void* base2, int64_t stride, const int32_t* uni, const void* x_q8_1, int64_t xstep, int64_t xdiv, float* y,
                          float* y2, int64_t n_in, int64_t n_out, int64_t K);
+/* the same for a wide verify pass (up to 32 rows: K <= 256 slots): the table's entries of at most Q4S_UNION_W_COLS slots
+ * each (an expert picked by more rows takes several entries; uni: 1 + K x (2 + Q4S_UNION_W_COLS) ints), each slot's y[k]
+ * the per-slot call's bit for bit */
+#define Q4S_UNION_W_COLS 16
+#define Q4S_UNION_W_MAXK 256
+int ns_q4s_experts_union_index_w(ns_gpu* g, const int32_t* ids, int64_t K, int32_t* uni);
+int ns_q4s_experts_union_w(ns_gpu* g, int type, const void* base, const void* base2, int64_t stride, const int32_t* uni, const void* x_q8_1, int64_t xstep, int64_t xdiv,
+                           float* y, float* y2, int64_t n_in, int64_t n_out, int64_t K);
 
 /* ---- the prompt pass's routed experts on XMX (pmoe.cpp) ----
  * tiles [ntiles][3] = (expert, first row, rows - at most ns_q4s_moe_tile_rows()) over x [rows][n_in] half in expert order
@@ -165,6 +173,12 @@ int ns_q4s_idx_score_dec4(ns_gpu* g, const float* qi, const void* pooled, float*
  * ns_q4s_gdn_out_q: ns_q4_gdn_out (d 128) + the Q8_1 blocks of y [T][H d]
  * ns_q4s_gdn_prep: q, k [T][Hv][d] = co's q / k heads (h % Hk) L2-normed, v = co's v heads (ns_q35_expand x 3 + ns_l2_norm x 2) */
 int ns_q4s_q80_multi(ns_gpu* g, int nm, const void* const* w, float* const* y, const int64_t* rows, const void* x_q8_1, int64_t n_in, int64_t ncols);
+/* the columns ns_q4s_q80_multi and ns_q4s_q6k_cols take a launch (a wide verify pass's products: the weights read once for
+ * that many rows, each column's sums the 1-column kernel's); ns_q4s_q6k_cols: y [ncols][n_out] = W . x for a Q6_K matrix, the
+ * shared wide Q6_K kernel's rows */
+#define Q4S_WIDE_COLS 16
+int ns_q4s_wide_cols(void);
+int ns_q4s_q6k_cols(ns_gpu* g, const void* w, const void* x_q8_1, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
 int ns_q4s_ffn_tail(ns_gpu* g, const float* ys, const float* wk, int64_t K, const float* sd, const float* gl, float* out, int64_t T, int64_t N);
 int ns_q4s_combine_norm(ns_gpu* g, float* R, const float* blk, const float* inj, const float* nw, float* xn, void* xq, int64_t T, int64_t S, int64_t N, float eps);
 int ns_q4s_lo_q(ns_gpu* g, const float* li, int64_t ld, float* lo, float* inj, void* loq, int64_t T, int64_t R, int64_t S);
