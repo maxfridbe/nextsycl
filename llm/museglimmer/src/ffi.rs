@@ -193,6 +193,17 @@ pub struct Silo {
     pub keep_path: unsafe extern "C" fn(G, M, M, i64, i64, i64, i64, i64, *const i32, i64) -> c_int,
     /// (x, ids, vals, T, n)
     pub top256: unsafe extern "C" fn(G, *const f32, *mut i32, *mut f32, i64, i64) -> c_int,
+    /// joined (fuse.cpp): (y, ys, T, Hq, Hkv, D, q norm, k norm, eps, rope, theta, p0, depths (device; nullable), q out, k out, v out,
+    /// kc, vc (nullable), cap)
+    #[allow(clippy::type_complexity)]
+    pub qkv_rope: Option<unsafe extern "C" fn(G, *const f32, i64, i64, i64, i64, i64, *const f32, *const f32, f32, c_int, f32, i64, *const i32, *mut f32, *mut f32,
+                                               *mut f32, M, M, i64) -> c_int>,
+    /// (a, a's row stride, b, b's row stride, op, xq, n_in, ncols)
+    pub xq_s: Option<unsafe extern "C" fn(G, *const f32, i64, *const f32, i64, c_int, M, i64, i64) -> c_int>,
+    /// post_rms_xq's arguments (C at most 8192)
+    pub post_rms_xq_r: Option<unsafe extern "C" fn(G, *const f32, *const f32, f32, *mut f32, *const f32, f32, M, i64, i64) -> c_int>,
+    /// the drafter's 16 candidates a row and their values (x, ids, vals, T, n, scratch: top16_scratch(T) bytes)
+    pub top16: Option<(unsafe extern "C" fn(i64) -> usize, unsafe extern "C" fn(G, *const f32, *mut i32, *mut f32, i64, i64, M) -> c_int)>,
 }
 
 /// The silo's library: named after the engine's directory (the architecture's name has a dash)
@@ -263,6 +274,10 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             tq_attn_tree: sym!("ns_mg_tq_attn_tree"),
             keep_path: sym!("ns_mg_keep_path"),
             top256: sym!("ns_mg_top256"),
+            top16: opt!("ns_mg_top16_scratch").zip(opt!("ns_mg_top16")),
+            qkv_rope: opt!("ns_mg_qkv_rope"),
+            xq_s: opt!("ns_mg_xq_s"),
+            post_rms_xq_r: opt!("ns_mg_post_rms_xq_r"),
         }))
     })
     .as_ref()

@@ -116,6 +116,21 @@ int ns_mg_tq_attn_tree(ns_gpu* g, int kb, int vb, const float* q, const void* kc
 int ns_mg_keep_path(ns_gpu* g, void* kc, void* vc, int64_t heads, int64_t cap, int64_t kb, int64_t vb, int64_t p0, const int32_t* path, int64_t m);
 /* each row's 256 largest values (x [T][n]) and their indices, in order: a larger value first, then a lower index */
 int ns_mg_top256(ns_gpu* g, const float* x, int32_t* ids, float* vals, int64_t T, int64_t n);
+/* ---- Joined small kernels of a decode or verify pass (fuse.cpp; the same bits as the launches they join) ---- */
+/* the q and k norms with their rotations (ns_mg_qk_norm_rope; a row at position p0 + dep[t] when dep, on the device, is
+ * given, else p0 + t) of rows y [T][ys] holding q [Hq x D], k [Hkv x D], v [Hkv x D] from column 0 (the stacked product's,
+ * read in place): q into qo [T][Hq x D], k into ko and v into vo [T][Hkv x D] (each nullable), and the keys and values as
+ * halves into the ring caches kc / vc [Hkv][cap][D] at slot (p0 + t) % cap (ns_mg_kv_store; nullable: not stored) */
+int ns_mg_qkv_rope(ns_gpu* g, const float* y, int64_t ys, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, const float* qw, const float* kw, float eps,
+                   int rope, float theta, int64_t p0, const int32_t* dep, float* qo, float* ko, float* vo, void* kc, void* vc, int64_t cap);
+/* ns_mg_xq of strided rows: column c of a at a + c x as, of b at b + c x bs */
+int ns_mg_xq_s(ns_gpu* g, const float* a, int64_t as, const float* b, int64_t bs, int op, void* xq, int64_t n_in, int64_t ncols);
+/* ns_mg_post_rms_xq with a row's elements held in registers and local memory (C at most 8192): the same bits */
+int ns_mg_post_rms_xq_r(ns_gpu* g, const float* out, const float* wp, float ep, float* x, const float* wn, float en, void* xq, int64_t rows, int64_t C);
+/* each row's 16 largest values (x [T][n]) - their positions in ascending order, ties at the 16th value by the lower
+ * position, as ns_topk selects them - and the values at those positions (ns_mg_pick's); scratch ns_mg_top16_scratch bytes */
+size_t ns_mg_top16_scratch(int64_t T);
+int ns_mg_top16(ns_gpu* g, const float* x, int32_t* ids, float* vals, int64_t T, int64_t n, void* scratch);
 
 #ifdef __cplusplus
 }

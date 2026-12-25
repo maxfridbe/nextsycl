@@ -114,6 +114,19 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
                 jbeg = sycl::max(jbeg, (sp0 + spl) * kbs);
                 jend = sycl::min(jend, (sp0 + spl + 1) * kbs);
             }
+            // TREE: a block of rows each on a line from the root whose nodes sit at their depths (node k at depth k: its
+            // ancestors at slots p0 .. p0 + its depth, as a plain pass has them) sees the context as plain rows do - its tail
+            // chunks staged once for all its rows, each masked to its own depth (the same scores and P V a row: the rows of
+            // the matrix unit are independent; a key past a row's depth adds P = 0 times its value)
+            bool chain = false;
+            if constexpr (TREE) {
+                chain = true;
+                for (int64_t r = r0; r <= rl; ++r) {
+                    const int64_t nr = rbase + r;
+                    const int dp = tree[nr];
+                    for (int kk = 0; kk <= dp; ++kk) chain = chain && tree[32 + nr * 32 + kk] == kk;
+                }
+            }
 
             // ---- Q, scaled, as half: one half of the features at a time; the row stats
             for (int i = tid; i < G * M; i += WG) {
@@ -210,7 +223,7 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
             // rows' exactness), keys before jbeg zeros
             for (int64_t j0 = jbeg / CH * CH; j0 < jend; j0 += CH) {
                 // TREE: a chunk with positions from p0 on is staged and scored a row at a time
-                const bool tail = TREE && j0 + CH > p0;
+                const bool tail = TREE && j0 + CH > p0 && !chain;
                 if (!tail) {
                     stage_k(j0, plain);
                     stage_v(j0, plain);

@@ -1114,6 +1114,17 @@ fn spec_check(args: &[String]) -> Result<(), String> {
                 last = tk.len() as i32 - 1;
                 d += 1;
             }
+            if args.iter().any(|a| a == "--line-first") {
+                // the path first (node k at depth k), the side branches after it in their order (parents still first)
+                let order: Vec<usize> = (0..tk.len()).filter(|&u| on_path[u].is_some()).chain((0..tk.len()).filter(|&u| on_path[u].is_none())).collect();
+                let mut at = vec![0usize; tk.len()];
+                for (new, &old) in order.iter().enumerate() {
+                    at[old] = new;
+                }
+                tk = order.iter().map(|&u| tk[u]).collect();
+                par = order.iter().map(|&u| if par[u] < 0 { -1 } else { at[par[u] as usize] as i32 }).collect();
+                on_path = order.iter().map(|&u| on_path[u]).collect();
+            }
             let Some(rows) = eng.tree_rows(&mut b, &tk, &par, &mut none) else { return Err("this engine verifies no draft trees".into()) };
             let rows = rows.map_err(e)?;
             for (u, dep) in on_path.iter().enumerate() {

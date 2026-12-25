@@ -287,11 +287,14 @@ pub struct Opts {
     /// the tree is grown to `nodes` and cut where the tokens it is expected to keep a millisecond are most (the floors
     /// unused)
     pub costs: Option<(f32, [f32; 5])>,
+    /// the nodes reordered after growth: the line of first children from the root first (node k at depth k), then the rest
+    /// in their order (`line_first`)
+    pub line_first: bool,
 }
 
 impl Default for Opts {
     fn default() -> Opts {
-        Opts { nodes: 16, floor16: 0.02, temp: 0.0, echo: true, echo_base: 0.7, echo_max: false, plan: Plan::Soft, floors: None, doubt: 0.3, costs: None }
+        Opts { nodes: 16, floor16: 0.02, temp: 0.0, echo: true, echo_base: 0.7, echo_max: false, plan: Plan::Soft, floors: None, doubt: 0.3, costs: None, line_first: true }
     }
 }
 
@@ -581,7 +584,39 @@ pub fn build(anchor: u32, lat: Option<&Lattice>, books: Option<&Books>, echo: Op
         t.nodes.truncate(n);
         t.drawn.truncate(n);
     }
+    if o.line_first {
+        t = line_first(t);
+    }
     t
+}
+
+/// The tree with its line of first children (each node's earliest child: the best it was offered) first - node k at depth
+/// k, the slots a plain pass gives positions p0 .. p0 + k - then the other nodes in their order (parents still before
+/// children). A node's logits do not depend on its row (the tree pass is exact a row); the silo's tree attention stages
+/// a block of such rows once (attn.cpp: `chain`), and a step that keeps a prefix of the line moves no rows down
+pub fn line_first(t: Tree) -> Tree {
+    let n = t.nodes.len();
+    let mut line = vec![0usize];
+    let mut u = 0;
+    while let Some(c) = (u + 1..n).find(|&c| t.nodes[c].parent == u as i32) {
+        line.push(c);
+        u = c;
+    }
+    let mut on = vec![false; n];
+    for &i in &line {
+        on[i] = true;
+    }
+    let order: Vec<usize> = line.iter().copied().chain((0..n).filter(|&i| !on[i])).collect();
+    let mut at = vec![0usize; n];
+    for (new, &old) in order.iter().enumerate() {
+        at[old] = new;
+    }
+    let nodes = order.iter().map(|&old| {
+        let nd = &t.nodes[old];
+        Node { tok: nd.tok, parent: if nd.parent < 0 { -1 } else { at[nd.parent as usize] as i32 }, depth: nd.depth }
+    }).collect();
+    let drawn = order.iter().map(|&old| t.drawn[old].clone()).collect();
+    Tree { nodes, drawn }
 }
 
 /// The greedy walk: from the root, each node's argmax (`best[u]`) committed, down into the child it names while there is
@@ -837,6 +872,35 @@ mod tests {
         let o = Opts { nodes: 32, plan: Plan::Net, floors: Some([0.01, 0.03, 0.05]), echo: false, ..Default::default() };
         let t = build(1, Some(&l), Some(&b), None, &o, &mut || r.f());
         assert!(t.nodes.len() <= 32 && t.nodes.len() > 1);
+    }
+
+    #[test]
+    fn line_first_puts_node_k_at_depth_k() {
+        // root 10 -> 11 (first), 12; 11 -> 13 (first), 14; 12 -> 15; 13 -> 16
+        let t = Tree {
+            nodes: vec![Node { tok: 10, parent: -1, depth: 0 }, Node { tok: 11, parent: 0, depth: 1 }, Node { tok: 12, parent: 0, depth: 1 },
+                        Node { tok: 13, parent: 1, depth: 2 }, Node { tok: 14, parent: 1, depth: 2 }, Node { tok: 15, parent: 2, depth: 2 },
+                        Node { tok: 16, parent: 3, depth: 3 }],
+            drawn: (0..7).map(|i| Some((i as u32, Vec::new()))).collect(),
+        };
+        let r = line_first(t.clone());
+        assert_eq!(r.tokens(), vec![10, 11, 13, 16, 12, 14, 15]);
+        for (k, nd) in r.nodes.iter().enumerate().take(4) {
+            assert_eq!(nd.depth as usize, k);
+        }
+        // parents first, the same edges, the draws with their nodes
+        for (i, nd) in r.nodes.iter().enumerate().skip(1) {
+            assert!((nd.parent as usize) < i);
+            let tp = r.nodes[nd.parent as usize].tok;
+            let op = t.nodes.iter().find(|x| x.tok == nd.tok).map(|x| t.nodes[x.parent as usize].tok);
+            assert_eq!(Some(tp), op);
+        }
+        assert_eq!(r.drawn[3].as_ref().map(|d| d.0), Some(6));
+        // the walk takes the same tokens either way, along the line without moving rows
+        let best_old = [11u32, 13, 15, 16, 0, 0, 99];
+        let best_new: Vec<u32> = r.tokens().iter().map(|tk| best_old[t.nodes.iter().position(|x| x.tok == *tk).unwrap()]).collect();
+        assert_eq!(walk_greedy(&t, &best_old).1, walk_greedy(&r, &best_new).1);
+        assert_eq!(walk_greedy(&r, &best_new).0, vec![0, 1, 2, 3]);
     }
 
     #[test]

@@ -371,6 +371,43 @@ fn tick(c: &std::sync::atomic::AtomicU64, t0: Instant) {
     c.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A step's parts for NS_MG_STEPLOG (a diagnostic; steps are serialized by `work`)
+#[derive(Default, Clone)]
+struct StepParts {
+    tree: bool,
+    nodes: usize,
+    depth: usize,
+    kept: usize,
+    /// the root's echo vote (match length, share) and the nodes past the lattice's rows
+    echo_len: usize,
+    echo_share: f32,
+    deep: usize,
+    build_ms: f32,
+    verify_ms: f32,
+    keep_ms: f32,
+    inject_ms: f32,
+}
+
+/// NS_MG_STEPLOG=FILE: a line a step appended to FILE (a diagnostic): the position, tree or line, nodes, depth, the
+/// tokens kept, the root's echo vote, the nodes past the drafter's rows, the parts' wall times (ms: the tree's building,
+/// the verify pass, the rows' move-down, the drafter's injection, the draft, the whole step, the time since the last
+/// step ended - the caller's) and the committed tokens
+struct StepLog {
+    f: Mutex<std::fs::File>,
+    last_end: Mutex<Option<Instant>>,
+    parts: Mutex<StepParts>,
+}
+
+fn steplog() -> Option<&'static StepLog> {
+    static S: std::sync::OnceLock<Option<StepLog>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let p = std::env::var("NS_MG_STEPLOG").ok().filter(|v| !v.is_empty())?;
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(p).ok()?;
+        Some(StepLog { f: Mutex::new(f), last_end: Mutex::new(None), parts: Mutex::new(StepParts::default()) })
+    })
+    .as_ref()
+}
+
 /// A pass's result: its rows' logits, their argmaxes (or draws), or each one's 256 likeliest tokens ([rows][256]) with their
 /// capped logits
 enum Out {
@@ -434,6 +471,12 @@ pub struct TreeCfg {
     pub echo_base: f32,
     /// NS_MG_ECHO_MIX=max: the echo's token at the larger of its own chance and the lattice's (tree::Opts::echo_max)
     pub echo_max: bool,
+    /// NS_MG_ECHO_DEEP=K: a step first grows a 32-node tree with the echo (its larger-chance rule, every child fixed);
+    /// when at least K of its nodes lie past the drafter's rows (a long copy of the context: the echo alone reaches
+    /// there) that tree is verified, else the step's usual tree (0: off)
+    pub echo_deep: usize,
+    /// NS_MG_TREE_LINE=0: a tree's nodes in the order they grew (default: its line of first children first, tree::line_first)
+    pub line_first: bool,
     /// NS_MG_TREE_ACCEPT=match: at a temperature, a node's token drawn as plain sampling draws it and its children
     /// matched (no drawn child, no min(1, p / q)) - the line's old rule, for comparison
     pub accept_match: bool,
@@ -469,6 +512,8 @@ impl TreeCfg {
             floor16: var("NS_MG_TREE_FLOOR").and_then(|v| v.parse().ok()).unwrap_or(0.02),
             echo_base: var("NS_MG_ECHO_BASE").and_then(|v| v.parse().ok()).unwrap_or(0.7),
             echo_max: var("NS_MG_ECHO_MIX").is_some_and(|v| v == "max"),
+            echo_deep: var("NS_MG_ECHO_DEEP").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_ECHO_DEEP),
+            line_first: var("NS_MG_TREE_LINE").map_or(true, |v| v != "0"),
             accept_match: var("NS_MG_TREE_ACCEPT").is_some_and(|v| v == "match"),
             sel_scale: var("NS_MG_SEL_SCALE").is_some_and(|v| v == "1"),
             plan,
@@ -523,6 +568,8 @@ static TREE_NODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static TREE_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TREE_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static T_TREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// steps that verified the echo's deep tree (NS_MG_ECHO_DEEP)
+static DEEP_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A tree pass's tables on each GPU (depths and ancestors: tree::Tree::table) and its depths in host memory
 struct TreeDev {
@@ -594,6 +641,11 @@ pub struct MuseGlimmer<'g> {
 /// card, docs/ports/muse-glimmer-1.5.md "Draft trees"): a 16-row tree pass costs what the 16-row line did, 32 rows
 /// ~1.5x for ~7% more tokens a step
 const DEFAULT_TREE: usize = 16;
+
+/// NS_MG_ECHO_DEEP's default: 12 (2026-12-25, the B70, the INT4 card, docs/ports/muse-glimmer-1.5.md "The echo's deep tree"): the
+/// 900-token edit 197 -> 232 tg at temperature 0, 185 -> 233 at 1, the other tasks unchanged (a deep tree is taken there
+/// in ~0.1% of the steps)
+const DEFAULT_ECHO_DEEP: usize = 12;
 
 /// NS_MG_CHUNK when set; otherwise chosen at load (2,048 rows when they fit)
 fn chunk_setting() -> Option<usize> {
@@ -1024,8 +1076,8 @@ impl<'g> MuseGlimmer<'g> {
         let ts = TREE_STEPS.load(Relaxed);
         if ts > 0 {
             let f = |c: &std::sync::atomic::AtomicU64| c.load(Relaxed) as f64 / ts as f64;
-            out.push(format!("[tree steps {ts}: {:.1} nodes, {:.2} tokens kept a step (mean accepted length), rows moved in {:.0}%, built in {:.2} ms]", f(&TREE_NODES),
-                             f(&TREE_KEPT), 100.0 * f(&TREE_MOVED), T_TREE.load(Relaxed) as f64 / 1e6 / ts as f64));
+            out.push(format!("[tree steps {ts}: {:.1} nodes, {:.2} tokens kept a step (mean accepted length), rows moved in {:.0}%, built in {:.2} ms, the echo's deep tree in {:.0}%]",
+                             f(&TREE_NODES), f(&TREE_KEPT), 100.0 * f(&TREE_MOVED), T_TREE.load(Relaxed) as f64 / 1e6 / ts as f64, 100.0 * f(&DEEP_STEPS)));
         }
         let Some(p) = &self.prof else { return out };
         let m = p.lock().unwrap();
@@ -1262,7 +1314,23 @@ impl<'g> MuseGlimmer<'g> {
         // the queries' and keys' rows before their norms: where they start and their stride (floats), when they are
         // read from the four's product in place (more rows: the norms read its columns, no copy)
         let mut qk_src: Option<(*const f32, i64, *const f32, i64)> = None;
+        // the joined kernels (fuse.cpp): q / k norms and rotations, v and the caches' store in one launch from the stacked
+        // product's rows in place, the gate quantized from there too (the same bits)
+        let joined = match (&a.qkvg, xq, self.silo) {
+            (Some(all), Some(_), Some(s)) if fuse_on() && a.o.packed() && t <= self.maxv() => s.qkv_rope.zip(s.xq_s).map(|f| (all, f)),
+            _ => None,
+        };
+        // (the stacked rows and their stride, for the joined kernels)
+        let mut stacked: Option<(DevBuf, usize)> = None;
         let (q, kr, vr, gate) = match (&a.qkvg, xq) {
+            (Some(all), Some(x)) if joined.is_some() => {
+                let y = self.arena().f32(t * all.rows)?;
+                self.matmul(all, h, Some(x), t, &y)?;
+                let (q, kr, vr) = (self.arena().f32(t * qd)?, self.arena().f32(t * kd)?, self.arena().f32(t * kd)?);
+                let gate = y.view((qd + 2 * kd) * 4, 4)?;
+                stacked = Some((y, all.rows));
+                (q, kr, vr, gate)
+            }
             (Some(all), Some(x)) => {
                 // one product for the four (a row's results the same as theirs apart); more rows: v's and the gate's
                 // columns out, q and k normed from theirs
@@ -1303,8 +1371,26 @@ impl<'g> MuseGlimmer<'g> {
                               self.silo.ok_or_else(|| e("draft trees need the silo"))?)),
             None => None,
         };
+        // a layer whose caches are TurboQuant rows stores them below (from k and v); the others' halves stored by the joined
+        // kernel
+        let tq_layer = self.kvq.is_some() && self.silo.is_some() && self.dev().tq.is_some() && layer_tq(g, l, self.kvq);
+        let stored = match (&stacked, joined) {
+            (Some((y, ys)), Some((_, (qkv, _)))) => {
+                let dp = tt.map_or(std::ptr::null(), |(_, tab, _)| tab.ptr() as *const i32);
+                let (kp, vp) = if tq_layer { (std::ptr::null_mut(), std::ptr::null_mut()) } else { (kc.ptr(), vc.ptr()) };
+                // SAFETY: y [t, ys] (q, k, v, gate columns), the depths (nullable) on the device, q [t, qd], k / v [t, kd], the
+                // caches [hk][cap][128] halves (null: not stored).
+                self.op("qkv rope silo", || unsafe {
+                    qkv(self.raw(), y.fp(), *ys as i64, t as i64, hq as i64, hk as i64, d as i64, a.q_norm.fp(), a.k_norm.fp(), g.eps, g.swa[l] as c_int,
+                        g.theta, p0 as i64, dp, q.fp(), kr.fp(), vr.fp(), kp, vp, cap as i64)
+                })?;
+                !tq_layer
+            }
+            _ => false,
+        };
         unsafe {
             match tt {
+                _ if stacked.is_some() => {}
                 Some((_, tab, s)) => {
                     // SAFETY: as qk_norm_rope, the depths [t] int32 first in the table.
                     let dp = tab.ptr() as *const i32;
@@ -1349,7 +1435,9 @@ impl<'g> MuseGlimmer<'g> {
                 }
                 self.op("tq rotate", || (s.tq_rotate)(self.raw(), att.fp(), (t * hq) as i64, vt, 1))?;
             } else {
-                self.op("kv store", || (k.kv_store)(self.raw(), kr.fp(), vr.fp(), t as i64, hk as i64, d as i64, cap as i64, p0 as i64, kc.ptr(), vc.ptr()))?;
+                if !stored {
+                    self.op("kv store", || (k.kv_store)(self.raw(), kr.fp(), vr.fp(), t as i64, hk as i64, d as i64, cap as i64, p0 as i64, kc.ptr(), vc.ptr()))?;
+                }
                 if let Some((tr, tab, s)) = tt {
                     // a tree's nodes: each its context and its ancestors
                     let part = self.arena().f32((s.attn_tree_scratch)(t as i64, hq as i64, hk as i64, d as i64, p0 as i64, win, tr.dep.as_ptr()) as usize)?;
@@ -1384,8 +1472,16 @@ impl<'g> MuseGlimmer<'g> {
                 // the gate applied as the output projection's input is quantized
                 // SAFETY: arithmetic only.
                 let xo = self.arena().bytes(unsafe { (s.xq_bytes)(qd as i64, t as i64) })?;
-                // SAFETY: att and gate [t, qd] -> att * sigmoid(gate) in the split Q8 form.
-                self.op("gate xq silo", || unsafe { (s.xq)(self.raw(), att.fp(), gate.fp(), 1, xo.ptr(), qd as i64, t as i64) })?;
+                match (&stacked, joined) {
+                    (Some((y, ys)), Some((_, (_, xqs)))) => {
+                        // SAFETY: att [t, qd]; the gate's columns of the stacked rows y [t, ys] in place -> att * sigmoid(gate) in the split Q8 form.
+                        self.op("gate xq silo", || unsafe {
+                            xqs(self.raw(), att.fp(), qd as i64, y.fp().add(qd + 2 * kd), *ys as i64, 1, xo.ptr(), qd as i64, t as i64)
+                        })?;
+                    }
+                    // SAFETY: att and gate [t, qd] -> att * sigmoid(gate) in the split Q8 form.
+                    _ => self.op("gate xq silo", || unsafe { (s.xq)(self.raw(), att.fp(), gate.fp(), 1, xo.ptr(), qd as i64, t as i64) })?,
+                }
                 self.matmul(&a.o, &att, Some(&xo), t, &out)?;
             }
             None => {
@@ -1411,10 +1507,10 @@ impl<'g> MuseGlimmer<'g> {
                     Some(b) => b.view(0, bytes)?,
                     None => self.arena().bytes(bytes)?,
                 };
+                // (the joined form: a row's elements in registers, the same bits)
+                let f = s.post_rms_xq_r.filter(|_| fuse_on() && ne <= 8192).unwrap_or(s.post_rms_xq);
                 // SAFETY: out and x [t, ne], the weights ne floats -> x updated, the next norm's split Q8 form.
-                self.op("post rms xq silo", || unsafe {
-                    (s.post_rms_xq)(self.raw(), out.fp(), w.fp(), POST_EPS, x.fp(), next.fp(), eps, xq.ptr(), t as i64, ne as i64)
-                })?;
+                self.op("post rms xq silo", || unsafe { f(self.raw(), out.fp(), w.fp(), POST_EPS, x.fp(), next.fp(), eps, xq.ptr(), t as i64, ne as i64) })?;
                 Ok(Some(xq))
             }
             None => {
@@ -1453,7 +1549,20 @@ impl<'g> MuseGlimmer<'g> {
     #[allow(clippy::too_many_arguments)]
     fn ffn(&self, ly: &Layer, xq: Option<DevBuf>, h: &DevBuf, fg: &DevBuf, fu: &DevBuf, out: &DevBuf, t: usize) -> Result<()> {
         let g = &self.g;
+        let joined = self.silo.and_then(|s| s.xq_s).filter(|_| fuse_on() && t > 1 && ly.ffn_down.packed());
         let (gv, uv) = match (&ly.gu, &xq) {
+            (Some(all), Some(q)) if joined.is_some() => {
+                let y = self.arena().f32(t * all.rows)?;
+                self.matmul(all, h, Some(q), t, &y)?;
+                let (s, xqs) = (self.silo.ok_or_else(|| e("the silo"))?, joined.ok_or_else(|| e("the joined quantize"))?);
+                // SAFETY: arithmetic only.
+                let xd = self.arena().bytes(unsafe { (s.xq_bytes)(g.n_ff as i64, t as i64) })?;
+                // SAFETY: y [t, 2 n_ff]: the gate's columns then the up's -> silu(gate) * up in the split Q8 form.
+                self.op("swiglu xq silo", || unsafe {
+                    xqs(self.raw(), y.fp(), all.rows as i64, y.fp().add(g.n_ff), all.rows as i64, 2, xd.ptr(), g.n_ff as i64, t as i64)
+                })?;
+                return self.matmul(&ly.ffn_down, fg, Some(&xd), t, out);
+            }
             (Some(all), Some(q)) => {
                 let y = self.arena().f32(t * all.rows)?;
                 self.matmul(all, h, Some(q), t, &y)?;
@@ -1879,9 +1988,19 @@ impl<'g> MuseGlimmer<'g> {
             let (tk, nv) = (sel.top_k, self.output.rows);
             let idx = self.arena().bytes(nd * tk * 4)?;
             let val = self.arena().f32(nd * tk)?;
-            // SAFETY: logits [nd, nv] -> idx [nd][tk] int32, val [nd][tk].
-            self.op("draft top", || unsafe { (k.topk)(self.raw(), logits.fp(), idx.ptr().cast(), nd as i64, nv as i64, nv as i64, tk as i64) })?;
-            self.op("draft pick", || unsafe { (k.pick)(self.raw(), logits.fp(), idx.ptr().cast(), val.fp(), nd as i64, nv as i64, tk as i64) })?;
+            match sl.top16.filter(|_| tk == 16 && top16_on()) {
+                Some((scratch, top16)) => {
+                    // SAFETY: arithmetic only.
+                    let sc = self.arena().bytes(unsafe { scratch(nd as i64) })?;
+                    // SAFETY: logits [nd, nv] -> idx [nd][16] int32, val [nd][16]; the scratch as asked.
+                    self.op("draft top16", || unsafe { top16(self.raw(), logits.fp(), idx.ptr().cast(), val.fp(), nd as i64, nv as i64, sc.ptr()) })?;
+                }
+                None => {
+                    // SAFETY: logits [nd, nv] -> idx [nd][tk] int32, val [nd][tk].
+                    self.op("draft top", || unsafe { (k.topk)(self.raw(), logits.fp(), idx.ptr().cast(), nd as i64, nv as i64, nv as i64, tk as i64) })?;
+                    self.op("draft pick", || unsafe { (k.pick)(self.raw(), logits.fp(), idx.ptr().cast(), val.fp(), nd as i64, nv as i64, tk as i64) })?;
+                }
+            }
             let gv = if last != d.dev { self.hop(gt, last)? } else { gt.view(0, nd * sel.rank * 4)? };
             let mut ib = vec![0u8; nd * tk * 4];
             idx.read(0, &mut ib)?;
@@ -2112,6 +2231,18 @@ impl<'g> MuseGlimmer<'g> {
             let ms = t_step.elapsed().as_secs_f32() * 1e3 - c.last;
             c.fixed_ms(ms.max(0.0));
         }
+        if let Some(sl) = steplog() {
+            use std::io::Write;
+            let now = Instant::now();
+            let gap = sl.last_end.lock().unwrap().replace(now).map_or(0.0, |t| t_step.saturating_duration_since(t).as_secs_f32() * 1e3);
+            let p = std::mem::take(&mut *sl.parts.lock().unwrap());
+            let all = now.duration_since(t_step).as_secs_f32() * 1e3;
+            let rest = all - p.build_ms - p.verify_ms - p.keep_ms - p.inject_ms;
+            let toks: Vec<String> = out.iter().map(|t| t.to_string()).collect();
+            let _ = writeln!(sl.f.lock().unwrap(), "{} {} n={} d={} k={} el={} es={:.2} deep={} build={:.2} verify={:.2} keep={:.2} inject={:.2} rest={:.2} step={:.2} gap={:.2} t={}",
+                             s.pos, if p.tree { "tree" } else { "line" }, p.nodes, p.depth, if p.tree { p.kept } else { out.len() }, p.echo_len, p.echo_share, p.deep,
+                             p.build_ms, p.verify_ms, p.keep_ms, p.inject_ms, rest, all, gap, toks.join(","));
+        }
         Ok(out)
     }
 
@@ -2127,15 +2258,48 @@ impl<'g> MuseGlimmer<'g> {
         let ds = if smp.greedy() { None } else { smp.device() };
         let costs = self.tree.cost.then(|| self.costs.lock().unwrap().now());
         let o = tree::Opts { nodes: self.tree.nodes, floor16: self.tree.floor16, temp: ds.map_or(0.0, |x| x.temperature), echo: self.tree.echo,
-                             echo_base: self.tree.echo_base, echo_max: self.tree.echo_max, plan: self.tree.plan, floors: self.tree.floors, doubt: s.doubt, costs };
+                             echo_base: self.tree.echo_base, echo_max: self.tree.echo_max, plan: self.tree.plan, floors: self.tree.floors, doubt: s.doubt, costs,
+                             line_first: self.tree.line_first };
         let tb = Instant::now();
         let books = sel.books();
-        let echo = if self.tree.echo { Some(s.echo_now()) } else { None };
+        let deep_k = self.tree.echo_deep;
+        let echo = if self.tree.echo || deep_k > 0 { Some(s.echo_now()) } else { None };
         let match_rule = ds.is_some() && self.tree.accept_match;
         // (the old rule at a temperature: no drawn child - the tree's children all fixed, as greedy builds them)
         let ob = if match_rule { tree::Opts { temp: 0.0, ..o.clone() } } else { o.clone() };
-        let tr = tree::build(x, lat.as_ref(), Some(&books), echo, &ob, &mut || smp.uniform());
+        // a long copy of the context: the echo's deep tree (its nodes all fixed: no draws spent on it), when its chain
+        // reaches past the drafter's rows with at least deep_k nodes
+        let deep = (deep_k > 0).then(|| {
+            let od = tree::Opts { nodes: tree::MAX_NODES, temp: 0.0, echo: true, echo_max: true, plan: tree::Plan::Soft, floors: None, costs: None, ..o.clone() };
+            tree::build(x, lat.as_ref(), Some(&books), echo, &od, &mut || 0.0)
+        }).filter(|t| {
+            let rows = lat.as_ref().map_or(0, |l| l.rows);
+            t.nodes.iter().filter(|n| n.depth as usize > rows).count() >= deep_k
+        });
+        let used_deep = deep.is_some();
+        let tr = match deep {
+            Some(t) => t,
+            None => tree::build(x, lat.as_ref(), Some(&books), echo.filter(|_| self.tree.echo), &ob, &mut || smp.uniform()),
+        };
+        if used_deep {
+            DEEP_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         tick(&T_TREE, tb);
+        let log = steplog();
+        if let Some(sl) = log {
+            let build_ms = tb.elapsed().as_secs_f32() * 1e3;
+            let vote = s.echo_now().ask(&[x]);
+            let mut p = sl.parts.lock().unwrap();
+            p.tree = true;
+            p.nodes = tr.nodes.len();
+            p.depth = tr.nodes.iter().map(|n| n.depth as usize).max().unwrap_or(0);
+            let rows = lat.as_ref().map_or(0, |l| l.rows);
+            p.deep = tr.nodes.iter().filter(|n| n.depth as usize > rows).count();
+            if let Some(v) = vote {
+                (p.echo_len, p.echo_share) = (v.len, v.share);
+            }
+            p.build_ms = build_ms;
+        }
         let p0 = s.pos;
         let rows = tr.tokens();
         let n = rows.len();
@@ -2168,6 +2332,12 @@ impl<'g> MuseGlimmer<'g> {
             _ => return Err(e("a tree pass's result")),
         };
         let m = path.len();
+        let tk = Instant::now();
+        if let Some(sl) = log {
+            let mut p = sl.parts.lock().unwrap();
+            p.verify_ms = tv.elapsed().as_secs_f32() * 1e3;
+            p.kept = m;
+        }
         d.drafted += (n - 1) as u64;
         d.accepted += (m - 1) as u64;
         TREE_STEPS.fetch_add(1, Relaxed);
@@ -2196,6 +2366,10 @@ impl<'g> MuseGlimmer<'g> {
                 })?;
             }
         }
+        if let Some(sl) = log {
+            self.dev().gpu.sync()?;
+            sl.parts.lock().unwrap().keep_ms = tk.elapsed().as_secs_f32() * 1e3;
+        }
         // the drafter's caches: the path's features, in order
         if let Some(f) = feats {
             let ti = Instant::now();
@@ -2223,6 +2397,9 @@ impl<'g> MuseGlimmer<'g> {
             self.inject(df, &fx, &s.draft, m, p0)?;
             self.dev().gpu.sync()?;
             tick(&T_INJECT, ti);
+            if let Some(sl) = log {
+                sl.parts.lock().unwrap().inject_ms = ti.elapsed().as_secs_f32() * 1e3;
+            }
             self.on(self.layer_dev[self.g.layers - 1]);
         }
         s.pos = p0 + m;
@@ -2271,6 +2448,11 @@ impl<'g> MuseGlimmer<'g> {
                 bufs.push(b);
             }
         }
+        // then the tokens (the echo's text after a restore) when the session knows them all: one buffer past the rings'
+        // (a checkpoint without it restores as before, with no text; an older build ignores it)
+        if s.hist_base == 0 && s.hist.len() >= s.pos {
+            bufs.push(s.hist[..s.pos].iter().flat_map(|t| t.to_le_bytes()).collect());
+        }
         let bytes = bufs.iter().map(|b| b.len()).sum();
         Ok(Checkpoint { pos: s.pos, bufs, bytes })
     }
@@ -2303,6 +2485,11 @@ impl<'g> MuseGlimmer<'g> {
         s.pos = ck.pos;
         s.last_rows = 0;
         s.clear_hist(ck.pos);
+        // the tokens, when the checkpoint holds them (save): the echo's text from the start
+        if let Some(t) = it.next().filter(|b| b.len() == ck.pos * 4) {
+            s.clear_hist(0);
+            s.hist = t.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        }
         Ok(())
     }
 
@@ -2426,6 +2613,21 @@ fn pack_stack(f: &Gguf, gpu: &Arc<Gpu>, s: &ffi::Silo, names: &[String], loaded:
         r0 += r;
     }
     Ok(Some((own, whole, parts)))
+}
+
+/// NS_MG_FUSE=0: a decode or verify pass's small kernels apart, as before 2026-12-25 (columns copied out of the stacked
+/// products, the q and k norms and the caches' store in their own launches); default the silo's joined kernels
+/// (fuse.cpp: the same bits)
+fn fuse_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("NS_MG_FUSE").map_or(true, |v| v != "0"))
+}
+
+/// NS_MG_TOP16=0: the drafter's 16 candidates a row by the shared radix select (ns_topk, a work-group a row) and
+/// ns_mg_pick, as before 2026-12-25; default the silo's ns_mg_top16 (the same candidates in the same order)
+fn top16_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("NS_MG_TOP16").map_or(true, |v| v != "0"))
 }
 
 /// NS_MG_DRAFT_Q8=1: every drafter matrix requantized to the silo's Q8 at load, as before 2026-12-03 (a K-quant drafter's

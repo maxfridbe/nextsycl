@@ -239,5 +239,197 @@ pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
         }
     }
     println!("default == reference at every column count, every matrix: {all_same}");
+    top16_check(&g, k, s)?;
+    fuse_check(&g, k, s)?;
+    Ok(())
+}
+
+/// The joined kernels (fuse.cpp) against the launches they join, bit for bit, on random rows of Muse Glimmer's shapes
+/// (32 / 2 heads of 128, the stacked q / k / v / gate product's width, n_embd 6656, n_ff 19968): ns_mg_qkv_rope against
+/// ns_mg_qk_norm_rope twice and ns_mg_kv_store (rows at p0 + t, then at depths), ns_mg_xq_s against the columns copied
+/// out and ns_mg_xq, ns_mg_post_rms_xq_r against ns_mg_post_rms_xq; 1, 16 and 32 rows
+fn fuse_check(g: &std::sync::Arc<nextsycl_core::Gpu>, k: &ffi::Api, s: &ffi::Silo) -> Result<(), String> {
+    let e = |x: nextsycl_core::Error| x.0;
+    let (Some(qkv), Some(xqs), Some(post_r)) = (s.qkv_rope, s.xq_s, s.post_rms_xq_r) else {
+        println!("joined kernels: not in this silo");
+        return Ok(());
+    };
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let put = |v: &[f32]| -> Result<DevBuf, String> {
+        let b = DevBuf::new(g, v.len().max(1) * 4).map_err(e)?;
+        b.write(0, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(e)?;
+        Ok(b)
+    };
+    let get = |b: &DevBuf, n: usize| -> Result<Vec<u8>, String> {
+        g.sync().map_err(e)?;
+        let mut v = vec![0u8; n];
+        b.read(0, &mut v).map_err(e)?;
+        Ok(v)
+    };
+    let (hq, hk, d, ne, nff) = (32usize, 2usize, 128usize, 6656usize, 19968usize);
+    let (qd, kd) = (hq * d, hk * d);
+    let ys = qd + 2 * kd + qd;
+    let (cap, p0) = (2048 + 64, 2100usize);
+    let mut all = true;
+    for t in [1usize, 16, 32] {
+        let y = put(&(0..t * ys).map(|_| rnd() * 6.0).collect::<Vec<f32>>())?;
+        let (qw, kw) = (put(&(0..d).map(|_| 1.0 + rnd()).collect::<Vec<f32>>())?, put(&(0..d).map(|_| 1.0 + rnd()).collect::<Vec<f32>>())?);
+        let dep: Vec<i32> = (0..t as i32).map(|r| (r + 1) / 2).collect();
+        let depb = put(&dep.iter().map(|x| f32::from_bits(*x as u32)).collect::<Vec<f32>>())?;
+        for (rope, with_dep) in [(1, false), (0, false), (1, true)] {
+            let dp = if with_dep { depb.ptr() as *const i32 } else { std::ptr::null() };
+            // the joined launch
+            let (q1, k1, v1) = (DevBuf::new(g, t * qd * 4).map_err(e)?, DevBuf::new(g, t * kd * 4).map_err(e)?, DevBuf::new(g, t * kd * 4).map_err(e)?);
+            let (kc1, vc1) = (put(&vec![0f32; hk * cap * d / 2])?, put(&vec![0f32; hk * cap * d / 2])?);
+            // SAFETY: y [t, ys], the norms d floats, the outputs and caches as sized above.
+            ffi::check(unsafe { qkv(g.raw(), y.fp(), ys as i64, t as i64, hq as i64, hk as i64, d as i64, qw.fp(), kw.fp(), 1e-6, rope, 5e5, p0 as i64, dp, q1.fp(),
+                                    k1.fp(), v1.fp(), kc1.ptr(), vc1.ptr(), cap as i64) }, "qkv rope").map_err(e)?;
+            // the launches before: q and k normed (at depths: the tree's rope), v copied out, the store
+            let (q0, k0, v0) = (DevBuf::new(g, t * qd * 4).map_err(e)?, DevBuf::new(g, t * kd * 4).map_err(e)?, DevBuf::new(g, t * kd * 4).map_err(e)?);
+            let (kc0, vc0) = (put(&vec![0f32; hk * cap * d / 2])?, put(&vec![0f32; hk * cap * d / 2])?);
+            // SAFETY: as above; the separate kernels' arguments as the engine passes them.
+            unsafe {
+                // SAFETY: y's k columns from qd on.
+                let ky = y.fp().add(qd);
+                if with_dep {
+                    ffi::check((s.tree_rope)(g.raw(), y.fp(), ys as i64, q0.fp(), qd as i64, t as i64, hq as i64, d as i64, qw.fp(), 1e-6, rope, 5e5, p0 as i64, dp),
+                               "tree rope").map_err(e)?;
+                    ffi::check((s.tree_rope)(g.raw(), ky, ys as i64, k0.fp(), kd as i64, t as i64, hk as i64, d as i64, kw.fp(), 1e-6, rope, 5e5, p0 as i64, dp),
+                               "tree rope").map_err(e)?;
+                } else {
+                    ffi::check((k.qk_norm_rope)(g.raw(), y.fp(), ys as i64, q0.fp(), qd as i64, t as i64, hq as i64, d as i64, qw.fp(), 1e-6, rope, 5e5, p0 as i64),
+                               "qk norm rope").map_err(e)?;
+                    ffi::check((k.qk_norm_rope)(g.raw(), ky, ys as i64, k0.fp(), kd as i64, t as i64, hk as i64, d as i64, kw.fp(), 1e-6, rope, 5e5, p0 as i64),
+                               "qk norm rope").map_err(e)?;
+                }
+                ffi::check((k.get_cols)(g.raw(), y.fp(), v0.fp(), t as i64, kd as i64, ys as i64, (qd + kd) as i64), "cols").map_err(e)?;
+                ffi::check((k.kv_store)(g.raw(), k0.fp(), v0.fp(), t as i64, hk as i64, d as i64, cap as i64, p0 as i64, kc0.ptr(), vc0.ptr()), "kv store").map_err(e)?;
+            }
+            let same = get(&q1, t * qd * 4)? == get(&q0, t * qd * 4)? && get(&k1, t * kd * 4)? == get(&k0, t * kd * 4)? && get(&v1, t * kd * 4)? == get(&v0, t * kd * 4)?
+                && get(&kc1, hk * cap * d * 2)? == get(&kc0, hk * cap * d * 2)? && get(&vc1, hk * cap * d * 2)? == get(&vc0, hk * cap * d * 2)?;
+            all &= same;
+            println!("joined qkv rope, {t} rows, rope {rope}{}: {same}", if with_dep { ", at depths" } else { "" });
+        }
+        // the quantize of strided rows: the gate (op 1, with att) and SwiGLU (op 2) against the columns copied out
+        for (op, n, stride, at) in [(1, qd, ys, qd + 2 * kd), (2, nff, 2 * nff, nff)] {
+            let src = put(&(0..t * stride).map(|_| rnd() * 4.0).collect::<Vec<f32>>())?;
+            let a = if op == 1 { put(&(0..t * n).map(|_| rnd() * 4.0).collect::<Vec<f32>>())? } else { DevBuf::new(g, 4).map_err(e)? };
+            // SAFETY: arithmetic only.
+            let xb = unsafe { (s.xq_bytes)(n as i64, t as i64) };
+            let (x1, x0) = (put(&vec![0f32; xb / 4])?, put(&vec![0f32; xb / 4])?);
+            let (ac, bc) = (DevBuf::new(g, t * n * 4).map_err(e)?, DevBuf::new(g, t * n * 4).map_err(e)?);
+            // SAFETY: src [t, stride], a [t, n] (op 1), the copies [t, n], xq buffers of xq_bytes.
+            unsafe {
+                if op == 1 {
+                    ffi::check(xqs(g.raw(), a.fp(), n as i64, src.fp().add(at), stride as i64, 1, x1.ptr(), n as i64, t as i64), "xq s").map_err(e)?;
+                    ffi::check((k.get_cols)(g.raw(), src.fp(), bc.fp(), t as i64, n as i64, stride as i64, at as i64), "cols").map_err(e)?;
+                    ffi::check((s.xq)(g.raw(), a.fp(), bc.fp(), 1, x0.ptr(), n as i64, t as i64), "xq").map_err(e)?;
+                } else {
+                    ffi::check(xqs(g.raw(), src.fp(), stride as i64, src.fp().add(at), stride as i64, 2, x1.ptr(), n as i64, t as i64), "xq s").map_err(e)?;
+                    ffi::check((k.get_cols)(g.raw(), src.fp(), ac.fp(), t as i64, n as i64, stride as i64, 0), "cols").map_err(e)?;
+                    ffi::check((k.get_cols)(g.raw(), src.fp(), bc.fp(), t as i64, n as i64, stride as i64, at as i64), "cols").map_err(e)?;
+                    ffi::check((s.xq)(g.raw(), ac.fp(), bc.fp(), 2, x0.ptr(), n as i64, t as i64), "xq").map_err(e)?;
+                }
+            }
+            let same = get(&x1, xb)? == get(&x0, xb)?;
+            all &= same;
+            println!("joined xq of strided rows, op {op}, {t} rows: {same}");
+        }
+        // the post norm in registers
+        let out = put(&(0..t * ne).map(|_| rnd() * 3.0).collect::<Vec<f32>>())?;
+        let xv: Vec<f32> = (0..t * ne).map(|_| rnd() * 8.0).collect();
+        let (wp, wn) = (put(&(0..ne).map(|_| 1.0 + rnd()).collect::<Vec<f32>>())?, put(&(0..ne).map(|_| 1.0 + rnd()).collect::<Vec<f32>>())?);
+        // SAFETY: arithmetic only.
+        let xb = unsafe { (s.xq_bytes)(ne as i64, t as i64) };
+        let (xa, xc, q1, q0) = (put(&xv)?, put(&xv)?, put(&vec![0f32; xb / 4])?, put(&vec![0f32; xb / 4])?);
+        // SAFETY: out, x [t, ne], the weights ne floats, xq buffers of xq_bytes.
+        unsafe {
+            ffi::check(post_r(g.raw(), out.fp(), wp.fp(), 1e-8, xa.fp(), wn.fp(), 1e-6, q1.ptr(), t as i64, ne as i64), "post rms xq r").map_err(e)?;
+            ffi::check((s.post_rms_xq)(g.raw(), out.fp(), wp.fp(), 1e-8, xc.fp(), wn.fp(), 1e-6, q0.ptr(), t as i64, ne as i64), "post rms xq").map_err(e)?;
+        }
+        let same = get(&xa, t * ne * 4)? == get(&xc, t * ne * 4)? && get(&q1, xb)? == get(&q0, xb)?;
+        all &= same;
+        println!("joined post norm, {t} rows: {same}");
+    }
+    println!("joined kernels == the launches they join, every case: {all}");
+    Ok(())
+}
+
+/// The drafter's top 16 (ns_mg_top16) against the shared radix select and pick (ns_topk, ns_mg_pick) on rows of the
+/// vocabulary's width: random values, rows with many ties at the 16th, a row of one value (the long path), timed
+fn top16_check(g: &std::sync::Arc<nextsycl_core::Gpu>, k: &ffi::Api, s: &ffi::Silo) -> Result<(), String> {
+    let e = |x: nextsycl_core::Error| x.0;
+    let Some((scratch, top16)) = s.top16 else {
+        println!("top16: not in this silo");
+        return Ok(());
+    };
+    let (t, n) = (15usize, 202_048usize);
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut x = vec![0f32; t * n];
+    for (r, row) in x.chunks_mut(n).enumerate() {
+        match r {
+            // a row of one value: every position ties
+            0 => row.fill(1.5),
+            // values on a coarse grid: many ties at the 16th
+            1 | 2 => row.iter_mut().for_each(|v| *v = (rnd() * 40.0).floor()),
+            // logits-like: a few large, the rest small, signs mixed
+            _ => row.iter_mut().for_each(|v| *v = (rnd() - 0.5) * 8.0 + if rnd() < 0.0002 { 12.0 } else { 0.0 }),
+        }
+    }
+    let xb = DevBuf::new(g, x.len() * 4).map_err(e)?;
+    xb.write(0, &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(e)?;
+    let (ia, va, ib, vb) = (DevBuf::new(g, t * 16 * 4).map_err(e)?, DevBuf::new(g, t * 16 * 4).map_err(e)?, DevBuf::new(g, t * 16 * 4).map_err(e)?,
+                            DevBuf::new(g, t * 16 * 4).map_err(e)?);
+    // SAFETY: arithmetic only.
+    let sc = DevBuf::new(g, unsafe { scratch(t as i64) }).map_err(e)?;
+    let new = || -> Result<(), String> {
+        // SAFETY: x [t][n] -> ids / vals [t][16]; the scratch as asked.
+        ffi::check(unsafe { top16(g.raw(), xb.fp(), ia.ptr().cast(), va.fp(), t as i64, n as i64, sc.ptr()) }, "top16").map_err(e)
+    };
+    let old = || -> Result<(), String> {
+        // SAFETY: x [t][n] -> sel [t][16], then their values.
+        ffi::check(unsafe { (k.topk)(g.raw(), xb.fp(), ib.ptr().cast(), t as i64, n as i64, n as i64, 16) }, "topk").map_err(e)?;
+        ffi::check(unsafe { (k.pick)(g.raw(), xb.fp(), ib.ptr().cast(), vb.fp(), t as i64, n as i64, 16) }, "pick").map_err(e)
+    };
+    new()?;
+    old()?;
+    g.sync().map_err(e)?;
+    let rd = |b: &DevBuf| -> Result<Vec<u8>, String> {
+        let mut v = vec![0u8; t * 16 * 4];
+        b.read(0, &mut v).map_err(e)?;
+        Ok(v)
+    };
+    let same = rd(&ia)? == rd(&ib)? && rd(&va)? == rd(&vb)?;
+    // timed on the logits-like rows alone (the tied rows take the long path)
+    let (lt, off) = (t - 3, 3 * n);
+    // SAFETY (both): rows 3.. of x [t][n] -> ids / vals; the scratch as asked.
+    let new = || ffi::check(unsafe { top16(g.raw(), xb.fp().add(off), ia.ptr().cast(), va.fp(), lt as i64, n as i64, sc.ptr()) }, "top16").map_err(e);
+    let old = || -> Result<(), String> {
+        ffi::check(unsafe { (k.topk)(g.raw(), xb.fp().add(off), ib.ptr().cast(), lt as i64, n as i64, n as i64, 16) }, "topk").map_err(e)?;
+        ffi::check(unsafe { (k.pick)(g.raw(), xb.fp().add(off), ib.ptr().cast(), vb.fp(), lt as i64, n as i64, 16) }, "pick").map_err(e)
+    };
+    let mut ms = [0f64; 2];
+    for (i, f) in [&new as &dyn Fn() -> Result<(), String>, &old].iter().enumerate() {
+        g.sync().map_err(e)?;
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            f()?;
+        }
+        g.sync().map_err(e)?;
+        ms[i] = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+    }
+    println!("top16 ({t} rows of {n}, ties and one value among them): == ns_topk + ns_mg_pick: {same}; {lt} logits-like rows {:.3} ms (was {:.3})", ms[0], ms[1]);
     Ok(())
 }

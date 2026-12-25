@@ -165,3 +165,147 @@ int ns_mg_top256(ns_gpu* g, const float* x, int32_t* ids, float* vals, int64_t T
 }
 
 }  // extern "C"
+
+// ---- the drafter's candidates (ns_mg_top16): each row's 16 largest values in ascending position, ties at the 16th
+// value by the lower position - ns_topk's selection (glm5next) and ns_mg_pick's values, in four short launches over
+// many work-groups instead of one work-group a row: (1) the maximum of each of NC chunks of a row; (2) the row's
+// threshold, the 16th largest of those maxima (at least 16 values reach it, so every one of the 16 does), and every
+// value at or above it appended to the row's candidates; (3) the candidates sorted by (value, then the lower position)
+// and the first 16 put back in position order. More candidates than the buffer holds (a row of many equal values):
+// the last launch selects from the whole row instead (16 rounds of the next largest). The order the candidates arrive
+// in does not matter: the sort's order is total.
+namespace {
+constexpr int T16 = 16, NC = 128, CAP = 1024;
+inline uint32_t okey(float v) {
+    const uint32_t b = sycl::bit_cast<uint32_t>(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+// (key, position) packed so a larger value is larger and, among equal values, the lower position larger
+inline uint64_t pack(uint32_t k, uint32_t pos) { return ((uint64_t) k << 32) | (uint64_t) (0xffffffffu - pos); }
+}  // namespace
+
+extern "C" {
+
+size_t ns_mg_top16_scratch(int64_t T) { return (size_t) T * (NC * 4 + 4 + CAP * 8 + 4 * 8); }
+
+int ns_mg_top16(ns_gpu* g, const float* x, int32_t* ids, float* vals, int64_t T, int64_t n, void* scratch) {
+    NS_TRY
+    if (T <= 0) return 0;
+    if (n < NC * T16 || n >= 0x7fffffff) return ns_fail("ns_mg_top16: a row of 2048 .. 2^31 values");
+    if (!scratch) return ns_fail("ns_mg_top16: no scratch");
+    uint32_t* cmax = (uint32_t*) scratch;                 // [T][NC]
+    uint32_t* cnt = cmax + T * NC;                         // [T]
+    uint64_t* cand = (uint64_t*) (((uintptr_t) (cnt + T) + 7) & ~(uintptr_t) 7);   // [T][CAP]
+    const int64_t chunk = (n + NC - 1) / NC;
+    constexpr int W = 256;
+    // (1) each chunk's largest key; the counters zeroed
+    g->q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (T * NC) * W), sycl::range<1>(W)), [=](sycl::nd_item<1> it) {
+        const int64_t r = it.get_group(0) / NC, c = it.get_group(0) % NC;
+        const int tid = (int) it.get_local_id(0);
+        const float* xr = x + r * n;
+        const int64_t b0 = c * chunk, b1 = sycl::min<int64_t>(n, b0 + chunk);
+        uint32_t m = 0;
+        for (int64_t i = b0 + tid; i < b1; i += W) m = sycl::max(m, okey(xr[i]));
+        m = sycl::reduce_over_group(it.get_group(), m, sycl::maximum<uint32_t>());
+        if (tid == 0) {
+            cmax[r * NC + c] = m;
+            if (c == 0) cnt[r] = 0;
+        }
+    });
+    // (2) the threshold (the chunk maxima sorted, the 16th largest), then the chunk's values at or above it appended
+    g->q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> mx(sycl::range<1>(NC), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (T * NC) * W), sycl::range<1>(W)), [=](sycl::nd_item<1> it) {
+            const int64_t r = it.get_group(0) / NC, c = it.get_group(0) % NC;
+            const int tid = (int) it.get_local_id(0);
+            if (tid < NC) mx[tid] = cmax[r * NC + tid];
+            sycl::group_barrier(it.get_group());
+            // bitonic, descending
+            for (int size = 2; size <= NC; size <<= 1) {
+                for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                    if (tid < NC) {
+                        const int p = tid ^ stride;
+                        if (p > tid) {
+                            const bool down = (tid & size) == 0;
+                            const uint32_t a = mx[tid], b = mx[p];
+                            if ((a < b) == down) {
+                                mx[tid] = b;
+                                mx[p] = a;
+                            }
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                }
+            }
+            const uint32_t thr = mx[T16 - 1];
+            const float* xr = x + r * n;
+            const int64_t b0 = c * chunk, b1 = sycl::min<int64_t>(n, b0 + chunk);
+            for (int64_t i = b0 + tid; i < b1; i += W) {
+                const uint32_t k = okey(xr[i]);
+                if (k >= thr) {
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space> a(cnt[r]);
+                    const uint32_t at = a.fetch_add(1u);
+                    if (at < (uint32_t) CAP) cand[r * CAP + at] = pack(k, (uint32_t) i);
+                }
+            }
+        });
+    });
+    // (3) a work-group a row: the candidates sorted (descending), the first 16 in position order
+    g->q.submit([&](sycl::handler& h) {
+        constexpr int WS = 1024;
+        sycl::local_accessor<uint64_t, 1> s(sycl::range<1>(CAP), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) T * WS), sycl::range<1>(WS)), [=](sycl::nd_item<1> it) {
+            const int64_t r = it.get_group(0);
+            const int tid = (int) it.get_local_id(0);
+            const uint32_t m = cnt[r];
+            const float* xr = x + r * n;
+            if (m <= (uint32_t) CAP) {
+                s[tid] = tid < (int) m ? cand[r * CAP + tid] : 0;
+                sycl::group_barrier(it.get_group());
+                for (int size = 2; size <= CAP; size <<= 1) {
+                    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                        const int p = tid ^ stride;
+                        if (p > tid) {
+                            const bool down = (tid & size) == 0;
+                            const uint64_t a = s[tid], b = s[p];
+                            if ((a < b) == down) {
+                                s[tid] = b;
+                                s[p] = a;
+                            }
+                        }
+                        sycl::group_barrier(it.get_group());
+                    }
+                }
+            } else {
+                // too many: the 16 by rounds over the whole row, each the largest below the one before
+                uint64_t last = ~(uint64_t) 0;
+                for (int k = 0; k < T16; ++k) {
+                    uint64_t best = 0;
+                    for (int64_t i = tid; i < n; i += WS) {
+                        const uint64_t v = pack(okey(xr[i]), (uint32_t) i);
+                        if (v < last && v > best) best = v;
+                    }
+                    best = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<uint64_t>());
+                    if (tid == 0) s[k] = best;
+                    last = best;
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            // the first 16 by position (each lane of the first 16 counts the ones before it)
+            if (tid < T16) {
+                const uint32_t pos = 0xffffffffu - (uint32_t) (s[tid] & 0xffffffffu);
+                int rank = 0;
+                for (int j = 0; j < T16; ++j) {
+                    const uint32_t pj = 0xffffffffu - (uint32_t) (s[j] & 0xffffffffu);
+                    rank += pj < pos;
+                }
+                ids[r * T16 + rank] = (int32_t) pos;
+                vals[r * T16 + rank] = xr[pos];
+            }
+        });
+    });
+    return 0;
+    NS_CATCH
+}
+
+}  // extern "C"
