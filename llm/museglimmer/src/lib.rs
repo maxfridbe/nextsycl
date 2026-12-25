@@ -6,6 +6,7 @@
 
 pub mod engine;
 mod ffi;
+mod odds;
 pub mod requant;
 mod tools;
 pub mod tree;
@@ -33,7 +34,10 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "tree-floor", env: "NS_MG_TREE_FLOOR", value: "P", help: "a draft tree grows past 16 nodes only for nodes reached with at least this chance (default 0.02)", at: nextsycl_llm::At::Load },
     EngineOption { name: "echo-base", env: "NS_MG_ECHO_BASE", value: "B", help: "the echo's weight against the selector: 1 - B^(match length - 1) (default 0.7)", at: nextsycl_llm::At::Load },
     EngineOption { name: "tree-accept", env: "NS_MG_TREE_ACCEPT", value: "pq|match", help: "a draft tree at a temperature: a drawn child accepted with min(1, p/q) (pq, default) or the token drawn as plain sampling and matched (match)", at: nextsycl_llm::At::Load },
-    EngineOption { name: "wide", env: "NS_MG_WIDE", value: "interleave|split", help: "a draft tree's 17..32 rows in the silo's products: one launch whose neighbouring work-groups share the weights (interleave, default) or two products of 16 (split)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "wide", env: "NS_MG_WIDE", value: "one|interleave|split", help: "a draft tree's 17..32 rows in the silo's products: one work-group all the rows, the weights read and decoded once (one, default), neighbouring work-groups each 16 sharing the weights through the cache (interleave), or two products of 16 (split); the same sums every way", at: nextsycl_llm::At::Load },
+    EngineOption { name: "echo-mix", env: "NS_MG_ECHO_MIX", value: "blend|max", help: "the echo's token in a draft tree: blended into the selector's chances (blend, default; matches of 3+) or at the larger of its own chance by its match's length and the selector's (max; matches of 2+)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "plan", env: "NS_MG_PLAN", value: "soft|net", help: "who prices a draft tree's children: the selector's softmax (soft, default) or Sneo's fitted planner (net)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "tree-grow", env: "NS_MG_TREE_GROW", value: "A,B,C|off", help: "a draft tree grows past 8, 16 and 24 nodes only for a next node worth more than these (default with the planner 0.01,0.03,0.05; off: the tree-floor rule)", at: nextsycl_llm::At::Load },
     EngineOption { name: "sel-scale", env: "NS_MG_SEL_SCALE", value: "0|1", help: "the DFlash2 selector's logits through the target's multiplier and cap first (1; default 0: raw, as llama.cpp)", at: nextsycl_llm::At::Load },
 ];
 

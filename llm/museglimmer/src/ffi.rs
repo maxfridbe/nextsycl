@@ -153,6 +153,10 @@ pub struct Silo {
     pub kr_pack: unsafe extern "C" fn(G, c_int, P, i64, i64, M) -> c_int,
     /// (type, repacked, xq, y, n_in, n_out, ncols)
     pub kr_mmvq: unsafe extern "C" fn(G, c_int, P, P, *mut f32, i64, i64, i64) -> c_int,
+    /// the reference kernels' products, the bits the defaults must give (`llm kernels` compares them; None: a silo
+    /// without them)
+    pub kr_mmvq_ref: Option<unsafe extern "C" fn(G, c_int, P, P, *mut f32, i64, i64, i64) -> c_int>,
+    pub mmvq_ref: Option<unsafe extern "C" fn(G, P, P, P, *mut f32, i64, i64, i64) -> c_int>,
     pub kr_f16: unsafe extern "C" fn(G, c_int, P, i64, i64, *mut u16) -> c_int,
     pub attn_prompt_supported: unsafe extern "C" fn(i64, i64, i64, i64) -> c_int,
     pub attn_prompt: unsafe extern "C" fn(G, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
@@ -212,6 +216,15 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
                 }
             }};
         }
+        // a symbol a silo may lack (None then)
+        macro_rules! opt {
+            ($name:literal) => {{
+                let p = lib.symbol($name);
+                // SAFETY: the symbol, when there, is declared in silo.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, _>(p) })
+            }};
+        }
         Ok(Some(Silo {
             path: lib.path.clone(),
             q8r_bytes: sym!("ns_mg_q8r_bytes"),
@@ -228,6 +241,8 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             kr_row_bytes: sym!("ns_mg_kr_row_bytes"),
             kr_pack: sym!("ns_mg_kr_pack"),
             kr_mmvq: sym!("ns_mg_kr_mmvq"),
+            kr_mmvq_ref: opt!("ns_mg_kr_mmvq_ref"),
+            mmvq_ref: opt!("ns_mg_mmvq_ref"),
             kr_f16: sym!("ns_mg_kr_f16"),
             attn_prompt_supported: sym!("ns_mg_attn_prompt_supported"),
             attn_prompt: sym!("ns_mg_attn_prompt"),

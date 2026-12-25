@@ -15,10 +15,19 @@
 // its scales are the lane's own: x its d sc and the token's scale, less its dmin m x the token's block sum (Q4_K); Q6_K's
 // scales are a 16's: a block is two tiles, the other half zero. A token's arithmetic is the same however many tokens a
 // pass has (a verify row's sums its one-row pass's).
+//
+// That product (kmmvq) is now the reference; the default (kfrag, 2026-12-25) does the same arithmetic without the trip
+// through local memory: a lane's row's group, already in its registers, is the DPAS's B operand as it stands (the packed
+// layout holds a column's 32 values as 8 dwords - the lane's own), fed to the instruction by its built-in (dpas.hpp), the
+// tokens' quants block reads; tiles of 1, 2, 4 or 8 tokens. The same groups a sub-group in the same order, the same float
+// steps, the same sum of the sub-groups' parts: every output bit for bit kmmvq's at every count of tokens (`llm kernels`
+// checks 1..32). On the B70 (INT4 gate 19968 x 6656, GB/s of weights): one token 481 -> 523-561, 16 tokens 402 -> 434-453,
+// 32 tokens 233 -> 339-350.
 #include "ns.h"
 #include "ns_internal.hpp"
 #include "silo.h"
 #include "xq.hpp"
+#include "dpas.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -278,6 +287,203 @@ void kmmvq_shape(int shape, sycl::queue& q, const uint8_t* w, const int8_t* xa, 
     }
 }
 
+// The products with each lane's row decoded in its registers (dpas.hpp, NS_MG_KQ_FRAG, the default): kmmvq's rows, its
+// groups a sub-group in its order (SK sub-groups split a row's groups, KG consecutive ones a step), its float steps and its
+// sum of the sub-groups' parts - a token's result is kmmvq's bit for bit, at any count of tokens - but a lane's 64 values
+// go from its registers straight to the DPAS (no tile in local memory, no barrier). A pass's tokens are NT tiles, the
+// last of MR rows (1, 2, 4 or 8: a shorter instruction and fewer steps for a pass of fewer tokens), the others of 8 (tile
+// u's tokens 8u.., from the activations' group u / 2). A work-group takes RTW sets of SK sub-groups, each set 16 rows (the
+// sets read the same quants of the tokens, the later ones from the cache). NG 2: as kmmvq's NG (two work-groups a block
+// of rows, each one group of 16 tokens).
+template <int TY, int SK, int KG, int NT, int MR, int NG = 1, int RTW = 1>
+void kfrag(sycl::queue& q, const uint8_t* w, const int8_t* xa0, const float* xs0, const float* xm0, float* y0, int64_t n_in, int64_t n_out, int64_t ncols0,
+           int64_t gs = 0) {
+    constexpr int NTOK = (NT - 1) * 8 + MR;
+    // the last tile
+    constexpr int UL = NT - 1;
+    constexpr int ROWS = 16 * RTW;
+    const int64_t ng = n_in / 64;
+    const int64_t rb = row_bytes(TY, n_in), aux = aux_at(TY, n_in);
+    // B operands a group: Q4_K its two blocks; Q6_K their halves (the other half zero, as kmmvq's tiles)
+    constexpr int NBO = TY == Q4K ? 2 : 4;
+    const int64_t groups = (n_out + ROWS - 1) / ROWS;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> red(sycl::range<1>(SK > 1 ? RTW * SK * NTOK * 16 : 1), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) groups * NG * RTW * SK * SG), sycl::range<1>(RTW * SK * SG)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id(), sga = (int) sg.get_group_linear_id();
+            // this sub-group's set (its 16 rows) and its place in the set (its groups)
+            const int set = sga / SK, sgi = sga % SK;
+            const int64_t gsel = (int64_t) it.get_group(0) % NG, row0 = ((int64_t) it.get_group(0) / NG) * ROWS + set * 16;
+            const int8_t* xa = xa0 + gsel * gs;
+            const float* xs = (const float*) ((const uint8_t*) xs0 + gsel * gs);
+            const float* xm = (const float*) ((const uint8_t*) xm0 + gsel * gs);
+            float* y = y0 + gsel * 16 * n_out;
+            const int64_t ncols = NG > 1 ? sycl::min<int64_t>(16, ncols0 - gsel * 16) : ncols0;
+            const int64_t row = row0 + lane;
+            const uint8_t* wr = w + (row < n_out ? row : n_out - 1) * rb;
+            float acc[NT][8], accm[NT][8];
+#pragma unroll
+            for (int u = 0; u < NT; ++u)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[u][e] = accm[u][e] = 0.0f;
+            for (int64_t g0 = (int64_t) sgi * KG; g0 < ng; g0 += SK * KG) {
+                // the step's weights: KG groups of the lane's row (past the row's end its last group again)
+                sycl::vec<uint32_t, 4> wn[KG][2], wh[KG];
+#pragma unroll
+                for (int kg = 0; kg < KG; ++kg) {
+                    const int64_t g = sycl::min(g0 + kg, ng - 1);
+                    wn[kg][0] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wr + g * 32);
+                    wn[kg][1] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wr + g * 32 + 16);
+                    if constexpr (TY == Q6K) wh[kg] = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wr + n_in / 2 + g * 16);
+                }
+#pragma unroll
+                for (int kg = 0; kg < KG; ++kg) {
+                    const int64_t g = g0 + kg;
+                    if (g >= ng) break;
+                    const int64_t k0 = 2 * g, blk = g / 4, j = g % 4;
+                    const sycl::vec<uint32_t, 4> n0 = wn[kg][0], n1 = wn[kg][1];
+                    const uint32_t nd[8] = {n0[0], n0[1], n0[2], n0[3], n1[0], n1[1], n1[2], n1[3]};
+                    // the row's scales and its B operands (kmmvq's tiles, in registers)
+                    float sl[4], ml[2] = {0.0f, 0.0f};
+                    mgdp::i8v bo[NBO];
+                    if constexpr (TY == Q4K) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            bo[0][i] = (int) (nd[i] & 0x0F0F0F0Fu);
+                            bo[1][i] = (int) ((nd[i] >> 4) & 0x0F0F0F0Fu);
+                        }
+                        const uint8_t* a = wr + aux + blk * 20;
+                        const float d = (float) *reinterpret_cast<const half*>(a), dm = (float) *reinterpret_cast<const half*>(a + 2);
+                        sl[0] = d * (float) a[4 + 2 * j];
+                        sl[1] = d * (float) a[4 + 2 * j + 1];
+                        ml[0] = dm * (float) a[12 + 2 * j];
+                        ml[1] = dm * (float) a[12 + 2 * j + 1];
+                    } else {
+                        const sycl::vec<uint32_t, 4> hv = wh[kg];
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const uint32_t hp = hv[i / 2];
+                            const uint32_t h0 = (i % 2 == 0 ? hp << 4 : hp) & 0x30303030u;
+                            const uint32_t h1 = (i % 2 == 0 ? hp << 2 : hp >> 2) & 0x30303030u;
+                            const uint32_t v0 = less32((nd[i] & 0x0F0F0F0Fu) | h0), v1 = less32(((nd[i] >> 4) & 0x0F0F0F0Fu) | h1);
+                            const bool lo = i < 4;
+                            bo[0][i] = (int) (lo ? v0 : 0u);
+                            bo[1][i] = (int) (lo ? 0u : v0);
+                            bo[2][i] = (int) (lo ? v1 : 0u);
+                            bo[3][i] = (int) (lo ? 0u : v1);
+                        }
+                        const uint8_t* a = wr + aux + blk * 18;
+                        const float d = (float) *reinterpret_cast<const half*>(a + 16);
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) sl[u] = d * (float) (int8_t) a[4 * j + u];
+                    }
+// tile U's (R rows) product CM of block k0 + b into its sums (a macro: the sums stay in registers)
+#define NS_MG_KF_EPI(U, R, CM)                                                                                         \
+    {                                                                                                                  \
+        const float* tsu = (const float*) ((const uint8_t*) xs + ((U) / 2) * gs) + (k0 + b) * 16 + ((U) % 2) * 8;     \
+        _Pragma("unroll") for (int e = 0; e < (R); ++e) acc[U][e] = sycl::fma((float) mgdp::el(CM, e), s * tsu[e], acc[U][e]); \
+        if constexpr (TY == Q4K) {                                                                                     \
+            const float* tmu = (const float*) ((const uint8_t*) xm + ((U) / 2) * gs) + (k0 + b) * 16 + ((U) % 2) * 8; \
+            _Pragma("unroll") for (int e = 0; e < (R); ++e) accm[U][e] = sycl::fma(ml[b], tmu[e], accm[U][e]);        \
+        }                                                                                                              \
+    }
+#pragma unroll
+                    for (int b = 0; b < 2; ++b) {
+                        // the tokens' quants of block k0 + b (8 tokens' 32 bytes each, 256 bytes a tile): the full tiles, the last
+                        typename mgdp::Op<8>::a am[NT > 1 ? NT - 1 : 1];
+#pragma unroll
+                        for (int u = 0; u < NT - 1; ++u) am[u] = mgdp::load_a<8>(xa + (u / 2) * gs + (k0 + b) * 512 + (u % 2) * 256, lane);
+                        const typename mgdp::Op<MR>::a al = mgdp::load_a<MR>(xa + (UL / 2) * gs + (k0 + b) * 512 + (UL % 2) * 256, lane);
+#pragma unroll
+                        for (int hh = 0; hh < NBO / 2; ++hh) {
+                            const int bt = b * (NBO / 2) + hh;
+                            const float s = TY == Q4K ? sl[b] : sl[bt];
+#pragma unroll
+                            for (int u = 0; u < NT - 1; ++u) {
+                                const auto cm = mgdp::mad<8>(am[u], bo[bt]);
+                                NS_MG_KF_EPI(u, 8, cm)
+                            }
+                            const auto cl = mgdp::mad<MR>(al, bo[bt]);
+                            NS_MG_KF_EPI(UL, MR, cl)
+                        }
+                    }
+#undef NS_MG_KF_EPI
+                }
+            }
+            // token 8u + e of the set, the lane's row: the sub-groups' parts added in kmmvq's order
+            if constexpr (SK == 1) {
+                if (row < n_out) {
+#pragma unroll
+                    for (int u = 0; u < NT; ++u)
+#pragma unroll
+                        for (int e = 0; e < (u == UL ? MR : 8); ++e)
+                            if (u * 8 + e < ncols) y[(u * 8 + e) * n_out + row] = acc[u][e] - accm[u][e];
+                }
+            } else {
+                float* rd = red.get_multi_ptr<sycl::access::decorated::no>().get() + set * SK * NTOK * 16;
+#pragma unroll
+                for (int u = 0; u < NT; ++u)
+#pragma unroll
+                    for (int e = 0; e < (u == UL ? MR : 8); ++e) rd[(sgi * NTOK + u * 8 + e) * 16 + lane] = acc[u][e] - accm[u][e];
+                sycl::group_barrier(it.get_group());
+                for (int i = sgi * SG + lane; i < NTOK * 16; i += SK * SG) {
+                    const int ln = i % 16, tk = i / 16;
+                    const int64_t r = row0 + ln;
+                    if (tk >= ncols || r >= n_out) continue;
+                    float v = 0.0f;
+                    for (int s2 = 0; s2 < SK; ++s2) v += rd[(s2 * NTOK + tk) * 16 + ln];
+                    y[tk * n_out + r] = v;
+                }
+            }
+        });
+    });
+}
+
+// kfrag at a pass's token count: ceil(n / 8) tiles, the last of 1, 2, 4 or 8 rows (n's remainder rounded up)
+template <int TY, int SK, int RTW>
+void kfrag_n(sycl::queue& q, const uint8_t* w, const int8_t* xa, const float* xs, const float* xm, float* y, int64_t n_in, int64_t n_out, int64_t ncols, int64_t gs) {
+    const int nt = (int) ((ncols + 7) / 8), rem = (int) (ncols - 8 * (nt - 1));
+    const int mr = rem <= 1 ? 1 : rem <= 2 ? 2 : rem <= 4 ? 4 : 8;
+#define NS_MG_KF_CASE(NT_, MR_) \
+    case NT_ * 16 + MR_: kfrag<TY, SK, 2, NT_, MR_, 1, RTW>(q, w, xa, xs, xm, y, n_in, n_out, ncols, gs); break;
+    switch (nt * 16 + mr) {
+        NS_MG_KF_CASE(1, 1) NS_MG_KF_CASE(1, 2) NS_MG_KF_CASE(1, 4) NS_MG_KF_CASE(1, 8)
+        NS_MG_KF_CASE(2, 1) NS_MG_KF_CASE(2, 2) NS_MG_KF_CASE(2, 4) NS_MG_KF_CASE(2, 8)
+        NS_MG_KF_CASE(3, 1) NS_MG_KF_CASE(3, 2) NS_MG_KF_CASE(3, 4) NS_MG_KF_CASE(3, 8)
+        NS_MG_KF_CASE(4, 1) NS_MG_KF_CASE(4, 2) NS_MG_KF_CASE(4, 4) NS_MG_KF_CASE(4, 8)
+        default: break;
+    }
+#undef NS_MG_KF_CASE
+}
+
+// kfrag for a pass (a set's sub-groups and groups a step as kmmvq_shape's: 16, 13 or 8 sub-groups, 2 groups a step). `v`
+// (NS_MG_KQ_FRAG): 2 (default) two sets a work-group from 2 tokens on (the B70, INT4 gate 19968 x 6656: 16 tokens 434 GB/s
+// against 419 for one set, 32 tokens 339 against 323); 1 one set
+template <int TY, int SK>
+void kfrag_cols(int v, sycl::queue& q, const uint8_t* w, const int8_t* xa, const float* xs, const float* xm, float* y, int64_t n_in, int64_t n_out, int64_t ncols,
+                int64_t gs, bool wide_ng) {
+    if (wide_ng && ncols > 16) kfrag<TY, SK, 2, 2, 8, 2>(q, w, xa, xs, xm, y, n_in, n_out, ncols, gs);
+    else if (ncols == 1 || v < 2 || SK == 8) kfrag_n<TY, SK, 1>(q, w, xa, xs, xm, y, n_in, n_out, ncols, gs);
+    else if constexpr (SK != 8) kfrag_n<TY, SK, 2>(q, w, xa, xs, xm, y, n_in, n_out, ncols, gs);
+}
+
+template <int TY>
+bool kfrag_shape(int v, int shape, sycl::queue& q, const uint8_t* w, const int8_t* xa, const float* xs, const float* xm, float* y, int64_t n_in, int64_t n_out,
+                 int64_t ncols, int64_t gs, bool wide_ng) {
+    if (shape == 0) {
+        const int64_t ng = n_in / 64;
+        shape = ng % 32 == 0 ? 5 : ng % 26 == 0 ? 6 : ng % 16 == 0 ? 1 : 5;
+    }
+    switch (shape) {
+        case 1: kfrag_cols<TY, 8>(v, q, w, xa, xs, xm, y, n_in, n_out, ncols, gs, wide_ng); return true;
+        case 5: kfrag_cols<TY, 16>(v, q, w, xa, xs, xm, y, n_in, n_out, ncols, gs, wide_ng); return true;
+        case 6: kfrag_cols<TY, 13>(v, q, w, xa, xs, xm, y, n_in, n_out, ncols, gs, wide_ng); return true;
+        default: return false;
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -343,24 +549,29 @@ int ns_mg_kr_pack(ns_gpu* g, int type, const void* raw, int64_t rows, int64_t n_
     NS_CATCH
 }
 
-int ns_mg_kr_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
-    NS_TRY
+// NS_MG_KQ_FRAG: 0 kmmvq for every pass (the weights through a tile in local memory; the same sums); 1, 2 kfrag with one
+// or two sets of sub-groups a work-group (kfrag_cols)
+static const int fragv = [] { const char* v = std::getenv("NS_MG_KQ_FRAG"); return v ? std::atoi(v) : 2; }();
+
+// frag: the register-decoded products (kfrag) where they take the shape, else kmmvq (the reference)
+static int kr_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols, bool frag) {
     if (ncols < 1 || ncols > mgxq::MAXCOLS || !ns_mg_kr_supported(type, n_in) || n_out % 16 != 0)
         return ns_fail("ns_mg_kr_mmvq: Q4_K or Q6_K, 1..32 columns, n_in a multiple of 256, n_out of 16");
-    // more than 16 columns (a draft tree's): default (interleave) one launch whose neighbouring work-groups take the two
-    // groups of 16 (the weights read once, unpacked twice: 32 columns ~235 GB/s of weights on the B70 against ~400 for
-    // 16); NS_MG_WIDE=split two products of 16 (read and unpacked twice: ~210); tt4 one work-group the 32 tokens (four
-    // tiles of 8: unpacked once, but ~47 GB/s - its accumulators leave the registers)
+    // more than 16 columns (a draft tree's): kfrag one work-group the 32 tokens (the weights read and decoded once;
+    // NS_MG_WIDE=interleave: two work-groups a block of rows, each its 16); kmmvq default (interleave) one launch whose
+    // neighbouring work-groups take the two groups of 16 (the weights read once, unpacked twice: 32 columns ~235 GB/s of
+    // weights on the B70 against ~400 for 16); NS_MG_WIDE=split two products of 16 (read and unpacked twice: ~210); tt4
+    // one work-group the 32 tokens (four tiles of 8: unpacked once, but ~47 GB/s - its accumulators leave the registers)
     static const int wide = [] {
         const char* v = std::getenv("NS_MG_WIDE");
-        return !v ? 2 : std::string(v) == "split" ? 1 : std::string(v) == "tt4" ? 0 : 2;
+        return !v ? 3 : std::string(v) == "split" ? 1 : std::string(v) == "tt4" ? 0 : std::string(v) == "interleave" ? 2 : 3;
     }();
     const bool split = wide == 1;
     if (ncols > mgxq::XCOLS && split) {
         // a group of 16 columns at a time (each column's arithmetic its own: the same sums)
         for (int64_t g0 = 0; g0 < ncols; g0 += mgxq::XCOLS) {
-            const int r = ns_mg_kr_mmvq(g, type, w, (const uint8_t*) xq + (size_t) (g0 / mgxq::XCOLS) * mgxq::bytes(n_in), y + g0 * n_out, n_in, n_out,
-                                        ncols - g0 < mgxq::XCOLS ? ncols - g0 : mgxq::XCOLS);
+            const int r = kr_mmvq(g, type, w, (const uint8_t*) xq + (size_t) (g0 / mgxq::XCOLS) * mgxq::bytes(n_in), y + g0 * n_out, n_in, n_out,
+                                  ncols - g0 < mgxq::XCOLS ? ncols - g0 : mgxq::XCOLS, frag);
             if (r) return r;
         }
         return 0;
@@ -373,18 +584,35 @@ int ns_mg_kr_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, 
     static const int shape = [] { const char* v = std::getenv("NS_MG_KQ_SHAPE"); return v ? std::atoi(v) : 0; }();
     const uint8_t* wb = (const uint8_t*) w;
     const int64_t gs = (int64_t) mgxq::bytes(n_in);
+    if (frag) {
+        const bool ng2 = wide == 2;
+        if (type == Q4K ? kfrag_shape<Q4K>(fragv, shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols, gs, ng2)
+                        : kfrag_shape<Q6K>(fragv, shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols, gs, ng2))
+            return 0;
+    }
     if (type == Q4K) {
         if (ncols <= 8) kmmvq_shape<Q4K, 1>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols);
         else if (ncols <= 16) kmmvq_shape<Q4K, 2>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols);
-        else if (wide == 2) kmmvq_shape<Q4K, 2, 2>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols, gs);
+        else if (wide != 0) kmmvq_shape<Q4K, 2, 2>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols, gs);
         else kmmvq_shape<Q4K, 4>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols, gs);
     } else {
         if (ncols <= 8) kmmvq_shape<Q6K, 1>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols);
         else if (ncols <= 16) kmmvq_shape<Q6K, 2>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols);
-        else if (wide == 2) kmmvq_shape<Q6K, 2, 2>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols, gs);
+        else if (wide != 0) kmmvq_shape<Q6K, 2, 2>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols, gs);
         else kmmvq_shape<Q6K, 4>(shape, g->q, wb, xa, xs, xm, y, n_in, n_out, ncols, gs);
     }
     return 0;
+}
+
+int ns_mg_kr_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
+    NS_TRY
+    return kr_mmvq(g, type, w, xq, y, n_in, n_out, ncols, fragv > 0);
+    NS_CATCH
+}
+
+int ns_mg_kr_mmvq_ref(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
+    NS_TRY
+    return kr_mmvq(g, type, w, xq, y, n_in, n_out, ncols, false);
     NS_CATCH
 }
 

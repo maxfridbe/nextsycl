@@ -181,6 +181,8 @@ pub struct Session {
     /// the echo's index of hist (valid for its first echo_valid tokens; brought up to date when a tree asks)
     echo: tree::Echo,
     echo_valid: usize,
+    /// the target's recent entropy (nats; a running mean over the tree rows sampled from): the planner's doubt
+    doubt: f32,
 }
 
 impl Session {
@@ -430,25 +432,88 @@ pub struct TreeCfg {
     pub floor16: f32,
     /// NS_MG_ECHO_BASE: the echo's weight 1 - base^(match - 1)
     pub echo_base: f32,
+    /// NS_MG_ECHO_MIX=max: the echo's token at the larger of its own chance and the lattice's (tree::Opts::echo_max)
+    pub echo_max: bool,
     /// NS_MG_TREE_ACCEPT=match: at a temperature, a node's token drawn as plain sampling draws it and its children
     /// matched (no drawn child, no min(1, p / q)) - the line's old rule, for comparison
     pub accept_match: bool,
     /// NS_MG_SEL_SCALE=1: the selector's logits through the target's multiplier and cap first (Sneo's shortlist);
     /// default raw logits as llama.cpp's build_dflash2_selector (the drafter's file has no cap of its own)
     pub sel_scale: bool,
+    /// NS_MG_PLAN=net: Sneo's fitted planner prices the trees' children (tree::weigh; soft: the selector's softmax)
+    pub plan: tree::Plan,
+    /// NS_MG_TREE_GROW=A,B,C: at 8, 16 and 24 nodes a tree grows on only for a next node worth more than these (default
+    /// with the planner 0.01,0.03,0.05; "off" or unset without it: the NS_MG_TREE_FLOOR rule)
+    pub floors: Option<[f32; 3]>,
+    /// NS_MG_TREE_GROW=cost: each tree grown to NS_MG_TREE nodes and cut where it keeps the most tokens a millisecond by
+    /// the passes' measured costs (`Costs`)
+    pub cost: bool,
 }
 
 impl TreeCfg {
     pub fn from_env() -> TreeCfg {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let plan = if var("NS_MG_PLAN").is_some_and(|v| v == "net") { tree::Plan::Net } else { tree::Plan::Soft };
+        let grow = var("NS_MG_TREE_GROW");
+        let floors = match &grow {
+            Some(v) if v == "off" || v == "cost" => None,
+            Some(v) => {
+                let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                (f.len() == 3).then(|| [f[0], f[1], f[2]])
+            }
+            None => (plan == tree::Plan::Net).then_some([0.01, 0.03, 0.05]),
+        };
         TreeCfg {
             nodes: var("NS_MG_TREE").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_TREE).min(tree::MAX_NODES),
             echo: var("NS_MG_ECHO").is_some_and(|v| v == "1"),
             floor16: var("NS_MG_TREE_FLOOR").and_then(|v| v.parse().ok()).unwrap_or(0.02),
             echo_base: var("NS_MG_ECHO_BASE").and_then(|v| v.parse().ok()).unwrap_or(0.7),
+            echo_max: var("NS_MG_ECHO_MIX").is_some_and(|v| v == "max"),
             accept_match: var("NS_MG_TREE_ACCEPT").is_some_and(|v| v == "match"),
             sel_scale: var("NS_MG_SEL_SCALE").is_some_and(|v| v == "1"),
+            plan,
+            floors,
+            cost: grow.is_some_and(|v| v == "cost"),
         }
+    }
+}
+
+/// A tree step's measured costs (ms, running means): the draft and the tree's building (`fixed`) and a verify pass of 1,
+/// 2-8, 9-16, 17-24 and 25-32 rows. A step of rows not run yet: its seed (the B70's INT4 card) times how the measured
+/// steps compare with their seeds (another card or quant scales them alike)
+pub struct Costs {
+    fixed: f32,
+    pass: [Option<f32>; 5],
+    scale: f32,
+    /// the last pass's
+    last: f32,
+}
+
+/// The seeds: the B70, the INT4 card, 2026-12-25 (docs/ports/muse-glimmer-1.5.md "Products at verify widths")
+const COST_SEED: (f32, [f32; 5]) = (7.0, [33.3, 37.0, 42.7, 48.4, 52.1]);
+
+impl Default for Costs {
+    fn default() -> Costs {
+        Costs { fixed: COST_SEED.0, pass: [None; 5], scale: 1.0, last: 0.0 }
+    }
+}
+
+impl Costs {
+    fn tier(rows: usize) -> usize {
+        if rows <= 1 { 0 } else { rows.div_ceil(8).min(4) }
+    }
+    fn pass_ms(&mut self, rows: usize, ms: f32) {
+        let k = Costs::tier(rows);
+        self.last = ms;
+        let v = self.pass[k].map_or(ms, |p| p + (ms - p) / 8.0);
+        self.pass[k] = Some(v);
+        self.scale += (ms / COST_SEED.1[k] - self.scale) / 8.0;
+    }
+    fn fixed_ms(&mut self, ms: f32) {
+        self.fixed += (ms - self.fixed) / 8.0;
+    }
+    fn now(&self) -> (f32, [f32; 5]) {
+        (self.fixed, std::array::from_fn(|k| self.pass[k].unwrap_or(COST_SEED.1[k] * self.scale)))
     }
 }
 
@@ -521,6 +586,8 @@ pub struct MuseGlimmer<'g> {
     maxv: std::sync::atomic::AtomicUsize,
     /// the draft trees (NS_MG_TREE ...)
     pub tree: TreeCfg,
+    /// the measured costs a tree is cut by (NS_MG_TREE_GROW=cost)
+    costs: Mutex<Costs>,
 }
 
 /// NS_MG_TREE's default: the most nodes a draft tree has (0: the drafts' one line). 16 on the B70 (2026-12-24, the INT4
@@ -930,7 +997,7 @@ impl<'g> MuseGlimmer<'g> {
         Ok(MuseGlimmer { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(Vec::new()), k, silo, layers, ones, output_norm, output, embd, chunk,
                          work: Mutex::new(()), prof: std::env::var("NS_MG_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), dflash,
                          drafts, xq_ok, load_s,
-                         load_bytes: loaded, vision, kvq, maxv: MAXV.into(), tree: TreeCfg::from_env() })
+                         load_bytes: loaded, vision, kvq, maxv: MAXV.into(), tree: TreeCfg::from_env(), costs: Mutex::new(Costs::default()) })
     }
 
     /// A kernel call, its return code checked (NS_MG_PROFILE=1: timed, the queue drained before and after)
@@ -1192,22 +1259,28 @@ impl<'g> MuseGlimmer<'g> {
         let (g, k) = (&self.g, self.k);
         let (hq, hk, d) = (g.heads, g.heads_kv, g.head);
         let (qd, kd) = (hq * d, hk * d);
+        // the queries' and keys' rows before their norms: where they start and their stride (floats), when they are
+        // read from the four's product in place (more rows: the norms read its columns, no copy)
+        let mut qk_src: Option<(*const f32, i64, *const f32, i64)> = None;
         let (q, kr, vr, gate) = match (&a.qkvg, xq) {
             (Some(all), Some(x)) => {
-                // one product for the four (a row's results the same as theirs apart); more rows: each one's columns out
+                // one product for the four (a row's results the same as theirs apart); more rows: v's and the gate's
+                // columns out, q and k normed from theirs
                 let y = self.arena().f32(t * all.rows)?;
                 self.matmul(all, h, Some(x), t, &y)?;
                 if t == 1 {
                     (y.view(0, qd * 4)?, y.view(qd * 4, kd * 4)?, y.view((qd + kd) * 4, kd * 4)?, y.view((qd + 2 * kd) * 4, qd * 4)?)
                 } else {
-                    let parts = [(qd, 0), (kd, qd), (kd, qd + kd), (qd, qd + 2 * kd)].map(|(n, c0)| -> Result<DevBuf> {
+                    let parts = [(kd, qd + kd), (qd, qd + 2 * kd)].map(|(n, c0)| -> Result<DevBuf> {
                         let b = self.arena().f32(t * n)?;
                         // SAFETY: y [t, all.rows] -> b [t, n].
                         self.op("cols", || unsafe { (k.get_cols)(self.raw(), y.fp(), b.fp(), t as i64, n as i64, all.rows as i64, c0 as i64) })?;
                         Ok(b)
                     });
-                    let [q, kr, vr, gate] = parts;
-                    (q?, kr?, vr?, gate?)
+                    let [vr, gate] = parts;
+                    // SAFETY: q's and k's columns of y [t, all.rows].
+                    qk_src = Some((y.fp(), all.rows as i64, unsafe { y.fp().add(qd) }, all.rows as i64));
+                    (self.arena().f32(t * qd)?, self.arena().f32(t * kd)?, vr?, gate?)
                 }
             }
             _ => {
@@ -1219,6 +1292,7 @@ impl<'g> MuseGlimmer<'g> {
                 (q, kr, vr, gate)
             }
         };
+        let (qs, qst, ks, kst) = qk_src.unwrap_or((q.fp(), qd as i64, kr.fp(), kd as i64));
         let rope = g.swa[l] as c_int;
         let win = g.win(l) as i64;
         let att = self.arena().f32(t * qd)?;
@@ -1234,15 +1308,15 @@ impl<'g> MuseGlimmer<'g> {
                 Some((_, tab, s)) => {
                     // SAFETY: as qk_norm_rope, the depths [t] int32 first in the table.
                     let dp = tab.ptr() as *const i32;
-                    self.op("q norm rope tree", || (s.tree_rope)(self.raw(), q.fp(), qd as i64, q.fp(), qd as i64, t as i64, hq as i64, d as i64, a.q_norm.fp(),
+                    self.op("q norm rope tree", || (s.tree_rope)(self.raw(), qs, qst, q.fp(), qd as i64, t as i64, hq as i64, d as i64, a.q_norm.fp(),
                                                                   g.eps, rope, g.theta, p0 as i64, dp))?;
-                    self.op("k norm rope tree", || (s.tree_rope)(self.raw(), kr.fp(), kd as i64, kr.fp(), kd as i64, t as i64, hk as i64, d as i64, a.k_norm.fp(),
+                    self.op("k norm rope tree", || (s.tree_rope)(self.raw(), ks, kst, kr.fp(), kd as i64, t as i64, hk as i64, d as i64, a.k_norm.fp(),
                                                                   g.eps, rope, g.theta, p0 as i64, dp))?;
                 }
                 None => {
-                    self.op("q norm rope", || (k.qk_norm_rope)(self.raw(), q.fp(), qd as i64, q.fp(), qd as i64, t as i64, hq as i64, d as i64, a.q_norm.fp(),
+                    self.op("q norm rope", || (k.qk_norm_rope)(self.raw(), qs, qst, q.fp(), qd as i64, t as i64, hq as i64, d as i64, a.q_norm.fp(),
                                                                g.eps, rope, g.theta, p0 as i64))?;
-                    self.op("k norm rope", || (k.qk_norm_rope)(self.raw(), kr.fp(), kd as i64, kr.fp(), kd as i64, t as i64, hk as i64, d as i64, a.k_norm.fp(),
+                    self.op("k norm rope", || (k.qk_norm_rope)(self.raw(), ks, kst, kr.fp(), kd as i64, t as i64, hk as i64, d as i64, a.k_norm.fp(),
                                                                g.eps, rope, g.theta, p0 as i64))?;
                 }
             }
@@ -1870,7 +1944,7 @@ impl<'g> MuseGlimmer<'g> {
                 draft.push((DevBuf::new(gpu, n)?, DevBuf::new(gpu, n)?, cap));
             }
         }
-        Ok(Session { pos: 0, max_ctx, layers, draft, last_rows: 0, hist: Vec::new(), hist_base: 0, echo: tree::Echo::default(), echo_valid: 0 })
+        Ok(Session { pos: 0, max_ctx, layers, draft, last_rows: 0, hist: Vec::new(), hist_base: 0, echo: tree::Echo::default(), echo_valid: 0, doubt: 0.3 })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -1969,6 +2043,7 @@ impl<'g> MuseGlimmer<'g> {
     /// sampling would draw it, the drafts kept while they match (what is committed is distributed as without drafts)
     pub fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let _w = self.work.lock().unwrap();
+        let t_step = Instant::now();
         let drafting = d.draft && self.drafts > 0;
         // a draft tree: the lattice there, room for its rows, and a decoder the tree's acceptance serves (greedy, or
         // the device's sampling: nothing reads the logits)
@@ -2031,6 +2106,12 @@ impl<'g> MuseGlimmer<'g> {
             (d.drafts, d.lattice) = self.draft_in(s, tail)?;
             tick(&T_DRAFT, td);
         }
+        if treeing && self.tree.cost {
+            // the step's fixed part: all of it but the verify pass
+            let mut c = self.costs.lock().unwrap();
+            let ms = t_step.elapsed().as_secs_f32() * 1e3 - c.last;
+            c.fixed_ms(ms.max(0.0));
+        }
         Ok(out)
     }
 
@@ -2044,8 +2125,9 @@ impl<'g> MuseGlimmer<'g> {
         let lat = d.lattice.take();
         d.drafts.clear();
         let ds = if smp.greedy() { None } else { smp.device() };
+        let costs = self.tree.cost.then(|| self.costs.lock().unwrap().now());
         let o = tree::Opts { nodes: self.tree.nodes, floor16: self.tree.floor16, temp: ds.map_or(0.0, |x| x.temperature), echo: self.tree.echo,
-                             echo_base: self.tree.echo_base };
+                             echo_base: self.tree.echo_base, echo_max: self.tree.echo_max, plan: self.tree.plan, floors: self.tree.floors, doubt: s.doubt, costs };
         let tb = Instant::now();
         let books = sel.books();
         let echo = if self.tree.echo { Some(s.echo_now()) } else { None };
@@ -2061,19 +2143,27 @@ impl<'g> MuseGlimmer<'g> {
         let pick = if ds.is_some() { Pick::Top } else { Pick::Argmax };
         let (res, feats) = self.pass_out(s, &rows, n, pick, tap, Some(&tr))?;
         tick(&T_VERIFY, tv);
+        if self.tree.cost {
+            self.costs.lock().unwrap().pass_ms(n, tv.elapsed().as_secs_f32() * 1e3);
+        }
         STEPS.fetch_add(1, Relaxed);
         let (path, out) = match (res, ds) {
             (Out::Ids(best), _) => tree::walk_greedy(&tr, &best),
             (Out::Top(ids, vals), Some(ds)) => {
                 let dists: Vec<Vec<(u32, f32)>> = (0..n).map(|r| tree::dist_top(&ids[r * 256..(r + 1) * 256], &vals[r * 256..(r + 1) * 256], ds.temperature, ds.top_p))
                     .collect();
-                if match_rule {
+                let walked = if match_rule {
                     // each node's token drawn from p, its child followed when it names one
                     let plain = tree::Tree { nodes: tr.nodes.clone(), drawn: vec![None; n] };
                     tree::walk_sample(&plain, &dists, &mut || smp.uniform())
                 } else {
                     tree::walk_sample(&tr, &dists, &mut || smp.uniform())
+                };
+                // the planner's doubt: a running mean of the entropy of the rows drawn from (their 256 likeliest)
+                for &u in &walked.0 {
+                    s.doubt += (tree::entropy_top(&vals[u * 256..(u + 1) * 256], ds.temperature) - s.doubt) / 8.0;
                 }
+                walked
             }
             _ => return Err(e("a tree pass's result")),
         };

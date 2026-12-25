@@ -43,7 +43,7 @@ inline auto gpm(T* p) {
 // NB groups of 16 columns (a draft tree's 17..32: the second group's activations gs bytes on), each work-group one
 // group's, the NB work-groups of a block of rows next to each other in the launch (they run together: the weights come
 // from memory once, from L2 for the other) - a column's arithmetic the 16-column pass's
-template <int RT, int SK, int KB = 1, int NB = 1>
+template <int RT, int SK, int KB = 1, int NB = 1, int NBW = 1>
 void mmvq_xmx(sycl::queue& q, const int8_t* wq, const half* ws, const int8_t* xq0, const float* xs0, float* y0, int64_t n_in, int64_t n_out, int64_t ncols0,
               int64_t gs = 0) {
     const int64_t nb = n_in / 32;
@@ -51,7 +51,7 @@ void mmvq_xmx(sycl::queue& q, const int8_t* wq, const half* ws, const int8_t* xq
     const int64_t groups = (n_out + ROWS - 1) / ROWS;
     q.submit([&](sycl::handler& h) {
         // the sums to add [SK][RT][8][16]
-        sycl::local_accessor<float, 1> red(sycl::range<1>(SK * RT * 8 * 16), h);
+        sycl::local_accessor<float, 1> red(sycl::range<1>(SK * RT * 8 * 16 * NBW), h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) groups * NB * SK * SG), sycl::range<1>(SK * SG)),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
@@ -61,8 +61,7 @@ void mmvq_xmx(sycl::queue& q, const int8_t* wq, const half* ws, const int8_t* xq
             const int8_t* xq = xq0 + gsel * gs;
             const float* xs = (const float*) ((const uint8_t*) xs0 + gsel * gs);
             float* y = y0 + gsel * 16 * n_out;
-            const int64_t ncols = sycl::min<int64_t>(16, ncols0 - gsel * 16);
-            constexpr int NBW = 1;
+            const int64_t ncols = NBW > 1 ? ncols0 : sycl::min<int64_t>(16, ncols0 - gsel * 16);
             float acc[NBW][RT][8];
 #pragma unroll
             for (int gb = 0; gb < NBW; ++gb)
@@ -301,29 +300,34 @@ int ns_mg_post_rms_xq(ns_gpu* g, const float* out, const float* wp, float ep, fl
     NS_CATCH
 }
 
-int ns_mg_mmvq(ns_gpu* g, const void* w, const void* wsc, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
-    NS_TRY
+// one: both groups of 16 columns (17..32) in one work-group (the weight tile loaded once for the two; NS_MG_WIDE=interleave
+// the neighbouring work-groups of before) - a column's sums the same either way
+static int q8_mmvq(ns_gpu* g, const void* w, const void* wsc, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols, bool one) {
     if (ncols < 1 || ncols > mgxq::MAXCOLS || n_in % 32 != 0 || n_out % 8 != 0) return ns_fail("ns_mg_mmvq: 1..32 columns, n_in a multiple of 32, n_out of 8");
     const int8_t* wq = (const int8_t*) w;
     const half* ws = (const half*) wsc;
     // NS_MG_XMX_SHAPE: tiles a sub-group, sub-groups a work-group, blocks an iteration (default 7: 1, 4, 2 - B70, a
     // 19968 x 6656 matrix: 576 GB/s against 474 for 2, 4, 1)
     static const int shape = [] { const char* v = std::getenv("NS_MG_XMX_SHAPE"); return v ? std::atoi(v) : 7; }();
-    // NS_MG_WIDE=split: more than 16 columns as two products of 16 (each reading the weights); default one launch whose
-    // neighbouring work-groups take the two groups (the default shape's: its columns' sums the 16-column products', bit
-    // for bit)
-    static const bool split = [] { const char* v = std::getenv("NS_MG_WIDE"); return v && std::string(v) == "split"; }();
-    if (ncols > XCOLS && !split && (shape < 0 || shape == 7 || shape > 11)) {
+    // NS_MG_WIDE=split: more than 16 columns as two products of 16 (each reading the weights); default one launch (one
+    // work-group both groups, or with `interleave` neighbouring work-groups each one; the default shape's: its columns'
+    // sums the 16-column products', bit for bit)
+    static const int wide = [] {
+        const char* v = std::getenv("NS_MG_WIDE");
+        return !v ? 3 : std::string(v) == "split" ? 1 : std::string(v) == "interleave" ? 2 : 3;
+    }();
+    if (ncols > XCOLS && wide != 1 && (shape < 0 || shape == 7 || shape > 11)) {
         const int8_t* xqq = (const int8_t*) xq;
         const float* xs = (const float*) ((const uint8_t*) xq + xq_scales(n_in));
-        mmvq_xmx<1, 4, 2, 2>(g->q, wq, ws, xqq, xs, y, n_in, n_out, ncols, (int64_t) mgxq::bytes(n_in));
+        if (one && wide == 3) mmvq_xmx<1, 4, 2, 1, 2>(g->q, wq, ws, xqq, xs, y, n_in, n_out, ncols, (int64_t) mgxq::bytes(n_in));
+        else mmvq_xmx<1, 4, 2, 2>(g->q, wq, ws, xqq, xs, y, n_in, n_out, ncols, (int64_t) mgxq::bytes(n_in));
         return 0;
     }
     if (ncols > XCOLS) {
         // a group of 16 columns at a time (each column's arithmetic its own: the same sums)
         for (int64_t g0 = 0; g0 < ncols; g0 += XCOLS) {
-            const int r = ns_mg_mmvq(g, w, wsc, (const uint8_t*) xq + (size_t) (g0 / XCOLS) * mgxq::bytes(n_in), y + g0 * n_out, n_in, n_out,
-                                     ncols - g0 < XCOLS ? ncols - g0 : XCOLS);
+            const int r = q8_mmvq(g, w, wsc, (const uint8_t*) xq + (size_t) (g0 / XCOLS) * mgxq::bytes(n_in), y + g0 * n_out, n_in, n_out,
+                                  ncols - g0 < XCOLS ? ncols - g0 : XCOLS, one);
             if (r) return r;
         }
         return 0;
@@ -345,6 +349,17 @@ int ns_mg_mmvq(ns_gpu* g, const void* w, const void* wsc, const void* xq, float*
         default: mmvq_xmx<1, 4, 2>(g->q, wq, ws, xqq, xs, y, n_in, n_out, ncols); break;
     }
     return 0;
+}
+
+int ns_mg_mmvq(ns_gpu* g, const void* w, const void* wsc, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
+    NS_TRY
+    return q8_mmvq(g, w, wsc, xq, y, n_in, n_out, ncols, true);
+    NS_CATCH
+}
+
+int ns_mg_mmvq_ref(ns_gpu* g, const void* w, const void* wsc, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols) {
+    NS_TRY
+    return q8_mmvq(g, w, wsc, xq, y, n_in, n_out, ncols, false);
     NS_CATCH
 }
 

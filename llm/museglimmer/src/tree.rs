@@ -252,12 +252,21 @@ impl Tree {
     }
 }
 
+/// Who prices a node's children: the selector's softmax with the echo mixed in (`Soft`), or Sneo's fitted planner
+/// (`Net`: `weigh`, the network in odds.rs)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Plan {
+    Soft,
+    Net,
+}
+
 /// How trees are built
 #[derive(Clone, Debug)]
 pub struct Opts {
     /// the most nodes (the root counted)
     pub nodes: usize,
-    /// past 16 nodes, a node is added only if its value is at least this (the products' cost steps up there)
+    /// past 16 nodes, a node is added only if its value is at least this (the products' cost steps up there; unless
+    /// `floors`)
     pub floor16: f32,
     /// the sampling temperature (0: greedy - fixed children only)
     pub temp: f32,
@@ -265,12 +274,135 @@ pub struct Opts {
     pub echo: bool,
     /// how fast the echo's weight rises with the match's length: w = 1 - base^(len - 1)
     pub echo_base: f32,
+    /// the echo's token at the larger of its own chance (by its match's length) and the lattice's, from a pair on (else
+    /// blended in: the lattice's scaled by 1 - w, from 3 tokens on)
+    pub echo_max: bool,
+    /// who prices the children
+    pub plan: Plan,
+    /// at 8, 16 and 24 nodes the tree grows on only for a next node worth more than these (the floor16 rule when None)
+    pub floors: Option<[f32; 3]>,
+    /// the target's recent entropy (nats), the planner's doubt
+    pub doubt: f32,
+    /// measured costs (ms): a step's fixed part (the draft) and a verify pass of 1, 2-8, 9-16, 17-24 and 25-32 rows. Given,
+    /// the tree is grown to `nodes` and cut where the tokens it is expected to keep a millisecond are most (the floors
+    /// unused)
+    pub costs: Option<(f32, [f32; 5])>,
 }
 
 impl Default for Opts {
     fn default() -> Opts {
-        Opts { nodes: 16, floor16: 0.02, temp: 0.0, echo: true, echo_base: 0.7 }
+        Opts { nodes: 16, floor16: 0.02, temp: 0.0, echo: true, echo_base: 0.7, echo_max: false, plan: Plan::Soft, floors: None, doubt: 0.3, costs: None }
     }
+}
+
+/// The node count where a best-first tree with these node values (`reach[i]`: the chance the walk reaches node i, the
+/// root's one) keeps the most tokens a millisecond: (1 + the reaches of nodes 1..n) / (fixed + pass(n)), with n where a
+/// step of the costs ends (its most rows) or at the last node
+pub fn cut(reach: &[f32], fixed: f32, pass: &[f32; 5]) -> usize {
+    let tier = |n: usize| if n <= 1 { 0 } else { n.div_ceil(8).min(4) };
+    let (mut best, mut best_rate) = (1usize, f32::NEG_INFINITY);
+    let mut kept = 1.0f32;
+    for n in 1..=reach.len() {
+        if n > 1 {
+            kept += reach[n - 1];
+        }
+        // only where the next node would start a dearer step (or the tree ends): within a step more rows cost nothing
+        if n < reach.len() && tier(n + 1) == tier(n) {
+            continue;
+        }
+        let rate = kept / (fixed + pass[tier(n)]).max(1e-3);
+        if rate > best_rate {
+            best = n;
+            best_rate = rate;
+        }
+    }
+    best
+}
+
+/// The longest echo match the planner's inputs count (Sneo's, what its network was fitted on)
+const PLAN_REACH: usize = 24;
+
+/// Sneo's planner (drafttree.h's DraftPlanner::weigh; MIT, see odds.rs; our own code): the chance the target takes each
+/// child of a node at `depth` with token `tok` - the 16 candidates of the lattice's row `depth` and the echo's word - from
+/// the network on each candidate's 15 inputs (its log-probability among the row's scores at `heat`, its rank, the row's
+/// spread, the node's depth, whether its token was its own row's candidate (`own`), the echo's vote, the target's recent
+/// entropy `doubt`) plus one for "something else"; the chances normalized over all of them, best first. None: a lattice
+/// row it does not take (not 16 candidates, past the 15 rows it was fitted on, a missing candidate)
+#[allow(clippy::too_many_arguments)]
+pub fn weigh(l: &Lattice, b: &Books, depth: usize, tok: u32, own: bool, vote: Option<Vote>, heat: f32, doubt: f32) -> Option<Vec<(u32, f32)>> {
+    use crate::odds::{net, INPUTS};
+    const WIDE: usize = 16;
+    if l.k != WIDE || depth >= l.rows.min(15) {
+        return None;
+    }
+    let first = own || depth == 0;
+    // the scores after the node's token; a token its row did not offer: the mean over that row's candidates as
+    // predecessors (as the network was fitted)
+    let s: Vec<f32> = if first {
+        l.scores(b, depth, tok)
+    } else {
+        let mut acc = vec![0f32; WIDE];
+        for j in 0..WIDE {
+            let pj = l.cands[(depth - 1) * l.k + j].max(0) as u32;
+            for (a, x) in acc.iter_mut().zip(l.scores(b, depth, pj)) {
+                *a += x / WIDE as f32;
+            }
+        }
+        acc
+    };
+    if s.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let ids: Vec<u32> = l.cands[depth * l.k..(depth + 1) * l.k].iter().map(|&c| c as u32).collect();
+    let heat = heat.max(1e-3) as f64;
+    let top0 = s.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = s.iter().map(|&x| ((x as f64 - top0) / heat).exp()).sum();
+    let logs: Vec<f64> = s.iter().map(|&x| (x as f64 - top0) / heat - sum.ln()).collect();
+    let spread: f64 = -logs.iter().map(|lg| lg * lg.exp()).sum::<f64>();
+    let top = -sum.ln();
+    let (word, share, len, count) = vote.map_or((None, 0.0, 0usize, 0usize), |v| (Some(v.tok), v.share, v.len.min(PLAN_REACH), v.count));
+    // the echo's word: its candidate's index, WIDE when not a candidate (an extra child)
+    let said = word.map(|w| ids.iter().position(|&x| x == w).unwrap_or(WIDE));
+    let mut x = [0f32; INPUTS];
+    x[0] = depth as f32 / 15.0;
+    x[1] = if depth == 0 { 1.0 } else { 0.0 };
+    x[2] = if first { 1.0 } else { 0.0 };
+    x[3] = len as f32 / PLAN_REACH as f32;
+    x[4] = share;
+    x[5] = (count as f32).ln_1p() / 4.0;
+    x[6] = spread as f32 / 2.0;
+    x[7] = doubt / 2.0;
+    let n = if said == Some(WIDE) { WIDE + 1 } else { WIDE };
+    let mut out: Vec<(u32, f64)> = Vec::with_capacity(n);
+    let mut all = 0f64;
+    // candidates 0..WIDE, the echo's extra word (index WIDE when there), then the rest (index n)
+    for k in 0..=n {
+        let rest = k == n;
+        let extra = !rest && k == WIDE;
+        let lg = if rest { -2.0 } else if extra { -6.0 } else { logs[k].max(-12.0) };
+        x[8] = if rest { 0.0 } else { (lg / 4.0) as f32 };
+        x[9] = if rest { 0.0 } else { ((lg - top) / 4.0) as f32 };
+        x[10] = if rest || extra { 0.0 } else { lg.exp() as f32 };
+        x[11] = if !rest && said == Some(k) { 1.0 } else { 0.0 };
+        x[12] = if rest || extra { 0.0 } else { k as f32 / 16.0 };
+        x[13] = if extra { 1.0 } else { 0.0 };
+        x[14] = if rest { 1.0 } else { 0.0 };
+        let hope = (lg + net(&x)[0] as f64).exp();
+        all += hope;
+        if !rest {
+            out.push((if extra { word.unwrap_or(0) } else { ids[k] }, hope));
+        }
+    }
+    let mut est: Vec<(u32, f32)> = Vec::with_capacity(out.len());
+    for (t, h) in out {
+        // (a token offered twice: its chances together)
+        match est.iter_mut().find(|e| e.0 == t) {
+            Some(e) => e.1 += (h / all) as f32,
+            None => est.push((t, (h / all) as f32)),
+        }
+    }
+    est.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Some(est)
 }
 
 /// An offer of a child: (its parent, its token (drawn: none yet), its value, drawn from this distribution)
@@ -281,8 +413,19 @@ struct Offer {
     q: Option<Vec<(u32, f32)>>,
 }
 
-/// A node's child estimates: the tokens with the chance the target takes each (the selector's softmax mixed with the echo)
-fn estimates(lat: Option<&Lattice>, books: Option<&Books>, echo: Option<&Echo>, o: &Opts, depth: usize, tok: u32, branch: &[u32]) -> Vec<(u32, f32)> {
+/// A node's child estimates: the tokens with the chance the target takes each (the selector's softmax mixed with the echo;
+/// Plan::Net: the planner's, where it takes the row). `own`: the node's token was a candidate of its own row
+#[allow(clippy::too_many_arguments)]
+fn estimates(lat: Option<&Lattice>, books: Option<&Books>, echo: Option<&Echo>, o: &Opts, depth: usize, tok: u32, own: bool, branch: &[u32]) -> Vec<(u32, f32)> {
+    if o.plan == Plan::Net {
+        if let (Some(l), Some(b)) = (lat, books) {
+            let vote = echo.filter(|_| o.echo).and_then(|e| e.ask(branch));
+            let heat = if o.temp > 0.0 { o.temp } else { 1.0 };
+            if let Some(est) = weigh(l, b, depth, tok, own, vote, heat, o.doubt) {
+                return est;
+            }
+        }
+    }
     let mut est: Vec<(u32, f32)> = Vec::new();
     if let (Some(l), Some(b)) = (lat, books) {
         if depth < l.rows {
@@ -296,15 +439,33 @@ fn estimates(lat: Option<&Lattice>, books: Option<&Books>, echo: Option<&Echo>, 
             }
         }
     }
-    if let Some(v) = echo.filter(|_| o.echo).and_then(|e| e.ask(branch)).filter(|v| v.len >= ECHO_MIN) {
-        let w = (1.0 - o.echo_base.powi(v.len as i32 - 1)).clamp(0.0, 0.95) * v.share;
-        // (past the lattice's rows the echo alone, as much as it is trusted)
-        for e in est.iter_mut() {
-            e.1 *= 1.0 - w;
-        }
-        match est.iter_mut().find(|e| e.0 == v.tok) {
-            Some(e) => e.1 += w,
-            None => est.push((v.tok, w)),
+    let shortest = if o.echo_max { 2 } else { ECHO_MIN };
+    if let Some(v) = echo.filter(|_| o.echo).and_then(|e| e.ask(branch)).filter(|v| v.len >= shortest) {
+        if o.echo_max {
+            // the echo's own chance by its match's length times its share, the token offered at the larger of it and the
+            // lattice's (the others untouched)
+            let base = match v.len {
+                0..=2 => 0.3,
+                3 => 0.5,
+                4..=5 => 0.65,
+                6..=11 => 0.8,
+                _ => 0.9,
+            };
+            let w = base * v.share;
+            match est.iter_mut().find(|e| e.0 == v.tok) {
+                Some(e) => e.1 = e.1.max(w),
+                None => est.push((v.tok, w)),
+            }
+        } else {
+            let w = (1.0 - o.echo_base.powi(v.len as i32 - 1)).clamp(0.0, 0.95) * v.share;
+            // (past the lattice's rows the echo alone, as much as it is trusted)
+            for e in est.iter_mut() {
+                e.1 *= 1.0 - w;
+            }
+            match est.iter_mut().find(|e| e.0 == v.tok) {
+                Some(e) => e.1 += w,
+                None => est.push((v.tok, w)),
+            }
         }
     }
     est.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -343,15 +504,19 @@ pub fn build(anchor: u32, lat: Option<&Lattice>, books: Option<&Books>, echo: Op
     let mut offers: Vec<Offer> = Vec::new();
     let mut taken: Vec<Vec<u32>> = vec![Vec::new()];
     let sampling = o.temp > 0.0;
+    // (the drawn child's distribution: the selector's softmax, whoever prices the fixed children)
+    let soft = Opts { plan: Plan::Soft, ..o.clone() };
     let offer = |t: &Tree, u: usize, reach: f32, branch: &[u32], offers: &mut Vec<Offer>| {
         let (depth, tok) = (t.nodes[u].depth as usize, t.nodes[u].tok);
-        let est = estimates(lat, books, echo, o, depth, tok, branch);
+        // whether the node's token was a candidate of its own row (the root: yes)
+        let own = depth == 0 || lat.is_some_and(|l| depth - 1 < l.rows && l.cands[(depth - 1) * l.k..depth * l.k].contains(&(tok as i32)));
+        let est = estimates(lat, books, echo, o, depth, tok, own, branch);
         if est.is_empty() {
             return;
         }
         // sampling: the drawn child from the selector's softmax alone (an echoed token mixed into q was drawn too often
         // and rejected: tg at temperature 1 fell), the echo's token a fixed child
-        let q = if sampling { estimates(lat, books, None, o, depth, tok, branch) } else { Vec::new() };
+        let q = if sampling { estimates(lat, books, None, &soft, depth, tok, own, branch) } else { Vec::new() };
         if q.len() > 1 {
             // the distribution a child is drawn from sums to 1 (the selector's softmax loses a repeated candidate's share)
             let tot: f32 = q.iter().map(|x| x.1).sum();
@@ -373,8 +538,15 @@ pub fn build(anchor: u32, lat: Option<&Lattice>, books: Option<&Books>, echo: Op
         // the best offer whose parent can still take it (a fixed child's token not taken by the drawn one)
         let Some(bi) = offers.iter().enumerate().filter(|(_, x)| x.value > 0.0).max_by(|a, b| a.1.value.total_cmp(&b.1.value)).map(|(i, _)| i) else { break };
         let of = offers.swap_remove(bi);
-        if t.nodes.len() >= 16 && of.value < o.floor16 {
-            break;
+        let rows = t.nodes.len();
+        match (o.floors, o.costs.is_some()) {
+            // (measured costs: grown whole, cut below)
+            (_, true) => {}
+            // a pass's cost steps up every 8 rows: a new step of them only for a node worth its floor
+            (Some(f), _) if rows.is_multiple_of(8) && (1..=3).contains(&(rows / 8)) && of.value <= f[rows / 8 - 1] => break,
+            (Some(_), _) => {}
+            (None, _) if rows >= 16 && of.value < o.floor16 => break,
+            (None, _) => {}
         }
         let u = of.parent;
         let (tok, r) = match (&of.q, of.tok) {
@@ -401,6 +573,13 @@ pub fn build(anchor: u32, lat: Option<&Lattice>, books: Option<&Books>, echo: Op
         branch.push(b);
         taken.push(Vec::new());
         offer(&t, c, r, &branch[c], &mut offers);
+    }
+    if let Some((fixed, pass)) = &o.costs {
+        // the best-first order is a parents-first prefix order: any prefix is a tree. A kept node whose drawn child goes
+        // keeps its draw (the token it commits is still distributed as plain sampling's: the walk stops there)
+        let n = cut(&reach, *fixed, pass);
+        t.nodes.truncate(n);
+        t.drawn.truncate(n);
     }
     t
 }
@@ -460,6 +639,15 @@ pub fn walk_sample(t: &Tree, dists: &[Vec<(u32, f32)>], uniform: &mut dyn FnMut(
         }
     }
     (path, out)
+}
+
+/// The entropy (nats) of softmax(vals / temp) over a row's 256 likeliest logits (the planner's doubt)
+pub fn entropy_top(vals: &[f32], temp: f32) -> f32 {
+    let t = temp.max(1e-3) as f64;
+    let mx = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let w: Vec<f64> = vals.iter().map(|&v| ((v as f64 - mx) / t).exp()).collect();
+    let z: f64 = w.iter().sum();
+    (-w.iter().map(|&x| if x > 0.0 { x / z * (x / z).ln() } else { 0.0 }).sum::<f64>()) as f32
 }
 
 /// The distribution plain sampling draws from (nextsycl_llm::sampling::dist) from a row's 256 likeliest tokens (in order:
@@ -583,7 +771,7 @@ mod tests {
         let o = Opts { echo: false, ..Default::default() };
         let mut pred = 5;
         for (d, &x) in w.iter().enumerate() {
-            let est = estimates(Some(&l), Some(&b), None, &o, d, pred, &[]);
+            let est = estimates(Some(&l), Some(&b), None, &o, d, pred, true, &[]);
             assert_eq!(est[0].0, x, "row {d}");
             pred = x;
         }
@@ -618,6 +806,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn planner_prices_a_rows_candidates() {
+        // a lattice of 16 candidates a row: the planner's chances are a sub-distribution (the rest: something else), best
+        // first, the echo's word an extra child when the row lacks it; the tree with its floors stays within the cap
+        let (vocab, rank, k, rows) = (64, 8, 16, 15);
+        let (prev, next) = books(vocab, rank, 9);
+        let b = Books { prev: &prev, next: &next, rank };
+        let mut r = Lcg(17);
+        let l = Lattice {
+            cands: (0..rows * k).map(|i| (((i / k) * 3 + (i % k) * 3) % 48) as i32).collect(),
+            unary: (0..rows * k).map(|_| r.f() * 6.0).collect(),
+            gate: (0..rows * rank).map(|_| r.f() - 0.5).collect(),
+            rows,
+            k,
+            rank,
+        };
+        let est = weigh(&l, &b, 0, 5, true, None, 1.0, 0.3).unwrap();
+        assert_eq!(est.len(), 16);
+        let tot: f32 = est.iter().map(|x| x.1).sum();
+        assert!(tot > 0.0 && tot < 1.0, "{tot}");
+        assert!(est.windows(2).all(|w| w[0].1 >= w[1].1));
+        let vote = Vote { tok: 63, share: 1.0, len: 12, count: 3 };
+        let est = weigh(&l, &b, 2, 40, false, Some(vote), 1.0, 0.3).unwrap();
+        assert_eq!(est.len(), 17);
+        assert!(est.iter().any(|x| x.0 == 63));
+        assert!(weigh(&l, &b, 15, 5, true, None, 1.0, 0.3).is_none(), "past the rows it was fitted on");
+        let o = Opts { nodes: 32, plan: Plan::Net, floors: Some([0.01, 0.03, 0.05]), echo: false, ..Default::default() };
+        let t = build(1, Some(&l), Some(&b), None, &o, &mut || r.f());
+        assert!(t.nodes.len() <= 32 && t.nodes.len() > 1);
+    }
+
+    #[test]
+    fn cut_keeps_the_most_tokens_a_millisecond() {
+        // 32 nodes worth 0.5 each to 16, then 0.05: the 17..32 step pays only when it costs little
+        let reach: Vec<f32> = (0..32).map(|i| if i == 0 { 1.0 } else if i < 16 { 0.5 } else { 0.05 }).collect();
+        assert_eq!(cut(&reach, 10.0, &[30.0, 32.0, 34.0, 50.0, 60.0]), 16);
+        assert_eq!(cut(&reach, 10.0, &[30.0, 32.0, 34.0, 34.2, 34.4]), 32);
+        // a step's rows are cut only at its end (or the last node)
+        assert_eq!(cut(&reach[..12], 10.0, &[30.0, 32.0, 34.0, 50.0, 60.0]), 12);
+        assert_eq!(cut(&reach[..1], 10.0, &[30.0, 32.0, 34.0, 50.0, 60.0]), 1);
     }
 
     #[test]

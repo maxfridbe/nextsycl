@@ -34,10 +34,12 @@ int ns_mg_rms_xq(ns_gpu* g, const float* x, const float* w, float* y, void* xq, 
 /* A post norm into the residual, then the next norm straight to the split Q8 layout (decode rows): x [rows, C] +=
  * out / rms(out) * wp (eps ep), then xq = (x / rms(x) * wn) quantized (eps en) - one launch for the two */
 int ns_mg_post_rms_xq(ns_gpu* g, const float* out, const float* wp, float ep, float* x, const float* wn, float en, void* xq, int64_t rows, int64_t C);
-/* Decode products on XMX: y [ncols, n_out] = W [n_out, n_in] . x (ns_mg_xq), ncols 1..16 (a verify pass), n_out a
- * multiple of 8; a column's sums the same however many columns; W repacked: its quants wq [n_out][n_in]
+/* Decode products on XMX: y [ncols, n_out] = W [n_out, n_in] . x (ns_mg_xq), ncols 1..32 (a verify pass; 17..32: one
+ * work-group both groups of 16), n_out a multiple of 8; a column's sums the same however many columns; W repacked: its quants wq [n_out][n_in]
  * and scales ws [n_out][n_in / 32] (a repacked matrix's rows r0.. are wq + r0 n_in, ws + r0 n_in / 32) */
 int ns_mg_mmvq(ns_gpu* g, const void* wq, const void* ws, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
+/* the same with the products of before (17..32 columns: neighbouring work-groups each 16), for checking their bits */
+int ns_mg_mmvq_ref(ns_gpu* g, const void* wq, const void* ws, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
 /* Prompt attention (attn.cpp; the engine's own is ns_mg_attn): flash attention on XMX. out [T, Hq x 128] = softmax(q
  * k^T / sqrt(128)) v for rows q [T, Hq x 128] at positions p0.., causal, within the window (win <= 0: all), against
  * the ring caches [Hkv][cap][128] (slot pos % cap). Covers more than 16 rows, heads of 128, 16 query heads a key head */
@@ -61,9 +63,12 @@ int ns_mg_attn_block(ns_gpu* g, const float* q, const void* kc, const void* vc, 
 int ns_mg_kr_supported(int type, int64_t n_in);
 size_t ns_mg_kr_row_bytes(int type, int64_t n_in);
 int ns_mg_kr_pack(ns_gpu* g, int type, const void* raw, int64_t rows, int64_t n_in, void* dst);
-/* Their decode products on XMX, as ns_mg_mmvq: y [ncols, n_out] = W . x (ns_mg_xq), ncols 1..16, n_out a multiple of 8;
- * a column's sums the same however many columns */
+/* Their decode products on XMX, as ns_mg_mmvq: y [ncols, n_out] = W . x (ns_mg_xq), ncols 1..32, n_out a multiple of 16;
+ * a column's sums the same however many columns (each lane's weight row decoded in its registers straight to the DPAS) */
 int ns_mg_kr_mmvq(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
+/* the same through the reference kernel (the weights unpacked to a tile in local memory: kmmvq), for checking the
+ * default's bits (each lane's row decoded in its registers straight to the DPAS: kfrag; NS_MG_KQ_FRAG=0 the reference) */
+int ns_mg_kr_mmvq_ref(ns_gpu* g, int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out, int64_t ncols);
 /* Repacked K-quant rows expanded to half (a prompt pass's GEMMs): dst [rows, n_in] */
 int ns_mg_kr_f16(ns_gpu* g, int type, const void* w, int64_t rows, int64_t n_in, uint16_t* dst);
 /* Repacked Q8_0 rows expanded to half (a prompt pass's GEMMs): dst [rows, n_in] */
