@@ -111,7 +111,15 @@ int ns_mg_attn_tree(ns_gpu* g, const float* q, const void* kc, const void* vc, i
 /* the same over TurboQuant caches (as ns_mg_tq_attn_decode: q rotated already, out in the values' rotated space) */
 int ns_mg_tq_attn_tree(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap,
                        int64_t p0, int64_t win, float* out, float* scratch, const float* ktab, const float* vtab, const int32_t* dep, const int32_t* tree);
-/* the accepted path's rows moved down: path[0..m] ascending (path[0] = 0), row (p0 + path[i]) % cap to (p0 + i) % cap
+/* the two above as before round 4: the bits the defaults must give, for checking them (`llm kernels`). The defaults
+ * (round 4, attn.cpp tree_flash<true>) run a long pass's splits before the one holding p0 on a form of the kernel with
+ * the tree's tail compiled out (a kernel holding it ran ~40% slower even where the tail never runs), the line test a row
+ * a work-item and the rows' positions read once; NS_MG_ATTN_TREE=ref makes the defaults these */
+int ns_mg_attn_tree_ref(ns_gpu* g, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D, int64_t cap, int64_t p0,
+                        int64_t win, float* out, float* scratch, const int32_t* dep, const int32_t* tree);
+int ns_mg_tq_attn_tree_ref(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t D,
+                           int64_t cap, int64_t p0, int64_t win, float* out, float* scratch, const float* ktab, const float* vtab, const int32_t* dep,
+                           const int32_t* tree);/* the accepted path's rows moved down: path[0..m] ascending (path[0] = 0), row (p0 + path[i]) % cap to (p0 + i) % cap
  * in each of `heads` heads of the key and value caches ([heads][cap] rows of kb / vb bytes); path on the device */
 int ns_mg_keep_path(ns_gpu* g, void* kc, void* vc, int64_t heads, int64_t cap, int64_t kb, int64_t vb, int64_t p0, const int32_t* path, int64_t m);
 /* each row's 256 largest values (x [T][n]) and their indices, in order: a larger value first, then a lower index */

@@ -14,6 +14,8 @@
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 
 namespace {
 namespace jm = sycl::ext::oneapi::experimental::matrix;
@@ -34,10 +36,15 @@ inline auto gp(T* p) {
 // 2-byte words), then the float32 scale
 constexpr int64_t row_bytes(int64_t d, int b) { return d * b / 8 + 4; }
 
-// features 8c .. 8c + 7 of a row (its group c / 2, that group's half c % 2) decoded to halves, packed two to a word
-// (the order a uint4 load of 8 halves has); cb: the role's centroids
+// features 8c .. 8c + 7 of a row (its group c / 2, that group's half c % 2): their codes' words and the row's scale
+// (raw8: the loads), decoded to halves packed two to a word (dec8r: the order a uint4 load of 8 halves has); cb: the
+// role's centroids. dec8 = both
+struct Raw8 {
+    uint32_t lo, hi;
+    float s;
+};
 template <int B>
-inline sycl::uint4 dec8(const uint8_t* row, int c, const float* cb) {
+inline Raw8 raw8(const uint8_t* row, int c) {
     // 8 coordinates of a group are B whole bytes at row + B c (coordinate e of a group at bit B e), read as two 32-bit
     // words (the device's 64-bit shifts are emulated): lo the first 4 bytes, hi the rest
     const float s = *reinterpret_cast<const float*>(row + D * B / 8);
@@ -64,6 +71,12 @@ inline sycl::uint4 dec8(const uint8_t* row, int c, const float* cb) {
             else hi |= (uint32_t) p[j] << (8 * (j - 4));
         }
     }
+    return {lo, hi, s};
+}
+template <int B>
+inline sycl::uint4 dec8r(const Raw8& r, const float* cb) {
+    const uint32_t lo = r.lo, hi = r.hi;
+    const float s = r.s;
     constexpr uint32_t MK = (1u << B) - 1;
     auto code = [&](int e) -> uint32_t {   // e a constant once unrolled: the branches fold
         const int off = B * e;
@@ -77,6 +90,10 @@ inline sycl::uint4 dec8(const uint8_t* row, int c, const float* cb) {
         o[e] = (uint32_t) sycl::bit_cast<uint16_t>((half) (s * cb[code(2 * e)]))
              | ((uint32_t) sycl::bit_cast<uint16_t>((half) (s * cb[code(2 * e + 1)])) << 16);
     return sycl::uint4(o[0], o[1], o[2], o[3]);
+}
+template <int B>
+inline sycl::uint4 dec8(const uint8_t* row, int c, const float* cb) {
+    return dec8r<B>(raw8<B>(row, c), cb);
 }
 
 // the Walsh-Hadamard transform of v [128] in local memory by a work-group of 128 (D / 2 work-items a butterfly each a
@@ -160,12 +177,13 @@ void store_kv(sycl::queue& q, const float* k, const float* v, const float* kmu, 
 // local memory, in 4-byte words: K packed [D/2][CH], V packed [CH/2][D], the partial scores [G][2][M][CH] float, P
 // [G][M][CHP] half, the row stats [G][M] x 3; Q staged as half [G][M][64] before the first chunk, over the K / V /
 // score words
-template <int G, int NK, int NV, bool TREE = false>
+template <int G, int NK, int NV, bool TREE = false, bool FAST = false>
 struct Slm {
     static constexpr int k = D / 2 * KS, v = CH / 2 * D, s = G * 2 * M * CH, p = G * M * CHP / 2, st = 3 * G * M;
     static constexpr int q = G * M * HALF_D / 2;
-    // TREE: P again, one row of it at a time (the others zero), after the centroids
-    static constexpr int words = (k + v + s > q ? k + v + s : q) + p + st + NK + NV + (TREE ? p : 0);
+    // TREE (the reference form): P again, one row of it at a time (the others zero), after the centroids (FAST: over the
+    // scores, free by then)
+    static constexpr int words = (k + v + s > q ? k + v + s : q) + p + st + NK + NV + (TREE && !FAST ? p : 0);
 };
 
 // SPLIT (decode rows, at most 16 - a verify pass): the rows' keys cut at absolute positions, multiples of kbs from
@@ -173,16 +191,16 @@ struct Slm {
 // units, sum) into `part` [T][Hq][ns][D + 2], merged after. A row's splits and the arithmetic in them do not depend on
 // the other rows (the DPAS rows are independent, a row masks its own keys; a split with none of its keys leaves an
 // empty partial the merge adds as zeros): a verify row is its one-row pass's, bit for bit.
-// TREE: a draft tree's nodes, as attn.cpp's TREE (silo.h ns_mg_tq_attn_tree)
-template <int G, bool SPLIT, int KB, int VB, bool TREE = false>
+// TREE: a draft tree's nodes, as attn.cpp's TREE (silo.h ns_mg_tq_attn_tree); FAST: attn.cpp's (round 4, the same bits)
+template <int G, bool SPLIT, int KB, int VB, bool TREE = false, bool FAST = false, bool LIGHT = false>
 void attn_flash(sycl::queue& queue, const float* q, const uint8_t* kc, const uint8_t* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t cap, int64_t p0,
                 int64_t win, float* out, int64_t kbs, int64_t sp0, int64_t ns, float* part, const float* ktab, const float* vtab,
-                const int32_t* tree = nullptr, int64_t rbase = 0) {
+                const int32_t* tree = nullptr, int64_t rbase = 0, int64_t pst = 0, int64_t poff = 0) {
     constexpr bool CAUSAL = true;
     constexpr int NSG = 2 * G, WG = NSG * SG;
     constexpr int NK = 1 << KB, NV = 1 << VB;
     constexpr int64_t RK = row_bytes(D, KB), RV = row_bytes(D, VB);
-    using L = Slm<G, NK, NV, TREE>;
+    using L = Slm<G, NK, NV, TREE, FAST>;
     const int64_t blocks = ((T + M - 1) / M) * (SPLIT ? ns : 1), groups = Hq / G, per_kv = Hq / Hkv;
     const int64_t qs = Hq * D;
     const float qscale = 1.0f / sycl::sqrt((float) D) * 1.4426950408889634f;
@@ -206,7 +224,7 @@ void attn_flash(sycl::queue& queue, const float* q, const uint8_t* kc, const uin
             float* crow = lrow + G * M;
             float* kcb = crow + G * M;
             float* vcb = kcb + NK;
-            half* pm = (half*) (vcb + NV);   // TREE only
+            half* pm = FAST ? (half*) sp : (half*) (vcb + NV);   // TREE only (FAST: over the scores)
             half* qh = (half*) base;
             // the block's keys: from the first row's first to the last row's last (rows past T take the last valid row)
             const int64_t rl = sycl::min(r0 + M, T) - 1;
@@ -239,7 +257,22 @@ void attn_flash(sycl::queue& queue, const float* q, const uint8_t* kc, const uin
             // chunks staged once for all its rows, each masked to its own depth (the same scores and P V a row: the rows of
             // the matrix unit are independent; a key past a row's depth adds P = 0 times its value)
             bool chain = false;
-            if constexpr (TREE) {
+            if constexpr (TREE && FAST && !LIGHT) {
+                // a row a work-item, the flags through local memory
+                int32_t* lf = (int32_t*) pp;   // (P is not written before the first chunk)
+                if (tid < M) {
+                    int ch = 1;
+                    if (r0 + tid <= rl) {
+                        const int64_t nr = rbase + r0 + tid;
+                        const int dp = tree[nr];
+                        for (int kk = 0; kk <= dp; ++kk) ch &= tree[32 + nr * 32 + kk] == kk;
+                    }
+                    lf[tid] = ch;
+                }
+                sycl::group_barrier(it.get_group());
+                chain = true;
+                for (int i = 0; i < M; ++i) chain = chain && lf[i] != 0;
+            } else if constexpr (TREE && !LIGHT) {
                 chain = true;
                 for (int64_t r = r0; r <= rl; ++r) {
                     const int64_t nr = rbase + r;
@@ -247,6 +280,9 @@ void attn_flash(sycl::queue& queue, const float* q, const uint8_t* kc, const uin
                     for (int kk = 0; kk <= dp; ++kk) chain = chain && tree[32 + nr * 32 + kk] == kk;
                 }
             }
+            // FAST: the softmax lane's row (rows 4 hd .. 4 hd + 3 of its head, 4 lanes a row) - its position and first key
+            const int64_t spos = FAST ? rpos(r0 + hd * 4 + lane / 4) : 0;
+            const int64_t sfirst = win > 0 ? spos - win + 1 : 0;
 
             // ---- Q, scaled, as half: one half of the features at a time; the row stats
             for (int i = tid; i < NK + NV; i += WG) kcb[i] = i < NK ? ktab[D + i] : vtab[D + i - NK];
@@ -344,7 +380,7 @@ void attn_flash(sycl::queue& queue, const float* q, const uint8_t* kc, const uin
             // rows' exactness), keys before jbeg zeros
             for (int64_t j0 = jbeg / CH * CH; j0 < jend; j0 += CH) {
                 // TREE: a chunk with positions from p0 on is staged and scored a row at a time
-                const bool tail = TREE && j0 + CH > p0 && !chain;
+                const bool tail = TREE && !LIGHT && j0 + CH > p0 && !chain;
                 if (!tail) {
                     stage_k(j0, plain);
                     stage_v(j0, plain);
@@ -362,8 +398,8 @@ void attn_flash(sycl::queue& queue, const float* q, const uint8_t* kc, const uin
                 // ---- 3. softmax: sub-group (g, h) takes rows 4h .. 4h + 3 of head g, 4 lanes a row, CH / 4 keys a lane
                 {
                     const int r = hd * 4 + lane / 4, part = lane % 4;
-                    const int64_t pos = rpos(r0 + r);   // the row's position: its last key
-                    const int64_t first = win > 0 ? pos - win + 1 : 0;
+                    const int64_t pos = FAST ? spos : rpos(r0 + r);   // the row's position: its last key
+                    const int64_t first = FAST ? sfirst : (win > 0 ? pos - win + 1 : 0);
                     const float* s0 = sp + ((hg * 2 + 0) * M + r) * CH;
                     const float* s1 = sp + ((hg * 2 + 1) * M + r) * CH;
                     float sv[CH / 4], mx = -INFINITY;
@@ -447,7 +483,7 @@ void attn_flash(sycl::queue& queue, const float* q, const uint8_t* kc, const uin
                     for (int r = 0; r < M; ++r) {
                         if (r0 + r >= T) break;
                         const int d = hd * HALF_D + t * 16 + lane;
-                        float* pr = part + (((r0 + r) * Hq + hq) * ns + spl) * (D + 2);
+                        float* pr = part + (((r0 + r) * Hq + hq) * (pst > 0 ? pst : ns) + poff + spl) * (D + 2);
                         pr[d] = scratch[r * 16 + lane];
                         if (d == 0) {
                             pr[D] = mr[r];
@@ -531,6 +567,14 @@ void merge(sycl::queue& q, const float* part, float* oo, int64_t rows, int64_t H
         }
         oo[rh * D + d] = Ls > 0.0f ? A / Ls : 0.0f;
     });
+}
+// NS_MG_ATTN_TREE=ref: attn.cpp's
+bool tree_ref() {
+    static const bool v = [] {
+        const char* e = std::getenv("NS_MG_ATTN_TREE");
+        return e && std::string(e) == "ref";
+    }();
+    return v;
 }
 }  // namespace
 
@@ -626,12 +670,52 @@ int ns_mg_tq_attn_decode(ns_gpu* g, int kb, int vb, const float* q, const void* 
     NS_CATCH
 }
 
+// a draft tree's pass (the same bits as ns_mg_tq_attn_tree_ref's) for 8-bit keys and values (tq8, the default): attn.cpp's
+// tree_flash<true>; other widths and NS_MG_ATTN_TREE=ref: the reference
 int ns_mg_tq_attn_tree(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dh, int64_t cap,
                        int64_t p0, int64_t win, float* out, float* scratch, const float* ktab, const float* vtab, const int32_t* dep, const int32_t* tree) {
+    if (tree_ref() || kb != 8 || vb != 8)
+        return ns_mg_tq_attn_tree_ref(g, kb, vb, q, kc, vc, T, Hq, Hkv, Dh, cap, p0, win, out, scratch, ktab, vtab, dep, tree);
     NS_TRY
     if (T < 1 || T > 32 || Dh != D || Hkv <= 0 || Hq != 16 * Hkv) return ns_fail("ns_mg_tq_attn_tree: 1..32 rows, heads of 128, 16 query heads a key head");
     if (!scratch || !dep || !tree) return ns_fail("ns_mg_tq_attn_tree: no scratch or no tree");
-    if (!ns_mg_tq_supported(kb, vb)) return ns_fail("ns_mg_tq_attn_tree: no kernel for these keys' / values' bits");
+    const TreePlan pl = tree_plan(T, dep, p0, win, Hq / 16);
+    {
+        // attn.cpp's tree_flash<true>: the splits before the one holding p0 on TREE LIGHT (the tail compiled out), the rest
+        // on TREE FAST
+        const auto* k = (const uint8_t*) kc;
+        const auto* v = (const uint8_t*) vc;
+        auto launch = [&](const float* qq, int64_t rows, float* part, int64_t kbs, int64_t sp0, int64_t ns, int64_t rbase) {
+            const int64_t spc = sycl::clamp<int64_t>(p0 / kbs, sp0, sp0 + ns), spt = spc - sp0 >= 8 ? spc : sp0;
+            if (spt > sp0)
+                attn_flash<16, true, 8, 8, true, true, true>(g->q, qq, k, v, rows, Hq, Hkv, cap, p0, win, nullptr, kbs, sp0, spt - sp0, part, ktab, vtab, tree, rbase, ns, 0);
+            if (sp0 + ns > spt)
+                attn_flash<16, true, 8, 8, true, true>(g->q, qq, k, v, rows, Hq, Hkv, cap, p0, win, nullptr, kbs, spt, sp0 + ns - spt, part, ktab, vtab, tree, rbase, ns,
+                                                       spt - sp0);
+        };
+        if (pl.same) {
+            launch(q, T, scratch, pl.kb, pl.sp0, pl.ns, 0);
+            merge(g->q, scratch, out, T, Hq, pl.ns);
+        } else {
+            for (int64_t r = 0; r < T; ++r) {
+                const int64_t ps = p0 + dep[r], kbs = dec_kbs(ps + 1 - row_first(ps, win), Hq / 16), sp0 = row_first(ps, win) / kbs, ns = ps / kbs - sp0 + 1;
+                float* part = scratch + r * Hq * pl.nsa * (D + 2);
+                launch(q + r * Hq * D, 1, part, kbs, sp0, ns, r);
+                merge(g->q, part, out + r * Hq * D, 1, Hq, ns);
+            }
+        }
+    }
+    return 0;
+    NS_CATCH
+}
+
+int ns_mg_tq_attn_tree_ref(ns_gpu* g, int kb, int vb, const float* q, const void* kc, const void* vc, int64_t T, int64_t Hq, int64_t Hkv, int64_t Dh,
+                           int64_t cap, int64_t p0, int64_t win, float* out, float* scratch, const float* ktab, const float* vtab, const int32_t* dep,
+                           const int32_t* tree) {
+    NS_TRY
+    if (T < 1 || T > 32 || Dh != D || Hkv <= 0 || Hq != 16 * Hkv) return ns_fail("ns_mg_tq_attn_tree_ref: 1..32 rows, heads of 128, 16 query heads a key head");
+    if (!scratch || !dep || !tree) return ns_fail("ns_mg_tq_attn_tree_ref: no scratch or no tree");
+    if (!ns_mg_tq_supported(kb, vb)) return ns_fail("ns_mg_tq_attn_tree_ref: no kernel for these keys' / values' bits");
     const auto* k = (const uint8_t*) kc;
     const auto* v = (const uint8_t*) vc;
     // attn.cpp's ns_mg_attn_tree

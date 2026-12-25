@@ -192,6 +192,11 @@ pub struct Silo {
     /// (kb, vb, q, kc, vc, T, Hq, Hkv, D, cap, p0, win, out, scratch, ktab, vtab, depths (host), table (device))
     pub tq_attn_tree: unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const f32, *const f32,
                                            *const i32, *const i32) -> c_int,
+    /// the two above as before round 4 (`llm kernels` checks the defaults' bits against them; None: a silo without them)
+    pub attn_tree_ref: Option<unsafe extern "C" fn(G, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const i32, *const i32) -> c_int>,
+    #[allow(clippy::type_complexity)]
+    pub tq_attn_tree_ref: Option<unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const f32,
+                                                      *const f32, *const i32, *const i32) -> c_int>,
     /// (kc, vc, heads, cap, key bytes, value bytes, p0, path (device), m)
     pub keep_path: unsafe extern "C" fn(G, M, M, i64, i64, i64, i64, i64, *const i32, i64) -> c_int,
     /// (x, ids, vals, T, n)
@@ -275,6 +280,8 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             attn_tree_scratch: sym!("ns_mg_attn_tree_scratch"),
             attn_tree: sym!("ns_mg_attn_tree"),
             tq_attn_tree: sym!("ns_mg_tq_attn_tree"),
+            attn_tree_ref: opt!("ns_mg_attn_tree_ref"),
+            tq_attn_tree_ref: opt!("ns_mg_tq_attn_tree_ref"),
             keep_path: sym!("ns_mg_keep_path"),
             top256: sym!("ns_mg_top256"),
             top16: opt!("ns_mg_top16_scratch").zip(opt!("ns_mg_top16")),

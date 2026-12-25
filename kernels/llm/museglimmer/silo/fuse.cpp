@@ -114,49 +114,57 @@ int ns_mg_xq_s(ns_gpu* g, const float* a, int64_t as, const float* b, int64_t bs
     NS_CATCH
 }
 
-// ns_mg_post_rms_xq with each work-item's elements in registers and the updated rows in local memory for the quantize
-// (no second read of out, no read back of x): the same sums in the same order (a work-item's elements in turn, then the
-// group's reduction), so the same bits. C at most 8192
+// ns_mg_post_rms_xq with each work-item's elements in registers (no second read of out, no read back of x): the same
+// sums in the same order (a work-item's elements in turn, then the group's reduction), so the same bits. Every load
+// (out, x and both weights) issued before the first reduction; the quantize from the registers too - block b's 32
+// elements are sub-group b % 32's lanes' element b / 32 (element k of work-item t is t + 1024 k) - so no local memory and
+// no barrier but the reductions' (round 4). C at most 8192
 int ns_mg_post_rms_xq_r(ns_gpu* g, const float* out, const float* wp, float ep, float* x, const float* wn, float en, void* xq, int64_t rows, int64_t C) {
     NS_TRY
     constexpr int W = 1024, S = 32, PER = 8;
     if (C % 32 != 0 || C > (int64_t) W * PER || rows > mgxq::MAXCOLS) return ns_fail("ns_mg_post_rms_xq_r: C a multiple of 32 up to 8192, at most 32 rows");
     uint8_t* xb = (uint8_t*) xq;
     const size_t gbytes = mgxq::bytes(C), at_s = mgxq::scales(C), at_u = mgxq::sums(C), at_r = mgxq::rowq(C);
-    const int64_t nb = C / 32;
     g->q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> xs(sycl::range<1>((size_t) C), h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) rows * W), sycl::range<1>(W)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(S)]] {
             auto sg = it.get_sub_group();
             const int64_t r = it.get_group(0);
             const int tid = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id(), sgi = (int) sg.get_group_linear_id();
             const float* orow = out + r * C;
             float* xr = x + r * C;
-            float o[PER];
-            float so = 0.0f;
+            float o[PER], xv[PER], wpv[PER], wnv[PER];
 #pragma unroll
             for (int k = 0; k < PER; ++k) {
                 const int64_t i = tid + (int64_t) k * W;
-                o[k] = i < C ? orow[i] : 0.0f;
-                if (i < C) so += o[k] * o[k];
+                const bool in = i < C;
+                o[k] = in ? orow[i] : 0.0f;
+                xv[k] = in ? xr[i] : 0.0f;
+                wpv[k] = in ? wp[i] : 0.0f;
+                wnv[k] = in ? wn[i] : 0.0f;
             }
+            float so = 0.0f;
+#pragma unroll
+            for (int k = 0; k < PER; ++k)
+                if (tid + (int64_t) k * W < C) so += o[k] * o[k];
             const float inv_o = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), so, sycl::plus<float>()) / (float) C + ep);
             float sx = 0.0f;
 #pragma unroll
             for (int k = 0; k < PER; ++k) {
                 const int64_t i = tid + (int64_t) k * W;
                 if (i < C) {
-                    const float v = xr[i] + o[k] * inv_o * wp[i];
+                    const float v = xv[k] + o[k] * inv_o * wpv[k];
                     xr[i] = v;
-                    xs[i] = v;
+                    xv[k] = v;
                     sx += v * v;
                 }
             }
             const float inv_x = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), sx, sycl::plus<float>()) / (float) C + en);
-            sycl::group_barrier(it.get_group());
-            for (int64_t b = sgi; b < nb; b += W / S) {
+#pragma unroll
+            for (int k = 0; k < PER; ++k) {
+                const int64_t b = (int64_t) k * (W / S) + sgi;
+                if (b * 32 >= C) break;
                 const int64_t i = b * 32 + lane;
-                const float v = xs[i] * inv_x * wn[i];
+                const float v = xv[k] * inv_x * wnv[k];
                 const float amax = sycl::reduce_over_group(sg, sycl::fabs(v), sycl::maximum<float>());
                 const float d = amax / 127.0f;
                 const float id = d != 0.0f ? 1.0f / d : 0.0f;
