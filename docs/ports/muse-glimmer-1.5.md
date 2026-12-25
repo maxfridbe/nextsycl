@@ -128,7 +128,7 @@ The 929K read at 90% was stopped (another 85 minutes of the B70); the 1M-class c
 
 `nextsycl llm bench` (benchy v1: the 20-token request and the document at 2K / 8K / 37K; greedy, 256 new tokens; a
 card's own server at its ctx; the 1.0 cards' prompts count more tokens because 1.0's template carries a long persona).
-These runs predate the draft trees (2026-12-24), the verify products and round 3 (2026-12-25: edits +22-40% from the echo's deep tree, the 5 tasks +3% at temperature 0): the drafted cards' tg is higher
+These runs predate the draft trees (2026-12-24), the verify products, round 3 (2026-12-25: edits +22-40% from the echo's deep tree, the 5 tasks +3% at temperature 0) and round 4 (the tree attention after long prompts: tg +6-14% past 5K): the drafted cards' tg is higher
 now and plain decode on the K-quant cards up to ~10% higher (INT4 on a drafter card 27.7 -> 30.4; Q8_0 the same) (sections below); pp is unchanged (the prompt path's products are the same):
 
 | card (B70) | ctx | ~0.2-0.6K pp / tg | 2.2-2.5K pp / tg | 6.8-7.6K pp / tg | 32-37K pp / tg |
@@ -633,16 +633,184 @@ Runs: hardac1 `/var/mnt/4TBSSD/mgr3-work/bench` (run.sh, ask.py, table.py, ltabl
 text-*.txt; b1.sh .. b9.sh), plain decode `plain-1.txt`, the profiles and long-context runs `/var/mnt/4TBSSD/mgr3-work/prof-*.txt` (p2.sh), the
 kernel checks `kernels-*.txt`, spec-check `spec-*.txt`, the step-log reader `stepana.py`.
 
+## Long contexts, post norms, wider passes and the B65 (2026-12-25, round 4)
+
+A fourth round: the tree verify attention after long prompts, the post norms, what 48- and 64-row passes cost, and the
+first runs on the B65. As above: the INT4-Q4_K card + drafter unless named, tq8 caches, chunks of 2,048, every run in one
+UTC day, the baseline (c39b150b, the build production runs) and this round's build interleaved; pp = prompt, tg =
+generation (tok/s).
+
+### Why a tree pass's attention was slow
+
+`llm kernels` now checks and times the tree attention (part `attn`: random queries and caches of this model's shapes, a
+windowed layer of half caches and a full layer of tq8 caches after 300 .. 65,000 positions, trees of 1 .. 32 nodes - a
+line, a line with branches - the default against `ns_mg_attn_tree_ref` / `ns_mg_tq_attn_tree_ref`, the kernels of before,
+bit for bit). Two findings:
+- The decode kernel (attn_flash without TREE: the same chunks, splits and arithmetic) took 16 rows after 65,000 positions
+  in 1.40 ms, the tree kernel 2.05 ms - and one row 0.61 against 0.84 ms, with the tree's per-row tail never taken (a
+  line's rows; every chunk before p0). Reading the rows' positions once instead of in every chunk (the reference read a
+  row's depth from the tree's table in each chunk's softmax), the line test a row a work-item instead of every ancestor
+  in turn, and the tree kernel's local memory down to the decode kernel's (the masked P over the scores) bought 3-5%:
+  the code of the tail itself (a row at a time: its staging, its scores through joint_matrix_apply, a masked P) slows
+  the kernel holding it by ~40%, where it never runs too.
+- So a long pass's splits before the one holding p0 (none of their keys is a tree node: every row sees them as plain
+  context) run on attn_flash TREE LIGHT - the tail compiled out - and only the last one or two splits on TREE (FAST: the
+  above, and the rows off the line two a round: the second row's keys in the V words, its values in the K words, half
+  the barriers). Under 8 context splits a pass keeps one launch (the second costs more than the tail code there). The
+  splits' partials go where the reference writes them and are merged as before: the same bits (`NS_MG_ATTN_TREE=ref`:
+  the old kernel).
+
+Tree attention, ms a call (`llm kernels`, the B70; this round / before):
+
+| layer | positions | 1 row | 16 (a line) | 16 (a tree) | 32 (a tree) |
+|---|---|---|---|---|---|
+| windowed (half) | 300 | 0.027 / 0.027 | 0.032 / 0.039 | 0.065 / 0.070 | 0.070 / 0.077 |
+| windowed (half) | 6,000 | 0.053 / 0.049 | 0.087 / 0.112 | 0.105 / 0.123 | 0.173 / 0.250 |
+| full (tq8) | 5,100 | 0.102 / 0.108 | 0.199 / 0.249 | 0.239 / 0.281 | 0.494 / 0.614 |
+| full (tq8) | 21,755 | 0.271 / 0.332 | 0.674 / 0.880 | 0.694 / 0.871 | 1.285 / 1.709 |
+| full (tq8) | 65,000 | 0.709 / 0.887 | 1.511 / 2.040 | 1.546 / 2.029 | 2.877 / 3.945 |
+
+After long prompts (`llm generate`, a summary of a 5,100 / 21,755 / 79,281-token document, 256 tokens, greedy, the
+default tree; the verify pass and tg unprofiled, the attention's share from the profile: the window layers' and the
+13 full layers' tree attention over the tree steps; the round's first commit, before the tail's two rows a round):
+
+| prompt | verify pass, ms | tg | attention, ms a step (share of the pass) |
+|---|---|---|---|
+| 5,100 tokens | 49.4 -> 46.4 | 80.4 -> **85.4** (+6.2%) | 9.8 (19.3%) -> 8.3 (16.9%) |
+| 21,755 tokens | 57.5 -> 52.3 | 79.2 -> **86.3** (+9.1%) | 17.7 (30.1%) -> 14.2 (25.8%) |
+| 79,281 tokens | 74.0 -> 64.3 | 51.0 -> **58.1** (+13.9%) | 35.9 (47.6%) -> 27.1 (40.6%) |
+
+The greedy texts the baseline's, byte for byte, at every length. Per call the full layers' tree attention went 0.31 ->
+0.26 ms (5.1K), 0.91 -> 0.71 (21.8K), 2.32 -> 1.70 (79K); the windowed layers' 147 -> 125 µs.
+
+**Reading the context once.** The round's first try was a kernel of its own (rf: a sub-group a head, 8 rows and all 128
+features, S and the online softmax in registers - the reference's sums in their order by shuffles - P straight into the
+DPAS's A operand, 16 rows a work-group staging and decoding each chunk once for all of them, splits several a
+work-group, the next chunk's loads ahead, a row off the tree's line from registers without barriers). It was exact on
+every case and never faster where it counts: 16 rows a work-group against 8 changed it by at most 2% - the passes are
+bound by each row's work a chunk (the softmax step every 16 keys, O's rescale, the DPAS operands through local memory),
+not by reading the context (tq8 and half caches cost the same a key). "Tried and dropped" below.
+
+### The post norms
+
+ns_mg_post_rms_xq_r (already the post norm, the residual add, the next RMS norm and its quantize in one launch, round 3):
+every load issued before the first reduction, and the quantize from the work-item's own elements (block b's 32 elements
+are sub-group b mod 32's lanes' element b / 32): no local memory, no barrier but the reductions'. The sums (a work-item's
+elements in turn, then the work-group's reduction) are the same, so the bits (`llm kernels`). A launch in the profile
+(16-row tree passes): 22.5 -> 18.0 µs, 2.34 -> 1.87 ms a step; `llm kernels`, 16 rows: 11.7-11.9 µs against the
+two-pass ns_mg_post_rms_xq's 12.4-12.6. What is left is the shape the bits fix: a row's reduction over 1,024
+work-items, so a 16-row pass runs 16 work-groups on 32 Xe-cores.
+
+### 48- and 64-row passes
+
+The products at 48 and 64 columns as they would run today (`llm kernels`: a 32-column launch and one of the rest, the
+weights read and decoded twice), GB/s of weights:
+
+| matrix | 16 | 32 | 48 | 64 |
+|---|---|---|---|---|
+| INT4 ffn_gate 19968 x 6656 | 453 | 355 | 195 | 177 |
+| INT4 ffn_down 6656 x 19968 | 401 | 290 | 163 | 144 |
+| INT4 output 202048 x 6656 | 504 | 378 | 214 | 189 |
+
+A 48-column pass's products cost ~1.8 x a 32-column pass's, a 64-column ~2.0 x (a 32-row verify pass ~50 ms of which
+~45 the products: ~87 and ~95 ms); the tree attention doubles with the rows too (0.07-0.17 ms a layer at 32 rows below
+6K positions). The 900-token edit (t0, round 3's step log): 21 deep steps carried 649 of the 905 tokens, in copies of
+95, 30, 192, 28 and 304 tokens; 64-row deep passes would take them in 12 steps instead of 21 and 48-row in 15 - at
+~1.7 x / ~1.55 x a 32-row step that is ~1% on the edit for 64 rows and a loss for 48. They would pay (~+9% on the edit)
+only with a product that decodes the weights once for 64 tokens at about 1.5 x the 32-column cost; with every small
+kernel's, the tree table's and the drafter's injection's limit of 32 rows to raise as well, not built.
+
+### The B65
+
+Production's build (c39b150b) on the B65 (GPU 1), each card + drafter (Q8_0 at chunks of 512, its card's), 5 tasks x
+256 tokens (t0; t1 seeds 7, 8, 9 - single seeds of the shared stream: only the means of several tasks count) and edit +
+code x 900; "deep off" = NS_MG_ECHO_DEEP=0:
+
+| card, config | t0 mean tg | t1 mean tg | edit 900 t0 / t1 | code 900 t0 / t1 |
+|---|---|---|---|---|
+| INT4, the line (NS_MG_TREE=0) | 49.2 | 43.5 | 117.9 / 115.2 | 54.3 / 49.0 |
+| INT4, tree 16 + deep (default) | **54.5** (+11%) | **55.0** (+26%) | **137.2** / **157.0** | 64.1 / 65.2 |
+| INT4, tree 16, deep off | 55.3 | 53.5 | 122.6 / 115.3 | 65.0 / 59.4 |
+| Q6_K, the line | 38.3 | 37.2 | 100.6 / 81.4 | 62.5 / 54.5 |
+| Q6_K, tree 16 + deep (default) | **45.0** (+17%) | **40.4** (+9%) | **118.8** / 93.8 | 70.6 / 57.3 |
+| Q6_K, tree 16, deep off | 45.5 | 42.9 | 107.7 / 89.9 | 71.5 / 57.7 |
+| Q8_0, the line | 47.0 | 41.7 | 121.6 / 108.8 | 69.3 / 56.4 |
+| Q8_0, tree 16 + deep (default) | **55.0** (+17%) | **47.3** (+13%) | **146.9** / **134.2** | 78.9 / 58.9 |
+| Q8_0, tree 16, deep off | 55.2 | 56.9 | 126.0 / 111.4 | 80.3 / 70.3 |
+
+Trees pay on the B65 as on the B70 (t0 +11-17%), and the deep tree on the 900-token edit (t0 +10-17% against deep off).
+At t0 the deep tree costs the 5 tasks 0.4-1.4% here (a 32-node echo tree built each step, the odd deep step taken);
+the t1 rows move with their texts. The B65 runs at ~0.6 x the B70 (INT4 t0 54.5 against 88.8).
+
+This round's build on the B65 (INT4, interleaved, t0, texts identical): 5 tasks 55.2 -> 56.3, the 900-token edit 137.4 ->
+141.1, after 5,100 tokens tg 55.8 -> 58.2, after 21,755 tg 51.8 -> 56.0. Both cards (the Q8_0 + drafter card,
+`--gpu 0,1`: 28.0 GiB over the B70 and the B65, the drafter on the B70; ctx 32K for the bench; t0, texts identical): 5
+tasks 57.1 -> 58.9, the 900-token edit 163.9 -> 168.7. No silo variant: nothing measured asked for other tiles on the
+B65.
+
+### Speed (5 tasks and the edit, the B70; two interleaved rounds)
+
+| build | code | edit | prose | Q&A | long doc | mean tg |
+|---|---|---|---|---|---|---|
+| **temperature 0** | tg / len | | | | | |
+| baseline, round 1 | 86.2 / 5.45 | 112.8 / 16.00 | 65.5 / 3.32 | 79.3 / 3.76 | 94.2 / 5.95 | 87.6 |
+| **this round, round 1** | 88.6 / 5.45 | 114.8 / 16.00 | 67.0 / 3.32 | 81.0 / 3.76 | 100.1 / 5.95 | **90.3** |
+| this round, round 2 | 88.6 / 5.45 | 114.9 / 16.00 | 67.3 / 3.32 | 81.0 / 3.76 | 100.7 / 5.95 | 90.5 |
+| baseline, round 2 | 87.6 / 5.45 | 114.1 / 16.00 | 66.5 / 3.32 | 80.0 / 3.76 | 95.9 / 5.95 | 88.8 |
+| **temperature 1** (seeds 7-11) | | | | | | |
+| baseline, round 1 | 75.0 / 3.64 | 108.8 / 8.21 | 57.6 / 2.84 | 72.6 / 3.63 | 72.9 / 4.51 | 77.4 |
+| **this round, round 1** | 76.7 / 3.64 | 111.5 / 8.21 | 59.1 / 2.84 | 74.1 / 3.63 | 77.1 / 4.51 | **79.7** |
+| this round, round 2 | 76.8 / 3.64 | 111.7 / 8.21 | 59.3 / 2.84 | 74.3 / 3.63 | 77.2 / 4.51 | 79.9 |
+| baseline, round 2 | 75.9 / 3.64 | 110.7 / 8.21 | 58.6 / 2.84 | 73.4 / 3.63 | 73.4 / 4.51 | 78.4 |
+
+| build | edit 900 t0 | edit 900 t1 | code 900 t0 | code 900 t1 |
+|---|---|---|---|---|
+| baseline (rounds 1, 2) | 239.7 / 239.7 | 255.6 / 257.5 | 105.2 / 105.9 | 105.0 / 106.8 |
+| this round (rounds 1, 2) | 243.5 / 243.6 | 262.5 / 262.6 | 105.6 / 105.7 | 106.6 / 107.0 |
+| Q6_K: baseline / this round | 199.4 / 198.7 | | 105.2 / 104.7 | |
+| Q8_0: baseline / this round | 241.8 / 242.7 | | 85.6 / 84.7 | |
+
++2.5% on the 5 tasks at both temperatures (the same texts: both builds draw the same numbers), the long document +5%
+(10K tokens); the edit +1.6-2.3%; short contexts and the Q6_K / Q8_0 copies within noise (their attention is small). The
+tail's two rows a round (the second commit): tree attention 0.450 -> 0.426 ms a token in a prose profile, the 5 tasks
+89.1 -> 89.5.
+
+### Exactness (the final build)
+
+- `llm kernels`: every matrix's default == reference at 1..32 columns; ns_mg_top16 == ns_topk + ns_mg_pick; the joined
+  kernels (the post norm among them) == the launches they join; the tree attention == the kernels of before at every
+  case (windowed and tq8, 300 .. 65,000 positions, 1 .. 32 nodes, lines and trees).
+- `llm spec-check --tree`: 16 and 32 nodes, the path interleaved and first: 0 of 64 path rows differ, each time.
+- The greedy and seeded texts, byte for byte the baseline's: 5 tasks x 256 (t0, t1 seeds 7-11), the 900-token edit and
+  code (t0, t1 seeds 7-9), the Q6_K and Q8_0 edit and code (t0) - 42 texts; the long-context summaries (5.1K, 21.8K,
+  79.3K); the B65 and both-card runs above.
+- `nstest.sh`: clippy clean, 208 test groups OK.
+
+### Tried and dropped
+
+- rf (above): v1 (one sub-group a head, 256 registers a lane) 20-30% slower than the reference at long contexts; v2 (two
+  a head, the softmax turned through the sub-group's own words, O's rescale skipped when every factor is exactly 1)
+  0.9-1.1 x the reference and below the final form everywhere but short lines (8/16-row lines at 300 positions 1.4-1.6 x,
+  trees 0.8-1.1 x); as the decode kernel 0.6-0.75 x; as the kernel of the tail's splits only, no gain. All exact.
+- Splits several a work-group (the queries loaded once for them): slower (fewer work-groups).
+- The gate's and SwiGLU's quantize (ns_mg_xq_s) and the q / k norms (ns_mg_qkv_rope) with 8 blocks / heads a work-group
+  instead of one: no change in the profile.
+
+Runs: hardac1 `/var/mnt/4TBSSD/mgr4-work` - bench (run.sh with GPU / PORT, ask.py, table.py, ltable.py, g1.sh (B65),
+ab.sh (the A/B rounds), g1ab.sh, both.sh, fin.sh; results.jsonl, srv-*.log, text-*.txt), the attention checks
+`attn-t*.txt` (attn.sh), the long-context runs `lc-*.txt` (lc.sh), the kernel checks and spec-check `kernels-fin*.txt`,
+`spec-fin*.txt` (chk.sh), the copy-run reader `runs.py`, the profiles `prof-*.txt`.
+
 ## Cards
 
 `model-cards/llm/museglimmer_museglimmer_30b_<quant>_muse-glimmer-1.5-abliterated-<placement>[-nodraft].yml`, every
 card with the vision tower (`NS_MG_VISION: '{vision}'`), the drafter by `NS_MG_DRAFT: '{draft}'`:
 
-| quant | b70 (run) | b70-nodraft (run) | b65, b65-nodraft (not run) | both (not run) |
+| quant | b70 (run) | b70-nodraft (run) | b65, b65-nodraft (run) | both |
 |---|---|---|---|---|
 | int4q4k | 1M + 32K (was 928K) | 1M + 32K | as the B70's (run) | - (one card holds the trained context) |
 | q6k | 768K + 32K (was 448K) | 1M + 32K (was 608K) | as the B70's (run) | - |
-| q80 | 128K + 32K (was 48K + 16K; chunks of 512) | 160K + 32K (was 128K) | as the B70's (run) | 1M + 32K with the drafter (planned, not measured) |
+| q80 | 128K + 32K (was 48K + 16K; chunks of 512) | 160K + 32K (was 128K) | as the B70's (run) | 1M + 32K with the drafter (planned; run at 32K in round 4: tg 57-59 on the 5 tasks at t0) |
 
 The B65 has the B70's 32 GB, so its plan is the same; each B65 card was run at its length too (the table under "What fits with tq8"). None is registered with the live server.
 
@@ -823,15 +991,20 @@ bits; the best ~4.75-bit point (keys 5, values 4) is about tq5's.
 - Planners: Sneo's network and the cut by measured costs are in (NS_MG_PLAN, NS_MG_TREE_GROW) and lose to the fixed
   16-node tree; a planner fitted on this engine's own lattice and costs is not done.
 - The echo: its deep tree is on for long copies (NS_MG_ECHO_DEEP=12, round 3); in the usual 16-node trees it stays off
-  (NS_MG_ECHO, within noise). A copy past 31 tokens a pass (the edit's copy keeps all 32 rows in 17 of 27 steps) needs
-  48- or 64-row products and tree attention.
+  (NS_MG_ECHO, within noise). Copies past 31 tokens a pass: 48- and 64-row passes cost ~1.8 / 2.0 x a 32-row pass's
+  products with today's kernels (two launches) and would gain ~1% / lose on the 900-token edit (round 4); they need a
+  product decoding the weights once for 64 tokens at about 1.5 x the 32-column cost, plus every 32-row limit raised.
 - The edit's reasoning is now half its time (4.5 tokens a step, as prose): the drafter's acceptance, not the echo.
-- The small kernels of a 16-row pass (4.7 ms a step in a profile, round 3): the post norms (2.3 ms) are the largest - their
-  reductions fix their bits, and a row in registers did not help.
-- Long contexts: the tree attention stages the context once per 8 rows (a 16-row pass twice); at 22K it is 30% of a
-  pass. 16 rows a work-group would stage it once (exact: the matrix unit's rows are independent) - not done.
-- Draft trees on the B65 and two-card cards: built, not measured.
+- The small kernels of a 16-row pass: the post norms 2.34 -> 1.87 ms a step (round 4: every load first, the quantize
+  from registers); what is left is their shape (a row's reduction on 1,024 work-items: 16 work-groups a pass). The
+  gate's and SwiGLU's quantize and the q / k norms with more work a work-group: no change.
+- Long contexts (round 4): a tree pass's context splits run on the tree kernel without its tail code (tree attention
+  1.16-1.37 x after 5K-65K; tg +6% / +9% / +14% after 5.1K / 21.8K / 79K); the attention is still 17% / 26% / 41% of a
+  pass there. 16 rows a work-group (the context staged once) measured no gain: the passes are bound by each row's work a
+  16-key chunk (the softmax step and O's rescale the bits fix), and the tail's per-row rounds (~20-40 µs a call) remain.
+- The B65 (round 4): trees +11-17% at t0 on the INT4, Q6_K and Q8_0 cards, the deep tree +10-17% on the 900-token edit,
+  the both-card Q8_0 card runs (57-59 tg on the 5 tasks at t0); the deep tree costs the other tasks 0.4-1.4% there - a
+  larger NS_MG_ECHO_DEEP on the B65 is untested.
 - Video input (above).
 - Meta's top_k 64: the server takes temperature (1.0) and top_p (0.95), Meta's defaults; the engine samples from the
   top 256 then top-p, so top_k 64 is not applied.
-- B65 and two-card cards are built like the B70's and not run.
