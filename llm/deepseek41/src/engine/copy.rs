@@ -12,9 +12,10 @@
 use super::{Decoder, Ds41, Session, MAX_VERIFY};
 use crate::echo;
 
-/// a copy pass's time against a one-row pass, by rows (B65 + B70, the exact card, a 900-token edit's copy steps:
-/// docs/ports/deepseek41-1214.md, copy drafts); past the table, the last step's slope
-pub const COPY_SHAPE: [f64; MAX_VERIFY + 1] = [0.0, 1.0, 1.8, 2.6, 3.4, 4.2, 5.0, 5.8, 6.6];
+/// a copy pass's time against a one-row pass, by rows (B65 + B70, the exact card, the 900-token edit's copy steps at fixed
+/// 2 / 4 / 8 rows, medians 86 / 156 / 288 ms against 62 ms a one-row step: docs/ports/deepseek41-1214.md, copy drafts); past the
+/// table, the last step's slope. Each row brings its own routed experts: ~0.55 of a one-row pass a row
+pub const COPY_SHAPE: [f64; MAX_VERIFY + 1] = [0.0, 1.0, 1.45, 2.0, 2.55, 3.1, 3.65, 4.2, 4.75];
 /// the towers' draft pass against a one-row pass (the -draft card's drafter step costs its verify pass and this)
 const TOWER_UNITS: f64 = 0.25;
 /// the running means' weight for a new step

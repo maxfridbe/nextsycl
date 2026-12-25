@@ -3226,10 +3226,11 @@ impl Decoder {
     }
 }
 
-/// Whether decoders index their conversation for copy drafts (NS_DS41_ECHO=1; default off)
+/// Whether decoders index their conversation for copy drafts (NS_DS41_ECHO, default 1; 0 off). The engine takes them only
+/// with plain verify rows (`Ds41::echo_rows`: not the -fast card)
 fn echo_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("NS_DS41_ECHO").is_ok_and(|v| v != "0"))
+    *V.get_or_init(|| std::env::var("NS_DS41_ECHO").map_or(true, |v| v != "0"))
 }
 
 pub struct Ds41<'g> {
