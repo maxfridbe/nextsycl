@@ -91,29 +91,29 @@ fn products(model: &Path, g: &std::sync::Arc<nextsycl_core::Gpu>, k: &ffi::Api, 
             continue;
         }
         let raw = f.read(t).map_err(|x| x.0)?;
-        let src = DevBuf::new(&g, raw.len()).map_err(e)?;
+        let src = DevBuf::new(g, raw.len()).map_err(e)?;
         src.write(0, &raw).map_err(e)?;
         let (w, at, wb) = if t.ty == GType::Q8_0 {
             // SAFETY: arithmetic only.
             let (bytes, at) = unsafe { ((s.q8r_bytes)(rows as i64, cols as i64), (s.q8r_scales_at)(rows as i64, cols as i64)) };
-            let w = DevBuf::new(&g, bytes).map_err(e)?;
+            let w = DevBuf::new(g, bytes).map_err(e)?;
             // SAFETY: src holds the matrix's Q8_0 blocks, w its repacked size.
             ffi::check(unsafe { (s.q8r_pack)(g.raw(), src.ptr(), rows as i64, cols as i64, w.ptr()) }, name).map_err(e)?;
             (w, at, rows * cols + rows * (cols / 32) * 2)
         } else {
             // SAFETY: arithmetic only.
             let rb = unsafe { (s.kr_row_bytes)(ty, cols as i64) };
-            let w = DevBuf::new(&g, rows * rb).map_err(e)?;
+            let w = DevBuf::new(g, rows * rb).map_err(e)?;
             // SAFETY: src holds the matrix's blocks, w its repacked rows.
             ffi::check(unsafe { (s.kr_pack)(g.raw(), ty, src.ptr(), rows as i64, cols as i64, w.ptr()) }, name).map_err(e)?;
             (w, 0, raw.len())
         };
-        let x = DevBuf::f32(&g, 32 * cols).map_err(e)?;
+        let x = DevBuf::f32(g, 32 * cols).map_err(e)?;
         let xv: Vec<u8> = (0..32 * cols).flat_map(|i| (((i * 7919) % 1000) as f32 / 500.0 - 1.0).to_le_bytes()).collect();
         x.write(0, &xv).map_err(e)?;
-        let y = DevBuf::f32(&g, 32 * rows).map_err(e)?;
+        let y = DevBuf::f32(g, 32 * rows).map_err(e)?;
         // SAFETY: arithmetic only.
-        let xq = DevBuf::new(&g, unsafe { (s.xq_bytes)(cols as i64, 32) }).map_err(e)?;
+        let xq = DevBuf::new(g, unsafe { (s.xq_bytes)(cols as i64, 32) }).map_err(e)?;
         // the product of n columns of x's split form, the default kernels' or the reference's (false: there is none)
         let run = |n: usize, reference: bool| -> Result<bool, String> {
             // SAFETY: the repacked matrix (Q8_0: quants, scales at `at`), x's form, y.
@@ -194,7 +194,7 @@ fn products(model: &Path, g: &std::sync::Arc<nextsycl_core::Gpu>, k: &ffi::Api, 
             let same = same_bits(&yv[..rows], &one);
             // the host's: the first rows dequantized, the columns' quants and scales read back
             let rr = rows.min(256);
-            let wf = DevBuf::f32(&g, rr * cols).map_err(e)?;
+            let wf = DevBuf::f32(g, rr * cols).map_err(e)?;
             // SAFETY: src's first rr rows -> float32.
             ffi::check(unsafe { (k.dequant)(g.raw(), ty, src.ptr(), rr * cols, wf.fp()) }, "dequant").map_err(e)?;
             g.sync().map_err(e)?;
@@ -222,7 +222,7 @@ fn products(model: &Path, g: &std::sync::Arc<nextsycl_core::Gpu>, k: &ffi::Api, 
                 worst = worst.max((num / den.max(1e-30)).sqrt());
             }
             // its expansion to half (a prompt pass's) against the same rows
-            let hb = DevBuf::new(&g, rr * cols * 2).map_err(e)?;
+            let hb = DevBuf::new(g, rr * cols * 2).map_err(e)?;
             // SAFETY: w's first rr rows -> rr x cols halfs.
             ffi::check(unsafe { (s.kr_f16)(g.raw(), ty, w.ptr(), rr as i64, cols as i64, hb.ptr().cast()) }, "kr f16").map_err(e)?;
             g.sync().map_err(e)?;

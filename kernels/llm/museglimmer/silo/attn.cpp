@@ -180,19 +180,19 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
             const half* kb = kc + hk * cap * D;
             const half* vb = vc + hk * cap * D;
             // ---- 1. a chunk's keys / values packed from the slot each of its positions reads (-1: none, zeros: masked below)
-            auto stage_k = [&](int64_t j0, auto slot) {
+            auto stage_k = [&](int64_t j0, auto slot, uint32_t* kd) {
                 for (int i = tid; i < CH * (D / 8); i += WG) {   // K: key n, features 8c .. 8c + 7 -> words [4c .. 4c + 3][n]
                     const int n = i / (D / 8), c = i % (D / 8);
                     sycl::uint4 w(0, 0, 0, 0);
                     const int64_t sl = slot(j0 + n);
                     if (sl >= 0) w = *reinterpret_cast<const sycl::uint4*>(kb + sl * D + 8 * c);
-                    kp[(4 * c + 0) * KS + n] = w.x();
-                    kp[(4 * c + 1) * KS + n] = w.y();
-                    kp[(4 * c + 2) * KS + n] = w.z();
-                    kp[(4 * c + 3) * KS + n] = w.w();
+                    kd[(4 * c + 0) * KS + n] = w.x();
+                    kd[(4 * c + 1) * KS + n] = w.y();
+                    kd[(4 * c + 2) * KS + n] = w.z();
+                    kd[(4 * c + 3) * KS + n] = w.w();
                 }
             };
-            auto stage_v = [&](int64_t j0, auto slot) {
+            auto stage_v = [&](int64_t j0, auto slot, uint32_t* vd) {
                 for (int i = tid; i < (CH / 2) * (D / 8); i += WG) {   // V: keys 2p, 2p + 1, features 8c .. -> words [p][8c ..]
                     const int pr = i / (D / 8), c = i % (D / 8);
                     sycl::uint4 a(0, 0, 0, 0), b(0, 0, 0, 0);
@@ -200,7 +200,7 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
                     if (sa >= 0) a = *reinterpret_cast<const sycl::uint4*>(vb + sa * D + 8 * c);
                     if (sb >= 0) b = *reinterpret_cast<const sycl::uint4*>(vb + sb * D + 8 * c);
                     const uint32_t av[4] = {a.x(), a.y(), a.z(), a.w()}, bv[4] = {b.x(), b.y(), b.z(), b.w()};
-                    uint32_t* dst = vp + pr * D + 8 * c;
+                    uint32_t* dst = vd + pr * D + 8 * c;
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
                         dst[2 * e] = (av[e] & 0xffffu) | (bv[e] << 16);
@@ -222,8 +222,8 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
                 };
             };
             // ---- 2. partial scores over this sub-group's features (`only` >= 0: that row's alone, into its row)
-            auto scores = [&](int only) {
-                const half* kph = (const half*) kp;
+            auto scores = [&](int only, const uint32_t* kbuf) {
+                const half* kph = (const half*) kbuf;
 #pragma unroll
                 for (int nt = 0; nt < CH / 16; ++nt) {
                     jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, M, 16> s;
@@ -250,15 +250,26 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
                 // TREE: a chunk with positions from p0 on is staged and scored a row at a time
                 const bool tail = TREE && !LIGHT && j0 + CH > p0 && !chain;
                 if (!tail) {
-                    stage_k(j0, plain);
-                    stage_v(j0, plain);
+                    stage_k(j0, plain, kp);
+                    stage_v(j0, plain, vp);
                     sycl::group_barrier(it.get_group());
-                    scores(-1);
+                    scores(-1, kp);
+                } else if constexpr (FAST) {
+                    // two rows a round: the second's keys in the V words (its values are staged after the softmax)
+                    for (int rr = 0; rr < M && r0 + rr < T; rr += 2) {
+                        const bool two = rr + 1 < M && r0 + rr + 1 < T;
+                        stage_k(j0, node_slot(r0 + rr), kp);
+                        if (two) stage_k(j0, node_slot(r0 + rr + 1), vp);
+                        sycl::group_barrier(it.get_group());
+                        scores(rr, kp);
+                        if (two) scores(rr + 1, vp);
+                        sycl::group_barrier(it.get_group());
+                    }
                 } else {
                     for (int rr = 0; rr < M && r0 + rr < T; ++rr) {
-                        stage_k(j0, node_slot(r0 + rr));
+                        stage_k(j0, node_slot(r0 + rr), kp);
                         sycl::group_barrier(it.get_group());
-                        scores(rr);
+                        scores(rr, kp);
                         sycl::group_barrier(it.get_group());
                     }
                 }
@@ -309,8 +320,8 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
                         jm::joint_matrix_apply(sg, o[t], [&](float& x) { x *= cr[e]; ++e; });
                     }
                     // O += P V (P from `pr`: G M rows of CHP)
-                    auto pv = [&](const half* pr) {
-                        const half* vph = (const half*) vp;
+                    auto pv = [&](const half* pr, const uint32_t* vbuf) {
+                        const half* vph = (const half*) vbuf;
 #pragma unroll
                         for (int ks = 0; ks < CH / 16; ++ks) {
                             jm::joint_matrix<sycl::sub_group, half, jm::use::a, M, 16, jm::layout::row_major> pa;
@@ -324,15 +335,31 @@ void attn_flash(sycl::queue& queue, const float* q, const half* kc, const half* 
                         }
                     };
                     if (!tail) {
-                        pv(pp);
+                        pv(pp, vp);
+                    } else if constexpr (FAST) {
+                        // two rows a round: the second's values in the K words, its P row after the first's (the scores' words)
+                        half* pm2 = pm + G * M * CHP;
+                        for (int rr = 0; rr < M && r0 + rr < T; rr += 2) {
+                            const bool two = rr + 1 < M && r0 + rr + 1 < T;
+                            sycl::group_barrier(it.get_group());
+                            stage_v(j0, node_slot(r0 + rr), vp);
+                            if (two) stage_v(j0, node_slot(r0 + rr + 1), kp);
+                            for (int i = tid; i < G * M * CHP; i += WG) {
+                                pm[i] = (i / CHP) % M == rr ? pp[i] : (half) 0.0f;
+                                if (two) pm2[i] = (i / CHP) % M == rr + 1 ? pp[i] : (half) 0.0f;
+                            }
+                            sycl::group_barrier(it.get_group());
+                            pv(pm, vp);
+                            if (two) pv(pm2, kp);
+                        }
                     } else {
                         // a row at a time: its values in its ancestors' places, its P row alone (the others' rows add zeros)
                         for (int rr = 0; rr < M && r0 + rr < T; ++rr) {
                             sycl::group_barrier(it.get_group());
-                            stage_v(j0, node_slot(r0 + rr));
+                            stage_v(j0, node_slot(r0 + rr), vp);
                             for (int i = tid; i < G * M * CHP; i += WG) pm[i] = (i / CHP) % M == rr ? pp[i] : (half) 0.0f;
                             sycl::group_barrier(it.get_group());
-                            pv(pm);
+                            pv(pm, vp);
                         }
                     }
                 }

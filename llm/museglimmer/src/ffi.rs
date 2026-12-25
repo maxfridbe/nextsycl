@@ -193,6 +193,7 @@ pub struct Silo {
     pub tq_attn_tree: unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const f32, *const f32,
                                            *const i32, *const i32) -> c_int,
     /// the two above as before round 4 (`llm kernels` checks the defaults' bits against them; None: a silo without them)
+    #[allow(clippy::type_complexity)]
     pub attn_tree_ref: Option<unsafe extern "C" fn(G, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const i32, *const i32) -> c_int>,
     #[allow(clippy::type_complexity)]
     pub tq_attn_tree_ref: Option<unsafe extern "C" fn(G, c_int, c_int, *const f32, P, P, i64, i64, i64, i64, i64, i64, i64, *mut f32, *mut f32, *const f32,
