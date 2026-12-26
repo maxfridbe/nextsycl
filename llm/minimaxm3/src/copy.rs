@@ -23,6 +23,8 @@ const COPY_MARGIN: f64 = 1.4;
 /// the margin once the echo has been right COPY_PROVEN times in the conversation and as often as it claimed (a copy in
 /// progress)
 const COPY_MARGIN_PROVEN: f64 = 1.15;
+/// a proven echo's first copy step, before any is measured
+const COPY_MARGIN_FIRST: f64 = 0.75;
 const COPY_PROVEN: f64 = 16.0;
 /// a copy chain's first guess needs at least this chance (a match of 6+ tokens whose votes mostly agree)
 const COPY_FIRST: f32 = 0.8;
@@ -128,12 +130,13 @@ impl Plan {
             }
         }
         let other = self.base_tok / (self.base_ms + if drafts { self.draft_ms.max(DRAFT_UNITS * self.unit) } else { 0.0 });
-        // (a proven echo's first copy step goes at no margin: until one is measured, a copy pass's time comes from the other
-        // path's steps over the shape, and the drafter's 7-row steps cost more than the shape's 7 rows - the -draft card's
-        // copies were never tried)
+        // (a proven echo's first copy step is tried even at 3/4 of the other path's rate: until one is measured, a copy pass's
+        // time comes from the other path's steps over the shape, and the -draft card's drafter steps - its pass, a 7-row verify,
+        // the lazy feed - cost ~7.7 one-row passes against the shape's 5.5 for 7 rows: priced that way its copies were never
+        // tried; once one is measured its own time decides)
         let proven = trust >= 0.95 && self.right >= COPY_PROVEN;
         let margin = match (proven, self.n_copy) {
-            (true, 0) => 1.0,
+            (true, 0) => COPY_MARGIN_FIRST,
             (true, _) => COPY_MARGIN_PROVEN,
             _ => COPY_MARGIN,
         };
@@ -193,9 +196,9 @@ mod tests {
     }
 
     #[test]
-    fn a_proven_echo_tries_a_first_copy_at_no_margin() {
+    fn a_proven_echo_tries_a_first_copy() {
         // the drafter's 7-row steps keeping 7 tokens: a sure 4-row copy is expected 1.149x their rate by the shape - under the
-        // 1.15 margin, over none: tried once, then (measured at that speed) not again
+        // 1.15 margin, over the first try's: tried once, then (measured at that speed) not again
         let mut p = Plan::default();
         p.note(false, 7, 7, shape(7) * 100.0);
         p.right = 40.0;
