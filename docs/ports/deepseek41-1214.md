@@ -1368,3 +1368,155 @@ ULP difference between two paths lands on a rounding boundary every ten or twent
 reconcile prefill with decode. (2) Prefill = decode: Q8_1 activations in the prompt GEMMs (llama.cpp's scheme) or float products in decode: a large kernel change, slower either way, and every md5 moves.
 **Recommendation: neither.** The 94-98% between two different arithmetic paths is the expected floor, not a defect; compare quants and routes teacher-forced on the same path. Reproduce: harness in
 /var/mnt/4TBSSD/nscopy-r4-agree-work (jobs-a..e.txt, cmp2.py, tapcmp.py, lout.py, picks.py).
+
+## Copy drafts (2026-12-26)
+
+The qwen4 engine's echo (docs/ports/qwen4-35b-a3b.md round 11; after the museglimmer engine's, itself after Sneo's Muse Glimmer
+work, MIT) on this engine: when the answer repeats the conversation - an edited file, a quoted passage - the continuation of the
+earlier copy is a draft that costs no drafter pass. Build copy `~/src/nextsycl-mgr3` (baseline = main 07f53d5b's
+`dist/nextsycl-g4base` + `silo-g4base/`), scripts `~/src/g4-{build,locked,run,memwatch}.sh`, work dir `/var/mnt/4TBSSD/g4-work`
+(`ds41/gen.sh` one `llm generate` as production runs it - `--gpu 1,0`, `--ctx 131072`, the card's env, a fresh copy of the card's
+expert profile; `ds41/s1.sh`, `w2.sh`, `w3.sh` the windows; `prize.py` the copy analysis and the planner's replay; `bench/` the
+server A/B: `srv.sh` a test server of a card's registered env in container `g4-srv` on :18995, `ask2.py`, `ab-ds41.sh`,
+`table2.py`; outputs `ds41/out/`, `bench/results.jsonl`, `bench/text-*.txt`). pp = prompt tokens / s, tg = generated tokens / s;
+every task greedy at `reasoning_effort` low (no thinking).
+
+### Step 1: the prize
+
+The exact card as it is (07f53d5b, `llm generate`, greedy, effort low), the copy analysis of its texts (`prize.py`: "copy >= K" the
+share of generated positions whose next K tokens are somewhere in the context before them, verbatim; "in runs" the tokens inside
+maximal verbatim runs of at least 8 / 16 / 32), and the -draft card's (DSpark + MTP towers, 4 drafts, the stop) on the edit:
+
+| task | prompt | generated | copy >= 8 / 16 / 32 | in runs >= 8 / 16 / 32 | exact tg | -draft tg |
+|---|---|---|---|---|---|---|
+| edit (900; "rename the class, add a method, reply with the whole file") | 876 | 879 | 89.4% / 84.6% / 77.4% | 828 / 804 / 804 | 17.55 | 15.49 (581 / 594 drafts kept) |
+| code (Python, 256) | 64 | 256 | 16.0% / 2.3% / 0 | 118 / 21 / 0 | 16.99 | |
+| chat (200) | 91 | 200 | 0 / 0 / 0 | 0 | 12.66 | |
+| long (a 10K-token document question, 256) | 10,339 | 256 | 17.6% / 2.7% / 0 | 101 / 37 / 0 | 15.64 (pp 599) | |
+
+The echo's next-token guess at every position of these texts with the true prefix, by its match's length: 2 tokens 62 of 101
+right, 3 53 of 78, 4-5 67 of 102, 6-11 108 of 133 (81%), 12-23 75 of 82 (91%), 24+ 708 of 712 (99.4%) - below the qwen4
+calibration (`echo::chance`: 90% / 98% for 6-11 / 12-23) on the shorter matches, which the planner's record of the echo in the
+conversation scales down where it shows; the table is kept.
+
+**What a verify pass costs** (the exact card, B65 + B70, the edit; this build's timing aid `NS_DS41_ECHO_FIX=N` verifies every
+copy chain of N - 1+ guesses at N rows; device stamps on (`NS_PROFILE=gpu`); a step's wall time from `NS_DS41_STEPLOG`, medians):
+
+| rows | 1 (plain) | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| ms a step | 60.9-64.0 | 87.1 | 156.4 | 288.4 | not runnable (8 rows is the decode path's widest: MMVQ_COLS, the towers' snapshots) |
+| against one row | 1 | 1.38 | 2.55 | 4.75 | ~9.2 by the slope |
+| tokens kept a step | 1 | 1.97 | 3.77 | 6.92 | |
+| ms a token | | 46.1 | 43.3 | 42.4 | |
+| run tg (879 tokens) | 17.55 | 21.16 | 22.49 | 22.92 | |
+
+A row past the first costs ~0.55 of a one-row pass: each row brings its own routed experts (VRAM hits, pinned-memory copies,
+drive reads), but the attention half's dense products, the head and the host's turn are the pass's once. Round 2's DSpark
+measurement (2 / 3 rows 89.6 / 127.9 ms against 49.1) put a row at ~0.8: there the rows were the drafter's guesses on prose, and
+host-routed passes with the towers' 6.7 GB out of the expert stores; here the rows are the copy's own tokens, whose experts the
+prompt pass and the earlier copy steps already brought in. The device-stamp breakdown (`NS_DS41_BREAKDOWN`) splits one-row
+passes only, so the multi-row costs are wall times with the stamps on (the planner run below, stamps off: one row 54.6 ms, 8
+rows 291.1, the same shape). 16 rows would cost ~9.2 one-row passes for up to 16 tokens: against 8 rows' 4.75 for up to 8
+the long-copy rate rises ~5% at best (1.44 -> ~1.52 tokens a one-row time), not worth widening the decode path. Built at 8.
+
+The replay (`prize.py`: per step the plain path or the echo's chain cut by the planner, the shape above, the chance table):
+edit 1.55x, code 1.10x, long 1.05x, chat 1.00x; an oracle 1.63x / 1.21x / 1.35x / 1.01x.
+
+### What changed
+
+| change | file | switch | numerics |
+|---|---|---|---|
+| copy drafts: the decoder indexes its conversation (the server's `set_context`: prompt + committed tokens; `generate` the prompt) - `echo.rs`, the qwen4 engine's index and votes (the latest 64 earlier places of the last pair vote for their follower by the square of their match, up to 32 back) | `echo.rs`, engine `Decoder`, lib `set_context` | `NS_DS41_ECHO` (default 1) | none: the verify pass decides every token |
+| the planner: per step (planned at the end of the step before, so the -draft card's towers make no drafts for a copy step) the echo's chain cut where its expected tokens a millisecond are most - each guess's chance by its match length and share scaled by the echo's record in the conversation ((right + 3) / (claimed + 3), every step's chain against the tokens it committed), a pass's time the measured shape times the conversation's measured one-row time (its copy steps' own once there is one) - against the conversation's measured rate (plain steps; on the -draft card the towers' steps with their draft pass); a 1.15 margin, a first guess at least 0.8 likely, at most 3 guesses + 2 a right one so far | `engine/copy.rs` (`Plan`, `plan_copy`), engine `step` | `NS_DS41_ECHO_ROWS` (8), `NS_DS41_ECHO_FIX`, `NS_DS41_STEPLOG` | none |
+| copy passes are `forward_rows` + `rollback`: the rows' experts one-column entries, the router a row at a time, the host's routing with the GPU's sqrt(softplus) (`NS_DS41_ROW_EXACT`, round 2): each row a one-token pass's | engine `step` | - | bit for bit (spec-check below) |
+| where copies do not go: the margin gate, DRY and the Looped adapter (they shape or redo rows), cold experts left out (the -fast card: which experts it leaves out follows the passes' order, so copies would move its text), a prompt read's stops (round 10's admission: a stop runs one-token passes, `in_stop`), pair rounds (round 9: `step_pair` never steps a decoder) and images (a chain stops before an image position) | engine `load`, `plan_copy`, `admit.rs` | - | - |
+| `max_verify` is 8 with copy drafts (`nextsycl llm spec-check --rows 2..8` runs on the exact card) | lib | - | - |
+
+### Speed: the baseline against this build (server, interleaved)
+
+`bench/srv.sh`: a test server of the card's registered env (`llm serve ... --gpu all --ctx 131072 --parallel 2 --effort high`, the
+card's NS_DS41_PAIR_SERVE and NS_SERVE_ADMIT_MS included; a fresh copy of its expert profile), the tasks at t0 with
+`reasoning_effort` low: edit900 (the 900-token edit), edit (its first 256), code (Python), chat, long (the 10K-token document
+question), doc8k (a 14K-token summary), rscode (Rust), prose; interleaved: round 1 the baseline first, round 2 this build first
+(the build of d0925350 with the 1.15 margin throughout). tg (round 1 / round 2):
+
+| task | baseline | this build | gain (means) | copy drafts kept / made |
+|---|---|---|---|---|
+| **edit900** | 17.44 / 17.47 | **24.15 / 24.19** | **+38.5%** | 701 / 707 |
+| **edit (256)** | 17.64 / 17.66 | **25.57 / 25.61** | **+45.0%** | 213 / 214 |
+| **code (Python)** | 17.98 / 17.96 | **19.33 / 19.32** | **+7.5%** | 53 / 57 |
+| chat | 16.85 / 16.89 | 16.81 / 16.82 | -0.3% | 0 / 1 |
+| long (10K question) | 15.81 / 15.89 | 15.89 / 15.90 | +0.3% | 1 / 1 |
+| doc8k (14K summary) | 15.68 / 15.76 | 15.87 / 15.89 | +1.0% | 7 / 7 |
+| rscode | 16.35 / 16.41 | 16.28 / 16.29 | -0.6% | 0 / 1 |
+| prose | 18.49 / 18.60 | 18.29 / 18.31 | -1.3% | 2 / 3 |
+
+pp unchanged (long 594 / 596 against 596 / 594; doc8k 641 / 642 against 639 / 644). Runs of one build repeat to 0.1-0.5% here.
+The small losses on chat, rscode and prose are each one copy step early in the answer (2-4 rows, partly wrong) - early, a pass's
+rows bring cold experts from the drive. Hence the planner's last change (50ca182a): a 1.4 margin until the echo has been right
+16 times in the conversation (counted on every step, plain or copy) and as often as it claimed, 1.15 after - the replay keeps
+edit 1.55x and code 1.10x with it and makes chat's failed step go.
+
+Round 3, the final build (50ca182a), interleaved this build / this build with `NS_DS41_ECHO=0` / the baseline (after a production
+restart between the rounds: the box's other load changed, so prose reads 20.7 here against 18.5 before - compare within a round):
+
+| task | baseline | this build, copies off | **this build** | gain over the baseline | copy drafts kept / made |
+|---|---|---|---|---|---|
+| edit900 | 17.54 | 17.56 | **24.23** | **+38.1%** | 701 / 707 |
+| code (Python) | 18.19 | 18.22 | **19.41** | **+6.7%** | 49 / 53 |
+| long (10K question) | 15.49 | 15.56 | **16.56** | **+6.9%** | 56 / 58 |
+| chat | 16.90 | 16.86 | 16.85 | -0.3% | 0 / 0 |
+| rscode | 16.45 | 16.47 | 16.42 | -0.2% | 0 / 0 |
+| prose | 20.71 | 20.69 | 20.53 | -0.9% | 2 / 3 |
+
+The build with copies off is the baseline's speed (within 0.4%), so the copies alone move these numbers. Chat and rscode now take no
+copy step at all (their 0.2-0.3% is the run-to-run spread); prose keeps one 3-guess step (2 kept) in a stretch where the echo has
+already been proven by common phrases, and loses 0.9% on it. The long question gains: the answer quotes the document, and the
+planner's measured rates now let those quotes go as copies (56 of 58 kept). The texts: 6 of 6 the baseline's bytes for both
+builds.
+
+**The -draft card** (DSpark + MTP towers, 4 drafts with the stop), two interleaved rounds (round 1 the baseline first with the
+1.15-margin build, round 2 this build first with the final one), tg:
+
+| task | baseline | this build | gain | drafts kept / made (towers + copies) |
+|---|---|---|---|---|
+| **edit900** | 15.02 / 15.05 | **17.16 / 17.05** | **+13.8%** | 751 / 759, 747 / 755 |
+| **edit (256)** | 15.28 / 15.30 | **16.88 / 17.05** | **+11.0%** | 217 / 218, 218 / 219 |
+| code | 17.02 / 17.04 | 16.95 / 17.05 | -0.2% | 164 / 176, 161 / 173 |
+| chat | 12.66 / 12.72 | 12.79 / 12.71 | +0.5% | 68 / 141 |
+| long | 14.54 / 14.55 | 14.55 / 14.56 | +0.1% | 159 / 170 |
+
+The texts: 5 of 5 the baseline's bytes in both rounds. The copy steps replace
+the towers' on the edit (751 of 759 drafts kept), but the card stays slower than the exact card with copies (17.2 against 24.2 on
+the edit) and than the exact card without them on code, chat and the long question (17.0 / 12.7 / 14.5 against 18.0 / 16.9 /
+15.8): every pass of the -draft card routes on the host (the towers' verify rows need it) and its stores lack the towers' 6.7
+GB. Measured here, the -draft card no longer pays on any task this bench has (round 2 of the 1214 speed work found code +8.6%
+against the exact card of that day).
+
+### Exactness
+
+- **`nextsycl llm spec-check --rows R`** on the exact card (the edit prompt, 40 greedy tokens one at a time as the reference, then
+  every offset's R-row pass rolled back to its first row, every row's logits compared): R = 8, 4, 2 - **0 rows with any
+  difference** (worst max|diff| / max|ref| 0.00e0; 264 / 148 / 78 rows).
+- **Greedy texts**: `llm generate` of the edit at fixed 2 / 4 / 8-row copy passes and under the planner: the baseline's ids
+  (md5 0df145b6) every time, and the -draft card's baseline run the same ids. Every server round: every text the baseline's
+  bytes (the exact card 8 of 8 in rounds 1-2, 6 of 6 in round 3 with copies on and off; the -draft card 5 of 5 in both rounds).
+- **Temperature 1**: `llm generate --temp 1 --seed 7` on the edit (400 tokens): the same ids as the baseline's (82d5c7ee) - a
+  copy guess is kept when the sampler's own draw for its row is the guess, one draw a committed token, as the towers' drafts.
+- **The -fast card** takes no copies (cold skip): code 256 tokens the baseline's ids (dd340e1e), tg 27.75 both.
+
+### What is left
+
+- **A row's experts.** A copy row costs ~0.55 of a one-row pass: each row brings its own routed experts in, without the
+  one-token path's drive reads further ahead (the far routers, `NS_DS41_FILE_AHEAD`, run for one-token passes only) and with the
+  host's routing. Reads ahead for every row of a pass would lower the slope; only then would 16-row passes pay.
+- **The -draft card** is slower than the exact card on every task measured here (edit 15.0 / 17.2 with copies against 17.4 /
+  24.2; code 17.0 against 18.0; chat 12.7 against 16.9): the towers' 6.7 GB and host routing of every pass cost more than their
+  drafts win today. Copy drafts are on in it by default (it enables a drafter: they replace the towers' steps where they win).
+- The echo's chance table is qwen4's: on DeepSeek's texts 6-11-token matches are right 81% of the time (90% in the table), held
+  in check by the conversation's record; a calibration of its own would let code take a few more copies (the replay's oracle
+  gives code 1.21x against the planner's 1.10x).
+- At a temperature the server draws every request from one stream; a copy step that overshoots `max_tokens` spent more draws
+  than the plain step would (the qwen4 round's note): the next request's text moves, not its distribution.
+- Not measured: two users paired with copies (pair rounds take none: a copy step runs only for a lone request), pictures
+  (vision cards take copies but never guess an image position), the 1M context.
