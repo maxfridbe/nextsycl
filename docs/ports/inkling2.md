@@ -510,6 +510,198 @@ tokens** (pp 328-331, tg 6.7-7.0 after).
 **Toward 4 bits** (the user's request after these numbers): with slot 5 exact, k6v4 (13.2 KiB a token) and k5v4
 (12.3) fail the gate as tq4 does - docs/kv-quant.md "Toward 4 bits" has the numbers and the other ideas tried.
 
+## Copy drafts (2026-12-26)
+
+The qwen4 engine's echo (docs/ports/qwen4-35b-a3b.md round 11; after the museglimmer engine's, itself after Sneo's Muse Glimmer
+work, MIT) beside the DSpark drafter: when the answer repeats the conversation, the continuation of the earlier copy is a draft
+that costs no drafter pass. Build copy, scripts and work dir as nemochonk's copy drafts (docs/ports/nemochonk.md "Copy drafts"):
+`/var/mnt/4TBSSD/g5-work/ink/` (`s1.sh`, `s2.sh`), `bench/` (`srv.sh`, `ab.sh`, `tab.py`). pp = prompt tokens / s, tg = generated
+tokens / s; greedy, `reasoning_effort` low.
+
+### Step 1: the prize
+
+The q4kxl card as it is (19aca1dd, `llm generate` on the B65, greedy, effort low, the DSpark drafter as served: 5 drafts, the
+0.8 gate, the lazy feed), the copy analysis of its texts (`prize.py`, as nemochonk's). Inkling thinks little at effort low: the
+900-token edit is mostly the file.
+
+| task | prompt | generated | copy >= 8 / 16 / 32 | in runs >= 8 / 16 / 32 | tg (DSpark drafts kept) |
+|---|---|---|---|---|---|
+| **whole edit** (1,800 of room) | 1,175 | 1,558 | 77.6% / 71.6% / 63.7% | 1,312 / 1,240 / 1,176 | 96.52 (1,236 / 1,262) |
+| edit (900) | 1,175 | 900 | 63.8% / 55.9% / 47.4% | 663 / 591 / 549 | 92.85 (687 / 711) |
+| code (Python, 256) | 79 | 256 | 9.0% / 5.9% / 0 | 30 / 30 / 0 | 77.85 (126 / 137) |
+| chat (200) | 110 | 200 | 0 | 0 | 61.05 (58 / 76) |
+| prose (256) | 45 | 256 | 3.5% / 0 / 0 | 23 / 0 / 0 | 70.76 (97 / 111) |
+| long (a 11K-token document question) | 11,129 | 256 | 28.1% / 10.5% / 3.5% | 142 / 72 / 40 | 61.88 (175 / 187), pp 1,262 |
+| doc8k (a 15K-token summary) | 15,268 | 256 | 2.7% / 0 / 0 | 14 / 0 / 0 | 44.76 (133 / 154), pp 1,222 |
+| doc32k (a 60K-token summary) | 59,627 | 256 | 10.2% / 2.0% / 0 | 47 / 35 / 0 | 23.24 (147 / 168), pp 817 |
+
+q8kxl (B65): the whole edit 77.77 (1,236 / 1,266 kept), code 58.74 (122 / 138).
+
+The echo's first guess with the true prefix (the whole edit, code, chat, prose, long, doc8k, doc32k): 2-token matches 126 of 313
+right, 3 78 of 169, 4-5 101 of 166, 6-11 154 of 190 (81%), 12-23 147 of 162 (91%), 24+ 1,061 of 1,071 (99%).
+
+The drafter already keeps 98% of its drafts on the edit (5 a step): a copy step pays only where it keeps more tokens a
+millisecond than the drafter's 6-row step and its drafter pass.
+
+### What changed
+
+| change | file | switch | numerics |
+|---|---|---|---|
+| copy drafts: the decoder indexes its conversation (the server's `set_context`; `generate` the prompt) - `echo.rs`, the qwen4 engine's index and votes | `echo.rs`, engine `Decoder`, lib `set_context` | `NS_INK2_ECHO` (default 1) | none: the verify pass decides every token |
+| the planner (nemochonk's `copy.rs` with this engine's shape): per step, planned at the end of the step before, so the drafter makes no pass for a copy step (its features wait in the session: the lazy feed, fed in decode widths once 64 rows wait); the echo's chain cut where its expected tokens a millisecond are most against the conversation's measured drafter steps (their verify pass and their drafter pass) or plain steps - a pass's time the larger of the shape's and the conversation's steps fitted as a + b (rows - 1) (a long context's rows read the whole context); the guesses past a step's first token scaled by the copy steps' yield; a 1.4 margin until the echo has been right 16 times and as often as it claimed and a copy step has yielded at least 0.8, then 1.15; a first guess at least 0.8 likely, at most 3 guesses + 2 for each guess right since the echo's last wrong one, asked a guess at a time while the product of its chances stays at least 0.25; every guess checked against the vocabulary before it reaches the embedding or the drafter's tables (the round-3 page fault's lesson) | `copy.rs`, engine `plan_copy`, `step` | `NS_INK2_ECHO_ROWS` (16), `NS_INK2_ECHO_FIX`, `NS_INK2_STEPLOG` | none |
+| the drafter's check: a planned copy chain against the drafter's drafts (its pass runs anyway; ~2.6 ms on the B70): where the drafter, sure of its drafts (its 0.8 gate), parts from the chain within them, the drafter's step goes instead; and every margin x (1 + 2 x the excess of a row's share of a pass, b / a of the steps' fit, over 0.3) | engine `step`, `copy.rs` `fit` | `NS_INK2_ECHO_XCHECK` (default 1) | none |
+| copy passes are decode passes of up to MAXV (16) rows - the machinery the drafter's verify passes already have: the silo's products a column at a time (a 16-row pass's columns bit for bit its one-row passes), the rings written by position, the convolutions' states from the pass's snapshots (`conv_keep`) on a rollback, the greedy tokens picked on the GPU | engine `step` | - | bit for bit (spec-check 2..16) |
+| copy drafts on by default where the file's output head is not BF16 (UD-Q4_K_XL), off for UD-Q8_K_XL (`echo_default`: they do not pay there, below) | engine `echo_default`, `load` | `NS_INK2_ECHO` (1 on, 0 off) | - |
+| `max_verify` is 16 with copy drafts (`nextsycl llm spec-check --rows 2..16`) | lib | - | - |
+
+**What a verify pass costs** (the whole edit on q4kxl, this build's `NS_INK2_ECHO_FIX=N`, a step's wall time from
+`NS_INK2_STEPLOG`, medians; the drafter's steps from the same runs - their pass, without their ~2.6 ms drafter pass):
+
+| rows | 1 (plain) | 2 | 4 | 8 | 12 | 16 | the drafter's 6-row step |
+|---|---|---|---|---|---|---|---|
+| B70 ms a step | 15.39 | 21.36 | 29.66 | 44.50 | 58.38 | 71.54 | 36.6 (5.8 tokens) |
+| against one row | 1 | 1.39 | 1.93 | 2.89 | 3.79 | 4.65 | 2.38 |
+| B70 run tg, every chain at these rows (1,639 tokens) | 126.75 (copies off) | 90.08 | 112.40 | 122.00 | 120.10 | 113.73 | |
+| B65 ms a step | 18.42 | 27.26 | 40.23 | 64.32 | 87.92 | 111.3 | 50.7 |
+| B65 run tg (1,558 tokens) | 96.55 (copies off) | 71.69 | 88.17 | 96.38 | 94.63 | 91.26 | |
+
+A row past the first costs ~0.24 of a one-row pass on the B70 (~0.33 on the B65): each row brings its own 8 of 128 experts in
+each of 48 layer applications (the union kernels read an expert the rows share once). A 16-row copy step keeps a token for 4.8
+ms against the drafter's 6-row step's 6.7 (with its drafter pass) when every guess holds - copies pay only on long sure runs,
+and every fixed width loses to the drafter alone; the planner picks them: the whole edit B70 126.75 -> 152.61 (+20.4%, 73 copy
+steps, 938 of 991 guesses kept), B65 96.55 -> 111.84 (+15.8%), q8kxl B65 77.66 -> 81.04 (+4.4%, 26 copy steps; the first planner).
+It pays on the edits: built.
+
+### Speed: the baseline against this build (server, interleaved)
+
+`bench/ab.sh` as nemochonk's (a test server of the card's registered env: `--ctx 262144,32768` q4kxl, `131072,32768` q8kxl,
+`--parallel 2`; the repeated-request sequence first - chat, the whole edit three times, two variants, code - then the 900-token
+edit, its first 256, prose, the 11K question, the 15K and 60K summaries; greedy, `reasoning_effort` low). Round 1 the baseline
+first, round 2 this build first.
+
+The first planner (the shape, no yield, the ramp from all right guesses, a first copy tried at 0.9), q4kxl on the B70, tg:
+
+| # | task | baseline | first planner | gain | drafts kept / made (DSpark + copies) |
+|---|---|---|---|---|---|
+| 0 | chat | 73.47 / 73.86 | 73.48 / 73.86 | 0.0% | 64 / 88 |
+| 1-3 | whole edit (x 3) | 127.14 / 127.48, 127.11 / 127.43, 127.17 / 127.43 | 146.26 / 146.51, 146.24 / 146.55, 146.22 / 146.41 | +15.0%, +15.0%, +14.9% | 1,357 / 1,391 |
+| 4 | varA | 128.71 / 129.32 | 137.48 / 137.85 | +6.7% | 1,287 / 1,317 |
+| 5 | varB | 131.49 / 132.29 | 166.95 / 167.20 | +26.7% | 1,289 / 1,312 |
+| 6 | code | 108.53 / 110.07 | 112.85 / 113.22 | +3.4% | 167 / 188 |
+| 7 | edit (900) | 116.46 / 116.72 | 123.35 / 123.64 | +5.9% | 682 / 711 |
+| 8 | edit (256) | 104.19 / 104.50 | 106.20 / 106.45 | +1.9% | 178 / 193 |
+| 9 | prose | 74.95 / 76.29 | 75.91 / 76.14 | +0.5% | 78 / 92 |
+| 10 | long | 83.17 / 83.91 | 82.82 / 83.03 | **-0.7%** | 169 / 176 |
+| 11 | doc8k | 66.03 / 66.34 | 66.04 / 66.14 | -0.1% | 139 / 159 |
+| 12 | doc32k | 36.60 / 36.81 | 35.63 / 35.69 | **-2.8%** | 141 / 159 |
+
+q8kxl on the B65, the first planner: the edits +2.5-2.7%, varB +4.1%, code +1.8%, but varA -0.9%, long **-2.7%**, doc32k
+**-3.2%**, prose -0.8%. The texts: 13 of 13 the baseline's bytes in every round of both.
+
+The long documents' losses were single copy steps (`ink/s4.sh`, the step log): in the 60K summary one 16-row chain kept 2 of
+15 guesses (doc32k 36.80 -> 35.55 with that one step), in the 11K question three chains kept 20 of 35. Every row of a pass reads
+the whole context in the full-attention layers, so at 60K a row costs far more than the shape's 0.24 of a pass, and the ramp (3
++ 2 for every right guess in the conversation) had grown on scattered phrase matches. The final planner: the chain's ramp from
+the echo's last wrong guess (3 + 2 for each right guess since), no first-copy exception (the 1.15 margin also needs a copy step
+in the conversation and a yield of at least 0.8), the copy steps' yield (nemochonk's), and a pass's time the larger of the shape's and the conversation's steps fitted as a + b (rows - 1) - the drafter's 2- to
+6-row steps measure what a row costs at the context they run at.
+
+The intermediate builds (q4kxl, B70, two rounds each unless said; tg gain over the baseline): the yield and the ramp from the
+last wrong guess (rounds 3-4) - edits +14.3-14.6%, long -0.5%, doc32k **-1.7%**; with the first copy step at the full margin
+(rounds 5-6) - varA no longer copied (-0.3%), long **-1.6%**, doc32k **-1.7%**; with the drafter's check (round 7, one round) -
+edits +15.7%, varA +22.0%, varB +24.0%, long +0.8%, doc32k **-1.8%** (still one 9-row copy step there: the drafter agreed with
+the chain's first guesses and the chain broke off past them). The 60K summary's step log: a 6-row drafter step 98 ms, a
+one-row step 28.7, so a row costs ~0.48 of a pass there (0.33 at 11K, 0.24 at 1K). **The final planner** adds the drafter's
+check (`NS_INK2_ECHO_XCHECK`: a planned chain against the drafter's drafts - the drafter's pass runs anyway, and where it parts
+from the chain within its own drafts its step goes instead) and a dearer margin where a row is dear: past 0.3 of a pass (the
+steps' fit) every margin grows by twice the excess.
+
+**The final planner** (the last commit), q4kxl on the B70, rounds 9 (baseline first) and 10 (this build first), tg:
+
+| # | task | baseline | this build | gain | drafts kept / made (DSpark + copies) |
+|---|---|---|---|---|---|
+| 0 | chat | 72.31 / 73.82 | 73.85 / 73.85 | +1.1% | 64 / 88 |
+| 1 | whole edit | 126.75 / 127.45 | 148.37 / 148.38 | **+16.7%** | 1,371 / 1,404 |
+| 2 | whole edit again | 127.41 / 127.39 | 147.03 / 147.07 | **+15.4%** | 1,365 / 1,396 |
+| 3 | whole edit again | 127.41 / 127.32 | 148.52 / 148.41 | **+16.6%** | 1,372 / 1,405 |
+| 4 | varA | 128.95 / 129.22 | 157.12 / 157.11 | **+21.7%** | 1,356 / 1,384 |
+| 5 | varB | 131.63 / 132.18 | 163.90 / 163.90 | **+24.3%** | 1,288 / 1,310 |
+| 6 | code | 108.99 / 109.94 | 112.15 / 112.18 | +2.5% | 166 / 187 |
+| 7 | edit (900) | 116.63 / 116.56 | 126.31 / 126.25 | +8.3% | 703 / 732 |
+| 8 | edit (256) | 104.51 / 104.39 | 106.19 / 106.24 | +1.7% | 178 / 193 |
+| 9 | prose | 74.99 / 76.31 | 76.07 / 76.03 | +0.5% | 78 / 92 |
+| 10 | long | 83.34 / 83.93 | 84.45 / 84.43 | +1.0% | 169 / 176 |
+| 11 | doc8k | 66.05 / 66.29 | 66.31 / 66.29 | +0.2% | 139 / 158 |
+| 12 | doc32k | 36.61 / 36.81 | 36.80 / 36.80 | +0.2% | 142 / 158 (no copy step) |
+
+pp unchanged (doc32k 1,306 / 1,317 against 1,317 / 1,317). The texts: 13 of 13 the baseline's bytes in both rounds (and in every
+earlier round). The repeated edits keep their speed in one process (148.4, 147.0, 148.5).
+
+q4kxl on the **B65** (one round, the baseline first; the build of the drafter's check and the dear-row margin, before the last
+commit's chain reach): chat +0.2%, the whole edit 96.80 / 96.87 / 96.86 -> 107.35 / 107.40 / 107.41 (**+10.9%**), varA +9.0%,
+varB +16.7%, code +1.7%, edit (900) +4.9%, edit (256) +1.5%, prose +0.1%, long +0.5%, doc8k 0.0%, doc32k 0.0%; 13 of 13 texts
+the baseline's bytes.
+
+q8kxl on the **B65** (rounds 5 / 6, the same build): chat +0.4%, the whole edit +0.9-1.1%, varA +1.3%, varB +1.9%, code +0.8%, edit
+(900) +0.7%, edit (256) +1.3%, prose -0.8% (no copy step: 88 / 103 drafts kept, the baseline's), long +0.1%, doc8k -0.2%, doc32k
+0.0%; 13 of 13 texts the baseline's bytes.
+
+q8kxl on the **B70** (rounds 1 / 2, the last commit's planner), tg:
+
+| # | task | baseline | this build | gain | drafts kept / made |
+|---|---|---|---|---|---|
+| 0 | chat | 54.79 / 55.89 | 55.89 / 55.90 | +1.0% | 56 / 84 |
+| 1-3 | whole edit (x 3) | 101.96 / 102.42, 102.43 / 102.41, 102.43 / 102.43 | 105.15 / 105.14, 105.13 / 105.16, 105.14 / 105.18 | +2.7-2.9% | 1,341 / 1,375 |
+| 4 | varA | 105.98 / 106.17 | 108.65 / 108.63 | +2.4% | 1,250 / 1,274 |
+| 5 | varB | 107.77 / 107.88 | 110.86 / 110.86 | +2.8% | 1,257 / 1,291 |
+| 6 | code | 73.94 / 74.65 | 73.25 / 73.24 | **-1.4%** | 138 / 156 |
+| 7 | edit (900) | 91.92 / 91.91 | 95.03 / 95.03 | +3.4% | 661 / 691 |
+| 8 | edit (256) | 73.57 / 73.55 | 74.60 / 74.56 | +1.4% | 150 / 166 |
+| 9 | prose | 59.41 / 60.28 | 60.15 / 60.12 | +0.5% | 84 / 100 |
+| 10 | long | 74.02 / 74.33 | 71.99 / 71.97 | **-3.0%** | 178 / 192 |
+| 11 | doc8k | 54.83 / 55.32 | 55.33 / 55.30 | +0.4% | 144 / 162 |
+| 12 | doc32k | 33.32 / 33.61 | 33.60 / 33.60 | +0.4% | 149 / 166 |
+
+**q8kxl does not pay** - its drafter keeps as many of the edit's tokens as q4kxl's, but its dense products and head are BF16
+(float products), so a copy row costs more against its drafter step; it gains 1-3% on the edits and loses on code and the 11K
+question on the B70. So copy drafts are **off by default for a file whose output head is BF16** (the UD-Q8_K_XL card;
+`echo_default`; `NS_INK2_ECHO=1` turns them on), on for UD-Q4_K_XL. The last commit with the cards' env (`ink/s5.sh`, B70,
+`llm generate`): q8kxl logs "no copy drafts by default for this file (its BF16 head ...)", the whole edit 101.52 -> 102.35 and
+the 11K question 73.70 -> 73.97 with the baseline's drafts (1,318 / 1,353; 178 / 191) and ids; q4kxl takes them, the whole edit
+147.48 (the baseline's 126.75 above; 67 copy steps, 881 of 903 guesses kept, 4 chains the drafter turned down), the baseline's
+ids (f1861ff2).
+
+### Which cards
+
+On by default for `inkling-2-mini-q4kxl` (on either card; the engine's default for a file whose head is not BF16), **off by
+default for `inkling-2-mini-q8kxl` and `inkling-2-mini-q8kxl-256k`** (their file's BF16 head: they do not pay there). No card
+sets anything; `NS_INK2_ECHO=0` / `1` overrides either way. Once deployed, the q4kxl card takes copy drafts without a card change.
+
+### Exactness
+
+- **`nextsycl llm spec-check --rows R`** (the edit prompt, 48 greedy tokens one at a time as the reference, then every offset's
+  R-row pass rolled back to its first row, every row's logits compared): q4kxl on the B65 R = 2-16 (every width a copy pass may
+  have), on the B70 R = 2, 8, 16; q8kxl on the B65 R = 2, 6, 8, 12, 16 - **0 rows with any difference** at every width (94 to 528
+  rows a width; worst max|diff| / max|ref| 0.00e0).
+- **Greedy texts**: `llm generate` of the whole edit at fixed 2 / 4 / 8 / 12 / 16-row copy passes and under the planner: the
+  baseline's ids on each card (q4kxl B70 f1861ff2, B65 d8ef7fef; q8kxl B65 c30557d5), the build with `NS_INK2_ECHO=0` the same;
+  the 60K summary and the 11K question with and without copies the same ids (eb8397ab, d4cb4036). Every server round: every text
+  the baseline's bytes (q4kxl B70 13 of 13 in each of rounds 1-7 and 9-10, B65 13 of 13; q8kxl B65 13 of 13 in each of rounds 1-6, B70 13 of 13 in rounds 1-2).
+- Inkling has no vision path in this engine (TODO.md): no picture request to check.
+- At a temperature a copy guess is kept when the sampler's draw (on the GPU, `smp.device()`) for its row is the guess, one draw a
+  committed token, as the drafter's; the t1 rule is unchanged.
+
+### What is left
+
+- **A row's cost**: ~0.24 of a one-row pass on the B70 (0.33 on the B65): each row's 8 of 128 experts in 48 layer applications
+  (the union kernels already read a shared expert once). The drafter's 6-row step keeps ~5.8 tokens on the edit for 2.4 one-row
+  passes and its pass, so a copy step wins only on long sure runs; 32-row passes (past MAXV: the snapshots and every
+  16-column product) were not built.
+- The B65's copy steps cost more against its drafter steps than the B70's (its shape's slope 0.33): the planner measures each
+  card's own copy steps, but the edits gain less there.
+- At a temperature the server draws every request from one stream; a copy step that overshoots `max_tokens` spends more draws
+  than a drafter step would (qwen4's note): the next request's text moves, not its distribution.
+
 ## Quantization choice
 
 - **UD-Q4_K_XL** (17.6 GB, the fast card): the experts in their native NVFP4 (the checkpoint's own format: no loss),

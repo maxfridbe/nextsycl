@@ -759,6 +759,266 @@ Of each, 0.13-0.14 s is copying the matrices from pinned memory; past ~2,500 pat
 materialised a block of rows at a time) dominates - a flash-style XMX attention is the next speed-up. Through the server
 (Q4_K_M): the chart's 628-token prompt read in 1.5 s with its picture, the cat's 3,107 in 7.6 s; tg unchanged (~60).
 
+## Copy drafts (2026-12-26)
+
+The qwen4 engine's echo (docs/ports/qwen4-35b-a3b.md round 11; after the museglimmer engine's, itself after Sneo's Muse Glimmer
+work, MIT) on this engine: when the answer repeats the conversation - an edited file, a quoted passage - the continuation of the
+earlier copy is a draft that costs no drafter pass, and a long one is worth a wide verify pass. Build copy `~/src/nextsycl-g5`
+(baseline = main 19aca1dd's `dist/nextsycl-g5base` + `silo-g5base/`), scripts `~/src/g5-{build,locked,run,memwatch}.sh`, work
+dir `/var/mnt/4TBSSD/g5-work` (`gen.sh` one `llm generate` of a card as registered, `card.py`, `prize.py` the copy analysis and
+the planner's replay, `steps.py` / `byop.py` the step logs and device stamps by part, `nc/s1.sh`..`s4.sh` the checks; `bench/`
+the server A/B: `srv.sh` a test server of a card's registered env - `--ctx` as registered, `--parallel 2` - in container
+`g5-srv-<its GPUs>` on :18990-18992, `ask2.py`, `ab.sh`, `tab.py`, `tasks-g5.json`; outputs `nc/out/`, `bench/results.jsonl`,
+`bench/text-*.txt`). pp =
+prompt tokens / s, tg = generated tokens / s; every task greedy at `reasoning_effort` low.
+
+### Step 1: the prize
+
+The IQ2_XXS B70 card as it is (19aca1dd, `llm generate`, greedy, effort low; the -b70-mtp card's MTP drafts on three tasks),
+the copy analysis of its texts (`prize.py`: "copy >= K" the share of generated positions whose next K tokens are somewhere in the
+context before them, verbatim; "in runs" the tokens inside maximal verbatim runs of at least 8 / 16 / 32). NemoChonk thinks
+before it answers even at effort low: the 900-token edit is ~650 tokens of thinking and the file's first ~250, so the whole edit
+(the same prompt, 1,800 tokens of room: 1,559 generated) is in the table too.
+
+| task | prompt | generated | copy >= 8 / 16 / 32 | in runs >= 8 / 16 / 32 | tg | -b70-mtp tg (drafts kept) |
+|---|---|---|---|---|---|---|
+| **whole edit** | 844 | 1,559 | 51.9% / 45.7% / 40.8% | 908 / 832 / 760 | 63.38 | |
+| edit (900) | 844 | 900 | 22.1% / 15.2% / 10.7% | 266 / 212 / 158 | 63.59 | 78.20 (482 / 707) |
+| code (Python, 256) | 75 | 256 | 12.5% / 8.6% / 2.3% | 46 / 37 / 37 | 63.54 | 87.49 (148 / 193) |
+| chat (200) | 102 | 200 | 5.5% / 0 / 0 | 39 / 0 / 0 | 63.11 | 67.37 (91 / 170) |
+| prose (256) | 44 | 256 | 8.2% / 5.1% / 0 | 28 / 28 / 0 | 63.50 | |
+| long (a 10K-token document question) | 10,349 | 256 | 30.1% / 16.8% / 10.2% | 133 / 73 / 57 | 61.54 (pp 1,326) | |
+| doc8k (a 14K-token summary) | 13,903 | 256 | 12.1% / 5.5% / 0 | 52 / 29 / 0 | 61.00 (pp 1,366) | |
+| doc32k (a 54K-token summary) | 54,348 | 256 | 4.7% / 0.4% / 0 | 26 / 16 / 0 | 58.55 (pp 1,333) | |
+
+The echo's next-token guess at every position of these texts with the true prefix (the whole edit, code, chat, prose, long,
+doc8k, doc32k), by its match's length: 2 tokens 147 of 391 right, 3 91 of 196, 4-5 112 of 180, 6-11 178 of 214 (83%), 12-23 130
+of 144 (90%), 24+ 711 of 718 (99%) - below the qwen4 calibration (`echo::chance`) on the shorter matches, which the planner's
+record of the echo in the conversation scales down where it shows; the table is kept.
+
+**What a verify pass costs** (the whole edit, this build's `NS_NC_ECHO_FIX=N` - every copy chain of N - 1+ guesses verified at N
+rows -, a step's wall time from `NS_NC_STEPLOG`, medians; 9 / 17 / 25 rows from the planner run's steps):
+
+| rows | 1 (plain) | 2 | 4 | 8 | 9 | 16 | 17 | 32 |
+|---|---|---|---|---|---|---|---|---|
+| ms a step | 15.55 | 19.13 | 23.94 | 33.75 | 45.7 | 60.79 | 73.9 | 117.0 |
+| against one row | 1 | 1.23 | 1.54 | 2.17 | 2.94 | 3.91 | 4.75 | 7.52 |
+| ms a token if every guess is kept | 15.55 | 9.6 | 6.0 | 4.2 | 5.1 | 3.8 | 4.3 | 3.7 |
+| run tg, every chain at these rows (1,559 tokens) | 63.4 | 83.0 | 97.8 | 97.6 | | 77.6 | | 52.9 |
+
+By part (device stamps, `NS_NC_PROFILE=gpu NS_PROFILE=gpu`, the fixed runs less their plain steps' share of a copies-off run, ms a
+step; `byop.py`):
+
+| part | 1 row | 8 rows | 16 rows | 32 rows | a row (16 -> 32) |
+|---|---|---|---|---|---|
+| dense products (Q8_0: attention, delta product, shared expert, latent; 8 columns a launch) | 7.74 | 12.14 | 22.49 | 42.57 | +1.26 |
+| routed experts (IQ2_XXS / Q2_K, an entry a row's expert) | 2.16 | 11.42 | 21.42 | 40.97 | +1.22 |
+| router (float32, a row at a time: oneMKL picks its kernel by the row count) | 0.46 | 2.60 | 5.01 | 9.79 | +0.30 |
+| head (Q8_0 262,144 x 3,072) | 1.43 | 1.60 | 3.20 | 6.42 | +0.20 |
+| quantize, attention + indexer, delta product (+ its rollback), streams, the rest | 3.83 | 5.88 | 8.84 | 14.50 | +0.35 |
+| **whole step** | **15.62** | **33.63** | **60.96** | **114.24** | **+3.33** |
+
+A row costs ~0.16 of a one-row pass inside a group of 8 and each group of 8 past the first ~0.77 more (its dense products read the
+matrices again: the decode products take 8 columns a launch); the routed experts (each row its own 10 of 512 a layer) are a third
+of a wide pass, the router a twelfth. 32 rows keep a token for 3.7 ms against a plain step's 15.6. The replay of the logged texts
+under the planner (`prize.py` with this shape, plain decode the other path): whole edit 1.60x (oracle 1.91x), edit (900) 1.17x
+(1.39x), long 1.17x (1.68x), doc8k 1.09x (1.25x), code 1.08x (1.27x), prose 1.04x (1.16x), chat 1.03x (1.17x), doc32k 1.02x
+(1.22x). It pays: built.
+
+### What changed
+
+| change | file | switch | numerics |
+|---|---|---|---|
+| copy drafts: the decoder indexes its conversation (the server's `set_context`: prompt + committed tokens; `generate` the prompt) - `echo.rs`, the qwen4 engine's index and votes | `echo.rs`, engine `Decoder`, lib `set_context` | `NS_NC_ECHO` (default 1) | none: the verify pass decides every token |
+| the planner (deepseek41's / minimaxm3's, `copy.rs`): per step, planned at the end of the step before so the MTP block makes no drafts for a copy step; the echo's chain cut where its expected tokens a millisecond are most - each guess's chance by its match and share scaled by the echo's record in the conversation, a pass's time the measured shape above times the conversation's measured one-row time (its copy steps' own once measured) - against the conversation's measured rate (plain steps, or the MTP block's steps with their draft passes); the guesses past a step's first token scaled by the copy steps' **yield** (tokens committed over expected, from a prior of 8, at most 1); a 1.4 margin until the echo has been right 16 times and as often as it claimed and a copy step has yielded at least 0.8, then 1.15; a first guess at least 0.8 likely, at most 3 guesses + 2 for each guess right since the echo's last wrong one; the chain asked to its full length only when its first guess may pass, a guess at a time while the product of its chances stays at least 0.25; a chain stops before a picture's unit or an id past the vocabulary | `copy.rs`, engine `plan_copy`, `step` | `NS_NC_ECHO_ROWS` (32), `NS_NC_ECHO_FIX`, `NS_NC_STEPLOG` | none |
+| wide verify passes: a copy pass of more rows than the MTP snapshots (every copy pass on a card without the MTP block) runs its rows through the decode products - the quantized rows in groups of 8 (each group its own Q8_1 / split layout: the silo's products take 8 columns a launch and the split layout's offsets are a launch's columns), every product 8 columns a launch, the float32 router a row at a time, the routed experts' entries in one launch (an entry is one row's expert), decode attention (runs of 128 keys; the tiered kernel past the VRAM tier) - instead of the prompt path past 8 rows | engine `decode`, `few`, `quantize_rows`, `matmul`, `gdp`, `attention`, `moe` | (with `NS_NC_ECHO`) | **bit for bit** a one-row pass a row |
+| a wide pass's rollback: each delta-product layer's state and conv inputs before the pass, the pass's q / k / v projections and its gates (the decay, beta after its sigmoid) made in the arena of its GPU at the pass's start (below everything the pass takes, good until the next pass: no VRAM of its own, the load plan, the arenas and the sessions as before); a rollback to row k puts the state and conv inputs back and runs the conv, the L2 norms and the scan over rows 0..k-1 again with the same kernels - the same state, bit for bit; the MTP block's pending row from the pass's kept rows (`vh`: up to 32 rows) | engine `WideGdp`, `Wide`, `pass_in`, `rollback_in` | - | bit for bit |
+| `forward_rows` of 2 ..= `max_verify` rows is a verify pass; `max_verify` is 32 with copy drafts (`nextsycl llm spec-check --rows 2..32`) | engine `forward_rows`, `max_verify` | - | - |
+
+### Speed: the baseline against this build (server, interleaved)
+
+`bench/ab.sh`: a test server a build of the card's registered env (`llm serve FILE --gpu <card's> --ctx <card's> --parallel 2`),
+in one process each: the repeated-request sequence first - chat, the whole edit three times, two fresh variants of it (its
+first line changed: varA, varB), code - then the 900-token edit, its first 256 (edit), prose, the 10K question (long), the 14K
+and 54K summaries (doc8k, doc32k); greedy, `reasoning_effort` low. Round 1 the baseline first, round 2 this build first.
+
+The first planner (no yield, no cap; IQ2_XXS B70 card, `131072` x 2 sessions), tg:
+
+| # | task | baseline | first planner | gain | drafts kept / made |
+|---|---|---|---|---|---|
+| 0 | chat | 63.54 / 64.13 | 65.26 / 65.82 | +2.7% | 16 / 21 |
+| 1 | whole edit | 63.63 / 63.20 | 101.19 / 100.10 | +58.7% | 747 / 770 |
+| 2 | whole edit again | 63.63 / 63.35 | 101.45 / 100.74 | +59.2% | 747 / 770 |
+| 3 | whole edit again | 63.57 / 63.16 | 101.11 / 100.42 | +59.0% | 747 / 770 |
+| 4 | varA | 63.32 / 62.99 | 101.09 / 101.38 | +60.3% | 782 / 810 |
+| 5 | varB | 63.86 / 63.63 | 117.43 / 116.72 | +83.7% | 777 / 796 |
+| 6 | code | 63.81 / 63.69 | 69.05 / 69.10 | +8.4% | 35 / 38 |
+| 7 | edit (900) | 64.04 / 64.08 | 74.99 / 74.54 | +16.7% | 184 / 197 |
+| 8 | edit (256) | 64.11 / 64.01 | 63.67 / 63.48 | -0.8% | 1 / 5 |
+| 9 | prose | 64.22 / 63.44 | 66.93 / 66.85 | +4.8% | 22 / 25 |
+| 10 | long | 61.24 / 61.27 | 72.09 / 71.99 | +17.6% | 58 / 69 |
+| 11 | doc8k | 60.70 / 60.92 | 66.33 / 66.23 | +9.0% | 26 / 28 |
+| 12 | doc32k | 58.51 / 58.31 | 59.24 / 59.55 | +1.7% | 13 / 16 |
+
+pp unchanged (long 1,315 / 1,325 against 1,337 / 1,318; doc32k 1,327 / 1,327 against 1,326 / 1,324). The texts: 13 of 13 the
+baseline's bytes in both rounds. The repeated edits keep their speed (101.1-101.5, 100.1-100.7): the server's two 131,072-token
+sessions are both in VRAM (no session took a host tier), and a copy pass takes no memory of its own.
+
+The -b70-mtp card (`262144,4096`, MTP 2 drafts), the first planner, tg:
+
+| # | task | baseline | first planner | gain | drafts kept / made (MTP + copies) |
+|---|---|---|---|---|---|
+| 0 | chat | 68.66 / 68.65 | 67.72 / 67.67 | **-1.4%** | 95 / 174 |
+| 1-3 | whole edit (x 3) | 87.96 / 87.78, 87.94 / 87.80, 87.90 / 87.77 | 106.56 / 105.66, 106.62 / 107.40, 106.65 / 107.29 | +20.8%, +21.8%, +21.8% | 1,114 / 1,348 |
+| 4 | varA | 87.83 / 88.35 | 107.98 / 109.05 | +23.2% | 1,148 / 1,374 |
+| 5 | varB | 92.37 / 92.42 | 119.91 / 119.63 | +29.6% | 1,004 / 1,153 |
+| 6 | code | 87.93 / 88.07 | 85.38 / 86.11 | **-2.6%** | 154 / 202 |
+| 7 | edit (900) | 78.86 / 78.80 | 83.13 / 83.09 | +5.4% | 514 / 742 |
+| 8 | edit (256) | 74.25 / 74.22 | 74.43 / 74.37 | +0.2% | 130 / 205 |
+| 9 | prose | 69.20 / 70.22 | 71.92 / 71.82 | +3.1% | 125 / 220 |
+| 10 | long | 83.89 / 84.66 | 86.68 / 86.51 | +2.8% | 153 / 191 |
+| 11 | doc8k | 70.99 / 71.31 | 75.15 / 75.04 | +5.5% | 138 / 212 |
+| 12 | doc32k | 70.79 / 71.58 | 71.54 / 71.94 | +0.8% | 138 / 208 |
+
+The texts: 13 of 13 the baseline's bytes in both rounds. It lost on code (-2.6%) and chat (-1.4%) in both rounds, against MTP steps that keep ~2.2
+tokens for ~31 ms (B65 step log, `nc/s6.sh`): after two fully kept chains the ramp let 16- and 32-row chains through, and in
+code and chat the echo's long matches break off after a few tokens (16-row steps keeping 1, 4, 6; 109 ms each against the MTP
+block's ~14.5 ms a token). The record of the echo hardly moved (a chain that breaks off at its fifth guess claims five and was
+right four times). Two changes followed: the copy steps' **yield** - the tokens they committed over the tokens the
+planner expected of them, from a prior of 8 as expected, at most 1 - scales every guess past a step's first token; and after a
+copy step that broke off at its g-th guess the next chains have at most 3 + 2 g guesses, two more for each right guess since
+(the ramp from where it broke). Then (with inkling2's long-context losses, below) the ramp became the echo's run: a chain has at
+most 3 guesses + 2 for each guess right since the echo's last wrong one, on any step - a phrase that only looks like a copy
+starts short as well - and the first-copy exception (a proven echo's first copy step at 0.9 of the margin) went: the 1.15 margin
+now also needs a copy step in the conversation and a yield of at least 0.8 (a conversation's first copy step clears 1.4).
+
+**The final planner** (rounds 3-4 here, the -b70-mtp card's 3-4 and the Q4_K_M card's 1-2 ran the build before the last
+commit, which only asks a chain a guess at a time while its reach stays at least 0.25 - the same cuts in practice; `nc/s10.sh` ran
+the last commit), the IQ2_XXS B70 card, rounds 3 (baseline first) and 4 (this build first), tg:
+
+| # | task | baseline | this build | gain | drafts kept / made |
+|---|---|---|---|---|---|
+| 0 | chat | 63.45 / 63.95 | 68.08 / 68.20 | +7.0% | 16 / 21 |
+| 1 | whole edit | 63.35 / 63.48 | 100.24 / 99.86 | **+57.8%** | 736 / 754 |
+| 2 | whole edit again | 63.56 / 63.53 | 100.15 / 99.79 | **+57.3%** | 736 / 755 |
+| 3 | whole edit again | 63.37 / 63.59 | 100.11 / 99.55 | **+57.3%** | 736 / 755 |
+| 4 | varA | 63.39 / 63.47 | 101.72 / 101.33 | **+60.1%** | 782 / 807 |
+| 5 | varB | 63.81 / 63.87 | 116.88 / 116.66 | **+82.9%** | 772 / 790 |
+| 6 | code | 64.30 / 64.19 | 70.22 / 70.48 | +9.5% | 35 / 38 |
+| 7 | edit (900) | 64.36 / 63.86 | 73.35 / 73.79 | +14.8% | 170 / 180 |
+| 8 | edit (256) | 64.59 / 64.02 | 63.42 / 63.78 | -1.1% | 1 / 4 |
+| 9 | prose | 63.99 / 64.73 | 66.84 / 67.02 | +4.0% | 22 / 24 |
+| 10 | long | 61.56 / 61.54 | 70.46 / 70.32 | +14.4% | 51 / 62 |
+| 11 | doc8k | 61.35 / 61.49 | 66.42 / 66.22 | +8.0% | 26 / 28 |
+| 12 | doc32k | 58.74 / 58.77 | 60.27 / 60.14 | +2.5% | 13 / 16 |
+
+pp unchanged (long 1,354 / 1,331, doc32k 1,306-1,323 both). The texts: 13 of 13 the baseline's bytes in both rounds (and the
+first planner's rounds 1-2). The repeated edits keep their speed in one process (100.2 / 100.2 / 100.1; the variants 101.7,
+116.9). **Edit (256)** - the edit's thinking - loses 1.1%: three short copy steps on code names the thinking quotes, which break off
+at once (`nc/s10.sh`, the step log: 6 / 8 / 6 rows keeping 2 / 1 / 1 tokens, 28-33 ms each against a 15.5 ms one-row step); by
+`llm generate` (the last commit) the baseline 64.32 / 64.57, this build 64.21 / 63.93, this build with copies off 64.67 / 64.55 -
+the index and the planner cost nothing measurable, the three steps ~0.4-1%.
+
+The -b70-mtp card, the final planner, rounds 3 (baseline first) and 4 (this build first), tg:
+
+| # | task | baseline | this build | gain | drafts kept / made (MTP + copies) |
+|---|---|---|---|---|---|
+| 0 | chat | 67.48 / 68.86 | 67.62 / 68.38 | -0.2% | 93 / 173 |
+| 1 | whole edit | 87.49 / 87.99 | 106.59 / 106.79 | **+21.6%** | 1,109 / 1,343 |
+| 2 | whole edit again | 87.92 / 88.06 | 106.71 / 106.69 | **+21.3%** | 1,109 / 1,343 |
+| 3 | whole edit again | 87.85 / 88.13 | 106.85 / 106.68 | **+21.3%** | 1,109 / 1,343 |
+| 4 | varA | 88.15 / 88.01 | 107.90 / 108.24 | **+22.7%** | 1,148 / 1,374 |
+| 5 | varB | 92.17 / 92.72 | 92.18 / 92.14 | -0.3% | 776 / 935 (no copy step) |
+| 6 | code | 87.27 / 88.44 | 89.45 / 89.21 | +1.7% | 156 / 201 |
+| 7 | edit (900) | 78.92 / 79.08 | 82.33 / 82.26 | +4.2% | 522 / 750 |
+| 8 | edit (256) | 74.28 / 74.44 | 74.51 / 74.42 | +0.1% | 130 / 205 |
+| 9 | prose | 69.87 / 70.46 | 71.40 / 71.70 | +2.0% | 125 / 220 |
+| 10 | long | 84.00 / 84.88 | 84.58 / 84.53 | +0.1% | 151 / 190 |
+| 11 | doc8k | 71.00 / 71.49 | 75.14 / 74.90 | +5.3% | 138 / 212 |
+| 12 | doc32k | 71.33 / 71.57 | 72.36 / 71.97 | +1.0% | 138 / 206 |
+
+Code and chat no longer lose (the baseline's own chat runs differ by 2%: 67.48 / 68.86); the price is varB, which the first
+planner took to +29.6% and the final one does not copy at all (its first copy step must clear 1.4 against MTP steps that keep 2.6
+tokens, and the chains the echo's run allows there stay short). The texts: 13 of 13 the baseline's bytes in both rounds.
+
+**The Q4_K_M card over both cards** (`131072` x 2 sessions; B65 layers 0-19, B70 20-39), the final planner, rounds 1 (baseline
+first) and 2 (this build first), tg:
+
+| # | task | baseline | this build | gain | drafts kept / made |
+|---|---|---|---|---|---|
+| 0 | chat | 62.62 / 62.47 | 63.15 / 63.00 | +0.8% | 3 / 4 |
+| 1 | whole edit | 61.47 / 62.28 | 109.27 / 109.04 | **+76.4%** | 723 / 736 |
+| 2 | whole edit again | 62.29 / 62.24 | 109.17 / 109.19 | **+75.3%** | 723 / 736 |
+| 3 | whole edit again | 62.26 / 62.25 | 109.14 / 109.33 | **+75.5%** | 723 / 736 |
+| 4 | varA | 60.58 / 61.42 | 111.80 / 109.66 | **+81.5%** | 705 / 715 |
+| 5 | varB | 61.39 / 61.38 | 121.57 / 121.53 | **+98.0%** | 709 / 720 |
+| 6 | code | 62.45 / 62.52 | 65.33 / 65.34 | +4.6% | 16 / 17 |
+| 7 | edit (900) | 62.36 / 62.32 | 99.84 / 99.70 | **+60.0%** | 537 / 548 |
+| 8 | edit (256) | 62.57 / 62.38 | 62.40 / 62.51 | 0.0% | 4 / 7 |
+| 9 | prose | 62.64 / 62.67 | 59.36 / 59.37 | (-5.3%: see below) | 0 / 0 |
+| 10 | long | 59.56 / 59.61 | 65.49 / 65.51 | +9.9% | 50 / 54 |
+| 11 | doc8k | 56.51 / 56.64 | 60.49 / 57.36 | +4.2% | 6 / 7 |
+| 12 | doc32k | 56.57 / 56.91 | 56.05 / 58.84 | +1.2% | 24 / 25 |
+
+The Q4_K_M file thinks less on the edit (1,134 tokens generated, the whole file), so the edits nearly double. The texts: 13 of 13
+the baseline's bytes in both rounds; spec-check over both cards 0 rows differ (below). **Prose** took no copy step at all (0 / 0),
+and its request's wall time is the baseline's (4.6 s in all four runs): the server's split of it moved - its 44-token prompt read
+in 0.3 s against 0.5, its 256 tokens in 4.3 s against 4.1 - and the short prompts' read times on this two-card server move both
+ways (the warm-up's 21 tokens 0.2 / 0.5 s in round 1, code's 75 tokens 0.5 against 0.3 s in round 2). By itself (`nc/s9.sh`, `llm generate` of the prose prompt on the same two cards,
+in turn) the baseline 62.39 / 62.38, this build 62.81 / 62.76, this build with copies off 62.56 - no slowdown; the 44-token
+prompt read in 0.3 or 1.0 s whatever the build.
+
+**The B65** (GPU 1; the IQ2_XXS card's file, `llm generate`, the first planner): the whole edit 52.87 -> 87.26 (+65%; 851 of 873
+guesses kept), code 53.52 -> 55.83 (+4.3%), the chart picture's question 52.63 -> 53.18; every text the baseline's bytes.
+**The IQ2_XXS 700K card** (`716800,32768`: the long session two-tier, 69,854 positions of its caches in VRAM and 646,946 in pinned
+host memory; run on the B65 with the first planner, rounds 1 / 2): chat 53.87 / 53.85 -> 53.89 / 53.88, the whole edit 53.16 /
+53.05 -> 87.96 / 87.94 (+65.6%) and again 53.16 / 53.15 -> 87.43 / 87.96, code 53.76 / 53.76 -> 56.04 / 56.01 (+4.2%), long
+51.32 / 51.27 -> 63.09 / 63.00 (+22.9%), doc32k 48.23 / 48.62 -> 49.04 / 48.78 (+1.0%); 6 of 6 texts the baseline's bytes.
+
+### Which cards
+
+On by default (`NS_NC_ECHO=1`, the engine's default; no card sets anything) on every nemochonk card: the IQ2_XXS B70 card, the
+Q4_K_M two-card card, the -b70-mtp card (beside the MTP block), and the 700K cards (the IQ2_XXS 700K card measured on the B65;
+the Q4_K_M 700K card not measured - the same engine and session layout as its 128K twin, which gains). `NS_NC_ECHO=0` turns them
+off. Once deployed, every registered nemochonk card takes copy drafts without a card change.
+
+### What is left
+
+- **A wide pass's routed experts**: a third of a wide pass (+1.2-1.3 ms a row on the IQ2_XXS B70), each row's 10 of 512 read by
+  their own entries. A union of the rows' experts (each read once for all its rows, qwen4's `experts_union` in this silo) would
+  lower the slope where the rows share experts.
+- **The dense products' 8 columns a launch**: each group of 8 rows past the first reads the matrices again (~0.77 of a pass: 10.6
+  ms of dense products a group against 7.7 for one row); 16 columns a launch (the per-column sums are the same statements) would
+  save most of a group's re-read on 16- and 32-row passes, if the registers hold.
+- **Thinking that quotes the file**: the edit's first 256 tokens lose ~1% to short copy chains that break off at once (the echo's
+  chance table is the qwen4 bench's; this model's thinking quotes names, not runs). A calibration of its own, or a first copy step
+  only past a longer match, would take them out.
+- **The router** stays a row at a time (oneMKL picks its float32 kernel by the row count: 0.3 ms a row).
+- t1 in the server: a long copy step spends as many of the shared stream's draws as it commits, so a copy step that overshoots
+  `max_tokens` moves the next request's draws (qwen4's note); the acceptance rule is unchanged (draw-and-match).
+- Not measured: the Q4_K_M 700K card (its IQ2_XXS twin was, on the B65), TurboQuant caches with copies (the caches are read as by
+  any decode row; every card keeps them exact), two users paired with copies (the server's two-request rounds take no drafts).
+
+### Exactness
+
+- **`nextsycl llm spec-check --rows R`** (the edit prompt, 48 greedy tokens one at a time as the reference, then every offset's
+  R-row verify pass rolled back to its first row, every row's logits compared): the IQ2_XXS file on the B70, R = 2, 4, 8, 9, 16,
+  32 - **0 rows with any difference** (worst max|diff| / max|ref| 0.00e0; 94 / 180 / 328 / 360 / 528 / 544 rows); on the B65
+  every other width a copy pass may have, R = 3, 5-7, 10-15, 17-31: **0 rows differ** at each (138 to 600 rows a width) - every
+  width from 2 to 32 checked; the Q4_K_M file over both cards (B65 + B70), R =
+  2, 8, 9, 16, 32: **0 rows differ** (94 / 328 / 360 / 528 / 544 rows); the -b70-mtp card's setup (the MTP block loaded, 2 drafts; B65) R = 2, 3 (the MTP snapshots) and 4, 16, 32 (wide passes
+  with the block's rows): **0 rows differ** (94 / 138 / 180 / 528 / 544 rows).
+- **Greedy texts**: `llm generate` of the whole edit at fixed 2 / 4 / 8 / 16 / 32-row copy passes and under the planner (B70):
+  the baseline's ids (md5 3120b48e) every time, and the build with `NS_NC_ECHO=0` the same; the B65 (IQ2_XXS): the whole edit
+  (7f4f8c67), code (124a08ab) and **a chart picture's question** (`--image`, 628 prompt positions; 680896b5; a copy step taken)
+  the baseline's ids; the -b70-mtp card's code and chat on the B65 (step log runs) the baseline's ids; the Q4_K_M card over both
+  cards: the whole edit at fixed 8 / 16-row passes and under the planner the baseline's ids (e7fd8b9d; tg 61.39 -> 108.60, 57 copy
+  steps keeping 723 of 841 guesses). Every server round: every text the baseline's bytes (the IQ2_XXS B70 card 13 of 13 in each of rounds 1-4, the -b70-mtp card 13 of 13 in each of
+  rounds 1-4, the Q4_K_M card 13 of 13 in rounds 1-2, the IQ2_XXS 700K card on the B65 6 of 6 in rounds 1-2: the first planner's and
+  the final one's).
+- At a temperature a copy guess is kept when the sampler's draw for its row is the guess (one draw a committed token), as the MTP
+  block's drafts; the t1 rule is unchanged.
+
 ## Not verified
 
 - Contexts past 716,800 (the 700K cards; the model's own limit is 1,048,576). The needles at 700K are n = 1 a size (3
