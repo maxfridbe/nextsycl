@@ -7,10 +7,12 @@
 use crate::echo;
 
 /// a copy pass's time against a one-row pass, by rows (B70 + B65, the uncensored IQ2 card, the 900-token edit's copy steps
-/// at fixed 2 / 4 / 8 rows: docs/ports/glm53-reap50.md, copy drafts); past the table, the last step's slope
-pub const COPY_SHAPE: [f64; 9] = [0.0, 1.0, 1.45, 2.0, 2.55, 3.1, 3.65, 4.2, 4.75];
-/// the draft block's pass against a one-row pass, before one is measured (its drafter steps cost their verify and this)
-const DRAFT_UNITS: f64 = 0.08;
+/// at fixed 2 / 4 / 8 rows, medians 99 / 194 / 356 ms against 63 ms a one-row step: docs/ports/glm53-reap50.md, copy drafts);
+/// past the table, the last step's slope. Each row brings its own routed experts: ~0.66 of a one-row pass a row
+pub const COPY_SHAPE: [f64; 9] = [0.0, 1.0, 1.57, 2.32, 3.07, 3.73, 4.38, 5.04, 5.7];
+/// the draft block's pass against a one-row pass, before one is measured (its drafter steps cost their verify and this:
+/// a 2-row step with its draft 95-100 ms, a 2-row copy step 99)
+const DRAFT_UNITS: f64 = 0.05;
 /// the running means' weight for a new step
 const EMA: f64 = 0.15;
 /// a copy chain is verified instead of the other path when it is expected to keep this much more a millisecond (a copy
