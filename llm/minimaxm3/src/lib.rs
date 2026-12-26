@@ -41,6 +41,7 @@ pub type ModelResult<T> = std::result::Result<T, Error>;
 
 pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "chunk", env: "NS_MM31_CHUNK", value: "TOKENS", help: "a prompt pass's rows (default 4096: every pass streams the experts that are off the cards once)", at: At::Load },
+    EngineOption { name: "echo", env: "NS_MM31_ECHO", value: "0|1", help: "copy drafts - a chain of guesses that follows an earlier copy of the text in the conversation (an edited file, a quoted passage), verified in one pass of up to 8 rows when it is expected to keep more tokens a millisecond than plain decode or the DSpark drafter (the same tokens either way); default 1", at: At::Load },
     EngineOption { name: "vision", env: "NS_MM31_VISION", value: "FILE|0", help: "the vision tower's mmproj GGUF: pictures in chat (unset or 0: none)", at: At::Load },
     EngineOption { name: "vision-pin", env: "NS_MM31_VISION_PIN", value: "0|1", help: "1: the vision tower's matrices in pinned host memory from the load (a picture without reading the file)", at: At::Load },
     EngineOption { name: "vram-gib", env: "NS_MM31_VRAM_GIB", value: "GIB", help: "VRAM a card may fill with kept experts (default: what is free after the arena, the sessions' caches and a spare)", at: At::Load },

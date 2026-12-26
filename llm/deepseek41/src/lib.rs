@@ -56,6 +56,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "engram-cache", env: "NS_DS41_ENGRAM_CACHE", value: "ROWS", help: "Engram rows kept in host memory (default 262144)", at: At::Load },
     EngineOption { name: "mtp", env: "NS_DS41_MTP", value: "0|1", help: "the DSpark draft towers loaded and drafting (default 0: they cost more than they save on prose)", at: At::Load },
     EngineOption { name: "drafts", env: "NS_DS41_DRAFTS", value: "K", help: "the towers' drafts a verify pass checks (1..7, default 2)", at: At::Load },
+    EngineOption { name: "echo", env: "NS_DS41_ECHO", value: "0|1", help: "copy drafts - a chain of guesses that follows an earlier copy of the text in the conversation (an edited file, a quoted passage), verified in one pass of up to 8 rows when it is expected to keep more tokens a millisecond than plain decode or the towers (the same tokens either way; not with the -fast card's cold skip); default 1", at: At::Load },
     EngineOption { name: "pin-gib", env: "NS_DS41_PIN_GIB", value: "GIB", help: "pinned host memory for experts (default 40)", at: At::Load },
     EngineOption { name: "free-gib", env: "NS_DS41_FREE_GIB", value: "GIB", help: "VRAM each GPU keeps free beyond the plan (default 0.75: 2.4 GiB measured free at the peak)", at: At::Load },
     EngineOption { name: "prefill-chunk", env: "NS_PREFILL_CHUNK", value: "TOKENS", help: "a prompt chunk's tokens (default 2048)", at: At::Load },
