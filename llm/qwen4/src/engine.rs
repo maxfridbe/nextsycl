@@ -439,6 +439,8 @@ pub struct Session {
     last_rows: usize,
     dev_bytes: usize,
     committed: Arc<AtomicUsize>,
+    /// the engine's cells of live sessions (Qwen4::cells), `cap` of them this one's
+    cells: Arc<AtomicUsize>,
     /// the MTP drafter's state (NS_Q4_MTP; its cache is the last of `qsa`)
     mtp: Option<MtpState>,
     /// committed tokens counted against the drafter's part of the vocabulary: (all, outside it)
@@ -494,6 +496,7 @@ impl Drop for Qwen4<'_> {
 impl Drop for Session {
     fn drop(&mut self) {
         self.committed.fetch_sub(self.dev_bytes, Relaxed);
+        self.cells.fetch_sub(self.cap, Relaxed);
     }
 }
 
@@ -863,6 +866,8 @@ pub struct Qwen4<'g> {
     pub load_bytes: u64,
     /// bytes of VRAM the engine holds (weights, the arena, the sessions')
     committed: Arc<AtomicUsize>,
+    /// the cells of the live sessions: what of the load's plan (`ctx_wanted`) is made (Qwen4::session leaves VRAM for the rest)
+    cells: Arc<AtomicUsize>,
     spare: usize,
     kv_mode: String,
     mmvq_experts: bool,
@@ -1150,6 +1155,18 @@ fn fixed_bytes(g: &Geometry, cap: usize, nc: usize, snaps: usize) -> usize {
     gdn + pooled + (g.ple_conv - 1) * g.ple_ngram * g.hc * g.n_embd * 4
 }
 
+/// What a session whose K / V does not fit VRAM (`cap` cells) leaves of the card beside the spare: `floor`
+/// (NS_Q4_KV_RESERVE_GIB), or - when the load's plan (`planned` cells: LoadOptions.kv, every session the server makes)
+/// has cells no live session holds (`made`) besides this one's - what they need as one more session (`need`: its bytes for
+/// that many cells) and RESERVE_SLACK, the larger. Below 256 cells the rest is the plan's per-session pool rows: none
+fn kv_reserve(planned: usize, made: usize, cap: usize, floor: usize, need: impl Fn(usize) -> usize) -> usize {
+    let rest = planned.saturating_sub(made + cap);
+    if rest < 256 { floor } else { floor.max(need(rest) + RESERVE_SLACK) }
+}
+
+/// kv_reserve's margin over the rest's bytes (the driver's rounding of the allocations)
+const RESERVE_SLACK: usize = 128 << 20;
+
 impl<'g> Qwen4<'g> {
     pub fn load(f: &'g Gguf, gpus: &[Arc<Gpu>], o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<Qwen4<'g>> {
         let t0 = std::time::Instant::now();
@@ -1383,6 +1400,7 @@ impl<'g> Qwen4<'g> {
             load_seconds,
             load_bytes: bytes,
             committed,
+            cells: Arc::new(AtomicUsize::new(0)),
             spare,
             kv_mode,
             mmvq_experts,
@@ -1644,7 +1662,7 @@ impl<'g> Qwen4<'g> {
         let cap = max_ctx.max(16);
         let nc = g.n_qsa() + usize::from(self.mtp.is_some());
         let kv = kv_bytes(g, cap, nc);
-        let fixed = fixed_bytes(g, cap, nc, self.vmax()) + self.dflash.as_ref().map_or(0, |d| d.state_bytes()) + self.wide_bytes();
+        let fixed = self.fixed_for(cap);
         let (total, free) = self.gpu.memory()?;
         let committed = self.committed.load(Relaxed);
         let fits = |extra: usize| committed + extra + self.spare <= total as usize && free.is_none_or(|x| extra + self.spare <= x as usize);
@@ -1658,7 +1676,8 @@ impl<'g> Qwen4<'g> {
             _ => !fits(fixed + kv),
         };
         // a host-resident cache keeps its first cells in VRAM where they fit (the silo reads the two tiers): what the card
-        // has beside the states, the spare and NS_Q4_KV_RESERVE_GIB (default 1: another session), whole pools, 4096 cells at least
+        // has beside the states, the spare and the reserve (kv_reserve: NS_Q4_KV_RESERVE_GIB, default 1, or what the rest of
+        // the load's sessions need when that is more), whole pools, 4096 cells at least
         let per_cell = kv_bytes(g, 1, nc);
         // (NS_Q4_KV_DEV_CELLS=N: at most N cells in VRAM - a check of the two tiers on a short prompt, with NS_Q4_KV=host too)
         let most = env_f64("NS_Q4_KV_DEV_CELLS").map_or(usize::MAX, |v| v as usize);
@@ -1669,8 +1688,15 @@ impl<'g> Qwen4<'g> {
         let dc_ok = slots > 0 && self.dcache && self.k.silo.as_ref().is_some_and(|x| x.dcache.is_some()) && self.split_part > 0 && self.sattn_heads < 8;
         let stage_bytes = if slots > 0 { slots * (slot_bytes + 4) + (cap / g.kpool + 2) * 4 + 256 } else { 0 }
             + if dc_ok { g.n_qsa() * ((cap / g.kpool + 2) * 4 + 256) + slots * 8 } else { 0 };
+        // (the rest of the load's plan - LoadOptions.kv: the server's sessions' cells in all - that no live session holds yet:
+        // the server's 32K session beside a 1M one. With the 1 GiB floor alone it landed wholly in pinned host memory once
+        // round 11's room for wide passes grew its states past it: every pass of the server's later requests read K / V over
+        // PCIe, B70 edit tg 258 -> 188)
+        let floor = (env_f64("NS_Q4_KV_RESERVE_GIB").unwrap_or(1.0).max(0.0) * GIB as f64) as usize;
+        let reserve = kv_reserve(self.ctx_wanted, self.cells.load(Relaxed), cap, floor, |c| self.fixed_for(c) + kv_bytes(g, c, nc) + self.topk_scr_bytes(c).unwrap_or(0));
+        let own_topk = self.topk_scr_bytes(cap).unwrap_or(0);
         let ndev = if on_host && self.tiers && (self.kv_mode != "host" || most < usize::MAX) {
-            let reserve = (env_f64("NS_Q4_KV_RESERVE_GIB").unwrap_or(1.0).max(0.0) * GIB as f64) as usize + stage_bytes;
+            let reserve = reserve + stage_bytes + own_topk;
             let room = (total as usize).saturating_sub(committed + fixed + self.spare + reserve).min(free.map_or(usize::MAX, |x| (x as usize).saturating_sub(fixed + self.spare + reserve)));
             let n = (room / per_cell).min(cap).min(most) / g.kpool * g.kpool;
             if n >= 4096.min(most) && n < cap { n } else { 0 }
@@ -1740,15 +1766,16 @@ impl<'g> Qwen4<'g> {
             }
             _ => None,
         };
-        // (8 rows of the top-k's scratch for the session's pools, the graphs' rounding included)
-        let topk_scr = match self.k.silo.as_ref().and_then(|x| x.topk_dec).filter(|_| self.silo_topk && self.topk_dec) {
-            // SAFETY: a size query.
-            Some((tsz, _)) => Some(zeros(unsafe { tsz(8, (g.idx_top / g.kpool) as i64, (graph_pools(cap / g.kpool + 1, g.idx_top / g.kpool) + GRAPH_POOLS) as i64) })?),
+        let topk_scr = match self.topk_scr_bytes(cap) {
+            Some(n) => Some(zeros(n)?),
             None => None,
         };
         self.gpu.sync()?;
         let dev_bytes = fixed + topk_scr.as_ref().map_or(0, |b| b.len) + if on_host { kv_bytes(g, ndev, nc) } else { kv } + if stage.is_some() { stage_bytes } else { 0 };
-        *self.last_tiers.lock().unwrap() = if on_host { (ndev, cap - ndev) } else { (cap, 0) };
+        let tiers = if on_host { (ndev, cap - ndev) } else { (cap, 0) };
+        *self.last_tiers.lock().unwrap() = tiers;
+        eprintln!("[qwen4: a session of {cap} cells: K / V {} cells in VRAM, {} in pinned host memory{}]", tiers.0, tiers.1,
+                  if on_host { format!(" ({:.2} GiB of the card left for the other sessions)", gib(reserve)) } else { String::new() });
         self.committed.fetch_add(dev_bytes, Relaxed);
         let id = self.next_session.fetch_add(1, Relaxed);
         let mtp = match self.mtp.is_some() || self.dflash.is_some() {
@@ -1776,7 +1803,9 @@ impl<'g> Qwen4<'g> {
         };
         let df = self.dflash.as_ref().map(|d| d.state(&self.gpu)).transpose()?;
         self.gpu.sync()?;
-        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), mtp, seen: [0, 0], dprobs: Vec::new(), df, spans: Vec::new(), stage, dc, topk_scr })
+        self.cells.fetch_add(cap, Relaxed);
+        Ok(Session { id, pos: 0, max_ctx, cap, gdn, qsa, ple_hist, prev: [-1, -1], last_rows: 0, dev_bytes, committed: self.committed.clone(), cells: self.cells.clone(), mtp, seen: [0, 0], dprobs: Vec::new(), df,
+                     spans: Vec::new(), stage, dc, topk_scr })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -3593,6 +3622,21 @@ impl<'g> Qwen4<'g> {
         Ok(res)
     }
 
+    /// A session of `cap` cells' VRAM besides its K / V: the states and pooled keys, the DFlash2 drafter's state, the room for
+    /// verify passes past the snapshots
+    fn fixed_for(&self, cap: usize) -> usize {
+        fixed_bytes(&self.g, cap, self.g.n_qsa() + usize::from(self.mtp.is_some()), self.vmax()) + self.dflash.as_ref().map_or(0, |d| d.state_bytes()) + self.wide_bytes()
+    }
+
+    /// A session of `cap` cells' scratch for the silo's decode top-k: 8 rows for its pools, the graphs' rounding included
+    /// (None: no such top-k)
+    fn topk_scr_bytes(&self, cap: usize) -> Option<usize> {
+        let g = &self.g;
+        let (tsz, _) = self.k.silo.as_ref().and_then(|x| x.topk_dec).filter(|_| self.silo_topk && self.topk_dec)?;
+        // SAFETY: a size query.
+        Some(unsafe { tsz(8, (g.idx_top / g.kpool) as i64, (graph_pools(cap / g.kpool + 1, g.idx_top / g.kpool) + GRAPH_POOLS) as i64) })
+    }
+
     /// The most rows a verify pass has: a copy chain's (NS_Q4_ECHO_ROWS) or the drafter's (its snapshots' + 1)
     fn wide_rows(&self) -> usize {
         self.echo_rows.max(self.vmax() + 1)
@@ -4617,6 +4661,25 @@ mod tests {
             *x = if i % 3 == 0 { vec![0xe4] } else { "中文".as_bytes().to_vec() };
         }
         assert_eq!(cjk_block(&p), Some(601));
+    }
+
+    #[test]
+    fn a_long_session_leaves_the_card_to_the_short_one() {
+        // the server's 1M + 32K sessions (LoadOptions.kv: their cells and 4 a session): the 1M one, made first and two-tier,
+        // keeps what a 32K session needs when that is more than the floor; the 32K one (the plan's last) and a session alone
+        // keep the floor
+        let need = |c: usize| (360 << 20) + c * 22_528;
+        let planned = 1_048_576 + 32_768 + 8;
+        let floor = GIB;
+        let long = kv_reserve(planned, 0, 1_048_576, floor, need);
+        assert!(long >= need(32_768) + RESERVE_SLACK && long > floor);
+        assert_eq!(kv_reserve(planned, 1_048_576, 32_768, floor, need), floor);
+        assert_eq!(kv_reserve(1_048_576, 0, 1_048_576, floor, need), floor);
+        // a session past the plan, or a floor above the rest's need: the floor
+        assert_eq!(kv_reserve(planned, 1_048_576, 65_536, floor, need), floor);
+        assert_eq!(kv_reserve(planned, 0, 1_048_576, 4 * GIB, need), 4 * GIB);
+        // made in the other order (the short one first), the long one keeps the floor: nothing else is planned
+        assert_eq!(kv_reserve(planned, 32_768, 1_048_576, floor, need), floor);
     }
 
     #[test]
