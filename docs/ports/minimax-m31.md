@@ -1213,3 +1213,122 @@ the same pattern and within the limits: a card too (`minimax-m3.1-flash-iq2xxs-v
   this round, then `nextsycl models refresh minimax-m3.1-flash-iq1m-draft` (its NS_MM31_DRAFT moves to the q4_K file) and `nextsycl models pull`
   the new ids (their files are already on the drive and are linked, not downloaded). A build without this round's catalog change would take the
   registered Q8_0 drafter's path for the new cards (another entry's NS_MM31_DRAFT); with it they get the q4_K file or none.
+
+## Copy drafts (2026-12-26)
+
+The qwen4 engine's echo (docs/ports/qwen4-35b-a3b.md round 11; after the museglimmer engine's, itself after Sneo's Muse Glimmer
+work, MIT): when the answer repeats the conversation, the continuation of the earlier copy is a draft that costs no drafter pass.
+Measured on the plain IQ1_M card (`minimax-m3.1-flash-iq1m`, as registered: both cards, B65 first, `NS_MM31_PIN_GIB=40`, 32K)
+and its -draft card. Build copy, scripts and work dir as deepseek41's copy drafts (docs/ports/deepseek41-1214.md):
+`/var/mnt/4TBSSD/g4-work/mm31/` (`gen.sh`, `s1.sh`, `spec.sh`), `bench/` (`srv.sh mm31`, `ab.sh`). pp = prompt tokens / s, tg =
+generated tokens / s; greedy, `--effort low` / `reasoning_effort` low.
+
+### Step 1: the prize
+
+| task | prompt | generated | copy >= 8 / 16 / 32 | in runs >= 8 / 16 / 32 | plain tg | -draft tg |
+|---|---|---|---|---|---|---|
+| edit (900) | 1,001 | 881 | 88.4% / 82.9% / 73.3% | 826 / 818 / 770 | 8.86 | 8.73 (746 / 750 drafts kept) |
+| code (Python, 256) | 222 | 256 | 7.8% / 0 / 0 | 62 / 0 / 0 | 11.71 | |
+| chat (200) | 247 | 200 | 0 | 0 | 14.30 | |
+| long (10.4K question, 256) | 10,434 | 256 | 30.5% / 5.5% / 0 | 150 / 59 / 0 | 10.65 (pp 385) | |
+
+The echo's first guess (true prefix): 2-token matches 43 of 78 right, 3 41 of 65, 4-5 71 of 95, 6-11 125 of 151, 12-23 93 of
+100, 24+ 679 of 684.
+
+**What a verify pass costs** (the plain card, the edit, `NS_MM31_ECHO_FIX=N`, a step's wall time from `NS_MM31_STEPLOG`, medians;
+5-7 rows from the planner run's steps):
+
+| rows | 1 (plain) | 2 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|
+| ms a step | 114-143 | 184.8 | 316.1 | ~345 (1 step) | ~533 (1) | ~629 (2) | 755-770 |
+| against one row | 1 | 1.59 | 2.72 | ~3.0 | ~4.6 | ~5.4 | 6.5 |
+| tokens kept a step | 1 | 1.97 | 3.76 | | | | 6.88 |
+| ms a token | ~117 | 98.1 | 87.5 | | | | 111.6 |
+| run tg (881 tokens) | 8.86 | 10.10 | 11.28 | | | | 8.89 |
+
+Up to 4-5 rows a row costs ~0.57 of a one-row pass; past that nearly a whole one (a multi-row pass reads no experts ahead - the
+guesser runs for one-token passes - and its distinct experts outgrow the free VRAM places). Rows of 2-7-row passes are a
+one-token pass's rows (`spec-check --rows 2..7`: 0 differ); **an 8-row pass's are not** (spec-check `--rows 8`: every row differs,
+up to 4.9e-2 of the logits' range, no top-1 change in 264 rows) - the copy drafts stop at 7 rows. The -draft card (6 drafts: up to
+7 rows) stays inside the exact widths; its passes of 6-7 rows cost ~4.6-5.4 one-row passes, which is why its 746 of 750 drafts
+kept on the edit bring nothing (8.73 against 8.86 tg).
+
+The replay (`prize.py`, the shape above): edit 1.39x, code 1.02x, long 1.05x, chat 1.00x (oracle 1.43x / 1.12x / 1.27x / 1.00x).
+
+### What changed
+
+| change | file | switch | numerics |
+|---|---|---|---|
+| copy drafts: the decoder indexes its conversation (the server's `set_context`; `generate` the prompt), the qwen4 engine's echo (`echo.rs`) | `echo.rs`, engine `Decoder`, lib `set_context` | `NS_MM31_ECHO` (default 1) | none |
+| the planner (deepseek41's, `copy.rs`): per step, before the drafter's pass (a copy step makes none: its features wait in the session, the lazy feed), the echo's chain cut where its expected tokens a millisecond are most with the measured shape above (so chains end at 3-5 guesses), against the conversation's measured steps (plain, or the drafter's whole step); a 1.4 margin until the echo has been right 16 times in the conversation, 1.15 after - a proven echo's first copy step tried at 0.75 (until a copy step is measured its time comes from the other path's steps over the shape); a first guess 0.8+ likely; at most 3 guesses + 2 a right one so far; a chain stops before a picture's position | `copy.rs`, engine `plan_copy`, `step` | `NS_MM31_ECHO_ROWS` (7), `NS_MM31_ECHO_FIX`, `NS_MM31_STEPLOG` | none |
+| copy passes are the drafter's verify pass (`pass` of [token, guesses], each kept when the token drawn for its row is the guess, `rollback` to the rows kept) | engine `step` | - | bit for bit at 2-7 rows (spec-check) |
+| `max_verify` is 7 with copy drafts (it was 1: spec-check ran 2-row passes only) | lib | - | - |
+
+### Speed: the baseline against this build (server, interleaved)
+
+`bench/srv.sh mm31`: a test server of the card's registered env (`llm serve ... --gpu all --ctx 32768 --parallel 2`), the tasks
+at t0 with `reasoning_effort` low (edit900, edit, code, chat, long = a 10.4K-token document question, prose); round 1 the
+baseline first, round 2 this build first, tg:
+
+| task | baseline | **this build** | gain | copy drafts kept / made |
+|---|---|---|---|---|
+| **edit900** | 8.18 / 8.17 | **9.92 / 9.96** | **+21.6%** | 588 / 599 |
+| **edit (256)** | 7.90 / 7.89 | **11.55 / 11.59** | **+46.5%** | 183 / 183 |
+| **code (Python)** | 9.51 / 9.51 | **9.93 / 9.95** | **+4.5%** | 20 / 22 |
+| **long (10.4K question)** | 9.43 / 9.43 | **9.75 / 9.77** | **+3.5%** | 48 / 70, 50 / 73 |
+| chat | 10.37 / 10.38 | 10.43 / 10.44 | +0.6% | 0 / 0 |
+| prose | 12.86 / 12.84 | 12.88 / 12.92 | +0.4% | 0 / 0 |
+
+pp unchanged (long 290 / 290 against 291 / 290). The edit's first 256 tokens gain most: they are the file's unchanged head,
+where the cold first tokens would otherwise each read their experts from the drive.
+
+A third round (the final build, d2a471fc; baseline first) agrees: edit900 8.22 -> 9.97, code 9.43 -> 9.93, chat 10.50 -> 10.52, long
+9.33 -> 9.64, prose 12.94 -> 12.94; over the three rounds edit900 +21.5%, code +4.8%, long +3.4%, chat +0.4%, prose +0.3%.
+
+**The -draft card** takes (almost) no copy steps, and that is right: there a 4-row copy pass costs ~663 ms (316 on the plain card:
+every pass of the -draft card captures the drafter's features, and the drafter's 1.2 GB is out of the stores), while its drafter's
+7-row steps keep 7 of 7 tokens on the edit at ~1,000 ms - 143 ms a token against the copy's 166. The planner first priced copies
+from the drafter's steps over the shape (no copy was ever tried: rounds with d62ec9ed); now a proven echo tries one (1fc6dfb2,
+d2a471fc: at 3/4 of the expected rate), measures it and stops (`llm generate` with the step log: 1 copy step, 43 drafter steps).
+Server rounds (round 1 baseline first with the first planner, round 3 this build first with the final one; the box's other load
+moved this card's numbers by up to 7% between rounds):
+
+| task | baseline | this build | drafts kept / made |
+|---|---|---|---|
+| edit900 | 7.48 / 6.94 | 7.49 / 6.96 | 746 / 750 (the baseline's) |
+| edit (256) | 7.51 / 7.62 | 7.45 / 7.62 | 221 / 221 |
+| code | 8.08 / 7.54 | 8.02 / 8.17 | 153 / 162 |
+| chat | 6.62 / 6.11 | 6.59 / 6.64 | 6 / 6 |
+| long | 6.95 / 6.61 | 6.92 / 6.40 | 165 / 172 |
+
+The texts: 5 of 5 the baseline's bytes. Measured here, the -draft card is slower than the plain card on every task (edit900 7.5
+against 8.2, chat 6.6 against 10.4, long 7.0 against 9.4); its summary's gains (code and documents +9-20%) are not what this
+bench sees today. A round between these (with the 1.0-margin build) was lost to the box's load (load average 13 from another
+job) and to **a stall of the baseline -draft card**: its code request (after edit900 and edit, server of 07f53d5b) made no progress
+for 10 minutes - one engine thread at 100% CPU, the other threads in futex waits, no file reads, the B70 at 100% busy and 88 W -
+until the test server was stopped (`podman stop`, SIGKILL after 30 s; both cards came back at 0 MiB). Not reproduced; the log is
+`/var/mnt/4TBSSD/g4-work/mm31/stall-mdbase2.txt`.
+
+### Exactness
+
+- **`nextsycl llm spec-check --rows R`** (the edit prompt, 40 tokens, the plain card): R = 2, 3, 4, 5, 6, 7 - **0 rows with any
+  difference** (78 / 114 / 148 / 180 / 210 / 238 rows); R = 8: every row differs (worst 4.85e-2), so copy passes stop at 7.
+- **Greedy texts**: `llm generate` of the edit at fixed 2 / 4 / 8-row copy passes and under the planner: the baseline's ids (md5
+  da302f97; the 8-row run too, by luck of the margins - not a check). Every server round: every text the baseline's bytes
+  (the plain card 6 of 6 in rounds 1-2, 5 of 5 in round 3; the -draft card 5 of 5).
+- **Temperature 1**: `llm generate --temp 1 --seed 7` on the edit (300 tokens, the plain card): the same ids as the baseline's
+  (8285ca82; tg 8.45 -> 10.48) - a copy guess is kept when the sampler's own draw for its row is the guess, one draw a committed
+  token.
+
+### What is left
+
+- **Rows past 4-5.** A multi-row pass reads no experts ahead and its distinct experts outgrow the free places: a row past the
+  fifth costs nearly a whole pass. Reads ahead for every row of a pass (the guesser's next-layer routing for each row) would
+  lift the cap the shape puts on copy chains, and on the drafter's.
+- **The 8-row pass** is not a one-token pass row for row (spec-check `--rows 8`); which product changes path at 8 columns was not
+  found. Copies stop at 7; the drafter never reaches 8.
+- **The -draft card's depth.** Its 6 drafts make 7-row passes that cost ~5.4 one-row passes; on the copy-heavy edit its 746 of
+  750 drafts kept gain nothing. A stop by the same shape (at most 3-4 drafts where the drafter is not sure of more) would likely
+  pay; the card's `NS_MM31_DRAFTS=6` is the user's setting and was not changed. Copy drafts are on in the -draft cards by default
+  (they replace the drafter's step where they win).
+- At a temperature the server's shared stream moves after a long copy step (deepseek41's note).
