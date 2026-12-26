@@ -666,12 +666,14 @@ pub struct Decoder {
     planned: bool,
     chain: Vec<crate::echo::Vote>,
     plan: crate::copy::Plan,
+    /// the tokens the planner expects the planned copy step to commit (its yield's measure)
+    copy_exp: f64,
 }
 
 impl Decoder {
     pub fn new(logits: Vec<f32>, mtp: bool) -> Decoder {
         Decoder { logits: Some(logits), next: None, mtp, drafts: Vec::new(), drafted: 0, accepted: 0, echo: None, copy: None, planned: false, chain: Vec::new(),
-                  plan: crate::copy::Plan::default() }
+                  plan: crate::copy::Plan::default(), copy_exp: 0.0 }
     }
     pub fn after(next: u32, mtp: bool) -> Decoder {
         Decoder { logits: None, next: Some(next), ..Decoder::new(Vec::new(), mtp) }
@@ -2933,6 +2935,9 @@ impl<'g> NemoChonk<'g> {
             if fed {
                 d.plan.record(&chain, &out);
                 d.plan.note(copy.is_some(), rows_n, out.len(), ms);
+                if let Some(c) = &copy {
+                    d.plan.note_copy(d.copy_exp, c.len(), out.len());
+                }
                 if let Some(f) = &self.steplog {
                     use std::io::Write;
                     let kind = if copy.is_some() { "copy" } else if rows_n > 1 { "mtp" } else { "plain" };
@@ -2984,6 +2989,7 @@ impl<'g> NemoChonk<'g> {
             None => d.plan.cut(&ch, depth, drafting),
         };
         let pick = (k > 0).then(|| ch[..k].iter().map(|v| v.tok).collect());
+        d.copy_exp = d.plan.expect(&ch, k);
         d.chain = ch;
         pick
     }
