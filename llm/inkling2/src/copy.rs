@@ -40,6 +40,10 @@ const YIELD_PRIOR: f64 = 8.0;
 const LIN_EMA: f64 = 0.1;
 /// the fit is read once its steps' rows vary this much (the variance of rows - 1)
 const LIN_VAR: f64 = 0.5;
+/// past this share of a pass a row costs (the fit's b / a: ~0.24 at 1K, ~0.33 at 11K, ~0.48 at 60K on the B70) every margin grows
+/// by ROW_DEAR times the excess: a chain that breaks off wastes its rows, and there a row is half a pass
+const ROW_SHARE: f64 = 0.3;
+const ROW_DEAR: f64 = 2.0;
 
 /// A conversation's planner measurements
 #[derive(Clone, Copy, Debug, Default)]
@@ -110,18 +114,25 @@ impl Plan {
     pub fn pass_ms(&self, t: usize) -> f64 {
         let unit = if self.n_copy > 0 { self.unit_copy } else { self.unit };
         let by_shape = shape(t) * unit;
+        match self.fit() {
+            Some((a, b)) => by_shape.max(a + b * t.saturating_sub(1) as f64),
+            None => by_shape,
+        }
+    }
+
+    /// The conversation's steps fitted as ms = a + b (rows - 1), once their rows vary enough
+    pub fn fit(&self) -> Option<(f64, f64)> {
         let [w, sx, sy, sxx, sxy] = self.lin;
         if w <= 0.0 {
-            return by_shape;
+            return None;
         }
         let (mx, my) = (sx / w, sy / w);
         let var = sxx / w - mx * mx;
         if var < LIN_VAR {
-            return by_shape;
+            return None;
         }
         let b = (sxy / w - mx * my) / var;
-        let a = my - b * mx;
-        by_shape.max(a + b * t.saturating_sub(1) as f64)
+        Some((my - b * mx, b))
     }
 
     /// The drafter's pass after a step (its drafts for the next one), ms
@@ -210,7 +221,8 @@ impl Plan {
         }
         let other = self.base_tok / (self.base_ms + if drafts { self.draft_ms } else { 0.0 });
         let proven = trust >= 0.95 && self.right >= COPY_PROVEN && self.n_copy > 0 && yld >= YIELD_PROVEN;
-        let margin = if proven { COPY_MARGIN_PROVEN } else { COPY_MARGIN };
+        let dear = self.fit().filter(|(a, _)| *a > 0.0).map_or(0.0, |(a, b)| (b / a - ROW_SHARE).max(0.0));
+        let margin = if proven { COPY_MARGIN_PROVEN } else { COPY_MARGIN } * (1.0 + ROW_DEAR * dear);
         if bk > 0 && best > margin * other { bk } else { 0 }
     }
 }
@@ -385,6 +397,29 @@ mod tests {
         let between = (1..400).map(|i| 1.0 + i as f64 * 0.01).find(|&b| at(1, 20.0, b) > 0 && at(0, 0.0, b) == 0);
         let b = between.expect("a strength between the margins");
         assert_eq!(at(1, 8.0, b), 0);
+    }
+
+    #[test]
+    fn where_a_row_costs_half_a_pass_the_margin_grows() {
+        // the drafter's steps keeping 2.5 tokens: 27 ms a pass and 16 ms a row (60K) against 15 ms and 3.6 a row (1K); a chain of
+        // 6-11-token matches (each right ~0.9 of the time) is copied at the short context, not at the long one
+        let ch = [echo::Vote { tok: 1, share: 1.0, len: 8, count: 1 }; 8];
+        let run = |one: f64, row: f64| {
+            let mut p = Plan::default();
+            for i in 0..30 {
+                let r = 1 + i % 6;
+                p.note(false, r, 3, one + row * (r - 1) as f64);
+            }
+            p.base_tok = 2.5;
+            p.right = 100.0;
+            p.claimed = 100.0;
+            p.earned = 200.0;
+            p
+        };
+        let short = run(15.0, 3.6);
+        let long = run(27.0, 16.0);
+        assert!(short.cut(&ch, 8, true) > 0);
+        assert_eq!(long.cut(&ch, 8, true), 0);
     }
 
     #[test]
