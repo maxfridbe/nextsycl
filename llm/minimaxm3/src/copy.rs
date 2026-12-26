@@ -13,8 +13,14 @@ pub const COPY_SHAPE: [f64; 9] = [0.0, 1.0, 1.45, 2.0, 2.55, 3.1, 3.65, 4.2, 4.7
 const DRAFT_UNITS: f64 = 0.08;
 /// the running means' weight for a new step
 const EMA: f64 = 0.15;
-/// a copy chain is verified instead of the other path when it is expected to keep this much more a millisecond
-const COPY_MARGIN: f64 = 1.15;
+/// a copy chain is verified instead of the other path when it is expected to keep this much more a millisecond (a copy
+/// pass's rows cost most of a token each, and an early one brings cold experts: a conversation's first copies need a
+/// clear win - a short repeated phrase is not a copy)
+const COPY_MARGIN: f64 = 1.4;
+/// the margin once the echo has been right COPY_PROVEN times in the conversation and as often as it claimed (a copy in
+/// progress)
+const COPY_MARGIN_PROVEN: f64 = 1.15;
+const COPY_PROVEN: f64 = 16.0;
 /// a copy chain's first guess needs at least this chance (a match of 6+ tokens whose votes mostly agree)
 const COPY_FIRST: f32 = 0.8;
 /// a conversation's first copy chain has at most this many guesses, two more for every echo guess right in it so far
@@ -119,7 +125,8 @@ impl Plan {
             }
         }
         let other = self.base_tok / (self.base_ms + if drafts { self.draft_ms.max(DRAFT_UNITS * self.unit) } else { 0.0 });
-        if bk > 0 && best > COPY_MARGIN * other { bk } else { 0 }
+        let margin = if trust >= 0.95 && self.right >= COPY_PROVEN { COPY_MARGIN_PROVEN } else { COPY_MARGIN };
+        if bk > 0 && best > margin * other { bk } else { 0 }
     }
 }
 
