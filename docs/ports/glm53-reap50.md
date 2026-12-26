@@ -424,3 +424,117 @@ REAP-50 IQ3_M:
 | 32K | 1,108.8 | 19.17 | 1,093.0 | 18.83 | -1.1% [-2.1, -0.2] | -2.1% [-3.5, -0.7] |
 | 128K | 1,078.4 | 17.12 | 1,060.2 | 16.09 | -1.8% [-2.0, -1.5] | -6.0% [-6.6, -5.5] |
 | 256K | 925.8 | 14.88 | 913.5 | 15.10 | -1.3% [-1.5, -1.0] | +1.4% [+0.8, +2.1] |
+
+## Copy drafts (2026-12-26)
+
+The qwen4 engine's echo (docs/ports/qwen4-35b-a3b.md round 11; after the museglimmer engine's, itself after Sneo's Muse Glimmer
+work, MIT) beside the draft block: when the answer repeats the conversation, the continuation of the earlier copy is a draft that
+costs no draft-block pass. Measured on the uncensored IQ2 card (`glm-5.3-flash-uncensored`, as registered: `--gpu 0,1`, 64K;
+MTP on, 1 draft, the stop 0.7,0.6). Build copy, scripts and work dir as deepseek41's copy drafts (docs/ports/deepseek41-1214.md):
+`/var/mnt/4TBSSD/g4-work/glm/` (`gen.sh`, `s1.sh`), `bench/` (`srv.sh glm`, `ab.sh`). pp = prompt tokens / s, tg = generated
+tokens / s; greedy, `--effort low` / `reasoning_effort` low.
+
+### Step 1: the prize
+
+The card as it is (07f53d5b, `llm generate`, greedy, effort low, MTP as served), the copy analysis of its texts (`prize.py`, as
+deepseek41's), and the engine's own prompt lookup (`NS_NGRAM=4`: the 3-gram's earlier follower, 4 drafts, 5-row passes with
+snapshots) on the edit:
+
+| task | prompt | generated | copy >= 8 / 16 / 32 | in runs >= 8 / 16 / 32 | tg (MTP drafts kept) |
+|---|---|---|---|---|---|
+| edit (900) | 819 | 808 | 93.4% / 88.5% / 78.6% | 790 / 790 / 790 | 18.56 (399 / 403); `NS_NGRAM=4` 18.55 (602 / 642 lookups kept) |
+| code (Python, 256) | 71 | 256 | 0.8% / 0 / 0 | 16 / 0 / 0 | 20.58 (101 / 112) |
+| chat (200) | 99 | 200 | 0 | 0 | 23.10 (77 / 90) |
+| long (10.7K question, 256) | 10,707 | 256 | 37.5% / 9.0% / 0 | 169 / 98 / 0 | 19.21 (100 / 105), pp 804 |
+
+The echo's first guess over these texts with the true prefix: 2-token matches 33 of 74 right, 3 32 of 48, 4-5 53 of 72, 6-11 91 of
+122 (75%), 12-23 97 of 100, 24+ 672 of 678.
+
+**What a verify pass costs** (the edit, this build's `NS_GLM_ECHO_FIX=N`, a step's wall time from `NS_GLM_STEPLOG`, medians):
+
+| rows | 1 (plain) | 2 (MTP: + the draft block's pass) | 2 (copy) | 4 (copy) | 8 (copy, wide) | 16 |
+|---|---|---|---|---|---|---|
+| ms a step | 62-65 | 95-100 | 99.3 | 193.5 | 355.9 | not built (~10.9 one-row passes by the slope) |
+| against one row | 1 | 1.5 | 1.57 | 3.07 | 5.7 | |
+| tokens kept a step | 1 | 2.0 | 1.99 | 3.93 | 7.66 | |
+| ms a token | 63 | 47-50 | 51.2 | 49.8 | 47.1 | |
+| run tg (808 tokens) | | 18.56 (as served) | 19.06 | 19.89 | 20.95 | |
+
+A row costs ~0.66 of a one-row pass here (each row's 8 of 288 experts a layer, most of the 12,096 off the cards), more than on
+deepseek41, and the draft block's two-row step already keeps two tokens at 1.5 one-row times: a copy step
+of 8 rows keeps a token for 0.74 one-row times against MTP's 0.77. The prize is the edit's MTP steps that run slower than their
+median (the drive-bound first tokens, the edit's points) and the passes saved: this build's first planner (deepseek41's shape and
+margins) 21.29 (+14.7%). The engine's
+own lookup (`NS_NGRAM`, 3-gram, 4 drafts) gains nothing (18.55): its 5-row passes cost 3.7 one-row times for 4.7 tokens and it
+drafts wherever a 3-gram repeats. 16 rows: ~10.9 for up to 16 tokens, ~0.68 a token at best against 8 rows' 0.74 - not built.
+
+### What changed
+
+| change | file | switch | numerics |
+|---|---|---|---|
+| copy drafts: the decoder indexes its conversation (the server's `set_context`; with the draft block loaded), the qwen4 engine's echo (`echo.rs`) | `echo.rs`, engine `Decoder` | `NS_GLM_ECHO` (default 1) | none |
+| the planner (deepseek41's, `copy.rs`): per step, planned at the end of the step before so the draft block makes no draft for a copy step (its pending rows go into its cache at the next pass's start, as after a two-request batch); the measured shape above; the rate it must beat the draft block's steps (verify + its draft pass); a 1.4 margin until the echo has been right 16 times in the conversation (counted on every step), none after; a first guess 0.8+ likely; at most 3 guesses + 2 a right one so far | `copy.rs`, engine `plan_copy`, `step` | `NS_GLM_ECHO_ROWS` (8), `NS_GLM_ECHO_FIX`, `NS_GLM_STEPLOG` | none |
+| wide verify passes: past the sessions' KDA snapshots (`max_drafts()`, 1 as served), a pass of up to 8 rows keeps each KDA layer's state and convolutions' last inputs before it (in the first snapshot slot) and its convolution inputs and scan inputs (q, k, v, the decay factors, beta: ~1.8 MB a layer a session at 8 rows, in the load plan's reserve); a rollback to row k puts the state back and scans rows 0..k-1 again with the same kernel (`ns_kda_scan` is sequential over rows: the state after row k-1 the pass's), the convolutions' last inputs from the inputs before the pass and the kept rows | engine `WideKda`, `run_layers`, `rollback_wide` | - | bit for bit (spec-check) |
+| the indexer ring (8 slots, slot pos % 8) after a wide pass: a row 8 past an earlier position takes its slot, so a rollback to fewer than 3 rows would have lost the next pool's first keys (the "3+-row verify passes drifted" of the ring's own comment, at 6-8 rows) - the ring before the pass is kept and the slots of the positions before the pass put back | engine `Wide::Mla`, `rollback_wide` | - | fixes what 6-8-row passes would break |
+| `max_verify` is 8 with copy drafts (spec-check `--rows 2..8`) | lib | - | - |
+
+### Speed: the baseline against this build (server, interleaved)
+
+`bench/srv.sh glm`: a test server of the card's registered env (`llm serve ... --gpu 0,1 --ctx 65536 --parallel 2`, MTP on, a
+fresh copy of its expert profile), the tasks at t0 with `reasoning_effort` low (as deepseek41's bench: edit900, edit, code, chat,
+long = a 10.7K-token document question, doc8k = a 14.3K-token summary, rscode, prose). Rounds 1 (baseline first) and 2 (this
+build first) with a 1.15 margin once the echo is proven, tg:
+
+| task | baseline | this build | gain | drafts kept / made (MTP + copies) |
+|---|---|---|---|---|
+| edit900 | 18.50 / 18.46 | 19.59 / 19.85 | +6.7% | 533 / 536, 563 / 566 |
+| edit (256) | 19.48 / 19.48 | 19.55 / 19.51 | +0.3% | 130 / 130 (no copy step) |
+| code | 21.94 / 21.89 | 22.11 / 21.84 | +0.3% | 120 / 125 |
+| chat | 21.83 / 22.12 | 22.35 / 22.08 | +1.1% | 71 / 87 |
+| long | 20.13 / 20.00 | 20.27 / 20.16 | +0.7% | 102 / 106 |
+| doc8k | 19.86 / 19.78 | 19.96 / 19.81 | +0.3% | 101 / 120 |
+| rscode | 21.04 / 21.12 | 21.25 / 21.09 | +0.4% | 131 / 136 |
+| prose | 21.59 / 21.65 | 21.82 / 21.61 | +0.4% | 74 / 89 |
+
+Only the edit takes copy steps (every other task's drafts are the baseline's MTP drafts, the same counts); the others' +0.3-1.1%
+is round 1's order (the second server of a round a little faster: round 2 alone is within 0.3%). pp unchanged (long 842 / 842
+against 859 / 841). The REAP-50 IQ3_M card (`glm-5.3-flash-reap50-iq3m`, one round, baseline first): edit900 22.98 -> 24.30
+(+5.7%), code 24.06 -> 24.20, chat 21.58 -> 21.77; the texts the same.
+
+The margin then went (ea5f678b: none once the echo is proven - the first planner, which priced copies lower, had taken +14.7% on
+the edit). Rounds 3 (this build first) and 4 (baseline first), the final build, tg:
+
+| task | baseline | **this build** | gain | drafts kept / made (MTP + copies) |
+|---|---|---|---|---|
+| **edit900** | 18.45 / 18.45 | **20.68 / 20.82** | **+12.5%** | 679 / 686 |
+| **edit (256)** | 19.47 / 19.49 | **21.43 / 21.53** | **+10.3%** | 211 / 212 |
+| code | 21.88 / 21.91 | 21.73 / 21.93 | -0.3% | 120 / 125, 119 / 125 |
+| chat | 22.11 / 22.14 | 22.02 / 22.21 | 0.0% | 71 / 87 |
+| long | 20.08 / 20.06 | 20.20 / 20.37 | +1.1% | 105 / 109, 106 / 110 |
+| prose | 21.95 / 22.02 | 21.84 / 22.04 | -0.2% | 74 / 89 |
+
+pp unchanged (long 767-850 both, the spread of the first server after a load). The texts: 6 of 6 the baseline's bytes in both
+rounds.
+
+### Exactness
+
+- **`nextsycl llm spec-check --rows R`** (the edit prompt, 40 tokens): R = 8 (wide passes, the rollback's scan again) and 2 (the
+  snapshot path) - **0 rows with any difference** (264 / 78 rows, worst max|diff| / max|ref| 0.00e0).
+- **Greedy texts**: `llm generate` of the edit at fixed 2 / 4 / 8-row copy passes and under the planner: the baseline's ids
+  (md5 25797783). Every server round: every text the baseline's bytes (8 of 8 in rounds 1-2, 6 of 6 in rounds 3-4, 3 of 3 on
+  the REAP-50 card).
+- At a temperature the draft block keeps its speculative sampling (its draft drawn from its own distribution, kept with
+  min(1, p / q)); a copy guess is a point draft, kept when the sampler's draw for its row is the guess. Both are exact in
+  distribution, but they spend the sampler's draws differently, so a seeded text at a temperature is another sample than the
+  baseline's (as MTP's already is against plain decoding).
+
+### What is left
+
+- A row costs ~0.66 of a one-row pass (each row brings its own 8 of 288 routed experts): the draft block's 2-row
+  step is almost as good per token as an 8-row copy step, so copies win only on long sure runs. Cheaper wide rows (the experts
+  a pass's rows share read once, guessed ahead for every row) would make 16-row passes worth building.
+- The engine's own prompt lookup (`NS_NGRAM`, off by default) is now beside the echo and loses to it everywhere measured (it
+  drafts on any repeated 3-gram, 5-row passes at most); it could go.
+- Not measured: the REAP-50 cards' long contexts (256K-1M: the wide room is per session, ~60 MB at 8 rows), `NS_DRAFTS=2|3`
+  (the snapshots then cover 3-4 rows and wide passes start later), TurboQuant latents with copies (the verify rows read the
+  caches as one-token passes do, as with MTP).
