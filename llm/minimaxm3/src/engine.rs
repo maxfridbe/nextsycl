@@ -876,8 +876,9 @@ fn echo_on() -> bool {
     *V.get_or_init(|| std::env::var("NS_MM31_ECHO").map_or(true, |v| v != "0"))
 }
 
-/// the most rows a copy chain's verify pass has (NS_MM31_ECHO_ROWS, default and most 8: the decode path's widest pass)
-const ECHO_MAX: usize = 8;
+/// the most rows a copy chain's verify pass has (NS_MM31_ECHO_ROWS, default and most 7): passes of 2-7 rows give each row a
+/// one-token pass's logits (spec-check: 0 differ), an 8-row pass does not (up to 4.9e-2 of the logits' range)
+const ECHO_MAX: usize = 7;
 
 /// Counters of the expert store since load
 #[derive(Default)]
@@ -1893,7 +1894,7 @@ impl<'g> MiniMax<'g> {
             },
             None => None,
         };
-        // copy drafts: verify passes of up to NS_MM31_ECHO_ROWS rows (the decode path's widest, 8)
+        // copy drafts: verify passes of up to NS_MM31_ECHO_ROWS rows (7: the widest whose rows are one-token rows)
         let echo_rows = if echo_on() { std::env::var("NS_MM31_ECHO_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(ECHO_MAX).min(ECHO_MAX) } else { 0 };
         if echo_rows >= 2 {
             log(format!("NS_MM31_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows"));
