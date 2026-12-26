@@ -29,6 +29,7 @@
 //! MXFP4, which the shared ones lack), prompt passes through half GEMMs of the expanded matrices.
 
 use std::ffi::c_int;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -504,6 +505,38 @@ struct Snaps {
     of: Option<(u64, usize, usize)>,
 }
 
+/// A delta-product layer's room for a copy chain's verify pass ("wide": more rows than the MTP snapshots, NS_NC_ECHO), in
+/// the arena of its GPU (made at the pass's start, below everything the pass takes; good until the next pass): the state
+/// and conv inputs before the pass, the pass's conv inputs (its q, k, v projections [rows][..]) and its gates (the decay a
+/// head [rows][heads], beta [rows][updates x heads] after its sigmoid). A rollback to row k puts the state and conv inputs
+/// back and runs the conv and the scan over rows 0..k again - the same kernels on the same rows: the same state, bit for bit
+struct WideGdp {
+    pre_s: DevBuf,
+    pre_conv: DevBuf,
+    q: DevBuf,
+    k: DevBuf,
+    v: DevBuf,
+    eg: DevBuf,
+    beta: DevBuf,
+}
+
+/// The wide room of the pass that made it: per delta-product layer (in layer order), and whose pass it is (session, first
+/// position, rows)
+struct Wide {
+    layers: Vec<WideGdp>,
+    of: Option<(u64, usize, usize)>,
+}
+
+/// the most rows a copy chain's verify pass has (NS_NC_ECHO_ROWS): past DEC rows ("wide") the decode products take the
+/// rows DEC at a time, so each row's numbers are a one-row pass's
+const WIDE_MAX: usize = 32;
+
+/// Whether decoders index their conversation for copy drafts: NS_NC_ECHO (default 1; 0 off)
+fn echo_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_NC_ECHO").map_or(true, |v| v != "0"))
+}
+
 /// NS_NC_MTP: a GGUF of the same model whose MTP block (blk.<layers>) drafts for a file without one (the stock MXFP4_MOE
 /// file's for the aimlapi edit); unset or 0: none
 fn mtp_sidecar() -> Option<std::path::PathBuf> {
@@ -625,18 +658,35 @@ pub struct Decoder {
     drafts: Vec<u32>,
     pub drafted: u64,
     pub accepted: u64,
+    /// copy drafts (NS_NC_ECHO): the conversation indexed (its prompt and committed tokens, the pending one last; None: off,
+    /// or no context given), the copy chain planned for the next step and whether that plan is made, the echo's chain
+    /// it was cut from (the record), the planner's measurements
+    echo: Option<crate::echo::Echo>,
+    copy: Option<Vec<u32>>,
+    planned: bool,
+    chain: Vec<crate::echo::Vote>,
+    plan: crate::copy::Plan,
 }
 
 impl Decoder {
     pub fn new(logits: Vec<f32>, mtp: bool) -> Decoder {
-        Decoder { logits: Some(logits), next: None, mtp, drafts: Vec::new(), drafted: 0, accepted: 0 }
+        Decoder { logits: Some(logits), next: None, mtp, drafts: Vec::new(), drafted: 0, accepted: 0, echo: None, copy: None, planned: false, chain: Vec::new(),
+                  plan: crate::copy::Plan::default() }
     }
     pub fn after(next: u32, mtp: bool) -> Decoder {
-        Decoder { logits: None, next: Some(next), mtp, drafts: Vec::new(), drafted: 0, accepted: 0 }
+        Decoder { logits: None, next: Some(next), ..Decoder::new(Vec::new(), mtp) }
     }
     pub fn pending(&mut self) -> Option<u32> {
         self.drafts.clear();
+        self.copy = None;
+        self.planned = false;
         self.next.take()
+    }
+    /// The conversation so far (its prompt and what is committed; a pending token is its last): copy drafts (NS_NC_ECHO)
+    pub fn set_context(&mut self, tokens: &[u32]) {
+        if echo_on() {
+            self.echo = Some(crate::echo::Echo::new(tokens));
+        }
     }
 }
 
@@ -722,7 +772,18 @@ pub struct NemoChonk<'g> {
     drafts: usize,
     /// the verify passes' delta-product snapshots (under `work`)
     snaps: Mutex<Snaps>,
-    /// the trunk's normed outputs of the last pass's rows (up to DEC: a rollback's pending state)
+    /// a copy chain's verify pass's room (under `work`)
+    wide: Mutex<Wide>,
+    /// the rows a pass takes through the decode products: DEC, or a copy chain's verify pass's while it runs (the products
+    /// then take the rows DEC at a time)
+    few: AtomicUsize,
+    /// copy drafts (NS_NC_ECHO): the most rows a copy chain's verify pass has (0 off), the timing aid's fixed rows
+    /// (NS_NC_ECHO_FIX), the steps / drafts / accepted so far, a line a step (NS_NC_STEPLOG=FILE)
+    echo_rows: usize,
+    echo_fix: Option<usize>,
+    echo_count: Mutex<(u64, u64, u64)>,
+    steplog: Option<Mutex<std::fs::File>>,
+    /// the trunk's normed outputs of the last pass's rows (up to DEC, or a copy pass's rows: a rollback's pending state)
     vh: DevBuf,
     next_id: std::sync::atomic::AtomicU64,
     /// the prompt pass's experts on XMX in the silo (NS_NC_MOE_XMX=0: expanded one at a time, then the GEMM)
@@ -1166,7 +1227,16 @@ impl<'g> NemoChonk<'g> {
                 snap_layers.push((DevBuf::f32(gpu, drafts * (g.conv - 1) * g.conv_dim())?, DevBuf::f32(gpu, drafts * g.gheads * 128 * g.gdv)?));
             }
         }
-        let vh = DevBuf::f32(&lastg, DEC * g.n_embd)?;
+        // copy drafts (NS_NC_ECHO): their verify passes' rows (their room is taken from the arenas pass by pass: the load plan,
+        // the arenas and the sessions as without them)
+        let echo_rows = if echo_on() {
+            std::env::var("NS_NC_ECHO_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(WIDE_MAX).min(WIDE_MAX).min(chunk)
+        } else {
+            0
+        };
+        let echo_rows = if echo_rows < 2 { 0 } else { echo_rows };
+        let wide_rows = echo_rows.max(DEC);
+        let vh = DevBuf::f32(&lastg, wide_rows * g.n_embd)?;
         let mut devs = Vec::with_capacity(gpus.len());
         for (gpu, &(lb, le)) in gpus.iter().zip(&bounds) {
             gpu.sync()?;
@@ -1175,8 +1245,8 @@ impl<'g> NemoChonk<'g> {
             tp.write(0, &bytes((0..=chunk as i32).map(|r| r * g.used as i32).collect()))?;
             let seq = DevBuf::new(gpu, chunk * g.used * 4)?;
             seq.write(0, &bytes((0..(chunk * g.used) as i32).collect()))?;
-            let cols = DevBuf::new(gpu, DEC * g.used * 4)?;
-            cols.write(0, &bytes((0..(DEC * g.used) as i32).map(|j| j / g.used as i32).collect()))?;
+            let cols = DevBuf::new(gpu, wide_rows * g.used * 4)?;
+            cols.write(0, &bytes((0..(wide_rows * g.used) as i32).map(|j| j / g.used as i32).collect()))?;
             let slots = if (lb..le).any(|l| host[l]) { Some(DevBuf::new(gpu, SLOT_EXPERTS * slot_w as usize)?) } else { None };
             let tq = match kvq {
                 Some(q) => {
@@ -1211,9 +1281,15 @@ impl<'g> NemoChonk<'g> {
                     kvq.map_or("exact (half; NS_KV_QUANT=off)".to_string(), |q| format!("TurboQuant {q} (NS_KV_QUANT)")), rows.all(), rows.k, rows.v, rows.i,
                     ((g.count_mixer(Mixer::Attn) + usize::from(drafts > 0)) * rows.all()) as f64 / 1024.0));
         let vision = open_vision(f, &g, &devs[0].gpu, devs[0].arena.len(), log)?;
+        if echo_rows > 0 {
+            log(format!("NS_NC_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows (past {DEC} the decode products {DEC} rows at a time)"));
+        }
+        let echo_fix = std::env::var("NS_NC_ECHO_FIX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 2).map(|v| v.min(echo_rows.max(2)));
+        let steplog = std::env::var("NS_NC_STEPLOG").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new);
         let n_devs = devs.len();
         Ok(NemoChonk { g, file: f, kv_total: kv.0, kvq, kv_rows: rows, devs, layer_dev, staging: Mutex::new(Vec::new()), k, silo, layers, head_read, output, embd, work: Mutex::new(()), chunk, mtp,
-                       drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), vh, next_id: 0.into(),
+                       drafts, snaps: Mutex::new(Snaps { layers: snap_layers, of: None }), wide: Mutex::new(Wide { layers: Vec::new(), of: None }),
+                       few: AtomicUsize::new(DEC), echo_rows, echo_fix, echo_count: Mutex::new((0, 0, 0)), steplog, vh, next_id: 0.into(),
                        moe_xmx: std::env::var("NS_NC_MOE_XMX").map_or(true, |v| v != "0"),
                        prof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())),
                        gprof: std::env::var("NS_NC_PROFILE").is_ok_and(|v| v == "gpu").then(|| GProf {
@@ -1281,16 +1357,21 @@ impl<'g> NemoChonk<'g> {
 
     /// NS_NC_PROFILE's table: each kernel's share, the costliest first
     pub fn profile_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.echo_rows >= 2 {
+            let (st, d, a) = self.copy_counts();
+            out.push(format!("[copy drafts: {a} of {d} accepted, {st} copy steps]"));
+        }
         let p = match (&self.prof, &self.gprof) {
             (Some(p), _) => p,
             (None, Some(gp)) => &gp.table,
-            _ => return Vec::new(),
+            _ => return out,
         };
         let m = p.lock().unwrap();
         let total: f64 = m.values().map(|v| v.0).sum();
         let mut v: Vec<_> = m.iter().collect();
         v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
-        let mut out = vec![format!("profile: {total:.3} s in kernels (each waited for)")];
+        out.push(format!("profile: {total:.3} s in kernels (each waited for)"));
         out.extend(v.iter().map(|(k, (s, n))| format!("  {k:<34} {s:>8.3} s {:>5.1}% {n:>8} calls {:>8.1} us/call", 100.0 * s / total.max(1e-9), 1e6 * s / *n as f64)));
         // each GPU's prompt arena: its size, the most a pass took, the requests that did not fit (allocated apart)
         for d in &self.devs {
@@ -1343,14 +1424,32 @@ impl<'g> NemoChonk<'g> {
         Ok(Q8 { std: q, split: None })
     }
 
-    /// y [t, w.rows] = x [t, w.cols] . W^T (`xq`: x quantized when done already)
-    fn matmul(&self, w: &Mat, x: &DevBuf, xq: Option<&Q8>, t: usize, y: &DevBuf) -> Result<()> {
+    /// Whether a pass of `t` rows takes the decode products (Q8_1 rows, a float32 matrix a row at a time): up to DEC rows, or
+    /// a copy chain's verify pass's rows while it runs (the products then take them DEC at a time: each row's numbers a
+    /// one-row pass's); else the prompt path (half GEMMs)
+    fn decode(&self, t: usize) -> bool {
+        t <= self.few.load(Relaxed)
+    }
+
+    /// x [t, cols] for the decode products: its rows quantized DEC at a time (each group its own Q8: the products'
+    /// widest launch, and the split layout's offsets are a launch's columns); one group up to DEC rows
+    fn quantize_rows(&self, x: &DevBuf, cols: usize, t: usize) -> Result<Vec<Q8>> {
+        let mut v = Vec::with_capacity(t.div_ceil(DEC));
+        for r0 in (0..t).step_by(DEC) {
+            // SAFETY: rows r0.. of x [t, cols].
+            v.push(self.quantize(unsafe { x.fp().add(r0 * cols) }, cols, (t - r0).min(DEC))?);
+        }
+        Ok(v)
+    }
+
+    /// y [t, w.rows] = x [t, w.cols] . W^T (`xq`: x quantized when done already, `quantize_rows`' groups)
+    fn matmul(&self, w: &Mat, x: &DevBuf, xq: Option<&[Q8]>, t: usize, y: &DevBuf) -> Result<()> {
         let k = self.k;
         let (n, kk) = (w.rows as i64, w.cols as i64);
         if w.ty == GType::F32 {
             // decode rows one at a time: oneMKL picks its kernel by the row count, so a verify pass's rows would not be
             // the one-token passes' (the router's logits, and with them the experts chosen)
-            if t <= DEC {
+            if self.decode(t) {
                 for r in 0..t {
                     // SAFETY: row r of x [t, cols], the matrix [rows, cols] float32, row r of y [t, rows].
                     self.op("gemm", || unsafe { (k.gemm)(self.raw(), 1, n, kk, x.fp().add(r * w.cols), kk, w.buf.fp(), y.fp().add(r * w.rows), n, 0) })?;
@@ -1360,29 +1459,39 @@ impl<'g> NemoChonk<'g> {
             // SAFETY: x [t, cols], the matrix [rows, cols] float32, y [t, rows].
             return self.op("gemm", || unsafe { (k.gemm)(self.raw(), t as i64, n, kk, x.fp(), kk, w.buf.fp(), y.fp(), n, 0) });
         }
-        if t > DEC {
+        if !self.decode(t) {
             return self.matmul16(w, x, t, y);
         }
         let own;
-        let q = match xq {
+        let qs = match xq {
             Some(q) => q,
             None => {
-                own = self.quantize(x.fp(), w.cols, t)?;
-                &own
+                own = self.quantize_rows(x, w.cols, t)?;
+                &own[..]
             }
         };
+        if qs.len() != t.div_ceil(DEC) {
+            return Err(e(format!("a {}x{} product of {t} rows given {} quantized groups", w.rows, w.cols, qs.len())));
+        }
         let code = w.ty.code() as c_int;
         // SAFETY: arithmetic only.
-        if let (Some(s), Some(sp)) = (self.silo, q.split.as_ref()) {
-            if unsafe { (s.mmvq_supported)(code, kk) } != 0 {
-                let name = if self.profiling() { format!("mmvq {} {}x{} t{t}", w.ty.name(), w.rows, w.cols) } else { String::new() };
-                // SAFETY: the matrix in its blocks, x's two layouts, y [t, rows].
-                return self.op(&name, || unsafe { (s.mmvq)(self.raw(), code, w.buf.ptr(), q.std.ptr(), sp.ptr(), y.fp(), kk, n, t as i64) });
+        let silo = self.silo.filter(|s| unsafe { (s.mmvq_supported)(code, kk) } != 0);
+        for (gi, q) in qs.iter().enumerate() {
+            let r0 = gi * DEC;
+            let c = (t - r0).min(DEC);
+            // SAFETY: rows r0.. of y [t, rows].
+            let yg = unsafe { y.fp().add(r0 * w.rows) };
+            if let (Some(s), Some(sp)) = (silo, q.split.as_ref()) {
+                let name = if self.profiling() { format!("mmvq {} {}x{} t{c}", w.ty.name(), w.rows, w.cols) } else { String::new() };
+                // SAFETY: the matrix in its blocks, the group's two layouts, its rows of y.
+                self.op(&name, || unsafe { (s.mmvq)(self.raw(), code, w.buf.ptr(), q.std.ptr(), sp.ptr(), yg, kk, n, c as i64) })?;
+                continue;
             }
+            let name = if self.profiling() { format!("mmvq shared {} {}x{} t{c}", w.ty.name(), w.rows, w.cols) } else { String::new() };
+            // SAFETY: the matrix in its blocks, the group's Q8_1 blocks, its rows of y.
+            self.op(&name, || unsafe { (k.mmvq)(self.raw(), code, w.buf.ptr(), q.std.ptr(), yg, kk, n, c as i64) })?;
         }
-        let name = if self.profiling() { format!("mmvq shared {} {}x{} t{t}", w.ty.name(), w.rows, w.cols) } else { String::new() };
-        // SAFETY: the matrix in its blocks, x's Q8_1 blocks, y [t, rows].
-        self.op(&name, || unsafe { (k.mmvq)(self.raw(), code, w.buf.ptr(), q.std.ptr(), y.fp(), kk, n, t as i64) })
+        Ok(())
     }
 
     /// A stored matrix's `elems` values (from `src`) expanded to half into `dst`: the silo's expansion where it has the
@@ -1487,30 +1596,45 @@ impl<'g> NemoChonk<'g> {
     }
 
     /// A gated delta-product layer on h [t, n_embd]: its output [t, n_embd]
-    /// `snap`: where the state after each row but the last goes (a verify pass's: its conv's, its scan's)
+    /// `snap`: where the state after each row but the last goes (a verify pass's: its conv's, its scan's); `wide`: a copy
+    /// chain's verify pass's room (the state and conv inputs before the pass kept, the pass's conv inputs and gates made
+    /// there)
     #[allow(clippy::too_many_arguments)]
-    fn gdp(&self, m: &Gdp, conv: &DevBuf, s: &DevBuf, h: &DevBuf, t: usize, snap: Option<(&DevBuf, &DevBuf)>) -> Result<DevBuf> {
+    fn gdp(&self, m: &Gdp, conv: &DevBuf, s: &DevBuf, h: &DevBuf, t: usize, snap: Option<(&DevBuf, &DevBuf)>, wide: Option<&WideGdp>) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
-        let hq8 = if t <= DEC { Some(self.quantize(h.fp(), g.n_embd, t)?) } else { None };
+        let hq8 = if self.decode(t) { Some(self.quantize_rows(h, g.n_embd, t)?) } else { None };
+        let hq8 = hq8.as_deref();
         let (dq, dk, dv) = (m.q.rows, m.k.rows, m.v.rows);
         let cd = g.conv_dim();
-        let q = self.arena().f32(t * dq)?;
-        let kr = self.arena().f32(t * dk)?;
-        let vr = self.arena().f32(t * dv)?;
-        self.matmul(&m.q, h, hq8.as_ref(), t, &q)?;
-        self.matmul(&m.k, h, hq8.as_ref(), t, &kr)?;
-        self.matmul(&m.v, h, hq8.as_ref(), t, &vr)?;
+        let (q, kr, vr) = match wide {
+            Some(w) => (w.q.view(0, t * dq * 4)?, w.k.view(0, t * dk * 4)?, w.v.view(0, t * dv * 4)?),
+            None => (self.arena().f32(t * dq)?, self.arena().f32(t * dk)?, self.arena().f32(t * dv)?),
+        };
+        self.matmul(&m.q, h, hq8, t, &q)?;
+        self.matmul(&m.k, h, hq8, t, &kr)?;
+        self.matmul(&m.v, h, hq8, t, &vr)?;
         let alpha = self.arena().f32(t * g.gheads)?;
-        let beta = self.arena().f32(t * g.updates * g.gheads)?;
-        self.matmul(&m.alpha, h, hq8.as_ref(), t, &alpha)?;
-        self.matmul(&m.beta, h, hq8.as_ref(), t, &beta)?;
+        let beta = match wide {
+            Some(w) => w.beta.view(0, t * g.updates * g.gheads * 4)?,
+            None => self.arena().f32(t * g.updates * g.gheads)?,
+        };
+        self.matmul(&m.alpha, h, hq8, t, &alpha)?;
+        self.matmul(&m.beta, h, hq8, t, &beta)?;
         let z = self.arena().f32(t * g.gheads * g.gdv)?;
-        self.matmul(&m.z, h, hq8.as_ref(), t, &z)?;
+        self.matmul(&m.z, h, hq8, t, &z)?;
         let co = self.arena().f32(t * cd)?;
-        let eg = self.arena().f32(t * g.gheads)?;
+        let eg = match wide {
+            Some(w) => w.eg.view(0, t * g.gheads * 4)?,
+            None => self.arena().f32(t * g.gheads)?,
+        };
         let o = self.arena().f32(t * g.gheads * g.gdv)?;
         let (ti, hh) = (t as i64, g.gheads as i64);
         let (cs, ss) = snap.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |x| (x.0.fp(), x.1.fp()));
+        if let Some(w) = wide {
+            // the state and conv inputs before the pass (a rollback's start)
+            w.pre_conv.copy_within(0, conv, 0, conv.len)?;
+            w.pre_s.copy_within(0, s, 0, s.len)?;
+        }
         // SAFETY: the buffers as named in nc.h.
         unsafe {
             self.op("gdp conv", || (k.gdp_conv)(self.raw(), q.fp(), kr.fp(), vr.fp(), dq as i64, dk as i64, dv as i64, conv.fp(), m.conv_w.fp(), co.fp(), ti,
@@ -1534,15 +1658,16 @@ impl<'g> NemoChonk<'g> {
     fn attention(&self, a: &Attn, kv: &Kv, stage: Option<&Stage>, h: &DevBuf, t: usize, p0: usize, tap: Tap, l: usize) -> Result<DevBuf> {
         let (kc, vc, ikc) = (&kv.k, &kv.v, &kv.ik);
         let (g, k) = (&self.g, self.k);
-        let hq8 = if t <= DEC { Some(self.quantize(h.fp(), g.n_embd, t)?) } else { None };
+        let hq8 = if self.decode(t) { Some(self.quantize_rows(h, g.n_embd, t)?) } else { None };
+        let hq8 = hq8.as_deref();
         let q = self.arena().f32(t * g.heads * g.head)?;
         let kr = self.arena().f32(t * g.head)?;
         let vr = self.arena().f32(t * g.head)?;
-        self.matmul(&a.q, h, hq8.as_ref(), t, &q)?;
-        self.matmul(&a.k, h, hq8.as_ref(), t, &kr)?;
-        self.matmul(&a.v, h, hq8.as_ref(), t, &vr)?;
+        self.matmul(&a.q, h, hq8, t, &q)?;
+        self.matmul(&a.k, h, hq8, t, &kr)?;
+        self.matmul(&a.v, h, hq8, t, &vr)?;
         let ik = self.arena().f32(t * g.idx_head)?;
-        self.matmul(&a.idx.k, h, hq8.as_ref(), t, &ik)?;
+        self.matmul(&a.idx.k, h, hq8, t, &ik)?;
         self.layer_norm(&ik, &a.idx.k_norm, &a.idx.k_norm_b, &ik, t, g.idx_head)?;
         tap(&format!("attn_q-{l}"), &q)?;
         tap(&format!("attn_k-{l}"), &kr)?;
@@ -1551,7 +1676,7 @@ impl<'g> NemoChonk<'g> {
         // TurboQuant caches: the silo's kernels and this GPU's tables (keys, values, indexer keys)
         let tq = self.kvq.zip(self.silo).zip(self.dev().tq.as_ref()).map(|((q, s), tabs)| (q, s, tabs));
         if let Some((bits, silo, tabs)) = tq {
-            return self.attention_tq(a, kv, stage, h, hq8.as_ref(), t, p0, bits, silo, tabs, [&q, &kr, &vr, &ik], tap, l);
+            return self.attention_tq(a, kv, stage, h, hq8, t, p0, bits, silo, tabs, [&q, &kr, &vr, &ik], tap, l);
         }
         match &kv.host {
             Some(hk) if p0 + t > kv.dev => {
@@ -1587,7 +1712,7 @@ impl<'g> NemoChonk<'g> {
             let iq = self.arena().f32(t * g.idx_heads * g.idx_head)?;
             self.matmul(&a.idx.q_b, &hn, None, t, &iq)?;
             let iw = self.arena().f32(t * g.idx_heads)?;
-            self.matmul(&a.idx.proj, h, hq8.as_ref(), t, &iw)?;
+            self.matmul(&a.idx.proj, h, hq8, t, &iw)?;
             let sel = self.arena().bytes(t * g.top_k * 4)?;
             let rb = (SCORE_BYTES / (n_kv * 4)).clamp(1, t);
             let score = self.arena().f32(rb * n_kv)?;
@@ -1609,7 +1734,7 @@ impl<'g> NemoChonk<'g> {
             None
         };
         // the keys cut in runs of 512 for a prompt, 128 for decode rows (more work-groups a row)
-        let split = if t > DEC { 512 } else { 128 };
+        let split = if self.decode(t) { 128 } else { 512 };
         let most = if sel.is_some() { n_kv.min(g.top_k) } else { n_kv };
         // SAFETY: arithmetic only.
         let sc = unsafe { (k.attn_scratch)(t as i64, g.heads as i64, most as i64, split) } as usize;
@@ -1631,7 +1756,7 @@ impl<'g> NemoChonk<'g> {
                 })?;
             }
             // a prompt pass past the VRAM tier: its rows' host picks staged once, then read from VRAM
-            (Some(hk), Some(st)) if t > DEC && !selp.is_null() => self.attend_staged(kv, hk, st, &q, selp, p0, split, &att, &part, 0, t)?,
+            (Some(hk), Some(st)) if !self.decode(t) && !selp.is_null() => self.attend_staged(kv, hk, st, &q, selp, p0, split, &att, &part, 0, t)?,
             // decode rows: the ~2 K picks a row read in place over PCIe
             (Some(hk), _) => {
                 // SAFETY: as above; the host tier's device views.
@@ -1652,7 +1777,7 @@ impl<'g> NemoChonk<'g> {
     /// attention over the codes in the rotated space, its output rotated back by the values'. The same picks, tiers, stage
     /// and runs as the exact path. `x`: the rows' q [t][16][256], k, v [t][256], indexer keys [t][128] (layer-normed)
     #[allow(clippy::too_many_arguments)]
-    fn attention_tq(&self, a: &Attn, kv: &Kv, stage: Option<&Stage>, h: &DevBuf, hq8: Option<&Q8>, t: usize, p0: usize, bits: KvQuant, silo: &ffi::Silo,
+    fn attention_tq(&self, a: &Attn, kv: &Kv, stage: Option<&Stage>, h: &DevBuf, hq8: Option<&[Q8]>, t: usize, p0: usize, bits: KvQuant, silo: &ffi::Silo,
                     tabs: &[DevBuf; 3], x: [&DevBuf; 4], tap: Tap, l: usize) -> Result<DevBuf> {
         let (g, k) = (&self.g, self.k);
         let [q, kr, vr, ik] = x;
@@ -1723,7 +1848,7 @@ impl<'g> NemoChonk<'g> {
         } else {
             None
         };
-        let split = if t > DEC { 512 } else { 128 };
+        let split = if self.decode(t) { 128 } else { 512 };
         let most = if sel.is_some() { n_kv.min(g.top_k) } else { n_kv };
         let sc = unsafe { (k.attn_scratch)(ti, g.heads as i64, most as i64, split) } as usize;
         let part = self.arena().f32(sc)?;
@@ -1742,7 +1867,7 @@ impl<'g> NemoChonk<'g> {
                 (silo.tq_attn)(self.raw(), kb, vb, q.fp(), kc.ptr(), vc.ptr(), null, null, 0, selp, g.top_k as i64, ti, g.heads as i64, p0 as i64, split, kt, vt, att.fp(),
                                part.fp())
             })?,
-            (Some(hk), Some(st)) if t > DEC && !selp.is_null() => self.attend_staged_tq(kv, hk, st, q, selp, p0, split, &att, &part, 0, t, bits, silo, tabs)?,
+            (Some(hk), Some(st)) if !self.decode(t) && !selp.is_null() => self.attend_staged_tq(kv, hk, st, q, selp, p0, split, &att, &part, 0, t, bits, silo, tabs)?,
             (Some(hk), _) => self.op("attention tiered (tq)", || unsafe {
                 (silo.tq_attn)(self.raw(), kb, vb, q.fp(), kc.ptr(), vc.ptr(), hk.k.ptr(), hk.v.ptr(), kv.dev as i64, selp, g.top_k as i64, ti, g.heads as i64, p0 as i64,
                                split, kt, vt, att.fp(), part.fp())
@@ -1869,7 +1994,7 @@ impl<'g> NemoChonk<'g> {
         self.op("route", || unsafe {
             (k.route)(self.raw(), logits.fp(), m.bias.fp(), t as i64, g.experts as i64, g.used as i64, g.w_norm as c_int, g.w_scale, ids.ptr().cast(), ws.fp())
         })?;
-        let mo = if t > DEC { self.moe_prompt(m, &ids, &ws, &lat, t)? } else { self.moe_decode(m, &ids, &ws, &lat, t)? };
+        let mo = if self.decode(t) { self.moe_decode(m, &ids, &ws, &lat, t)? } else { self.moe_prompt(m, &ids, &ws, &lat, t)? };
         tap(&format!("ffn_moe_out-{l}"), &mo)?;
         self.rms(&mo, &m.routed_norm, &mo, t, g.latent)?;
         let out = self.arena().f32(t * g.n_embd)?;
@@ -2084,10 +2209,12 @@ impl<'g> NemoChonk<'g> {
     /// One pass of at most a chunk's rows: the last `n_out` rows' logits
     fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
-        self.pass_in(s, tokens, n_out, tap)
+        self.pass_in(s, tokens, n_out, tap, false)
     }
 
-    fn pass_in(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
+    /// A pass of the tokens at s.pos; `verify`: a verify pass (2+ rows a rollback may cut: the MTP snapshots' rows, or a
+    /// copy chain's - its rows through the decode products, DEC at a time past DEC, and its delta-product layers' wide room)
+    fn pass_in(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap, verify: bool) -> Result<Vec<Vec<f32>>> {
         let t = tokens.len();
         if t == 0 {
             return Err(e("an empty pass"));
@@ -2106,19 +2233,52 @@ impl<'g> NemoChonk<'g> {
         let mut snaps = self.snaps.lock().unwrap();
         let snapping = (2..=self.drafts + 1).contains(&t) && !snaps.layers.is_empty();
         snaps.of = None;
+        let mut wide = self.wide.lock().unwrap();
+        wide.of = None;
+        wide.layers.clear();
+        let widening = verify && t >= 2 && !snapping;
+        if widening && t > self.echo_rows {
+            return Err(e(format!("a verify pass of {t} rows: this load verifies {} at most", self.max_verify())));
+        }
+        // (the decode products for every row of a wide pass; back to DEC however the pass ends)
+        struct Few<'a>(&'a AtomicUsize);
+        impl Drop for Few<'_> {
+            fn drop(&mut self) {
+                self.0.store(DEC, Relaxed);
+            }
+        }
+        let _few = widening.then(|| {
+            self.few.store(t.max(DEC), Relaxed);
+            Few(&self.few)
+        });
         let mut x = None;
         for i in 0..self.devs.len() {
             self.on(i);
             self.devs[i].arena.reset();
+            if widening {
+                // this GPU's delta-product layers' wide room, first in its arena (the pass rewinds to above it)
+                for l in self.devs[i].lb..self.devs[i].le {
+                    if let Mix::Gdp(m) = &self.layers[l].mix {
+                        let g = &self.g;
+                        let a = self.arena();
+                        wide.layers.push(WideGdp { pre_s: a.f32(g.gheads * 128 * g.gdv)?, pre_conv: a.f32((g.conv - 1) * g.conv_dim())?, q: a.f32(t * m.q.rows)?,
+                                                   k: a.f32(t * m.k.rows)?, v: a.f32(t * m.v.rows)?, eg: a.f32(t * g.gheads)?, beta: a.f32(t * g.updates * g.gheads)? });
+                    }
+                }
+            }
             let xi = match x.take() {
                 None => self.embed(tokens)?,
                 Some(prev) => self.hop_here(&prev)?,
             };
-            x = Some(self.dev_layers(i, s, xi, t, p0, &mut *tap, snapping.then_some(&*snaps))?);
+            x = Some(self.dev_layers(i, s, xi, t, p0, &mut *tap, snapping.then_some(&*snaps), widening.then_some(&wide.layers[..]))?);
         }
         if snapping {
             snaps.of = Some((s.id, p0, t));
         }
+        if widening {
+            wide.of = Some((s.id, p0, t));
+        }
+        drop(wide);
         drop(snaps);
         let x = x.ok_or_else(|| e("no GPU"))?;
         let out = self.head(s, tokens, &x, t, p0, n_out.clamp(1, t), tap)?;
@@ -2127,7 +2287,7 @@ impl<'g> NemoChonk<'g> {
         if self.gprof.is_some() {
             for i in 0..self.devs.len() {
                 self.devs[i].gpu.sync()?;
-                self.gdrain(i, t > DEC)?;
+                self.gdrain(i, !self.decode(t))?;
             }
         }
         Ok(out)
@@ -2147,7 +2307,7 @@ impl<'g> NemoChonk<'g> {
     /// GPU i's layers over the streams X [t][C][3] (on GPU i, this thread's): X after them. `snaps`: a verify pass's
     /// delta-product snapshots
     #[allow(clippy::too_many_arguments)]
-    fn dev_layers(&self, i: usize, s: &Session, xs: DevBuf, t: usize, p0: usize, tap: Tap, snaps: Option<&Snaps>) -> Result<DevBuf> {
+    fn dev_layers(&self, i: usize, s: &Session, xs: DevBuf, t: usize, p0: usize, tap: Tap, snaps: Option<&Snaps>, wide: Option<&[WideGdp]>) -> Result<DevBuf> {
         let (lb, le) = (self.devs[i].lb, self.devs[i].le);
         let mut gi = (0..lb).filter(|l| self.g.mixers[*l] == Mixer::Gdp).count();
         // NS_NC_FORCE=DIR (parity): each layer fed the reference's own input - its streams after the layer before
@@ -2174,8 +2334,12 @@ impl<'g> NemoChonk<'g> {
             let out = match (&ly.mix, &s.layers[l]) {
                 (Mix::Gdp(m), LState::Gdp { conv, s: ss }) => {
                     let sn = snaps.map(|sp| (&sp.layers[gi].0, &sp.layers[gi].1));
+                    let wd = match wide {
+                        Some(w) => Some(w.get(gi).ok_or_else(|| e(format!("layer {l}: no wide room")))?),
+                        None => None,
+                    };
                     gi += 1;
-                    self.gdp(m, conv, ss, &h, t, sn)?
+                    self.gdp(m, conv, ss, &h, t, sn, wd)?
                 }
                 (Mix::Attn(a), LState::Attn(kv)) => self.attention(a, kv, s.stages.get(i).and_then(|x| x.as_ref()), &h, t, p0, &mut *tap, l)?,
                 _ => return Err(e(format!("layer {l}: its state and its weights disagree"))),
@@ -2207,7 +2371,7 @@ impl<'g> NemoChonk<'g> {
             // every row's normed output (the draft block reads them): the rows kept for a rollback; the draft block over
             // this pass's rows - row i pairs token i with the normed output before it (the pending one, then this pass's)
             let all = self.read(&self.head_read, xs, t)?;
-            self.vh.copy_within(0, &all, 0, t.min(DEC) * c * 4)?;
+            self.vh.copy_within(0, &all, 0, t.min(self.vh.len / (c * 4)) * c * 4)?;
             // in sub-chunks of MTP_ROWS (a whole 2,048-row chunk at once: smaller ones read the block's experts again and
             // cost pp); its caches are proposals only, the trunk's rows are unchanged
             for a in (0..t).step_by(MTP_ROWS) {
@@ -2322,12 +2486,53 @@ impl<'g> NemoChonk<'g> {
         Ok(out)
     }
 
-    /// Back to the first `keep` rows of the session's last pass: its delta-product states from the pass's snapshots, the
-    /// attention caches and the draft block's caches simply rewritten later
+    /// Back to the first `keep` rows of the session's last pass: its delta-product states from the pass's snapshots (or,
+    /// after a wide pass, from the states before it and its rows again), the attention caches and the draft block's caches
+    /// simply rewritten later
     fn rollback_in(&self, s: &mut Session, keep: usize) -> Result<()> {
         if keep == s.last_rows {
             return Ok(());
         }
+        let mut wide = self.wide.lock().unwrap();
+        if let Some((id, p0, rows)) = wide.of {
+            if id != s.id || p0 + rows != s.pos || keep == 0 || keep >= rows {
+                return Err(e(format!("nemochonk: a rollback to {keep} of a wide pass of {rows} rows at {p0} (session {id}); this session is at {}", s.pos)));
+            }
+            let g = &self.g;
+            let (cd, k) = (g.conv_dim(), self.k);
+            let mut gi = 0;
+            for (l, st) in s.layers.iter().enumerate() {
+                let (LState::Gdp { conv, s: ss }, Mix::Gdp(m)) = (st, &self.layers[l].mix) else { continue };
+                let w = wide.layers.get(gi).ok_or_else(|| e("nemochonk: a wide rollback without its room"))?;
+                gi += 1;
+                self.on(self.layer_dev[l]);
+                conv.copy_within(0, &w.pre_conv, 0, conv.len)?;
+                ss.copy_within(0, &w.pre_s, 0, ss.len)?;
+                let mark = self.arena().mark();
+                let co = self.arena().f32(keep * cd)?;
+                let o = self.arena().f32(keep * g.gheads * g.gdv)?;
+                let (ki, hh) = (keep as i64, g.gheads as i64);
+                let null = std::ptr::null_mut::<f32>();
+                // SAFETY: the pass's first `keep` rows of conv inputs and gates (its wide room), the session's state, scratch
+                // of `keep` rows; the kernels and order of the pass (gdp)
+                unsafe {
+                    self.op("gdp conv (rollback)", || (k.gdp_conv)(self.raw(), w.q.fp(), w.k.fp(), w.v.fp(), m.q.rows as i64, m.k.rows as i64, m.v.rows as i64, conv.fp(),
+                                                                  m.conv_w.fp(), co.fp(), ki, g.conv as c_int, null))?;
+                    self.op("l2 norm (rollback)", || (k.l2_rows)(self.raw(), co.fp(), ki, cd as i64, ((1 + g.updates) * g.gheads) as i64, 1e-6))?;
+                    self.op("gdp scan (rollback)", || (k.gdp_scan)(self.raw(), co.fp(), cd as i64, w.eg.fp(), w.beta.fp(), ss.fp(), o.fp(), ki, hh, g.updates as i64,
+                                                                  g.gdv as i64, null))?;
+                }
+                self.arena().rewind(mark);
+            }
+            if let Some(ms) = &s.mtp {
+                ms.pending.copy_within(0, &self.vh, (keep - 1) * g.n_embd * 4, g.n_embd * 4)?;
+            }
+            wide.of = None;
+            s.pos = p0 + keep;
+            s.last_rows = keep;
+            return Ok(());
+        }
+        drop(wide);
         let mut snaps = self.snaps.lock().unwrap();
         let Some((id, p0, rows)) = snaps.of else {
             return Err(e("nemochonk: a rollback needs the last pass's snapshots (a verify pass of 2 ..= drafts + 1 rows, drafts on)"));
@@ -2364,6 +2569,7 @@ impl<'g> NemoChonk<'g> {
         let p_start = s.pos;
         let chunks: Vec<&[u32]> = tokens.chunks(self.chunk).collect();
         self.snaps.lock().unwrap().of = None;
+        self.wide.lock().unwrap().of = None;
         // the pictures among the tokens: their rows made on the first GPU before its thread takes its arena
         if let Some(v) = self.vision.as_ref().filter(|_| tokens.iter().any(|t| crate::vision::is_image(*t))) {
             v.make_rows(&self.devs[0].gpu, &self.devs[0].arena, tokens)?;
@@ -2419,7 +2625,7 @@ impl<'g> NemoChonk<'g> {
                         };
                         let toks = chunks[ci];
                         let p0 = p_start + ci * self.chunk;
-                        let x = self.dev_layers(i, sess, x, toks.len(), p0, &mut none, None)?;
+                        let x = self.dev_layers(i, sess, x, toks.len(), p0, &mut none, None, None)?;
                         fed += toks.len();
                         if self.gprof.is_some() {
                             self.dev().gpu.sync()?;
@@ -2633,8 +2839,11 @@ impl<'g> NemoChonk<'g> {
         Ok((done, logits))
     }
 
+    /// A pass of the tokens with the last `n_out` rows' logits: a verify pass (a rollback may cut it) of 2 ..= max_verify rows
     pub fn forward_rows(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
-        self.pass(s, tokens, n_out, tap)
+        let _w = self.work.lock().unwrap();
+        let verify = (2..=self.max_verify()).contains(&tokens.len());
+        self.pass_in(s, tokens, n_out, tap, verify)
     }
 
     pub fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
@@ -2646,8 +2855,9 @@ impl<'g> NemoChonk<'g> {
         self.drafts > 0
     }
 
+    /// The most rows a verify pass has: a copy chain's (NS_NC_ECHO_ROWS) or the MTP block's (its snapshots + 1)
     pub fn max_verify(&self) -> usize {
-        self.drafts + 1
+        (self.drafts + 1).max(self.echo_rows)
     }
 
     pub fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
@@ -2658,20 +2868,33 @@ impl<'g> NemoChonk<'g> {
         Ok(out)
     }
 
-    /// The next committed token(s). With drafts: [token, drafts] in one pass, each row's token drawn as plain sampling
-    /// would draw it, the drafts kept while they match (what is committed is distributed as without drafts)
+    /// The next committed token(s). With drafts - the MTP block's, or a copy chain from the conversation (NS_NC_ECHO) when
+    /// the planner expects it to keep more tokens a millisecond - [token, drafts] in one pass, each row's token drawn as
+    /// plain sampling would draw it, the drafts kept while they match (what is committed is distributed as without drafts)
     pub fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let _w = self.work.lock().unwrap();
         let drafting = d.mtp && self.drafts > 0 && s.mtp.is_some();
+        // copy drafts: the chain planned at the last step's end (the MTP block then drafted nothing), else now
+        if !d.planned && d.next.is_some() && d.logits.is_none() {
+            d.copy = self.plan_copy(s, d);
+        }
+        d.planned = false;
+        let copy = d.copy.take().filter(|c| !c.is_empty() && s.pos + 1 + c.len() <= s.max_ctx);
+        let step0 = Instant::now();
+        let (p0, chain, fed) = (s.pos, std::mem::take(&mut d.chain), d.logits.is_none());
+        let mut rows_n = 1;
         let out = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => vec![smp.sample(&l)],
             (None, Some(x)) => {
                 let mut rows = vec![x];
-                if drafting {
-                    rows.extend(d.drafts.iter().take(s.max_ctx.saturating_sub(s.pos + 1)));
+                match &copy {
+                    Some(c) => rows.extend_from_slice(c),
+                    None if drafting => rows.extend(d.drafts.iter().take(s.max_ctx.saturating_sub(s.pos + 1))),
+                    None => {}
                 }
                 d.drafts.clear();
-                let logits = self.pass_in(s, &rows, rows.len(), tap)?;
+                rows_n = rows.len();
+                let logits = self.pass_in(s, &rows, rows.len(), tap, rows.len() >= 2)?;
                 let mut out = Vec::with_capacity(rows.len());
                 for (i, l) in logits.iter().enumerate() {
                     let y = smp.sample(l);
@@ -2685,6 +2908,12 @@ impl<'g> NemoChonk<'g> {
                     }
                     break;
                 }
+                if copy.is_some() {
+                    let mut n = self.echo_count.lock().unwrap();
+                    n.0 += 1;
+                    n.1 += rows.len() as u64 - 1;
+                    n.2 += out.len() as u64 - 1;
+                }
                 if out.len() < rows.len() {
                     self.rollback_in(s, out.len())?;
                 }
@@ -2694,10 +2923,75 @@ impl<'g> NemoChonk<'g> {
         };
         let tail = *out.last().ok_or_else(|| e("no token"))?;
         d.next = Some(tail);
-        if drafting {
+        // the planner's measurements (the step's pass) and the echo's record: this step's chain against what it committed;
+        // then the next step's plan, before the MTP block drafts for it (a copy chain goes instead of its drafts)
+        let ms = step0.elapsed().as_secs_f64() * 1e3;
+        if let Some(ec) = d.echo.as_mut() {
+            ec.extend(&out);
+        }
+        if d.echo.is_some() && self.echo_rows >= 2 {
+            if fed {
+                d.plan.record(&chain, &out);
+                d.plan.note(copy.is_some(), rows_n, out.len(), ms);
+                if let Some(f) = &self.steplog {
+                    use std::io::Write;
+                    let kind = if copy.is_some() { "copy" } else if rows_n > 1 { "mtp" } else { "plain" };
+                    let _ = writeln!(f.lock().unwrap(), "{p0} {kind} rows={rows_n} kept={} ms={ms:.2} trust={:.2}", out.len(), d.plan.trust());
+                }
+            }
+            d.copy = self.plan_copy(s, d);
+            d.planned = true;
+        }
+        if drafting && d.copy.is_none() {
+            let t0 = Instant::now();
             d.drafts = self.draft_in(s, tail)?;
+            if d.echo.is_some() {
+                d.plan.note_draft(t0.elapsed().as_secs_f64() * 1e3);
+            }
         }
         Ok(out)
+    }
+
+    /// The copy chain for the next step of `d` (None: the MTP block's drafts or plain decode), the echo's chain kept for the
+    /// record. Only a chain whose first guess may pass the planner's gate is asked to its full length (the record reads
+    /// as many guesses as a step commits: one, or the MTP block's rows)
+    fn plan_copy(&self, s: &Session, d: &mut Decoder) -> Option<Vec<u32>> {
+        d.chain.clear();
+        if self.echo_rows < 2 {
+            return None;
+        }
+        let ec = d.echo.as_ref()?;
+        let room = s.max_ctx.saturating_sub(s.pos + 1);
+        let depth = (self.echo_rows - 1).min(room);
+        if depth == 0 {
+            return None;
+        }
+        let drafting = d.mtp && self.drafts > 0 && s.mtp.is_some();
+        let want = match self.echo_fix {
+            Some(_) => depth,
+            None => {
+                let first = ec.chain(1);
+                if first.first().is_some_and(|v| d.plan.may_open(v)) { depth.min(d.plan.reach()) } else { depth.min(1 + if drafting { self.drafts } else { 0 }) }
+            }
+        };
+        let mut ch = ec.chain(want);
+        // (a chain stops before a picture's unit or an id past the vocabulary: the conversation holds the prompt's ids)
+        if let Some(cut) = ch.iter().position(|v| crate::vision::is_image(v.tok) || v.tok as usize >= self.g.vocab) {
+            ch.truncate(cut);
+        }
+        // NS_NC_ECHO_FIX=N: every chain of at least N - 1 guesses verified at N rows (a timing aid)
+        let k = match self.echo_fix {
+            Some(fix) => if ch.len() + 1 >= fix { fix - 1 } else { 0 },
+            None => d.plan.cut(&ch, depth, drafting),
+        };
+        let pick = (k > 0).then(|| ch[..k].iter().map(|v| v.tok).collect());
+        d.chain = ch;
+        pick
+    }
+
+    /// Copy drafts' figures: steps, guesses verified, kept (NS_NC_ECHO)
+    pub fn copy_counts(&self) -> (u64, u64, u64) {
+        *self.echo_count.lock().unwrap()
     }
 
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {

@@ -5,6 +5,8 @@
 //! Q3_K / MXFP4 products the shared kernels lack) in `kernels/llm/nemochonk/silo/`; the products from the stored blocks,
 //! the norms and the MoE combine are the glm5next engine's generic kernels in the same library.
 
+pub mod copy;
+pub mod echo;
 pub mod engine;
 mod ffi;
 pub mod vision;
@@ -28,6 +30,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "vision", env: "NS_NC_VISION", value: "FILE|0", help: "the vision tower's mmproj GGUF (clip.projector_type pixtral): pictures in chat (unset or 0: none)", at: At::Load },
     EngineOption { name: "vision-pin", env: "NS_NC_VISION_PIN", value: "0|1", help: "the vision tower's matrices in pinned host memory from the load (default 1; 0: read from the file for each picture)", at: At::Load },
     EngineOption { name: "kv-quant", env: "NS_KV_QUANT", value: "off|tq4|tq3|tq2|kNvM[iL]", help: "the attention caches as TurboQuant rows (keys / values / indexer keys at N / M / L bits; crates/kvquant, docs/kv-quant.md) or exact halves (off)", at: At::Load },
+    EngineOption { name: "echo", env: "NS_NC_ECHO", value: "0|1", help: "copy drafts: the continuation of a span the answer repeats from the conversation (an edited file, a quote) verified as drafts, beside the MTP block's or alone (default 1; 0 off)", at: At::Load },
+    EngineOption { name: "echo-rows", env: "NS_NC_ECHO_ROWS", value: "N", help: "the most rows a copy chain's verify pass has (default 32; past 8 the decode products take 8 rows at a time)", at: At::Load },
     EngineOption { name: "kv-reserve-gib", env: "NS_NC_KV_RESERVE_GIB", value: "GIB", help: "VRAM a long (two-tier) session leaves free for the server's other sessions (default: what the other sessions the load was told of take on that GPU, at most 0.5)", at: At::Load },
 ];
 
@@ -71,6 +75,9 @@ impl DecoderState for engine::Decoder {
     }
     fn pending(&mut self) -> Option<u32> {
         engine::Decoder::pending(self)
+    }
+    fn set_context(&mut self, tokens: &[u32]) {
+        engine::Decoder::set_context(self, tokens)
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
