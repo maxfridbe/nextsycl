@@ -20,8 +20,9 @@ const EMA: f64 = 0.15;
 /// clear win - a short repeated phrase is not a copy)
 const COPY_MARGIN: f64 = 1.4;
 /// the margin once the echo has been right COPY_PROVEN times in the conversation and as often as it claimed (a copy in
-/// progress)
-const COPY_MARGIN_PROVEN: f64 = 1.15;
+/// progress): none here - by the shape the draft block's two-row steps are nearly as cheap a token as an 8-row copy step, yet
+/// the edit gained +6.7% with a 1.15 margin and +14.7% with the first planner, which priced copies lower and took more
+const COPY_MARGIN_PROVEN: f64 = 1.0;
 const COPY_PROVEN: f64 = 16.0;
 /// a copy chain's first guess needs at least this chance (a match of 6+ tokens whose votes mostly agree)
 const COPY_FIRST: f32 = 0.8;
