@@ -1525,6 +1525,68 @@ t0 tasks and t1 seed 7; seeds 8 / 9 move with the shared stream as on the B70 (b
 - A copy chain grown from the drafter's guesses (MTP's chain then the echo past it): not built - in the edit the drafter
   already keeps 3.86 of 4 rows, the copy chain is what is long.
 
+### Repeated requests: the server's 32K session kept its K / V in pinned host memory
+
+Production (one `llm serve` with the card's `ctx` `1048576,32768`: two sessions; `NS_Q4_MTP_DRAFTS=2` from the registry)
+ran the first edit after the load at tg 258 and every later one at ~188, fresh prompts too. Not the planner: the server's
+`pick_slot` takes the session holding the prompt's prefix, else the smallest - the first edit went to the 1M session (empty,
+so a prefix of every prompt), every later request to the 32K one - and that session had no VRAM at all for its K / V. The
+1M session is two-tier and left only `NS_Q4_KV_RESERVE_GIB` (1 GiB) of the card beside the spare "for another session";
+round 11's room for wide verify passes (each DeltaNet layer's state, history and scan inputs) took the 32K session's
+states + K / V past it, so `session` made it host-resident with fewer than 4,096 cells' room: all 32,768 cells in pinned
+host memory, every pass reading its selected cells over PCIe - a wide pass once a row. The round's bench never saw it
+(`--parallel 1`: one 1M session).
+
+The step log of one server, round 11's build, B70, 2 drafts (`q4fix-work/steplog-r11d2-1.txt`), same planner choices on
+both edits (11 / 10 / 15 copy steps of 10 / 24 / 32 rows): those steps 38.4 / 76.5 / 99.6 ms on the 1M session, 48.6 /
+105.5 / 151.2 ms on the 32K one (+1.0-1.6 ms a row: each row's ~900-1,800 cells x 11 layers x 2 KB read over PCIe),
+the drafter's 3-row steps 22.1 -> 23.0 ms. With 3 drafts the copy-speed scaling then shortened the chains (16 / 32 rows
+-> 20 / 24 / 32): it followed the slower passes, it did not cause them. The B65 the same (copy steps 57 / 118 / 154 -> 66
+/ 148 / 208 ms).
+
+The fix (`kv_reserve`): a two-tier session leaves the larger of the floor and what the rest of the load's plan needs -
+`LoadOptions.kv` (the server's sessions' cells in all) less the live sessions' cells, as one more session: its states,
+room for wide passes, pooled keys, K / V and top-k scratch, + 128 MiB - when that fits the card beside it (a second 1M
+session would not: the floor). The engine logs every session's tiers. B70: the 1M session keeps 152,172 cells' K / V in
+VRAM (2 drafts; 146,324 with 3) and leaves 1.17 GiB (1.23), the 32K session is all in VRAM.
+
+One server a build, the production order (greedy; `q4fix-work/ab.sh`, `seq.py`), tg round 1 / round 2 (round 1 round
+11's build first, round 2 the fix first; the first server of a round loads a cold page cache and decodes ~3-5% slower
+everywhere - the engram rows are read from the file - so round 2's fix at 2 drafts is low on the short tasks):
+
+| B70 | chat | edit900 | edit900 | code | zh | edit900 | edit900, first line changed | another change |
+|---|---|---|---|---|---|---|---|---|
+| round 11, 2 drafts | 112.1 / 115.2 | 254.1 / 258.8 | **184.1 / 183.9** | 137.2 / 139.8 | 108.1 / 111.2 | **188.4 / 188.2** | **191.7 / 191.5** | **187.5 / 187.2** |
+| fix, 2 drafts | 118.9 / 111.1 | 258.5 / 256.1 | **258.4 / 257.1** | 140.5 / 133.8 | 113.7 / 108.5 | **266.1 / 265.7** | **262.2 / 261.4** | **265.3 / 264.7** |
+| round 11, 3 drafts | 112.9 / 110.6 | 259.4 / 258.8 | **190.6 / 190.6** | 145.4 / 141.8 | 110.5 / 108.5 | **189.7 / 189.7** | **196.2 / 196.0** | **191.4 / 191.5** |
+| fix, 3 drafts | 116.6 / 117.1 | 259.0 / 259.5 | **260.3 / 260.1** | 151.7 / 152.4 | 113.6 / 115.3 | **278.3 / 272.5** | **269.8 / 269.5** | **270.7 / 270.5** |
+
+Round 3 (2 drafts, round 11's build first and cold): round 11 108.7, 258.1, **183.9**, 134.5, 106.5, **188.1**, **191.0**,
+**187.1**; fix 117.6, 259.1, **258.5**, 139.7, 113.6, **265.8**, **261.9**, **265.1**. (Round 1's fix is the first commit,
+rounds 2-3 and the B65 the second: the same tiers in this layout.)
+
+Rounds 2-3 then asked the 1M session two long summaries (doc32k 61,478 tokens, doc110k 107,471; in its VRAM tier with
+either build), round 11 / fix: 3 drafts 117.1 / 119.0 and 119.2 / 121.2; 2 drafts, the warm runs, doc110k 118.0 / 118.0
+and **doc32k 116.0 / 109.3**. That one is the round's planner, not the tiers: with 2 drafts it tries two 20-row copy
+chains in that summary (positions 61,559 and 61,585: 1 and 3 tokens kept, 75 ms each) and one 16-row chain in the code
+task (1 kept; the code task absorbs it) - the chains its gates pass when the copy steps' measured speed (`copy_ratio`,
+process-wide) is the true one. Round 11's build made none there in this order only because its 32K-session copy steps
+(1.3-1.5 x the 1M session's) had raised that ratio: in production's state right after its first edit (chat, the edit on
+the 1M session, then doc32k; one server each) it makes the same two chains, doc32k 105.8 (its run cold) / 109.2 with the
+fix. With 3 drafts (the card's value; the registry's 2 is stale) the planner makes no copy step in doc32k or code.
+
+The B65, 2 drafts, round 11 / fix, pair 1 (the fix first) and pair 2 (round 11 first): chat 79.0 / 80.9, 79.1 / 81.0;
+edit900 170.4 / 170.7, 170.5 / 170.6; **edit900 again 136.6 / 170.7, 137.7 / 170.6**; code 101.2 / 102.6, 101.5 / 103.7;
+zh 92.8 / 93.3, 92.0 / 94.2; **edit900 136.6 / 173.5, 138.2 / 173.4; first line changed 138.0 / 176.7, 139.8 / 176.7;
+another change 136.6 / 173.6, 137.4 / 173.6**; doc32k 95.0 / 92.7, 94.1 / 95.5 (no copy step there on the B65 with either
+build: its copy steps cost more against its drafter steps).
+
+Exactness: every request of every run the same bytes as round 11's build's (B70 md5s db67da33 48ad6f6b 48ad6f6b 9839050d
+67a9a315 48ad6f6b 04bc63be 48ad6f6b, doc32k 4ca8e755, doc110k 5bcf0704, at 2 and 3 drafts; the B65's its own, the same
+for both builds: the 32K session's tier never changed a token). `nextsycl llm spec-check --rows 16` and `--rows 32` on the
+fix (the edit prompt, 3 drafts; 32 rows with 2 drafts too): **0 rows differ** (400 / 288 / 288 rows, worst max|diff| /
+max|ref| 0.00e0). The t1 rule and the card's defaults are untouched.
+
 ### What is left after round 11
 
 - **A wide pass's routed experts**: a third of a 32-row pass (31 ms of ~89 with the union), the per-slot kernel at the
