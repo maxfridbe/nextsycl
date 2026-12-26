@@ -4,7 +4,9 @@
 //! kernels are in `kernels/llm/minimaxm3/`; the dequantization, GEMMs and norms are the glm5next engine's generic
 //! kernels in the same library. docs/ports/minimax-m31.md has the notes.
 
+pub mod copy;
 mod cpu;
+pub mod echo;
 pub mod engine;
 mod grids;
 mod ffi;
@@ -99,6 +101,9 @@ impl DecoderState for engine::Decoder {
     fn pending(&mut self) -> Option<u32> {
         engine::Decoder::pending(self)
     }
+    fn set_context(&mut self, tokens: &[u32]) {
+        engine::Decoder::set_context(self, tokens)
+    }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
@@ -143,7 +148,7 @@ impl Engine for engine::MiniMax<'_> {
         engine::prefill_chunk()
     }
     fn max_verify(&self) -> usize {
-        1
+        self.echo_rows.max(1)
     }
     fn cache_fingerprint(&self) -> String {
         "minimax-m3 kv=f16 mm31ck1".to_string()
@@ -218,6 +223,11 @@ impl Engine for engine::MiniMax<'_> {
         engine::MiniMax::save_expert_profile(self, path)
     }
     fn report(&self, _tokens: usize) -> Vec<String> {
-        self.profile_lines()
+        let mut v = self.profile_lines();
+        if self.echo_rows >= 2 {
+            let (st, d, a) = self.copy_counts();
+            v.push(format!("[copy drafts: {a} of {d} accepted, {st} copy steps]"));
+        }
+        v
     }
 }

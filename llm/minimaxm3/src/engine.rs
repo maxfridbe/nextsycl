@@ -846,19 +846,38 @@ pub struct Decoder {
     /// the drafter's backoff: steps left without a drafter pass, and the passes in a row that drafted nothing
     idle: u32,
     empty: u32,
+    /// copy drafts (NS_MM31_ECHO): the conversation indexed (its prompt and committed tokens, the pending one last; None:
+    /// off, or no context given), the planner's measurements
+    echo: Option<crate::echo::Echo>,
+    plan: crate::copy::Plan,
 }
 
 impl Decoder {
     pub fn new(logits: Vec<f32>) -> Decoder {
-        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0, idle: 0, empty: 0 }
+        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0, idle: 0, empty: 0, echo: None, plan: crate::copy::Plan::default() }
     }
     pub fn after(next: u32) -> Decoder {
-        Decoder { logits: None, next: Some(next), drafted: 0, accepted: 0, idle: 0, empty: 0 }
+        Decoder { logits: None, next: Some(next), ..Decoder::new(Vec::new()) }
     }
     pub fn pending(&mut self) -> Option<u32> {
         self.next.take()
     }
+    /// The conversation so far (its prompt and committed tokens: a pending token is the last), for copy drafts (NS_MM31_ECHO)
+    pub fn set_context(&mut self, tokens: &[u32]) {
+        if echo_on() {
+            self.echo = Some(crate::echo::Echo::new(tokens));
+        }
+    }
 }
+
+/// Whether decoders index their conversation for copy drafts (NS_MM31_ECHO, default 1; 0 off)
+fn echo_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_MM31_ECHO").map_or(true, |v| v != "0"))
+}
+
+/// the most rows a copy chain's verify pass has (NS_MM31_ECHO_ROWS, default and most 8: the decode path's widest pass)
+const ECHO_MAX: usize = 8;
 
 /// Counters of the expert store since load
 #[derive(Default)]
@@ -952,6 +971,12 @@ pub struct MiniMax<'g> {
     wide_rows: Mutex<[u64; 5]>,
     /// passes of one token, and the seconds they took (profile)
     pf_tokens: Mutex<(usize, f64)>,
+    /// copy drafts (NS_MM31_ECHO): the most rows a copy chain's verify pass has (0 off), the timing aid's fixed rows
+    /// (NS_MM31_ECHO_FIX), the steps / drafts / accepted so far, a line a step (NS_MM31_STEPLOG=FILE)
+    pub echo_rows: usize,
+    echo_fix: Option<usize>,
+    echo_count: Mutex<(u64, u64, u64)>,
+    steplog: Option<Mutex<std::fs::File>>,
 }
 
 /// The DSpark drafter (NS_MM31_DRAFT=its GGUF; llama.cpp's src/models/dflash.cpp, common/speculative.cpp): five dense layers that draft a block at once. The hidden states
@@ -1868,6 +1893,11 @@ impl<'g> MiniMax<'g> {
             },
             None => None,
         };
+        // copy drafts: verify passes of up to NS_MM31_ECHO_ROWS rows (the decode path's widest, 8)
+        let echo_rows = if echo_on() { std::env::var("NS_MM31_ECHO_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(ECHO_MAX).min(ECHO_MAX) } else { 0 };
+        if echo_rows >= 2 {
+            log(format!("NS_MM31_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows"));
+        }
         Ok(MiniMax {
             file: f,
             guesser,
@@ -1907,6 +1937,10 @@ impl<'g> MiniMax<'g> {
             wide_t: Mutex::new((0.0, 0.0)),
             wide_rows: Mutex::new([0; 5]),
             pf_tokens: Mutex::new((0, 0.0)),
+            echo_rows,
+            echo_fix: std::env::var("NS_MM31_ECHO_FIX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 2).map(|v| v.min(echo_rows.max(2))),
+            echo_count: Mutex::new((0, 0, 0)),
+            steplog: std::env::var("NS_MM31_STEPLOG").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new),
         })
     }
 
@@ -4355,13 +4389,24 @@ impl<'g> MiniMax<'g> {
         match (d.logits.take(), d.next.take()) {
             (Some(l), _) => {
                 let y = smp.sample(&l);
+                if let Some(ec) = d.echo.as_mut() {
+                    ec.extend(&[y]);
+                }
                 d.next = Some(y);
                 Ok(vec![y])
             }
             (None, Some(x)) => {
+                let step0 = Instant::now();
+                let p0 = s.pos;
+                // copy drafts (NS_MM31_ECHO): a copy chain from the conversation when the planner expects it to keep more tokens a millisecond
+                // than the drafter's steps (or plain decode) - then no drafter pass this step (its features wait in the session: the lazy feed)
+                let (copy, chain) = self.plan_copy(s, d);
+                let copying = copy.is_some();
                 // a drafter pass costs ~9 ms whether its confidence head lets a draft through or not: after NS_MM31_DRAFT_BACKOFF passes in a row that
                 // drafted nothing (default 2; 0: a pass every step) the next 1, 3, 7, 15 steps go without one; a pass that drafts ends the backoff
-                let drafts = if d.idle > 0 {
+                let drafts = if let Some(c) = copy {
+                    c
+                } else if d.idle > 0 {
                     d.idle -= 1;
                     Vec::new()
                 } else {
@@ -4392,11 +4437,56 @@ impl<'g> MiniMax<'g> {
                 if keep < toks.len() {
                     self.rollback(s, keep)?;
                 }
+                if copying {
+                    let mut n = self.echo_count.lock().unwrap();
+                    n.0 += 1;
+                    n.1 += drafts.len() as u64;
+                    n.2 += (out.len() - 1).min(drafts.len()) as u64;
+                }
+                // the planner's measurements (the step: the drafter's pass and the verify pass) and the echo's record: this step's chain against
+                // what it committed
+                let ms = step0.elapsed().as_secs_f64() * 1e3;
+                if let Some(ec) = d.echo.as_mut() {
+                    ec.extend(&out);
+                    d.plan.record(&chain, &out);
+                    d.plan.note(copying, toks.len(), out.len(), ms);
+                    if let Some(f) = &self.steplog {
+                        use std::io::Write;
+                        let kind = if copying { "copy" } else if toks.len() > 1 { "draft" } else { "plain" };
+                        let _ = writeln!(f.lock().unwrap(), "{p0} {kind} rows={} kept={} ms={ms:.2} trust={:.2}", toks.len(), out.len(), d.plan.trust());
+                    }
+                }
                 d.next = Some(*out.last().unwrap());
                 Ok(out)
             }
             (None, None) => Err(e("a decoder with nothing to draw from")),
         }
+    }
+
+    /// The copy chain for this step (None: the drafter's or plain decode) and the echo's chain behind it (the record): the echo's line of
+    /// guesses after the conversation cut by the planner (crate::copy)
+    fn plan_copy(&self, s: &Session, d: &Decoder) -> (Option<Vec<u32>>, Vec<crate::echo::Vote>) {
+        let Some(ec) = d.echo.as_ref().filter(|_| self.echo_rows >= 2) else { return (None, Vec::new()) };
+        let depth = (self.echo_rows - 1).min(s.max_ctx.saturating_sub(s.pos + 1));
+        if depth == 0 {
+            return (None, Vec::new());
+        }
+        // (a picture's positions are never guessed: a chain stops before one)
+        let mut ch = ec.chain(depth);
+        if let Some(i) = ch.iter().position(|v| crate::vision::is_image(v.tok)) {
+            ch.truncate(i);
+        }
+        // NS_MM31_ECHO_FIX=N: every chain of at least N - 1 guesses verified at N rows (a timing aid)
+        let k = match self.echo_fix {
+            Some(fix) => if ch.len() + 1 >= fix { fix - 1 } else { 0 },
+            None => d.plan.cut(&ch, depth, false),
+        };
+        ((k > 0).then(|| ch[..k].iter().map(|v| v.tok).collect()), ch)
+    }
+
+    /// Copy drafts' figures: steps, drafts verified, accepted (NS_MM31_ECHO)
+    pub fn copy_counts(&self) -> (u64, u64, u64) {
+        *self.echo_count.lock().unwrap()
     }
 
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {
