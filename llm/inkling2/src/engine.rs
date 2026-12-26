@@ -373,18 +373,42 @@ pub struct Decoder {
     /// drafted nothing
     idle: u32,
     empty: u32,
+    /// copy drafts (NS_INK2_ECHO): the conversation indexed (its prompt and committed tokens, the pending one last; None:
+    /// off, or no context given), the copy chain planned for the next step and whether that plan is made, the echo's chain
+    /// it was cut from (the record), the planner's measurements
+    echo: Option<crate::echo::Echo>,
+    copy: Option<Vec<u32>>,
+    planned: bool,
+    chain: Vec<crate::echo::Vote>,
+    plan: crate::copy::Plan,
 }
 
 impl Decoder {
     pub fn new(logits: Vec<f32>, draft: bool) -> Decoder {
-        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0, draft, drafts: Vec::new(), idle: 0, empty: 0 }
+        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0, draft, drafts: Vec::new(), idle: 0, empty: 0, echo: None, copy: None, planned: false,
+                  chain: Vec::new(), plan: crate::copy::Plan::default() }
     }
     pub fn after(next: u32, draft: bool) -> Decoder {
-        Decoder { logits: None, next: Some(next), drafted: 0, accepted: 0, draft, drafts: Vec::new(), idle: 0, empty: 0 }
+        Decoder { logits: None, next: Some(next), ..Decoder::new(Vec::new(), draft) }
     }
     pub fn pending(&mut self) -> Option<u32> {
+        self.drafts.clear();
+        self.copy = None;
+        self.planned = false;
         self.next.take()
     }
+    /// The conversation so far (its prompt and what is committed; a pending token is its last): copy drafts (NS_INK2_ECHO)
+    pub fn set_context(&mut self, tokens: &[u32]) {
+        if echo_on() {
+            self.echo = Some(crate::echo::Echo::new(tokens));
+        }
+    }
+}
+
+/// Whether decoders index their conversation for copy drafts: NS_INK2_ECHO (default 1; 0 off)
+fn echo_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_INK2_ECHO").map_or(true, |v| v != "0"))
 }
 
 /// NS_INK2_EXPERT_UNION=0: decode passes of several rows read an expert shared by rows once a row (A/B; on by default)
@@ -439,6 +463,12 @@ pub struct Inkling2<'g> {
     tq_tabs: Option<[DevBuf; 2]>,
     /// drafter passes: seconds, passes, steps backed off (the profile's lines)
     ds_time: Mutex<(f64, u64, u64)>,
+    /// copy drafts (NS_INK2_ECHO): the most rows a copy chain's verify pass has (a decode pass's: MAXV; 0 off), the timing
+    /// aid's fixed rows (NS_INK2_ECHO_FIX), the steps / guesses / kept so far, a line a step (NS_INK2_STEPLOG=FILE)
+    echo_rows: usize,
+    echo_fix: Option<usize>,
+    echo_count: Mutex<(u64, u64, u64)>,
+    steplog: Option<Mutex<std::fs::File>>,
 }
 
 /// NS_INK2_CHUNK when set; otherwise chosen at load
@@ -717,6 +747,19 @@ impl<'g> Inkling2<'g> {
                         kvq.map_or("exact (half; NS_KV_QUANT=off)".to_string(), |q| format!("TurboQuant {q} (NS_KV_QUANT)")), full.len(),
                         if exact.is_empty() { String::new() } else { format!("; slots {exact:?} exact (NS_INK2_KV_EXACT)") }, per_token as f64 / 1024.0));
         }
+        // copy drafts (NS_INK2_ECHO): their verify passes are decode passes (up to MAXV rows: the decode products' and the
+        // convolutions' snapshots' rows; each row bit for bit a one-row pass's)
+        let echo_rows = if echo_on() {
+            std::env::var("NS_INK2_ECHO_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(MAXV).min(MAXV)
+        } else {
+            0
+        };
+        let echo_rows = if echo_rows < 2 { 0 } else { echo_rows };
+        if echo_rows > 0 {
+            log(format!("NS_INK2_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows"));
+        }
+        let echo_fix = std::env::var("NS_INK2_ECHO_FIX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 2).map(|v| v.min(echo_rows.max(2)));
+        let steplog = std::env::var("NS_INK2_STEPLOG").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new);
         let load_s = t0.elapsed().as_secs_f64();
         log(format!("inkling2: {} layers ({} applications a token: [{}, {}) x {}), {:.1} GiB on {} in {load_s:.0} s; prompt chunks of {chunk}", g.layers,
                     g.order().len(), g.core.0, g.core.1, g.passes, gib(loaded.get()), gpu.name));
@@ -725,7 +768,7 @@ impl<'g> Inkling2<'g> {
                       gpu_stamps: std::env::var("NS_INK2_PROFILE").is_ok_and(|v| v == "gpu"), stamps: Mutex::new(Vec::new()),
                       fused_on: std::env::var("NS_INK2_FUSED").map_or(true, |v| v != "0"),
                       union: std::env::var("NS_INK2_UNION").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), ds, drafts, feats, kvq, tq_tabs,
-                      ds_time: Mutex::new((0.0, 0, 0)) })
+                      ds_time: Mutex::new((0.0, 0, 0)), echo_rows, echo_fix, echo_count: Mutex::new((0, 0, 0)), steplog })
     }
 
     /// A kernel call, its return code checked (NS_INK2_PROFILE=1: timed, the queue drained before and after)
@@ -777,6 +820,10 @@ impl<'g> Inkling2<'g> {
     /// The profile's lines (`report`): each kernel's time in all and a token
     pub fn profile_lines(&self, tokens: usize) -> Vec<String> {
         let mut out = Vec::new();
+        if self.echo_rows >= 2 {
+            let (st, d, a) = self.copy_counts();
+            out.push(format!("[copy drafts: {a} of {d} accepted, {st} copy steps]"));
+        }
         if let Some(u) = &self.union {
             for (rows, (sum, n, max)) in u.lock().unwrap().iter() {
                 out.push(format!("[experts of a {rows}-row pass: {:.2} distinct a layer application on average, {max} at most ({n} applications; {} a row)]",
@@ -808,8 +855,9 @@ impl<'g> Inkling2<'g> {
     pub fn has_draft(&self) -> bool {
         self.drafts > 0
     }
+    /// The most rows a verify pass has: a copy chain's (NS_INK2_ECHO_ROWS) or the drafter's (its drafts + 1)
     pub fn max_verify(&self) -> usize {
-        self.drafts + 1
+        (self.drafts + 1).max(self.echo_rows)
     }
 
     fn raw(&self) -> *mut std::ffi::c_void {
@@ -1898,20 +1946,34 @@ impl<'g> Inkling2<'g> {
         Ok(out)
     }
 
-    /// The next committed token
+    /// The next committed token(s). With drafts - the drafter's, or a copy chain from the conversation (NS_INK2_ECHO) when
+    /// the planner expects it to keep more tokens a millisecond - [token, drafts] in one pass, each row's token drawn as
+    /// plain sampling would draw it, the drafts kept while they match
     pub fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let _w = self.work.lock().unwrap();
         let drafting = d.draft && self.drafts > 0 && s.ds.is_some();
+        // copy drafts: the chain planned at the last step's end (the drafter then made no pass), else now
+        if !d.planned && d.next.is_some() && d.logits.is_none() {
+            d.copy = self.plan_copy(s, d);
+        }
+        d.planned = false;
+        let copy = d.copy.take().filter(|c| !c.is_empty() && s.pos + 1 + c.len() <= s.max_ctx);
+        let step0 = Instant::now();
+        let (p0, chain, fed) = (s.pos, std::mem::take(&mut d.chain), d.logits.is_none());
+        let mut rows_n = 1;
         // the last pass's row whose features the drafts continue from
         let mut last_row = s.last_rows.saturating_sub(1);
         let out = match (d.logits.take(), d.next.take()) {
             (Some(l), _) => vec![smp.sample(&l)],
             (None, Some(x)) => {
                 let mut rows = vec![x];
-                if drafting {
-                    rows.extend(d.drafts.iter().take(s.max_ctx.saturating_sub(s.pos + 1)));
+                match &copy {
+                    Some(c) => rows.extend_from_slice(c),
+                    None if drafting => rows.extend(d.drafts.iter().take(s.max_ctx.saturating_sub(s.pos + 1))),
+                    None => {}
                 }
                 d.drafts.clear();
+                rows_n = rows.len();
                 // the tokens from the GPU when nothing reads the logits (greedy: the argmaxes; sampled: the draws)
                 let pick = if smp.greedy() { Some(None) } else { smp.device().map(Some) };
                 let picks: Vec<u32> = match self.pass_out(s, &rows, rows.len(), pick, tap)? {
@@ -1930,6 +1992,12 @@ impl<'g> Inkling2<'g> {
                     }
                     break;
                 }
+                if copy.is_some() {
+                    let mut n = self.echo_count.lock().unwrap();
+                    n.0 += 1;
+                    n.1 += rows.len() as u64 - 1;
+                    n.2 += out.len() as u64 - 1;
+                }
                 // the rejected rows undone (their caches written again later, the convolutions' states as after the kept)
                 if out.len() < rows.len() {
                     self.rollback(s, out.len())?;
@@ -1941,7 +2009,26 @@ impl<'g> Inkling2<'g> {
         };
         let tail = *out.last().unwrap_or(&0);
         d.next = Some(tail);
-        if drafting {
+        // the planner's measurements (the step's pass) and the echo's record: this step's chain against what it committed;
+        // then the next step's plan, before the drafter drafts for it (a copy chain goes instead of its drafts)
+        let ms = step0.elapsed().as_secs_f64() * 1e3;
+        if let Some(ec) = d.echo.as_mut() {
+            ec.extend(&out);
+        }
+        if d.echo.is_some() && self.echo_rows >= 2 {
+            if fed {
+                d.plan.record(&chain, &out);
+                d.plan.note(copy.is_some(), rows_n, out.len(), ms);
+                if let Some(f) = &self.steplog {
+                    use std::io::Write;
+                    let kind = if copy.is_some() { "copy" } else if rows_n > 1 { "draft" } else { "plain" };
+                    let _ = writeln!(f.lock().unwrap(), "{p0} {kind} rows={rows_n} kept={} ms={ms:.2} trust={:.2}", out.len(), d.plan.trust());
+                }
+            }
+            d.copy = self.plan_copy(s, d);
+            d.planned = true;
+        }
+        if drafting && d.copy.is_none() {
             // a drafter pass costs the same whether its gate lets a draft through or not: after NS_INK2_DRAFT_BACKOFF
             // passes in a row that drafted nothing, the next 1, 3, 7, 15 steps go without one
             if d.idle > 0 {
@@ -1956,9 +2043,55 @@ impl<'g> Inkling2<'g> {
                 let b = dspark::draft_backoff();
                 d.empty = if d.drafts.is_empty() { (d.empty + 1).min(b + 3) } else { 0 };
                 d.idle = dspark::backoff_steps(d.empty, b);
+                if d.echo.is_some() {
+                    d.plan.note_draft(t0.elapsed().as_secs_f64() * 1e3);
+                }
             }
         }
         Ok(out)
+    }
+
+    /// The copy chain for the next step of `d` (None: the drafter's drafts or plain decode), the echo's chain kept for the
+    /// record. Only a chain whose first guess may pass the planner's gate is asked to its full length (the record reads
+    /// as many guesses as a step commits)
+    fn plan_copy(&self, s: &Session, d: &mut Decoder) -> Option<Vec<u32>> {
+        d.chain.clear();
+        if self.echo_rows < 2 {
+            return None;
+        }
+        let ec = d.echo.as_ref()?;
+        let room = s.max_ctx.saturating_sub(s.pos + 1);
+        let depth = (self.echo_rows - 1).min(room);
+        if depth == 0 {
+            return None;
+        }
+        let drafting = d.draft && self.drafts > 0 && s.ds.is_some();
+        let want = match self.echo_fix {
+            Some(_) => depth,
+            None => {
+                let first = ec.chain(1);
+                if first.first().is_some_and(|v| d.plan.may_open(v)) { depth.min(d.plan.reach()) } else { depth.min(1 + if drafting { self.drafts } else { 0 }) }
+            }
+        };
+        let mut ch = ec.chain(want);
+        // (a chain stops before an id past the vocabulary: every guess goes into the embedding's rows and the drafter's
+        // tables, so each is checked here)
+        if let Some(cut) = ch.iter().position(|v| v.tok as usize >= self.g.vocab) {
+            ch.truncate(cut);
+        }
+        // NS_INK2_ECHO_FIX=N: every chain of at least N - 1 guesses verified at N rows (a timing aid)
+        let k = match self.echo_fix {
+            Some(fix) => if ch.len() + 1 >= fix { fix - 1 } else { 0 },
+            None => d.plan.cut(&ch, depth, drafting),
+        };
+        let pick = (k > 0).then(|| ch[..k].iter().map(|v| v.tok).collect());
+        d.chain = ch;
+        pick
+    }
+
+    /// Copy drafts' figures: steps, guesses verified, kept (NS_INK2_ECHO)
+    pub fn copy_counts(&self) -> (u64, u64, u64) {
+        *self.echo_count.lock().unwrap()
     }
 
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {

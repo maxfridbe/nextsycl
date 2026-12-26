@@ -4,6 +4,8 @@
 //! (`nextsycl-llm`). `kind()` is its registry entry. Its own kernels are in `kernels/llm/inkling2/`; the RMS norm and
 //! the GEMMs are the glm5next engine's generic kernels in the same library.
 
+pub mod copy;
+pub mod echo;
 pub mod engine;
 mod ffi;
 mod tools;
@@ -26,6 +28,8 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "draft-lazy", env: "NS_INK2_DRAFT_LAZY", value: "0|1", help: "decode passes leave their drafter features until the next drafter pass feeds them (default 1; 0: every pass feeds the drafter's caches)", at: nextsycl_llm::At::Load },
     EngineOption { name: "kv-quant", env: "NS_KV_QUANT", value: "off|tq8|tq6|tq4|kNvM", help: "the full-attention slots' caches as TurboQuant rows (keys / values at N / M bits; crates/kvquant, docs/kv-quant.md) or exact halves (off)", at: nextsycl_llm::At::Load },
     EngineOption { name: "kv-exact", env: "NS_INK2_KV_EXACT", value: "SLOTS", help: "full-attention slots (comma-separated, of 5 11 17 23 29 35 41 47) whose caches stay exact halves under kv-quant (none: none; default the engine's DEFAULT_KV_EXACT)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "echo", env: "NS_INK2_ECHO", value: "0|1", help: "copy drafts: the continuation of a span the answer repeats from the conversation (an edited file, a quote) verified as drafts beside the drafter's (default 1; 0 off)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "echo-rows", env: "NS_INK2_ECHO_ROWS", value: "N", help: "the most rows a copy chain's verify pass has (default and at most 16)", at: nextsycl_llm::At::Load },
     EngineOption { name: "draft-backoff", env: "NS_INK2_DRAFT_BACKOFF", value: "N", help: "after N drafter passes in a row that drafted nothing, skip the next 1, 3, 7, 15 steps' passes (default 0: a pass every step)", at: nextsycl_llm::At::Load },
 ];
 
@@ -68,6 +72,9 @@ impl DecoderState for engine::Decoder {
     }
     fn pending(&mut self) -> Option<u32> {
         engine::Decoder::pending(self)
+    }
+    fn set_context(&mut self, tokens: &[u32]) {
+        engine::Decoder::set_context(self, tokens)
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
