@@ -6,11 +6,14 @@
 
 use crate::echo;
 
-/// a copy pass's time against a one-row pass, by rows (B65 + B70, the IQ1_M card, the 900-token edit's copy steps
-/// at fixed 2 / 4 / 8 rows: docs/ports/minimax-m31.md, copy drafts); past the table, the last step's slope
-pub const COPY_SHAPE: [f64; 9] = [0.0, 1.0, 1.45, 2.0, 2.55, 3.1, 3.65, 4.2, 4.75];
-/// the draft block's pass against a one-row pass, before one is measured (its drafter steps cost their verify and this)
-const DRAFT_UNITS: f64 = 0.08;
+/// a copy pass's time against a one-row pass, by rows (B65 + B70, the IQ1_M card, the 900-token edit's copy steps at fixed 2 / 4 /
+/// 8 rows, medians 185 / 316 / 755 ms against 116 ms a one-row step; 5-7 rows from the planner's steps: docs/ports/minimax-m31.md,
+/// copy drafts); past the table, the last step's slope. Up to 4 rows a row costs ~0.57 of a one-row pass, past 4 nearly a whole
+/// one (a multi-row pass reads no experts ahead, and its distinct experts outgrow the free places), so chains are cut at 3-5
+pub const COPY_SHAPE: [f64; 9] = [0.0, 1.0, 1.59, 2.15, 2.72, 3.6, 4.6, 5.5, 6.5];
+/// the DSpark drafter's pass against a one-row pass, before one is measured (its drafter steps' time holds it: the step is
+/// timed whole)
+const DRAFT_UNITS: f64 = 0.0;
 /// the running means' weight for a new step
 const EMA: f64 = 0.15;
 /// a copy chain is verified instead of the other path when it is expected to keep this much more a millisecond (a copy
@@ -156,9 +159,10 @@ mod tests {
         let mut p = measured();
         p.right = 40.0;
         p.claimed = 40.0;
-        assert_eq!(p.cut(&[vote(1, 32); 7], 7, false), 7);
+        // (past 4 rows a row costs nearly a pass here: a sure chain is cut at 4 rows)
+        assert_eq!(p.cut(&[vote(1, 32); 7], 7, false), 3);
         assert_eq!(p.cut(&[vote(1, 2); 7], 7, false), 0);
-        assert_eq!(p.cut(&[vote(1, 32); 7], 3, false), 3);
+        assert_eq!(p.cut(&[vote(1, 32); 7], 2, false), 2);
     }
 
     #[test]
