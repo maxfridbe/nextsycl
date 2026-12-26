@@ -2021,8 +2021,8 @@ impl<'g> Inkling2<'g> {
             if fed {
                 d.plan.record(&chain, &out);
                 d.plan.note(copy.is_some(), rows_n, out.len(), ms);
-                if let Some(c) = &copy {
-                    d.plan.note_copy(d.copy_exp, c.len(), out.len());
+                if copy.is_some() {
+                    d.plan.note_copy(d.copy_exp, out.len());
                 }
                 if let Some(f) = &self.steplog {
                     use std::io::Write;

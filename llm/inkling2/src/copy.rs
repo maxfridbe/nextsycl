@@ -20,12 +20,11 @@ const COPY_MARGIN: f64 = 1.4;
 /// the margin once the echo has been right COPY_PROVEN times in the conversation and as often as it claimed (a copy in
 /// progress)
 const COPY_MARGIN_PROVEN: f64 = 1.15;
-/// a proven echo's first copy step, before any is measured (its time then comes from the other path's steps over the shape)
-const COPY_MARGIN_FIRST: f64 = 0.9;
 const COPY_PROVEN: f64 = 16.0;
 /// a copy chain's first guess needs at least this chance (a match of 6+ tokens whose votes mostly agree)
 const COPY_FIRST: f32 = 0.8;
-/// a conversation's first copy chain has at most this many guesses, two more for every echo guess right in it so far
+/// a copy chain has at most this many guesses, two more for each echo guess right since its last wrong one (a copy in progress
+/// earns long chains; a phrase that only looks like one, or a copy that broke off, starts short again)
 const COPY_RAMP: usize = 3;
 /// the weight of the planner's prior trust in the echo (a claimed chance's worth of guesses right as claimed)
 const ECHO_PRIOR: f64 = 3.0;
@@ -34,6 +33,11 @@ const RECORD_FROM: f32 = 0.5;
 /// the copy steps' yield (the tokens they committed over the tokens the planner expected of them) starts from this many tokens
 /// as expected
 const YIELD_PRIOR: f64 = 8.0;
+/// the step-time fit's weight for a new step: a + b (rows - 1) over the conversation's steps (every row of a pass reads the whole
+/// context in the full-attention layers, so a row costs more as the context grows: ~0.24 of a pass at 1K, far more at 60K)
+const LIN_EMA: f64 = 0.1;
+/// the fit is read once its steps' rows vary this much (the variance of rows - 1)
+const LIN_VAR: f64 = 0.5;
 
 /// A conversation's planner measurements
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,9 +57,10 @@ pub struct Plan {
     /// the copy steps' tokens: as the planner expected them (its chances, the record's trust), as committed
     pub expected: f64,
     pub got: f64,
-    /// after a copy step that kept g of its guesses, not all, the next chains have at most COPY_RAMP + 2 g guesses, two more for
-    /// every echo guess right since (a chain that broke off starts short again); None: no such cap
-    pub cap: Option<f64>,
+    /// the guesses a chain may have past COPY_RAMP: two for each echo guess right since its last wrong one (the record's)
+    pub earned: f64,
+    /// the step-time fit's running sums (weight, x, y, x x, x y; x = rows - 1, y = ms) over every step, copy or not
+    pub lin: [f64; 5],
 }
 
 fn ema(old: f64, x: f64) -> f64 {
@@ -92,6 +97,29 @@ impl Plan {
             self.base_ms = ema(self.base_ms, ms);
             self.unit = ema(self.unit, ms / shape(rows));
         }
+        let x = rows.saturating_sub(1) as f64;
+        for (s, v) in self.lin.iter_mut().zip([1.0, x, ms, x * x, x * ms]) {
+            *s = *s * (1.0 - LIN_EMA) + v;
+        }
+    }
+
+    /// A pass of `t` rows' expected ms: the shape times the one-row time (the copy steps' own once measured), or the
+    /// conversation's steps fitted as a + b (rows - 1) when that is dearer (a long context: each row's attention)
+    pub fn pass_ms(&self, t: usize) -> f64 {
+        let unit = if self.n_copy > 0 { self.unit_copy } else { self.unit };
+        let by_shape = shape(t) * unit;
+        let [w, sx, sy, sxx, sxy] = self.lin;
+        if w <= 0.0 {
+            return by_shape;
+        }
+        let (mx, my) = (sx / w, sy / w);
+        let var = sxx / w - mx * mx;
+        if var < LIN_VAR {
+            return by_shape;
+        }
+        let b = (sxy / w - mx * my) / var;
+        let a = my - b * mx;
+        by_shape.max(a + b * t.saturating_sub(1) as f64)
     }
 
     /// The drafter's pass after a step (its drafts for the next one), ms
@@ -102,6 +130,7 @@ impl Plan {
     /// The echo's record after a step: the chain's likelier guesses against the tokens the step committed (guess i is the
     /// token after out[..i]), while they agree
     pub fn record(&mut self, chain: &[echo::Vote], out: &[u32]) {
+        let right0 = self.right;
         for (v, &tk) in chain.iter().zip(out.iter()) {
             let c = echo::chance(v);
             if c < RECORD_FROM {
@@ -109,21 +138,19 @@ impl Plan {
             }
             self.claimed += c as f64;
             if v.tok != tk {
+                // (the ramp starts again from this step's right guesses)
+                self.earned = 2.0 * (self.right - right0);
                 break;
             }
             self.right += 1.0;
-            if let Some(cap) = self.cap.as_mut() {
-                *cap += 2.0;
-            }
+            self.earned += 2.0;
         }
     }
 
-    /// A copy step's outcome: the tokens the planner expected it to commit (`expect`), the guesses it verified and the tokens
-    /// it committed
-    pub fn note_copy(&mut self, expected: f64, guesses: usize, committed: usize) {
+    /// A copy step's outcome: the tokens the planner expected it to commit (`expect`) and the tokens it committed
+    pub fn note_copy(&mut self, expected: f64, committed: usize) {
         self.expected += expected;
         self.got += committed as f64;
-        self.cap = (committed <= guesses).then_some((COPY_RAMP + 2 * committed.saturating_sub(1)) as f64);
     }
 
     /// The copy steps' yield in this conversation: their committed tokens over the planner's expectation (at most 1)
@@ -148,11 +175,9 @@ impl Plan {
         self.base_ms > 0.0 && self.unit > 0.0 && echo::chance(v) as f64 * self.trust() >= COPY_FIRST as f64
     }
 
-    /// The most guesses `cut` takes now (the ramp: COPY_RAMP, two more for each echo guess right so far; after a copy step that
-    /// broke off, its cap)
+    /// The most guesses `cut` takes now (the ramp: COPY_RAMP, two more for each echo guess right since its last wrong one)
     pub fn reach(&self) -> usize {
-        let ramp = COPY_RAMP + 2 * self.right as usize;
-        self.cap.map_or(ramp, |c| ramp.min(c as usize))
+        COPY_RAMP + self.earned as usize
     }
 
     /// The cut of the echo's chain `ch` to verify (its number of guesses; 0: the other path), `most` guesses at most; `drafts`:
@@ -168,7 +193,6 @@ impl Plan {
         if ch.first().is_none_or(|v| chance(v) < COPY_FIRST as f64) {
             return 0;
         }
-        let unit = if self.n_copy > 0 { self.unit_copy } else { self.unit };
         // (the guesses past the first token as many as the copy steps have yielded: a text whose long matches break off - code
         // or chat repeating a few names - costs its long passes once or twice, not every time)
         let yld = self.yield_();
@@ -176,21 +200,14 @@ impl Plan {
         for (i, v) in ch.iter().enumerate() {
             reach *= chance(v);
             kept += reach;
-            let rate = (1.0 + (kept - 1.0) * yld) / (shape(i + 2) * unit);
+            let rate = (1.0 + (kept - 1.0) * yld) / self.pass_ms(i + 2);
             if rate > best {
                 best = rate;
                 bk = i + 1;
             }
         }
         let other = self.base_tok / (self.base_ms + if drafts { self.draft_ms } else { 0.0 });
-        // (a proven echo's first copy step is tried a little below the margin: until one is measured, a copy pass's time comes
-        // from the other path's steps over the shape; once one is measured its own time decides)
-        let proven = trust >= 0.95 && self.right >= COPY_PROVEN;
-        let margin = match (proven, self.n_copy) {
-            (true, 0) => COPY_MARGIN_FIRST,
-            (true, _) => COPY_MARGIN_PROVEN,
-            _ => COPY_MARGIN,
-        };
+        let margin = if trust >= 0.95 && self.right >= COPY_PROVEN { COPY_MARGIN_PROVEN } else { COPY_MARGIN };
         if bk > 0 && best > margin * other { bk } else { 0 }
     }
 }
@@ -233,6 +250,7 @@ mod tests {
         let mut p = measured();
         p.right = 100.0;
         p.claimed = 100.0;
+        p.earned = 200.0;
         assert_eq!(p.cut(&[vote(1, 32); 15], 15, false), 15);
         assert_eq!(p.cut(&[vote(1, 2); 15], 15, false), 0);
         assert_eq!(p.cut(&[vote(1, 32); 15], 7, false), 7);
@@ -279,18 +297,23 @@ mod tests {
         let mut p = measured();
         p.right = 100.0;
         p.claimed = 100.0;
+        // a conversation's first chain: COPY_RAMP guesses
+        assert_eq!(p.reach(), COPY_RAMP);
+        // the echo right 12 times in a row: 24 guesses more
         let ch = [vote(1, 32); 15];
+        let toks: Vec<u32> = vec![1; 12];
+        for t in toks.chunks(4) {
+            p.record(&ch[..t.len()], t);
+        }
+        assert_eq!(p.reach(), COPY_RAMP + 24);
         assert_eq!(p.cut(&ch, 15, false), 15);
-        // a 16-row copy step that kept 2 of its 15 guesses (3 tokens): the next chains at most 3 + 2 x 2 guesses
-        p.note_copy(p.expect(&ch, 15), 15, 3);
-        assert_eq!(p.reach(), 7);
+        // a copy step that kept 2 of its 15 guesses: the next chains at most 3 + 2 x 2 guesses
+        p.record(&ch, &[1, 1, 9]);
+        assert_eq!(p.reach(), COPY_RAMP + 4);
         assert!(p.cut(&ch, 15, false) <= 7);
-        // three guesses right since: six more
-        p.record(&[vote(5, 32), vote(6, 32), vote(7, 32)], &[5, 6, 7]);
-        assert_eq!(p.reach(), 13);
-        // a copy step that kept every guess lifts the cap
-        p.note_copy(p.expect(&ch, 7), 7, 8);
-        assert_eq!(p.cap, None);
+        // a plain step whose guess was wrong: back to the start
+        p.record(&ch[..1], &[9]);
+        assert_eq!(p.reach(), COPY_RAMP);
     }
 
     #[test]
@@ -300,16 +323,41 @@ mod tests {
         p.base_tok = 2.0;
         p.right = 100.0;
         p.claimed = 100.0;
+        p.earned = 200.0;
         p.note(true, 16, 16, shape(16) * 14.0);
         let ch = [vote(1, 32); 15];
         assert_eq!(p.cut(&ch, 15, false), 15);
-        // long chains that kept a quarter of what was expected (the cap lifted each time: only the yield is tested)
+        // long chains that kept a quarter of what was expected (the ramp left alone: only the yield is tested)
         for _ in 0..6 {
-            p.note_copy(16.0, 15, 4);
-            p.cap = None;
+            p.note_copy(16.0, 4);
         }
         assert!(p.yield_() < 0.4);
         assert_eq!(p.cut(&ch, 15, false), 0);
+    }
+
+    #[test]
+    fn at_a_long_context_a_pass_costs_the_steps_fit() {
+        // the drafter's steps of 1..6 rows at a short context (as the shape: 14 ms a pass, a row 0.24 of it) and at a long one
+        // (27 ms, a row 0.6 of it): a 16-row pass is the shape's at the first, the fit's - dearer - at the second
+        let run = |one: f64, row: f64| {
+            let mut p = Plan::default();
+            for i in 0..30 {
+                let r = 1 + i % 6;
+                p.note(false, r, r.min(3), one + row * (r - 1) as f64);
+            }
+            p
+        };
+        let short = run(14.0, 14.0 * 0.24);
+        assert!((short.pass_ms(16) - shape(16) * short.unit).abs() < 0.2 * short.pass_ms(16));
+        let long = run(27.0, 27.0 * 0.6);
+        assert!(long.pass_ms(16) > 1.2 * shape(16) * long.unit);
+        assert!((long.pass_ms(16) - (27.0 + 15.0 * 27.0 * 0.6)).abs() < 1.0);
+        // too few kinds of steps: the shape
+        let mut one = Plan::default();
+        for _ in 0..10 {
+            one.note(false, 1, 1, 20.0);
+        }
+        assert_eq!(one.pass_ms(8), shape(8) * 20.0);
     }
 
     #[test]
