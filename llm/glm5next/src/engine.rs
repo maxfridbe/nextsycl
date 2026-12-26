@@ -641,9 +641,12 @@ pub struct Session {
     pub pos: usize,
     pub max_ctx: usize,
     layers: Vec<LayerState>,
-    /// (first position, rows) of the last forward pass when it kept state snapshots (2..=MAX_VERIFY rows)
+    /// (first position, rows) of the last forward pass when it kept state snapshots (2..=MAX_VERIFY rows), or was a wide
+    /// pass (more rows than the snapshots: copy drafts, `wide`)
     snapped: Option<(usize, usize)>,
     mtp: Option<MtpState>,
+    /// per layer, its room for a wide pass (copy drafts; empty: none)
+    wide: Vec<Wide>,
 }
 
 enum LayerState {
@@ -794,6 +797,14 @@ pub struct Decoder {
     /// drafts verified, and accepted
     pub drafted: u64,
     pub accepted: u64,
+    /// copy drafts (NS_GLM_ECHO): the conversation indexed (its prompt and committed tokens, the pending one last; None: off,
+    /// or no context given), the copy chain planned for the next step and whether that plan is made, the echo's chain
+    /// behind it (the record), the planner's measurements
+    echo: Option<crate::echo::Echo>,
+    copy: Option<Vec<u32>>,
+    planned: bool,
+    chain: Vec<crate::echo::Vote>,
+    plan: crate::copy::Plan,
 }
 
 /// a token drawn from a distribution with a uniform `u`
@@ -840,8 +851,12 @@ impl Lookup {
 }
 
 impl Decoder {
-    /// The conversation so far (its prompt and what is committed): prompt-lookup drafts from it (NS_NGRAM)
+    /// The conversation so far (its prompt and what is committed): copy drafts (NS_GLM_ECHO) and prompt-lookup drafts
+    /// (NS_NGRAM) from it
     pub fn set_context(&mut self, tokens: &[u32]) {
+        if echo_on() && self.mtp {
+            self.echo = Some(crate::echo::Echo::new(tokens));
+        }
         if ngram_k() == 0 {
             return;
         }
@@ -857,8 +872,42 @@ impl Decoder {
         self.draft = None;
         self.draft_q = None;
         self.more.clear();
+        self.copy = None;
+        self.planned = false;
         self.next.take()
     }
+}
+
+/// Whether decoders index their conversation for copy drafts (NS_GLM_ECHO, default 1; 0 off): with the draft block loaded
+/// (its verify machinery: the KDA snapshots, the rows' rollback)
+fn echo_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("NS_GLM_ECHO").map_or(true, |v| v != "0"))
+}
+
+/// the most rows a copy chain's verify pass has (NS_GLM_ECHO_ROWS, default ECHO_MAX; past the sessions' snapshots a "wide"
+/// pass: its rollback scans the kept rows again)
+const ECHO_MAX: usize = 8;
+
+/// A KDA layer's room for a wide verify pass (more rows than the session's snapshots: copy drafts): the pass's convolution
+/// inputs (q, k, v projections) and scan inputs (q, k after their norms, v, the decay factors, beta). The state and the
+/// convolutions' last inputs before the pass go to the snapshots' first slot. A rollback to row k puts the state back and
+/// scans rows 0..k-1 again with the same kernel (the state after row k-1 the pass's, bit for bit), the convolutions' last
+/// inputs from the kept rows.
+struct WideKda {
+    x: [DevBuf; 3],
+    q: DevBuf,
+    k: DevBuf,
+    v: DevBuf,
+    g: DevBuf,
+    beta: DevBuf,
+}
+
+/// A layer's room for a wide pass: a KDA layer's inputs, an MLA layer's indexer ring before the pass (a rollback puts back
+/// the slots of the positions before the pass the later rows overwrote: the ring keeps 8)
+enum Wide {
+    Kda(Box<WideKda>),
+    Mla(DevBuf),
 }
 
 fn argmax(v: &[f32]) -> u32 {
@@ -884,6 +933,12 @@ pub struct Glm<'g> {
     stamps: Mutex<Vec<Stamp>>,
     /// the draft head's part (NS_MTP_VOCAB): (ids [0, n), the control tokens from `sp`)
     mtp_part: Option<(usize, usize)>,
+    /// copy drafts (NS_GLM_ECHO): the most rows a copy chain's verify pass has (0 off), the timing aid's fixed rows
+    /// (NS_GLM_ECHO_FIX), the steps / drafts / accepted so far, a line a step (NS_GLM_STEPLOG=FILE)
+    pub echo_rows: usize,
+    echo_fix: Option<usize>,
+    echo_count: Mutex<(u64, u64, u64)>,
+    steplog: Option<Mutex<std::fs::File>>,
 }
 
 const VECTORS: [Role; 21] = [Role::MtpENorm, Role::MtpHNorm, Role::MtpHeadNorm, Role::OutputNorm, Role::AttnNorm, Role::FfnNorm, Role::HcAttnBase, Role::HcAttnScale, Role::HcFfnBase, Role::HcFfnScale, Role::KdaQConv,
@@ -1659,6 +1714,13 @@ impl<'g> Glm<'g> {
         let seq = std::env::var("NS_LOAD_SEQ").is_ok_and(|v| v == "1");
         let pool = std::sync::atomic::AtomicUsize::new(mirror);
         let mut plans = Vec::new();
+        // copy drafts (NS_GLM_ECHO): their verify passes' rows, and per session each KDA layer's room for a wide pass
+        let echo_rows = if echo_on() && mtp && m.g.n_mtp > 0 {
+            std::env::var("NS_GLM_ECHO_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(ECHO_MAX).min(ECHO_MAX)
+        } else {
+            0
+        };
+        let wide_kda = if echo_rows > max_drafts() + 1 { echo_rows * (7 * (m.g.kda_heads * m.g.kda_dim) as usize + m.g.kda_heads as usize) * 4 } else { 0 };
         for (i, gpu) in gpus.iter().enumerate() {
             let range = bounds[i]..bounds[i + 1];
             for l in range.clone() {
@@ -1670,7 +1732,7 @@ impl<'g> Glm<'g> {
             let per_layer = |l: u64| kv.0 * lat_row(l, m.g.kv_lora as usize) + (kv.0 / 4 + 1) * m.g.idx_dim as usize * 4;
             let mla_layers: Vec<u64> = range.clone().filter(|l| m.g.is_mla(*l)).chain(extra.clone()).collect();
             let mla = mla_layers.len();
-            let reserve = kv.1 * mla_layers.iter().map(|&l| per_layer(l)).sum::<usize>();
+            let reserve = kv.1 * (mla_layers.iter().map(|&l| per_layer(l)).sum::<usize>() + range.clone().filter(|l| !m.g.is_mla(*l)).count() * wide_kda);
             if reserve > 0 {
                 log(format!("{}: {:.2} GiB held for the sessions' {} tokens ({} attention layers)", gpu.name, gib(reserve), kv.0 * kv.1, mla));
             }
@@ -1716,7 +1778,14 @@ impl<'g> Glm<'g> {
                 })
             }
         };
-        Ok(Glm { m, parts, owner, load_seconds: t0.elapsed().as_secs_f64(), load_bytes, mtp, prof, gpu_prof, stamps: Mutex::new(Vec::new()), capture: Mutex::new(None), mtp_part })
+        let echo_rows = if mtp.is_some() { echo_rows } else { 0 };
+        if echo_rows >= 2 {
+            log(format!("NS_GLM_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows"));
+        }
+        let echo_fix = std::env::var("NS_GLM_ECHO_FIX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 2).map(|v| v.min(echo_rows.max(2)));
+        let steplog = std::env::var("NS_GLM_STEPLOG").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new);
+        Ok(Glm { m, parts, owner, load_seconds: t0.elapsed().as_secs_f64(), load_bytes, mtp, prof, gpu_prof, stamps: Mutex::new(Vec::new()), capture: Mutex::new(None), mtp_part,
+                 echo_rows, echo_fix, echo_count: Mutex::new((0, 0, 0)), steplog })
     }
 
     /// Per GPU: its number and name, memory (total, free when the driver says), its layers, its expert slots in
@@ -1863,7 +1932,22 @@ impl<'g> Glm<'g> {
             }
             None => None,
         };
-        Ok(Session { pos: 0, max_ctx, layers, snapped: None, mtp })
+        // copy drafts' passes past the snapshots: each layer's room for a wide pass
+        let mut wide = Vec::new();
+        if spec && self.echo_rows > max_drafts() + 1 {
+            let w = self.echo_rows;
+            for l in 0..g.n_layer {
+                let gpu = &self.parts[self.owner[l as usize]].ops.gpu;
+                wide.push(if g.is_mla(l) {
+                    Wide::Mla(DevBuf::f32(gpu, 16 * g.idx_dim as usize)?)
+                } else {
+                    let kh = g.kda_heads as usize;
+                    let mk = || DevBuf::f32(gpu, w * kw);
+                    Wide::Kda(Box::new(WideKda { x: [mk()?, mk()?, mk()?], q: mk()?, k: mk()?, v: mk()?, g: mk()?, beta: DevBuf::f32(gpu, w * kh)? }))
+                });
+            }
+        }
+        Ok(Session { pos: 0, max_ctx, layers, snapped: None, mtp, wide })
     }
 
     /// The next `tokens` of a conversation in chunks of at most `prefill_chunk()` (the arenas bound a chunk): the
@@ -1921,7 +2005,7 @@ impl<'g> Glm<'g> {
                         return;
                     }
                     let t0 = std::time::Instant::now();
-                    let r = self.streams(c, &mut none).and_then(|x| self.run_layers(layers, runs.0, x, at, c.len(), false, &mut none)).and_then(|x| {
+                    let r = self.streams(c, &mut none).and_then(|x| self.run_layers(layers, runs.0, x, at, c.len(), false, &[], &mut none)).and_then(|x| {
                         let mut v = vec![0u8; x.len];
                         x.read(0, &mut v)?;
                         Ok(v)
@@ -1959,7 +2043,7 @@ impl<'g> Glm<'g> {
                         x.write(0, &v)?;
                         Ok(x)
                     })?;
-                    let x = self.run_layers(layers, runs.1, x, at, c.len(), false, &mut *tap)?;
+                    let x = self.run_layers(layers, runs.1, x, at, c.len(), false, &[], &mut *tap)?;
                     let l = self.head(mtp, &x, at, c, 1, &mut *tap)?.pop().unwrap_or_default();
                     check_vram(&p1.ops.gpu)?;
                     if trace {
@@ -2353,19 +2437,21 @@ impl<'g> Glm<'g> {
         if pos0 + t > sess.max_ctx {
             return Err(Error(format!("the context is {} tokens; {} more do not fit", sess.max_ctx, t)));
         }
-        // verify passes keep snapshots (as many rows as the sessions have room for: NS_DRAFTS + 1)
+        // verify passes keep snapshots (as many rows as the sessions have room for: NS_DRAFTS + 1); past them, a copy chain's
+        // pass is wide: its inputs kept for the rollback (`rollback`)
         let snapping = (2..=max_drafts() + 1).contains(&t) && self.mtp.is_some();
+        let wide = !snapping && t >= 2 && t <= self.echo_rows && !sess.wide.is_empty();
         let mut x = self.streams(tokens, &mut *tap)?;
         let mut staging = Vec::new();
         for (k, run) in self.runs().into_iter().enumerate() {
             if k > 0 {
                 x = self.to_part(run.0, &x, &mut staging)?;
             }
-            x = self.run_layers(&sess.layers, run, x, pos0, t, snapping, &mut *tap)?;
+            x = self.run_layers(&sess.layers, run, x, pos0, t, snapping, if wide { &sess.wide[..] } else { &[] }, &mut *tap)?;
         }
         let out = self.head(&mut sess.mtp, &x, pos0, tokens, n_out, &mut *tap)?;
         sess.pos += t;
-        sess.snapped = snapping.then_some((pos0, t));
+        sess.snapped = (snapping || wide).then_some((pos0, t));
         Ok(out)
     }
 
@@ -2415,7 +2501,7 @@ impl<'g> Glm<'g> {
     /// One run of layers (`run`: its part, first layer, end) over the stream `x` (on that part's GPU) of the pass's
     /// `t` tokens at `pos0`: the stream after the run's last layer
     #[allow(clippy::too_many_arguments)]
-    fn run_layers(&self, layers: &[LayerState], run: (usize, u64, u64), x: DevBuf, pos0: usize, t: usize, snapping: bool, tap: Tap) -> Result<DevBuf> {
+    fn run_layers(&self, layers: &[LayerState], run: (usize, u64, u64), x: DevBuf, pos0: usize, t: usize, snapping: bool, wide: &[Wide], tap: Tap) -> Result<DevBuf> {
         let g = &self.m.g;
         let (d, eps) = (g.n_embd as usize, g.rms_eps as f32);
         let kw = (g.kda_heads * g.kda_dim) as usize;
@@ -2461,13 +2547,31 @@ impl<'g> Glm<'g> {
             self.timed(p, "hc pre", || hc_pre(Role::HcAttnFn, Role::HcAttnBase, Role::HcAttnScale, x, Role::AttnNorm))?;
             tap(&format!("attn_norm-{l}"), normed)?;
             let att = self.timed(p, if g.is_mla(l) { "MLA" } else { "KDA" }, || -> Result<DevBuf> {
-                if let LayerState::Kda { s: kstate, conv: cstate, snap } = &layers[l as usize] {
-                    let snap = snap.as_ref().filter(|_| snapping);
+                if let LayerState::Kda { s: kstate, conv: cstate, snap: snap_room } = &layers[l as usize] {
+                    let snap = snap_room.as_ref().filter(|_| snapping);
+                    // a wide pass (copy drafts): the state and the convolutions' last inputs before it into the snapshots'
+                    // first slot, its inputs kept (`rollback`)
+                    let wk = match (wide.get(l as usize), snap_room) {
+                        (Some(Wide::Kda(w)), Some(sr)) => {
+                            let (sz, cw) = (kh * kd * kd * 4, (g.kda_conv as usize - 1) * kw * 4);
+                            sr.0.copy_within(0, kstate, 0, sz)?;
+                            for (c, sc) in cstate.iter().zip(&sr.1) {
+                                sc.copy_within(0, c, 0, cw)?;
+                            }
+                            Some(w)
+                        }
+                        _ => None,
+                    };
                     // every product of the layer's input at once (one quantization of it)
                     let k0 = self.mark(p);
                     let mut pj = p.kda_inproj(l, normed, t)?.into_iter();
                     let k1 = self.lap(p, "KDA: input projections", k0);
                     let (pq, pk, pv, fa, ga, beta) = (pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap(), pj.next().unwrap());
+                    if let Some(w) = wk {
+                        for (dst, src) in w.x.iter().zip([&pq, &pk, &pv]) {
+                            dst.copy_within(0, src, 0, t * kw * 4)?;
+                        }
+                    }
                     let conv = |pr: &DevBuf, w: Role, state: &DevBuf, sn: Option<&DevBuf>| -> Result<DevBuf> {
                         let out = p.arena.f32(t * kw)?;
                         o.conv_silu(pr, state, p.vec(l, w)?, &out, t, kw, g.kda_conv as usize, sn)?;
@@ -2491,6 +2595,12 @@ impl<'g> Glm<'g> {
                     o.exp(&gate, t * kh * kd)?; // the scan takes the decay factors themselves
                     o.sigmoid(&beta, t * kh)?;
                     tap(&format!("kda_beta-{l}"), &beta)?;
+                    if let Some(w) = wk {
+                        for (dst, src) in [(&w.q, &q), (&w.k, &k), (&w.v, &v), (&w.g, &gate)] {
+                            dst.copy_within(0, src, 0, t * kw * 4)?;
+                        }
+                        w.beta.copy_within(0, &beta, 0, t * kh * 4)?;
+                    }
                     let scan = p.arena.f32(t * kw)?;
                     let k2 = self.lap(p, "KDA: conv, norms, gates", k1);
                     o.kda_scan(&q, &k, &v, &gate, &beta, kstate, &scan, t, kh, kd, snap.map(|s| &s.0))?;
@@ -2509,6 +2619,10 @@ impl<'g> Glm<'g> {
                     Ok(out)
                 } else {
                     let LayerState::Mla { c: cache, idx } = &layers[l as usize] else { return Err(Error("layer state".into())) };
+                    // a wide pass: the indexer ring before it (`rollback`)
+                    if let Some(Wide::Mla(rb)) = wide.get(l as usize) {
+                        rb.copy_within(0, &idx.ring, 0, idx.ring.len)?;
+                    }
                     self.mla(p, l, normed, cache, idx, pos0, t, &mut *tap)
                 }
             })?;
@@ -2910,12 +3024,16 @@ impl<'g> Glm<'g> {
         let g = &self.m.g;
         let sz = (g.kda_heads * g.kda_dim * g.kda_dim) as usize * 4;
         let cw = (g.kda_conv as usize - 1) * (g.kda_heads * g.kda_dim) as usize * 4;
-        for l in &sess.layers {
-            if let LayerState::Kda { s, conv, snap: Some(sn) } = l {
-                let (ss, sc) = &**sn;
-                s.copy_within(0, ss, (keep - 1) * sz, sz)?;
-                for (c, scn) in conv.iter().zip(sc) {
-                    c.copy_within(0, scn, (keep - 1) * cw, cw)?;
+        if t > max_drafts() + 1 {
+            self.rollback_wide(sess, pos0, t, keep)?;
+        } else {
+            for l in &sess.layers {
+                if let LayerState::Kda { s, conv, snap: Some(sn) } = l {
+                    let (ss, sc) = &**sn;
+                    s.copy_within(0, ss, (keep - 1) * sz, sz)?;
+                    for (c, scn) in conv.iter().zip(sc) {
+                        c.copy_within(0, scn, (keep - 1) * cw, cw)?;
+                    }
                 }
             }
         }
@@ -2923,6 +3041,53 @@ impl<'g> Glm<'g> {
         if let Some(ms) = &mut sess.mtp {
             ms.rows = keep;
             ms.next.truncate(keep - 1);
+        }
+        Ok(())
+    }
+
+    /// A wide pass (of `t` rows at `pos0`, copy drafts) rolled back to its first `keep` rows: each KDA layer's state from
+    /// before the pass scanned over the kept rows again (the pass's kernel and inputs: the state after row keep - 1 the
+    /// pass's, bit for bit), its convolutions' last inputs from the inputs before the pass and the kept rows; each MLA
+    /// layer's indexer ring slots of the positions before the pass put back (a later row's key took their slot)
+    fn rollback_wide(&self, sess: &Session, pos0: usize, t: usize, keep: usize) -> Result<()> {
+        let g = &self.m.g;
+        let (kh, kd) = (g.kda_heads as usize, g.kda_dim as usize);
+        let kw = kh * kd;
+        let (sz, nc) = (kh * kd * kd * 4, g.kda_conv as usize - 1);
+        let row = kw * 4;
+        let idw = 2 * g.idx_dim as usize * 4;
+        if sess.wide.len() != sess.layers.len() || keep >= t {
+            return Err(Error("rollback: no room for a wide pass".into()));
+        }
+        for (l, (ls, w)) in sess.layers.iter().zip(&sess.wide).enumerate() {
+            let p = &self.parts[self.owner[l]];
+            match (ls, w) {
+                (LayerState::Kda { s, conv, snap: Some(sn) }, Wide::Kda(w)) => {
+                    let (ss, sc) = &**sn;
+                    s.copy_within(0, ss, 0, sz)?;
+                    p.arena.reset();
+                    let out = p.arena.f32(keep * kw)?;
+                    p.ops.kda_scan(&w.q, &w.k, &w.v, &w.g, &w.beta, s, &out, keep, kh, kd, None)?;
+                    // the last nc inputs after row keep - 1: input i (relative to the pass's first row) for i >= 0, the
+                    // inputs before the pass (the snapshot slot's nc rows, oldest first) before
+                    for (c, (s0, x)) in conv.iter().zip(sc.iter().zip(&w.x)) {
+                        for j in 0..nc {
+                            let src = keep as i64 - nc as i64 + j as i64;
+                            if src >= 0 {
+                                c.copy_within(j * row, x, src as usize * row, row)?;
+                            } else {
+                                c.copy_within(j * row, s0, (nc as i64 + src) as usize * row, row)?;
+                            }
+                        }
+                    }
+                }
+                (LayerState::Mla { idx, .. }, Wide::Mla(rb)) => {
+                    for q in (pos0 + keep).saturating_sub(8)..pos0 {
+                        idx.ring.copy_within((q % 8) * idw, rb, (q % 8) * idw, idw)?;
+                    }
+                }
+                _ => return Err(Error("rollback: a layer without its wide room".into())),
+            }
         }
         Ok(())
     }
@@ -3011,13 +3176,14 @@ impl<'g> Glm<'g> {
 
     /// Generation from a prompt `feed` returned `logits` for; `mtp`: draft with the MTP block (when loaded).
     pub fn decoder(&self, logits: Vec<f32>, mtp: bool) -> Decoder {
-        Decoder { logits, next: None, look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft_q: None, more: Vec::new(), seen: [0; 2], mtp: mtp && self.mtp.is_some(), drafted: 0, accepted: 0 }
+        Decoder { logits, next: None, look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft_q: None, more: Vec::new(), seen: [0; 2], mtp: mtp && self.mtp.is_some(), drafted: 0, accepted: 0,
+                  echo: None, copy: None, planned: false, chain: Vec::new(), plan: crate::copy::Plan::default() }
     }
 
     /// A decoder whose last committed token `next` is not fed yet (one handed over by `Decoder::pending`, or a batch
     /// step's): its first step feeds it
     pub fn decoder_after(&self, next: u32, mtp: bool) -> Decoder {
-        Decoder { logits: Vec::new(), next: Some(next), look: None, ng_drafted: 0, ng_accepted: 0, draft: None, draft_q: None, more: Vec::new(), seen: [0; 2], mtp: mtp && self.mtp.is_some(), drafted: 0, accepted: 0 }
+        Decoder { next: Some(next), ..self.decoder(Vec::new(), mtp) }
     }
 
     /// The next committed token(s): one, or two when a draft is accepted. `sample` draws a token from logits. With
@@ -3025,9 +3191,17 @@ impl<'g> Glm<'g> {
     /// committed is distributed as plain sampling would be.
     pub fn step(&self, sess: &mut Session, dec: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let fits = |k: usize| sess.pos + k <= sess.max_ctx;
+        // copy drafts (NS_GLM_ECHO): the chain planned at the last step's end (the draft block then made no draft), else now
+        if !dec.planned && dec.next.is_some() {
+            dec.copy = self.plan_copy(sess, dec);
+        }
+        dec.planned = false;
+        let copy = dec.copy.take().filter(|c| !c.is_empty() && fits(1 + c.len()));
+        let step0 = std::time::Instant::now();
+        let (p0, chain, fed) = (sess.pos, std::mem::take(&mut dec.chain), dec.next.is_some());
         // prompt lookup: the tokens that followed the last 3 where they occurred before, ahead of the draft block's
         let ng: Vec<u32> = match (&dec.look, dec.next) {
-            (Some(l), Some(_)) if dec.mtp => {
+            (Some(l), Some(_)) if dec.mtp && copy.is_none() => {
                 // the history holds what is committed; the token not fed yet is its last
                 let mut v = l.propose(ngram_k());
                 v.truncate(sess.max_ctx.saturating_sub(sess.pos + 1));
@@ -3038,7 +3212,46 @@ impl<'g> Glm<'g> {
         // NS_MTP_GATE: the main model's top-1 probability on the row that gave the last committed token (1: not known)
         let gate = mtp_gate();
         let mut pl = 1f32;
-        let (out, tail) = if let (Some(x), true) = (dec.next, ng.len() >= 2) {
+        // the step's verify pass rows (the planner's measurements)
+        let rows_n = match (&copy, dec.next, dec.draft) {
+            (Some(c), Some(_), _) => c.len() + 1,
+            (None, Some(_), _) if ng.len() >= 2 => ng.len() + 1,
+            (None, Some(_), Some(_)) if dec.mtp && fits(2 + dec.more.len()) => 2 + dec.more.len(),
+            _ => 1,
+        };
+        let (out, tail) = if let (Some(x), Some(c)) = (dec.next, copy.as_ref()) {
+            // [token, copy chain...] in one pass: each guess kept while the token drawn for its row is the guess
+            let mut toks = vec![x];
+            toks.extend_from_slice(c);
+            let rows = self.forward_rows(sess, &toks, toks.len(), &mut *tap)?;
+            let mut out = Vec::with_capacity(toks.len());
+            for (i, r) in rows.iter().enumerate() {
+                let y = smp.sample(r);
+                out.push(y);
+                if i < c.len() {
+                    dec.drafted += 1;
+                    if y == c[i] {
+                        dec.accepted += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if out.len() < toks.len() {
+                self.rollback(sess, out.len())?;
+            }
+            if gate > 0.0 {
+                pl = top_p(&rows[out.len() - 1]).1;
+            }
+            {
+                let mut n = self.echo_count.lock().unwrap();
+                n.0 += 1;
+                n.1 += c.len() as u64;
+                n.2 += (out.len() - 1).min(c.len()) as u64;
+            }
+            let tail = *out.last().unwrap();
+            (out, tail)
+        } else if let (Some(x), true) = (dec.next, ng.len() >= 2) {
             // [token, drafts...] verified in one pass: the longest prefix the sampled tokens match is committed
             let mut toks = vec![x];
             toks.extend_from_slice(&ng);
@@ -3148,6 +3361,26 @@ impl<'g> Glm<'g> {
                 l.push(t);
             }
         }
+        // the planner's measurements (the step's pass) and the echo's record: this step's chain against what it committed;
+        // then the next step's plan, before the draft block drafts for it (a copy chain goes instead of its draft)
+        let ms = step0.elapsed().as_secs_f64() * 1e3;
+        if let Some(ec) = dec.echo.as_mut() {
+            ec.extend(&out);
+        }
+        if dec.echo.is_some() {
+            if fed {
+                dec.plan.record(&chain, &out);
+                dec.plan.note(copy.is_some(), rows_n, out.len(), ms);
+                if let Some(f) = &self.steplog {
+                    use std::io::Write;
+                    let _ = writeln!(f.lock().unwrap(), "{p0} {} rows={rows_n} kept={} ms={ms:.2} trust={:.2}", if copy.is_some() { "copy" } else if rows_n > 1 { "mtp" } else { "plain" },
+                                     out.len(), dec.plan.trust());
+                }
+            }
+            dec.copy = self.plan_copy(sess, dec);
+            dec.planned = true;
+        }
+        let draft0 = std::time::Instant::now();
         if let Some((nl, sp)) = self.mtp_part {
             dec.seen[0] += out.len() as u64;
             dec.seen[1] += out.iter().filter(|&&t| (t as usize) >= nl && (t as usize) < sp).count() as u64;
@@ -3163,7 +3396,7 @@ impl<'g> Glm<'g> {
         // the next draft: sampled from the draft block's distribution when the sampler gives one (and one draft a
         // pass), else its argmax
         dec.draft_q = None;
-        dec.draft = if dec.mtp {
+        dec.draft = if dec.mtp && dec.copy.is_none() {
             match self.mtp_run(&mut sess.mtp, tail, pl >= gate, part, &mut *tap)? {
                 Some(l) => match (drafts() == 1 && spec_sampling()).then(|| {
                     // the draft block's distribution sharpened (its logits over NS_SPEC_DRAFT_TEMP): any q keeps what
@@ -3205,8 +3438,42 @@ impl<'g> Glm<'g> {
                 last = a;
             }
         }
+        if dec.echo.is_some() && dec.mtp && dec.copy.is_none() {
+            dec.plan.note_draft(draft0.elapsed().as_secs_f64() * 1e3);
+        }
         dec.next = Some(tail);
         Ok(out)
+    }
+
+    /// The copy chain for the next step of `dec` (None: the draft block's draft or plain decode), the echo's chain kept for
+    /// the record
+    fn plan_copy(&self, sess: &Session, dec: &mut Decoder) -> Option<Vec<u32>> {
+        dec.chain.clear();
+        if self.echo_rows < 2 {
+            return None;
+        }
+        let ec = dec.echo.as_ref()?;
+        let room = sess.max_ctx.saturating_sub(sess.pos + 1);
+        // (no room for a wide pass: the snapshots' rows)
+        let most = if sess.wide.is_empty() { max_drafts() } else { self.echo_rows - 1 };
+        let depth = most.min(room);
+        if depth == 0 {
+            return None;
+        }
+        let ch = ec.chain(depth);
+        // NS_GLM_ECHO_FIX=N: every chain of at least N - 1 guesses verified at N rows (a timing aid)
+        let k = match self.echo_fix {
+            Some(fix) => if ch.len() + 1 >= fix && fix - 1 <= depth { fix - 1 } else { 0 },
+            None => dec.plan.cut(&ch, depth, dec.mtp),
+        };
+        let pick = (k > 0).then(|| ch[..k].iter().map(|v| v.tok).collect());
+        dec.chain = ch;
+        pick
+    }
+
+    /// Copy drafts' figures: steps, drafts verified, accepted (NS_GLM_ECHO)
+    pub fn copy_counts(&self) -> (u64, u64, u64) {
+        *self.echo_count.lock().unwrap()
     }
 
     /// The draft block once more, on its own last output and the draft it made (one position further): the logits

@@ -3,6 +3,8 @@
 //! the prompt pipeline - tuned for this model and these GPUs), behind the runtime's `Engine` contract (`nextsycl-llm`).
 //! `kind()` is its registry entry. Its own kernels are in `kernels/llm/glm5next/`.
 
+pub mod copy;
+pub mod echo;
 pub mod engine;
 pub mod ffi;
 pub mod model;
@@ -153,8 +155,9 @@ impl Engine for engine::Glm<'_> {
         engine::prefill_chunk()
     }
     fn max_verify(&self) -> usize {
-        // a session keeps a snapshot for each draft: NS_DRAFTS=2 or NS_NGRAM=K widen it (up to MAX_VERIFY)
-        (engine::max_drafts() + 1).min(engine::MAX_VERIFY)
+        // a session keeps a snapshot for each draft: NS_DRAFTS=2 or NS_NGRAM=K widen it (up to MAX_VERIFY); copy drafts'
+        // wide passes go past them (NS_GLM_ECHO_ROWS)
+        (engine::max_drafts() + 1).min(engine::MAX_VERIFY).max(self.echo_rows)
     }
     fn cache_fingerprint(&self) -> String {
         // nsck2: the indexer ring of 8 slots (nsck1's 4 restore wrong)
@@ -237,6 +240,10 @@ impl Engine for engine::Glm<'_> {
     }
     fn report(&self, tokens: usize) -> Vec<String> {
         let mut v = Vec::new();
+        if self.echo_rows >= 2 {
+            let (st, d, a) = self.copy_counts();
+            v.push(format!("[copy drafts: {a} of {d} accepted, {st} copy steps]"));
+        }
         for (name, secs, calls) in engine::Glm::profile(self) {
             v.push(format!("[profile {name:<34} {secs:>7.2} s  {calls:>6} calls  {:>8.2} ms/token]", secs * 1000.0 / (tokens + 1) as f64));
         }
