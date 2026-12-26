@@ -2066,14 +2066,13 @@ impl<'g> Inkling2<'g> {
             return None;
         }
         let drafting = d.draft && self.drafts > 0 && s.ds.is_some();
+        let first = ec.chain(1);
         let want = match self.echo_fix {
             Some(_) => depth,
-            None => {
-                let first = ec.chain(1);
-                if first.first().is_some_and(|v| d.plan.may_open(v)) { depth.min(d.plan.reach()) } else { depth.min(1 + if drafting { self.drafts } else { 0 }) }
-            }
+            None if first.first().is_some_and(|v| d.plan.may_open(v)) => depth.min(d.plan.reach()),
+            None => depth.min(1 + if drafting { self.drafts } else { 0 }),
         };
-        let mut ch = ec.chain(want);
+        let mut ch = if want > first.len() && !first.is_empty() { ec.chain(want) } else { first };
         // (a chain stops before an id past the vocabulary: every guess goes into the embedding's rows and the drafter's
         // tables, so each is checked here)
         if let Some(cut) = ch.iter().position(|v| v.tok as usize >= self.g.vocab) {

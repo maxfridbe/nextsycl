@@ -2967,14 +2967,13 @@ impl<'g> NemoChonk<'g> {
             return None;
         }
         let drafting = d.mtp && self.drafts > 0 && s.mtp.is_some();
+        let first = ec.chain(1);
         let want = match self.echo_fix {
             Some(_) => depth,
-            None => {
-                let first = ec.chain(1);
-                if first.first().is_some_and(|v| d.plan.may_open(v)) { depth.min(d.plan.reach()) } else { depth.min(1 + if drafting { self.drafts } else { 0 }) }
-            }
+            None if first.first().is_some_and(|v| d.plan.may_open(v)) => depth.min(d.plan.reach()),
+            None => depth.min(1 + if drafting { self.drafts } else { 0 }),
         };
-        let mut ch = ec.chain(want);
+        let mut ch = if want > first.len() && !first.is_empty() { ec.chain(want) } else { first };
         // (a chain stops before a picture's unit or an id past the vocabulary: the conversation holds the prompt's ids)
         if let Some(cut) = ch.iter().position(|v| crate::vision::is_image(v.tok) || v.tok as usize >= self.g.vocab) {
             ch.truncate(cut);
