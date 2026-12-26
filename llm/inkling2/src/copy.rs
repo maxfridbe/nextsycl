@@ -17,9 +17,11 @@ const EMA: f64 = 0.15;
 /// a copy chain is verified instead of the other path when it is expected to keep this much more a millisecond (a short
 /// repeated phrase is not a copy: a conversation's first copies need a clear win)
 const COPY_MARGIN: f64 = 1.4;
-/// the margin once the echo has been right COPY_PROVEN times in the conversation and as often as it claimed (a copy in
-/// progress)
+/// the margin once the echo has been right COPY_PROVEN times in the conversation and as often as it claimed, and its copy steps
+/// have yielded at least YIELD_PROVEN of what was expected of them (a copy in progress: a conversation's first copy step
+/// clears COPY_MARGIN)
 const COPY_MARGIN_PROVEN: f64 = 1.15;
+const YIELD_PROVEN: f64 = 0.8;
 const COPY_PROVEN: f64 = 16.0;
 /// a copy chain's first guess needs at least this chance (a match of 6+ tokens whose votes mostly agree)
 const COPY_FIRST: f32 = 0.8;
@@ -207,7 +209,8 @@ impl Plan {
             }
         }
         let other = self.base_tok / (self.base_ms + if drafts { self.draft_ms } else { 0.0 });
-        let margin = if trust >= 0.95 && self.right >= COPY_PROVEN { COPY_MARGIN_PROVEN } else { COPY_MARGIN };
+        let proven = trust >= 0.95 && self.right >= COPY_PROVEN && self.n_copy > 0 && yld >= YIELD_PROVEN;
+        let margin = if proven { COPY_MARGIN_PROVEN } else { COPY_MARGIN };
         if bk > 0 && best > margin * other { bk } else { 0 }
     }
 }
@@ -358,6 +361,30 @@ mod tests {
             one.note(false, 1, 1, 20.0);
         }
         assert_eq!(one.pass_ms(8), shape(8) * 20.0);
+    }
+
+    #[test]
+    fn a_conversations_first_copy_step_clears_the_full_margin() {
+        // a proven echo: some strength of the other path lets a measured copy step through (the 1.15 margin) but not the
+        // conversation's first (1.4), and a yield under YIELD_PROVEN takes the smaller margin away again
+        let ch = [vote(1, 32); 7];
+        let at = |n_copy: u32, got: f64, base_tok: f64| {
+            let mut p = measured();
+            p.right = 100.0;
+            p.claimed = 100.0;
+            p.earned = 200.0;
+            p.base_tok = base_tok;
+            if n_copy > 0 {
+                p.n_copy = n_copy;
+                p.unit_copy = p.unit;
+                p.expected = 20.0;
+                p.got = got;
+            }
+            p.cut(&ch, 7, false)
+        };
+        let between = (1..400).map(|i| 1.0 + i as f64 * 0.01).find(|&b| at(1, 20.0, b) > 0 && at(0, 0.0, b) == 0);
+        let b = between.expect("a strength between the margins");
+        assert_eq!(at(1, 8.0, b), 0);
     }
 
     #[test]
