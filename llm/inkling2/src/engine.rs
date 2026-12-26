@@ -407,6 +407,10 @@ impl Decoder {
     }
 }
 
+/// A copy chain is asked guess by guess while the product of its guesses' chances stays at least this (the planner's cut seldom ends a
+/// chain past it: each further guess adds less than this many tokens a row)
+const CHAIN_REACH: f64 = 0.25;
+
 /// Whether decoders index their conversation for copy drafts: NS_INK2_ECHO (default 1; 0 off)
 fn echo_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2093,7 +2097,22 @@ impl<'g> Inkling2<'g> {
             None if first.first().is_some_and(|v| d.plan.may_open(v)) => depth.min(d.plan.reach()),
             None => depth.min(1 + if drafting { self.drafts } else { 0 }),
         };
-        let mut ch = if want > first.len() && !first.is_empty() { ec.chain(want) } else { first };
+        // (asked a guess at a time while the chain may still be cut further on: past a reach of CHAIN_REACH the guesses add little,
+        // and a text that only resembles its context - thinking over a file - asked every guess of every step costs time)
+        let mut ch = first;
+        if want > ch.len() && !ch.is_empty() && self.echo_fix.is_none() {
+            let trust = d.plan.trust();
+            let mut reach = ch.iter().map(|v| (crate::echo::chance(v) as f64 * trust).min(1.0)).product::<f64>();
+            let mut branch: Vec<u32> = ch.iter().map(|v| v.tok).collect();
+            while ch.len() < want && reach >= CHAIN_REACH {
+                let Some(v) = ec.ask(&branch) else { break };
+                reach *= (crate::echo::chance(&v) as f64 * trust).min(1.0);
+                branch.push(v.tok);
+                ch.push(v);
+            }
+        } else if want > ch.len() && !ch.is_empty() {
+            ch = ec.chain(want);
+        }
         // (a chain stops before an id past the vocabulary: every guess goes into the embedding's rows and the drafter's
         // tables, so each is checked here)
         if let Some(cut) = ch.iter().position(|v| v.tok as usize >= self.g.vocab) {
