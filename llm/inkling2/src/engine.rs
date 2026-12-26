@@ -401,7 +401,7 @@ impl Decoder {
     }
     /// The conversation so far (its prompt and what is committed; a pending token is its last): copy drafts (NS_INK2_ECHO)
     pub fn set_context(&mut self, tokens: &[u32]) {
-        if echo_on() {
+        if ECHO_LOADED.load(std::sync::atomic::Ordering::Relaxed) {
             self.echo = Some(crate::echo::Echo::new(tokens));
         }
     }
@@ -411,11 +411,20 @@ impl Decoder {
 /// chain past it: each further guess adds less than this many tokens a row)
 const CHAIN_REACH: f64 = 0.25;
 
-/// Whether decoders index their conversation for copy drafts: NS_INK2_ECHO (default 1; 0 off)
-fn echo_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("NS_INK2_ECHO").map_or(true, |v| v != "0"))
+/// NS_INK2_ECHO: copy drafts on (1) or off (0); unset: the file's default (`echo_default`)
+fn echo_setting() -> Option<bool> {
+    std::env::var("NS_INK2_ECHO").ok().filter(|v| !v.is_empty()).map(|v| v != "0")
 }
+
+/// Copy drafts by default for a file whose output head is `head`: not for a BF16 head - the UD-Q8_K_XL file (BF16 attention,
+/// head, controllers): its copy steps cost more against its drafter's steps, and on the B70 they lost on code (-1.4%) and the
+/// 11K question (-3.0%) for +2.4-3.4% on the edits (docs/ports/inkling2.md "Copy drafts")
+fn echo_default(head: GType) -> bool {
+    head != GType::BF16
+}
+
+/// Whether decoders index their conversation (the loaded engine takes copy drafts; set at load)
+static ECHO_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// NS_INK2_EXPERT_UNION=0: decode passes of several rows read an expert shared by rows once a row (A/B; on by default)
 fn union_on() -> bool {
@@ -758,14 +767,18 @@ impl<'g> Inkling2<'g> {
         }
         // copy drafts (NS_INK2_ECHO): their verify passes are decode passes (up to MAXV rows: the decode products' and the
         // convolutions' snapshots' rows; each row bit for bit a one-row pass's)
-        let echo_rows = if echo_on() {
+        let echo = echo_setting().unwrap_or_else(|| echo_default(output.ty));
+        let echo_rows = if echo {
             std::env::var("NS_INK2_ECHO_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(MAXV).min(MAXV)
         } else {
             0
         };
         let echo_rows = if echo_rows < 2 { 0 } else { echo_rows };
+        ECHO_LOADED.store(echo_rows > 0, std::sync::atomic::Ordering::Relaxed);
         if echo_rows > 0 {
             log(format!("NS_INK2_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows"));
+        } else if echo_setting().is_none() {
+            log(format!("NS_INK2_ECHO: no copy drafts by default for this file (its {} head: they do not pay here; NS_INK2_ECHO=1 turns them on)", output.ty.name()));
         }
         let echo_fix = std::env::var("NS_INK2_ECHO_FIX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 2).map(|v| v.min(echo_rows.max(2)));
         let steplog = std::env::var("NS_INK2_STEPLOG").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new);
@@ -2249,4 +2262,16 @@ pub fn mat(f: &Gguf, gpu: &Arc<Gpu>, silo: Option<&ffi::Silo>, name: &str, loade
         return Ok(Mat { buf: packed, ty: t.ty, rows, cols, packed: true });
     }
     Ok(Mat { buf, ty: t.ty, rows, cols, packed: false })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_drafts_are_on_by_default_but_for_a_bf16_head() {
+        // the UD-Q4_K_XL file's head is Q8_0, the UD-Q8_K_XL file's BF16 (docs/ports/inkling2.md "Copy drafts")
+        assert!(echo_default(GType::Q8_0));
+        assert!(!echo_default(GType::BF16));
+    }
 }
