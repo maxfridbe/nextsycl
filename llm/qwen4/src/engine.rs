@@ -1158,10 +1158,16 @@ fn fixed_bytes(g: &Geometry, cap: usize, nc: usize, snaps: usize) -> usize {
 /// What a session whose K / V does not fit VRAM (`cap` cells) leaves of the card beside the spare: `floor`
 /// (NS_Q4_KV_RESERVE_GIB), or - when the load's plan (`planned` cells: LoadOptions.kv, every session the server makes)
 /// has cells no live session holds (`made`) besides this one's - what they need as one more session (`need`: its bytes for
-/// that many cells) and RESERVE_SLACK, the larger. Below 256 cells the rest is the plan's per-session pool rows: none
-fn kv_reserve(planned: usize, made: usize, cap: usize, floor: usize, need: impl Fn(usize) -> usize) -> usize {
+/// that many cells) and RESERVE_SLACK, the larger, when that fits the card's `room` beside this session's states (a rest
+/// that would not fit VRAM anyway - a second 1M session - is not worth this one's VRAM tier). Below 256 cells the rest is
+/// the plan's per-session pool rows: none
+fn kv_reserve(planned: usize, made: usize, cap: usize, floor: usize, room: usize, need: impl Fn(usize) -> usize) -> usize {
     let rest = planned.saturating_sub(made + cap);
-    if rest < 256 { floor } else { floor.max(need(rest) + RESERVE_SLACK) }
+    if rest < 256 {
+        return floor;
+    }
+    let n = need(rest) + RESERVE_SLACK;
+    if n <= room { floor.max(n) } else { floor }
 }
 
 /// kv_reserve's margin over the rest's bytes (the driver's rounding of the allocations)
@@ -1693,11 +1699,12 @@ impl<'g> Qwen4<'g> {
         // round 11's room for wide passes grew its states past it: every pass of the server's later requests read K / V over
         // PCIe, B70 edit tg 258 -> 188)
         let floor = (env_f64("NS_Q4_KV_RESERVE_GIB").unwrap_or(1.0).max(0.0) * GIB as f64) as usize;
-        let reserve = kv_reserve(self.ctx_wanted, self.cells.load(Relaxed), cap, floor, |c| self.fixed_for(c) + kv_bytes(g, c, nc) + self.topk_scr_bytes(c).unwrap_or(0));
         let own_topk = self.topk_scr_bytes(cap).unwrap_or(0);
+        let beside = fixed + own_topk + self.spare;
+        let card_room = (total as usize).saturating_sub(committed + beside).min(free.map_or(usize::MAX, |x| (x as usize).saturating_sub(beside)));
+        let reserve = kv_reserve(self.ctx_wanted, self.cells.load(Relaxed), cap, floor, card_room, |c| self.fixed_for(c) + kv_bytes(g, c, nc) + self.topk_scr_bytes(c).unwrap_or(0));
         let ndev = if on_host && self.tiers && (self.kv_mode != "host" || most < usize::MAX) {
-            let reserve = reserve + stage_bytes + own_topk;
-            let room = (total as usize).saturating_sub(committed + fixed + self.spare + reserve).min(free.map_or(usize::MAX, |x| (x as usize).saturating_sub(fixed + self.spare + reserve)));
+            let room = card_room.saturating_sub(reserve + stage_bytes);
             let n = (room / per_cell).min(cap).min(most) / g.kpool * g.kpool;
             if n >= 4096.min(most) && n < cap { n } else { 0 }
         } else {
@@ -4670,16 +4677,18 @@ mod tests {
         // keep the floor
         let need = |c: usize| (360 << 20) + c * 22_528;
         let planned = 1_048_576 + 32_768 + 8;
-        let floor = GIB;
-        let long = kv_reserve(planned, 0, 1_048_576, floor, need);
+        let (floor, room) = (GIB, 5 * GIB);
+        let long = kv_reserve(planned, 0, 1_048_576, floor, room, need);
         assert!(long >= need(32_768) + RESERVE_SLACK && long > floor);
-        assert_eq!(kv_reserve(planned, 1_048_576, 32_768, floor, need), floor);
-        assert_eq!(kv_reserve(1_048_576, 0, 1_048_576, floor, need), floor);
+        assert_eq!(kv_reserve(planned, 1_048_576, 32_768, floor, room, need), floor);
+        assert_eq!(kv_reserve(1_048_576, 0, 1_048_576, floor, room, need), floor);
         // a session past the plan, or a floor above the rest's need: the floor
-        assert_eq!(kv_reserve(planned, 1_048_576, 65_536, floor, need), floor);
-        assert_eq!(kv_reserve(planned, 0, 1_048_576, 4 * GIB, need), 4 * GIB);
+        assert_eq!(kv_reserve(planned, 1_048_576, 65_536, floor, room, need), floor);
+        assert_eq!(kv_reserve(planned, 0, 1_048_576, 4 * GIB, room, need), 4 * GIB);
         // made in the other order (the short one first), the long one keeps the floor: nothing else is planned
-        assert_eq!(kv_reserve(planned, 32_768, 1_048_576, floor, need), floor);
+        assert_eq!(kv_reserve(planned, 32_768, 1_048_576, floor, room, need), floor);
+        // two 1M sessions: the second would not fit VRAM anyway - the first keeps its tier, the floor
+        assert_eq!(kv_reserve(2 * 1_048_576 + 8, 0, 1_048_576, floor, room, need), floor);
     }
 
     #[test]
