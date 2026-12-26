@@ -469,8 +469,11 @@ pub struct Inkling2<'g> {
     /// aid's fixed rows (NS_INK2_ECHO_FIX), the steps / guesses / kept so far, a line a step (NS_INK2_STEPLOG=FILE)
     echo_rows: usize,
     echo_fix: Option<usize>,
-    echo_count: Mutex<(u64, u64, u64)>,
+    echo_count: Mutex<(u64, u64, u64, u64)>,
     steplog: Option<Mutex<std::fs::File>>,
+    /// a planned copy chain checked against the drafter's drafts first (NS_INK2_ECHO_XCHECK, default 1; the fourth count: the
+    /// chains the drafter turned down)
+    echo_xcheck: bool,
 }
 
 /// NS_INK2_CHUNK when set; otherwise chosen at load
@@ -770,7 +773,8 @@ impl<'g> Inkling2<'g> {
                       gpu_stamps: std::env::var("NS_INK2_PROFILE").is_ok_and(|v| v == "gpu"), stamps: Mutex::new(Vec::new()),
                       fused_on: std::env::var("NS_INK2_FUSED").map_or(true, |v| v != "0"),
                       union: std::env::var("NS_INK2_UNION").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), ds, drafts, feats, kvq, tq_tabs,
-                      ds_time: Mutex::new((0.0, 0, 0)), echo_rows, echo_fix, echo_count: Mutex::new((0, 0, 0)), steplog })
+                      ds_time: Mutex::new((0.0, 0, 0)), echo_rows, echo_fix, echo_count: Mutex::new((0, 0, 0, 0)), steplog,
+                      echo_xcheck: echo_fix.is_none() && std::env::var("NS_INK2_ECHO_XCHECK").map_or(true, |v| v != "0") })
     }
 
     /// A kernel call, its return code checked (NS_INK2_PROFILE=1: timed, the queue drained before and after)
@@ -823,8 +827,8 @@ impl<'g> Inkling2<'g> {
     pub fn profile_lines(&self, tokens: usize) -> Vec<String> {
         let mut out = Vec::new();
         if self.echo_rows >= 2 {
-            let (st, d, a) = self.copy_counts();
-            out.push(format!("[copy drafts: {a} of {d} accepted, {st} copy steps]"));
+            let (st, d, a, x) = self.copy_counts();
+            out.push(format!("[copy drafts: {a} of {d} accepted, {st} copy steps, {x} chains the drafter turned down]"));
         }
         if let Some(u) = &self.union {
             for (rows, (sum, n, max)) in u.lock().unwrap().iter() {
@@ -2033,7 +2037,10 @@ impl<'g> Inkling2<'g> {
             d.copy = self.plan_copy(s, d);
             d.planned = true;
         }
-        if drafting && d.copy.is_none() {
+        // (a planned copy chain is checked against the drafter's drafts: where the drafter, sure of its drafts, parts from the
+        // chain within them, the drafter's step goes instead - a long sure-looking match that breaks off costs a wide pass, and
+        // at a long context every row of it reads the whole context)
+        if drafting && (d.copy.is_none() || self.echo_xcheck) {
             // a drafter pass costs the same whether its gate lets a draft through or not: after NS_INK2_DRAFT_BACKOFF
             // passes in a row that drafted nothing, the next 1, 3, 7, 15 steps go without one
             if d.idle > 0 {
@@ -2050,6 +2057,15 @@ impl<'g> Inkling2<'g> {
                 d.idle = dspark::backoff_steps(d.empty, b);
                 if d.echo.is_some() {
                     d.plan.note_draft(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                if let Some(c) = d.copy.as_ref() {
+                    let n = d.drafts.len().min(c.len());
+                    if d.drafts[..n] == c[..n] {
+                        d.drafts.clear();
+                    } else {
+                        d.copy = None;
+                        self.echo_count.lock().unwrap().3 += 1;
+                    }
                 }
             }
         }
@@ -2094,8 +2110,8 @@ impl<'g> Inkling2<'g> {
         pick
     }
 
-    /// Copy drafts' figures: steps, guesses verified, kept (NS_INK2_ECHO)
-    pub fn copy_counts(&self) -> (u64, u64, u64) {
+    /// Copy drafts' figures: steps, guesses verified, kept, chains the drafter turned down (NS_INK2_ECHO)
+    pub fn copy_counts(&self) -> (u64, u64, u64, u64) {
         *self.echo_count.lock().unwrap()
     }
 
