@@ -7,9 +7,12 @@
 
 use crate::echo;
 
-/// a copy pass's time against a one-row pass at its rows (B70, the IQ2_XXS card, the 900-token edit's copy steps at fixed
-/// rows, medians: docs/ports/nemochonk.md "Copy drafts"); between the points linear, past the last its slope
-pub const SHAPE_PTS: [(usize, f64); 8] = [(1, 1.0), (2, 1.13), (3, 1.25), (4, 1.37), (8, 1.85), (16, 3.0), (24, 4.15), (32, 5.3)];
+/// a copy pass's time against a one-row pass at its rows (B70, the IQ2_XXS card, the whole edit's copy steps at fixed 2 / 4 /
+/// 8 / 16 / 32 rows and the planner's steps between, medians against a 15.55 ms one-row step: docs/ports/nemochonk.md "Copy
+/// drafts"); between the points linear, past the last its slope. Each group of 8 rows past the first reads the dense
+/// products again (the decode products take 8 columns a launch): ~0.77 of a pass at rows 9, 17, 25; a row inside a group
+/// ~0.16
+pub const SHAPE_PTS: [(usize, f64); 10] = [(1, 1.0), (2, 1.23), (4, 1.54), (8, 2.17), (9, 2.94), (16, 3.91), (17, 4.75), (24, 6.46), (25, 6.70), (32, 7.60)];
 /// the running means' weight for a new step
 const EMA: f64 = 0.15;
 /// a copy chain is verified instead of the other path when it is expected to keep this much more a millisecond (a short
@@ -186,13 +189,16 @@ mod tests {
     }
 
     #[test]
-    fn a_sure_long_chain_is_copied_whole_and_a_weak_one_is_not() {
+    fn a_sure_long_chain_is_cut_at_a_groups_end_and_a_weak_one_is_not_copied() {
         let mut p = measured();
         p.right = 100.0;
         p.claimed = 100.0;
-        assert_eq!(p.cut(&[vote(1, 32); 31], 31, false), 31);
+        // (a row past a group of 8 reads the dense products again: a sure chain ends with a group)
+        let k = p.cut(&[vote(1, 32); 31], 31, false);
+        assert!(k >= 15 && (k + 1).is_multiple_of(8), "{k}");
+        assert_eq!(p.cut(&[vote(1, 32); 8], 8, false), 7);
         assert_eq!(p.cut(&[vote(1, 2); 31], 31, false), 0);
-        assert_eq!(p.cut(&[vote(1, 32); 31], 7, false), 7);
+        assert_eq!(p.cut(&[vote(1, 32); 31], 5, false), 5);
     }
 
     #[test]
