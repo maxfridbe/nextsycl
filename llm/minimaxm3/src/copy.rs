@@ -128,7 +128,15 @@ impl Plan {
             }
         }
         let other = self.base_tok / (self.base_ms + if drafts { self.draft_ms.max(DRAFT_UNITS * self.unit) } else { 0.0 });
-        let margin = if trust >= 0.95 && self.right >= COPY_PROVEN { COPY_MARGIN_PROVEN } else { COPY_MARGIN };
+        // (a proven echo's first copy step goes at no margin: until one is measured, a copy pass's time comes from the other
+        // path's steps over the shape, and the drafter's 7-row steps cost more than the shape's 7 rows - the -draft card's
+        // copies were never tried)
+        let proven = trust >= 0.95 && self.right >= COPY_PROVEN;
+        let margin = match (proven, self.n_copy) {
+            (true, 0) => 1.0,
+            (true, _) => COPY_MARGIN_PROVEN,
+            _ => COPY_MARGIN,
+        };
         if bk > 0 && best > margin * other { bk } else { 0 }
     }
 }
@@ -182,6 +190,20 @@ mod tests {
         let mut q = Plan::default();
         q.record(&[vote(5, 2)], &[5]);
         assert_eq!((q.claimed, q.right), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_proven_echo_tries_a_first_copy_at_no_margin() {
+        // the drafter's 7-row steps keeping 7 tokens: a sure 4-row copy is expected 1.149x their rate by the shape - under the
+        // 1.15 margin, over none: tried once, then (measured at that speed) not again
+        let mut p = Plan::default();
+        p.note(false, 7, 7, shape(7) * 100.0);
+        p.right = 40.0;
+        p.claimed = 40.0;
+        let ch = [vote(1, 32); 7];
+        assert_eq!(p.cut(&ch, 7, false), 3);
+        p.note(true, 4, 4, shape(4) * 100.0);
+        assert_eq!(p.cut(&ch, 7, false), 0);
     }
 
     #[test]
