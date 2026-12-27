@@ -127,6 +127,8 @@ language models (nextsycl llm ...; the names without `llm` still work):
   nextsycl llm standins-fit --cap DIR --out FILE [--rank R (4)] [--rho X (0.3)] [--cap-samples N (1024)] [--threads N (16)]
                  [--eval-only [--rho X,Y,..] [--layers A..B]] [--report FILE] [--tag TEXT]
                                 DeepSeek-V4.1's expert stand-ins (NS_DS41_STANDIN) from a capture of an exact run (NS_DS41_STI_CAPTURE=DIR)
+  nextsycl llm standins-fit --engine glm5next --cap DIR --out FILE [...]  GLM-5.3's (NS_GLM_STANDIN, NS_GLM_STI_CAPTURE; --max-share by the token's
+                                weight sum, layers and experts from the capture)
   nextsycl llm kernels <model.gguf> [--gpu N]   each weight type's decode kernel against the exact path
   nextsycl llm prepare <model.gguf>             the files its engine makes beside it (deepseek4: the MTP sidecar)
 
@@ -1337,6 +1339,8 @@ fn llm(cfg: &nextsycl_models::Config, args: &[String]) -> Result<(), String> {
         Some("audit") => audit::run(args),
         Some("audit-report") => audit::report(args),
         // no GPU: DeepSeek-V4.1's expert stand-ins fitted from a capture (NS_DS41_STI_CAPTURE) of an exact run
+        // (--engine glm5next: GLM-5.3's copy of it, NS_GLM_STI_CAPTURE's data)
+        Some("standins-fit") if args.windows(2).any(|w| w[0] == "--engine" && w[1] == "glm5next") => nextsycl_llm_glm5next::standin_fit::run(args),
         Some("standins-fit") => nextsycl_llm_deepseek41::standin_fit::run(args),
         // the files an engine makes beside a model (as after a pull: deepseek4's draft block from its shard)
         Some("prepare") if args.len() == 2 => {

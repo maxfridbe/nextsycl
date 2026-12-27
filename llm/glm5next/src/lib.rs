@@ -9,6 +9,9 @@ pub mod engine;
 pub mod ffi;
 pub mod model;
 pub mod ops;
+pub mod standin;
+pub mod standin_fit;
+pub mod sti;
 pub mod tools;
 
 use std::any::Any;
@@ -251,6 +254,9 @@ impl Engine for engine::Glm<'_> {
         v.push(format!("[host waited {:.2} s for the routers' logits, chose the experts in {:.2} s]",
                        engine::ROUTER_WAIT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9,
                        engine::ROUTE_HOST_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9));
+        if std::env::var_os("NS_GLM_STANDIN").is_some_and(|v| !v.is_empty()) {
+            v.push(sti::report());
+        }
         for (i, (peak, spills)) in engine::Glm::arena_peaks(self).iter().enumerate() {
             v.push(format!("[arena {i}: peak {:.2} GiB, {spills} request(s) past it]", *peak as f64 / (1u64 << 30) as f64));
         }

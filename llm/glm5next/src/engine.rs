@@ -939,6 +939,10 @@ pub struct Glm<'g> {
     echo_fix: Option<usize>,
     echo_count: Mutex<(u64, u64, u64)>,
     steplog: Option<Mutex<std::fs::File>>,
+    /// the expert stand-ins or leaving cold experts out (NS_GLM_STANDIN; None: unset, nothing of them runs) and the fitter's
+    /// capture (NS_GLM_STI_CAPTURE)
+    sti: Option<crate::sti::Sti>,
+    cap: Option<crate::standin::Capture>,
 }
 
 const VECTORS: [Role; 21] = [Role::MtpENorm, Role::MtpHNorm, Role::MtpHeadNorm, Role::OutputNorm, Role::AttnNorm, Role::FfnNorm, Role::HcAttnBase, Role::HcAttnScale, Role::HcFfnBase, Role::HcFfnScale, Role::KdaQConv,
@@ -1585,6 +1589,18 @@ impl Part {
         Ok(())
     }
 
+    /// Where each of layer l's experts `exs` is (the stand-ins' rule): a VRAM slot or the layer's fixed VRAM (a swap in
+    /// flight counts: its copy is queued), a pinned host slot, or the file only
+    fn wheres(&self, l: u64, exs: &[u64]) -> Vec<crate::standin::Where> {
+        use crate::standin::Where;
+        let c = self.experts.lock().unwrap();
+        exs.iter().map(|ex| match c.loc.get(&(l, *ex)) {
+            Some(Loc::V(_)) | Some(Loc::F) => Where::Vram,
+            Some(Loc::R(_)) => Where::Host,
+            None => Where::File,
+        }).collect()
+    }
+
     /// Several matrices on the same input x [t, cols]: one Q8_1 quantization of x serves every decode product.
     fn mm_many(&self, l: u64, roles: &[Role], x: &DevBuf, t: usize) -> Result<Vec<DevBuf>> {
         let ws: Vec<&Mat> = roles.iter().map(|r| self.mat(l, *r)).collect::<Result<_>>()?;
@@ -1778,14 +1794,23 @@ impl<'g> Glm<'g> {
                 })
             }
         };
-        let echo_rows = if mtp.is_some() { echo_rows } else { 0 };
+        let sti = crate::sti::Sti::from_env(m.g.n_layer as usize, m.g.n_expert as usize, m.g.n_embd as usize).map_err(Error)?;
+        if let Some(s) = &sti {
+            log(s.describe());
+        }
+        let cap = crate::sti::capture_from_env().map_err(Error)?;
+        if cap.is_some() {
+            log("NS_GLM_STI_CAPTURE: every exact layer pass's expert inputs and outputs written for the stand-ins' fitter".into());
+        }
+        // (not with stand-ins or cold experts left out: which ones are taken follows the placement, so copies would move the text)
+        let echo_rows = if mtp.is_some() && sti.is_none() { echo_rows } else { 0 };
         if echo_rows >= 2 {
             log(format!("NS_GLM_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows"));
         }
         let echo_fix = std::env::var("NS_GLM_ECHO_FIX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 2).map(|v| v.min(echo_rows.max(2)));
         let steplog = std::env::var("NS_GLM_STEPLOG").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new);
         Ok(Glm { m, parts, owner, load_seconds: t0.elapsed().as_secs_f64(), load_bytes, mtp, prof, gpu_prof, stamps: Mutex::new(Vec::new()), capture: Mutex::new(None), mtp_part,
-                 echo_rows, echo_fix, echo_count: Mutex::new((0, 0, 0)), steplog })
+                 echo_rows, echo_fix, echo_count: Mutex::new((0, 0, 0)), steplog, sti, cap })
     }
 
     /// Per GPU: its number and name, memory (total, free when the driver says), its layers, its expert slots in
@@ -2167,6 +2192,10 @@ impl<'g> Glm<'g> {
 
     /// Back to an empty conversation (the recurrent states zeroed; the MLA caches need nothing: `pos` bounds them).
     pub fn reset_session(&self, sess: &mut Session) -> Result<()> {
+        if let Some(c) = &self.cap {
+            // the capture's texts: a reset starts the next one
+            c.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for l in &sess.layers {
             if let LayerState::Kda { s, conv, .. } = l {
                 s.fill(0)?;
@@ -3620,6 +3649,26 @@ impl<'g> Glm<'g> {
                 by.entry(i).or_default().push((ti as i32, w));
             }
         }
+        // NS_GLM_STANDIN: a decode pass's cold experts (host memory only, under the share bar) not fetched - left out, or
+        // their sketches' sum added after the routed experts (not the MTP block's layer)
+        let mut sti_sum: Option<Vec<f32>> = None;
+        if let (true, Some(s)) = (decode && l < g.n_layer && by.len() > 1, self.sti.as_ref()) {
+            let tst = Instant::now();
+            let ex_v: Vec<u64> = by.keys().map(|e| *e as u64).collect();
+            let li_v: Vec<Vec<(i32, f32)>> = by.values().cloned().collect();
+            let wheres = p.wheres(l, &ex_v);
+            let (stood, zero) = s.choose(l as usize, &ex_v, &li_v, &wheres);
+            if stood.iter().any(|v| *v) {
+                let xv = x.view(0, t * d * 4)?.to_f32()?;
+                sti_sum = Some(s.sum(l as usize, &xv, t, d, &ex_v, &li_v, &stood));
+            }
+            for (k, ex) in ex_v.iter().enumerate() {
+                if stood[k] || zero[k] {
+                    by.remove(&(*ex as usize));
+                }
+            }
+            crate::sti::STI_NS.fetch_add(tst.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         ROUTE_HOST_NS.fetch_add(th.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // NS_PROFILE=gpu: the card's idle time from the last work queued before the read-back to the next queued
         self.lap(p, "MoE bubble (read-back, pick)", b0);
@@ -3887,6 +3936,14 @@ impl<'g> Glm<'g> {
                 cb.write_async(0, &t_ptr.iter().chain(&ent).flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
                 o.moe_combine(&y, &dn, &cb, &wb, t, total, d)?;
                 self.lap(p, "routed experts: combine", r2);
+                // the stand-ins' fitter's capture (NS_GLM_STI_CAPTURE): an exact pass's inputs, routing and every routed row
+                if let (Some(cap), true) = (&self.cap, l < g.n_layer && self.sti.is_none()) {
+                    o.gpu.sync()?;
+                    let xv = x.view(0, t * d * 4)?.to_f32()?;
+                    let yv = dn.view(0, total * d * 4)?.to_f32()?;
+                    let ls: Vec<(u32, Vec<(u32, f32)>)> = by.iter().map(|(e, v)| (*e as u32, v.iter().map(|(ti, w)| (*ti as u32, *w)).collect())).collect();
+                    cap.write(l, 0, &ls, &xv, &yv, d).map_err(Error)?;
+                }
                 return Ok(());
             }
             if let Some((_, tk)) = copies {
@@ -3919,6 +3976,17 @@ impl<'g> Glm<'g> {
             ints_view.copy_within(0, &ib, base * 4, (t + 1 + total) * 4)?;
             o.moe_combine(&y, &dn, &ints_view, &wb, t, total, d)
         })?;
+        // the stood-in experts' sum (NS_GLM_STANDIN), added to y through the combine with one entry a row of weight 1
+        if let Some(sv) = sti_sum.take() {
+            let eb = p.arena.f32(t * d)?;
+            eb.write_async(0, &sv.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            let tab: Vec<i32> = (0..=t as i32).chain(0..t as i32).collect();
+            let cb = p.arena.bytes(tab.len() * 4)?;
+            cb.write_async(0, &tab.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            let ones = p.arena.f32(t)?;
+            ones.write_async(0, &vec![1f32; t].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+            o.moe_combine(&y, &eb, &cb, &ones, t, t, d)?;
+        }
         // NS_TRACE_GUESS=FILE: the routers of the next two layers on this layer's input, each row's 16 best in order
         // ("G layer target row experts"), beside NS_TRACE_EXPERTS' actual requests - for offline scoring
         if t <= MMVQ_COLS {
@@ -3957,7 +4025,20 @@ impl<'g> Glm<'g> {
                 }
             }
             let th = prefetch_p();
-            let mut want: Vec<(usize, f32)> = miss.into_iter().map(|(e, q)| (e, 1.0 - q)).filter(|x| x.1 >= th).collect();
+            // NS_GLM_STANDIN: a one-row guess whose share is under the cold bar x NS_GLM_STANDIN_AHEAD_BAR would not be fetched
+            // when picked, so it is not prefetched either
+            let cold: std::collections::HashSet<usize> = match (&self.sti, t == 1 && l + 1 < g.n_layer) {
+                (Some(s), true) if s.rule.thr > 0.0 => {
+                    let pr: Vec<f32> = gv[..ne].iter().map(|z| 1.0 / (1.0 + (-z).exp())).collect();
+                    let mut order: Vec<usize> = (0..ne).collect();
+                    order.sort_by(|a, b| (pr[*b] + gb[*b]).total_cmp(&(pr[*a] + gb[*a])));
+                    let sum: f32 = order.iter().take(used).map(|e| pr[*e]).sum::<f32>().max(1e-30);
+                    order.iter().take(GUESS_HIT.len()).copied().filter(|e| pr[*e] / sum < s.rule.thr * s.ahead_bar).collect()
+                }
+                _ => Default::default(),
+            };
+            crate::sti::AHEAD_SKIPPED.fetch_add(miss.keys().filter(|e| cold.contains(e)).count() as u64, std::sync::atomic::Ordering::Relaxed);
+            let mut want: Vec<(usize, f32)> = miss.into_iter().filter(|(e, _)| !cold.contains(e)).map(|(e, q)| (e, 1.0 - q)).filter(|x| x.1 >= th).collect();
             want.sort_by(|a, b| b.1.total_cmp(&a.1));
             let want: Vec<u64> = want.into_iter().map(|(e, _)| e as u64).collect();
             self.timed(p, "expert prefetch", || p.prefetch(&self.m, l + 1, &want, pf))?;
