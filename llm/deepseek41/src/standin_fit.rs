@@ -547,6 +547,15 @@ pub fn read_layer(dir: &Path, l: usize, experts: usize) -> Result<LayerData, Str
     Ok(ld)
 }
 
+/// Keep only the samples whose share of their token's routing weight (weight / `scale`, the model's weights' sum a token) is
+/// under `max_share`: a stand-in replaces small-share uses only, and an expert's output there is not its output at large
+/// (layers 20-35: a large shared component that grows with the routing weight)
+pub fn keep_small_shares(ld: &mut LayerData, max_share: f32, scale: f32) {
+    for v in ld.by.iter_mut() {
+        v.retain(|s| s.2 / scale < max_share);
+    }
+}
+
 /// The held-out texts
 pub fn held_out(seq: u64) -> bool {
     seq % 8 == 7
@@ -744,7 +753,8 @@ pub fn layer_line(l: usize, outs: &[ExpertOut], rank: usize) -> String {
 }
 
 /// `nextsycl llm standins-fit --cap DIR --out FILE [--rank R (4)] [--rho X (0.3; a comma list with --eval-only)] [--cap-samples N (1024)]
-///  [--threads N (16)] [--layers A..B] [--experts N (384)] [--tag TEXT] [--eval-only] [--report FILE]`
+///  [--max-share S (all)] [--scale W (1.5)] [--threads N (16)] [--layers A..B] [--experts N (384)] [--tag TEXT] [--eval-only] [--report FILE]`
+/// (--max-share: fit and evaluate on the samples whose routing weight / W is under S only)
 pub fn run(args: &[String]) -> Result<(), String> {
     let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let cap_dir = opt("--cap").ok_or("--cap DIR (the capture's folder)")?;
@@ -754,6 +764,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let threads: usize = opt("--threads").and_then(|v| v.parse().ok()).unwrap_or(16);
     let experts: usize = opt("--experts").and_then(|v| v.parse().ok()).unwrap_or(384);
     let eval_only = args.iter().any(|a| a == "--eval-only");
+    let max_share: f32 = opt("--max-share").and_then(|v| v.parse().ok()).unwrap_or(f32::INFINITY);
+    let scale: f32 = opt("--scale").and_then(|v| v.parse().ok()).unwrap_or(1.5);
     let dir = Path::new(&cap_dir);
     let n_layers = (0..256).take_while(|l| standin::Capture::layer_file(dir, *l as u64).exists()).count();
     if n_layers == 0 {
@@ -777,7 +789,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let (mut yy, mut res, mut rq) = (0f64, vec![0f64; rank + 1], 0f64);
             for &l in &layers {
                 let t0 = std::time::Instant::now();
-                let ld = read_layer(dir, l, experts)?;
+                let mut ld = read_layer(dir, l, experts)?;
+                if max_share.is_finite() {
+                    keep_small_shares(&mut ld, max_share, scale);
+                }
                 let outs = fit_layer(&ld, experts, rank, rho, cap, threads, true);
                 say(format!("rho {rho} {} ({:.1} s)", layer_line(l, &outs, rank), t0.elapsed().as_secs_f64()), &mut report);
                 yy += outs.iter().map(|o| o.yy).sum::<f64>();
@@ -797,7 +812,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let (mut yy, mut res, mut rq) = (0f64, vec![0f64; rank + 1], 0f64);
         for l in 0..n_layers {
             let t0 = std::time::Instant::now();
-            let ld = read_layer(dir, l, experts)?;
+            let mut ld = read_layer(dir, l, experts)?;
+            if max_share.is_finite() {
+                keep_small_shares(&mut ld, max_share, scale);
+            }
             if d == 0 {
                 d = ld.d;
             }
@@ -815,7 +833,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         say(format!("all layers' held-out left {}; int8 at {rank} {:.4}", (0..=rank).map(|k| format!("r{k} {:.4}", (res[k] / yy.max(1e-30)).sqrt())).collect::<Vec<_>>().join(" "),
                     (rq / yy.max(1e-30)).sqrt()), &mut report);
         let h = Header { layers: n_layers, experts, dim: d, rank, first_layer: 0, ffn: 0, tag: opt("--tag").unwrap_or_default(),
-                         note: format!("rho {rho} cap {cap} rank {rank} from {}", cap_dir) };
+                         note: format!("rho {rho} cap {cap} rank {rank} max-share {max_share} from {}", cap_dir) };
         let tmp = format!("{out}.part");
         let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
         use std::io::Write;
@@ -995,6 +1013,11 @@ mod tests {
         assert_eq!(ld.by[2].len(), 0);
         let outs = fit_layer(&ld, experts, 2, 0.001, 1024, 2, false);
         assert_eq!(outs[2].rec, Record::zero(2, d));
+        // the small shares only: expert 1's weight 0.25 of 1.5 stays, expert 0's 0.5 of 1.5 goes
+        let mut small = read_layer(&dir, 0, experts).unwrap();
+        keep_small_shares(&mut small, 0.2, 1.5);
+        assert_eq!(small.by[0].len(), 0);
+        assert_eq!(small.by[1].len(), 96);
         // the identity map is full rank: rank 2 leaves most of it; the mean of expert 1 is a big part of its output
         assert!(outs[0].test > 0 && outs[1].test > 0);
         assert!(outs[1].rec.left[0] < outs[0].rec.left[0]);
