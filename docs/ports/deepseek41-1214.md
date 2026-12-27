@@ -1520,3 +1520,269 @@ against the exact card of that day).
   than the plain step would (the qwen4 round's note): the next request's text moves, not its distribution.
 - Not measured: two users paired with copies (pair rounds take none: a copy step runs only for a lone request), pictures
   (vision cards take copies but never guess an image position), the 1M context.
+
+## Stand-ins (2026-12-27): expert sketches in place of cold skip
+
+**The idea is LocalMaxxer's** (DeepSeek "Turbo", github.com/LocalMaxxer/LocalMaxxer, `engine/src/deepseek/standin.rs` and `live.rs`, MIT;
+read, never run): every routed expert gets a small affine sketch, and an expert that is not in memory runs as its sketch
+instead of being read. The -fast card already leaves such experts out (cold skip: neither VRAM nor the pinned host tier, under
+0.2 of the token's routing weight: the expert's row of the products zero); a stand-in puts the sketch in that row instead,
+weighed by the combine like the real row. The file format, the fitter (LocalMaxxer ships prebuilt stand-ins and no fitter) and
+the engine's rule are our own code; the decision's parts (the priority w^2 * left, anchor tokens, vital experts, PUFF, background
+warm reads) follow LocalMaxxer's `moe()`.
+
+The sketch of expert e for a token's FFN input x (the normed input the router and the experts read):
+
+    s(x) = m + sum_{j < k} v_j (u_j . x + b_j)
+
+m, u_j, v_j int8 vectors of the model's width (5120) with a float scale each, b_j a float; the ranks are nested (the first k of a
+rank-R file are its best rank-k sketch). `left` (how much of the expert's output the sketch misses on held-out text, per rank) and
+`full` (the RMS of its output) ride in each record's head.
+
+Everything is behind `NS_DS41_STANDIN=FILE`; unset, none of it runs (proof below). Code: `llm/deepseek41/src/standin.rs`
+(format, sketch arithmetic on AVX2, the decision rule, the capture's blocks), `standin_fit.rs` (the fitter, `nextsycl llm
+standins-fit`), `engine/sti.rs` (the switches and the per-layer choice), and a few lines in `engine.rs`'s `moe` (the decode pass
+reads its FFN input back with the routing; the stood-in rows uploaded where cold skip uploads zeros; the combine weighs them;
+background reads after the layer's own misses; the capture). No kernel changed: the stand-ins compute on the host (below).
+
+### The fitter (ours)
+
+**Data: the exact card's own expert rows.** `NS_DS41_STI_CAPTURE=DIR` makes every exact layer pass append its FFN inputs (the
+rows' normed input, t x 5120), its routing (each expert's rows and weights) and every routed expert's output row (the products'
+`dn` rows, unweighted, before the combine) to `DIR/L<nn>.bin` (bf16; `standin::Block`). The y rows are the engine's own
+IQ2_XXS products, so nothing is recomputed. Captured with `llm audit` on the exact card's env (`--gpu 1,0`, B65 first as
+production; `NS_PREFILL_CHUNK=4096` and `NS_DS41_PIN_GIB=30` to hold the memory: placement only), greedy at effort low, 320
+tokens a reply: 38 calibration prompts (prose, code generation in eight languages, explanations and reviews of this repo's
+Rust, summaries and questions on its docs of 1-1.6K tokens, chat advice, Chinese / French / Spanish, from
+`prompts/calib.jsonl`; 6 more were cut off by the memory watch), so both the prompt reading and the model's own replies
+are in it: 29,623 rows a layer, 17,344 of prompt passes and 12,279 of decode passes (one-token steps and copy-draft rows). 80 GB in all (2.8 MB a token: x and six expert rows at every layer).
+
+**The fit, an expert at a time:** a reduced-rank ridge regression of the expert's outputs y on its inputs x, solved in the
+samples' dual (an expert has a few hundred samples against a width of 5120):
+
+- Xc, Yc: the samples centered; K = Xc Xc^T, S = K + lambda I with lambda = rho tr(K) / n; the ridge fit's outputs are
+  Yhat = F Yc with F = K S^-1 = I - lambda S^-1
+- the output directions: the top R eigenvectors p_j of M = Yhat Yhat^T = F (Yc Yc^T) F (n x n; subspace iteration and a
+  Rayleigh-Ritz step), v_j = Yc^T F p_j normalized
+- the coefficients: u_j = Xc^T S^-1 (Yc v_j) (the ridge regression of y . v_j on x), b_j = -u_j . mean(x); m = mean(y)
+- int8 per vector (its largest magnitude to 127), the scales in the head
+
+So the sketch's directions are the best rank-R ones *that x predicts* (not the outputs' own principal directions), and the
+ranks are nested. Rare experts: the ridge term carries few samples; under 8 samples the mean alone (shrunk by n / (n + 2));
+never routed, a zero record. Samples are capped at 1,024 an expert (spread evenly). Held out: whole texts (seq % 8 == 7, 12% of
+the samples); `left` in the record is the expert's held-out error at each rank, its layer's pooled one when it has fewer than 3
+held-out samples, 1 under 16 samples; the final fit takes every sample. CPU only (`nextsycl llm standins-fit`, 24 threads,
+AVX2 2x4 tiles for the Gram products, float64 Cholesky): the 40 layers in 11-13 min, ~3.6 GB of memory.
+
+### What the sketches explain
+
+Held-out error (`left`: sqrt(sum |y - s(x)|^2 / sum |y|^2) over the held-out texts' samples; 1 is what cold skip's zero row
+leaves, under 1 the sketch helps in this measure), rho 0.1 (a sweep of 0.01-1 on layers 0, 13, 26, 39 put rank 2-4 best at
+0.1, rank 8 at 0.01-0.03; the differences are in the third digit). Two fits: on every sample (`--max-share` unset) and on the
+small-share uses only (`--max-share 0.25`: the routing weight under 0.25 of the token's, the uses a stand-in replaces at the
+cards' bar of 0.2). Ranks 1 / 2 / 4 / 8; "mean" is the mean output alone:
+
+| layer | all-share fit, all held out: mean / r4 | all-share fit, shares < 0.2: mean / r4 | small-share fit (< 0.25), shares < 0.2: mean / r1 / r2 / r4 / r8 | median samples (small shares) | vital |
+|---|---|---|---|---|---|
+| 0 | 0.95 / 0.72 |  | 0.93 / 0.90 / 0.89 / 0.87 / 0.84 | 328 | 0 |
+| 1 | 0.98 / 0.51 | 0.97 / 0.92 | 0.96 / 0.94 / 0.93 / 0.92 / 0.90 | 289 | 0 |
+| 2 | 0.96 / 0.66 |  | 0.95 / 0.93 / 0.92 / 0.91 / 0.89 | 245 | 0 |
+| 3 | 0.98 / 0.83 |  | 0.96 / 0.94 / 0.93 / 0.92 / 0.91 | 209 | 0 |
+| 4 | 0.97 / 0.93 |  | 0.97 / 0.96 / 0.95 / 0.94 / 0.93 | 271 | 0 |
+| 5 | 0.97 / 0.95 |  | 0.98 / 0.97 / 0.96 / 0.96 / 0.95 | 255 | 0 |
+| 6 | 0.98 / 0.96 |  | 0.98 / 0.97 / 0.97 / 0.96 / 0.96 | 214 | 0 |
+| 7 | 0.98 / 0.86 |  | 0.98 / 0.97 / 0.96 / 0.95 / 0.95 | 221 | 0 |
+| 8 | 0.99 / 0.77 |  | 0.98 / 0.97 / 0.97 / 0.96 / 0.95 | 243 | 0 |
+| 9 | 0.99 / 0.96 |  | 0.99 / 0.98 / 0.97 / 0.97 / 0.96 | 227 | 0 |
+| 10 | 0.89 / 0.56 | 1.00 / 0.97 | 0.98 / 0.98 / 0.97 / 0.97 / 0.96 | 271 | 0 |
+| 11 | 0.98 / 0.97 |  | 0.99 / 0.98 / 0.98 / 0.97 / 0.97 | 295 | 0 |
+| 12 | 0.98 / 0.96 |  | 0.98 / 0.98 / 0.97 / 0.97 / 0.96 | 316 | 0 |
+| 13 | 0.96 / 0.89 | 0.99 / 0.95 | 0.98 / 0.96 / 0.96 / 0.95 / 0.94 | 316 | 0 |
+| 14 | 0.94 / 0.77 |  | 0.98 / 0.97 / 0.96 / 0.95 / 0.95 | 294 | 0 |
+| 15 | 0.97 / 0.51 |  | 0.96 / 0.94 / 0.93 / 0.92 / 0.91 | 269 | 0 |
+| 16 | 0.98 / 0.81 |  | 0.99 / 0.98 / 0.98 / 0.97 / 0.96 | 268 | 0 |
+| 17 | 0.98 / 0.90 |  | 0.98 / 0.98 / 0.97 / 0.97 / 0.96 | 299 | 0 |
+| 18 | 0.91 / 0.86 |  | 0.98 / 0.97 / 0.96 / 0.96 / 0.95 | 282 | 0 |
+| 19 | 0.93 / 0.77 |  | 0.96 / 0.92 / 0.90 / 0.89 / 0.88 | 308 | 0 |
+| 20 | 0.85 / 0.05 |  | 0.99 / 0.97 / 0.96 / 0.96 / 0.95 | 233 | 1 |
+| 21 | 0.79 / 0.03 |  | 0.97 / 1.01 / 1.01 / 1.00 / 1.00 | 204 | 1 |
+| 22 | 0.99 / 0.13 |  | 1.00 / 1.06 / 1.06 / 1.05 / 1.05 | 216 | 0 |
+| 23 | 0.78 / 0.04 |  | 1.04 / 0.92 / 0.91 / 0.91 / 0.90 | 226 | 1 |
+| 24 | 0.56 / 0.05 | 8.34 / 1.01 | 0.99 / 0.97 / 0.97 / 0.96 / 0.96 | 226 | 1 |
+| 25 | 0.92 / 0.06 |  | 0.98 / 0.24 / 0.24 / 0.24 / 0.23 | 211 | 1 |
+| 26 | 0.96 / 0.07 | 11.91 / 1.25 | 0.99 / 1.00 / 1.00 / 0.99 / 0.98 | 214 | 1 |
+| 27 | 0.85 / 0.05 |  | 0.81 / 0.06 / 0.06 / 0.06 / 0.06 | 226 | 1 |
+| 28 | 0.79 / 0.03 |  | 0.99 / 0.97 / 0.97 / 0.96 / 0.96 | 220 | 0 |
+| 29 | 0.93 / 0.04 |  | 1.16 / 0.14 / 0.14 / 0.14 / 0.14 | 210 | 3 |
+| 30 | 0.94 / 0.06 | 1.17 / 0.13 | 0.98 / 0.12 / 0.12 / 0.12 / 0.12 | 225 | 3 |
+| 31 | 0.80 / 0.05 |  | 0.95 / 0.75 / 0.75 / 0.75 / 0.74 | 214 | 1 |
+| 32 | 0.95 / 0.91 |  | 0.95 / 0.93 / 0.92 / 0.92 / 0.91 | 221 | 0 |
+| 33 | 0.60 / 0.04 |  | 1.01 / 0.63 / 0.62 / 0.62 / 0.62 | 208 | 3 |
+| 34 | 0.62 / 0.09 |  | 0.98 / 0.81 / 0.81 / 0.81 / 0.80 | 188 | 1 |
+| 35 | 0.55 / 0.07 |  | 0.54 / 0.07 / 0.07 / 0.07 / 0.07 | 218 | 3 |
+| 36 | 0.75 / 0.43 | 0.95 / 0.54 | 0.94 / 0.61 / 0.54 / 0.53 / 0.53 | 214 | 6 |
+| 37 | 0.92 / 0.74 |  | 0.68 / 0.53 / 0.51 / 0.50 / 0.50 | 232 | 7 |
+| 38 | 0.97 / 0.75 |  | 0.80 / 0.47 / 0.45 / 0.33 / 0.30 | 249 | 8 |
+| 39 | 0.99 / 0.83 | 1.08 / 0.59 | 1.01 / 0.66 / 0.48 / 0.43 / 0.42 | 272 | 24 |
+
+(The middle column was measured on 8 layers only; "vital" counts the small-share file's experts whose output is at least
+8x their layer's median.)
+
+What this says:
+
+- **On all of an expert's uses the sketch looks good** (pooled over the layers: mean 0.88, rank 1 0.58, rank 4 0.53, rank 8
+  0.51), and in layers 20-35 a rank-1 sketch leaves only 3-13%: those layers' experts write a large component along one
+  direction whose size is linear in x (outside the 16 largest channels it is the same: 77-99% of those layers' energy, so not
+  a few massive channels).
+- **On the uses a stand-in replaces it does not**: an expert picked with a small share has a different output - in layers
+  20-26 the large component is mostly absent there, and the all-sample fit's sketch is *worse than zero* (layer 24: mean 8.3,
+  rank 4 1.01; layer 26: 11.9 / 1.25). Fitted on the small shares only, the sketch leaves 0.85-0.97 in layers 0-19 and most of
+  20-34, ~1 (nothing) in 21, 22, 26, and helps only in a few layers: 25, 27, 29, 30, 35 (0.06-0.24), 33 (0.62), 31 / 34
+  (0.75-0.81) and 36-39 (0.30-0.53).
+- Rank: past 2 the gains are in the second decimal except layers 37-39 (rank 4 0.33 against rank 2 0.45 in layer 38). int8
+  per vector costs nothing measurable (0.3453 -> 0.3467 pooled at rank 8). The held-out best scale of a sketch is ~1 on all
+  uses (0.84-1.06) and 0.36-0.93 on the small-share fit's weak layers: a sketch that explains little should be shrunk, so a
+  PUFF below 1 is the least-squares answer there.
+
+The file: 40 x 384 records at rank 8, 1.34 GB (`st/sti-low-r8.bin` and the all-sample `st/sti-r8.bin` in the work dir); the
+engine reads the first k ranks it uses (rank 4: 710 MB in host memory). 50 of the 15,360 experts had no small-share use in the
+calibration (45 were never routed at all): zero records, cold skip's zero row.
+
+### Where they compute
+
+On the host: a decode pass reads its FFN input back with the routing it already waits for (20 KB more in the same read), the
+sketch is ~9 int8 dot / axpy passes of 5,120 (AVX2) per stood-in row, and the rows go up through the upload ring where cold
+skip uploads zeros. Measured host time: 0.34-0.72 s over the audit's 1,280 tokens and 1,411 prompt tokens (0.3-0.6 ms a token;
+1.48 s with the anchors' row reads in prompt passes), and the audit's tg is the -fast card's (28.32 against 28.26-28.32).
+A GPU copy would need the records in VRAM (rank 4: 710 MB, ~60 of the ~11 MiB expert slots, ~2% of
+the ~2,700 a card holds) or read over PCIe
+from host-visible memory: nothing to win against 0.3-0.6 ms, so no kernel was written (the silo is unchanged).
+
+### Agreement (llm audit)
+
+The held-out prompts (`prompts/eval.jsonl`: a story, Python intervals, public-key crypto, a dinner menu, a Rust word count,
+French, an arithmetic word problem, a summary of docs/environment.md - none in the calibration), 160 tokens each = 1,280
+positions, the reference the exact card's greedy run (`--gpu 1,0` as production), every other run teacher-forced on it
+(`--follow`: each position given the same history). All runs `--ctx 131072` and `NS_DS41_PIN_GIB=32` (the cards' 34 left the box at
+the 10 GiB free-memory floor in the capture runs; placement only); the stand-in runs on the -fast card's env plus the switches named. "near ties": the
+reference's word under 0.5 logits ahead of the run's. With ~70 differences in 1,280 positions the binomial spread is about
++-8 positions (+-0.6 points): differences under ~1.2 points are noise.
+
+| setting | agreement | differ (near ties) | at margin >= 0.9 | audit tg |
+|---|---|---|---|---|
+| **noise floor**: the exact card, `--gpu 0,1` (the other arithmetic order) | **98.05%** | 25 (16) | 99.48% | 17.38 |
+| exact + `NS_DS41_DENSE_Q4K` alone | 96.41% | 46 (22) | 99.13% | 18.22 |
+| exact + cold skip 0.2 / prompt 0.3, 8 alone | 95.00% | 64 (19) | 98.61% | 24.34 |
+| exact + stand-ins at the same bars (small-share fit, rank 4) | 94.53% | 70 (23) | 98.19% | 24.37 |
+| **-fast card** (cold skip + q4_K) | **94.45%** | 71 (28) | 98.50% | 28.32 |
+| -fast + stand-ins, all-sample fit, rank 4 | 93.28% | 86 (26) | 97.31% | 28.26 |
+| ... PUFF 0.4 | 93.44% | 84 (29) | 97.96% | 28.25 |
+| ... rank 8 | 93.98% | 77 (21) | 96.89% | 28.29 |
+| -fast + stand-ins, small-share fit, rank 4 | 93.98% | 77 (23) | 97.91% | 28.32 |
+| ... sketches used only under left 0.9 (`NS_DS41_STANDIN_MAX_LEFT=0.9`) | 94.53% | 70 (22) | 98.15% | 28.32 |
+| ... priority w^2 left + anchors and vital experts real | 94.22% | 74 (25) | 97.98% | 27.62 |
+| -fast with every file expert left out (cold skip 1.01) | 80.78% | 246 (30) | 88.74% | 33.19 |
+| -fast with every file expert stood in (bar 1.01, small-share fit) | 78.67% | 273 (27) | 87.12% | 32.89 |
+
+**No stand-in setting is above the -fast card**: the best (94.53%) is the -fast card's 94.45% within the noise, and so is
+the exact env's pair (94.53% against cold skip's 95.00%). The all-sample fit is a point worse (its sketches are wrong on small
+shares, above). At the aggressive end, decode with no file reads at all is +17% tg but loses 14 points either way, the
+stand-ins 2 more. Of the -fast card's 3.6 points under the floor, q4_K attention takes ~1.6 and cold skip ~3 (they overlap);
+a stand-in that leaves 0.85-0.97 of a small-share expert's output in most layers cannot give back a measurable part of the
+second.
+
+### Speed: the server A/B
+
+Test servers (`bench/srv.sh`: container `sti-srv` on :18996, each card's registered env read from the registry, `--gpu all
+--ctx 131072 --parallel 2`, `NS_DS41_PIN_GIB=32` for every setting, a fresh copy of the card's expert profile), many requests a
+process, greedy at effort low: doc5k (a 5,093-token summary of this file's first part), code (Python, 256), chat (200), edit900
+(the 876-token edit, ~890 out), long40k (a 39,547-token summary, 128 out). Two interleaved rounds: round 1 exact, -fast, fs,
+fm; round 2 fm, fs, -fast, exact. fs = -fast + stand-ins (small-share fit, rank 4); fm = fs with sketches used only under
+left 0.9 (the card file below). tg (round 1 / round 2), pp for the long prompts:
+
+| task | exact | -fast | fs | fm |
+|---|---|---|---|---|
+| doc5k | 15.51 / 16.06, pp 398 / 400 | 26.70 / 26.72, pp 443 / 444 | 27.16 / 27.24, pp 444 / 444 | 26.83 / 26.80, pp 444 / 442 |
+| code | 17.38 / 17.96 | 29.59 / 29.64 | 27.57 / 27.62 | 28.36 / 28.33 |
+| chat | 16.33 / 16.75 | 28.52 / 28.49 | 28.32 / 28.37 | 28.12 / 28.02 |
+| edit900 | 23.65 / 23.62 | 29.25 / 29.25 | 29.30 / 29.31 | 29.18 / 29.12 |
+| long40k | 12.62 / 12.68, pp 644 / 644 | 22.78 / 22.83, pp 674 / 680 | 23.10 / 23.06, pp 686 / 670 | 22.68 / 22.65, pp 678 / 677 |
+
+Every setting writes the same bytes in both rounds (placement is deterministic), so the rounds repeat to 0.1-0.4%. The
+stand-in settings write other texts than -fast (fs on all five, fm on all but edit900), so their tg is another text's: +1.8% on
+doc5k and +1.2% on long40k for fs, -6.9% on code; fm within -4.3% .. +0.4%. pp is the same to 1-2%. Neither is "clearly
+above" -fast on any task, and the host's sketch work is not what moves them (0.3-0.6 ms a token, above).
+
+**The long generation** (the repetition check of the VQ round, 2026-10-21: per window of 400 words the unique-word ratio and the
+share of 5-grams seen earlier in the text; a story of ~2,500 words about two sisters saving an orchard, max 3,000 tokens, one
+server each, round 3):
+
+| setting | tokens | words | unique-word ratio | 5-gram repeats | per 400 words: first / last / worst (unique / repeats) | tg |
+|---|---|---|---|---|---|---|
+| exact | 2,843 (its own end) | 2,234 | 0.360 | 0.002 | 0.53/0.00, 0.56/0.01, 0.53/0.00 | 19.70 |
+| -fast | 2,637 (its own end) | 2,077 | 0.381 | 0.000 | 0.59/0.00, 0.52/0.00, 0.52/0.00 | 30.83 |
+| fm | 3,000 (cut at the limit, in its last scene) | 2,325 | 0.383 | 0.002 | 0.57/0.00, 0.58/0.01, 0.55/0.00 | 30.41 |
+
+No collapse with stand-ins: the same plain, varied prose as -fast's (the VQ quant's degraded run went to 0.2 / 0.97); fm's text
+is another one and ran longer.
+
+### The card
+
+`model-cards/llm/deepseek-v4.1-flash-1214-iq2xxs-standin.yml`: the -fast card's env plus `NS_DS41_STANDIN=<sti-low-r8.bin in the
+work dir>`, `NS_DS41_STANDIN_RANKS=4`, `NS_DS41_STANDIN_MAX_LEFT=0.9` (fm above). Not registered, and no other card changed:
+measured as good as -fast, not better.
+
+### Switched off: the cards as they were
+
+`NS_DS41_STANDIN` unset runs none of it: the decode pass reads back what it read before (the FFN input joins the routing's read
+only when stand-ins are on in decode), the rule's vectors are all false so `skip` and the combine's weights are cold skip's own,
+copy drafts, pair rounds and prompt stops keep their conditions. Checked against the baseline build (main d4ad251b:
+`dist/nextsycl-stibase` + `silo-stibase/`; this build's silo is the same, no kernel changed), each card's registered env
+(`NS_DS41_PIN_GIB=32` on both sides), test servers, greedy at effort low:
+
+| card | tasks | texts |
+|---|---|---|
+| deepseek-v4.1-flash-1214-iq2xxs | doc5k, code, chat, edit900, long40k, both rounds (bx1 / nx1, bx2 / nx2) | the baseline's bytes on every one |
+| deepseek-v4.1-flash-1214-iq2xxs-fast | doc5k, code, chat, edit900, long40k, both rounds | the baseline's bytes on every one |
+| deepseek-v4.1-flash-1214-iq2xxs-draft | doc5k, code, chat, edit900 | the baseline's bytes on every one (drafts 747 / 755 kept on edit900, both) |
+
+`nextsycl llm spec-check` (this build, the edit prompt, 40 tokens): the exact card at 8-row passes 0 of 264 rows differ, at 4-row
+passes 0 of 148 (worst max|diff| / max|ref| 0.00e0 both); the -draft card at 5-row passes 0 of 180 (0.00e0).
+
+Speed switched off: round 2 (this build first, then the baseline) gives the same tg on the exact card - doc5k 16.06 / 16.02, code
+17.96 / 17.96, chat 16.75 / 16.75, edit900 23.62 / 23.65, long40k 12.68 / 12.69 - and on -fast 26.72 / 26.74, 29.64 / 29.70,
+28.49 / 28.40, 29.25 / 29.24, 22.83 / 22.81 (round 1, the baseline first, had this build 1-3% lower on the exact card's three
+short tasks: the order, not the build); the -draft card's tg is the same to 0.3% (one round).
+
+### What was dropped
+
+- **The one-layer-late correction for host-tier experts** (LocalMaxxer's LAG: the stand-in now, the real expert on the CPU
+  beside, the difference into the residual a layer later). Not built: here a host-tier expert is not computed on the CPU but
+  copied up and multiplied on the card, and the -fast card's copy waits are 0.93 + 0.36 ms of its 37.7 ms token (the
+  breakdown above, "Where a steady token goes"): hiding them all is under 3.5% of tg, while the correction would have to ride
+  DeepSeek's four mHC streams through the next layer's two mixes. With the stand-in itself no better than a zero row, the
+  approximation it would buy speed with is not there.
+- **The draft card's verify rows** (step 4 of the plan): only if stand-ins beat cold skip - they do not.
+- **Pinning the vital experts** in memory: the switch makes them always real (`NS_DS41_STANDIN_ANCHOR`); they are few (0-3
+  a layer, 6-24 in layers 36-39 of the small-share file) and the anchors-and-vital setting measured no better (94.22%).
+- **A GPU kernel for the sketches**: the host path costs 0.3-0.6 ms a token and no VRAM (above).
+- **PUFF**: it shrinks a sketch toward the zero row; 0.4 was 93.44% against 93.28% at 1 on the all-sample fit (noise), and
+  the small-share fit's sketches are calibrated already (held-out best scale ~1 where they explain anything).
+- **Background warm reads** (`NS_DS41_STANDIN_WARM`): built, not measured - they turn a stood-in expert into the real one
+  sooner, which is the exact card's direction at the exact card's cost, not a stand-in gain.
+
+### What is left
+
+- **The rank-k affine sketch is the limit, not its fit**: on the uses a stand-in replaces, a linear map of x leaves 85-100% of a
+  small-share expert's output (in norm) in 28 of the 40 layers. A stand-in that could pay would have to be nonlinear and still
+  small - e.g. each expert pruned to the few hundred of its 2,304 hidden units that its small-share inputs use (256 units at q4_K:
+  ~2.2 MB an expert, ~34 GB for all: more than the box's free host memory), or a shared small "expert of the cold experts" per layer.
+- **A share-aware sketch** (a term linear in the routing weight) for the large-share uses: layers 20-35's large component
+  grows with the routing weight, which is why the all-sample fit is wrong on small shares; it would matter only for an
+  aggressive bar, where zeros and stand-ins lose 14 and 16 points against -fast.
+- More calibration text: the experts have a median of ~210-330 small-share samples (the ridge term carries them); the
+  capture was cut at 38 of 44 prompts by the memory watch (it writes ~2.8 MB a token; `NS_DS41_PIN_GIB=30` held it to
+  MemAvailable ~9-18 GiB).
+- Reproduce: the work dir `/var/mnt/4TBSSD/sti-work` on hardac1 (`aud.sh` an audit run, `audtab.sh` the reports, `fit.sh` the
+  fitter, `bench/ab-sti.sh` + `bench/abtab.py` the server A/B, `spec.sh`; scripts `~/src/sti-{build,locked,run,tok,memwatch}.sh`;
+  build copy `~/src/nextsycl-sti`). The capture (80 GB, `cap/`) can be deleted; the fits' reports are in `fit/`.
