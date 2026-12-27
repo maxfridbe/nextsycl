@@ -538,3 +538,219 @@ rounds.
 - Not measured: the REAP-50 cards' long contexts (256K-1M: the wide room is per session, ~60 MB at 8 rows), `NS_DRAFTS=2|3`
   (the snapshots then cover 3-4 rows and wide passes start later), TurboQuant latents with copies (the verify rows read the
   caches as one-token passes do, as with MTP).
+
+## Stand-ins (2026-12-27)
+
+The deepseek41 engine's expert stand-ins (docs/ports/deepseek41-1214.md, Stand-ins: LocalMaxxer's DeepSeek "Turbo" idea, MIT,
+our own format, fitter and rule) tried on this engine at the user's word ("try glm too"). Here an expert that is not on a card
+sits in pinned host memory (no file tier with the cards' memory: the IQ2 file's 12,096 experts are 6,109 in VRAM and 5,987 in
+pinned memory at 64K, 6.75 MiB each; the REAP file's 6,048 of 10.31 MiB: 4,291 on the cards and 1,757 in pinned memory at 64K),
+and a decode pass that routes to one copies it up first.
+
+Code: copies of deepseek41's `standin.rs` and `standin_fit.rs` in `llm/glm5next/src/` (the same file format, sketch, rule and
+capture blocks; the fitter's shares are an expert's weight over its row's weights' sum, its layers and expert count come from
+the capture: GLM's first three layers are dense), `sti.rs` (the switches, the choice, the stand-ins' sum), and a few lines in
+`engine.rs`'s `moe` (decode only, not the MTP block's layer: the cold experts are taken out of the layer's routing before
+`ensure`, so they are never copied; the stand-ins' sum is added to the output through the combine kernel with one entry a row;
+the next layer's prefetch skips guesses under the cold bar; the capture). No kernel changed.
+
+Switches (docs/environment.md): `NS_GLM_STANDIN=zero` leaves a cold expert out - the plain baseline, as the -fast card does on
+DeepSeek - and `NS_GLM_STANDIN=FILE` adds its sketch instead; `NS_GLM_STANDIN_SKIP` (0.2) the share bar, `_PRIO`, `_PUFF`,
+`_MAX_LEFT`, `_RANKS`, `_AHEAD_BAR` (0.75), and the capture `NS_GLM_STI_CAPTURE`. Unset, none of it runs (proof below).
+
+### Step 1: how many experts are off the cards, and what they cost
+
+`llm generate` of each card as served (its registry file, env, GPUs and context; a fresh copy of its expert profile), the chat
+prompt, 256 tokens greedy, `--no-mtp --ignore-eos` (one token a pass, so the passes compare); "off-card uses" = decode's
+swaps from host memory plus the prefetched experts it then used, a token; "no copies" = the same run with `NS_FREE_MISSES=1
+NS_PREFETCH=0` (a measurement switch: a miss reads a resident slot's weights, wrong output) - the most any treatment of the
+off-card experts could give:
+
+| card (GPUs, context) | experts in pinned memory | off-card uses a token (of 336) | tg | tg with no copies | decode time on them |
+|---|---|---|---|---|---|
+| glm-5.3-flash-uncensored (0,1; 64K) | 5,987 of 12,096 | 20.9 (6.2%) | 20.19 | 24.80 (+22.8%) | 18.6% |
+| glm-5.3-flash-uncensored-256k (1,0; 256K) | 6,193 | 26.9 (8.0%) | 19.51 | 25.23 (+29.3%) | 22.7% |
+| glm-5.3-flash-reap50-iq3m (1,0; 64K) | 1,757 of 6,048 | 6.3 (1.9%) | 21.90 | 24.26 (+10.8%) | 9.7% |
+| glm-5.3-flash-reap50-iq3m-1m (1,0; 1M) | 2,429 | 11.5 (3.4%) | 20.08 | 24.23 (+20.7%) | 17.1% |
+
+(The -128k and -256k / -512k cards lie between their family's two rows; with the draft block on, as served, the same runs read
+tg 23.11 / 21.43 / 27.75 / 23.63.)
+
+Every card has off-card experts; the IQ2 cards the most (6-8% of a token's 336 routed uses cost 19-23% of decode), the REAP
+64K card the fewest (1.9% of the uses, 10% of the time: even making every off-card expert free reaches only +10.8%, the
+bar's edge). The work below is on the IQ2 64K card, `glm-5.3-flash-uncensored` (the largest share of the time it could win).
+
+### The fit (the IQ2 card)
+
+Capture: `llm audit` of the exact card (`NS_GLM_STI_CAPTURE`, `NS_PROMPT_F16_MIN=0` so prompt chunks take the grouped kernels
+whose output rows are captured, `NS_PREFILL_CHUNK=2048`, `--mirror-gib 32` to hold the memory: placement only) on 44 calibration
+prompts (`prompts/calib-a.jsonl` + `calib-b.jsonl`, the DeepSeek round's), 256 tokens a reply, the draft block on: 17,394 prompt
+tokens and 11,121 generated ones, 84 GB (3.1 MB a token: x and eight expert rows at each of the 42 MoE layers). The fit as
+DeepSeek's (rho 0.1, rank 8, held-out whole texts), the samples' shares by their row's weight sum; the experts have a median of
+600-750 samples (more than DeepSeek's: 288 experts, 8 routed). Held-out error (1 = the zero row; DeepSeek's columns: the
+all-share fit on six layers, and everything on the small shares the switch replaces):
+
+| layer | all-share fit, all held out: mean / r4 | all-share fit, shares < 0.2: mean / r4 | small-share fit (< 0.25), shares < 0.2: mean / r1 / r2 / r4 / r8 | median samples (small shares) |
+|---|---|---|---|---|
+| 3 | 0.97 / 0.76 | 1.01 / 0.95 | 0.98 / 0.93 / 0.91 / 0.89 / 0.88 | 655 |
+| 4 |  |  | 0.99 / 0.96 / 0.95 / 0.94 / 0.93 | 702 |
+| 5 |  |  | 0.99 / 0.97 / 0.96 / 0.95 / 0.94 | 712 |
+| 6 |  |  | 0.99 / 0.97 / 0.96 / 0.95 / 0.94 | 721 |
+| 7 |  |  | 0.98 / 0.83 / 0.82 / 0.82 / 0.81 | 647 |
+| 8 |  |  | 0.98 / 0.76 / 0.76 / 0.75 / 0.74 | 668 |
+| 9 |  |  | 0.99 / 0.92 / 0.91 / 0.90 / 0.89 | 651 |
+| 10 | 0.98 / 0.84 | 1.00 / 0.96 | 0.99 / 0.97 / 0.96 / 0.96 / 0.95 | 680 |
+| 11 |  |  | 0.98 / 0.97 / 0.96 / 0.96 / 0.95 | 653 |
+| 12 |  |  | 0.96 / 0.79 / 0.79 / 0.78 / 0.78 | 668 |
+| 13 |  |  | 0.98 / 0.96 / 0.96 / 0.95 / 0.95 | 689 |
+| 14 |  |  | 0.97 / 0.83 / 0.82 / 0.82 / 0.81 | 637 |
+| 15 |  |  | 1.00 / 0.96 / 0.96 / 0.95 / 0.94 | 598 |
+| 16 |  |  | 0.98 / 0.87 / 0.87 / 0.86 / 0.86 | 708 |
+| 17 |  |  | 0.99 / 0.96 / 0.96 / 0.95 / 0.95 | 682 |
+| 18 |  |  | 0.98 / 0.96 / 0.96 / 0.95 / 0.95 | 643 |
+| 19 |  |  | 0.95 / 0.58 / 0.57 / 0.57 / 0.57 | 604 |
+| 20 | 0.97 / 0.69 | 1.02 / 0.95 | 0.98 / 0.96 / 0.95 / 0.95 / 0.94 | 653 |
+| 21 |  |  | 0.98 / 0.92 / 0.92 / 0.91 / 0.90 | 703 |
+| 22 |  |  | 0.98 / 0.96 / 0.96 / 0.95 / 0.95 | 690 |
+| 23 |  |  | 0.98 / 0.97 / 0.96 / 0.95 / 0.95 | 656 |
+| 24 |  |  | 0.98 / 0.97 / 0.97 / 0.96 / 0.95 | 662 |
+| 25 |  |  | 0.99 / 0.98 / 0.98 / 0.97 / 0.96 | 724 |
+| 26 |  |  | 0.99 / 0.95 / 0.94 / 0.94 / 0.93 | 702 |
+| 27 |  |  | 0.99 / 0.99 / 0.98 / 0.98 / 0.97 | 723 |
+| 28 |  |  | 0.99 / 0.98 / 0.98 / 0.97 / 0.97 | 718 |
+| 29 |  |  | 0.98 / 0.96 / 0.95 / 0.95 / 0.94 | 705 |
+| 30 | 0.99 / 0.52 | 1.23 / 0.98 | 0.99 / 0.98 / 0.98 / 0.97 / 0.97 | 701 |
+| 31 |  |  | 0.99 / 0.98 / 0.98 / 0.98 / 0.97 | 688 |
+| 32 |  |  | 0.99 / 0.98 / 0.98 / 0.97 / 0.97 | 736 |
+| 33 |  |  | 0.99 / 0.98 / 0.98 / 0.97 / 0.96 | 676 |
+| 34 |  |  | 0.99 / 0.97 / 0.97 / 0.96 / 0.96 | 703 |
+| 35 |  |  | 0.99 / 0.98 / 0.98 / 0.97 / 0.97 | 663 |
+| 36 |  |  | 0.99 / 0.98 / 0.98 / 0.98 / 0.97 | 693 |
+| 37 |  |  | 0.99 / 0.95 / 0.95 / 0.94 / 0.94 | 698 |
+| 38 |  |  | 0.99 / 0.98 / 0.98 / 0.97 / 0.97 | 674 |
+| 39 |  |  | 0.99 / 0.98 / 0.98 / 0.97 / 0.97 | 699 |
+| 40 | 0.98 / 0.63 | 1.04 / 0.97 | 0.99 / 0.97 / 0.97 / 0.97 / 0.96 | 687 |
+| 41 |  |  | 0.98 / 0.96 / 0.96 / 0.95 / 0.95 | 752 |
+| 42 |  |  | 0.97 / 0.94 / 0.93 / 0.93 / 0.92 | 716 |
+| 43 |  |  | 0.94 / 0.80 / 0.78 / 0.77 / 0.76 | 709 |
+| 44 | 0.96 / 0.69 | 0.97 / 0.88 | 0.96 / 0.89 / 0.89 / 0.88 / 0.87 | 751 |
+
+The same as DeepSeek: on all of an expert's uses a rank-4 sketch leaves 0.52-0.84 (six layers), on the small shares it replaces
+0.88-0.98 for the all-share fit; fitted on the small shares themselves, 0.90 pooled (rank 4), 0.94-0.98 in 30 of the 42 MoE
+layers, better only in layers 19 (0.57), 8, 43, 12 (0.75-0.78), 7, 14 (0.82), 16, 44, 3 (0.86-0.89). int8 costs nothing measurable. The file:
+45 x 288 records (the three dense layers zero), rank 8, 905 MB; read at rank 4, 480 MB of host memory. CPU, 20 min (the second
+attempt: the first, capped at 16 GB, was killed by the container's OOM - the fitter now reserves a layer's rows at once).
+
+### Agreement and speed (llm audit)
+
+Held-out prompts: DeepSeek's (`prompts/eval.jsonl`, 8 x 160 tokens; with GLM's own stops 1,203 positions on the IQ2 file, 1,280
+on REAP's) and, for the IQ2 card's close calls, eight more (`prompts/eval2.jsonl`: a story, Sudoku validation, hash tables, a
+guitar plan, a JavaScript deep merge, Spanish, a cistern problem, the water cycle; 1,280 positions). The reference each set's
+greedy run of each family's exact card as served (registry env, GPUs and context, its expert profile, the draft block and copy
+drafts on), every other run teacher-forced on it; the noise floor the exact card with the other GPU order. tg is the audit's own
+(the tokens forced: the same text for every setting). "leave out" = `NS_GLM_STANDIN=zero`, "stand-ins" = the small-share fit at
+rank 4, at the share bar named. Stand-ins against leaving out are compared position by position (McNemar: the positions only
+one of the two gets wrong, and the two-sided binomial p of that split) - the paired test is what separates two close settings,
+not the per-run spread (~+-8 positions).
+
+**The IQ2 card** (`glm-5.3-flash-uncensored`, `--gpu 0,1`, 64K):
+
+| setting | set 1: agreement (tg) | set 2: agreement (tg) |
+|---|---|---|
+| exact (the reference) | (21.22) | (21.48) |
+| **noise floor** (`--gpu 1,0`) | **97.42%** (21.84) | |
+| leave out at 0.1 | 96.26% (26.22) | 96.41% (25.93) |
+| stand-ins at 0.1 | 96.09% (25.69) | 95.78% (25.62) |
+| leave out at 0.2 | 93.77% (27.70) | 93.52% (27.92) |
+| stand-ins at 0.2 | 94.26% (27.48) | 94.84% (27.73) |
+| ... sketches used only under left 0.9 | 94.10% (28.21) | |
+| ... rank 8 | 93.77% (27.59) | |
+| leave out at 0.4 | 92.60% (27.86) | |
+| stand-ins at 0.4 | 93.10% (28.17) | |
+| leave out at 1.01 (every host expert) | 90.77% (28.31) | 91.33% (28.33) |
+| stand-ins at 1.01 | 92.10% (27.92) | 90.78% (28.18) |
+
+Paired, stand-ins against leaving out (positions only leave-out gets wrong / only stand-ins get wrong, both sets where both ran):
+0.1: 32 / 42 (p 0.30, leaving out ahead); **0.2: 53 / 30 (p 0.015, stand-ins ahead, +0.9 points)**; 0.4: 35 / 29 (p 0.53, set 1);
+1.01: 78 / 69 (p 0.51). (DeepSeek's, for comparison: -fast against stand-ins under left 0.9, 17 / 16, p 1.0; small-share fit at
+rank 4, 18 / 24, p 0.44; the all-share fit, 15 / 30, p 0.036: worse than the zero row.)
+
+**REAP** (the reference the 64K card's exact run; the 1M card's exact run reads the same numbers, 100%):
+
+| setting | agreement | tg | against that card's exact tg |
+|---|---|---|---|
+| **noise floor** (64K, `--gpu 0,1`) | **94.77%** | 21.81 | |
+| 64K: exact | | 22.23 | |
+| 64K: leave out at 0.1 | 95.08% | 23.52 | +5.8% |
+| 64K: leave out at 0.2 | 93.36% | 23.71 | +6.7% |
+| 1M: exact | 100.00% | 19.85 | |
+| 1M: leave out at 0.1 | 94.61% | 21.40 | +7.8% |
+| 1M: leave out at 0.2 | 91.72% | 23.98 | +20.8% |
+
+Under the switch copy drafts are off (as on DeepSeek), and REAP's exact runs used them (531 drafts kept against 354 with the
+switch): its gains above are net of that loss.
+
+**The long generation** (the IQ2 card, test servers as below, the orchard story of the DeepSeek round, max 3,000 tokens; per 400
+words the unique-word ratio and the share of 5-grams seen earlier):
+
+| setting | tokens | words | unique-word ratio | 5-gram repeats | per 400 words: first / last / worst | tg (drafts kept) |
+|---|---|---|---|---|---|---|
+| exact | 2,892 (its own end) | 2,296 | 0.341 | 0.004 | 0.57/0.00, 0.55/0.00, 0.55/0.00 | 21.06 |
+| leave out at 0.2 | 3,000 (the limit) | 2,328 | 0.347 | 0.002 | 0.59/0.00, 0.58/0.00, 0.53/0.00 | 26.96 (947 / 1,142) |
+| stand-ins at 0.2 | 3,000 (the limit) | 2,419 | 0.334 | 0.001 | 0.56/0.00, 0.53/0.00, 0.53/0.00 | 26.49 (915 / 1,142) |
+
+No collapse either way.
+
+### Switched off: the cards as they were
+
+`NS_GLM_STANDIN` unset runs none of it (the choice, the stand-ins' sum and the prefetch filter are behind it; the capture
+behind `NS_GLM_STI_CAPTURE`). Checked against the baseline build (main d4ad251b's `dist/nextsycl-stibase` +
+`silo-stibase/libnextsycl-glm5next.so`; no kernel changed), every GLM card's registered env and context, test servers
+(`bench/abglm.sh`: `llm serve --gpu all --parallel 2`), greedy at effort low, the draft block and copy drafts on as served:
+
+| card | tasks | texts | tg baseline / this build (doc5k, code, chat, edit900) |
+|---|---|---|---|
+| glm-5.3-flash-uncensored | doc5k, code, chat, edit900 | the baseline's bytes on all four | 18.03 / 18.16, 22.27 / 22.53, 21.73 / 22.36, 20.75 / 20.77 |
+| glm-5.3-flash-uncensored-128k | the same | the baseline's bytes | 17.55 / 17.55, 22.21 / 22.22, 21.74 / 21.69, 20.65 / 20.64 |
+| glm-5.3-flash-uncensored-256k | the same | the baseline's bytes | 16.76 / 16.14, 21.49 / 21.46, 21.30 / 21.24, 19.59 / 19.96 |
+| glm-5.3-flash-reap50-iq3m | the same | the baseline's bytes | 21.22 / 21.36, 24.38 / 24.62, 21.72 / 21.94, 27.28 / 27.09 |
+| glm-5.3-flash-reap50-iq3m-256k | the same | the baseline's bytes | 20.91 / 20.89, 24.06 / 24.05, 21.47 / 21.44, 26.16 / 26.15 |
+| glm-5.3-flash-reap50-iq3m-512k | the same | the baseline's bytes | 19.79 / 19.75, 22.91 / 22.65, 20.65 / 20.62, 23.98 / 23.99 |
+| glm-5.3-flash-reap50-iq3m-1m | the same | the baseline's bytes | 17.78 / 17.85, 20.40 / 20.59, 18.55 / 18.70, 19.97 / 20.04 |
+
+(One server a card and build, baseline first: the first server of a round reads a little low. doc5k is the 14.6K-character
+summary prompt, ~4.5K GLM tokens.) `nextsycl llm spec-check` (this build, the edit prompt, 40 tokens): the IQ2 card and the REAP
+64K card each at 2-row passes (the draft block's verify width) 0 of 78 rows differ and at 8-row passes (copy drafts' widest)
+0 of 264 (worst max|diff| / max|ref| 0.00e0 in all four).
+
+### Verdict, what was dropped, what is left
+
+**Stand-ins do not work on GLM by the round's test** (beat leaving out at equal tg, beyond the noise): of the four bars, one
+(0.2) favours them (+0.9 points, paired p 0.015 over 2,483 positions, at -0.8% tg for their ~1.5 ms a token of host work), two
+show nothing (0.4, every host expert) and one leans the other way (0.1); with four tries a single p of 0.015 is not a result
+(0.06 corrected), and the sketch's own numbers say why: a rank-k sketch of a small-share use leaves 94-98% of it (in norm) in
+30 of the 42 MoE layers, so it cannot give back what leaving the expert out loses. Hence no A/B and no card (step 4 was "if it
+works").
+
+**Leaving cold experts out is worth a look on its own** (not asked for as a card; no card file written, nothing registered):
+on the IQ2 64K card a bar of 0.1 gives tg 26.22 / 25.93 against the exact card's 21.22 / 21.48 (+21-24%) at 96.26% / 96.41%
+agreement (the noise floor 97.42%), 0.2 gives +30% at 93.5-93.8%; the copies up of host-memory experts and the prefetch of guesses that would be left out are
+what it saves. On REAP 64K the room is small (+6.7% at 0.2: few experts are off the cards, and the switch turns copy drafts off,
+which REAP's exact run used: 531 drafts kept against 354); REAP 1M: +7.8% at 0.1 (94.61%, the floor 94.77%), +20.8% at 0.2 (91.72%).
+
+Dropped:
+- **REAP stand-ins**: no capture or fit for the REAP file. The IQ2 card has the most to win and the sketch does not beat the
+  zero row there; REAP's experts are the same kind (the same model pruned), and its cards have fewer experts off the cards.
+- **Anchors, vital experts, warm reads, the one-layer-late correction**: not in the GLM copy (DeepSeek measured none of them
+  better; a host-slot expert is always one copy away, so "warm" has no meaning here).
+- **The A/B and a card file**: only if it works.
+- **The long story** was run anyway (above): no collapse with either.
+
+Left:
+- Copy drafts stay off under the switch (as on DeepSeek: which experts are taken follows the placement, so copies would move
+  the text); on REAP they were worth more than the switch saves. Letting them run beside `NS_GLM_STANDIN=zero` is the next
+  measurement if a fast GLM card is wanted.
+- The prompt pass is untouched (it reads host-slot experts in place); the switch is decode only.
+- Reproduce: `/var/mnt/4TBSSD/sti-work` on hardac1 (`glmgen.sh`, `glmaud.sh`, `glmaudtab.sh` with `REF=`, `fit-glm.sh`,
+  `glmspec.sh`, `bench/abglm.sh`), outputs in `glm/` (`gen/`, `aud/`, `fit/`, `spec/`), the capture `glm/cap-unc/` (84 GB,
+  deletable), the fit `st/glm-unc-low-r8.bin` (905 MB).

@@ -1691,6 +1691,11 @@ stand-ins 2 more. Of the -fast card's 3.6 points under the floor, q4_K attention
 a stand-in that leaves 0.85-0.97 of a small-share expert's output in most layers cannot give back a measurable part of the
 second.
 
+Position by position (McNemar, found for the GLM round: the positions only one of two runs gets wrong, and the binomial p of
+that split): -fast against stand-ins under left 0.9, 17 / 16 (p 1.0); against the small-share fit at rank 4, 18 / 24 (p 0.44);
+against the all-share fit, 15 / 30 (p 0.036: worse than the zero row); exact env cold skip against stand-ins, 17 / 23 (p 0.43).
+`paired.py` in the work dir.
+
 ### Speed: the server A/B
 
 Test servers (`bench/srv.sh`: container `sti-srv` on :18996, each card's registered env read from the registry, `--gpu all
