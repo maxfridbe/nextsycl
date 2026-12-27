@@ -120,7 +120,7 @@ language models (nextsycl llm ...; the names without `llm` still work):
   nextsycl llm requant-draft <dspark.gguf> <out.gguf>   a DSpark drafter's MXFP4 experts as Q2_K (read with NS_DS41_DRAFTER)
   nextsycl llm requant-draft <dspark.gguf> <out.gguf> --type q4_k|q5_k   MiniMax-M3.1's Q8_0 DSpark drafter smaller (NS_MM31_DRAFT)
   nextsycl llm requant-draft <dflash.gguf> <out.gguf> --type q4_k|q3_k|q2_k   Muse Glimmer's DFlash drafter smaller (NS_MG_DRAFT)
-  nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp] [--mirror-gib G]
+  nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp] [--mirror-gib G] [--ctx N]
                                 a reference's greedy run recorded, or a quant's teacher-forced on such a record
   nextsycl llm audit-report --ref RECORD --run RECORD [--gates 0.1,0.45,0.9,inf] [--exact]
                                 agreement token by token, at each gate, the differences by margin band

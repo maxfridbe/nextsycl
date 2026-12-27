@@ -130,7 +130,7 @@ fn prompt_line(l: &str) -> Result<String, String> {
     }
 }
 
-/// `nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp]
+/// `nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp] [--ctx N]
 /// [--mirror-gib G]` (G: the pinned host mirror of an engine that keeps one, as `generate` takes it)
 pub fn run(args: &[String]) -> Result<(), String> {
     let e = |x: nextsycl_core::Error| x.0;
@@ -152,7 +152,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .collect::<Result<_, String>>()?
         }
     };
-    let ctx = jobs.iter().map(|(p, t)| p.len() + t.as_ref().map_or(n, Vec::len)).max().unwrap_or(0) + 16;
+    // --ctx N: the session's context (default the longest prompt and its tokens: a server's is larger, and so is what its
+    // KV reserve takes from the expert stores)
+    let need = jobs.iter().map(|(p, t)| p.len() + t.as_ref().map_or(n, Vec::len)).max().unwrap_or(0) + 16;
+    let ctx = opt("--ctx").and_then(|v| v.parse::<usize>().ok()).unwrap_or(need).max(need);
     let gpus: Vec<usize> = opt("--gpu").unwrap_or_else(|| "0,1".into()).split(',').map(|v| v.trim().parse().map_err(|_| format!("--gpu {v}"))).collect::<Result<_, _>>()?;
     let gs: Vec<std::sync::Arc<nextsycl_core::Gpu>> = gpus.iter().map(|i| nextsycl_core::Gpu::open(*i)).collect::<Result<_, _>>().map_err(e)?;
     let mut log = |l: String| eprintln!("[{l}]");
