@@ -496,13 +496,19 @@ pub struct LayerData {
     pub x: Vec<u16>,
     pub y: Vec<u16>,
     pub by: Vec<Vec<Sample>>,
+    /// the layer's MASSIVE channels of the largest mean square output (a few carry most of some layers' output energy):
+    /// the report gives the error outside them too
+    pub massive: Vec<bool>,
 }
+
+/// The channels a layer's report counts as massive
+pub const MASSIVE: usize = 16;
 
 pub fn read_layer(dir: &Path, l: usize, experts: usize) -> Result<LayerData, String> {
     let p = standin::Capture::layer_file(dir, l as u64);
     let f = std::fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     let mut r = std::io::BufReader::with_capacity(16 << 20, f);
-    let mut ld = LayerData { d: 0, x: Vec::new(), y: Vec::new(), by: vec![Vec::new(); experts] };
+    let mut ld = LayerData { d: 0, x: Vec::new(), y: Vec::new(), by: vec![Vec::new(); experts], massive: Vec::new() };
     while let Some(b) = Block::read_from(&mut r).map_err(|e| format!("{}: {e}", p.display()))? {
         if ld.d == 0 {
             ld.d = b.d;
@@ -521,6 +527,22 @@ pub fn read_layer(dir: &Path, l: usize, experts: usize) -> Result<LayerData, Str
         }
         ld.x.extend_from_slice(&b.x);
         ld.y.extend_from_slice(&b.y);
+    }
+    // the massive channels: by mean square over (up to) 4,096 rows spread over the layer
+    let d = ld.d.max(1);
+    let n = ld.y.len() / d;
+    let mut ms = vec![0f64; d];
+    for i in (0..n).step_by((n / 4096).max(1)) {
+        for (a, v) in ms.iter_mut().zip(&ld.y[i * d..(i + 1) * d]) {
+            let f = standin::from_bf16(*v) as f64;
+            *a += f * f;
+        }
+    }
+    let mut order: Vec<usize> = (0..d).collect();
+    order.sort_by(|a, b| ms[*b].total_cmp(&ms[*a]));
+    ld.massive = vec![false; d];
+    for &c in order.iter().take(MASSIVE.min(d)) {
+        ld.massive[c] = true;
     }
     Ok(ld)
 }
@@ -542,6 +564,10 @@ pub struct ExpertOut {
     pub ys: f64,
     pub ss: f64,
     pub full: f32,
+    /// the same sums outside the layer's massive channels: |y|^2, |y - s_k|^2 (k = 0..=R), int8 at R
+    pub yy_rest: f64,
+    pub res_rest: Vec<f64>,
+    pub res_rest_q: f64,
 }
 
 fn rows_f32(src: &[u16], idx: &[u32], d: usize) -> Vec<f32> {
@@ -564,7 +590,14 @@ fn spread<T: Copy>(v: &[T], cap: usize) -> Vec<T> {
 pub fn fit_expert(ld: &LayerData, e: usize, rank: usize, rho: f64, cap: usize, layer_left: Option<&[f32]>, eval_only: bool) -> ExpertOut {
     let d = ld.d;
     let all = &ld.by[e];
-    let mut out = ExpertOut { rec: Record::zero(rank, d), samples: all.len(), test: 0, yy: 0.0, res: vec![0.0; rank + 1], res_q: 0.0, ys: 0.0, ss: 0.0, full: 0.0 };
+    let mut out = ExpertOut { rec: Record::zero(rank, d), samples: all.len(), test: 0, yy: 0.0, res: vec![0.0; rank + 1], res_q: 0.0, ys: 0.0, ss: 0.0, full: 0.0,
+                              yy_rest: 0.0, res_rest: vec![0.0; rank + 1], res_rest_q: 0.0 };
+    let rest = |a: &[f32], b: Option<&[f32]>| -> f64 {
+        a.iter().enumerate().filter(|(c, _)| !ld.massive.get(*c).copied().unwrap_or(false)).map(|(c, v)| {
+            let e = v - b.map_or(0.0, |b| b[c]);
+            (e * e) as f64
+        }).sum()
+    };
     if all.is_empty() {
         return out;
     }
@@ -591,9 +624,11 @@ pub fn fit_expert(ld: &LayerData, e: usize, rank: usize, rho: f64, cap: usize, l
         for i in 0..te.len() {
             let (xi, yi) = (&xt[i * d..(i + 1) * d], &yt[i * d..(i + 1) * d]);
             out.yy += dotf(yi, yi) as f64;
+            out.yy_rest += rest(yi, None);
             for k in 0..=rank {
                 f.eval(xi, k, &mut s);
                 out.res[k] += yi.iter().zip(&s).map(|(a, b)| ((a - b) * (a - b)) as f64).sum::<f64>();
+                out.res_rest[k] += rest(yi, Some(&s));
                 if k == rank {
                     out.ys += dotf(yi, &s) as f64;
                     out.ss += dotf(&s, &s) as f64;
@@ -601,6 +636,7 @@ pub fn fit_expert(ld: &LayerData, e: usize, rank: usize, rho: f64, cap: usize, l
             }
             let sq = q.sketch(0, 0, xi, 1.0);
             out.res_q += yi.iter().zip(&sq).map(|(a, b)| ((a - b) * (a - b)) as f64).sum::<f64>();
+            out.res_rest_q += rest(yi, Some(&sq));
         }
         out.test = te.len();
         if out.yy > 0.0 {
@@ -654,6 +690,9 @@ pub fn fit_layer(ld: &LayerData, experts: usize, rank: usize, rho: f64, cap: usi
         f.ys = e.ys;
         f.ss = e.ss;
         f.test = e.test;
+        f.yy_rest = e.yy_rest;
+        f.res_rest = e.res_rest;
+        f.res_rest_q = e.res_rest_q;
     }
     fin
 }
@@ -674,8 +713,13 @@ pub fn layer_line(l: usize, outs: &[ExpertOut], rank: usize) -> String {
     let mid = fulls.get(fulls.len() / 2).copied().unwrap_or(0.0).max(1e-20);
     let vital = outs.iter().filter(|o| o.full / mid >= standin::VITAL).count();
     let tests: usize = outs.iter().map(|o| o.test).sum();
-    format!("layer {l:2}: {} experts seen, median {med} samples, {tests} held out; left {}; int8 at {rank} {lq:.4}; best scale {:.3}; vital {vital}",
-            seen.len(), (0..=rank).map(|k| format!("r{k} {:.4}", left(k))).collect::<Vec<_>>().join(" "), if ss > 0.0 { ys / ss } else { f64::NAN })
+    let yr: f64 = outs.iter().map(|o| o.yy_rest).sum();
+    let rest = |k: usize| if yr > 0.0 { (outs.iter().map(|o| o.res_rest[k]).sum::<f64>() / yr).sqrt() } else { f64::NAN };
+    let rq = if yr > 0.0 { (outs.iter().map(|o| o.res_rest_q).sum::<f64>() / yr).sqrt() } else { f64::NAN };
+    format!("layer {l:2}: {} experts seen, median {med} samples, {tests} held out; left {}; int8 at {rank} {lq:.4}; best scale {:.3}; vital {vital}; \
+             outside the {MASSIVE} largest channels ({:.1}% of the energy): left {}; int8 at {rank} {rq:.4}",
+            seen.len(), (0..=rank).map(|k| format!("r{k} {:.4}", left(k))).collect::<Vec<_>>().join(" "), if ss > 0.0 { ys / ss } else { f64::NAN },
+            100.0 * yr / yy.max(1e-30), (0..=rank).map(|k| format!("r{k} {:.4}", rest(k))).collect::<Vec<_>>().join(" "))
 }
 
 /// `nextsycl llm standins-fit --cap DIR --out FILE [--rank R (4)] [--rho X (0.3; a comma list with --eval-only)] [--cap-samples N (1024)]
