@@ -1,0 +1,31 @@
+# DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS, the fast setting with expert stand-ins - an experiment, NOT registered (it does not beat -fast)
+# model card (model-cards/README.md): the -fast card's env plus NS_DS41_STANDIN (docs/ports/deepseek41-1214.md, Stand-ins)
+id: deepseek-v4.1-flash-1214-iq2xxs-standin
+kind: llm
+family: DeepSeek
+released: 2026-12-12             # Hugging Face createdAt of deepseek-ai/DeepSeek-V4.1-Flash-1214 (the original model)
+arch: deepseek41.1214            # the deepseek41 engine, 1214's prompt (llm::engine_arch reads general.version)
+license: mit
+commercial: true
+license_note: 'DeepSeek-V4.1-Flash-1214 (DeepSeek, MIT); unsloth''s GGUF inherits it. The stand-in idea is LocalMaxxer''s (MIT); the file is our own fit.'
+title: DeepSeek-V4.1-Flash UD-IQ2_XXS · fast with expert stand-ins (experiment) · 128K context (both GPUs, pinned memory and the NVMe)
+summary: 'The -fast card with expert stand-ins: a cold expert under the skip bar runs as a rank-4 sketch fitted to its small-share uses instead of being left out. Measured as good as -fast, not better (agreement 94.5% against 94.5%, the same tg), so it stays unregistered.'
+about: "deepseek-v4.1-flash-1214-iq2xxs-fast's settings plus expert stand-ins (NS_DS41_STANDIN): an expert held by neither VRAM nor pinned memory whose share of the token's routing weight is under 0.2 gets its rank-4 affine sketch (int8, fitted by `nextsycl llm standins-fit` on the exact card's own expert rows of small-share uses) in its row instead of zeros, when that sketch's held-out error is under 0.9 of the expert's output (else it is left out as -fast does). Agreement with the exact card 94.53% against -fast's 94.45% and a noise floor of 98.05% (1,280 positions; differences under ~1.2 points are noise); tg the same as -fast's. The stand-in file (1.34 GB, rank 8, read at rank 4: 710 MB of host memory) is not a download: it is made by standins-fit from a capture (NS_DS41_STI_CAPTURE) and lives in the stand-in work folder."
+gpus: all
+streams: true
+vram_gib: 30.0
+ctx: '131072'
+tools: true
+tasks: false
+env: {NS_DS41_FREE_GIB: "1.5", NS_DS41_COLD_SKIP: "0.2", NS_DS41_DENSE_Q4K: "1", NS_PREFILL_CHUNK: "16384", NS_DS41_FILL_LENT: "1", NS_DS41_COLD_SKIP_PROMPT: "0.3", NS_DS41_COLD_SKIP_PROMPT_MAX: "8", NS_EFFORT: "high", NS_THINK_BUDGET: "8192", NS_DS41_PIN_GIB: "34", NS_DS41_ODIRECT: "1", NS_DS41_HOST_LRU: "1", NS_DS41_REPLICA: "/var/mnt/4TBSSD/nextsycl-models/deepseek-v4.1-flash-1214-unsloth-iq2xxs/replica", NS_DS41_REPLICA_SHARE: "30", NS_DS41_STANDIN: "/var/mnt/4TBSSD/sti-work/st/sti-low-r8.bin", NS_DS41_STANDIN_RANKS: "4", NS_DS41_STANDIN_MAX_LEFT: "0.9"}   # the -fast card's env (2026-12-15) + the stand-ins (2026-12-27: small-share fit, rank 4 of 8, a sketch used only under left 0.9)
+silo:
+  name: deepseek41
+  required: true
+files:
+  model: deepseek-v4.1-flash-1214-iq2xxs-1
+  shard-2: deepseek-v4.1-flash-1214-iq2xxs-2
+  shard-3: deepseek-v4.1-flash-1214-iq2xxs-3
+  shard-4: deepseek-v4.1-flash-1214-iq2xxs-4
+  shard-5: deepseek-v4.1-flash-1214-iq2xxs-5
+  shard-6: deepseek-v4.1-flash-1214-iq2xxs-6
+guide: guides/chat.md
