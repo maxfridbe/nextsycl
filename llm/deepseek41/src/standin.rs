@@ -567,31 +567,39 @@ impl Block {
         if d == 0 || d > 1 << 16 || t > 1 << 20 || total > 1 << 24 || nl > 1 << 16 {
             return Err(bad("a capture block out of range"));
         }
-        let mut lists = Vec::with_capacity(nl);
-        let mut n = 0;
-        for _ in 0..nl {
-            let mut a = [0u8; 8];
-            r.read_exact(&mut a)?;
-            let (e, len) = (u32::from_le_bytes(a[..4].try_into().unwrap()), u32::from_le_bytes(a[4..].try_into().unwrap()) as usize);
-            if len > t {
-                return Err(bad("a capture list longer than its rows"));
+        // a block cut short (a capture stopped while writing it) ends the file
+        let mut body = || -> std::io::Result<Block> {
+            let mut lists = Vec::with_capacity(nl);
+            let mut n = 0;
+            for _ in 0..nl {
+                let mut a = [0u8; 8];
+                r.read_exact(&mut a)?;
+                let (e, len) = (u32::from_le_bytes(a[..4].try_into().unwrap()), u32::from_le_bytes(a[4..].try_into().unwrap()) as usize);
+                if len > t {
+                    return Err(bad("a capture list longer than its rows"));
+                }
+                let mut p = vec![0u8; len * 8];
+                r.read_exact(&mut p)?;
+                lists.push((e, p.chunks_exact(8).map(|c| (u32::from_le_bytes(c[..4].try_into().unwrap()), f32::from_le_bytes(c[4..].try_into().unwrap()))).collect()));
+                n += len;
             }
-            let mut p = vec![0u8; len * 8];
-            r.read_exact(&mut p)?;
-            lists.push((e, p.chunks_exact(8).map(|c| (u32::from_le_bytes(c[..4].try_into().unwrap()), f32::from_le_bytes(c[4..].try_into().unwrap()))).collect()));
-            n += len;
-        }
-        if n != total {
-            return Err(bad("a capture block's lists do not add up to its rows"));
-        }
-        let mut read16 = |k: usize| -> std::io::Result<Vec<u16>> {
-            let mut b = vec![0u8; k * 2];
-            r.read_exact(&mut b)?;
-            Ok(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+            if n != total {
+                return Err(bad("a capture block's lists do not add up to its rows"));
+            }
+            let mut read16 = |k: usize| -> std::io::Result<Vec<u16>> {
+                let mut b = vec![0u8; k * 2];
+                r.read_exact(&mut b)?;
+                Ok(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+            };
+            let x = read16(t * d)?;
+            let y = read16(total * d)?;
+            Ok(Block { seq, pos0, d, lists, x, y })
         };
-        let x = read16(t * d)?;
-        let y = read16(total * d)?;
-        Ok(Some(Block { seq, pos0, d, lists, x, y }))
+        match body() {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -838,6 +846,15 @@ mod tests {
         b.write_to(&mut v).unwrap();
         let mut r = std::io::Cursor::new(v);
         assert_eq!(Block::read_from(&mut r).unwrap().unwrap(), b);
+        assert_eq!(Block::read_from(&mut r).unwrap().unwrap(), b);
+        assert!(Block::read_from(&mut r).unwrap().is_none());
+        // a second block cut short reads as the end
+        let mut v = Vec::new();
+        b.write_to(&mut v).unwrap();
+        let one = v.len();
+        b.write_to(&mut v).unwrap();
+        v.truncate(one + 50);
+        let mut r = std::io::Cursor::new(v);
         assert_eq!(Block::read_from(&mut r).unwrap().unwrap(), b);
         assert!(Block::read_from(&mut r).unwrap().is_none());
         assert_eq!(from_bf16(bf16(1.5)), 1.5);
