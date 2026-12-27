@@ -6301,7 +6301,7 @@ impl<'g> Ds41<'g> {
                         s.set_first(l, &r);
                     }
                 }
-                stood = s.choose(l, false, pos0, &ex_v, &li_v, &wheres, scale, &row, s.dec.anchors);
+                (stood, skip) = s.choose(l, false, pos0, &ex_v, &li_v, &wheres, scale, &row, s.dec.anchors);
                 for k in (0..stood.len()).filter(|k| stood[*k]) {
                     sti_rows.push((k, s.rows(l, ex_v[k], li_v[k], s.puff, &row)));
                     if s.warm > 0 && wheres[k] == crate::standin::Where::File {
@@ -6311,7 +6311,9 @@ impl<'g> Ds41<'g> {
                 sti::STOOD_DEC.fetch_add(sti_rows.iter().map(|(_, r)| (r.len() / d) as u64).sum(), std::sync::atomic::Ordering::Relaxed);
             } else {
                 let none = |_: usize| -> Option<Vec<f32>> { None };
-                let cand = s.choose(l, true, pos0, &ex_v, &li_v, &wheres, scale, &none, false);
+                let (cs, cz) = s.choose(l, true, pos0, &ex_v, &li_v, &wheres, scale, &none, false);
+                // (the candidates: stood in or left out; only the stood-in need their rows)
+                let cand: Vec<bool> = cs.iter().zip(&cz).map(|(a, b)| *a || *b).collect();
                 let first_due = pos0 == 0 && s.wants_first(l);
                 if cand.iter().any(|c| *c) || first_due {
                     // the rows those experts read (and the first position's): read back from the pass's input
@@ -6327,7 +6329,7 @@ impl<'g> Ds41<'g> {
                         }
                     }
                     let row = |ti: usize| -> Option<Vec<f32>> { xr.get(&ti).cloned() };
-                    stood = if s.pro.anchors { s.choose(l, true, pos0, &ex_v, &li_v, &wheres, scale, &row, true) } else { cand };
+                    (stood, skip) = if s.pro.anchors { s.choose(l, true, pos0, &ex_v, &li_v, &wheres, scale, &row, true) } else { (cs, cz) };
                     for k in (0..stood.len()).filter(|k| stood[*k]) {
                         sti_rows.push((k, s.rows(l, ex_v[k], li_v[k], s.puff_prompt, &row)));
                     }

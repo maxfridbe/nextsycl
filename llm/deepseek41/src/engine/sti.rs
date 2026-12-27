@@ -18,6 +18,8 @@
 //!   NS_DS41_STANDIN_WARM=N (default 0): decode reads up to N of a layer's stood-in file experts in the background, and an
 //!     expert whose read finished is the real one next time (else a read ahead still counts as the file)
 //!   NS_DS41_STANDIN_RANKS=K: the file's first K ranks only
+//!   NS_DS41_STANDIN_MAX_LEFT (default 1): an expert whose sketch misses this much of its output or more (its held-out `left`
+//!     at the ranks used) is left out as cold skip would (zero), not stood in - a sketch that explains nothing only adds noise
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +32,8 @@ pub static STOOD_DEC: AtomicU64 = AtomicU64::new(0);
 pub static STOOD_PROMPT: AtomicU64 = AtomicU64::new(0);
 pub static ANCHOR_REAL: AtomicU64 = AtomicU64::new(0);
 pub static WARM_READS: AtomicU64 = AtomicU64::new(0);
+/// experts the rule took but left out (their sketch's left at or over NS_DS41_STANDIN_MAX_LEFT)
+pub static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 /// the host's time on stand-ins (choice, sketches, uploads)
 pub static STI_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -43,6 +47,8 @@ pub struct Sti {
     pub puff: f32,
     pub puff_prompt: f32,
     pub warm: usize,
+    /// a sketch whose left is at least this is not used (the expert left out instead)
+    pub max_left: f32,
     /// the first position's FFN input by layer (the anchors' reference), from the pass that read position 0
     pub first: Mutex<HashMap<u64, Vec<f32>>>,
 }
@@ -73,16 +79,17 @@ impl Sti {
         let pro = Rule { thr: thr_p, max_tokens: max_p, keep: 0.0, prio, anchors, reading_is_file: true };
         Ok(Some(Sti { st, decode: envb("NS_DS41_STANDIN_DECODE", true), prompt: envb("NS_DS41_STANDIN_PROMPT", true), dec, pro,
                       puff: envf("NS_DS41_STANDIN_PUFF").unwrap_or(1.0).clamp(0.0, 4.0), puff_prompt: envf("NS_DS41_STANDIN_PUFF_PROMPT").unwrap_or(1.0).clamp(0.0, 4.0),
-                      warm: envu("NS_DS41_STANDIN_WARM").unwrap_or(0).min(64), first: Mutex::new(HashMap::new()) }))
+                      warm: envu("NS_DS41_STANDIN_WARM").unwrap_or(0).min(64), max_left: envf("NS_DS41_STANDIN_MAX_LEFT").unwrap_or(1.0).clamp(0.0, 4.0),
+                      first: Mutex::new(HashMap::new()) }))
     }
 
     pub fn describe(&self) -> String {
         let h = &self.st.header;
         format!("NS_DS41_STANDIN: {} x {} expert stand-ins at rank {} of {} ({:.0} MiB in host memory{}); decode {} (bar {}, host keep {}, puff {}), prompt {} (bar {}, <= {} tokens, puff {}); \
-                 priority {}, anchors and vital experts real {}, warm reads {}",
+                 priority {}, anchors and vital experts real {}, warm reads {}, sketches used under left {}",
                 h.layers, h.experts, self.st.ranks, h.rank, self.st.bytes() as f64 / (1u64 << 20) as f64, if h.tag.is_empty() { String::new() } else { format!(", {}", h.tag) },
                 self.decode, self.dec.thr, self.dec.keep, self.puff, self.prompt, self.pro.thr, self.pro.max_tokens, self.puff_prompt,
-                if self.dec.prio { "w^2 left" } else { "w" }, self.dec.anchors, self.warm)
+                if self.dec.prio { "w^2 left" } else { "w" }, self.dec.anchors, self.warm, self.max_left)
     }
 
     /// The anchors' reference for layer l (x: the pass's first row, read when the pass starts at position 0)
@@ -95,10 +102,11 @@ impl Sti {
 
     /// Which of a layer pass's routed experts a stand-in replaces: `exids` the lists' experts, `lists` their (row, weight)
     /// pairs, `wheres` their places, `scale` the routing weights' sum a token, `row(i)` the FFN input of row i when known (the
-    /// anchors' cosine), `pos0` the pass's first position; `prompt`: the prompt rule
+    /// anchors' cosine), `pos0` the pass's first position; `prompt`: the prompt rule. (stood in, left out): the experts the rule
+    /// takes whose sketch misses `max_left` or more of their output are left out (zero) instead
     #[allow(clippy::too_many_arguments)]
     pub fn choose(&self, l: u64, prompt: bool, pos0: usize, exids: &[u64], lists: &[&Vec<(i32, f32)>], wheres: &[Where], scale: f32,
-                  row: &dyn Fn(usize) -> Option<Vec<f32>>, anchors: bool) -> Vec<bool> {
+                  row: &dyn Fn(usize) -> Option<Vec<f32>>, anchors: bool) -> (Vec<bool>, Vec<bool>) {
         let rule = if prompt { Rule { anchors, ..self.pro } } else { Rule { anchors, ..self.dec } };
         let li = l as usize;
         let left: Vec<f32> = exids.iter().map(|e| self.st.left(li, *e as usize)).collect();
@@ -137,7 +145,10 @@ impl Sti {
             let loose = standin::decide(&Rule { anchors: false, ..rule }, &owned, wheres, share_of, |_| false, |_| false);
             ANCHOR_REAL.fetch_add(loose.iter().zip(&out).filter(|(a, b)| **a && !**b).count() as u64, Ordering::Relaxed);
         }
-        out
+        let zero: Vec<bool> = out.iter().zip(&left).map(|(o, lf)| *o && *lf >= self.max_left).collect();
+        let stood: Vec<bool> = out.iter().zip(&zero).map(|(o, z)| *o && !*z).collect();
+        LEFT_OUT.fetch_add(zero.iter().filter(|z| **z).count() as u64, Ordering::Relaxed);
+        (stood, zero)
     }
 
     /// The stand-in rows of list k (its pairs' rows, in order) scaled by `c`: `row(i)` each pair's FFN input
@@ -163,8 +174,9 @@ pub fn capture_from_env() -> Result<Option<standin::Capture>, String> {
 
 pub fn report() -> String {
     let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    format!("[stand-ins (NS_DS41_STANDIN): {} in decode rows, {} in prompt rows; {} experts kept real as anchors' or vital; {} background reads; host {:.2} s]",
-            ld(&STOOD_DEC), ld(&STOOD_PROMPT), ld(&ANCHOR_REAL), ld(&WARM_READS), ld(&STI_NS) as f64 * 1e-9)
+    format!("[stand-ins (NS_DS41_STANDIN): {} in decode rows, {} in prompt rows; {} experts left out for a sketch over the left bar; {} kept real as anchors' or vital; \
+             {} background reads; host {:.2} s]",
+            ld(&STOOD_DEC), ld(&STOOD_PROMPT), ld(&LEFT_OUT), ld(&ANCHOR_REAL), ld(&WARM_READS), ld(&STI_NS) as f64 * 1e-9)
 }
 
 #[cfg(test)]
@@ -189,7 +201,7 @@ mod tests {
         }
         let st = Standins::from_records(h, &recs);
         let rule = Rule { thr: 0.3, max_tokens: usize::MAX, keep: 0.0, prio, anchors, reading_is_file: true };
-        Sti { st, decode: true, prompt: true, dec: rule, pro: Rule { max_tokens: 8, ..rule }, puff: 0.5, puff_prompt: 1.0, warm: 0, first: Mutex::new(HashMap::new()) }
+        Sti { st, decode: true, prompt: true, dec: rule, pro: Rule { max_tokens: 8, ..rule }, puff: 0.5, puff_prompt: 1.0, warm: 0, max_left: 5.0, first: Mutex::new(HashMap::new()) }
     }
 
     #[test]
@@ -201,24 +213,28 @@ mod tests {
         let none = |_: usize| -> Option<Vec<f32>> { None };
         // by weight: shares 0.67, 0.2, 0.13 under a bar of 0.3: experts 1 and 2
         let s = sti(false, false);
-        assert_eq!(s.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, false), vec![false, true, true]);
+        assert_eq!(s.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, false).0, vec![false, true, true]);
+        // a bar on the sketch's left: expert 1's (4) is over 1 - left out instead of stood in
+        let mut sb = sti(false, false);
+        sb.max_left = 1.0;
+        assert_eq!(sb.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, false), (vec![false, false, true], vec![false, true, false]));
         // by w^2 left: 1 * 0.5, 0.09 * 4, 0.04 * 0.5 = 0.5, 0.36, 0.02 -> 0.57, 0.41, 0.02: only expert 2
         let s = sti(true, false);
-        assert_eq!(s.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, false), vec![false, false, true]);
+        assert_eq!(s.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, false).0, vec![false, false, true]);
         // anchors: expert 2 is vital (20 against a median of 2) - kept real
         let s = sti(false, true);
         assert!(s.st.vital(1, 2));
-        assert_eq!(s.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, true), vec![false, true, false]);
+        assert_eq!(s.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, true).0, vec![false, true, false]);
         // position 1 is an anchor: nothing stood in
-        assert_eq!(s.choose(1, false, 1, &[0, 1, 2], &lr, &wh, 1.5, &none, true), vec![false; 3]);
+        assert_eq!(s.choose(1, false, 1, &[0, 1, 2], &lr, &wh, 1.5, &none, true).0, vec![false; 3]);
         // from layer 2, a state like the first position's is an anchor
         let x = vec![1.0f32; 32];
         s.set_first(2, &x);
         assert!(!s.wants_first(2) && s.wants_first(1));
         let row = |_: usize| -> Option<Vec<f32>> { Some(vec![1.0f32; 32]) };
-        assert_eq!(s.choose(2, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &row, true), vec![false; 3]);
+        assert_eq!(s.choose(2, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &row, true).0, vec![false; 3]);
         let other = |_: usize| -> Option<Vec<f32>> { Some((0..32).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect()) };
-        assert_eq!(s.choose(2, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &other, true), vec![false, true, false]);
+        assert_eq!(s.choose(2, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &other, true).0, vec![false, true, false]);
     }
 
     #[test]
