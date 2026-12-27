@@ -553,7 +553,7 @@ impl Ds41<'_> {
     pub(crate) fn pair_facts(&self) -> PairFacts {
         let runs = self.runs();
         PairFacts { on: pair_serve_on(), layout: self.parts.len() == 2 && runs.len() == 2 && runs[0].0 == 0 && runs[1].0 == 1, gate: self.gate_set.is_some(),
-                    dry: self.dry.is_some(), towers: self.mtp, looped: self.looped.is_some(), vision: self.vision.is_some(), cold_skip: cold_skip() > 0.0,
+                    dry: self.dry.is_some(), towers: self.mtp, looped: self.looped.is_some(), vision: self.vision.is_some(), cold_skip: cold_skip() > 0.0 || self.sti.is_some(),
                     dense_q4k: dense_q4k(), tripped: PAIR_TRIPPED.load(Ordering::Relaxed) }
     }
 

@@ -15,6 +15,8 @@ pub mod engine;
 pub mod engram;
 pub mod looped;
 pub mod requant;
+pub mod standin;
+pub mod standin_fit;
 pub mod ffi;
 pub mod model;
 pub mod ops;
@@ -84,6 +86,12 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "breakdown", env: "NS_DS41_BREAKDOWN", value: "0|1", help: "debug (needs NS_PROFILE=gpu): the report splits a steady decode token by device stamps at each layer's boundaries - attention, router, read back, the host's turn, copy waits, products - and the host counters, from decode step NS_DS41_BD_FROM (default 64)", at: At::Load },
     EngineOption { name: "launch-count", env: "NS_DS41_LAUNCH_COUNT", value: "0|1", help: "debug: the report counts a decode token's kernel launches by card, layer part and kernel (from step NS_DS41_COUNT_FROM, default 32)", at: At::Load },
     EngineOption { name: "arena-mib", env: "NS_ARENA_MIB", value: "MIB", help: "the prompt path's temporaries", at: At::Load },
+    EngineOption { name: "standin", env: "NS_DS41_STANDIN", value: "FILE", help: "expert stand-ins (`nextsycl llm standins-fit`): a cold expert under the skip bar gets its rank-k sketch instead of being left out (unset: off; lossy, as cold skip)", at: At::Load },
+    EngineOption { name: "standin-skip", env: "NS_DS41_STANDIN_SKIP", value: "SHARE", help: "with stand-ins: decode's share bar for a file expert (default NS_DS41_COLD_SKIP when set, else 0.2)", at: At::Load },
+    EngineOption { name: "standin-puff", env: "NS_DS41_STANDIN_PUFF", value: "X", help: "with stand-ins: decode's scale of a stand-in (default 1)", at: At::Load },
+    EngineOption { name: "standin-prio", env: "NS_DS41_STANDIN_PRIO", value: "0|1", help: "with stand-ins: the share is w^2 * left normalized over the token's experts (default 0: w, cold skip's)", at: At::Load },
+    EngineOption { name: "standin-anchor", env: "NS_DS41_STANDIN_ANCHOR", value: "0|1", help: "with stand-ins: anchor tokens (positions 0-1, states like the first token's) and vital experts always real (default 0)", at: At::Load },
+    EngineOption { name: "standin-warm", env: "NS_DS41_STANDIN_WARM", value: "N", help: "with stand-ins: decode reads up to N of a layer's stood-in file experts in the background; a finished read is the real expert next time (default 0)", at: At::Load },
 ];
 
 /// This engine's registry entry
@@ -347,6 +355,9 @@ impl Engine for engine::Ds41<'_> {
         {
             let ld = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
             v.push(format!("[cold experts left out (NS_DS41_COLD_SKIP): {}]", ld(&engine::COLD_SKIPPED)));
+            if std::env::var_os("NS_DS41_STANDIN").is_some_and(|v| !v.is_empty()) {
+                v.push(engine::sti::report());
+            }
             v.push(format!("[decode's file reads ahead: {} one layer ahead, {} further, {} of them taken; {} read by the layer itself]",
                            ld(&engine::AHEAD_NEAR), ld(&engine::AHEAD_FAR), ld(&engine::AHEAD_TAKEN), ld(&engine::STAGED_READS)));
             {

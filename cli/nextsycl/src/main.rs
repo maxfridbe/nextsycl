@@ -124,6 +124,9 @@ language models (nextsycl llm ...; the names without `llm` still work):
                                 a reference's greedy run recorded, or a quant's teacher-forced on such a record
   nextsycl llm audit-report --ref RECORD --run RECORD [--gates 0.1,0.45,0.9,inf] [--exact]
                                 agreement token by token, at each gate, the differences by margin band
+  nextsycl llm standins-fit --cap DIR --out FILE [--rank R (4)] [--rho X (0.3)] [--cap-samples N (1024)] [--threads N (16)]
+                 [--eval-only [--rho X,Y,..] [--layers A..B]] [--report FILE] [--tag TEXT]
+                                DeepSeek-V4.1's expert stand-ins (NS_DS41_STANDIN) from a capture of an exact run (NS_DS41_STI_CAPTURE=DIR)
   nextsycl llm kernels <model.gguf> [--gpu N]   each weight type's decode kernel against the exact path
   nextsycl llm prepare <model.gguf>             the files its engine makes beside it (deepseek4: the MTP sidecar)
 
@@ -1333,6 +1336,8 @@ fn llm(cfg: &nextsycl_models::Config, args: &[String]) -> Result<(), String> {
         }
         Some("audit") => audit::run(args),
         Some("audit-report") => audit::report(args),
+        // no GPU: DeepSeek-V4.1's expert stand-ins fitted from a capture (NS_DS41_STI_CAPTURE) of an exact run
+        Some("standins-fit") => nextsycl_llm_deepseek41::standin_fit::run(args),
         // the files an engine makes beside a model (as after a pull: deepseek4's draft block from its shard)
         Some("prepare") if args.len() == 2 => {
             let f = Gguf::open(Path::new(&args[1])).map_err(|e| e.0)?;

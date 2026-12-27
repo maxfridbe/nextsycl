@@ -121,6 +121,15 @@ impl Record {
     }
 }
 
+/// A prompts file's line: the text, or a JSON string when it starts with a quote (a prompt with line breaks)
+fn prompt_line(l: &str) -> Result<String, String> {
+    if l.trim_start().starts_with('"') {
+        serde_json::from_str::<String>(l.trim()).map_err(|e| format!("a prompt line in JSON: {e}"))
+    } else {
+        Ok(l.to_string())
+    }
+}
+
 /// `nextsycl llm audit <model.gguf> (--prompts FILE [--n N] | --follow RECORD) --out RECORD [--note TEXT] [--gpu 0,1] [--no-mtp]
 /// [--mirror-gib G]` (G: the pinned host mirror of an engine that keeps one, as `generate` takes it)
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -139,7 +148,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let pf = opt("--prompts").ok_or("--prompts FILE (a prompt a line) or --follow RECORD")?;
             let chat = crate::chat_of(&f)?;
             std::fs::read_to_string(&pf).map_err(|x| format!("{pf}: {x}"))?.lines().filter(|l| !l.trim().is_empty())
-                .map(|p| (tok.encode(&chat(&[nextsycl_tok::Message { role: "user", content: p, ..Default::default() }], nextsycl_tok::Effort::Low, &[])), None)).collect()
+                .map(|p| prompt_line(p).map(|p| (tok.encode(&chat(&[nextsycl_tok::Message { role: "user", content: &p, ..Default::default() }], nextsycl_tok::Effort::Low, &[])), None)))
+                .collect::<Result<_, String>>()?
         }
     };
     let ctx = jobs.iter().map(|(p, t)| p.len() + t.as_ref().map_or(n, Vec::len)).max().unwrap_or(0) + 16;
@@ -307,6 +317,13 @@ mod tests {
         assert!(s.contains("33.33% (2 differ; 1 of them near ties"), "{s}");
         assert!(s.contains("gate 0.45: 66.67% agreement, 1 positions redone"), "{s}");
         assert!(s.contains("gate inf: 100.00% agreement, 3 positions redone"), "{s}");
+    }
+
+    #[test]
+    fn a_prompt_line_is_text_or_a_json_string() {
+        assert_eq!(prompt_line("plain words").unwrap(), "plain words");
+        assert_eq!(prompt_line("\"two\\nlines\"").unwrap(), "two\nlines");
+        assert!(prompt_line("\"unterminated").is_err());
     }
 
     #[test]

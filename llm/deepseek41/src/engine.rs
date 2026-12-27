@@ -31,6 +31,7 @@ use nextsycl_llm::{GpuInfo, Sampler, Tap};
 mod admit;
 mod copy;
 mod pair;
+pub mod sti;
 pub use admit::Yielder;
 pub use pair::{End as PairEndKind, PairEnd, PairJob, PairOut, Tick as PairTick};
 
@@ -1802,6 +1803,22 @@ impl Part {
             None => Ok(x.view(0, n * 4)?.to_f32()?),
         }
     }
+    /// Rows of x ([rows, d] floats) read back, by row (the stand-ins' prompt rows; rows out of x's range are left out)
+    fn read_rows(&self, x: &DevBuf, d: usize, rows: &[usize]) -> Result<HashMap<usize, Vec<f32>>> {
+        let ok: Vec<usize> = rows.iter().copied().filter(|r| (r + 1) * d * 4 <= x.len).collect();
+        let mut out = HashMap::with_capacity(ok.len());
+        let per = (BACK_BYTES / (d * 4).next_multiple_of(64)).max(1);
+        for part in ok.chunks(per) {
+            let views: Vec<DevBuf> = part.iter().map(|r| x.view(r * d * 4, d * 4)).collect::<Result<_>>()?;
+            let spans: Vec<(&DevBuf, usize)> = views.iter().map(|v| (v, d)).collect();
+            let got = match self.read_start(&spans)? {
+                Some((tk, sp)) => self.read_finish(tk, &sp)?,
+                None => views.iter().map(|v| v.to_f32()).collect::<Result<_>>()?,
+            };
+            out.extend(part.iter().copied().zip(got));
+        }
+        Ok(out)
+    }
 
     /// What decode leaves free of the passes' reserve, lent to the stores as more expert slots (NS_DS41_LEND_RESERVE): the
     /// VRAM free now less NS_DS41_FREE_GIB, the sessions' held-back caches and 1 GiB for decode's own allocations, shared
@@ -3266,6 +3283,9 @@ pub struct Ds41<'g> {
     echo_count: Mutex<(u64, u64, u64)>,
     steplog: Option<Mutex<std::fs::File>>,
     in_stop: std::sync::atomic::AtomicBool,
+    /// the expert stand-ins (NS_DS41_STANDIN; None: unset, nothing of them runs) and the fitter's capture (NS_DS41_STI_CAPTURE)
+    sti: Option<sti::Sti>,
+    cap: Option<crate::standin::Capture>,
 }
 
 /// the decode products' kernel variants (ds41.h: ns_ds41_vq_mmv): 0 a sub-group a row (float32 codebook), 1 a lane a row
@@ -4013,7 +4033,16 @@ impl<'g> Ds41<'g> {
         }
         // copy drafts: plain verify rows only (no margin gate, DRY or Looped adapter: they shape or redo rows; not with cold
         // experts left out, the -fast card: which ones are left out follows the passes' order, so copies would move its text)
-        let echo_rows = if echo_on() && gate_set.is_none() && dry.is_none() && looped.is_none() && cold_skip() <= 0.0 {
+        let sti = sti::Sti::from_env(g.n_layer as usize, g.n_expert as usize, g.n_embd as usize, cold_skip_ahead(), cold_skip_prompt_max()).map_err(Error)?;
+        if let Some(s) = &sti {
+            log(s.describe());
+        }
+        let cap = sti::capture_from_env().map_err(Error)?;
+        if cap.is_some() {
+            log("NS_DS41_STI_CAPTURE: every exact layer pass's expert inputs and outputs written for the stand-ins' fitter".into());
+        }
+        // (and not with stand-ins in decode: which experts they replace follows the placement too)
+        let echo_rows = if echo_on() && gate_set.is_none() && dry.is_none() && looped.is_none() && cold_skip() <= 0.0 && sti.as_ref().is_none_or(|s| !s.decode) {
             env_usize("NS_DS41_ECHO_ROWS", MAX_VERIFY).min(MAX_VERIFY)
         } else {
             0
@@ -4025,7 +4054,7 @@ impl<'g> Ds41<'g> {
         let steplog = std::env::var("NS_DS41_STEPLOG").ok().and_then(|p| std::fs::File::create(p).ok()).map(Mutex::new);
         Ok(Ds41 { m, parts, owner, load_seconds: t0.elapsed().as_secs_f64(), load_bytes, engram, prof, mtp, mirror_src, cand_q: Mutex::new(Default::default()),
                   pipelining: std::sync::atomic::AtomicBool::new(false), vision, dry, gate_set, looped, echo_rows, echo_fix, echo_count: Mutex::new((0, 0, 0)), steplog,
-                  in_stop: std::sync::atomic::AtomicBool::new(false) })
+                  in_stop: std::sync::atomic::AtomicBool::new(false), sti, cap })
     }
 
     pub fn gpu_info(&self) -> Vec<GpuInfo> {
@@ -4260,6 +4289,10 @@ impl<'g> Ds41<'g> {
     }
 
     pub fn reset_session(&self, sess: &mut Session) -> Result<()> {
+        if let Some(c) = &self.cap {
+            // the capture's texts: a reset starts the next one
+            c.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         sess.pos = 0;
         sess.gen_from = 0;
         sess.hist.clear();
@@ -5248,7 +5281,7 @@ impl<'g> Ds41<'g> {
             if t == 1 {
                 crate::breakdown::stamp(o, crate::breakdown::Lab::Attention);
             }
-            let ffn = self.moe(p, l, t, normed, tokens, (pass, self.looped.as_ref()), &mut *tap)?;
+            let ffn = self.moe(p, l, t, normed, tokens, pos0, (pass, self.looped.as_ref()), &mut *tap)?;
             set_phase(3);
             if let Some(t1) = split {
                 gpu.sync()?;
@@ -5702,7 +5735,7 @@ impl<'g> Ds41<'g> {
             self.lap(p, "draft: attention", ta)?;
             o.hc_post(&a, &xs, post, comb, &x1, b, d)?;
             self.hc_half(p, l, Role::HcFfnFn, Role::HcFfnBase, Role::HcFfnScale, Role::FfnNorm, &x1, &attn_pre, &ws, b, None)?;
-            let ffn = self.timed(p, "draft: moe", || self.moe(p, l, b, normed, &[], (0, None), &mut *tap))?;
+            let ffn = self.timed(p, "draft: moe", || self.moe(p, l, b, normed, &[], pos, (0, None), &mut *tap))?;
             o.hc_post(&ffn, &x1, post, comb, &x2, b, d)?;
             o.kcopy(&x2, b * 4 * d * 4, pre_out, 0, b * 16)?;
             o.kcopy(&x, 0, &x2, 0, sz)?;
@@ -6005,7 +6038,7 @@ impl<'g> Ds41<'g> {
     /// expert - from their indices at decode widths, expanded to fp16 for a prompt
     /// `tokens`: the pass's (an image position routes by the layer's image bias); empty: no image positions
     #[allow(clippy::too_many_arguments)]
-    fn moe(&self, p: &Part, l: u64, t: usize, x: &DevBuf, tokens: &[u32], lpass: LoopPass, tap: Tap) -> Result<DevBuf> {
+    fn moe(&self, p: &Part, l: u64, t: usize, x: &DevBuf, tokens: &[u32], pos0: usize, lpass: LoopPass, tap: Tap) -> Result<DevBuf> {
         let g = &self.m.g;
         let o = &p.ops;
         let d = g.n_embd as usize;
@@ -6014,6 +6047,8 @@ impl<'g> Ds41<'g> {
         let lim = g.swiglu_limit as f32;
         let pf = prefetch_limit();
         let exact_pass = p.exact_pass.load(std::sync::atomic::Ordering::Relaxed);
+        // stand-ins in a decode pass (NS_DS41_STANDIN): its FFN inputs read back with the routing, for the sketches and anchors
+        let sti_x = t <= MMVQ_COLS && !exact_pass && self.sti.as_ref().is_some_and(|s| s.decode) && !p.draft.contains_key(&l) && !p.stores_of(l).is_empty();
         let next_main = l + 1 < g.n_layer && !g.is_mtp(l) && p.layers.contains(&(l + 1)) && !exact_pass;
         let (logits, guess) = if t <= MMVQ_COLS && pf > 0 && next_main {
             let (a, b) = p.mm2((l, Role::Router), (l + 1, Role::Router), x, t)?;
@@ -6055,6 +6090,9 @@ impl<'g> Ds41<'g> {
                 down.push((gl, t * ne));
             }
             down.extend(far.iter().map(|(_, b)| (b, t * ne)));
+            if sti_x {
+                down.push((x, t * d));
+            }
             early_read = Some(p.read_start(&down)?);
             let (dn, gu, hset) = (p.arena.f32(used * d)?, p.arena.f32(2 * used * f)?, p.arena.f32(used * f)?);
             let nbit = vq.nbit;
@@ -6085,6 +6123,9 @@ impl<'g> Ds41<'g> {
                     down.push((gl, t * ne));
                 }
                 down.extend(far.iter().map(|(_, b)| (b, t * ne)));
+                if sti_x {
+                    down.push((x, t * d));
+                }
                 p.read_start(&down)?
             }
         };
@@ -6120,13 +6161,15 @@ impl<'g> Ds41<'g> {
             crate::breakdown::stamp(o, crate::breakdown::Lab::PreRead);
         }
         let tw = Instant::now();
-        let (lv, guess, farv) = match pending {
+        let (lv, guess, farv, sti_xv) = match pending {
             Some((tk, spans)) => {
-                let mut v = p.read_finish(tk, &spans)?.into_iter();
-                (v.next().unwrap_or_default(), v.next(), v.collect::<Vec<_>>())
+                let mut all = p.read_finish(tk, &spans)?;
+                let xv = if sti_x { all.pop() } else { None };
+                let mut v = all.into_iter();
+                (v.next().unwrap_or_default(), v.next(), v.collect::<Vec<_>>(), xv)
             }
             None => (logits.to_f32()?, match &guess { Some(gl) => Some(gl.to_f32()?), None => None },
-                     far.iter().map(|(_, b)| b.to_f32()).collect::<Result<Vec<_>>>()?),
+                     far.iter().map(|(_, b)| b.to_f32()).collect::<Result<Vec<_>>>()?, if sti_x { Some(x.view(0, t * d * 4)?.to_f32()?) } else { None }),
         };
         ROUTER_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let turn = Instant::now();
@@ -6221,8 +6264,78 @@ impl<'g> Ds41<'g> {
         tap(&format!("ffn_shexp-{l}"), &y)?;
         // cold experts of small weight left out (NS_DS41_COLD_SKIP): their rows of the products stay zero
         let mut skip: Vec<bool> = vec![false; by.len()];
+        // ... or, with the stand-ins (NS_DS41_STANDIN), their sketches in those rows (`stood`: weighed as the real ones would be)
+        let sti_on = match &self.sti {
+            Some(s) if !exact_pass && by.len() > 1 && !p.draft.contains_key(&l) && !p.stores_of(l).is_empty() => if t <= MMVQ_COLS { s.decode } else { s.prompt && p.ring.is_some() },
+            _ => false,
+        };
+        let mut stood: Vec<bool> = vec![false; by.len()];
+        // each stood-in list's rows (list k, its pairs' rows), and the file experts decode reads in the background (NS_DS41_STANDIN_WARM)
+        let mut sti_rows: Vec<(usize, Vec<f32>)> = Vec::new();
+        let mut sti_warm: Vec<u64> = Vec::new();
         let prompt_skip = t > MMVQ_COLS && cold_skip_prompt() > 0.0 && p.ring.is_some() && !p.draft.contains_key(&l);
-        if !exact_pass && ((cold_skip() > 0.0 && t <= MMVQ_COLS) || prompt_skip) && by.len() > 1 && !p.draft.contains_key(&l) {
+        if let (true, Some(s)) = (sti_on, self.sti.as_ref()) {
+            let tst = Instant::now();
+            let ex_v: Vec<u64> = by.keys().map(|e| *e as u64).collect();
+            let li_v: Vec<&Vec<(i32, f32)>> = by.values().collect();
+            let decode = t <= MMVQ_COLS;
+            let wheres: Vec<crate::standin::Where> = ex_v.iter().map(|&ex| {
+                use crate::standin::Where;
+                let key = (l, ex);
+                p.with_store(l, ex, |c| match c.loc.get(&key) {
+                    Some(Loc::V(_)) => Where::Vram,
+                    Some(Loc::R(_)) => Where::Host,
+                    None => match c.ahead.get(&key) {
+                        Some((_, rd)) if decode && s.warm > 0 && rd.is_done() => Where::Warm,
+                        Some(_) if decode => Where::Reading,
+                        _ => Where::File,
+                    },
+                }).unwrap_or(Where::Vram)
+            }).collect();
+            let scale = g.expert_scale as f32;
+            if decode {
+                let xv = sti_xv.as_deref();
+                let row = |ti: usize| -> Option<Vec<f32>> { xv.and_then(|v| v.get(ti * d..(ti + 1) * d)).map(|r| r.to_vec()) };
+                if pos0 == 0 && s.wants_first(l) {
+                    if let Some(r) = row(0) {
+                        s.set_first(l, &r);
+                    }
+                }
+                stood = s.choose(l, false, pos0, &ex_v, &li_v, &wheres, scale, &row, s.dec.anchors);
+                for k in (0..stood.len()).filter(|k| stood[*k]) {
+                    sti_rows.push((k, s.rows(l, ex_v[k], li_v[k], s.puff, &row)));
+                    if s.warm > 0 && wheres[k] == crate::standin::Where::File {
+                        sti_warm.push(ex_v[k]);
+                    }
+                }
+                sti::STOOD_DEC.fetch_add(sti_rows.iter().map(|(_, r)| (r.len() / d) as u64).sum(), std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let none = |_: usize| -> Option<Vec<f32>> { None };
+                let cand = s.choose(l, true, pos0, &ex_v, &li_v, &wheres, scale, &none, false);
+                let first_due = pos0 == 0 && s.wants_first(l);
+                if cand.iter().any(|c| *c) || first_due {
+                    // the rows those experts read (and the first position's): read back from the pass's input
+                    let mut want: std::collections::BTreeSet<usize> = (0..cand.len()).filter(|k| cand[*k]).flat_map(|k| li_v[k].iter().map(|p| p.0 as usize)).collect();
+                    if first_due {
+                        want.insert(0);
+                    }
+                    let want: Vec<usize> = want.into_iter().filter(|ti| *ti < t).collect();
+                    let xr = p.read_rows(x, d, &want)?;
+                    if first_due {
+                        if let Some(r) = xr.get(&0) {
+                            s.set_first(l, r);
+                        }
+                    }
+                    let row = |ti: usize| -> Option<Vec<f32>> { xr.get(&ti).cloned() };
+                    stood = if s.pro.anchors { s.choose(l, true, pos0, &ex_v, &li_v, &wheres, scale, &row, true) } else { cand };
+                    for k in (0..stood.len()).filter(|k| stood[*k]) {
+                        sti_rows.push((k, s.rows(l, ex_v[k], li_v[k], s.puff_prompt, &row)));
+                    }
+                    sti::STOOD_PROMPT.fetch_add(sti_rows.iter().map(|(_, r)| (r.len() / d) as u64).sum(), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            sti::STI_NS.fetch_add(tst.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        } else if !exact_pass && ((cold_skip() > 0.0 && t <= MMVQ_COLS) || prompt_skip) && by.len() > 1 && !p.draft.contains_key(&l) {
             let (thr, maxn) = if t <= MMVQ_COLS { (cold_skip(), usize::MAX) } else { (cold_skip_prompt(), cold_skip_prompt_max()) };
             for (k, (ex, v)) in by.iter().enumerate() {
                 let key = (l, *ex as u64);
@@ -6237,10 +6350,15 @@ impl<'g> Ds41<'g> {
                 skip.fill(false);
             }
         }
+        // the experts weighed zero (left out), then `skip` those left out of the products (the stood-in too)
+        let zero_w = skip.clone();
+        for (a, b) in skip.iter_mut().zip(&stood) {
+            *a |= *b;
+        }
         let skipped = skip.iter().filter(|s| **s).count();
-        COLD_SKIPPED.fetch_add(skipped as u64, std::sync::atomic::Ordering::Relaxed);
+        COLD_SKIPPED.fetch_add(zero_w.iter().filter(|s| **s).count() as u64, std::sync::atomic::Ordering::Relaxed);
         // the kept experts' weight scale: 1, or total / kept when renormalizing
-        let wscale = if skipped > 0 && cold_renorm() {
+        let wscale = if skipped > 0 && cold_renorm() && !sti_on {
             let (all, kept): (f32, f32) = by.values().zip(&skip).fold((0.0, 0.0), |(a, k), (v, sk)| (a + v[0].1, if *sk { k } else { k + v[0].1 }));
             if kept > 0.0 { all / kept } else { 1.0 }
         } else {
@@ -6268,6 +6386,11 @@ impl<'g> Ds41<'g> {
             let n = v.len();
             (v, vec![false; n], None)
         } else if staging { (Vec::new(), Vec::new(), None) } else { self.timed(p, "experts: misses", || p.ensure(&self.m, l, &need, promote))? };
+        // the stood-in file experts read in the background after this layer's own misses (NS_DS41_STANDIN_WARM)
+        if !sti_warm.is_empty() {
+            let n = p.read_ahead(l, &sti_warm, self.sti.as_ref().map_or(0, |s| s.warm))?;
+            sti::WARM_READS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         // the arriving experts' gate | up parts (NS_DS41_COPY_SPLIT): their products start before the downs land
         let copies_gu = if copy_split() && !staging && !exact_pass { *p.gu_ticket.lock().unwrap() } else { None };
         // the slots of the experts left out: a view of the first one's (never read)
@@ -6317,15 +6440,19 @@ impl<'g> Ds41<'g> {
             }
         } else {
             for (k, sk) in skip.iter().enumerate() {
-                if *sk {
+                if *sk && !stood[k] {
                     let n = lists[k].len() * d * 4;
                     p.upload(&dn.view(first[k] * d * 4, n)?, &vec![0u8; n])?;
                 }
             }
         }
+        // the stand-ins' rows where their experts' rows would be
+        for (k, rows) in &sti_rows {
+            p.upload(&dn.view(first[*k] * d * 4, rows.len() * 4)?, &f32s(rows))?;
+        }
         // the GPU routing's combine weights: the skipped ones zero (their rows are too), the kept scaled
         if let (Some((_, _, ctab)), true) = (&early, wscale != 1.0) {
-            let ws: Vec<f32> = lists.iter().zip(&skip).map(|(v, sk)| if *sk { 0.0 } else { v[0].1 * wscale }).collect();
+            let ws: Vec<f32> = lists.iter().zip(&zero_w).map(|(v, sk)| if *sk { 0.0 } else { v[0].1 * wscale }).collect();
             p.upload(&ctab.view((2 + used) * 4, used * 4)?, &f32s(&ws))?;
         }
         if t <= MMVQ_COLS {
@@ -6636,7 +6763,7 @@ impl<'g> Ds41<'g> {
         let mut per_tok: Vec<Vec<(usize, f32)>> = vec![Vec::new(); t];
         for (k, list) in lists.iter().enumerate() {
             for (j, (ti, w)) in list.iter().enumerate() {
-                per_tok[*ti as usize].push((first[k] + j, if skip[k] { 0.0 } else { *w * wscale }));
+                per_tok[*ti as usize].push((first[k] + j, if zero_w[k] { 0.0 } else { *w * wscale }));
             }
         }
         for v in &per_tok {
@@ -6683,7 +6810,9 @@ impl<'g> Ds41<'g> {
                     // a read costs the drive and a slot, not PCIe or VRAM: a lower bar than the copies'
                     let fth = file_ahead_p();
                     // with cold-skip, a file expert whose guessed share is well under its bar would be left out anyway: not read
-                    let bar = if t == 1 && cold_skip() > 0.0 { cold_skip() * ahead_skip_bar() } else { 0.0 };
+                    // (the stand-ins' bar in place of cold skip's when they are on in decode)
+                    let skip_bar = match &self.sti { Some(s) if s.decode => s.dec.thr, _ => cold_skip() };
+                    let bar = if t == 1 && skip_bar > 0.0 { skip_bar * ahead_skip_bar() } else { 0.0 };
                     let fwant: Vec<u64> = all.iter().filter(|x| x.1 >= fth && (bar <= 0.0 || gshare.get(&x.0).is_some_and(|s| *s >= bar)))
                         .map(|(e, _)| *e as u64).collect();
                     let k = p.read_ahead(l + 1, &fwant, file_ahead())?;
@@ -6723,6 +6852,16 @@ impl<'g> Ds41<'g> {
         }
         if !early_guess {
             guess_work(guess.take())?;
+        }
+        // the stand-ins' fitter's capture (NS_DS41_STI_CAPTURE): an exact pass's inputs, routing and every routed expert's row
+        if let Some(cap) = &self.cap {
+            if !exact_pass && !p.draft.contains_key(&l) && skipped == 0 && total > 0 {
+                o.gpu.sync()?;
+                let xv = x.view(0, t * d * 4)?.to_f32()?;
+                let yv = dn.view(0, total * d * 4)?.to_f32()?;
+                let ls: Vec<(u32, Vec<(u32, f32)>)> = exids.iter().zip(&lists).map(|(e, v)| (*e as u32, v.iter().map(|(ti, w)| (*ti as u32, *w)).collect())).collect();
+                cap.write(l, pos0 as u64, &ls, &xv, &yv, d).map_err(Error)?;
+            }
         }
         Ok(y)
     }
