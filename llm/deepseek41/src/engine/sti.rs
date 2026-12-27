@@ -166,3 +166,69 @@ pub fn report() -> String {
     format!("[stand-ins (NS_DS41_STANDIN): {} in decode rows, {} in prompt rows; {} experts kept real as anchors' or vital; {} background reads; host {:.2} s]",
             ld(&STOOD_DEC), ld(&STOOD_PROMPT), ld(&ANCHOR_REAL), ld(&WARM_READS), ld(&STI_NS) as f64 * 1e-9)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::standin::{Header, Record};
+
+    /// Three experts of one layer, width 32: expert 1's sketch misses a lot (left 4), expert 2 is vital
+    fn sti(prio: bool, anchors: bool) -> Sti {
+        let d = 32;
+        let h = Header { layers: 3, experts: 3, dim: d, rank: 1, first_layer: 0, ffn: 0, tag: String::new(), note: String::new() };
+        let mut recs = Vec::new();
+        for _l in 0..3 {
+            for e in 0..3 {
+                let mut r = Record::zero(1, d);
+                r.full = if e == 2 { 20.0 } else { 1.0 + e as f32 };
+                r.left = vec![if e == 1 { 4.0 } else { 0.5 }; 2];
+                r.m = vec![1; d];
+                r.m_scale = 0.5;
+                recs.push(r);
+            }
+        }
+        let st = Standins::from_records(h, &recs);
+        let rule = Rule { thr: 0.3, max_tokens: usize::MAX, keep: 0.0, prio, anchors, reading_is_file: true };
+        Sti { st, decode: true, prompt: true, dec: rule, pro: Rule { max_tokens: 8, ..rule }, puff: 0.5, puff_prompt: 1.0, warm: 0, first: Mutex::new(HashMap::new()) }
+    }
+
+    #[test]
+    fn the_choice_by_weight_priority_and_anchors() {
+        // one token at position 10 routed to experts 0, 1, 2 with weights 1.0, 0.3, 0.2 (sum 1.5), all only in the file
+        let lists = [vec![(0, 1.0f32)], vec![(0, 0.3)], vec![(0, 0.2)]];
+        let lr: Vec<&Vec<(i32, f32)>> = lists.iter().collect();
+        let wh = [Where::File; 3];
+        let none = |_: usize| -> Option<Vec<f32>> { None };
+        // by weight: shares 0.67, 0.2, 0.13 under a bar of 0.3: experts 1 and 2
+        let s = sti(false, false);
+        assert_eq!(s.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, false), vec![false, true, true]);
+        // by w^2 left: 1 * 0.5, 0.09 * 4, 0.04 * 0.5 = 0.5, 0.36, 0.02 -> 0.57, 0.41, 0.02: only expert 2
+        let s = sti(true, false);
+        assert_eq!(s.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, false), vec![false, false, true]);
+        // anchors: expert 2 is vital (20 against a median of 2) - kept real
+        let s = sti(false, true);
+        assert!(s.st.vital(1, 2));
+        assert_eq!(s.choose(1, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &none, true), vec![false, true, false]);
+        // position 1 is an anchor: nothing stood in
+        assert_eq!(s.choose(1, false, 1, &[0, 1, 2], &lr, &wh, 1.5, &none, true), vec![false; 3]);
+        // from layer 2, a state like the first position's is an anchor
+        let x = vec![1.0f32; 32];
+        s.set_first(2, &x);
+        assert!(!s.wants_first(2) && s.wants_first(1));
+        let row = |_: usize| -> Option<Vec<f32>> { Some(vec![1.0f32; 32]) };
+        assert_eq!(s.choose(2, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &row, true), vec![false; 3]);
+        let other = |_: usize| -> Option<Vec<f32>> { Some((0..32).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect()) };
+        assert_eq!(s.choose(2, false, 10, &[0, 1, 2], &lr, &wh, 1.5, &other, true), vec![false, true, false]);
+    }
+
+    #[test]
+    fn the_rows_are_the_sketch_scaled() {
+        let s = sti(false, false);
+        let lists = vec![(0, 0.3f32), (1, 0.2)];
+        let row = |_: usize| -> Option<Vec<f32>> { Some(vec![0.0f32; 32]) };
+        let r = s.rows(0, 1, &lists, 0.5, &row);
+        assert_eq!(r.len(), 64);
+        // m_scale 0.5 * m 1 * c 0.5
+        assert!(r.iter().all(|v| (*v - 0.25).abs() < 1e-6));
+    }
+}
