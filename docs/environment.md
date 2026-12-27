@@ -127,6 +127,14 @@ GLM-5.3 (`llm/glm5next`, `kernels/llm/glm5next`; docs/glm5next.md).
 |---|---|---|---|
 | `NS_ARENA_MIB` | max(1 GiB, ~660 KiB a token of the prompt chunk) | MiB of each GPU's arena for the prompt path's temporaries (--opt-arena-mib) | llm glm5next |
 | `NS_DECODE_DIRECT` | 0 | Experiment: 1 = decode reads host-slot experts in place instead of making them resident | llm glm5next |
+| `NS_GLM_STANDIN` | unset | expert stand-ins or leaving cold experts out (docs/ports/glm53-reap50.md, Stand-ins): a decode pass (up to 8 rows, not the MTP block's layer) does not fetch a routed expert held only in pinned host memory (or the file) whose share of every row's routing weight is under `NS_GLM_STANDIN_SKIP`; `zero` leaves it out (its part of the routed sum lost), a FILE (`nextsycl llm standins-fit --engine glm5next`) adds its rank-k sketch instead. Unset: none of it runs (every card's numbers as before). An approximation: measure with `llm audit`. Turns off copy drafts | llm glm5next |
+| `NS_GLM_STANDIN_SKIP` | 0.2 | with `NS_GLM_STANDIN`: the share bar (an expert's weight over its row's routing weights' sum) | llm glm5next |
+| `NS_GLM_STANDIN_PRIO` | 0 | with a stand-in FILE: 1 = the share is w^2 * left normalized over the row's experts | llm glm5next |
+| `NS_GLM_STANDIN_PUFF` | 1 | with a stand-in FILE: the sketches' scale | llm glm5next |
+| `NS_GLM_STANDIN_MAX_LEFT` | 1 | with a stand-in FILE: an expert whose sketch's held-out `left` is this or more is left out instead of stood in | llm glm5next |
+| `NS_GLM_STANDIN_RANKS` | the file's | with a stand-in FILE: its first K ranks only | llm glm5next |
+| `NS_GLM_STANDIN_AHEAD_BAR` | 0.75 | with `NS_GLM_STANDIN`: decode's prefetch of the next layer's guessed experts skips a one-row guess whose share is under this x the share bar | llm glm5next |
+| `NS_GLM_STI_CAPTURE` | unset | a folder: every exact decode / prompt layer pass's FFN inputs, routing and routed expert rows appended there (L<nn>.bin, bf16, the grouped kernels' path: set `NS_PROMPT_F16_MIN=0` so prompt chunks take it too), the data `llm standins-fit --engine glm5next` reads | llm glm5next |
 | `NS_DECODE_LANES` | 4 | Experiment: lanes a row in decode's grouped MoE kernels (also a verify pass's) | llm glm5next |
 | `NS_DENSE_F16` | 1 | Experiment: 0 = only the experts take the fp16 XMX prompt path, not the dense matrices | llm glm5next |
 | `NS_DRAFTS` | 1 | Drafts a verify pass checks at most: 1, 2 or 3 (the draft block chained on its own output) (--opt-drafts) | llm glm5next |

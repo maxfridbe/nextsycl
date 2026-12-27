@@ -508,8 +508,11 @@ pub const MASSIVE: usize = 16;
 pub fn read_layer(dir: &Path, l: usize, experts: usize) -> Result<LayerData, String> {
     let p = standin::Capture::layer_file(dir, l as u64);
     let f = std::fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    // room for the rows at once (the file's bf16 values: x about 1 / 9 of them with 8 routed experts) - a doubling vector's
+    // copies cost twice a layer's memory (GLM's ~2 GB a layer OOMed a 16 GB container)
+    let words = f.metadata().map_or(0, |m| m.len() as usize / 2);
     let mut r = std::io::BufReader::with_capacity(16 << 20, f);
-    let mut ld = LayerData { d: 0, x: Vec::new(), y: Vec::new(), by: vec![Vec::new(); experts], massive: Vec::new() };
+    let mut ld = LayerData { d: 0, x: Vec::with_capacity(words / 8), y: Vec::with_capacity(words), by: vec![Vec::new(); experts], massive: Vec::new() };
     while let Some(b) = Block::read_from(&mut r).map_err(|e| format!("{}: {e}", p.display()))? {
         if ld.d == 0 {
             ld.d = b.d;
