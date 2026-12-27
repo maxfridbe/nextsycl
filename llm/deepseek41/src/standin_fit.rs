@@ -568,7 +568,14 @@ pub struct ExpertOut {
     pub yy_rest: f64,
     pub res_rest: Vec<f64>,
     pub res_rest_q: f64,
+    /// the same sums over the held-out samples of a small share (the routing weight under LOW_SHARE of the token's: the ones
+    /// a stand-in replaces at the -fast card's bar)
+    pub yy_low: f64,
+    pub res_low: Vec<f64>,
 }
+
+/// The share under which the report counts a sample as one a stand-in would replace (cold skip's 0.2)
+pub const LOW_SHARE: f32 = 0.2;
 
 fn rows_f32(src: &[u16], idx: &[u32], d: usize) -> Vec<f32> {
     let mut o = Vec::with_capacity(idx.len() * d);
@@ -591,7 +598,7 @@ pub fn fit_expert(ld: &LayerData, e: usize, rank: usize, rho: f64, cap: usize, l
     let d = ld.d;
     let all = &ld.by[e];
     let mut out = ExpertOut { rec: Record::zero(rank, d), samples: all.len(), test: 0, yy: 0.0, res: vec![0.0; rank + 1], res_q: 0.0, ys: 0.0, ss: 0.0, full: 0.0,
-                              yy_rest: 0.0, res_rest: vec![0.0; rank + 1], res_rest_q: 0.0 };
+                              yy_rest: 0.0, res_rest: vec![0.0; rank + 1], res_rest_q: 0.0, yy_low: 0.0, res_low: vec![0.0; rank + 1] };
     let rest = |a: &[f32], b: Option<&[f32]>| -> f64 {
         a.iter().enumerate().filter(|(c, _)| !ld.massive.get(*c).copied().unwrap_or(false)).map(|(c, v)| {
             let e = v - b.map_or(0.0, |b| b[c]);
@@ -625,9 +632,18 @@ pub fn fit_expert(ld: &LayerData, e: usize, rank: usize, rho: f64, cap: usize, l
             let (xi, yi) = (&xt[i * d..(i + 1) * d], &yt[i * d..(i + 1) * d]);
             out.yy += dotf(yi, yi) as f64;
             out.yy_rest += rest(yi, None);
+            // (the weights a token sum to the model's 1.5)
+            let low = te[i].2 / 1.5 < LOW_SHARE;
+            if low {
+                out.yy_low += dotf(yi, yi) as f64;
+            }
             for k in 0..=rank {
                 f.eval(xi, k, &mut s);
-                out.res[k] += yi.iter().zip(&s).map(|(a, b)| ((a - b) * (a - b)) as f64).sum::<f64>();
+                let r = yi.iter().zip(&s).map(|(a, b)| ((a - b) * (a - b)) as f64).sum::<f64>();
+                out.res[k] += r;
+                if low {
+                    out.res_low[k] += r;
+                }
                 out.res_rest[k] += rest(yi, Some(&s));
                 if k == rank {
                     out.ys += dotf(yi, &s) as f64;
@@ -693,6 +709,8 @@ pub fn fit_layer(ld: &LayerData, experts: usize, rank: usize, rho: f64, cap: usi
         f.yy_rest = e.yy_rest;
         f.res_rest = e.res_rest;
         f.res_rest_q = e.res_rest_q;
+        f.yy_low = e.yy_low;
+        f.res_low = e.res_low;
     }
     fin
 }
@@ -716,10 +734,13 @@ pub fn layer_line(l: usize, outs: &[ExpertOut], rank: usize) -> String {
     let yr: f64 = outs.iter().map(|o| o.yy_rest).sum();
     let rest = |k: usize| if yr > 0.0 { (outs.iter().map(|o| o.res_rest[k]).sum::<f64>() / yr).sqrt() } else { f64::NAN };
     let rq = if yr > 0.0 { (outs.iter().map(|o| o.res_rest_q).sum::<f64>() / yr).sqrt() } else { f64::NAN };
+    let yl: f64 = outs.iter().map(|o| o.yy_low).sum();
+    let low = |k: usize| if yl > 0.0 { (outs.iter().map(|o| o.res_low[k]).sum::<f64>() / yl).sqrt() } else { f64::NAN };
     format!("layer {l:2}: {} experts seen, median {med} samples, {tests} held out; left {}; int8 at {rank} {lq:.4}; best scale {:.3}; vital {vital}; \
-             outside the {MASSIVE} largest channels ({:.1}% of the energy): left {}; int8 at {rank} {rq:.4}",
+             outside the {MASSIVE} largest channels ({:.1}% of the energy): left {}; int8 at {rank} {rq:.4}; shares under {LOW_SHARE}: left {}",
             seen.len(), (0..=rank).map(|k| format!("r{k} {:.4}", left(k))).collect::<Vec<_>>().join(" "), if ss > 0.0 { ys / ss } else { f64::NAN },
-            100.0 * yr / yy.max(1e-30), (0..=rank).map(|k| format!("r{k} {:.4}", rest(k))).collect::<Vec<_>>().join(" "))
+            100.0 * yr / yy.max(1e-30), (0..=rank).map(|k| format!("r{k} {:.4}", rest(k))).collect::<Vec<_>>().join(" "),
+            (0..=rank).map(|k| format!("r{k} {:.4}", low(k))).collect::<Vec<_>>().join(" "))
 }
 
 /// `nextsycl llm standins-fit --cap DIR --out FILE [--rank R (4)] [--rho X (0.3; a comma list with --eval-only)] [--cap-samples N (1024)]
