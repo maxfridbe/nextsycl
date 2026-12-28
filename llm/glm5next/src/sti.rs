@@ -5,7 +5,8 @@
 //! not fit two 32 GB cards); a decode pass that routes to a host-slot expert copies it up first (`Part::ensure`). Under the
 //! switch, a decode pass (up to 8 rows; not the MTP block's layer) treats an expert held only in host memory (or the file)
 //! whose share of every row's routing weight is under the bar as cold: it is not fetched, and
-//!   NS_GLM_STANDIN=zero  - it is left out (its weight's part of the routed sum is lost: cold skip, as deepseek41's -fast card)
+//!   NS_GLM_STANDIN=zero  - it is left out (its weight's part of the routed sum is lost: cold skip, as deepseek41's -fast card);
+//!                          copy drafts stay on (off with a FILE)
 //!   NS_GLM_STANDIN=FILE  - its rank-k sketch from FILE (`nextsycl llm standins-fit --engine glm5next`) is added in its place
 //! Sub-switches:
 //!   NS_GLM_STANDIN_SKIP (default 0.2): the share bar (the share: the expert's weight over its row's routing weights' sum)

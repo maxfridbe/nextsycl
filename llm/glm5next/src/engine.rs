@@ -1802,8 +1802,10 @@ impl<'g> Glm<'g> {
         if cap.is_some() {
             log("NS_GLM_STI_CAPTURE: every exact layer pass's expert inputs and outputs written for the stand-ins' fitter".into());
         }
-        // (not with stand-ins or cold experts left out: which ones are taken follows the placement, so copies would move the text)
-        let echo_rows = if mtp.is_some() && sti.is_none() { echo_rows } else { 0 };
+        // copy drafts: not with stand-ins (a FILE); with cold experts left out (NS_GLM_STANDIN=zero) they run - which experts a pass
+        // leaves out follows the placement and the pass's rows (every row under the bar), so copies move the text as the draft
+        // block's verify rows already do: the -fast cards' text is an approximation's either way
+        let echo_rows = if mtp.is_some() && sti.as_ref().is_none_or(|s| s.st.is_none()) { echo_rows } else { 0 };
         if echo_rows >= 2 {
             log(format!("NS_GLM_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows"));
         }
