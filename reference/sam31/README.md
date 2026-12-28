@@ -149,3 +149,72 @@ python3 reference/sam31/sessions.py "$T" --check
 ```
 
 The December 28 B70 session run used the same 1008-square fixture and the pinned FP32 checkpoint. Relative L2 was 1.90e-6 for the visual prompt tokens against the independent PyTorch grid sampler. The reference decoder selected candidate 3 for the positive/negative click pair with stability fallback enabled. The selected logits differed by 8.23e-7 relative L2 with zero sign changes. The lossless three-frame movie and the inline PNG session yielded the same JSON objects for a positive point, an appended negative point, a second object selected by box, both traversal directions, object removal, reset, mask input and close.
+
+## Merge gate
+
+The [video gate](../../tooling/gate-baselines.json) uses the standalone release binary built by the workspace build.
+Only this local client accepts output paths. The [fixture](segment.json) is a 112×112 synthetic PNG with a foreground
+click at (53, 56). The input is resized to 1008×1008. As in [HunyuanVideo](../../docs/ports/hunyuanvideo15.md#gate),
+the two rates use the gate's `tok/s` spelling with video-specific units.
+
+- **pp** measures 5,184 image patches per encode divided by elapsed seconds, including the feature pyramid.
+- **tg** measures thousands of 288×288 mask pixels per second over 32 independent one-click predictions on the cached pyramid. It includes prompt encoding, decoding and mask selection.
+- **exact** is the first 16 hex digits of SHA-256 over the selected logits (288×288 little-endian FP32) followed by the final mask (112×112 bytes, 0 or 255). The first prediction supplies both files. Each process warms both stages once and synchronizes the queue at stage boundaries. Loading, resizing, final mask resampling and file I/O are outside the timers.
+
+### Arc Pro B70, December 28, 2026
+
+The engine first supports this check at `6934c0f5`. The base branch has no SAM engine. With Podman unavailable,
+the per-card step ran directly under an exclusive GPU lock using Rust 1.97.1, oneAPI 2026.3 and the isolated
+B70 AOT video library. The first pair established the baseline. The second pair repeated the same build.
+The gate's own comparison code takes the better rate per column in each pair. All four outputs were byte-identical.
+The host label is anonymized as `local`.
+
+| engine | card | exact (logits + mask) | pp (patches/s) | tg (kpixels/s) | result |
+|---|---|---|---|---|---|
+| video/sam31 | 0 arc-pro-b70-256u-32g | recorded 35588e5a44bd73a9 | 2045.7 | 4390.2 | - |
+| video/sam31 | 0 arc-pro-b70-256u-32g | same (35588e5a44bd73a9) | 2060.4 (+0.7%) | 4431.9 (+0.9%) | PASS |
+
+Across the four runs, encoding took 2.516–2.563 s and cached predictions averaged 18.7–19.4 ms per click.
+The percentages measure repeatability. The full container build and gate remain unverified.
+
+Two separate `video job segment --here` runs took 3.107 and 3.092 s and produced the exact same mask as the gate.
+The four-frame `text.json` tracking fixture from [tracking.py](tracking.py) took 18.123 and 16.414 s
+(0.22–0.24 frames/s including startup). The red circle is absent in frame zero and has ID 1 in frames 1–3.
+Both pairs include model loading and JSON output. These short clips do not measure sustained throughput.
+
+### Reproduce the measurements
+
+With the authorized checkpoint, the card installed for the regular jobs and the release build on an idle GPU,
+run from the checkout root. Set `SAM31_CHECKPOINT` and `SAM31_REFERENCE` as above. For the isolated AOT build,
+use a oneAPI shell with the offline compiler (`ocloc`) and oneMKL.
+
+```bash
+mkdir -p target/sam31/gate
+out=target/sam31/gate
+export NEXTSYCL_LIB="$PWD/$out/libnextsycl-video.so"
+icpx -O3 -std=c++20 -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen \
+  "-device bmg-g31 -options -cl-fp32-correctly-rounded-divide-sqrt" -fsycl-device-code-split=per_kernel \
+  -fPIC -shared -qmkl=sequential -Ikernels/ns kernels/ns/ns.cpp kernels/video/sam31/sam31.cpp -o "$NEXTSYCL_LIB"
+cargo build --locked --release -p nextsycl-video-sam31
+for i in 1 2 3 4; do
+  target/release/nextsycl-video-sam31 "$SAM31_CHECKPOINT" --gate 0 reference/sam31/segment.json \
+    --logits-out "$out/l$i" --gen-out "$out/g$i" || exit 1
+  cat "$out/l$i" "$out/g$i" | sha256sum | cut -c1-16
+done
+python3 reference/sam31/tracking.py "$SAM31_REFERENCE/jobs"
+for i in 1 2; do
+  time dist/nextsycl video job segment --model sam3.1-interactive --gpu 0 --here \
+    --json @reference/sam31/segment.json > "$out/point$i.json"
+  time dist/nextsycl video job track --model sam3.1-interactive --gpu 0 --here \
+    --json "@$SAM31_REFERENCE/jobs/text.json" > "$out/text$i.json"
+done
+```
+
+For the full Podman gate, point `NS_GATE_PATHS` at the models directory containing
+`sam3.1/sam3.1_multiplex.pt`. Use a dedicated build copy and the GPU lock described in
+[tooling/gate.sh](../../tooling/gate.sh).
+
+```bash
+NS_GATE_HOST=local NS_GATE_GPUS=0 NS_GATE_PATHS="/var/mnt/4TBSSD/nextsycl-models=$MODELS_DIR" \
+  tooling/gate.sh 8c75b08b HEAD video/sam31
+```

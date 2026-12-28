@@ -221,7 +221,25 @@
       "gpus": [
         "0"
       ],
-      "cards": {}
+      "cards": {
+        "arc-pro-b70-256u-32g": {
+          "exact": "35588e5a44bd73a9",
+          "pp": 2045.7,
+          "tg": 4390.2,
+          "device": {
+            "name": "Intel(R) Arc(TM) Pro B70 Graphics",
+            "units": 256,
+            "mhz": 2800,
+            "vram_mb": 32656,
+            "sub_groups": [
+              16,
+              32
+            ]
+          },
+          "host": "local",
+          "recorded": "6934c0f5 (2026-12-28)"
+        }
+      }
     },
     "video/cosmos3": {
       "run": "dist/nextsycl video job generate --model cosmos3-nano-int8 --gpu {gpu} --prompt \"A red fox trots across a snowy meadow at sunrise, its breath steaming in the cold air.\" --width 512 --height 288 --seconds 1 --steps 4 --seed 7 --out gate-out/c3.mp4 --here",

@@ -15,6 +15,10 @@ H3's FL2VA model, the DWD ones making the frames from the denoiser without the V
 `adapter` file - video.generate as engine `PI2` / `PI4` / `PI2-VAE` / `PI4-VAE`: a prompt, a first and a last frame,
 sound; **no reference pictures (ref2va)** (docs/ports/pi-h3.md).
 
+**[SAM 3.1](../reference/sam31/README.md)** (card `sam3.1-interactive`) runs `segment`, `track` and `session` jobs.
+It returns object IDs and masks for inline images or sequences. The [prompt guide](../model-cards/guides/sam31.md)
+includes examples for the CLI. The standalone client can also decode local movies with FFmpeg.
+
 ```sh
 nextsycl models pull minimax-h3 [--dir DIR] [--from DIR]      # --from: adopt copies already on the machine
 nextsycl video start [--model ID] [--engine ID]... [--gpu N ...] [--shared-gpu N ...]   # the daemon, in its container
