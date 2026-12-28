@@ -212,6 +212,17 @@
         }
       }
     },
+    "video/sam31": {
+      "run": "dist/nextsycl video job segment --model sam3.1-interactive --gpu {gpu} --json @reference/sam31/segment.json --here",
+      "mounts": [
+        "/var/mnt/4TBSSD/nextsycl-models"
+      ],
+      "timeout_s": 180,
+      "gpus": [
+        "0"
+      ],
+      "cards": {}
+    },
     "video/cosmos3": {
       "run": "dist/nextsycl video job generate --model cosmos3-nano-int8 --gpu {gpu} --prompt \"A red fox trots across a snowy meadow at sunrise, its breath steaming in the cold air.\" --width 512 --height 288 --seconds 1 --steps 4 --seed 7 --out gate-out/c3.mp4 --here",
       "mounts": [

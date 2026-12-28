@@ -948,6 +948,7 @@ dependencies = [
  "nextsycl-video-example",
  "nextsycl-video-h3",
  "nextsycl-video-hunyuanvideo15",
+ "nextsycl-video-sam31",
  "serde_json",
  "serde_yaml",
 ]
@@ -2019,6 +2020,18 @@ dependencies = [
  "nextsycl-gguf",
  "nextsycl-h3",
  "nextsycl-hunyuan-text",
+ "nextsycl-video",
+ "serde_json",
+]
+
+[[package]]
+name = "nextsycl-video-sam31"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "image",
+ "nextsycl-core",
+ "nextsycl-gguf",
  "nextsycl-video",
  "serde_json",
 ]

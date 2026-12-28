@@ -390,6 +390,8 @@ The video daemon and the studio (`nextsycl video`) and the H3 engine (`video/h3`
 
 | Variable | Default | What it does | Read by |
 |---|---|---|---|
+| `SAM31_CHECKPOINT` | unset | path to the authorized SAM 3.1 multiplex checkpoint | video sam31 parity test |
+| `SAM31_REFERENCE` | unset | directory of synthetic CPU reference tensors | video sam31 parity test |
 | `H3_*` | - | every H3_ setting in nextsycl.conf is passed to the video daemon's container (and set before the GPU opens) | cli (video serve), video |
 | `H3_STALL_S` | 1200 | the studio's watchdog: a running job that writes nothing this many seconds is stopped | studio |
 | `H3_RESIDENT_BLOCKS` | all on the card | keep only the first N denoiser blocks on the card and read the rest from the int8 file as each runs (one card copy, ~0.4 GB a block; the page cache keeps the file hot). 0: every block streamed - the card for the activations of Open-H3-Regenerate-2K's 2560x1440 sequences (the minimax-h3-regen2k-ic card) (--opt-resident-blocks) | video h3 |

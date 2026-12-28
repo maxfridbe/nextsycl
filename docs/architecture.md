@@ -789,6 +789,10 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   `NS_HARU_SPEAK_FIRST`, `NS_HARU_DRY`, `NS_HARU_PROFILE`, `NS_HARU_VOICE_CACHE` (`cache.rs`: a call's prompt - card and
   saved voice - kept on the host, so a repeat call starts at once).
 
+## SAM 3.1 interactive frames
+
+`video/sam31` implements the `segment` job for a single PNG and pixel clicks. Its 32-block vision transformer uses axial rotary positions and global attention every eighth block. The three interactive feature maps stay on the GPU for repeated prompts within a Rust frame. The job returns one binary PNG. It has no clip generator, text detector or temporal tracker. See [inputs, checkpoint and parity](../reference/sam31/README.md).
+
 ## The 3D engines
 
 - **hunyuan3d** - Hunyuan3D (Tencent) from its own files: 2mini-turbo (Tencent's DiT safetensors with its

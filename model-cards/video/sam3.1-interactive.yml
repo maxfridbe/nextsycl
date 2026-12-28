@@ -1,0 +1,20 @@
+id: sam3.1-interactive
+kind: video
+arch: sam31
+family: SAM
+released: 2026-03-27
+title: SAM 3.1 interactive frame segmentation
+summary: 'Select an object with foreground and background points on a single frame. The segment job returns a binary mask and requires access to the gated Meta checkpoint.'
+about: 'The interactive path of Meta SAM 3.1. Use video job segment with a PNG and pixel coordinates. Text prompts, temporal tracking and clip generation are unsupported.'
+license: SAM License
+license_note: 'Request access from Meta on Hugging Face. See https://huggingface.co/facebook/sam3.1/blob/main/LICENSE'
+gpus: '0'
+files:
+  checkpoint:
+    key: sam31-multiplex
+    url: https://huggingface.co/facebook/sam3.1/resolve/daa63191845a41281374e725f4c9e51c7a824460/sam3.1_multiplex.pt
+    gated: https://huggingface.co/facebook/sam3.1
+    size: 3502755717
+    sha256: 0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6
+    path: sam3.1/sam3.1_multiplex.pt
+guide: guides/sam31.md
