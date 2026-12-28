@@ -805,7 +805,7 @@ summary:
 
 The prompt reads the same (prompt passes are exact and untouched). Through both runs MemAvailable stayed at 11-12 GiB at the
 least (from 57 at idle), and the cards held 31,883 / 31,783 of 32,768 MiB (B70 / B65) from load to the end - 0.86 / 0.96 GiB
-free, under the 1.5 GiB rule: the engine fills VRAM with expert slots (what is free less 3 GiB, then the prompt arena's memory lent
+free, under the 1.5 GiB rule (the plan since: VRAM kept free, below): the engine fills VRAM with expert slots (what is free less 3 GiB, then the prompt arena's memory lent
 to experts) and the 256K session's cache comes out of what is left; the exact 256K card does the same (the -fast setting moves
 no memory). The 64K cards keep ~2.6 GiB free. Off the cards at 256K: 26.9 routed uses a token at short context (8.0%, against 20.9 /
 6.2% at 64K; step 1, one token a pass), 40.2 a generated token after the long prompt (the draft block on: its verify rows bring
@@ -828,3 +828,153 @@ Reproduce: `/var/mnt/4TBSSD/sti-work` on hardac1 - `jobs-gf1.txt` (audits), `job
 `prompts/long200k.txt`, with `memlog.sh`'s memory and VRAM log in `glm/fast/`), `jobs-gf3.txt` / `jobs-gf4.txt` (the two A/B
 rounds), `jobs-gf5.txt` (stories), `jobs-gf6.txt` / `jobs-gf7.txt` (switched off, the build-copy registry servers);
 `glmgen.sh` takes `CTXO=` for the server's reserve, `bench/srv.sh` takes the registry's GPUs (`REGFILE=`, `GPUO=`).
+
+## VRAM kept free (2026-12-27)
+
+The user's rule: every GLM card keeps at least 1.5 GiB of VRAM free per card (the xe driver has no out-of-memory path;
+past the card an allocation goes to the spill path, the box's known hang).
+
+### Where the cards stood (production a3b2bf3e)
+
+The store was sized as what is free at load less 0.6 GiB + 352 KiB a prompt-chunk token, the arenas and the sessions'
+latent caches. It left out the sessions' states (each KDA layer's state, its snapshot for the draft block's verify rows,
+copy drafts' wide rows: 0.17 GiB a session on a card; and the draft block's hidden rows, 96 MiB a session on the last
+part), and 0.6 GiB was all it kept. A full chunk's pass takes 1.73 GiB on each card (measured swing) and gives it back
+after, so every card dips at every prompt chunk. Test servers of each registered card (the build copy's registry = a copy
+of production's, `--parallel 2`, the root sampler's `/run/gpustat.json` every 3 s; free = 32,768 MiB less used):
+
+| card (GPU order as registered) | after load B70 / B65 | low B70 / B65 | MemAvailable low | the prompt |
+|---|---|---|---|---|
+| uncensored 64K (0,1) | 2.44 / 2.25 | **0.75 / 0.55** | 12.2 | 58K tokens |
+| uncensored-fast 64K (0,1) | 2.44 / 2.28 | **0.75 / 0.55** | 12.2 | 58K |
+| uncensored-128k (0,1) | 2.48 / 2.32 | **0.74 / 0.55** | 11.2 | 116K |
+| uncensored-256k (B65 first) | 2.25 / 2.45 | **0.54 / 0.73** | **7.4** | 171K, stopped at ~110 s of 166 (MemAvailable, below) |
+| uncensored-256k-fast (B65 first) | 2.25 / 2.45 | **0.55 / 0.75** | 11.3 | 58K |
+| reap50-iq3m 64K (B65 first) | 2.21 / 2.18 | **0.48 / 0.67** | 34.9 | 58K |
+| reap50-iq3m-256k | 2.21 / 2.40 | **0.48 / 0.67** | 33.4 | 58K |
+| reap50-iq3m-512k | 2.21 / 2.39 | **0.82 / 1.00** | 32.7 | one 5.6K chunk |
+| reap50-iq3m-1m | 2.29 / 2.44 | **0.82 / 1.00** | 28.6 | one 5.6K chunk |
+
+Every card under 1.5 GiB at its low point (the 256K cards' `llm generate` of the 171K prompt in the -fast round: 0.86 /
+0.96, the same plan). The low does not grow with the context: the caches are held from load, the pass is per chunk.
+
+**Host memory, not this fix:** the exact 256K card through its server with the 171K prompt took MemAvailable to 7.4 GiB
+on production's code (43 GiB of pinned experts - the server's mirror is what is available less 14 GiB - and the prompt
+cache filling with the long prompt's checkpoints); this round's memory watch (8 GiB) stopped it. `llm generate` (no prompt
+cache) kept 11 GiB. The 256K uncensored cards' server needs a host-memory look of its own.
+
+### The plan (llm/glm5next/src/engine.rs: `VramPlan`, `pass_bytes`, `session_bytes`)
+
+The store is what Level Zero reports free when it is sized, less:
+
+- **a prompt pass** at a full chunk (`pass_bytes`: the stream ring's three buffers of 4 streams x 4,096 and the six work
+  buffers - 1.69 GiB at 6,144 rows; the measured swing 1.73),
+- **the arenas** (the big one, lent to the store between prompt chunks, and the small one; as before),
+- **the sessions** (`session_bytes`, as `Glm::session` allocates: per token each MLA layer's latent row and pooled keys,
+  and whatever the context each KDA layer's state, conv windows, snapshots and copy drafts' rows, the draft block's
+  hidden rows - for at least two sessions, as many as a server runs by default; the server gives its sessions' tokens
+  as one sum),
+- **the runtime** (`RUNTIME_SLACK`, 384 MiB: what the runtime takes after sizing that the plan does not name - kernel
+  images, GEMM scratch; measured 0.07-0.19 GiB),
+- **NS_GLM_FREE_GIB** (default 1.5) kept free at that peak.
+
+The load logs the plan a GPU (`... GiB of VRAM free for the experts' plan: a prompt pass 1.69, the arenas 4.24, the sessions
+0.75, the runtime 0.38, 1.50 kept free (NS_GLM_FREE_GIB) - the experts 18.94`). `NS_GLM_VRAM_TRACE=1` prints Level Zero's
+free VRAM once each prompt pass's buffers are taken (the plan's peak). Unit tests: the store leaves the plan and the margin
+free, a pass's bytes, a session's bytes on GLM-5.3's geometry.
+
+### Proof
+
+The new build's test servers (the same registry; the low points as the root sampler saw them and as the engine itself
+reported them - Level Zero's free VRAM, which reads ~0.15 GiB under the sampler's), with the base build's experts in VRAM
+beside:
+
+| card, chunk | experts in VRAM B70 / B65 (base) | on the file | low B70 / B65 (sampler) | engine's low | MemAvailable low |
+|---|---|---|---|---|---|
+| uncensored 64K, 6,144 | 2,873 / 2,693 (3,059 / 2,908) | 289 | **1.96 / 1.96** | 1.81 | 9.8 |
+| uncensored-fast 64K, 6,144 | 2,873 / 2,693 | 293 | **1.96 / 1.96** | 1.81 | 9.9 |
+| uncensored 64K, 5,120 | 3,018 / 2,843 | 0 | **1.96 / 1.96** | 1.81 | 9.7 |
+| uncensored 64K, 4,096 | 3,163 / 2,993 | 0 | **1.96 / 1.96** | 1.81 | 11.7 |
+| uncensored-fast 64K, 5,120 | 3,018 / 2,843 | 0 | **1.99 / 1.99** | 1.84 | 11.3 |
+| uncensored-256k, 5,120 | 2,734 / 2,940 (2,799 / 2,981) | 179 (71-79) | **1.96 / 1.96** | 1.81 | 9.8 |
+| uncensored-256k-fast, 5,120 | 2,734 / 2,940 | 181 | **1.96 / 1.96** | 1.81 | 9.7 |
+| uncensored-256k-fast, 5,120, `llm generate` of the 171K prompt | 2,734 / 2,940 | 0 (generate's pool is larger) | **2.27 / 2.19** | 2.11 / 2.04 | 10.9 |
+| REAP-50 64K, 6,144 | 1,934 / 1,722 (2,074 / 1,844) | 0 | **1.84 / 1.84** | 1.69 | 30.5 |
+| REAP-50 64K, 4,096 | 2,130 / 1,912 | 0 | **1.84 / 1.84** | 1.69 | 34.5 |
+| REAP-50 1M + 32K, 6,144 | 1,520 / 1,427 (1,661 / 1,549) | 0 | **1.90 / 1.90** | 1.75 | 24.5 |
+
+The 171K prompt on the 256K-fast card through the plan: read at pp 996 (the -fast round's 1,035 at 6,144 rows), then tg
+19.85 (20.20), the answer right (the table's 111 / 324 GB/s and the summary). The engine's low sits at the margin plus
+what the runtime slack did not need (0.31 GiB on the uncensored file, 0.19 on REAP-50) on every card and chunk, from the
+first pass on - the plan holds whatever the context. Not run on the new build (the budget): the 128K card, REAP-50 256K
+and 512K - the same plan, their sessions computed like the others'.
+
+### What it costs
+
+Placement does not change the arithmetic: every exact text byte for byte the base build's (uncensored 64K at 6,144 /
+5,120 / 4,096 rows a chunk on code, chat, edit900 and the 5.6K prompt, doc5k at 6,144 and 5,120; REAP-50 64K at 6,144
+on all five; uncensored-256k at 5,120 on all five; the 58K prompt at 6,144). A smaller chunk splits a longer prompt
+differently - doc5k at 4,096 rows (two chunks) and the 58K prompt at 5,120 are other, equally exact, texts.
+
+But fewer experts fit on the cards (~190 / ~215 slots a card on the uncensored 64K card), and the uncensored IQ2 file's
+experts fill VRAM and the pinned pool to the brim already (the pool is the server's: what is available less 14 GiB): the
+experts pushed off the cards land **on the file**, which every prompt chunk reads. Server, greedy, effort low (tg; pp of
+the 5K document / the 5.6K prompt / the 58K prompt):
+
+| uncensored 64K | file-only experts | doc5k | code | chat | edit900 | pp 5K / 5.6K / 58K |
+|---|---|---|---|---|---|---|
+| base (production) | 0 | 17.97 | 21.63 | 21.77 | 20.78 | 620 / 407 / 888 |
+| plan, chunk 6,144 | 289 | 14.26 (-21%) | 20.29 (-6%) | 20.80 (-4%) | 18.42 (-11%) | **343 / 129 / 315** |
+| plan, chunk 5,120 | 0 | 17.28 (-4%) | 20.95 (-3%) | 21.22 (-3%) | 19.50 (-6%) | 619 / 408 / 929 |
+| plan, chunk 4,096 | 0 | 17.30 (-4%) | 21.31 (-1%) | 21.47 (-1%) | 19.94 (-4%) | 590 / 398 / 870 |
+
+| REAP-50 IQ3_M 64K (pool has room) | file-only | doc5k | code | chat | edit900 | pp 5K / 5.6K / 58K |
+|---|---|---|---|---|---|---|
+| base | 0 | 21.17 | 24.46 | 21.69 | 27.22 | 728 / 384 / 1,054 |
+| plan, chunk 6,144 | 0 | 20.09 (-5%) | 23.23 (-5%) | 20.76 (-4%) | 24.74 (-9%) | 723 / 383 / 1,205 |
+| plan, chunk 4,096 | 0 | 21.03 (-1%) | 23.82 (-3%) | 21.18 (-2%) | 26.03 (-4%) | 758 / 394 / 1,146 |
+
+| uncensored 256K (B65 first) | file-only | doc5k | code | chat | edit900 | pp 5K / 5.6K |
+|---|---|---|---|---|---|---|
+| base | 71-79 | 16.57 | 21.66 | 21.55 | 20.02 | 614 / 358 |
+| plan, chunk 5,120 | 179 | 14.87 (-10%) | 20.59 (-5%) | 20.66 (-4%) | 18.49 (-8%) | 486 / 268 |
+
+| the -fast cards (base: the -fast round's two rounds) | doc5k | code | chat | edit900 | pp 5K |
+|---|---|---|---|---|---|
+| 64K-fast base | 22.37 | 27.35 | 26.84 | 26.75 | 632 |
+| 64K-fast, plan, chunk 6,144 (293 on the file) | 19.13 | 24.38 | 25.28 | 23.93 | 362 |
+| 64K-fast, plan, chunk 5,120 | 20.89 (-7%) | 26.89 (-2%) | 26.05 (-3%) | 25.42 (-5%) | 628 |
+| 256K-fast base | 21.52 | 27.55 | 26.95 | 25.52 | 628 |
+| 256K-fast, plan, chunk 5,120 (181 on the file) | 18.92 (-12%) | 25.73 (-7%) | 27.00 (0%) | 23.81 (-7%) | 393 |
+
+The plan as it stands is not for the uncensored cards: at 6,144 rows a chunk their prompts read at half the speed. A
+smaller chunk takes its share of the margin out of the pass and the arena instead of the experts (each 1,024 rows of chunk
+~0.9 GiB a card): at 5,120 the 64K cards keep every expert off the file and their pp, tg 1-7% under the base; the 256K
+cards' pool was short before (71-79 on the file) and stays shorter at 5,120. What decode loses everywhere is the margin's
+and the pass's memory, free between prompt chunks: the next step is to lend the pass's buffers (1.4-1.7 GiB a card) to the
+store between chunks as the big arena already is - decode would get ~210-250 slots a card back (more than the base had),
+the margin staying free.
+
+**The 256K-fast card's agreement** (`llm audit`, the two held-out sets against the exact references, the plan at 5,120
+rows): 96.34% / 95.23% (both 95.77%) against the -fast round's 95.26% / 95.86% (95.57%), with 29,994 / 30,957 experts left
+out against 27,593 before - fewer experts on the cards leave more out, the agreement within the sets' noise; audit tg 25.75
+/ 25.61 against 26.17 / 26.01.
+
+### Where it stands
+
+The plan holds: every card measured kept 1.69-1.84 GiB free by the engine's count (1.84-1.99 by the root sampler's) at its
+low point, through a 58K prompt on the 64K / 256K cards and the 171K one on the 256K card, at every chunk size, and the
+exact texts do not move with the placement. Not deployed, and the cards' numbers not changed: as it stands it slows the
+uncensored cards (above). The choices:
+
+- **the uncensored IQ2 cards with `NS_PREFILL_CHUNK=5120`** in their env (the 64K cards measured: pp kept, tg 1-7% under;
+  the 256K cards still lose ~100 experts to the file - 4,096 not measured there);
+- **an engine default of 4,096 rows a chunk** (both files measured at 64K: tg 1-4% under, pp within ~5%; prompts past 4K
+  read in other chunks - other, equally exact, texts);
+- **lending the pass's buffers to the store between prompt chunks** (not built): decode gets its experts back and more
+  (~210-250 slots a card); with a smaller chunk for the uncensored cards' prompt time, the margin would cost little.
+
+Reproduce: `/var/mnt/4TBSSD/sti-work` on hardac1 - `bench/vsrv.sh` (a test server with `bench/vramlog.py` beside it;
+`bench/vsum.py`, `bench/vplan.py` read the runs), the base build `dist/nextsycl-base3` + `silo-base3` in the build copy,
+jobs `jobs-gv*.txt` / `jobs-gx*.txt` (base), `jobs-gy1.txt`, `jobs-gz*.txt` (the plan), prompts `prompts/long58k.txt`,
+`long118k.txt`, `one6k.txt`, `long200k.txt`, the low points in `glm/vram/`.

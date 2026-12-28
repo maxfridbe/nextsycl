@@ -341,6 +341,94 @@ const GUESS_HIT: [f32; 16] = [0.96, 0.92, 0.86, 0.77, 0.66, 0.56, 0.45, 0.36, 0.
 /// The arena of decode and short prompt chunks; past it, a pass takes the big one back from the expert store
 const SMALL_ARENA: usize = 384 << 20;
 
+/// VRAM each GPU keeps free at its peak (NS_GLM_FREE_GIB, default 1.5): the xe driver has no out-of-memory path - past
+/// the card an allocation goes to its spill path, the box's known hang. The expert store gets what is left (`VramPlan`).
+fn keep_free() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| (std::env::var("NS_GLM_FREE_GIB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.5).max(0.0) * (1u64 << 30) as f64) as usize)
+}
+
+/// What the runtime takes on a card after the store is sized and the plan does not name: kernel images loaded at their
+/// first launch, the GEMM library's scratch, the queues' command lists (2026-12-27, the IQ2 64K card on the build before
+/// this plan: 0.1-0.25 GiB past its named parts - the last part's grew 0.19 GiB at the first decode)
+const RUNTIME_SLACK: usize = 384 << 20;
+
+/// A part's VRAM past its weights at its peak - a full prompt chunk's pass with every session held - which the expert
+/// store is sized against (`Part::load`; 2026-12-27: the plan before kept 0.6 GiB beside a pass of ~352 KiB a token and
+/// left the sessions' states out: 0.55-0.9 GiB free at the peak)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VramPlan {
+    /// the prompt pass's own buffers at a full chunk (`pass_bytes`)
+    pass: usize,
+    /// the big arena (prompt chunks; between them it lends its memory to the store) and the small one
+    arenas: usize,
+    /// the sessions' caches and states (`session_bytes`)
+    sessions: usize,
+    /// the runtime's own (RUNTIME_SLACK)
+    runtime: usize,
+    /// free at the peak (NS_GLM_FREE_GIB)
+    keep: usize,
+}
+
+impl VramPlan {
+    /// all but the store
+    fn held(&self) -> usize {
+        self.pass + self.arenas + self.sessions + self.runtime + self.keep
+    }
+    /// the store's bytes out of what the card has free when it is sized
+    fn experts(&self, free: usize) -> usize {
+        free.saturating_sub(self.held())
+    }
+}
+
+/// The bytes a prompt pass of `t` rows takes on a part outside the arenas (`run_layers`, on either part, by
+/// `forward_rows` or the pipeline): the stream ring's three buffers (`hc` streams of `d` each; the first is the stream
+/// handed in - the embedding's on the first part, whose own rows are gone by then) and the work buffers (flat, h,
+/// normed, post, comb, pre). GLM-5.3 at 6,144 rows (d 4,096, 4 streams): 1.69 GiB (measured: 1.73 GiB swung on each
+/// card per chunk of a long prompt)
+fn pass_bytes(t: usize, d: usize, hc: usize) -> usize {
+    3 * t * hc * d * 4 + t * (hc * d + 2 * d + 2 * hc + hc * hc) * 4
+}
+
+/// What one session holds on the part with trunk layers `layers` and the draft block's `extra`, as `Glm::session`
+/// allocates it: (bytes a token of its context, bytes whatever the context). A token: each MLA layer's latent row (and
+/// the draft block's) and its share of the pooled indexer keys (`idx_dim` floats every 4 tokens). Whatever the context:
+/// each MLA layer's indexer ring and last pool row; each KDA layer's state and convolution windows, with the draft block
+/// (`spec`) their snapshots after each verified row but the last (`snaps`), and copy drafts' room for `wide` rows (0:
+/// none); the draft block's hidden rows (`chunk`, a prompt chunk's) and chain row.
+fn session_bytes(g: &crate::model::Geometry, layers: Range<u64>, extra: Range<u64>, spec: bool, snaps: usize, wide: usize, chunk: usize) -> (usize, usize) {
+    let (lat, idx, d) = (g.kv_lora as usize, g.idx_dim as usize, g.n_embd as usize);
+    let (kh, kw) = (g.kda_heads as usize, (g.kda_heads * g.kda_dim) as usize);
+    let sz = kw * g.kda_dim as usize;
+    let cw = (g.kda_conv as usize).saturating_sub(1) * kw;
+    let idx_fixed = (16 + 1) * idx * 4;
+    let (mut tok, mut fixed) = (0, 0);
+    for l in layers.clone() {
+        if g.is_mla(l) {
+            tok += lat_row(l, lat) + idx;
+            fixed += idx_fixed + if wide > 0 { 16 * idx * 4 } else { 0 };
+        } else {
+            fixed += (sz + 3 * cw) * 4 * (1 + if spec { snaps } else { 0 }) + if wide > 0 { (7 * wide * kw + wide * kh) * 4 } else { 0 };
+        }
+    }
+    for l in extra {
+        tok += lat_row(l, lat) + idx;
+        fixed += idx_fixed + chunk * d * 4 + d * 4;
+    }
+    (tok, fixed)
+}
+
+/// NS_GLM_VRAM_TRACE=1 (a measurement): each prompt pass's free VRAM on its GPU once the pass's buffers are taken (the
+/// plan's peak)
+fn vram_trace(gpu: &Gpu, t: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if t > MMVQ_COLS && *ON.get_or_init(|| std::env::var("NS_GLM_VRAM_TRACE").is_ok_and(|v| v == "1")) {
+        if let Ok((_, Some(f))) = gpu.memory() {
+            eprintln!("[vram: {}: {:.2} GiB free in a pass of {t} rows]", gpu.name, gib(f as usize));
+        }
+    }
+}
+
 /// Whether the big arena's memory holds experts while no prompt chunk needs it (NS_LEND=0: it does not)
 fn lend_arena() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1103,15 +1191,17 @@ impl Part {
         let fixed_bytes: usize = sizes.iter().filter(|(l, _)| fixed_l.contains(l)).map(|x| x.1 * m.g.n_expert as usize).sum();
         let budget = match expert_bytes {
             Some(b) => b,
-            // what is free less the arena, the forward pass's own buffers (its stream ring and work buffers, ~352 KB a
-            // token of the chunk: 1.4 GiB at 4096 - the 2 GiB this kept before, whatever the chunk, left a 6144 pass
-            // short of 100 MB on the server's B70) with 0.6 GiB to spare, and the sessions' attention caches - sized
-            // now so a long context never pushes VRAM into the driver's spill path (the arena past its 1 GiB comes out
-            // of the experts too)
-            None => gpu.free_or_guess().map(|f| {
-                let pass = (600 << 20) + prefill_chunk() * (352 << 10);
-                (f as usize).saturating_sub(pass + arena_bytes().max(1 << 30) + SMALL_ARENA + kv_reserve)
-            })?,
+            // what is free less the plan: a full prompt chunk's pass, the arenas, the sessions' caches and states, the
+            // runtime's own and NS_GLM_FREE_GIB kept free at that peak - a long context never pushes VRAM into the
+            // driver's spill path
+            None => {
+                let free = gpu.free_or_guess()? as usize;
+                let plan = VramPlan { pass: pass_bytes(prefill_chunk(), m.g.n_embd as usize, m.g.hc as usize), arenas: arena_bytes().max(1 << 30) + SMALL_ARENA,
+                                      sessions: kv_reserve, runtime: RUNTIME_SLACK, keep: keep_free() };
+                log(format!("{}: {:.2} GiB of VRAM free for the experts' plan: a prompt pass {:.2}, the arenas {:.2}, the sessions {:.2}, the runtime {:.2}, {:.2} kept free (NS_GLM_FREE_GIB) - the experts {:.2}",
+                            gpu.name, gib(free), gib(plan.pass), gib(plan.arenas), gib(plan.sessions), gib(plan.runtime), gib(plan.keep), gib(plan.experts(free))));
+                plan.experts(free)
+            }
         }
         .saturating_sub(fixed_bytes);
         let per_chunk = (CHUNK / slot_bytes).max(1);
@@ -1687,7 +1777,7 @@ impl Part {
 
 impl<'g> Glm<'g> {
     /// Loads the model over `gpus` (layers split evenly by count, or as NS_SPLIT says; the head on the last). Per GPU, `expert_bytes` of
-    /// VRAM for routed experts (None: what is free less 3 GiB); `mirror_bytes` of pinned host memory in all for
+    /// VRAM for routed experts (None: what is free less the plan, `VramPlan`); `mirror_bytes` of pinned host memory in all for
     /// mirrored experts (None: what the host has available less 10 GiB), shared by the parts in proportion to their
     /// layers. `mtp`: the draft block too (when the file has one), on the last GPU. `kv`: (context, sessions) - the
     /// MLA latents and indexer caches of that many sessions of that context are held back from the expert store.
@@ -1736,7 +1826,8 @@ impl<'g> Glm<'g> {
         } else {
             0
         };
-        let wide_kda = if echo_rows > max_drafts() + 1 { echo_rows * (7 * (m.g.kda_heads * m.g.kda_dim) as usize + m.g.kda_heads as usize) * 4 } else { 0 };
+        let wide = if echo_rows > max_drafts() + 1 { echo_rows } else { 0 };
+        let spec = mtp && m.g.n_mtp > 0;
         for (i, gpu) in gpus.iter().enumerate() {
             let range = bounds[i]..bounds[i + 1];
             for l in range.clone() {
@@ -1744,13 +1835,15 @@ impl<'g> Glm<'g> {
             }
             let last = i + 1 == gpus.len();
             let extra = if last && mtp && m.g.n_mtp > 0 { n..n + 1 } else { n..n };
-            // per session: each MLA layer's latents [ctx, kv_lora] in its cache's rows and pooled keys [ctx / 4, idx_dim], float32
-            let per_layer = |l: u64| kv.0 * lat_row(l, m.g.kv_lora as usize) + (kv.0 / 4 + 1) * m.g.idx_dim as usize * 4;
-            let mla_layers: Vec<u64> = range.clone().filter(|l| m.g.is_mla(*l)).chain(extra.clone()).collect();
-            let mla = mla_layers.len();
-            let reserve = kv.1 * (mla_layers.iter().map(|&l| per_layer(l)).sum::<usize>() + range.clone().filter(|l| !m.g.is_mla(*l)).count() * wide_kda);
+            // the sessions' caches (kv.1 sessions of kv.0 tokens; the server gives its sessions' tokens in all as one) and
+            // their states: of two sessions at least, as many as a server runs by default
+            let mla = range.clone().filter(|l| m.g.is_mla(*l)).count() + extra.clone().count();
+            let (tok, fixed) = session_bytes(&m.g, range.clone(), extra.clone(), spec, max_drafts(), wide, prefill_chunk());
+            let sessions = kv.1.max(2);
+            let reserve = tok * kv.0 * kv.1 + fixed * sessions;
             if reserve > 0 {
-                log(format!("{}: {:.2} GiB held for the sessions' {} tokens ({} attention layers)", gpu.name, gib(reserve), kv.0 * kv.1, mla));
+                log(format!("{}: {:.2} GiB held for the sessions' {} tokens ({} attention layers) and the states of {sessions} sessions ({:.2} GiB)", gpu.name, gib(reserve),
+                            kv.0 * kv.1, mla, gib(fixed * sessions)));
             }
             plans.push((gpu, range, extra, last, reserve));
         }
@@ -2547,6 +2640,7 @@ impl<'g> Glm<'g> {
         // flat, h, normed, post, comb, pre
         let ws = [DevBuf::f32(gpu, t * 4 * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * 4)?, DevBuf::f32(gpu, t * 16)?,
                   DevBuf::f32(gpu, t * 4)?];
+        vram_trace(gpu, t);
         // NS_PROFILE=gpu: the device span of the part's layers (its sections' sum against it: the card's idle gaps)
         let span = self.mark(p);
         for l in run.1..run.2 {
@@ -2933,6 +3027,7 @@ impl<'g> Glm<'g> {
                 ix = 0;
                 ws = Some([DevBuf::f32(gpu, t * 4 * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * 4)?, DevBuf::f32(gpu, t * 16)?,
                            DevBuf::f32(gpu, t * 4)?]);
+                vram_trace(gpu, t);
                 cur = pi;
             }
             p.arena.reset();
@@ -4051,6 +4146,67 @@ impl<'g> Glm<'g> {
 
 #[cfg(test)]
 mod tests {
+    use super::{lat_row, pass_bytes, session_bytes, VramPlan};
+
+    const GIB: f64 = (1u64 << 30) as f64;
+
+    /// GLM-5.3-Flash's geometry (the IQ2 file: `nextsycl llm info`)
+    fn glm53() -> crate::model::Geometry {
+        let mut mla = vec![false; 45];
+        for l in [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43] {
+            mla[l] = true;
+        }
+        crate::model::Geometry { n_embd: 4096, n_vocab: 154880, n_layer: 45, n_mtp: 1, n_dense: 3, ffn_dense: 12288, n_expert: 288, n_expert_used: 8,
+                                 n_expert_shared: 1, ffn_expert: 2048, expert_scale: 1.0, expert_norm: true, swiglu_limit: 0.0, rms_eps: 1e-5, ln_eps: 1e-6,
+                                 n_head: 64, q_lora: 1536, kv_lora: 512, head_dim: 256, idx_heads: 32, idx_dim: 128, idx_top_k: 2048, idx_pool: 4,
+                                 kda_heads: 64, kda_dim: 128, kda_conv: 4, kda_gate_low: -5.0, kda_rank: 128, hc: 4, hc_iters: 20, hc_eps: 1e-6, mla }
+    }
+
+    #[test]
+    fn the_store_leaves_the_plan_and_the_margin_free() {
+        let plan = VramPlan { pass: 2 << 30, arenas: 4 << 30, sessions: 3 << 30, runtime: 512 << 20, keep: 3 << 29 };
+        let free = 30usize << 30;
+        let experts = plan.experts(free);
+        // what is left at the peak - the pass, the arenas, the sessions and the runtime all held - is the margin
+        assert_eq!(free - experts - plan.pass - plan.arenas - plan.sessions - plan.runtime, plan.keep);
+        assert_eq!(experts, (30usize << 30) - (2 << 30) - (4 << 30) - (3 << 30) - (512 << 20) - (3 << 29));
+        // a card with less free than the plan: no store (the load refuses below a layer's slots)
+        assert_eq!(plan.experts(plan.held() - 1), 0);
+        assert_eq!(plan.experts(plan.held()), 0);
+    }
+
+    #[test]
+    fn a_prompt_pass_takes_its_streams_and_work_buffers() {
+        // GLM-5.3 at a 6,144-row chunk: 1.69 GiB (three streams of 384 MiB, 576.6 MiB of work buffers) - 1.73 GiB swung per
+        // chunk on each card
+        let full = pass_bytes(6144, 4096, 4);
+        assert_eq!(full, 6144 * (3 * 4 * 4096 + 4 * 4096 + 2 * 4096 + 8 + 16) * 4);
+        assert!((full as f64 / GIB - 1.688).abs() < 0.005, "{}", full as f64 / GIB);
+        // linear in the rows: a chunk of half the rows, half the bytes
+        assert_eq!(pass_bytes(3072, 4096, 4) * 2, full);
+        assert_eq!(pass_bytes(0, 4096, 4), 0);
+    }
+
+    #[test]
+    fn a_session_holds_its_caches_and_states() {
+        let g = glm53();
+        // the B70's half at 64K (layers 0-21: 5 MLA, 17 KDA - 3 of them dense - no draft block), the latents' rows as configured
+        let (tok, fixed) = session_bytes(&g, 0..22, 45..45, true, 3, 8, 6144);
+        assert_eq!(tok, 5 * (lat_row(3, 512) + 128));
+        let kda = (64 * 128 * 128 + 3 * 3 * 64 * 128) * 4 * (1 + 3) + (7 * 8 * 64 * 128 + 8 * 64) * 4;
+        assert_eq!(fixed, 5 * (17 * 128 * 4 + 16 * 128 * 4) + 17 * kda);
+        // ~0.3 GiB a session whatever its context: what the plan before left out
+        assert!((fixed as f64 / GIB - 0.31).abs() < 0.01, "{}", fixed as f64 / GIB);
+        // the last part: the draft block's cache row a token, its hidden rows (a chunk's) and chain row
+        let (tok2, fixed2) = session_bytes(&g, 22..45, 45..46, true, 3, 8, 6144);
+        let (tok1, fixed1) = session_bytes(&g, 22..45, 45..45, true, 3, 8, 6144);
+        assert_eq!(tok2 - tok1, lat_row(45, 512) + 128);
+        assert_eq!(fixed2 - fixed1, 17 * 128 * 4 + 6144 * 4096 * 4 + 4096 * 4);
+        // no draft block: no snapshots, no copy drafts' rows
+        let (_, bare) = session_bytes(&g, 0..22, 45..45, false, 3, 0, 6144);
+        assert_eq!(bare, 5 * 17 * 128 * 4 + 17 * (64 * 128 * 128 + 3 * 3 * 64 * 128) * 4);
+    }
+
     #[test]
     fn a_part_loads_with_a_layers_slots() {
         assert_eq!(super::min_vram_slots(144, 0), 0);
