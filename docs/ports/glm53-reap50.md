@@ -978,3 +978,130 @@ Reproduce: `/var/mnt/4TBSSD/sti-work` on hardac1 - `bench/vsrv.sh` (a test serve
 `bench/vsum.py`, `bench/vplan.py` read the runs), the base build `dist/nextsycl-base3` + `silo-base3` in the build copy,
 jobs `jobs-gv*.txt` / `jobs-gx*.txt` (base), `jobs-gy1.txt`, `jobs-gz*.txt` (the plan), prompts `prompts/long58k.txt`,
 `long118k.txt`, `one6k.txt`, `long200k.txt`, the low points in `glm/vram/`.
+
+### Round 2 (2026-12-28): 4,096-row chunks, the pass's buffers lent
+
+The user's pick of the choices above. Two changes, both in llm/glm5next/src/engine.rs:
+
+- **The prompt chunk's default is 4,096 rows** (`prefill_chunk`; `NS_PREFILL_CHUNK` still overrides - no GLM card,
+  registry entry or box setting sets it). The pass shrinks to 1.13 GiB and the big arena to 2.58 GiB, so at the
+  prompt's peak the margin comes out of them instead of the experts.
+- **The pass's buffers are lent to the store with the big arena.** The big arena's allocation now carries a full
+  chunk's pass behind it (`Part::tail`; `pass_layout`, each buffer 256-byte aligned); a prompt pass takes its stream
+  ring, its work buffers and the stream handed in (the embedding's streams on the first part, the other part's on the
+  second) as views of that tail (`Part::pass_bufs`) instead of allocating them. Between prompt chunks the whole of it
+  - arena and tail - holds experts (`lend` slots); `arena_for` takes them back before a big pass exactly as it did the
+  arena's: each lent expert copied down to a free host slot, every copy awaited and the queue synced, then the views
+  - nothing is allocated past the plan, and nothing goes to the driver's spill path. A pass small enough for the small
+  arena while the big one is lent (up to 496 rows at 4,096) allocates its own buffers: the plan holds those beside
+  decode (`small`, 0.14 GiB).
+
+**Speed against base3** (production's build, a3b2bf3e, 6,144 rows a chunk, no margin), test servers as production runs
+them (the prompt cache with its disk tier), interleaved card by card, greedy at effort low; tg, then pp of the 5K
+document / the 58K prompt:
+
+| card | build | doc5k | code | chat | edit900 | 58K tg | pp 5K / 58K |
+|---|---|---|---|---|---|---|---|
+| uncensored 64K | base3 | 18.05 | 21.75 | 21.87 | 20.88 | 17.71 | 619 / 887 |
+| | **new** | 18.05 (0%) | 22.21 (+2%) | 22.34 (+2%) | 21.32 (+2%) | 17.91 (+1%) | 599 (-3%) / 813 (**-8%**) |
+| | base3 at 4,096 rows | 18.31 | | | | 18.59 | 593 / 810 |
+| REAP-50 64K | base3 | 21.22 | 24.35 | 21.76 | 27.26 | 20.27 | 724 / 1,051 |
+| | **new** | 21.71 (+2%) | 24.70 (+1%) | 21.81 (0%) | 27.74 (+2%) | 20.16 (-1%) | 750 (+4%) / 1,008 (-4%) |
+| | base3 at 4,096 rows | 22.13 | | | | 21.06 | 760 / 1,009 |
+| uncensored 256K | base3 | 16.30 | 21.46 | 21.30 | 19.86 | 16.87 | 614 / 957 |
+| | **new** | 18.13 (+11%) | 22.02 (+3%) | 21.64 (+2%) | 20.43 (+3%) | 17.35 (+3%) | 612 (0%) / 906 (-5%) |
+| | base3 at 4,096 rows | 18.38 | | | | 18.15 | 615 / 905 |
+| uncensored 256K-fast | base3 | 20.52 | 27.74 | 26.57 | 25.74 | 18.76 | 490 / 950 |
+| | **new** | 21.84 (+6%) | 27.29 (-2%) | 26.83 (+1%) | 26.85 (+4%) | 21.03 (+12%) | 631 (+29%) / 917 (-3%) |
+
+tg is at or above base3 everywhere but one -2% (the -fast card's code, whose copy drafts move run to run). pp is the
+chunk's: base3 itself at 4,096 rows reads the 58K prompt at the same speed as the new build (810 / 1,009 / 905 against
+813 / 1,008 / 906) - 4,096-row chunks read each expert for fewer tokens, -8% on the uncensored 64K card's long prompt,
+-4 / -5% on the others, the 5K prompt within 4% (the 256K cards gain: base3 had 71-79 experts on the file there, the new
+build none). A 5,120-row chunk on the uncensored 64K card does not pay with the margin: its bigger arena and pass push 81 experts to the file (pp 556 / 819, tg 2-10% under 4,096's).
+
+**Exact text:** code, chat and edit900 byte for byte base3's on the uncensored 64K, REAP-50 64K and uncensored-256k cards;
+doc5k and the 58K prompt byte for byte base3's run at 4,096 rows a chunk (and not base3's at 6,144: the chunks split the
+prompt elsewhere).
+
+**The margin** (the root sampler's low B70 / B65; the engine's own low by `NS_GLM_VRAM_TRACE`; MemAvailable's low):
+
+| card | experts in VRAM at the prompt B70 / B65 (on the file) | the prompt | low B70 / B65 (sampler) | engine's low | MemAvailable low |
+|---|---|---|---|---|---|
+| uncensored 64K | 3,143 / 2,972 (0) | 58K | **2.03 / 2.09** | 1.93 | 12.0 |
+| uncensored-fast 64K | 3,143 / 2,972 (0) | 58K | **2.03 / 2.03** | 1.93 | 12.1 |
+| uncensored-128k | 3,127 / 2,950 (0) | 116K | **2.05 / 2.05** | 1.96 | 12.4 |
+| uncensored-256k | 2,863 / 3,065 (0; base3 71-79) | 171K | **2.03 / 2.02** | 1.93 | 8.5 |
+| uncensored-256k-fast | 2,863 / 3,065 (0) | 171K | **2.03 / 2.02** | 1.93 | 8.6 |
+| REAP-50 64K | 2,116 / 1,899 (0) | 58K | **1.92 / 1.91** | 1.82 | 34.4 |
+| REAP-50 256K | 2,045 / 1,848 (0) | 58K | **1.97 / 1.96** | 1.88 | 34.7 |
+| REAP-50 512K | 1,931 / 1,766 (0) | 58K | **2.03 / 2.03** | 1.88 | 32.8 |
+| REAP-50 1M | 1,703 / 1,604 (0) | 171K | **2.00 / 2.00** | 1.91 | 26.2 |
+
+Every card at 1.91 GiB free or more at its peak by the sampler, 1.82 or more by the engine's own count, from the first
+pass to the 171K prompt's last; between prompt chunks, with the lent region full of experts, ~2.1 GiB (the margin, the
+small pass's room and what the runtime slack did not need). Decode's experts on the cards (prompt-time slots + the lent
+ones): the uncensored 64K card's B70 3,143 + 563 = 3,706 against base3's 3,059 + 587 = 3,646 - the margin no longer
+comes out of decode. The 171K prompt on the 256K card through the server: pp 912, then tg 18.41.
+
+**Agreement of the -fast cards** (`llm audit`, the two held-out sets against the exact references):
+
+| card | set 1 | set 2 | both | before | experts left out (before) | audit tg (before) |
+|---|---|---|---|---|---|---|
+| 64K-fast | 95.18% | 95.78% | **95.49%** | 96.34% (the -fast round) | 25,567 / 26,507 (24,989 / 26,129) | 24.90 / 24.73 (26.21 / 25.93) |
+| 256K-fast | 96.26% | 95.70% | **95.97%** | 95.57% (the -fast round), 95.77% (round 1) | 27,145 / 27,896 (27,593 / 28,815) | 25.05 / 24.90 (26.17 / 26.01) |
+
+The noise floor stays 97.42%; the sets move ~0.5-1 point with the placement. The -fast cards' numbers are updated: the
+64K card tg 21.3 / 25.4 / 25.2 / 26.8 (was 22.4 / 27.4 / 26.8 / 26.8) at 95.5%, the 256K card 21.8 / 27.3 / 26.8 / 26.9
+(was 21.5 / 27.6 / 27.0 / 25.5) at 96.0%. The exact card gained what the 64K-fast card lost: more experts on the cards
+leave less for leaving out to win (+13-26% over the exact card now, +23-28% before).
+
+### Host memory on the 256K uncensored cards (2026-12-28)
+
+Production's build took MemAvailable to 7.4 GiB reading the 171K prompt through the 256K uncensored card's server.
+Measured through the same path (the test server on the copy's registry, the prompt cache on with its disk tier as
+production runs it; the box's /proc/meminfo and the server process's /proc/PID/status every 3 s; the four short tasks,
+the 58K prompt, then the 171K one - the cache full when the long prompt comes):
+
+- **the pinned experts**: the server's pool, what was available at start less 14 GiB (10 + the prompt cache's 4) -
+  ~43 GiB, all of it on the uncensored file (its experts fill VRAM and the pool). They are the driver's, not in the
+  process's RSS; MemAvailable after the load: 14.1-14.4 GiB.
+- **the prompt cache**: ~0.45 GiB a short request (three checkpoints of 146 MiB of KDA states each and their latents),
+  0.6 GiB each of the 58K prompt's, 1.5 GiB each of the 171K prompt's - up to its 4 GiB budget, **and a checkpoint on top
+  of it**: `put` made room only once the new checkpoint existed (1.5 GB at 171K, 2.1 at 256K).
+- **the prompt read's host buffers**: the pipeline's handoff of a chunk's streams (up to three of 256 MiB at 4,096 rows)
+  and the streams' first copy (the embedding's rows expanded four times on the host and written back: 320 MiB).
+- **the page cache** of the disk tier's writes and the model file: it gives way (Cached 10.5 -> 1.8 GB at the low).
+- **the server itself**: 0.5 GiB.
+
+What changed:
+
+- **the checkpoint in flight counts in the cache's budget** (shared code: llm/contract's `Engine::checkpoint_bytes`, an
+  engine's exact size of the checkpoint `save` would take, default None; glue/serve's `PromptCache::make_room`, called
+  before `save`; glm5next gives the size from the session's buffers - `save`'s lengths, a debug assertion holding them
+  equal). The other engines give none and run as before.
+- **the streams start on the card**: four strided copies of the embedding into the stream buffer (`copy_2d`) instead of
+  the host round trip - the same bytes.
+- **the second stage drops its host copy of a chunk** once the copy to the card is done, not after its whole pass.
+- **freed checkpoint memory goes back to the system** before the next checkpoint is taken (`save` calls glibc's
+  `malloc_trim(0)`): the KDA states' 4 MiB buffers sit under the allocator's mmap threshold, so the ones of the
+  checkpoints the cache had just dropped stayed in its arenas - ~1.3-1.5 GiB of the server's RSS at the long prompt's
+  end.
+
+The 256K uncensored card, the 171K prompt through the server, the cache on:
+
+| build | MemAvailable low | the server's RssAnon at the low |
+|---|---|---|
+| production (base3, 6,144-row chunks) | **7.4** (stopped by this round's 8 GiB watch) | - |
+| 4,096 rows + lending, the cache as before | 8.1 | - |
+| + the checkpoint in the budget | 8.5 / 8.6 (256K / 256K-fast) | 5.85 / 5.80 GiB |
+| + the streams on the card | 8.7 / 8.0 | 5.59 / 5.86 GiB |
+| + the second stage's host copy of a chunk dropped once it is on the card | 8.8 / 8.5 | 5.57 / 5.85 GiB |
+| + the freed checkpoints' memory back to the system before the next (`malloc_trim`) | **9.7** (256K-fast; the exact card not run again) | 4.37 GiB |
+
+MemAvailable 9.7 GiB at the low - 1.7 GiB above the 8 GiB rule - with the prompt cache on and its disk tier writing,
+on the card that had the lowest low (8.0 before the trim; the run-to-run spread is ~0.5 GiB with what else the box runs).
+Nothing came out of the pinned pool: no expert went to the file, pp and tg as in the speed table (the 256K-fast card's
+171K prompt read at 914, then tg 20.5). At the low the server holds the cache (at most its 4 GiB, the checkpoint in
+flight included), its own 0.5 GiB and the prompt read's handoff buffers. The 64K / 128K cards: MemAvailable 12.0-12.4
+GiB at their low (their pools have room).

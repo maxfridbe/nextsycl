@@ -358,8 +358,10 @@ const RUNTIME_SLACK: usize = 384 << 20;
 /// left the sessions' states out: 0.55-0.9 GiB free at the peak)
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct VramPlan {
-    /// the prompt pass's own buffers at a full chunk (`pass_bytes`)
+    /// the prompt pass's own buffers at a full chunk (`pass_bytes`): the big arena's tail, lent to the store with it
     pass: usize,
+    /// a small pass's own buffers while the big arena is lent (`small_rows`: allocated, not lent memory)
+    small: usize,
     /// the big arena (prompt chunks; between them it lends its memory to the store) and the small one
     arenas: usize,
     /// the sessions' caches and states (`session_bytes`)
@@ -373,7 +375,7 @@ struct VramPlan {
 impl VramPlan {
     /// all but the store
     fn held(&self) -> usize {
-        self.pass + self.arenas + self.sessions + self.runtime + self.keep
+        self.pass + self.small + self.arenas + self.sessions + self.runtime + self.keep
     }
     /// the store's bytes out of what the card has free when it is sized
     fn experts(&self, free: usize) -> usize {
@@ -381,13 +383,26 @@ impl VramPlan {
     }
 }
 
-/// The bytes a prompt pass of `t` rows takes on a part outside the arenas (`run_layers`, on either part, by
-/// `forward_rows` or the pipeline): the stream ring's three buffers (`hc` streams of `d` each; the first is the stream
-/// handed in - the embedding's on the first part, whose own rows are gone by then) and the work buffers (flat, h,
-/// normed, post, comb, pre). GLM-5.3 at 6,144 rows (d 4,096, 4 streams): 1.69 GiB (measured: 1.73 GiB swung on each
-/// card per chunk of a long prompt)
+/// A prompt pass's own buffers on a part (`run_layers`, on either part, by `forward_rows` or the pipeline), bytes: the
+/// stream ring's three (`hc` streams of `d` each; the first is the stream handed in - the embedding's on the first part,
+/// whose own rows are gone by then) and the work buffers (flat, h, normed, post, comb, pre)
+fn pass_layout(t: usize, d: usize, hc: usize) -> [usize; 9] {
+    let stream = t * hc * d * 4;
+    [stream, stream, stream, t * hc * d * 4, t * d * 4, t * d * 4, t * hc * 4, t * hc * hc * 4, t * hc * 4]
+}
+
+/// each of a pass's buffers starts on this in the big arena's tail (`Part::pass_bufs`)
+const PASS_ALIGN: usize = 256;
+
+/// The bytes of a prompt pass of `t` rows (`pass_layout`, each buffer aligned). GLM-5.3 at 6,144 rows (d 4,096, 4
+/// streams): 1.69 GiB (measured: 1.73 GiB swung on each card per chunk of a long prompt), 1.13 at 4,096
 fn pass_bytes(t: usize, d: usize, hc: usize) -> usize {
-    3 * t * hc * d * 4 + t * (hc * d + 2 * d + 2 * hc + hc * hc) * 4
+    pass_layout(t, d, hc).iter().map(|b| b.next_multiple_of(PASS_ALIGN)).sum()
+}
+
+/// The most rows a pass on the small arena takes (`Part::arena_for`: past it the big arena comes back from the store)
+fn small_rows() -> usize {
+    (SMALL_ARENA - (64 << 20)) / (arena_bytes() / prefill_chunk()).max(1)
 }
 
 /// What one session holds on the part with trunk layers `layers` and the draft block's `extra`, as `Glm::session`
@@ -416,6 +431,12 @@ fn session_bytes(g: &crate::model::Geometry, layers: Range<u64>, extra: Range<u6
         fixed += idx_fixed + chunk * d * 4 + d * 4;
     }
     (tok, fixed)
+}
+
+#[cfg(target_env = "gnu")]
+extern "C" {
+    /// glibc: the arenas' free memory back to the system
+    fn malloc_trim(pad: usize) -> std::ffi::c_int;
 }
 
 /// NS_GLM_VRAM_TRACE=1 (a measurement): each prompt pass's free VRAM on its GPU once the pass's buffers are taken (the
@@ -558,13 +579,16 @@ const MMVQ_COLS: usize = 8;
 const MAX_COLS: usize = 16384;
 /// expert slots and the mirror are allocated in chunks of this size (single allocations stay small)
 const CHUNK: usize = 2 << 30;
-/// Prompt tokens per forward pass (NS_PREFILL_CHUNK, default 6144, 64..8192): bigger chunks give each expert's
+/// Prompt tokens per forward pass (NS_PREFILL_CHUNK, default 4096, 64..8192): bigger chunks give each expert's
 /// weights more tokens (Strata's lesson: experts are streamed once a chunk), and need a bigger arena and pass buffers
-/// (both come out of the expert store). Through the server: 40K at 1,096 tok/s at 6144 vs 1,011 at 4096; 7168 did
-/// not fit the B65's VRAM.
+/// (both come out of the expert store at the prompt's peak). 2026-12-27, with the 1.5 GiB kept free (`VramPlan`): at
+/// 6,144 the uncensored IQ2 file lost ~400 experts to the file (pp halved); at 4,096 none, and with the pass's buffers
+/// lent to the store between chunks tg at or above the 6,144 build before the margin, a long prompt's pp 4-8% under it
+/// (the chunk's own cost: the 6,144 build at 4,096 rows reads as fast; 5,120 put 81 experts on the file again).
+/// docs/ports/glm53-reap50.md, VRAM kept free. 7168 did not fit the B65.
 pub fn prefill_chunk() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("NS_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(6144).clamp(64, 8192))
+    *V.get_or_init(|| std::env::var("NS_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).clamp(64, 8192))
 }
 
 /// Bytes of each GPU's arena (NS_ARENA_MIB; default: 1 GiB, or ~0.55 MiB a token of the prompt chunk past 1,900 -
@@ -713,6 +737,8 @@ pub struct Part {
     esimd_gu: usize,
     /// the big arena kept (not lent to the experts) while a prompt is being read in groups between decode steps
     hold: std::sync::atomic::AtomicBool,
+    /// where in `big` the arena ends and a full chunk's pass buffers begin (`pass_bufs`)
+    tail: usize,
     /// the MTP block's eh_proj as its [embedding | hidden] halves, [n_embd, n_embd] each (on the part holding it)
     eh: Option<[Mat; 2]>,
     pub expert_slots: usize,
@@ -1196,10 +1222,11 @@ impl Part {
             // driver's spill path
             None => {
                 let free = gpu.free_or_guess()? as usize;
-                let plan = VramPlan { pass: pass_bytes(prefill_chunk(), m.g.n_embd as usize, m.g.hc as usize), arenas: arena_bytes().max(1 << 30) + SMALL_ARENA,
+                let (d, hc) = (m.g.n_embd as usize, m.g.hc as usize);
+                let plan = VramPlan { pass: pass_bytes(prefill_chunk(), d, hc), small: pass_bytes(small_rows(), d, hc), arenas: arena_bytes().max(1 << 30) + SMALL_ARENA,
                                       sessions: kv_reserve, runtime: RUNTIME_SLACK, keep: keep_free() };
-                log(format!("{}: {:.2} GiB of VRAM free for the experts' plan: a prompt pass {:.2}, the arenas {:.2}, the sessions {:.2}, the runtime {:.2}, {:.2} kept free (NS_GLM_FREE_GIB) - the experts {:.2}",
-                            gpu.name, gib(free), gib(plan.pass), gib(plan.arenas), gib(plan.sessions), gib(plan.runtime), gib(plan.keep), gib(plan.experts(free))));
+                log(format!("{}: {:.2} GiB of VRAM free for the experts' plan: a prompt pass {:.2} (+{:.2} beside decode), the arenas {:.2}, the sessions {:.2}, the runtime {:.2}, {:.2} kept free (NS_GLM_FREE_GIB) - the experts {:.2}",
+                            gpu.name, gib(free), gib(plan.pass), gib(plan.small), gib(plan.arenas), gib(plan.sessions), gib(plan.runtime), gib(plan.keep), gib(plan.experts(free))));
                 plan.experts(free)
             }
         }
@@ -1336,8 +1363,10 @@ impl Part {
         let store = Store { vram, host, slot_bytes, per_chunk, loc, vowner, vused: vec![0; nv], rfree, tick: 0, hits: 0, misses: 0, from_host: 0, direct: 0,
                             rwrite: HashMap::new(), down_any: None, vfill: HashMap::new(), last_up: None, prefetched: HashMap::new(), usage: HashMap::new(),
                             pf_issued: 0, pf_used: 0, base: nv, lend: 0, lent: false, fixed };
-        // the big arena (prompt chunks) lends its memory to the store while decode runs on the small one
-        let big = DevBuf::new(gpu, arena_bytes())?;
+        // the big arena (prompt chunks) and behind it a full chunk's pass buffers (`pass_bufs`) lend their memory to the
+        // store while decode runs on the small one
+        let tail = arena_bytes();
+        let big = DevBuf::new(gpu, tail + pass_bytes(prefill_chunk(), m.g.n_embd as usize, 4))?;
         let small = DevBuf::new(gpu, SMALL_ARENA)?;
         let lend = if lend_arena() && !moe.is_empty() { big.len / slot_bytes } else { 0 };
         let mut store = store;
@@ -1349,9 +1378,28 @@ impl Part {
         store.base = nv;
         store.lend = lend;
         store.lent = lend > 0;
-        let arena = Arena::on(if lend > 0 { small.view(0, small.len)? } else { big.view(0, big.len)? });
+        let arena = Arena::on(if lend > 0 { small.view(0, small.len)? } else { big.view(0, tail)? });
         let esimd_gu = ops.moe_esimd_gu_max();
-        Ok(Part { ops, arena, big, small, biases: Mutex::new(HashMap::new()), layers, mats, vecs, scratch, x16, q8, rlog: Mutex::new(HostBuf::new(gpu, 64 << 10)?), esimd_gu, experts: Mutex::new(store), hold: std::sync::atomic::AtomicBool::new(false), eh, expert_slots: nv + lend, host_slots: nr, weight_bytes: bytes, tq })
+        Ok(Part { ops, arena, big, small, biases: Mutex::new(HashMap::new()), layers, mats, vecs, scratch, x16, q8, rlog: Mutex::new(HostBuf::new(gpu, 64 << 10)?), esimd_gu, experts: Mutex::new(store), hold: std::sync::atomic::AtomicBool::new(false), tail, eh, expert_slots: nv + lend, host_slots: nr, weight_bytes: bytes, tq })
+    }
+
+    /// A pass of `t` rows' own buffers (`pass_layout`, for streams of `d`) as views of the big arena's tail, while the store
+    /// does not hold it (`arena_for` took the lent slots back, every copy done, before the pass: nothing is allocated past
+    /// the plan); None while it is lent - a pass that small allocates its own (the plan's `small`)
+    fn pass_bufs(&self, t: usize, d: usize) -> Result<Option<Vec<DevBuf>>> {
+        if self.experts.lock().unwrap().lent {
+            return Ok(None);
+        }
+        let mut at = self.tail;
+        let mut v = Vec::with_capacity(9);
+        for b in pass_layout(t, d, 4) {
+            if at + b > self.big.len {
+                return Ok(None);
+            }
+            v.push(self.big.view(at, b)?);
+            at += b.next_multiple_of(PASS_ALIGN);
+        }
+        Ok(Some(v))
     }
 
     /// The arena a pass of `t` tokens needs: the small one, or the big one - its memory then out of the expert store
@@ -1387,7 +1435,7 @@ impl Part {
             }
             self.ops.gpu.sync()?;
             c.lent = false;
-            self.arena.set(self.big.view(0, self.big.len)?);
+            self.arena.set(self.big.view(0, self.tail)?);
         } else if need <= SMALL_ARENA && !c.lent && !self.hold.load(std::sync::atomic::Ordering::Relaxed) {
             // the big arena's last pass is queued before any copy into these slots (each waits for a mark)
             c.lent = true;
@@ -2159,10 +2207,17 @@ impl<'g> Glm<'g> {
                     }
                     let t2 = std::time::Instant::now();
                     let x = self.timed(p1, "GPU to GPU", || {
-                        let x = DevBuf::new(&p1.ops.gpu, v.len())?;
+                        let x = match p1.pass_bufs(c.len(), self.m.g.n_embd as usize)? {
+                            Some(mut b) if b[0].len == v.len() => b.swap_remove(0),
+                            _ => DevBuf::new(&p1.ops.gpu, v.len())?,
+                        };
                         x.write(0, &v)?;
                         Ok(x)
                     })?;
+                    // the chunk's host copy goes once it is on the card (not through this stage's whole pass: one host
+                    // buffer of a chunk's streams fewer at the prompt read's peak - 256 MiB at 4,096 rows)
+                    p1.ops.gpu.sync()?;
+                    drop(v);
                     let x = self.run_layers(layers, runs.1, x, at, c.len(), false, &[], &mut *tap)?;
                     let l = self.head(mtp, &x, at, c, 1, &mut *tap)?.pop().unwrap_or_default();
                     check_vram(&p1.ops.gpu)?;
@@ -2196,6 +2251,14 @@ impl<'g> Glm<'g> {
     /// draft block's side (its cache, indexer, pending rows). `restore` puts it back into a session of the same shape
     /// - the prompt cache's checkpoints. Pageable memory: a checkpoint spans both GPUs' contexts.
     pub fn save(&self, sess: &Session) -> Result<Checkpoint> {
+        // the prompt cache has just made room for this one (`checkpoint_bytes`) by dropping others: their KDA states'
+        // 4 MiB buffers stay in the allocator's arenas (under its mmap threshold) - handed back to the system first, or
+        // the server held ~1.3 GiB past its cache's budget at a long prompt's end (2026-12-28, the 256K cards)
+        #[cfg(target_env = "gnu")]
+        // SAFETY: glibc's malloc_trim takes no pointers.
+        unsafe {
+            malloc_trim(0);
+        }
         let g = &self.m.g;
         let (d, n) = (g.idx_dim as usize * 4, sess.pos); // bytes a cell: the pooled keys
         let mut bufs: Vec<Vec<u8>> = Vec::new();
@@ -2234,7 +2297,27 @@ impl<'g> Glm<'g> {
             None => None,
         };
         let bytes = bufs.iter().map(|b| b.len()).sum();
+        debug_assert_eq!(bytes, self.checkpoint_bytes(sess));
         Ok(Checkpoint { pos: n, bufs, mtp, bytes })
+    }
+
+    /// The bytes `save` takes for `sess` as it stands (the same buffers' lengths, nothing read): what the prompt cache
+    /// makes room for first
+    pub fn checkpoint_bytes(&self, sess: &Session) -> usize {
+        let g = &self.m.g;
+        let (d, n) = (g.idx_dim as usize * 4, sess.pos);
+        let mut b = 0;
+        for (li, l) in sess.layers.iter().enumerate() {
+            match l {
+                LayerState::Kda { s, conv, .. } => b += s.len + conv.iter().map(|c| c.len).sum::<usize>(),
+                LayerState::Mla { idx, .. } => b += n * lat_row(li as u64, g.kv_lora as usize) + idx.ring.len + n / 4 * d,
+            }
+        }
+        if let Some(ms) = &sess.mtp {
+            let upto = if ms.rows > 0 { ms.slot0 } else { n };
+            b += upto * lat_row(self.mtp.unwrap_or(g.n_layer), g.kv_lora as usize) + ms.idx.ring.len + upto / 4 * d + ms.rows * g.n_embd as usize * 4;
+        }
+        b
     }
 
     /// `sess` becomes the conversation `ck` was saved from (same context size).
@@ -2599,15 +2682,17 @@ impl<'g> Glm<'g> {
         let m_emb = self.mark(p0);
         let x0 = self.embed(p0, tokens)?;
         tap("inp_embd", &x0)?;
-        // the 4 streams start as copies of the embedding
-        let e0 = x0.to_f32()?;
-        let mut xs = vec![0f32; t * 4 * d];
-        for ti in 0..t {
-            for s in 0..4 {
-                xs[(ti * 4 + s) * d..(ti * 4 + s + 1) * d].copy_from_slice(&e0[ti * d..(ti + 1) * d]);
-            }
+        // the 4 streams start as copies of the embedding: [t, 4, d] from [t, d] by four strided copies on the card (the
+        // host's two copies of a chunk - 320 MiB at 4,096 rows - were the prompt read's host peak's biggest part); the
+        // queue synced before the embedding's buffer goes
+        let x_init = match p0.pass_bufs(t, d)? {
+            Some(mut v) => v.swap_remove(0),
+            None => DevBuf::f32(&p0.ops.gpu, t * 4 * d)?,
+        };
+        for s in 0..4 {
+            x_init.copy_2d(s * d * 4, 4 * d * 4, &x0, 0, d * 4, d * 4, t)?;
         }
-        let x_init = DevBuf::from_f32(&p0.ops.gpu, &xs)?;
+        p0.ops.gpu.sync()?;
         tap("hc_init", &x_init)?;
         self.lap(p0, "embedding + the 4 streams", m_emb);
         Ok(x_init)
@@ -2616,7 +2701,10 @@ impl<'g> Glm<'g> {
     /// The stream `x` copied to part `pi`'s GPU
     fn to_part(&self, pi: usize, x: &DevBuf, staging: &mut Vec<u8>) -> Result<DevBuf> {
         let p = &self.parts[pi];
-        let next = DevBuf::new(&p.ops.gpu, x.len)?;
+        let next = match p.pass_bufs(x.len / (16 * self.m.g.n_embd as usize), self.m.g.n_embd as usize)? {
+            Some(mut v) if v[0].len == x.len => v.swap_remove(0),
+            _ => DevBuf::new(&p.ops.gpu, x.len)?,
+        };
         staging.resize(staging.len().max(x.len), 0);
         self.timed(p, "GPU to GPU", || next.copy_from_peer(x, staging))?;
         Ok(next)
@@ -2635,11 +2723,20 @@ impl<'g> Glm<'g> {
         let gpu = &o.gpu;
         // the stream rotates through three buffers (a layer's input, after its attention, after its FFN); every
         // other temporary of a layer comes from the part's arena, reset at the layer's start
-        let mut ring = vec![x, DevBuf::f32(gpu, t * 4 * d)?, DevBuf::f32(gpu, t * 4 * d)?];
+        // (the big arena's tail while it is the pass's - `pass_bufs` - else allocated)
+        let (mut ring, ws) = match p.pass_bufs(t, d)? {
+            Some(mut v) => {
+                let ws: [DevBuf; 6] = v.split_off(3).try_into().map_err(|_| Error("a pass's buffers: not six".into()))?;
+                let r2 = v.pop().ok_or("a pass's buffers")?;
+                let r1 = v.pop().ok_or("a pass's buffers")?;
+                (vec![x, r1, r2], ws)
+            }
+            // flat, h, normed, post, comb, pre
+            None => (vec![x, DevBuf::f32(gpu, t * 4 * d)?, DevBuf::f32(gpu, t * 4 * d)?],
+                     [DevBuf::f32(gpu, t * 4 * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * 4)?, DevBuf::f32(gpu, t * 16)?,
+                      DevBuf::f32(gpu, t * 4)?]),
+        };
         let mut ix = 0usize;
-        // flat, h, normed, post, comb, pre
-        let ws = [DevBuf::f32(gpu, t * 4 * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * d)?, DevBuf::f32(gpu, t * 4)?, DevBuf::f32(gpu, t * 16)?,
-                  DevBuf::f32(gpu, t * 4)?];
         vram_trace(gpu, t);
         // NS_PROFILE=gpu: the device span of the part's layers (its sections' sum against it: the card's idle gaps)
         let span = self.mark(p);
@@ -4164,12 +4261,13 @@ mod tests {
 
     #[test]
     fn the_store_leaves_the_plan_and_the_margin_free() {
-        let plan = VramPlan { pass: 2 << 30, arenas: 4 << 30, sessions: 3 << 30, runtime: 512 << 20, keep: 3 << 29 };
+        let plan = VramPlan { pass: 2 << 30, small: 140 << 20, arenas: 4 << 30, sessions: 3 << 30, runtime: 512 << 20, keep: 3 << 29 };
         let free = 30usize << 30;
         let experts = plan.experts(free);
-        // what is left at the peak - the pass, the arenas, the sessions and the runtime all held - is the margin
-        assert_eq!(free - experts - plan.pass - plan.arenas - plan.sessions - plan.runtime, plan.keep);
-        assert_eq!(experts, (30usize << 30) - (2 << 30) - (4 << 30) - (3 << 30) - (512 << 20) - (3 << 29));
+        // what is left at the peak - the pass (or beside decode a small one), the arenas, the sessions and the runtime
+        // all held - is the margin
+        assert_eq!(free - experts - plan.pass - plan.small - plan.arenas - plan.sessions - plan.runtime, plan.keep);
+        assert_eq!(experts, (30usize << 30) - (2 << 30) - (140 << 20) - (4 << 30) - (3 << 30) - (512 << 20) - (3 << 29));
         // a card with less free than the plan: no store (the load refuses below a layer's slots)
         assert_eq!(plan.experts(plan.held() - 1), 0);
         assert_eq!(plan.experts(plan.held()), 0);
@@ -4182,9 +4280,15 @@ mod tests {
         let full = pass_bytes(6144, 4096, 4);
         assert_eq!(full, 6144 * (3 * 4 * 4096 + 4 * 4096 + 2 * 4096 + 8 + 16) * 4);
         assert!((full as f64 / GIB - 1.688).abs() < 0.005, "{}", full as f64 / GIB);
-        // linear in the rows: a chunk of half the rows, half the bytes
+        // linear in the rows: a chunk of half the rows, half the bytes; 4,096 rows 1.13 GiB
         assert_eq!(pass_bytes(3072, 4096, 4) * 2, full);
+        assert!((pass_bytes(4096, 4096, 4) as f64 / GIB - 1.125).abs() < 0.005);
         assert_eq!(pass_bytes(0, 4096, 4), 0);
+        // the buffers as laid out in the tail: the six work buffers' sizes as run_layers took them, each view aligned
+        let l = super::pass_layout(5, 4096, 4);
+        assert_eq!(l, [5 * 16384 * 4, 5 * 16384 * 4, 5 * 16384 * 4, 5 * 4 * 4096 * 4, 5 * 4096 * 4, 5 * 4096 * 4, 5 * 4 * 4, 5 * 16 * 4, 5 * 4 * 4]);
+        assert_eq!(pass_bytes(5, 4096, 4), l.iter().map(|b| b.next_multiple_of(super::PASS_ALIGN)).sum::<usize>());
+        assert!(pass_bytes(5, 4096, 4) >= l.iter().sum::<usize>());
     }
 
     #[test]

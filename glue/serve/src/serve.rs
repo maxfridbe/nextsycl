@@ -1253,6 +1253,10 @@ impl Server {
                 rd.stops.remove(0);
                 let mut cache = self.cache.lock().unwrap();
                 if cache.enabled() && !cache.touch(&ids[..stop]) {
+                    // room first for the checkpoint as it will be: the budget holds the one in flight too
+                    if let Some(b) = self.engine.checkpoint_bytes(sess) {
+                        cache.make_room(b);
+                    }
                     let ck = self.engine.save(sess).map_err(|e| e.0)?;
                     if cache.put(ids[..stop].to_vec(), ck) {
                         rd.saved += 1;

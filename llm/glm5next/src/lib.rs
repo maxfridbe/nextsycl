@@ -221,6 +221,9 @@ impl Engine for engine::Glm<'_> {
     fn read_checkpoint(&self, mut r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint::new(engine::Checkpoint::read_from(&mut r)?))
     }
+    fn checkpoint_bytes(&self, s: &Session) -> Option<usize> {
+        sess(s).ok().map(|x| engine::Glm::checkpoint_bytes(self, x))
+    }
 
     fn capture_attention(&self, on: bool) {
         engine::Glm::capture_attention(self, on)

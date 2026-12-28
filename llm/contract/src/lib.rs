@@ -323,6 +323,12 @@ pub trait Engine: Send + Sync {
     fn restore(&self, s: &mut Session, ck: &Checkpoint) -> Result<()>;
     /// a checkpoint `Checkpoint::write_to` wrote
     fn read_checkpoint(&self, r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint>;
+    /// The host bytes `save` would take for `s` as it stands; None: not known. The prompt cache makes room for them
+    /// before the checkpoint is taken, so that its budget holds the one in flight too (2026-12-28: a 171K prompt's
+    /// ~1.5 GB rode on top of the 4 GiB budget, MemAvailable 8.1 GiB on the 256K GLM card)
+    fn checkpoint_bytes(&self, _s: &Session) -> Option<usize> {
+        None
+    }
 
     /// The text a chat template's message carries in an image's place (its tokens are then replaced by the image's
     /// span, `image_tokens`); None: the engine reads no images

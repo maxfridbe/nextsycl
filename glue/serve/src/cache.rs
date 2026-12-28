@@ -254,6 +254,22 @@ impl PromptCache {
         false
     }
 
+    /// Room for a checkpoint of `bytes` before it is taken (the engine's `checkpoint_bytes`): the least recently used
+    /// to disk (or dropped without a disk tier) until it fits beside the rest, so that the budget holds the checkpoint
+    /// in flight too - `put` makes room only once it exists. One larger than the whole budget goes straight to disk
+    /// (`put`): nothing is moved for it.
+    pub fn make_room(&mut self, bytes: usize) {
+        if bytes > self.budget {
+            return;
+        }
+        while self.bytes() + bytes > self.budget {
+            let Some((i, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.used) else { break };
+            let e = self.entries.swap_remove(i);
+            self.evictions += 1;
+            self.spill(e);
+        }
+    }
+
     /// Keeps `ck` for `tokens`, making room by moving the least recently used to disk (or dropping them without a
     /// disk tier). A checkpoint larger than the whole memory budget goes straight to disk (or is dropped).
     pub fn put(&mut self, tokens: Vec<u32>, ck: Checkpoint) -> bool {
@@ -358,6 +374,42 @@ mod tests {
         let d = std::env::temp_dir().join(format!("nextsycl-cache-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    struct Fake(usize);
+    impl nextsycl_llm::CheckpointState for Fake {
+        fn pos(&self) -> usize {
+            0
+        }
+        fn bytes(&self) -> usize {
+            self.0
+        }
+        fn write_to(&self, _w: &mut dyn std::io::Write) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn room_is_made_before_a_checkpoint_is_taken() {
+        let mut c = PromptCache::new(100);
+        assert!(c.put(vec![1], Checkpoint::new(Fake(40))));
+        assert!(c.put(vec![2], Checkpoint::new(Fake(40))));
+        // a checkpoint of 30 to come: 80 + 30 > 100 - the least recently used goes first, so the budget holds it in flight
+        c.make_room(30);
+        assert_eq!((c.len(), c.bytes()), (1, 40));
+        assert!(c.touch(&[2]), "the most recently used stays");
+        // room enough already: nothing moves
+        c.make_room(60);
+        assert_eq!(c.len(), 1);
+        // larger than the whole budget: it goes to disk on its own, nothing is moved for it
+        c.make_room(101);
+        assert_eq!(c.len(), 1);
+        // with nothing left to move, it stops
+        c.make_room(100);
+        assert_eq!((c.len(), c.bytes()), (0, 0));
     }
 
     #[test]
