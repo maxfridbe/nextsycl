@@ -1,0 +1,25 @@
+# GLM-5.3-Flash uncensored IQ2, the fast setting: cold low-weight experts left out · 64K context (both GPUs)
+# model card (model-cards/README.md): the same file as glm-5.3-flash-uncensored, one approximation switched on (not registered yet)
+id: glm-5.3-flash-uncensored-fast
+kind: llm
+family: GLM
+released: 2026-08-29             # Hugging Face createdAt of orcarouter/GLM-5.3-Flash-Uncensored-FP8 (the original model)
+tags: [uncensored]
+arch: glm5-next
+license: mit
+commercial: true
+license_note: 'DogContext''s re-quantization of orcarouter''s abliterated GLM-5.3-Flash-Uncensored, MIT as inherited from zai-org/GLM-5.3-Flash; refusals are largely removed - lawful use is on the user.'
+title: GLM-5.3-Flash uncensored IQ2 · fast (tg ~22-27; skips cold low-weight experts) · 64K context (both GPUs)
+summary: 'The uncensored GLM-5.3-Flash at IQ2 with one approximation on: a routed expert that is not on the cards and carries under a tenth of its token''s routing weight is left out instead of being copied up. About tg 22-27 against 18-22 for the exact card (+23-28%) at 96.3% agreement with it, where the same weights on another GPU order agree 97.4%; prompt reading is exact.'
+about: "glm-5.3-flash-uncensored's file and settings with NS_GLM_STANDIN=zero: a decode pass (one token, the draft block's verify rows, copy drafts' rows) leaves out a routed expert held only in pinned host memory whose share of every row's routing weight is under 0.1 (NS_GLM_STANDIN_SKIP), so it is never copied up, and the next layer's prefetch skips such guesses. About half of the IQ2 file's 12,096 experts sit in host memory at 64K; 6% of a token's routed uses miss the cards and cost about a fifth of decode. Prompt reading stays exact (it reads host-memory experts in place). Agreement with the exact card, token by token over 2,483 held-out positions: 96.3% (the same weights through another GPU order: 97.4%); tg 22.4 / 27.4 / 26.8 / 26.8 against 18.2 / 21.7 / 21.8 / 20.9 (server, greedy: a 5K-token document / code / chat / a 900-token edit), the long story clean. Copy drafts stay on (+17% on the edit); with them a greedy text can differ from run to run (the copy planner times itself, and which experts are left out follows the passes' rows) - NS_GLM_ECHO=0 makes it repeat. A bar of 0.15 (NS_GLM_STANDIN_SKIP) is ~6% faster at 95.1%. docs/ports/glm53-reap50.md, Stand-ins."
+gpus: '0,1'                     # as glm-5.3-flash-uncensored is served (its registry entry: B70 first)
+ctx: '65536'
+tools: true                     # GLM's <tool_call> form: nextsycl_tok::glm_chat / glm_tool_calls
+tasks: false
+env: {NS_GLM_STANDIN: zero, NS_GLM_STANDIN_SKIP: '0.1'}   # 2026-12-27: cold low-weight experts left out (decode only; copy drafts stay on)
+silo:                           # kernels/llm/glm5next/silo
+  name: glm5next
+  required: true
+files:
+  model: glm53-iq2-ds4
+guide: guides/chat.md

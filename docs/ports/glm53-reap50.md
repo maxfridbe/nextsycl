@@ -732,7 +732,7 @@ show nothing (0.4, every host expert) and one leans the other way (0.1); with fo
 30 of the 42 MoE layers, so it cannot give back what leaving the expert out loses. Hence no A/B and no card (step 4 was "if it
 works").
 
-**Leaving cold experts out is worth a look on its own** (not asked for as a card; no card file written, nothing registered):
+**Leaving cold experts out is worth a look on its own** (made into the -fast cards below, not registered):
 on the IQ2 64K card a bar of 0.1 gives tg 26.22 / 25.93 against the exact card's 21.22 / 21.48 (+21-24%) at 96.26% / 96.41%
 agreement (the noise floor 97.42%), 0.2 gives +30% at 93.5-93.8%; the copies up of host-memory experts and the prefetch of guesses that would be left out are
 what it saves. On REAP 64K the room is small (+6.7% at 0.2: few experts are off the cards, and the switch turns copy drafts off,
@@ -747,10 +747,84 @@ Dropped:
 - **The long story** was run anyway (above): no collapse with either.
 
 Left:
-- Copy drafts stay off under the switch (as on DeepSeek: which experts are taken follows the placement, so copies would move
-  the text); on REAP they were worth more than the switch saves. Letting them run beside `NS_GLM_STANDIN=zero` is the next
-  measurement if a fast GLM card is wanted.
+- Copy drafts were off under the switch in these measurements; the -fast cards below turn them back on in `zero` mode.
 - The prompt pass is untouched (it reads host-slot experts in place); the switch is decode only.
 - Reproduce: `/var/mnt/4TBSSD/sti-work` on hardac1 (`glmgen.sh`, `glmaud.sh`, `glmaudtab.sh` with `REF=`, `fit-glm.sh`,
   `glmspec.sh`, `bench/abglm.sh`), outputs in `glm/` (`gen/`, `aud/`, `fit/`, `spec/`), the capture `glm/cap-unc/` (84 GB,
   deletable), the fit `st/glm-unc-low-r8.bin` (905 MB).
+
+### -fast cards (2026-12-27): cold experts left out
+
+At the user's word ("make a -fast for glm too, see if 256k context possible"): two card files, not registered,
+`model-cards/llm/glm-5.3-flash-uncensored-fast.yml` (64K, B70 first as the base card is served) and
+`glm-5.3-flash-uncensored-256k-fast.yml` (256K + a 32K chat), each the base card with `NS_GLM_STANDIN=zero` and
+`NS_GLM_STANDIN_SKIP=0.1`. Copy drafts now stay on in `zero` mode (`sti.rs`, `engine.rs`'s echo rows: which experts a pass
+leaves out already depends on its rows and the placement, as with the draft block's verify rows; a stand-in FILE still turns
+them off). With the switch unset nothing changed: the one changed line is `sti.is_none()` -> `sti.is_none_or(no file)`, and
+unset both read `true`.
+
+**Agreement** (the two held-out sets, 2,483 positions; the references the 64K exact card's runs - the 256K card's exact
+numbers are the same, only its placement differs; the floor 97.42% on set 1):
+
+| setting | set 1 | set 2 | both | audit tg (set 1 / 2) |
+|---|---|---|---|---|
+| 64K, bar 0.1 | 96.26% | 96.41% | **96.34%** | 26.21 / 25.93 (exact 21.22 / 21.48) |
+| 64K, bar 0.15 | 95.10% | 95.16% | 95.13% | 27.73 / 27.51 |
+| 256K, bar 0.1 | 95.26% | 95.86% | **95.57%** | 26.17 / 26.01 |
+
+(The audit sets take no copy step - set 1's exact run took none either - so these hold with copy drafts on or off.) Bar 0.15
+is ~6% faster than 0.1 for 1.2 points: a trade, not clearly better; the cards ship 0.1.
+
+**Speed** (test servers, each card's registered env and GPUs - the 64K card B70 first as served, the 256K card B65 first -
+`--parallel 2`, greedy at effort low; two interleaved rounds, round 1 exact / fast without copy drafts (`NS_GLM_ECHO=0`) /
+fast with them, then 256K the same, round 2 the reverse; tg round 1 / round 2, pp of the 5K-token document):
+
+| task | 64K exact | 64K fast, no copies | **64K fast** | 256K exact | 256K fast, no copies | **256K fast** |
+|---|---|---|---|---|---|---|
+| doc5k | 18.12 / 18.19, pp 621 | 22.87 / 22.91, pp 632 | **22.39 / 22.34**, pp 626 | 16.59 / 16.70, pp 618 | 22.08 / 21.14, pp 633 | **21.28 / 21.75**, pp 624 |
+| code | 21.66 / 21.75 | 27.64 / 27.74 | **26.74 / 27.97** | 21.64 / 21.74 | 26.67 / 26.66 | **28.04 / 27.05** |
+| chat | 21.79 / 21.88 | 26.60 / 26.71 | **26.45 / 27.22** | 21.56 / 21.58 | 26.49 / 26.91 | **26.80 / 27.11** |
+| edit900 | 20.80 / 20.91 | 22.89 / 22.97 | **26.76 / 26.74** | 20.00 / 19.91 | 22.43 / 22.51 | **25.90 / 25.15** |
+| gain over exact (means) | | +26 / +28 / +22 / +10% | **+23 / +26 / +23 / +28%** | | +30 / +23 / +24 / +13% | **+29 / +27 / +25 / +28%** |
+
+Copy drafts win the edit (+17% / +14% over the same cards without them) and are within ~3% either way on the rest, so the cards
+keep them. Their cost: with copy drafts on, a fast card's greedy text is not the same from run to run (code, chat and the edit
+differed between the rounds; without copies every text repeated byte for byte) - the copy planner decides by measured times,
+and a copy step's rows change which experts a pass leaves out. The exact cards' texts repeated byte for byte between the rounds (copies change no token there).
+`NS_GLM_ECHO=0` on a fast card buys repeatable text for the edit's 14-17%.
+
+
+**256K: possible.** `llm generate` of the 256K cards with the server's reserve (`--ctx 294920` = 262,144 + 32,768 + the
+pool rows), a 171,396-token prompt (six port notes, the GLM REAP notes in the middle) asking for one table's numbers and a
+summary:
+
+| card | pp | tg after it (256 out) | the answer | off-card uses a decode token | left out |
+|---|---|---|---|---|---|
+| exact 256K | 1,034.0 | 17.17 | "111 GB/s; 324 GB/s" and a right summary | 40.2 (12% of 336) | - |
+| 256K-fast | 1,034.8 | 20.20 (+17.6%) | the same numbers, a right summary | 26.7 | 5,027 (19.6 a token) |
+
+The prompt reads the same (prompt passes are exact and untouched). Through both runs MemAvailable stayed at 11-12 GiB at the
+least (from 57 at idle), and the cards held 31,883 / 31,783 of 32,768 MiB (B70 / B65) from load to the end - 0.86 / 0.96 GiB
+free, under the 1.5 GiB rule: the engine fills VRAM with expert slots (what is free less 3 GiB, then the prompt arena's memory lent
+to experts) and the 256K session's cache comes out of what is left; the exact 256K card does the same (the -fast setting moves
+no memory). The 64K cards keep ~2.6 GiB free. Off the cards at 256K: 26.9 routed uses a token at short context (8.0%, against 20.9 /
+6.2% at 64K; step 1, one token a pass), 40.2 a generated token after the long prompt (the draft block on: its verify rows bring
+their own experts) - where the -fast card leaves 19.6 a token out and still fetches 26.7.
+
+**The long story** (the orchard story, max 3,000 tokens, the fast cards with copies): 64K-fast 3,000 tokens (the limit),
+2,334 words, unique-word ratio 0.356, 5-gram repeats 0.000 (per 400 words 0.57 / 0.61 / 0.55 worst), tg 24.93; 256K-fast
+3,000, 2,393 words, 0.327, 0.003 (0.55 / 0.57 / 0.51), tg 24.95 - against the exact card's 2,296 words, 0.341, 0.004: clean.
+
+**Switched off.** The change reads the same with the switch unset (above), so only the base IQ2 card was rerun against the
+baseline build: doc5k, code, chat and edit900 the baseline's bytes, tg 18.18 / 21.73 / 21.87 / 20.88 against 18.18 / 21.73 /
+21.86 / 20.87; `spec-check` 0 of 78 rows at 2-row passes and 0 of 264 at 8 (0.00e0).
+
+**The cards registered in the build copy only** (`~/src/nextsycl-sti/registry.json`, entries made from the card files; the
+production registry, cards and units untouched): a test server of each from its entry - the 64K card (B70 first) chat tg 26.20,
+code 26.92; the 256K card (B65 first) chat 24.97, code 26.55; the load log names the switch (`NS_GLM_STANDIN=zero: decode leaves out a host-memory expert under 0.1
+...`).
+
+Reproduce: `/var/mnt/4TBSSD/sti-work` on hardac1 - `jobs-gf1.txt` (audits), `jobs-gf2.txt` (the long prompt,
+`prompts/long200k.txt`, with `memlog.sh`'s memory and VRAM log in `glm/fast/`), `jobs-gf3.txt` / `jobs-gf4.txt` (the two A/B
+rounds), `jobs-gf5.txt` (stories), `jobs-gf6.txt` / `jobs-gf7.txt` (switched off, the build-copy registry servers);
+`glmgen.sh` takes `CTXO=` for the server's reserve, `bench/srv.sh` takes the registry's GPUs (`REGFILE=`, `GPUO=`).
