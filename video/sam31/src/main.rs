@@ -1,15 +1,63 @@
+mod stream;
 use image::imageops::{resize, FilterType};
 use nextsycl_video_sam31::Model;
 use std::path::Path;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if args
+        .get(2)
+        .is_some_and(|s| s == "--session" || s == "--video")
+    {
+        let path = args
+            .get(3)
+            .ok_or("expected CHECKPOINT --session INPUT or CHECKPOINT --video INPUT CONCEPT")?;
+        let concept = if args[2] == "--video" {
+            Some(args.get(4).ok_or("missing concept")?.as_str())
+        } else {
+            None
+        };
+        return Ok(stream::run(Path::new(&args[1]), Path::new(path), concept)?);
+    }
     if args.len() < 5 {
         return Err(
-            "usage: nextsycl-video-sam31 CHECKPOINT IMAGE MASK.png X,Y,+ [X,Y,- ...]".into(),
+            "usage: nextsycl-video-sam31 CHECKPOINT IMAGE MASK.png X,Y,+ [X,Y,- ...] | --text CONCEPT MERGES".into(),
         );
     }
     let rgb = image::open(&args[2])?.to_rgb8();
     let (w, h) = rgb.dimensions();
+    if args[4] == "--text" {
+        let concept = args.get(5).ok_or("expected --text CONCEPT MERGES")?;
+        let merges = args.get(6).ok_or("missing merges.txt")?;
+        let model = Model::open(Path::new(&args[1]), 0)?;
+        let dump = args.get(7).map(Path::new);
+        let det = model.detect(
+            &resize(&rgb, 1008, 1008, FilterType::Triangle),
+            Path::new(merges),
+            concept,
+            0.4,
+            &mut |_| Ok(()),
+            dump,
+        )?;
+        let mut union = image::GrayImage::new(w, h);
+        for d in det {
+            eprintln!("score {} box {:?}", d.score, d.bbox);
+            let m = nextsycl_video_sam31::mask(
+                nextsycl_video_sam31::Prediction {
+                    logits: d.logits,
+                    scores: vec![],
+                    object: 1.,
+                    index: 0,
+                },
+                w,
+                h,
+            );
+            for (a, b) in union.iter_mut().zip(m.iter()) {
+                *a |= *b;
+            }
+        }
+        union.save(&args[3])?;
+        return Ok(());
+    }
     let mut points = Vec::new();
     for arg in &args[4..] {
         let parts: Vec<_> = arg.split(',').collect();

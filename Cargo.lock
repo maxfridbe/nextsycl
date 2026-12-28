@@ -2029,6 +2029,7 @@ name = "nextsycl-video-sam31"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "fancy-regex",
  "image",
  "nextsycl-core",
  "nextsycl-gguf",

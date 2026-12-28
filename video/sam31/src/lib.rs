@@ -1,6 +1,14 @@
-//! Native SAM 3.1 interactive frame path. All feature maps are channels-last.
+//! Native SAM 3.1 segmentation and tracking. All feature maps are channels-last.
+mod association;
+mod geometry;
+mod session;
+pub use session::Session;
+mod tracker;
+pub use detector::Detection;
+mod detector;
 mod ffi;
 mod job;
+mod tokenizer;
 mod weights;
 use ffi::check;
 pub use job::{kind, mask, selftest};
@@ -74,7 +82,11 @@ impl Model {
         let w = self.weight(&format!("{p}.weight"), c)?;
         let b = self.weight(&format!("{p}.bias"), c)?;
         let y = self.buf(x.floats())?;
-        let eps = if c == 64 { 1e-6 } else { 1e-5 };
+        let eps = if c == 64 || p.contains("maskmem_backbone") || p.contains("mask_downscaling") {
+            1e-6
+        } else {
+            1e-5
+        };
         // SAFETY: the row count is derived from x and both affine vectors have c elements.
         check(unsafe {
             (self.api.norm)(
@@ -212,7 +224,18 @@ impl Model {
         )
     }
     fn neck(&self, x: &B, i: usize) -> Result<B> {
-        let p = format!("{V}.interactive_convs.{i}");
+        let z = self.pyramid(x, i, "interactive_convs")?;
+        if i == 2 {
+            self.add(
+                &z,
+                &self.weight("tracker.model.interactivity_no_mem_embed", 256)?,
+            )
+        } else {
+            self.linear(&z, &format!("{D}.conv_s{i}"), 256, 32 << i)
+        }
+    }
+    fn pyramid(&self, x: &B, i: usize, branch: &str) -> Result<B> {
+        let p = format!("{V}.{branch}.{i}");
         let side = 288 >> i;
         let z = match i {
             0 => {
@@ -235,14 +258,7 @@ impl Model {
             2304,
             256,
         )?;
-        if i == 2 {
-            self.add(
-                &z,
-                &self.weight("tracker.model.interactivity_no_mem_embed", 256)?,
-            )
-        } else {
-            self.linear(&z, &format!("{D}.conv_s{i}"), 256, 32 << i)
-        }
+        Ok(z)
     }
     fn attention(&self, p: &str, q: &B, k: &B, v: &B, width: usize) -> Result<B> {
         let q = self.linear(q, &format!("{p}.q_proj"), 256, width)?;
@@ -255,8 +271,8 @@ impl Model {
             256,
         )
     }
-    fn transform(&self, t: &B, pe: &B, mut x: B) -> Result<(B, B)> {
-        let p = format!("{D}.transformer");
+    fn transform(&self, decoder: &str, t: &B, pe: &B, mut x: B) -> Result<(B, B)> {
+        let p = format!("{decoder}.transformer");
         let mut q = t.view(0, t.len)?;
         for i in 0..2 {
             let l = format!("{p}.layers.{i}");
@@ -339,11 +355,17 @@ impl Model {
         if let Some(dir) = dump {
             save(dir, "trunk", &trunk.to_f32()?)?;
         }
-        let hi = self.neck(&trunk, 0)?;
-        let mid = self.neck(&trunk, 1)?;
+        self.interactive_frame(&trunk, None)
+    }
+    fn interactive_frame(&self, trunk: &B, prior: Option<&[f32]>) -> Result<Frame<'_>> {
+        let hi = self.neck(trunk, 0)?;
+        let mid = self.neck(trunk, 1)?;
         let x = self.add(
-            &self.neck(&trunk, 2)?,
-            &self.weight(&format!("{P}.no_mask_embed.weight"), 256)?,
+            &self.neck(trunk, 2)?,
+            &match prior {
+                Some(v) => self.dense_mask(self.put(v)?)?,
+                None => self.weight(&format!("{P}.no_mask_embed.weight"), 256)?,
+            },
         )?;
         Ok(Frame {
             model: self,
@@ -357,9 +379,12 @@ impl Model {
         &self,
         frame: &Frame<'_>,
         points: &[(f32, f32, bool)],
+        bbox: Option<[f32; 4]>,
         dump: Option<&Path>,
     ) -> Result<Prediction> {
-        validate(points)?;
+        if bbox.is_none() || !points.is_empty() {
+            validate(points)?;
+        }
         let g = read(
             &self.w,
             &format!("{P}.pe_layer.positional_encoding_gaussian_matrix"),
@@ -394,12 +419,29 @@ impl Model {
                     .map(|(v, b)| v + b),
             );
         }
-        tokens.extend(read(
-            &self.w,
-            &format!("{P}.not_a_point_embed.weight"),
-            256,
-        )?);
+        if let Some([x, y, r, b]) = bbox {
+            for (u, v, label) in [(x, y, 2), (r, b, 3)] {
+                let bias = read(
+                    &self.w,
+                    &format!("{P}.point_embeddings.{label}.weight"),
+                    256,
+                )?;
+                tokens.extend(
+                    encode((u + 0.5) / 1008., (v + 0.5) / 1008.)
+                        .iter()
+                        .zip(bias)
+                        .map(|(v, b)| v + b),
+                );
+            }
+        } else {
+            tokens.extend(read(
+                &self.w,
+                &format!("{P}.not_a_point_embed.weight"),
+                256,
+            )?);
+        }
         let (t, x) = self.transform(
+            D,
             &self.put(&tokens)?,
             &self.put(&pe)?,
             frame.x.view(0, frame.x.len)?,
@@ -425,7 +467,10 @@ impl Model {
         if let Some(dir) = dump {
             save(dir, "masks", &masks)?;
         }
-        let index = if points.len() == 1 {
+        let single = &masks[..288 * 288];
+        let inner = single.iter().filter(|&&v| v > 0.05).count();
+        let outer = single.iter().filter(|&&v| v > -0.05).count();
+        let index = if (points.len() == 1 && bbox.is_none()) || inner * 100 < outer * 98 {
             (1..4)
                 .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
                 .unwrap()
@@ -463,7 +508,7 @@ pub struct Frame<'a> {
 impl Frame<'_> {
     /// Independent prompts. Each point is (x,y,foreground) in 1008-square coordinates.
     pub fn predict(&self, points: &[(f32, f32, bool)], dump: Option<&Path>) -> Result<Prediction> {
-        self.model.decode(self, points, dump)
+        self.model.decode(self, points, None, dump)
     }
 }
 fn validate(points: &[(f32, f32, bool)]) -> Result<()> {
@@ -490,6 +535,66 @@ mod tests {
         assert!(validate(&[(0., 1007., true), (1007., 0., false)]).is_ok());
         assert!(validate(&[(1., 1., false); 257]).is_err());
     }
+    pub(super) fn compare(dir: &Path, output: &Path, actual: &str, expected: &str, count: usize) {
+        let load = |p: std::path::PathBuf| {
+            std::fs::read(p)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|a| f32::from_le_bytes(*a) as f64)
+                .collect::<Vec<_>>()
+        };
+        let a = load(output.join(actual));
+        let b = load(dir.join(expected));
+        assert_eq!(a.len(), count);
+        assert_eq!(b.len(), count);
+        let rel = (a.iter().zip(&b).map(|(x, y)| (x - y).powi(2)).sum::<f64>()
+            / b.iter().map(|x| x * x).sum::<f64>())
+        .sqrt();
+        let flips = a
+            .iter()
+            .zip(&b)
+            .filter(|(x, y)| (**x > 0.) != (**y > 0.))
+            .count();
+        eprintln!("{expected} relative L2 {rel}, sign flips {flips}");
+        assert!(rel < 1e-4);
+        if actual == "selected.bin"
+            || actual == "masks.bin"
+            || actual == "best.bin"
+            || actual == "propagated.bin"
+        {
+            assert!(flips <= 4);
+        }
+    }
+    #[test]
+    #[ignore = "requires CPU text fixture, merges.txt and exclusive GPU access"]
+    fn text_parity() -> Result<()> {
+        let dir = std::path::PathBuf::from(std::env::var_os("SAM31_REFERENCE").unwrap());
+        let checkpoint = std::path::PathBuf::from(std::env::var_os("SAM31_CHECKPOINT").unwrap());
+        let model = Model::open(&checkpoint, 0)?;
+        let rgb = image::open(dir.join("input.ppm")).map_err(err)?.to_rgb8();
+        let output = dir.join("native");
+        std::fs::create_dir_all(&output).map_err(err)?;
+        let det = model.detect(
+            &rgb,
+            &checkpoint.with_file_name("merges.txt"),
+            "red circle",
+            0.4,
+            &mut |_| Ok(()),
+            Some(&output),
+        )?;
+        assert_eq!(det.len(), 1);
+        for (name, count) in [
+            ("text.bin", 1024),
+            ("memory.bin", 5184 * 256),
+            ("scores.bin", 200),
+            ("best.bin", 288 * 288),
+        ] {
+            compare(&dir, &output, name, name, count);
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "requires SAM31_CHECKPOINT, SAM31_REFERENCE and exclusive GPU access"]
     fn interactive_parity() -> Result<()> {
@@ -500,43 +605,31 @@ mod tests {
         let output = dir.join("native");
         std::fs::create_dir_all(&output).map_err(err)?;
         let frame = model.encode(&rgb, Some(&output))?;
-        let compare = |actual: &str, expected: &str, count: usize| {
-            let load = |p: std::path::PathBuf| {
-                std::fs::read(p)
-                    .unwrap()
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|a| f32::from_le_bytes(*a) as f64)
-                    .collect::<Vec<_>>()
-            };
-            let a = load(output.join(actual));
-            let b = load(dir.join(expected));
-            assert_eq!(a.len(), count);
-            assert_eq!(b.len(), count);
-            let rel = (a.iter().zip(&b).map(|(x, y)| (x - y).powi(2)).sum::<f64>()
-                / b.iter().map(|x| x * x).sum::<f64>())
-            .sqrt();
-            let flips = a
+        compare(&dir, &output, "trunk.bin", "trunk.bin", 5184 * 1024);
+        let geo = geometry::Geometry::parse(
+            &serde_json::json!({"bounding_boxes":[[0.25,0.25,0.5,0.5]],"example_points":[[0.875,0.125]],"example_labels":[0]}),
+        )?;
+        let trunk = model.put(
+            &std::fs::read(dir.join("trunk.bin"))
+                .map_err(err)?
+                .as_chunks::<4>()
+                .0
                 .iter()
-                .zip(&b)
-                .filter(|(x, y)| (**x > 0.) != (**y > 0.))
-                .count();
-            eprintln!("{expected} relative L2 {rel}, sign flips {flips}");
-            assert!(rel < 1e-4);
-            if actual == "masks.bin" {
-                assert!(flips <= 4);
-            }
-        };
-        compare("trunk.bin", "trunk.bin", 5184 * 1024);
+                .map(|a| f32::from_le_bytes(*a))
+                .collect::<Vec<_>>(),
+        )?;
+        let examples = model.geometry_tokens(&model.pyramid(&trunk, 2, "convs")?, &geo)?;
+        save(&output, "examples", &examples.to_f32()?)?;
+        compare(&dir, &output, "examples.bin", "examples.bin", 3 * 256);
         let a = frame.predict(&[(480., 500., true)], Some(&output))?;
         assert_eq!(a.index, 2);
         assert!(a.object > 0.);
-        compare("masks.bin", "masks.bin", 4 * 288 * 288);
+        compare(&dir, &output, "masks.bin", "masks.bin", 4 * 288 * 288);
         let b = frame.predict(&[(855., 180., true), (480., 500., false)], Some(&output))?;
-        assert_eq!(b.index, 0);
+        save(&output, "selected", &b.logits)?;
+        compare(&dir, &output, "selected.bin", "selected.bin", 288 * 288);
         assert!(b.object > 0.);
-        compare("masks.bin", "second.bin", 4 * 288 * 288);
+        compare(&dir, &output, "masks.bin", "second.bin", 4 * 288 * 288);
         Ok(())
     }
 }

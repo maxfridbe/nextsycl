@@ -789,9 +789,11 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   `NS_HARU_SPEAK_FIRST`, `NS_HARU_DRY`, `NS_HARU_PROFILE`, `NS_HARU_VOICE_CACHE` (`cache.rs`: a call's prompt - card and
   saved voice - kept on the host, so a repeat call starts at once).
 
-## SAM 3.1 interactive frames
+## SAM 3.1 segmentation and tracking
 
-`video/sam31` implements the `segment` job for a single PNG and pixel clicks. Its 32-block vision transformer uses axial rotary positions and global attention every eighth block. The three interactive feature maps stay on the GPU for repeated prompts within a Rust frame. The job returns one binary PNG. It has no clip generator, text detector or temporal tracker. See [inputs, checkpoint and parity](../reference/sam31/README.md).
+`video/sam31` implements `segment` for one PNG, `track` for ordered PNG frames and `session` for interactive corrections. Its 32-block vision transformer uses axial rotary positions and global attention every eighth block. The three interactive feature maps stay on the GPU for repeated prompts within a Rust frame. The text path encodes a concept once, fuses it with each frame and decodes instance masks. The tracker uses 16 slots per bucket, a conditioning frame, six recent spatial memories and up to 16 frames of object pointers. A session holds mask anchors and a bounded history of recent logits. Its independent forward and backward passes support edits, removal and occlusion recovery. The SYCL geometry encoder samples point features and uses adaptive ROIAlign for example boxes. The standalone client accepts local files and streams JSON results. Registered jobs use inline PNGs. It uses one GPU and the video job contract, with no engine-specific environment options or clip generation.
+
+On an Arc Pro B70 the initial FP32 standalone build took 3.108 seconds for one 1008×1008 synthetic image and one click, including startup and output. The final B70 reference run had no sign differences for the selected mask, the top text mask or the one-step propagated mask. See [inputs, settings, commands and parity checks](../reference/sam31/README.md).
 
 ## The 3D engines
 

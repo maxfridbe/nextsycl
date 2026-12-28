@@ -35,6 +35,7 @@ prompt = load(
 )
 decoder = load(
     MaskDecoder(
+        dynamic_multimask_via_stability=True,
         transformer_dim=256,
         transformer=TwoWayTransformer(2, 256, 8, 2048),
         use_high_res_features=True,
@@ -132,3 +133,7 @@ s, d = prompt(
 m, iou, _, obj = decoder.predict_masks(im, prompt.get_dense_pe(), s, d, False, hi)
 print(iou, obj)
 m.numpy().tofile(out / "second.bin")
+# Verify the actual single-output stability fallback independently of raw candidates.
+selected, _, _, _ = decoder(im, prompt.get_dense_pe(), s, d, False, False, hi)
+selected.numpy().tofile(out / "selected.bin")
+print("selected", (m == selected).flatten(2).all(-1).nonzero().tolist())

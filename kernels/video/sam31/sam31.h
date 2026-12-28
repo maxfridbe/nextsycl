@@ -11,4 +11,18 @@ int ns_video_sam31_spatial(ns_gpu *, const float *, float *, int, int, int);
 // Scratch contains Q, K, V, attended Q and the score matrices.
 int ns_video_sam31_attention(ns_gpu *, const float *, const float *, const float *, float *, float *, int, int, int,
                              int);
+
+int ns_video_sam31_attention_ex(ns_gpu *, const float *, const float *, const float *, float *, float *, int, int, int,
+                                int, int, const float *);
+int ns_video_sam31_fpn(ns_gpu *, const float *, const float *, float *, int);
+int ns_video_sam31_group(ns_gpu *, const float *, const float *, const float *, float *, int);
+}
+extern "C" {
+int ns_video_sam31_down(ns_gpu *, const float *, float *, int, int, int);
+int ns_video_sam31_depth(ns_gpu *, const float *, const float *, const float *, float *);
+int ns_video_sam31_sample(ns_gpu *, const float *, const float *, float *, int, int);
+int ns_video_sam31_pack(ns_gpu *, const float *, float *, int, int);
+int ns_video_sam31_mux(ns_gpu *, const float *, float *, int, int);
+int ns_video_sam31_rope(ns_gpu *, float *, int);
+int ns_video_sam31_scale(ns_gpu *, float *, const float *);
 }

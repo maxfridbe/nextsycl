@@ -3,9 +3,9 @@ kind: video
 arch: sam31
 family: SAM
 released: 2026-03-27
-title: SAM 3.1 interactive frame segmentation
-summary: 'Select an object with foreground and background points on a single frame. The segment job returns a binary mask and requires access to the gated Meta checkpoint.'
-about: 'The interactive path of Meta SAM 3.1. Use video job segment with a PNG and pixel coordinates. Text prompts, temporal tracking and clip generation are unsupported.'
+title: SAM 3.1 segmentation and tracking
+summary: 'Find objects with text, visual examples, clicks or boxes. Return a mask for each object and track it through an ordered PNG sequence.'
+about: 'Use video job segment for one PNG or track for a sequence. Use session to edit masks and propagate in either direction. Text uses the gated checkpoint and CLIP merges. A binary mask can seed a track. This engine does not generate clips.'
 license: SAM License
 license_note: 'Request access from Meta on Hugging Face. See https://huggingface.co/facebook/sam3.1/blob/main/LICENSE'
 gpus: '0'
@@ -17,4 +17,11 @@ files:
     size: 3502755717
     sha256: 0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6
     path: sam3.1/sam3.1_multiplex.pt
+  merges:
+    key: sam31-merges
+    url: https://huggingface.co/facebook/sam3.1/resolve/daa63191845a41281374e725f4c9e51c7a824460/merges.txt
+    gated: https://huggingface.co/facebook/sam3.1
+    size: 524619
+    sha256: 9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a
+    path: sam3.1/merges.txt
 guide: guides/sam31.md
