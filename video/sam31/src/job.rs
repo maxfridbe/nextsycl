@@ -146,6 +146,52 @@ pub(super) fn image(data: &Value) -> Result<image::RgbImage> {
     let rgb = reader.decode().map_err(err)?.to_rgb8();
     Ok(rgb)
 }
+impl Model {
+    /// tooling/gate.sh uses the selected FP32 logits and final mask as its exact check.
+    /// Only the standalone client writes these bytes. Job inputs never name output paths.
+    pub fn gate(&self, spec: &Value) -> Result<(Vec<u8>, Vec<u8>)> {
+        use image::imageops::{resize, FilterType};
+        let rgb = image(&spec["png"])?;
+        let clicks = points(&spec["points"], &rgb)?;
+        let input = resize(&rgb, 1008, 1008, FilterType::Triangle);
+        // Warm both stages before timing. Synchronize the queue at the stage boundary.
+        self.encode(&input, None)?.predict(&clicks, None)?;
+        self.gpu.sync()?;
+        let start = Instant::now();
+        let frame = self.encode(&input, None)?;
+        self.gpu.sync()?;
+        let encode = start.elapsed().as_secs_f64();
+
+        // Amortize timer noise over independent prompts on the same feature pyramid.
+        const RUNS: usize = 32;
+        let start = Instant::now();
+        let pred = frame.predict(&clicks, None)?;
+        for _ in 1..RUNS {
+            frame.predict(&clicks, None)?;
+        }
+        self.gpu.sync()?;
+        let decode = start.elapsed().as_secs_f64();
+        if !pred.object.is_finite() || pred.logits.iter().any(|v| !v.is_finite()) {
+            return Err(Error("non-finite gate prediction".into()));
+        }
+        let pixels = pred.logits.len();
+        let logits = pred.logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mask = mask(pred, rgb.width(), rgb.height()).into_raw();
+        if !mask.contains(&255) || !mask.contains(&0) {
+            return Err(Error(
+                "gate fixture needs both foreground and background".into(),
+            ));
+        }
+        // The gate reads two rates spelled tok/s, as for HunyuanVideo.
+        eprintln!(
+            "[prompt 5184 image patches in {encode:.4} s ({:.1} tok/s)]",
+            5184. / encode
+        );
+        eprintln!("[prompt {RUNS} masks of {pixels} pixels in {decode:.4} s ({:.1} tok/s)] (thousands of mask pixels/s)", (RUNS * pixels) as f64 / 1000. / decode);
+        Ok((logits, mask))
+    }
+}
+
 fn png(mask: &image::GrayImage) -> Result<String> {
     let mut buf = Cursor::new(Vec::new());
     mask.write_to(&mut buf, image::ImageFormat::Png)

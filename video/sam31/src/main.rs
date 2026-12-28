@@ -4,6 +4,23 @@ use nextsycl_video_sam31::Model;
 use std::path::Path;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if args.get(2).is_some_and(|s| s == "--gate") {
+        let [_, checkpoint, _, gpu, fixture, logits, lpath, generated, gpath] = args.as_slice()
+        else {
+            return Err(
+                "expected CHECKPOINT --gate GPU FIXTURE --logits-out FILE --gen-out FILE".into(),
+            );
+        };
+        if logits != "--logits-out" || generated != "--gen-out" || lpath == gpath {
+            return Err("expected separate --logits-out and --gen-out files".into());
+        }
+        let spec = serde_json::from_slice(&std::fs::read(fixture)?)?;
+        let model = Model::open(Path::new(checkpoint), gpu.parse()?)?;
+        let (scores, mask) = model.gate(&spec)?;
+        std::fs::write(lpath, scores)?;
+        std::fs::write(gpath, mask)?;
+        return Ok(());
+    }
     if args
         .get(2)
         .is_some_and(|s| s == "--session" || s == "--video")

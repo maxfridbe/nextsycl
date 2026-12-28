@@ -90,10 +90,11 @@ running in daily use here, with its speed measured. **Listed**: in the catalog, 
 | `qwen-image-2.1-pruna-8step-lora` | Pruna's 8-step distill (brings its sigmas) | checked |
 | `qwen-image-2.1-pruna-5step-lora` | Pruna's 5-step distill | listed |
 
-**Video** (`nextsycl video`: text, pictures, a voice and other clips to video with sound)
+**Video** (`nextsycl video`: text, pictures, a voice and other clips to video with sound, segmentation and tracking)
 
 | id | model | engine | size | status |
 |---|---|---|---|---|
+| `sam3.1-interactive` | [SAM 3.1](../reference/sam31/README.md) (Meta, gated, SAM License), FP32 multiplex checkpoint and text merges. Select objects by text, example, click, box or mask and edit tracks in either direction | `video/sam31` | 3.3 GiB | checked on the B70 against CPU reference tensors and synthetic masks |
 | `minimax-h3` | MiniMax H3: the 50-block FL2VA DiT in int8 ConvRot (the fastest), the Qwen3-VL 32B text encoder (Q4_K_M), video and audio VAEs, the latent upscaler | `video/h3` | 42.6 GiB | served (H3's own engine moved in; checked against it) |
 | `minimax-h3-q6k`, `-q4km` | the denoiser as a Q6_K / Q4_K_M GGUF: less of the card, longer clips | `video/h3` | 38.5 / 33.6 GiB | served by H3 |
 | `minimax-h3-q8` | the denoiser as a Q8_0 GGUF (a reference form) | `video/h3` | 43.0 GiB | listed |

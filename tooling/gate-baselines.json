@@ -213,7 +213,7 @@
       }
     },
     "video/sam31": {
-      "run": "dist/nextsycl video job segment --model sam3.1-interactive --gpu {gpu} --json @reference/sam31/segment.json --here",
+      "run": "target/release/nextsycl-video-sam31 /var/mnt/4TBSSD/nextsycl-models/sam3.1/sam3.1_multiplex.pt --gate {gpu} reference/sam31/segment.json",
       "mounts": [
         "/var/mnt/4TBSSD/nextsycl-models"
       ],
