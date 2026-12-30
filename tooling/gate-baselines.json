@@ -144,7 +144,25 @@
       "gpus": [
         "0"
       ],
-      "cards": {}
+      "cards": {
+        "arc-pro-b70-256u-32g": {
+          "exact": "fae0a34a4e23b3fb",
+          "pp": 22.1,
+          "tg": 17.66,
+          "device": {
+            "name": "Intel(R) Arc(TM) Pro B70 Graphics",
+            "units": 256,
+            "mhz": 2800,
+            "vram_mb": 32656,
+            "sub_groups": [
+              16,
+              32
+            ]
+          },
+          "host": "local",
+          "recorded": "6e1a11a9 (2026-12-30)"
+        }
+      }
     },
     "video/hunyuanvideo15": {
       "run": "dist/nextsycl video job generate --model hunyuanvideo-1.5-480p-t2v-distilled-q8 --gpu {gpu} --prompt \"A red fox walks through fresh snow in a quiet pine forest at dawn, its breath visible in the cold air, the camera tracking slowly beside it.\" --width 848 --height 480 --seconds 1 --steps 4 --seed 7 --out gate-out/hv15.mp4 --here",

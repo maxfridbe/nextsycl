@@ -42,7 +42,7 @@ for a chat model. Measured speeds: tg (token generation, decode) / pp (prompt pr
 
 | id | model | speed |
 |---|---|---|
-| `gemma-4-31b-it`, `gemma-4-novelist-eclipse-31b`, `gemma-4-31b-it-ara-heretic` | [Gemma 4 dense 31B](reference/gemma4/README.md) Q4_K_M, text and tools, 8192 tokens | IT greedy decode ~20 tok/s (two short prompts run separately, 8 tokens each) |
+| `gemma-4-31b-it`, `gemma-4-novelist-eclipse-31b`, `gemma-4-31b-it-ara-heretic` | [Gemma 4 dense 31B](reference/gemma4/README.md) Q4_K_M, text and tools, 8192 tokens | IT [gate prompt](reference/gemma4/README.md#b70-measurements), tg 17.66 / pp 22.1 tok/s (65 prompt, 128 generated) |
 | `qwen3.8-flash-next-iq2_xs` | **Qwen3.8-Flash-Next** 125B MoE IQ2_XS (MTP drafts) | ~80 tok/s / ~1,200 tok/s, 128K |
 | `qwen3.8-flash-next-coder-iq1_m` | **Qwen3.8-Flash-Next Coder** IQ1_M | ~77 tok/s / ~1,400 tok/s, 128K |
 | `qwen3.8-27b-q4` | **Qwen3.8-27B** dense UD-Q4_K_M (MTP drafts) | 43-49 tok/s, 128K |

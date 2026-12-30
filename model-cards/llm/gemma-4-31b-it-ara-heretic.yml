@@ -15,6 +15,7 @@ ctx: '8192'
 tools: true
 tasks: false
 env: {}
+guide: guides/gemma4.md
 files:
   model:
     key: gemma-4-31b-it-ara-heretic-q4km
