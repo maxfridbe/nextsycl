@@ -175,9 +175,7 @@ loss, code +3-14%. The engine verifies at most 2 rows today (its KDA snapshots).
 - **The DSpark drafter** (phase 2): not ported. On this engine it would pay perhaps +6-13% on code and +1-4% on chat
   (the bound above, at the published acceptance lengths, two drafts a step), and it needs a new drafter engine (llama.cpp-xylo's `dspark.cpp`, `common/speculative.cpp`)
   plus 6-row verify passes in ling3. Its licence: MIT (the GGUF's `general.license`, inclusionAI/Ling-3.3-flash-dspark).
-- **Vision** (phase 3, `mmproj-Ling-3.3-flash-F16.gguf`): not ported. Pictures take M-RoPE positions (height and width
-  apart from time): the rows reordering here only holds for text (t = h = w), so a vision path needs the per-slot
-  rotation in the MLA's and the indexer's kernels, besides the vision tower itself.
+- **Vision** (phase 3, `mmproj-Ling-3.3-flash-F16.gguf`): ported since - docs/ports/ling33-vision.md.
 - The free-running drift is larger than 3.1's (logits 0.93-0.96 against llama.cpp-xylo, 3.1: 0.975-0.994): the 2-bit
   experts re-rounded without an importance matrix. Teacher-forced, every layer is within 1e-4.
 - Thinking on and tool calls were checked once each through `llm serve` (not against the reference): "What is 17 * 23?
