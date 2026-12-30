@@ -915,6 +915,7 @@ dependencies = [
  "nextsycl-llm-deepseek4",
  "nextsycl-llm-deepseek41",
  "nextsycl-llm-example",
+ "nextsycl-llm-gemma4",
  "nextsycl-llm-glm5next",
  "nextsycl-llm-inkling2",
  "nextsycl-llm-ling3",
@@ -1614,6 +1615,16 @@ dependencies = [
 
 [[package]]
 name = "nextsycl-llm-example"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-core",
+ "nextsycl-gguf",
+ "nextsycl-llm",
+ "nextsycl-tok",
+]
+
+[[package]]
+name = "nextsycl-llm-gemma4"
 version = "0.0.0"
 dependencies = [
  "nextsycl-core",

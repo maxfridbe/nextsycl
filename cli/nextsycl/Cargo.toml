@@ -42,6 +42,7 @@ nextsycl-image-zimage.workspace = true
 nextsycl-image-ideogram.workspace = true
 nextsycl-image-jeveration.workspace = true
 nextsycl-image-janus.workspace = true
+nextsycl-llm-gemma4.workspace = true
 nextsycl-llm-llama.workspace = true
 nextsycl-image-vldescribe.workspace = true
 nextsycl-image-mossimage.workspace = true

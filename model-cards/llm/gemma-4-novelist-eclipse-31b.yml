@@ -1,0 +1,24 @@
+id: gemma-4-novelist-eclipse-31b
+kind: llm
+family: Gemma
+released: 2026-07-05
+arch: gemma4
+license: apache-2.0
+commercial: true
+license_note: 'The source model card lists Apache-2.0.'
+title: 'Gemma 4 Novelist Eclipse 31B Q4_K_M'
+summary: 'Gemma 4 Novelist Eclipse 31B in Q4_K_M for text chat and function calling. One 8192-token session.'
+about: 'Dense Gemma 4 with 60 local and global attention layers. Text only, direct answers.'
+gpus: '0|1'
+vram_gib: 30
+ctx: '8192'
+tools: true
+tasks: false
+env: {}
+files:
+  model:
+    key: gemma-4-novelist-eclipse-31b-q4km
+    url: https://huggingface.co/mradermacher/Gemma-4-Novelist-Eclipse-31B-i1-GGUF/resolve/0684862fab225e2ea16be0660a202926fbbaf8d9/Gemma-4-Novelist-Eclipse-31B.i1-Q4_K_M.gguf
+    size: 19479788576
+    sha256: d9f914f20575d7f72494874546371ca383c53e3c018a06f9175379aa96ac9f96
+    path: gemma-4-novelist-eclipse-31b/Gemma-4-Novelist-Eclipse-31B.i1-Q4_K_M.gguf

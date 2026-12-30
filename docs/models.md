@@ -11,6 +11,7 @@ running in daily use here, with its speed measured. **Listed**: in the catalog, 
 
 | id | model | engine | size | status |
 |---|---|---|---|---|
+| `gemma-4-31b-it`, `gemma-4-novelist-eclipse-31b`, `gemma-4-31b-it-ara-heretic` | Gemma 4 31B dense Q4_K_M, text chat and tool calls on one GPU, up to 8,192 tokens. [Verification](../reference/gemma4/README.md) | `gemma4` | 17.1 / 18.1 / 17.4 GiB | checked (llama.cpp, Arc Pro B70) |
 | `glm-5.3-flash-uncensored`, `-128k`, `-256k` | GLM-5.3-Flash uncensored IQ2, 64K / 128K / 256K context, tool calls (its `<tool_call>` form) | `glm5next` | 89.9 GiB | checked (llama.cpp), served on both cards |
 | `glm-5.3-flash-reap50-iq3m`, `-iq3m-256k`, `-iq3m-512k`, `-iq3m-1m`; `-q3km`, `-iq4xs`, `-q4km` | GLM-5.3-Flash REAP-50 (144 of 288 routed experts kept; patrickbdevaney's fork layout), 64K / 256K / 512K / 1M (needles found at 248K and 1,018K), tool calls; [docs/ports/glm53-reap50.md](ports/glm53-reap50.md) | `glm5next` | 67.2 / 73.4 / 82.0 / 92.5 GiB | IQ3_M served on both cards (spec-check exact); the others listed |
 | `deepseek-r1-iq1s` | DeepSeek-R1 671B UD-IQ1_S, 32K: experts in VRAM, pinned RAM (on the CPU) and the NVMe | `deepseek2` | 130.6 GiB | checked (llama.cpp), served on both cards |

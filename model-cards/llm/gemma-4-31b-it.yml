@@ -1,0 +1,24 @@
+id: gemma-4-31b-it
+kind: llm
+family: Gemma
+released: 2026-03-11
+arch: gemma4
+license: apache-2.0
+commercial: true
+license_note: 'The source model card lists Apache-2.0.'
+title: 'Gemma 4 31B IT Q4_K_M'
+summary: 'Gemma 4 31B IT in Q4_K_M for text chat and function calling. One 8192-token session.'
+about: 'Dense Gemma 4 with 60 local and global attention layers. Text only, direct answers.'
+gpus: '0|1'
+vram_gib: 30
+ctx: '8192'
+tools: true
+tasks: false
+env: {}
+files:
+  model:
+    key: gemma-4-31b-it-q4km
+    url: https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/resolve/c1ac76e99d5513b141e8adde7288b85c3f9c32ec/gemma-4-31B-it-Q4_K_M.gguf
+    size: 18323733440
+    sha256: 38bd64c852c4b460434cc7162fa9bdcf242faf86502581a754cb72956bb17f84
+    path: gemma-4-31b-it/gemma-4-31B-it-Q4_K_M.gguf

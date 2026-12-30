@@ -38,7 +38,8 @@
     ],
     "kernels/llm/glm5next/": [
       "llm/qwen35",
-      "llm/glm5next"
+      "llm/glm5next",
+      "llm/gemma4"
     ]
   },
   "engines": {
@@ -133,6 +134,17 @@
           "recorded": "b190b1c (2026-11-22)"
         }
       }
+    },
+    "llm/gemma4": {
+      "run": "dist/nextsycl llm generate /var/mnt/4TBSSD/nextsycl-models/gemma-4-31b-it/gemma-4-31B-it-Q4_K_M.gguf --ctx 4096 --max 128 --temp 0 --gpu {gpu} --prompt \"Explain, step by step and with a small worked example, how a hash map handles collisions with open addressing and with separate chaining, what load factor means for each, and when you would pick one over the other in a program that stores ten million short strings.\"",
+      "mounts": [
+        "/var/mnt/4TBSSD/nextsycl-models"
+      ],
+      "timeout_s": 600,
+      "gpus": [
+        "0"
+      ],
+      "cards": {}
     },
     "video/hunyuanvideo15": {
       "run": "dist/nextsycl video job generate --model hunyuanvideo-1.5-480p-t2v-distilled-q8 --gpu {gpu} --prompt \"A red fox walks through fresh snow in a quiet pine forest at dawn, its breath visible in the cold air, the camera tracking slowly beside it.\" --width 848 --height 480 --seconds 1 --steps 4 --seed 7 --out gate-out/hv15.mp4 --here",

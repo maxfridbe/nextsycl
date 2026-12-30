@@ -540,7 +540,7 @@ fn typed_args(tools: &[Value], c: &ToolCall) -> Value {
 
 /// The marks that open a tool call in an answer: Qwen's / GLM's / Ripple's block, Mistral's token, Muse's ATEM block,
 /// DeepSeek's DSML blocks (V4.1's, V4's)
-const CALL_MARKS: [&str; 5] = ["<tool_call>", "[TOOL_CALLS]", "<atem:function_calls>", "<\u{ff5c}DSML\u{ff5c} calls>", "<\u{ff5c}DSML\u{ff5c}tool_calls>"];
+const CALL_MARKS: [&str; 6] = ["<|tool_call>", "<tool_call>", "[TOOL_CALLS]", "<atem:function_calls>", "<\u{ff5c}DSML\u{ff5c} calls>", "<\u{ff5c}DSML\u{ff5c}tool_calls>"];
 
 /// Where the answer's first tool call starts (any template's mark), if it has one
 fn call_start(text: &str) -> Option<usize> {

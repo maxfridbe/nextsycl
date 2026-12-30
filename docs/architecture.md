@@ -260,6 +260,10 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
 
 ## The llm engines
 
+- **gemma4** supports the [dense 31B text model](../reference/gemma4/README.md) in Q4_K_M on one GPU.
+  Ten groups of five local layers and one global layer use FP16 KV. The context limit is 8,192 tokens.
+  Tied and separate output heads share one implementation. There are no engine options.
+
 - **glm5next** - GLM-5.3-Flash: KDA + MLA with a DSA indexer, 288 experts (VRAM / pinned host store), MTP.
 - **qwen4exp** - Qwen3.8-Flash-Next (Strata's family: the IQ2_XS general model; the Coder IQ1_M and Swift 1.5 files
   are the same architecture): Gated DeltaNet + QSA, hyper-connections, the hashed PLE, 512 experts, all in VRAM over

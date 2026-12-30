@@ -1,0 +1,12 @@
+[package]
+name = "nextsycl-llm-gemma4"
+description = "Gemma 4 dense 31B text inference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-llm.workspace = true
+nextsycl-tok.workspace = true

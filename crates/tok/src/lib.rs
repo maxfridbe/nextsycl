@@ -3,6 +3,8 @@
 //! regex, each piece's bytes mapped to GPT-2's printable alphabet, then - `ignore_merges` - taken whole when the
 //! vocabulary has it, else merged by rank. No BOS token.
 
+mod gemma4;
+pub use gemma4::gemma4_chat;
 pub mod dsml;
 pub use dsml::{dsml_tool_calls, has_dsml_calls, literal as literal_text, ordered_args, ordered_tools, LIT_CLOSE, LIT_OPEN};
 
@@ -274,10 +276,13 @@ impl Tokenizer {
     /// `from_gguf` with the pre-tokenizer named by the caller: a file whose converter left `tokenizer.ggml.pre` out
     /// (YuE2's GGUF carries Qwen's tiktoken pattern in its own key; its split is `qwen2`'s)
     pub fn from_gguf_as(g: &Gguf, pre: &str) -> Result<Tokenizer, String> {
-        if g.meta("tokenizer.ggml.model").and_then(Value::as_str) != Some("gpt2") {
-            return Err("only byte-level BPE (tokenizer.ggml.model gpt2) is read".into());
-        }
+        let gemma = match g.meta("tokenizer.ggml.model").and_then(Value::as_str) {
+            Some("gemma4") => true,
+            Some("gpt2") => false,
+            other => return Err(format!("unsupported GGUF tokenizer {other:?}")),
+        };
         let (split, pre_splits): (&str, &[&str]) = match pre {
+            _ if gemma => (r"(?s).+", &[]),
             "glm4" | "glm5" | "chatglm-bpe" => (GLM4_SPLIT, &[]),
             "qwen35" | "qwen4" => (QWEN35_SPLIT, &[]),
             "dbrx" => (DBRX_SPLIT, &[]),
@@ -325,6 +330,9 @@ impl Tokenizer {
                 stop.push(*i);
             }
         }
+        if gemma {
+            stop.extend(["<eos>", "<turn|>", "<|tool_response>"].iter().filter_map(|s| ids.get(*s).copied()));
+        }
         stop.sort();
         stop.dedup();
         Ok(Tokenizer {
@@ -338,7 +346,7 @@ impl Tokenizer {
             // llama.cpp takes a piece the vocabulary has whole for GLM's (not the old chatglm-bpe); Qwen's merge by rank
             ignore_merges: matches!(pre, "glm4" | "glm5" | "tekken" | "tekken-num3"),
             tiktoken: false,
-            sentencepiece: false,
+            sentencepiece: gemma,
             prepend: false,
             byte_enc,
             byte_dec,
@@ -480,7 +488,11 @@ impl Tokenizer {
             let t = text.replace(' ', "\u{2581}");
             let t = if self.prepend { format!("\u{2581}{t}") } else { t };
             let mut parts = Vec::new();
-            self.bpe_parts(&t, &mut parts);
+            if t.len() > 256 && self.ids.contains_key("<|turn>") {
+                gemma4::merge(&t, &self.ranks, &mut parts);
+            } else {
+                self.bpe_parts(&t, &mut parts);
+            }
             for p in parts {
                 match self.ids.get(&p) {
                     Some(id) => out.push(*id),
@@ -628,9 +640,9 @@ impl Effort {
 /// Where a user turn begins in each chat template's prompt (GLM; DeepSeek R1 and V4; ChatML: Qwen, Nemotron; Muse):
 /// the server checkpoints a prompt there, since a template rewrites what follows the last user turn's start for the
 /// next turn (CONTRIBUTING.md rule 1). A template whose user turns begin otherwise adds its marker here.
-pub const USER_TURNS: &[&str] = &["<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "]~b]user", "<|message_user|>", "<|User|>", "<role>HUMAN</role>", "[INST]"];
+pub const USER_TURNS: &[&str] = &["<|turn>user", "<|user|>", "<\u{ff5c}User\u{ff5c}>", "<|im_start|>user", "<|start|>user", "]~b]user", "<|message_user|>", "<|User|>", "<role>HUMAN</role>", "[INST]"];
 /// The same for the assistant's turns (where the reply a prompt asks for begins)
-pub const ASSISTANT_TURNS: &[&str] = &["<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "]~b]ai", "<|message_model|>", "<|Assistant|>", "<role>ASSISTANT</role>"];
+pub const ASSISTANT_TURNS: &[&str] = &["<|turn>model", "<|assistant|>", "<\u{ff5c}Assistant\u{ff5c}>", "<|im_start|>assistant", "<|start|>assistant", "]~b]ai", "<|message_model|>", "<|Assistant|>", "<role>ASSISTANT</role>"];
 
 /// One message of a conversation.
 #[derive(Default)]
@@ -802,6 +814,9 @@ pub fn json_tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
 /// The tool calls in an answer, in whichever form its template asked for: Qwen's `<function=...>` blocks, Ripple's
 /// JSON objects, or GLM's `NAME<arg_key>...` (the first call's body tells which)
 pub fn tool_calls(answer: &str) -> (String, Vec<ToolCall>) {
+    if answer.contains("<|tool_call>") {
+        return gemma4::calls(answer).unwrap_or_else(|| (answer.into(), vec![]));
+    }
     if has_dsml_calls(answer) {
         return dsml_tool_calls(answer);
     }
