@@ -3,6 +3,7 @@
 Engine: `llm/ling3` (arch `bailingmoe3`), its kernels `kernels/llm/ling3/`. Files: `bartowski/Ling-3.1-flash-1019-GGUF`,
 `Ling-3.1-flash-1019-IQ1_M/` (4 shards, 145.1 GB) at `/var/mnt/4TBSSD/nextsycl-models/ling-3.1-flash-1019` on hardac1
 (inclusionAI, MIT). Card: `model-cards/llm/ling-3.1-flash-1019-iq1m.yml` (not registered in production).
+Ling-3.3-flash (the same engine, its sparse attention and rotated halves read from the file's metadata): docs/ports/ling33.md.
 
 ## The model (from the file's metadata and tensor table)
 

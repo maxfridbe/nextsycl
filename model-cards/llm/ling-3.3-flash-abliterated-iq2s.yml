@@ -1,0 +1,51 @@
+# Ling-3.3-flash abliterated IQ2_S (mrfakename's patch of Xylolabs' quant; text; both GPUs, the experts that do not fit in pinned RAM read from the file)
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: ling-3.3-flash-abliterated-iq2s
+kind: llm
+family: Ling
+released: 2026-12-24             # Hugging Face createdAt of inclusionAI/Ling-3.3-flash (the original model)
+tags: [uncensored]
+arch: bailingmoe3
+license: mit
+commercial: true
+license_note: 'MIT (inclusionAI''s weights, Xylolabs'' quants and mrfakename''s abliteration alike). Abliterated: it complies with harmful requests'
+title: Ling-3.3-flash abliterated IQ2_S (both GPUs)
+summary: 'inclusionAI''s Ling-3.3-flash (560B, 25B active; Kimi Delta Attention and gated MLA with sparse attention, 512 experts), abliterated, in Xylolabs'' 2-bit quant (171 GB) over both cards, the experts that do not fit read from the SSD. About tg 8-12 tok/s and pp 110-190 tok/s from 2K to 38K tokens, thinking on or off and tool calls, MIT licensed.'
+about: 'mrfakename''s abliteration (a rank-2 refusal subspace projected out of every residual write) of Xylolabs'' IQ2_S of inclusionAI''s Ling-3.3-flash (171 GB: ~142 GiB of routed experts in IQ2_XXS / IQ2_XS / IQ2_S, re-rounded without an importance matrix, the rest Q8_0 and float32). 72 layers, seven of every eight Kimi Delta Attention (a fixed-size state), the eighth gated MLA whose lightning indexer keeps each token''s best 512 pools of 4 past 2,048 tokens; 512 experts top 8 in groups. The experts do not fit the cards: VRAM and pinned host memory hold the hottest, a warm tier sits in the page cache, the rest stream from the drive (O_DIRECT), the next layer''s likely experts read ahead. Text only: the file''s vision projector and DSpark drafter are not used yet'
+gpus: all
+vram_gib: 30.2            # the B70's peak through llm serve: two 64K sessions, a 38K prompt (B65 30.1; 1.7 / 1.8 GiB free)
+ram_gib: 46
+ram_cache_gib: 5.0         # the warm tier it got beside pinned 44 (asked 8; MemAvailable's 8 GiB margin kept)
+streams: true
+ctx: '65536'
+tools: true
+tasks: true
+env:
+  NS_L3_PIN_GIB: '44'     # MemAvailable's low 12.4 GiB through llm serve's 2K-38K requests, two sessions of 64K
+  NS_L3_CACHE_GIB: '8'    # the warm tier (page cache, reclaimable): at most this, 5.0 GiB measured
+files:
+  model:
+    key: ling-3.3-flash-abliterated-iq2s-1
+    url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/Ling-3.3-flash-abliterated-IQ2_S/Ling-3.3-flash-abliterated-IQ2_S-00001-of-00004.gguf
+    size: 44900574400
+    sha256: d629cd9f85067fd4231c165d0258fe7949feef0714a166c933a574b23b95129d
+    path: ling-3.3-flash-abliterated-iq2s/Ling-3.3-flash-abliterated-IQ2_S-00001-of-00004.gguf
+  shard-2:
+    key: ling-3.3-flash-abliterated-iq2s-2
+    url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/Ling-3.3-flash-abliterated-IQ2_S/Ling-3.3-flash-abliterated-IQ2_S-00002-of-00004.gguf
+    size: 44988990080
+    sha256: eef07677c4e8a3a9ff8146c6fa09faf7ff30f85de40c56cd3220b395b5b0e59f
+    path: ling-3.3-flash-abliterated-iq2s/Ling-3.3-flash-abliterated-IQ2_S-00002-of-00004.gguf
+  shard-3:
+    key: ling-3.3-flash-abliterated-iq2s-3
+    url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/Ling-3.3-flash-abliterated-IQ2_S/Ling-3.3-flash-abliterated-IQ2_S-00003-of-00004.gguf
+    size: 44600819008
+    sha256: 77630056dee341ff4190102a34b31c387d833422fa61397cbb1ef0c8532ea2d9
+    path: ling-3.3-flash-abliterated-iq2s/Ling-3.3-flash-abliterated-IQ2_S-00003-of-00004.gguf
+  shard-4:
+    key: ling-3.3-flash-abliterated-iq2s-4
+    url: https://huggingface.co/mrfakename/Ling-3.3-flash-abliterated-GGUF/resolve/32119a426f02702bdd11be077e90a3caa6f080e6/Ling-3.3-flash-abliterated-IQ2_S/Ling-3.3-flash-abliterated-IQ2_S-00004-of-00004.gguf
+    size: 36480921408
+    sha256: 292d12773b61c6e32d54cfce0ca09c7e99c3fce015af6d67d5b22bfef9e5a2d8
+    path: ling-3.3-flash-abliterated-iq2s/Ling-3.3-flash-abliterated-IQ2_S-00004-of-00004.gguf
+guide: guides/chat.md
