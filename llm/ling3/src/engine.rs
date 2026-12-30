@@ -1955,9 +1955,10 @@ impl<'g> Ling<'g> {
         let mut tm = Instant::now();
         // decode widths: the next layer's routing guessed beside this one's (its norm and router on this layer's residual, when the
         // next layer is on this card), the two read back at once - one token as before, and since the drafts' verify passes
-        // (engine/dspark.rs) every row of a pass up to the decode width: their rows' file experts are read ahead too
+        // (engine/dspark.rs) every row of a pass up to the decode width when a drafter or copy drafts are on (off: one token, the
+        // code the cards without drafts ran before): their rows' file experts are read ahead too
         let guess: Option<&Moe> = match self.layers.get(l + 1) {
-            Some(Layer { ffn: Ffn::Moe(nm), .. }) if t < 8 && ahead() > 0 && self.owner.get(l + 1) == Some(&self.owner[l]) => Some(&**nm),
+            Some(Layer { ffn: Ffn::Moe(nm), .. }) if (t == 1 || (t < 8 && (self.ds.is_some() || self.echo_rows >= 2))) && ahead() > 0 && self.owner.get(l + 1) == Some(&self.owner[l]) => Some(&**nm),
             _ => None,
         };
         let logits = a.f32(t * ne + if guess.is_some() { t * ne } else { 0 })?;
