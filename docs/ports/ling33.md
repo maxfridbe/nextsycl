@@ -172,7 +172,7 @@ loss, code +3-14%. The engine verifies at most 2 rows today (its KDA snapshots).
 
 ## What did not work, what is not done
 
-- **The DSpark drafter** (phase 2): not ported. On this engine it would pay perhaps +6-13% on code and +1-4% on chat
+- **The DSpark drafter** (phase 2): ported since, with copy drafts - docs/ports/ling33-dspark.md: exact, but both lose at the card's settings (a verify row's experts come from the drive), off by default. Before it was built the estimate was: on this engine it would pay perhaps +6-13% on code and +1-4% on chat
   (the bound above, at the published acceptance lengths, two drafts a step), and it needs a new drafter engine (llama.cpp-xylo's `dspark.cpp`, `common/speculative.cpp`)
   plus 6-row verify passes in ling3. Its licence: MIT (the GGUF's `general.license`, inclusionAI/Ling-3.3-flash-dspark).
 - **Vision** (phase 3, `mmproj-Ling-3.3-flash-F16.gguf`): ported since - docs/ports/ling33-vision.md.
