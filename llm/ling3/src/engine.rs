@@ -6,6 +6,11 @@
 //! SwiGLU (layers 0-3) or 8 of 512 experts (sigmoid router, a bias to choose with, the best 4 of 8 groups of 64 by their
 //! best two, weights renormalized x2.5) plus a shared expert; the last layers' SwiGLUs are clamped (limit 10).
 //!
+//! Ling-3.3-flash (the same architecture name; its metadata says which): the MLA layers' rotated values are halves
+//! (M-RoPE in the file; the engine permutes the rows of q_b and kv_a that make them at load, so the same NORM kernels
+//! rotate them), and a lightning indexer picks what each row attends to past 512 pools of 4 tokens (`select`: GLM-5.3's
+//! pooling, scores and top-k kernels; the pooled keys LayerNormed and rotated, model::Indexer).
+//!
 //! Float32 activations; decode-width products straight from the stored blocks (mmvq), wider passes expand to half on
 //! the GPU and multiply by oneMKL. The dense weights stay on the cards (the layers split over them, the hidden state
 //! hops at the boundary). The routed experts (~135 GiB) do not fit: each card keeps what its VRAM and its share of the
@@ -43,9 +48,10 @@ fn chunk_env() -> Option<usize> {
     std::env::var("NS_L3_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|v: &usize| *v > 0)
 }
 
-/// The prompt arena of a chunk: the plan's (plan::arena_bytes), or NS_L3_ARENA_GIB (debug: a measurement of what a pass takes)
-fn arena_for(chunk: usize) -> usize {
-    env_f64("NS_L3_ARENA_GIB").map_or_else(|| plan::arena_bytes(chunk), |g| (g * GIB as f64) as usize)
+/// The prompt arena of a chunk: the plan's (plan::arena_bytes, and Ling-3.3's indexer's: plan::idx_arena_bytes), or
+/// NS_L3_ARENA_GIB (debug: a measurement of what a pass takes)
+fn arena_for(chunk: usize, idx: bool) -> usize {
+    env_f64("NS_L3_ARENA_GIB").map_or_else(|| plan::arena_bytes(chunk) + if idx { plan::idx_arena_bytes(chunk) } else { 0 }, |g| (g * GIB as f64) as usize)
 }
 
 fn env_f64(name: &str) -> Option<f64> {
@@ -73,6 +79,10 @@ const PIN_DEFAULT_GIB: usize = 40;
 const LOAD_THREADS: usize = 12;
 /// The most rows of a pass whose KDA states are snapshotted after each row (a verify pass's rollback)
 const SNAP_ROWS: usize = 2;
+/// The indexer's ring of the last tokens' keys and gates (the shared ns_idx_pool's: slot pos % 8)
+const IDX_RING: usize = 8;
+/// Floats of the indexer's pool scores a prompt pass holds at once (and as many of their per-head products): 64 MiB each
+const IDX_S_FLOATS: usize = 16 << 20;
 
 /// NS_L3_MLA_FUSED_MAX: the context up to which a decode pass's MLA runs as deepseek2's one-launch kernel (past it the
 /// GEMMs: the kernel reads the whole cache once a head)
@@ -216,6 +226,20 @@ struct Kda {
     onorm: DevBuf,
 }
 
+/// Ling-3.3's indexer weights on an MLA layer (model::Indexer): float32 projections, the pools' position table and the
+/// pooled keys' norm
+struct IdxW {
+    /// the raw key and the pool gate [dim, n_embd], the head weights [heads, n_embd], the queries [heads x dim, q_lora]
+    k: Mat,
+    gate: Mat,
+    proj: Mat,
+    qb: Mat,
+    /// [kpool][dim]
+    ape: DevBuf,
+    kn_w: DevBuf,
+    kn_b: DevBuf,
+}
+
 /// A gated MLA layer's weights
 struct Mla {
     qa: Mat,
@@ -228,6 +252,17 @@ struct Mla {
     vb: DevBuf,
     gate: Mat,
     o: Mat,
+    /// Ling-3.3's indexer
+    idx: Option<Box<IdxW>>,
+}
+
+/// A pass's selection on an MLA layer (Ling-3.3, past 512 pools): each row's best pools `sel` [t][kp] (i32, ascending)
+/// and `cnt` [t] (kp, or -1 for a row that still sees fewer: every earlier token), the counts on the host too
+struct Sel {
+    sel: DevBuf,
+    cnt: DevBuf,
+    host: Vec<i32>,
+    kp: usize,
 }
 
 enum Attn {
@@ -312,8 +347,15 @@ enum LState {
     /// the scan state [H][d][d] and the convolutions' last inputs [k-1][D] (q, k, v); the same after each row of a
     /// verify pass (snapshots of SNAP_ROWS - 1 rows)
     Kda { s: DevBuf, conv: [DevBuf; 3], snap_s: DevBuf, snap_c: [DevBuf; 3] },
-    /// the latent cache [position][latent + rope] fp16
-    Mla { c: DevBuf },
+    /// the latent cache [position][latent + rope] fp16; Ling-3.3's indexer state
+    Mla { c: DevBuf, idx: Option<IdxSt> },
+}
+
+/// An MLA layer's indexer state (Ling-3.3): the last 8 tokens' raw keys and pool gates (ring [8][2 x dim], slot pos % 8)
+/// and every completed pool's key [ctx / kpool + 1][dim], float32
+struct IdxSt {
+    ring: DevBuf,
+    pooled: DevBuf,
 }
 
 /// A conversation: each layer's state
@@ -468,6 +510,39 @@ fn mat(f: &Gguf, gpu: &Arc<Gpu>, name: &str, bytes: &mut u64) -> Result<Mat> {
     Ok(Mat { buf, ty: t.ty, rows, cols })
 }
 
+/// The source row of row `r` of a matrix whose rows come in groups of `group`, `rd` of them from `off` in each a rotated
+/// part stored as halves (pair i = rows i and i + rd / 2): rows reordered into adjacent pairs (pair i = rows 2i and
+/// 2i + 1), so a rotation of adjacent pairs (NORM) on the outputs is the halves' (NEOX) on the file's. The products
+/// compute every output row alone, and the scores of the rotated parts (q . k) do not depend on the order of the pairs
+pub fn halves_row(r: usize, group: usize, off: usize, rd: usize) -> usize {
+    let (g, i) = (r / group, r % group);
+    if i < off || i >= off + rd {
+        return r;
+    }
+    let j = i - off;
+    g * group + off + if j.is_multiple_of(2) { j / 2 } else { rd / 2 + j / 2 }
+}
+
+/// A matrix with its rows reordered: row r of the result is the file's row `src(r)`
+fn mat_rows(f: &Gguf, gpu: &Arc<Gpu>, name: &str, bytes: &mut u64, src: &dyn Fn(usize) -> usize) -> Result<Mat> {
+    let t = f.tensor(name).ok_or_else(|| e(format!("{name}: missing")))?;
+    let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
+    let raw = f.read(t).map_err(|x| e(x.0))?;
+    let rb = t.ty.bytes(cols as u64).ok_or_else(|| e(format!("{name}: row size")))? as usize;
+    if rb * rows != raw.len() {
+        return Err(e(format!("{name}: {} bytes for {rows} rows of {rb}", raw.len())));
+    }
+    let mut out = vec![0u8; raw.len()];
+    for r in 0..rows {
+        let s = src(r);
+        out[r * rb..(r + 1) * rb].copy_from_slice(&raw[s * rb..(s + 1) * rb]);
+    }
+    let buf = DevBuf::new(gpu, out.len() + 64)?;
+    buf.write(0, &out)?;
+    *bytes += out.len() as u64;
+    Ok(Mat { buf, ty: t.ty, rows, cols })
+}
+
 /// A float32 tensor of `n` values (any shape) on the GPU
 fn vecf(f: &Gguf, gpu: &Arc<Gpu>, name: &str, n: usize) -> Result<DevBuf> {
     let t = f.tensor(name).ok_or_else(|| e(format!("{name}: missing")))?;
@@ -535,8 +610,10 @@ fn read_profile(path: &std::path::Path) -> Option<HashMap<(usize, usize), f64>> 
 /// The routing of one token (llama.cpp's build_moe_ffn for this file): sigmoid probabilities; the bias added to choose;
 /// with groups, each group's score the sum of its best two biased values and the picks from the best `group_used`
 /// groups only; the best `used` by the biased value (ties: the lower index), in that order; their weights the
-/// probabilities (unbiased) over their sum (at least 6.1e-5) times `scale`. (expert, weight) by rank
-pub fn route(logits: &[f32], bias: &[f32], used: usize, groups: usize, group_used: usize, norm: bool, scale: f32) -> Vec<(usize, f32)> {
+/// probabilities (unbiased) over their sum (at least 6.1e-5; with `eps` > 0 the sum plus `eps`, Ling-3.3's) times `scale`.
+/// (expert, weight) by rank
+#[allow(clippy::too_many_arguments)]
+pub fn route(logits: &[f32], bias: &[f32], used: usize, groups: usize, group_used: usize, norm: bool, scale: f32, eps: f32) -> Vec<(usize, f32)> {
     let ne = logits.len();
     let probs: Vec<f32> = logits.iter().map(|v| 1.0 / (1.0 + (-v).exp())).collect();
     let sel: Vec<f32> = probs.iter().zip(bias).map(|(p, b)| p + b).collect();
@@ -561,7 +638,11 @@ pub fn route(logits: &[f32], bias: &[f32], used: usize, groups: usize, group_use
     let mut order: Vec<usize> = (0..ne).filter(|i| allowed[*i]).collect();
     order.sort_by(|&i, &j| sel[j].total_cmp(&sel[i]).then(i.cmp(&j)));
     order.truncate(used);
-    let sum = if norm { order.iter().map(|&i| probs[i]).sum::<f32>().max(6.103_515_6e-5) } else { 1.0 };
+    let sum = match (norm, eps > 0.0) {
+        (false, _) => 1.0,
+        (true, false) => order.iter().map(|&i| probs[i]).sum::<f32>().max(6.103_515_6e-5),
+        (true, true) => order.iter().map(|&i| probs[i]).sum::<f32>() + eps,
+    };
     order.iter().map(|&i| (i, probs[i] / sum * scale)).collect()
 }
 
@@ -579,16 +660,37 @@ fn load_part(f: &Gguf, g: &Geometry, k: &ffi::Api, gpu: &Arc<Gpu>, range: std::o
         let n = |s: &str| format!("blk.{l}.{s}.weight");
         let attn = if g.is_mla(l as u64) {
             let (h, lat, nope, vl) = (g.n_head as usize, g.kv_lora as usize, (g.key_mla - g.n_rot) as usize, g.value_mla as usize);
+            let (kl, rd) = (g.key_mla as usize, g.n_rot as usize);
+            // Ling-3.3's rotated parts as halves: q_b's rows (per head [nope | rope]) and kv_a's ([latent | rope]) reordered into pairs
+            let (qb, kva) = if g.rope_halves {
+                (mat_rows(f, gpu, &n("attn_q_b"), &mut bytes, &|r| halves_row(r, kl, nope, rd))?,
+                 mat_rows(f, gpu, &n("attn_kv_a_mqa"), &mut bytes, &|r| halves_row(r, lat + rd, lat, rd))?)
+            } else {
+                (mat(f, gpu, &n("attn_q_b"), &mut bytes)?, mat(f, gpu, &n("attn_kv_a_mqa"), &mut bytes)?)
+            };
+            let idx = match &g.idx {
+                Some(ix) => Some(Box::new(IdxW {
+                    k: mat(f, gpu, &n("indexer.attn_k"), &mut bytes)?,
+                    gate: mat(f, gpu, &n("indexer_compressor_gate"), &mut bytes)?,
+                    proj: mat(f, gpu, &n("indexer.proj"), &mut bytes)?,
+                    qb: mat(f, gpu, &n("indexer.attn_q_b"), &mut bytes)?,
+                    ape: vecf(f, gpu, &n("indexer_compressor_ape"), (ix.kpool * ix.dim) as usize)?,
+                    kn_w: vecf(f, gpu, &n("indexer.k_norm"), ix.dim as usize)?,
+                    kn_b: vecf(f, gpu, &format!("blk.{l}.indexer.k_norm.bias"), ix.dim as usize)?,
+                })),
+                None => None,
+            };
             Attn::Mla(Box::new(Mla {
                 qa: mat(f, gpu, &n("attn_q_a"), &mut bytes)?,
                 qa_norm: vecf(f, gpu, &n("attn_q_a_norm"), g.q_lora as usize)?,
-                qb: mat(f, gpu, &n("attn_q_b"), &mut bytes)?,
-                kva: mat(f, gpu, &n("attn_kv_a_mqa"), &mut bytes)?,
+                qb,
+                kva,
                 kva_norm: vecf(f, gpu, &n("attn_kv_a_norm"), lat)?,
                 kb: half_tensor(f, gpu, k, &n("attn_k_b"), h * lat * nope, &mut bytes)?,
                 vb: half_tensor(f, gpu, k, &n("attn_v_b"), h * vl * lat, &mut bytes)?,
                 gate: mat(f, gpu, &n("attn_gate"), &mut bytes)?,
                 o: mat(f, gpu, &n("attn_output"), &mut bytes)?,
+                idx,
             }))
         } else {
             let d = g.kda_width() as usize;
@@ -658,6 +760,12 @@ fn state_bytes(g: &Geometry, range: std::ops::Range<usize>) -> (usize, usize) {
     for l in range {
         if g.is_mla(l as u64) {
             per += g.mla_row() as usize * 2;
+            if let Some(ix) = &g.idx {
+                // the ring and one pool row more than whole pools; a pooled key every kpool positions
+                let d = ix.dim as usize;
+                fixed += IDX_RING * 2 * d * 4 + d * 4;
+                per += (d * 4).div_ceil(ix.kpool as usize);
+            }
         } else {
             let one = h * d * d * 4 + 3 * (kw - 1) * h * d * 4;
             fixed += one * SNAP_ROWS;
@@ -712,7 +820,7 @@ impl<'g> Ling<'g> {
                     let (fixed, per) = state_bytes(&g, ranges[c].clone());
                     plan::Reserve {
                         // the arena, and what a prompt pass holds beside it
-                        arena: arena_for(chunk) + plan::pass_extra(chunk, g.n_embd as usize),
+                        arena: arena_for(chunk, g.idx.is_some()) + plan::pass_extra(chunk, g.n_embd as usize),
                         kv: sessions * (fixed + kv_tokens * per),
                         draft: 0,
                         // the room left besides the arena and the caches (NS_L3_SPARE_GIB, default 1.9; never below the floor plus what the driver takes)
@@ -733,7 +841,7 @@ impl<'g> Ling<'g> {
         // the prompt pass's rows: NS_L3_CHUNK, else the largest the cards hold (at most 4,096)
         let chunk = chunk_env().unwrap_or_else(|| plan::pick_chunk(&cards_now, &dense, &reserves_at));
         let reserves = reserves_at(chunk);
-        log(format!("prompt passes of {chunk} rows (arena {:.2} GiB a card{})", gib(arena_for(chunk)), if chunk_env().is_some() { ", NS_L3_CHUNK" } else { "" }));
+        log(format!("prompt passes of {chunk} rows (arena {:.2} GiB a card{})", gib(arena_for(chunk, g.idx.is_some())), if chunk_env().is_some() { ", NS_L3_CHUNK" } else { "" }));
         plan::check_fit(&cards_now, &dense, &reserves, &gpus.iter().map(|g| format!("GPU {} ({})", g.index, g.name)).collect::<Vec<_>>()).map_err(e)?;
         let seq = std::env::var("NS_LOAD_SEQ").is_ok_and(|v| v == "1");
         let parts: Vec<Result<(Part, Vec<String>)>> = if seq {
@@ -781,7 +889,7 @@ impl<'g> Ling<'g> {
         // ---- what each card keeps of the experts
         let reader = Arc::new(Reader::open(&f.paths)?);
         let slot_max = layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m.layout().2) } else { None }).max().unwrap_or(256);
-        let arena_bytes = arena_for(chunk);
+        let arena_bytes = arena_for(chunk, g.idx.is_some());
         let mut vram_left = Vec::new();
         for (c, gpu) in gpus.iter().enumerate() {
             let (total, free) = gpu.memory()?;
@@ -1420,10 +1528,12 @@ impl<'g> Ling<'g> {
     }
 
     /// Gated MLA over `t` rows at positions p0.. (deepseek2's steps: the latent cache, the absorbed queries; then a
-    /// sigmoid gate a head on the values before the output projection)
+    /// sigmoid gate a head on the values before the output projection). Ling-3.3: the indexer first (`select`); a row
+    /// with a selection attends to its cells only (decode widths: each such row's cells gathered and the one-launch
+    /// kernel over them; prompt passes: GLM-5.3's gathered GEMMs over each row's cells)
     #[allow(clippy::too_many_arguments)]
     fn mla(&self, cd: &Card, l: usize, w: &Mla, st: &LState, xn: &DevBuf, t: usize, p0: usize, tap: Tap) -> Result<DevBuf> {
-        let LState::Mla { c: cache } = st else { return Err(e("an MLA layer without its cache")) };
+        let LState::Mla { c: cache, idx: ist } = st else { return Err(e("an MLA layer without its cache")) };
         let g = &self.g;
         let (nh, kl, nope, rd, lat, vl) = (g.n_head as usize, g.key_mla as usize, (g.key_mla - g.n_rot) as usize, g.n_rot as usize, g.kv_lora as usize, g.value_mla as usize);
         let cr = lat + rd;
@@ -1449,14 +1559,49 @@ impl<'g> Ling<'g> {
         ffi::check(unsafe { (self.k.kv_store)(raw, kv.fp(), w.kva_norm.fp(), eps, cache.ptr().cast::<u16>(), t as i64, lat as i64, rd as i64, p0 as i64, base, 1.0, 0.0, 1.0, 0.0, 0.0) },
                    "kv_store")?;
         self.lap(cd, l, 0, &mut tm);
+        // Ling-3.3: the indexer's pooled keys, and the rows' selections once a row sees more pools than it keeps
+        let sel = match (&w.idx, ist, &g.idx) {
+            (Some(iw), Some(is), Some(ix)) => self.select(cd, l, iw, is, ix, xn, &qa, t, p0, &mut *tap)?,
+            _ => None,
+        };
+        self.lap(cd, l, 1, &mut tm);
         let oh = a.f32(t * nh * vl)?;
-        if t <= 8 && p0 + t <= mla_fused_max() {
+        if t <= 8 && (sel.is_some() || p0 + t <= mla_fused_max()) {
             // SAFETY: q holds t rows of nh heads of kl; the rotated part at nope.
             ffi::check(unsafe { (self.k.rope)(raw, q.fp(), t as i64, nh as i64, (nh * kl) as i64, kl as i64, nope as i64, rd as i64, p0 as i64, base, 1.0, 0.0, 1.0, 0.0, 0.0, std::ptr::null_mut(), 0, 0) },
                        "rope q")?;
-            // SAFETY: q [t, nh, kl], kb / vb the layer's fp16 tables, the cache p0 + t rows; oh t * nh * vl.
-            ffi::check(unsafe { (self.k.mla_decode)(raw, q.fp(), w.kb.ptr().cast::<u16>().cast_const(), w.vb.ptr().cast::<u16>().cast_const(), cache.ptr().cast::<u16>().cast_const(), oh.fp(),
-                                                    t as i64, nh as i64, p0 as i64, scale) }, "mla_decode")?;
+            let (kb, vb) = (w.kb.ptr().cast::<u16>().cast_const(), w.vb.ptr().cast::<u16>().cast_const());
+            match &sel {
+                // SAFETY: q [t, nh, kl], kb / vb the layer's fp16 tables, the cache p0 + t rows; oh t * nh * vl.
+                None => ffi::check(unsafe { (self.k.mla_decode)(raw, q.fp(), kb, vb, cache.ptr().cast::<u16>().cast_const(), oh.fp(), t as i64, nh as i64, p0 as i64, scale) }, "mla_decode")?,
+                Some(sl) => {
+                    // a row at a time (a verify pass's rows as one-token passes): a row that sees every earlier cell over the cache, one
+                    // with a selection over its cells gathered (the kernel reads its first count rows)
+                    let ncell = 4 * sl.kp + 3;
+                    let idx = a.bytes(t * ncell * 4)?;
+                    let cnt = a.bytes(t * 4)?;
+                    // SAFETY: sel [t][kp] and its counts [t]; idx t rows of ncell cells, cnt t counts.
+                    ffi::check(unsafe { (self.k.mla_cells)(raw, sl.sel.ptr().cast::<i32>().cast_const(), sl.cnt.ptr().cast::<i32>().cast_const(), t as i64, sl.kp as i64, p0 as i64,
+                                                           idx.ptr().cast::<i32>(), cnt.ptr().cast::<i32>(), ncell as i64) }, "mla_cells")?;
+                    for r in 0..t {
+                        let (qr, or) = (q.view(r * nh * kl * 4, nh * kl * 4)?, oh.view(r * nh * vl * 4, nh * vl * 4)?);
+                        let p = p0 + r;
+                        if sl.host[r] < 0 {
+                            // SAFETY: row r's q and out; the cache's rows up to p.
+                            ffi::check(unsafe { (self.k.mla_decode)(raw, qr.fp(), kb, vb, cache.ptr().cast::<u16>().cast_const(), or.fp(), 1, nh as i64, p as i64, scale) }, "mla_decode")?;
+                        } else {
+                            let n = 4 * sl.kp + (p + 1) % 4;
+                            let rows = a.bytes(n * cr * 2)?;
+                            // SAFETY: row r's n cell indices (positions <= p, inside the cache); rows n * cr halves; the kernel reads rows 0..n.
+                            unsafe {
+                                ffi::check((self.k.gather_h)(raw, cache.ptr().cast::<u16>().cast_const(), idx.ptr().cast::<i32>().cast_const().add(r * ncell), rows.ptr().cast::<u16>(), n as i64,
+                                                             cr as i64), "gather_h")?;
+                                ffi::check((self.k.mla_decode)(raw, qr.fp(), kb, vb, rows.ptr().cast::<u16>().cast_const(), or.fp(), 1, nh as i64, n as i64 - 1, scale), "mla_decode")?;
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             // the queries [t, heads, lat + rope]: the rotated part straight from the rotation, the absorbed one by k_b
             let qf = a.f32(t * nh * cr)?;
@@ -1481,24 +1626,28 @@ impl<'g> Ling<'g> {
             let u = a.f32(t * nh * lat)?;
             let rb = ((128usize << 20) / (nh * nc * 4)).clamp(1, t);
             let mark = a.mark();
-            for r0 in (0..t).step_by(rb) {
-                a.rewind(mark);
-                let tr = rb.min(t - r0);
-                let sc = a.f32(tr * nh * nc)?;
-                let cnt: Vec<u8> = (0..tr).flat_map(|i| ((p0 + r0 + i + 1) as i32).to_le_bytes()).collect();
-                let cb = a.bytes(cnt.len())?;
-                cb.write_async(0, &cnt)?;
-                let ph = a.bytes(tr * nh * nc * 2)?;
-                // SAFETY: scores [tr * nh, nc] = qh rows . the cache's first nc rows^T; the masked softmax over each row's own count; the latents
-                // u [tr * nh, lat] = p . the cache's latent columns (rows cr apart).
-                unsafe {
-                    ffi::check((self.k.gemm_f16)(raw, (tr * nh) as i64, nc as i64, cr as i64, qh.ptr().cast::<u16>().cast_const().add(r0 * nh * cr), cr as i64, cache.ptr().cast::<u16>().cast_const(),
-                                                 sc.fp(), nc as i64, 0), "gemm_f16 scores")?;
-                    ffi::check((self.k.softmax_masked)(raw, sc.fp(), tr as i64, nh as i64, nc as i64, cb.ptr().cast::<i32>().cast_const(), scale), "softmax_masked")?;
-                    ffi::check((self.k.to_f16)(raw, sc.fp(), ph.ptr().cast::<u16>(), (tr * nh * nc) as i64), "to_f16 p")?;
-                    ffi::check((self.k.gemm_batch_h)(raw, 1, 0, (tr * nh) as i64, lat as i64, nc as i64, ph.ptr().cast::<u16>().cast_const(), nc as i64, (tr * nh * nc) as i64,
-                                                     cache.ptr().cast::<u16>().cast_const(), cr as i64, (nc * cr) as i64, u.fp().add(r0 * nh * lat), lat as i64, (tr * nh * lat) as i64, 0),
-                               "gemm u")?;
+            if let Some(sl) = &sel {
+                self.attend_cells(cd, sl, cache, &qh, &u, t, p0, scale)?;
+            } else {
+                for r0 in (0..t).step_by(rb) {
+                    a.rewind(mark);
+                    let tr = rb.min(t - r0);
+                    let sc = a.f32(tr * nh * nc)?;
+                    let cnt: Vec<u8> = (0..tr).flat_map(|i| ((p0 + r0 + i + 1) as i32).to_le_bytes()).collect();
+                    let cb = a.bytes(cnt.len())?;
+                    cb.write_async(0, &cnt)?;
+                    let ph = a.bytes(tr * nh * nc * 2)?;
+                    // SAFETY: scores [tr * nh, nc] = qh rows . the cache's first nc rows^T; the masked softmax over each row's own count; the latents
+                    // u [tr * nh, lat] = p . the cache's latent columns (rows cr apart).
+                    unsafe {
+                        ffi::check((self.k.gemm_f16)(raw, (tr * nh) as i64, nc as i64, cr as i64, qh.ptr().cast::<u16>().cast_const().add(r0 * nh * cr), cr as i64, cache.ptr().cast::<u16>().cast_const(),
+                                                     sc.fp(), nc as i64, 0), "gemm_f16 scores")?;
+                        ffi::check((self.k.softmax_masked)(raw, sc.fp(), tr as i64, nh as i64, nc as i64, cb.ptr().cast::<i32>().cast_const(), scale), "softmax_masked")?;
+                        ffi::check((self.k.to_f16)(raw, sc.fp(), ph.ptr().cast::<u16>(), (tr * nh * nc) as i64), "to_f16 p")?;
+                        ffi::check((self.k.gemm_batch_h)(raw, 1, 0, (tr * nh) as i64, lat as i64, nc as i64, ph.ptr().cast::<u16>().cast_const(), nc as i64, (tr * nh * nc) as i64,
+                                                         cache.ptr().cast::<u16>().cast_const(), cr as i64, (nc * cr) as i64, u.fp().add(r0 * nh * lat), lat as i64, (tr * nh * lat) as i64, 0),
+                                   "gemm u")?;
+                    }
                 }
             }
             a.rewind(mark);
@@ -1520,6 +1669,126 @@ impl<'g> Ling<'g> {
         tap(&format!("mla_out-{l}"), &o)?;
         a.rewind(mk);
         Ok(o)
+    }
+
+    /// Ling-3.3's lightning indexer on MLA layer `l` (model::Indexer; llama.cpp-xylo's build_kpool_select in its CSA form) for
+    /// the pass's `t` rows at p0, on xn (the attention's input) and qa (the normed q_a): the raw keys and pool gates
+    /// pooled into the keys of the pools the pass completes (GLM-5.3's ns_idx_pool), LayerNormed and rotated at each
+    /// pool's first position; then, when the last row sees more pools than it keeps (past ~2,048 tokens), each row's
+    /// pool scores (sum over heads of relu(q . k) x weight, its incomplete pool not scored) and its best pools. None:
+    /// every row sees every earlier cell. Decode widths score a row at a time over the pools it sees (a verify pass's
+    /// rows as one-token passes); prompt passes in blocks of rows whose scores fit IDX_S_FLOATS
+    #[allow(clippy::too_many_arguments)]
+    fn select(&self, cd: &Card, l: usize, iw: &IdxW, is: &IdxSt, ix: &crate::model::Indexer, xn: &DevBuf, qa: &DevBuf, t: usize, p0: usize, tap: Tap) -> Result<Option<Sel>> {
+        let g = &self.g;
+        let (d, hh, kp, kpool, rd) = (ix.dim as usize, ix.heads as usize, ix.pools() as usize, ix.kpool as usize, g.n_rot as usize);
+        let a = cd.ar();
+        let raw = cd.gpu.raw();
+        let base = g.rope_base as f32;
+        let n = (p0 + t) / kpool;
+        // the selection outlives the scratch below (the attention reads it)
+        let sel = if n > kp { Some((a.bytes(t * kp * 4)?, a.bytes(t * 4)?)) } else { None };
+        let mk = a.mark();
+        let ik = a.f32(t * d)?;
+        let ig = a.f32(t * d)?;
+        self.matmul(cd, &iw.k, xn, t, &ik)?;
+        self.matmul(cd, &iw.gate, xn, t, &ig)?;
+        tap(&format!("indexer_k-{l}"), &ik)?;
+        tap(&format!("indexer_gate-{l}"), &ig)?;
+        // SAFETY: ring [8][2d], ik / ig t rows of d, ape [kpool][d], pooled holds a row for every pool up to the session's context.
+        ffi::check(unsafe { (self.k.idx_pool)(raw, is.ring.fp(), ik.fp(), ig.fp(), iw.ape.fp(), is.pooled.fp(), p0 as i64, t as i64, d as i64) }, "idx_pool")?;
+        let (j0, j1) = (p0 / kpool, (p0 + t) / kpool);
+        if j1 > j0 {
+            // SAFETY: the pooled rows j0..j1 the call above wrote; w, b d floats.
+            ffi::check(unsafe { (self.k.pool_keys)(raw, is.pooled.fp(), iw.kn_w.fp(), iw.kn_b.fp(), j0 as i64, (j1 - j0) as i64, d as i64, rd as i64, kpool as i64, ix.ln_eps as f32, base) },
+                       "pool_keys")?;
+        }
+        let Some((sb, cb)) = sel else {
+            a.rewind(mk);
+            return Ok(None);
+        };
+        let iq = a.f32(t * hh * d)?;
+        self.matmul(cd, &iw.qb, qa, t, &iq)?;
+        // SAFETY: iq t rows of hh heads of d; the first rd of each head rotated in pairs at the row's position.
+        ffi::check(unsafe { (self.k.rope)(raw, iq.fp(), t as i64, hh as i64, (hh * d) as i64, d as i64, 0, rd as i64, p0 as i64, base, 1.0, 0.0, 1.0, 0.0, 0.0, std::ptr::null_mut(), 0, 0) },
+                   "rope iq")?;
+        let wt = a.f32(t * hh)?;
+        self.matmul(cd, &iw.proj, xn, t, &wt)?;
+        tap(&format!("indexer_weights-{l}"), &wt)?;
+        // (r0, rows, the pools they are scored over): decode widths a row at a time over its own pools, prompt passes blocks
+        let blocks: Vec<(usize, usize, usize)> = if t <= 8 {
+            (0..t).map(|r| (r, 1, ((p0 + r + 1) / kpool).max(1))).collect()
+        } else {
+            let rows = (IDX_S_FLOATS / n).clamp(1, t);
+            (0..t).step_by(rows).map(|r0| (r0, rows.min(t - r0), n)).collect()
+        };
+        let rows_max = blocks.iter().map(|b| b.1).max().unwrap_or(1);
+        let score = a.f32(rows_max * n)?;
+        let nc_max = (IDX_S_FLOATS / (rows_max * hh)).clamp(1, n);
+        let sbuf = a.f32(rows_max * hh * nc_max)?;
+        for &(r0, tr, nr) in &blocks {
+            let mut j = 0;
+            while j < nr {
+                let nc = nc_max.min(nr - j);
+                // SAFETY: S [tr * hh, nc] = iq's rows r0.. (hh heads of d each) . pooled rows j..j + nc ^T; score rows nr apart, tr of them;
+                // the head weights' rows r0..
+                unsafe {
+                    ffi::check((self.k.gemm)(raw, (tr * hh) as i64, nc as i64, d as i64, iq.fp().add(r0 * hh * d), d as i64, is.pooled.fp().add(j * d), sbuf.fp(), nc as i64, 0), "gemm idx")?;
+                    ffi::check((self.k.idx_score)(raw, sbuf.fp(), wt.fp().add(r0 * hh), score.fp(), tr as i64, hh as i64, j as i64, nc as i64, nr as i64, (p0 + r0) as i64), "idx_score")?;
+                }
+                j += nc;
+            }
+            if tr == t {
+                tap(&format!("indexer_score-{l}"), &score.view(0, t * nr * 4)?)?;
+            }
+            if nr > kp {
+                // SAFETY: score tr rows of nr; sel's rows r0.. hold kp each.
+                ffi::check(unsafe { (self.k.topk)(raw, score.fp(), sb.ptr().cast::<i32>().add(r0 * kp), tr as i64, nr as i64, nr as i64, kp as i64) }, "topk")?;
+            }
+        }
+        let host: Vec<i32> = (0..t).map(|r| if (p0 + r + 1) / kpool > kp { kp as i32 } else { -1 }).collect();
+        cb.write_async(0, &host.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        tap(&format!("indexer_sel-{l}"), &sb)?;
+        a.rewind(mk);
+        Ok(Some(Sel { sel: sb, cnt: cb, host, kp }))
+    }
+
+    /// Prompt passes with a selection (Ling-3.3): each row's cells (its pools' and its incomplete pool's, or every
+    /// earlier cell while it sees fewer pools than it keeps - at most 4 kp + 3 either way) gathered from the cache a
+    /// block of rows at a time, then per row scores [heads, cells] = q . cells^T over the latent and rotated part, a
+    /// masked softmax and u [heads, latent] = P . cells (GLM-5.3's prompt path, on this model's rows of latent + rope)
+    #[allow(clippy::too_many_arguments)]
+    fn attend_cells(&self, cd: &Card, sl: &Sel, cache: &DevBuf, qh: &DevBuf, u: &DevBuf, t: usize, p0: usize, scale: f32) -> Result<()> {
+        let g = &self.g;
+        let (nh, lat, cr) = (g.n_head as usize, g.kv_lora as usize, g.mla_row() as usize);
+        let a = cd.ar();
+        let raw = cd.gpu.raw();
+        let nc = (4 * sl.kp + 3).next_multiple_of(64);
+        let idx = a.bytes(t * nc * 4)?;
+        let cnt = a.bytes(t * 4)?;
+        // SAFETY: sel [t][kp] and its counts; idx t rows of nc (padding: cell 0, masked), cnt t counts.
+        ffi::check(unsafe { (self.k.mla_cells)(raw, sl.sel.ptr().cast::<i32>().cast_const(), sl.cnt.ptr().cast::<i32>().cast_const(), t as i64, sl.kp as i64, p0 as i64, idx.ptr().cast::<i32>(),
+                                               cnt.ptr().cast::<i32>(), nc as i64) }, "mla_cells")?;
+        const RB: usize = 32;
+        let rb = RB.min(t);
+        let gh = a.bytes(rb * nc * cr * 2)?;
+        let sb = a.f32(rb * nh * nc)?;
+        let ph = a.bytes(rb * nh * nc * 2)?;
+        for r0 in (0..t).step_by(rb) {
+            let tr = rb.min(t - r0);
+            // SAFETY: the rows' tr * nc cells (positions inside the cache) into gh; qh t rows of nh x cr halves; sb / ph tr x nh x nc; u t rows of nh x lat.
+            unsafe {
+                ffi::check((self.k.gather_h)(raw, cache.ptr().cast::<u16>().cast_const(), idx.ptr().cast::<i32>().cast_const().add(r0 * nc), gh.ptr().cast::<u16>(), (tr * nc) as i64, cr as i64),
+                           "gather_h")?;
+                ffi::check((self.k.gemm_batch_h)(raw, tr as i64, 1, nh as i64, nc as i64, cr as i64, qh.ptr().cast::<u16>().cast_const().add(r0 * nh * cr), cr as i64, (nh * cr) as i64,
+                                                 gh.ptr().cast::<u16>().cast_const(), cr as i64, (nc * cr) as i64, sb.fp(), nc as i64, (nh * nc) as i64, 0), "gemm scores (cells)")?;
+                ffi::check((self.k.softmax_masked)(raw, sb.fp(), tr as i64, nh as i64, nc as i64, cnt.ptr().cast::<i32>().cast_const().add(r0), scale), "softmax_masked")?;
+                ffi::check((self.k.to_f16)(raw, sb.fp(), ph.ptr().cast::<u16>(), (tr * nh * nc) as i64), "to_f16 p")?;
+                ffi::check((self.k.gemm_batch_h)(raw, tr as i64, 0, nh as i64, lat as i64, nc as i64, ph.ptr().cast::<u16>().cast_const(), nc as i64, (nh * nc) as i64,
+                                                 gh.ptr().cast::<u16>().cast_const(), cr as i64, (nc * cr) as i64, u.fp().add(r0 * nh * lat), lat as i64, (nh * lat) as i64, 0), "gemm u (cells)")?;
+            }
+        }
+        Ok(())
     }
 
     // ---- the feed-forward
@@ -1631,7 +1900,7 @@ impl<'g> Ling<'g> {
         let (groups, gu) = if groups_on() { (g.n_group as usize, g.n_group_used as usize) } else { (1, 1) };
         let mut per: Vec<Vec<(i32, f32, i32)>> = vec![Vec::new(); ne];
         for tok in 0..t {
-            for (r, (i, w)) in route(&lg[tok * ne..(tok + 1) * ne], &m.bias, used, groups, gu, g.expert_norm, g.expert_scale).into_iter().enumerate() {
+            for (r, (i, w)) in route(&lg[tok * ne..(tok + 1) * ne], &m.bias, used, groups, gu, g.expert_norm, g.expert_scale, g.norm_eps).into_iter().enumerate() {
                 per[i].push((tok as i32, w, r as i32));
             }
         }
@@ -1710,7 +1979,7 @@ impl<'g> Ling<'g> {
         let mut inflight: Option<Reads> = (!waves.is_empty()).then(|| issue(0));
         // the next layer's guessed experts that are in the file: their reads start now, behind this layer's first wave
         if let Some(nm) = guess {
-            let picks = route(&lg_all[t * ne..], &nm.bias, ahead(), groups, gu, g.expert_norm, g.expert_scale);
+            let picks = route(&lg_all[t * ne..], &nm.bias, ahead(), groups, gu, g.expert_norm, g.expert_scale, g.norm_eps);
             let ncache = cd.cache[li + 1].lock().unwrap();
             let mut pfs = cd.pfs.lock().unwrap();
             for (ex, _) in picks {
@@ -2338,7 +2607,18 @@ impl<'g> Ling<'g> {
                 // zeros: a prompt pass's scores read rows past the context (masked, but 0 x NaN would not be)
                 let c = DevBuf::new(gpu, max_ctx * g.mla_row() as usize * 2)?;
                 c.fill(0)?;
-                st.push(LState::Mla { c });
+                let idx = match &g.idx {
+                    Some(ix) => {
+                        let d = ix.dim as usize;
+                        let ring = DevBuf::f32(gpu, IDX_RING * 2 * d)?;
+                        ring.fill(0)?;
+                        let pooled = DevBuf::f32(gpu, (max_ctx / ix.kpool as usize + 1) * d)?;
+                        pooled.fill(0)?;
+                        Some(IdxSt { ring, pooled })
+                    }
+                    None => None,
+                };
+                st.push(LState::Mla { c, idx });
             } else {
                 let sb = h * d * d * 4;
                 let cb = (kw - 1) * h * d * 4;
@@ -2392,9 +2672,16 @@ impl<'g> Ling<'g> {
                         a.copy_within(0, b, 0, b.len)?;
                     }
                 }
-                (LState::Mla { c: dc }, LState::Mla { c: sc }) => {
+                (LState::Mla { c: dc, idx: di }, LState::Mla { c: sc, idx: si }) => {
                     if src.pos > 0 {
                         dc.copy_within(0, sc, 0, src.pos * row)?;
+                    }
+                    if let (Some(di), Some(si), Some(ix)) = (di, si, &self.g.idx) {
+                        di.ring.copy_within(0, &si.ring, 0, si.ring.len)?;
+                        let n = src.pos / ix.kpool as usize * ix.dim as usize * 4;
+                        if n > 0 {
+                            di.pooled.copy_within(0, &si.pooled, 0, n)?;
+                        }
                     }
                 }
                 _ => return Err(e("sessions of different layouts")),
@@ -2498,13 +2785,25 @@ impl<'g> Ling<'g> {
                         parts.push(h);
                     }
                 }
-                LState::Mla { c } => {
+                LState::Mla { c, idx } => {
                     let mut h = vec![0u8; s.pos * row];
                     if !h.is_empty() {
                         c.read(0, &mut h)?;
                     }
                     bytes += h.len();
                     parts.push(h);
+                    // Ling-3.3: the indexer's ring and the pools' keys up to the position
+                    if let (Some(is), Some(ix)) = (idx, &self.g.idx) {
+                        let mut r = vec![0u8; is.ring.len];
+                        is.ring.read(0, &mut r)?;
+                        let mut k = vec![0u8; s.pos / ix.kpool as usize * ix.dim as usize * 4];
+                        if !k.is_empty() {
+                            is.pooled.read(0, &mut k)?;
+                        }
+                        bytes += r.len() + k.len();
+                        parts.push(r);
+                        parts.push(k);
+                    }
                 }
             }
         }
@@ -2515,7 +2814,11 @@ impl<'g> Ling<'g> {
         if ck.pos > s.max_ctx {
             return Err(e(format!("a checkpoint of {} tokens into a session of {}", ck.pos, s.max_ctx)));
         }
-        let want: usize = s.st.iter().map(|st| if matches!(st, LState::Kda { .. }) { 4 } else { 1 }).sum();
+        let want: usize = s.st.iter().map(|st| match st {
+            LState::Kda { .. } => 4,
+            LState::Mla { idx: Some(_), .. } => 3,
+            LState::Mla { idx: None, .. } => 1,
+        }).sum();
         if ck.parts.len() != want {
             return Err(e("a checkpoint of another layout"));
         }
@@ -2531,10 +2834,20 @@ impl<'g> Ling<'g> {
                         b.write(0, p)?;
                     }
                 }
-                LState::Mla { c } => {
+                LState::Mla { c, idx } => {
                     let p = it.next().unwrap();
                     if !p.is_empty() {
                         c.write(0, p)?;
+                    }
+                    if let Some(is) = idx {
+                        let (r, k) = (it.next().unwrap(), it.next().unwrap());
+                        if r.len() != is.ring.len || k.len() > is.pooled.len {
+                            return Err(e("a checkpoint of another layout"));
+                        }
+                        is.ring.write(0, r)?;
+                        if !k.is_empty() {
+                            is.pooled.write(0, k)?;
+                        }
                     }
                 }
             }
@@ -2548,7 +2861,59 @@ impl<'g> Ling<'g> {
 
 #[cfg(test)]
 mod tests {
-    use super::route;
+    use super::{halves_row, route};
+
+    /// Ling-3.3's rotated halves reordered into adjacent pairs: rows i and i + rd / 2 of a group's rotated part side by
+    /// side, every other row where it was, a permutation of each group
+    #[test]
+    fn halves_become_adjacent_pairs() {
+        // q_b: heads of 192 rows (nope 128, rope 64)
+        let src: Vec<usize> = (0..2 * 192).map(|r| halves_row(r, 192, 128, 64)).collect();
+        assert_eq!(&src[..128], &(0..128).collect::<Vec<_>>()[..]);
+        assert_eq!(&src[128..134], &[128, 160, 129, 161, 130, 162]);
+        assert_eq!(&src[190..192], &[159, 191]);
+        assert_eq!(&src[192 + 128..192 + 130], &[192 + 128, 192 + 160]);
+        let mut sorted = src.clone();
+        sorted.sort();
+        assert_eq!(sorted, (0..2 * 192).collect::<Vec<_>>());
+        // kv_a: one group of 576 [latent 512 | rope 64]
+        assert_eq!((halves_row(511, 576, 512, 64), halves_row(512, 576, 512, 64), halves_row(513, 576, 512, 64), halves_row(575, 576, 512, 64)), (511, 512, 544, 575));
+    }
+
+    /// The reordering is exact for attention: adjacent-pair rotation (NORM) of the reordered q and k gives the scores of
+    /// the halves' rotation (NEOX, llama.cpp's M-RoPE for text) of the file's
+    #[test]
+    fn pairs_rotated_score_as_halves_rotated() {
+        let rd = 64;
+        let theta = |p: f32, i: usize| p * 2e7f32.powf(-2.0 * i as f32 / rd as f32);
+        let neox = |x: &[f32], p: f32| -> Vec<f32> {
+            let mut y = x.to_vec();
+            for i in 0..rd / 2 {
+                let (c, s) = (theta(p, i).cos(), theta(p, i).sin());
+                y[i] = x[i] * c - x[i + rd / 2] * s;
+                y[i + rd / 2] = x[i] * s + x[i + rd / 2] * c;
+            }
+            y
+        };
+        let norm = |x: &[f32], p: f32| -> Vec<f32> {
+            let mut y = x.to_vec();
+            for i in 0..rd / 2 {
+                let (c, s) = (theta(p, i).cos(), theta(p, i).sin());
+                y[2 * i] = x[2 * i] * c - x[2 * i + 1] * s;
+                y[2 * i + 1] = x[2 * i] * s + x[2 * i + 1] * c;
+            }
+            y
+        };
+        let perm = |x: &[f32]| -> Vec<f32> { (0..rd).map(|r| x[halves_row(r, rd, 0, rd)]).collect() };
+        let q: Vec<f32> = (0..rd).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.1).collect();
+        let k: Vec<f32> = (0..rd).map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.2).collect();
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        for (pq, pk) in [(3.0, 1.0), (517.0, 12.0), (2051.0, 2051.0)] {
+            let want = dot(&neox(&q, pq), &neox(&k, pk));
+            let got = dot(&norm(&perm(&q), pq), &norm(&perm(&k), pk));
+            assert!((want - got).abs() < 1e-4 * want.abs().max(1.0), "{pq} {pk}: {want} {got}");
+        }
+    }
 
     /// The routing as llama.cpp's graph has it: the bias picks, the probabilities weigh, the groups by their best two
     #[test]
@@ -2558,14 +2923,20 @@ mod tests {
         let bias = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0];
         let p = |x: f32| 1.0 / (1.0 + (-x).exp());
         // group scores: g0 p(0)+p(.1), g1 p(3)+p(-3) = 1.0, g2 2 p(1) = 1.46, g3 p(-1)+.5+p(2.5) = 1.69: groups 3 and 2
-        let r = route(&logits, &bias, 2, 4, 2, true, 2.5);
+        let r = route(&logits, &bias, 2, 4, 2, true, 2.5, 0.0);
         let picks: Vec<usize> = r.iter().map(|x| x.0).collect();
         assert_eq!(picks, vec![7, 6], "by the biased value: 7 (0.92), 6 (0.27 + 0.5)");
         let sum = p(2.5) + p(-1.0);
         assert!((r[0].1 - p(2.5) / sum * 2.5).abs() < 1e-6);
         assert!((r[1].1 - p(-1.0) / sum * 2.5).abs() < 1e-6);
         // without groups expert 2 (p(3) = 0.95) is the best
-        let r = route(&logits, &bias, 2, 1, 1, true, 1.0);
+        let r = route(&logits, &bias, 2, 1, 1, true, 1.0, 0.0);
         assert_eq!(r.iter().map(|x| x.0).collect::<Vec<_>>(), vec![2, 7]);
+        // Ling-3.3's weights over the sum plus 1e-20; the 6.1e-5 floor only for 3.1 (logits of -13: probabilities of 2.3e-6)
+        let low = [-13.0f32; 4];
+        let r33 = route(&low, &[0.0; 4], 2, 1, 1, true, 1.0, 1e-20);
+        let r31 = route(&low, &[0.0; 4], 2, 1, 1, true, 1.0, 0.0);
+        assert!((r33[0].1 - 0.5).abs() < 1e-6, "{r33:?}");
+        assert!(r31[0].1 < 0.1, "{r31:?}");
     }
 }

@@ -1,6 +1,7 @@
 //! The kernels this engine runs, bound by name from the language kind's kernel library: its own
 //! (`kernels/llm/ling3/l3.h`), the generic ones of the glm5next engine's (`kernels/llm/glm5next/glm.h`: the
-//! dequantization, the GEMMs, the RMS norm, the decode products, the KDA convolution, gate, scan and output) and the
+//! dequantization, the GEMMs, the RMS norm, the decode products, the KDA convolution, gate, scan and output, and for
+//! Ling-3.3 the DSA indexer's pooling, scores, top-k and cells - GLM-5.3's indexer has the same pools) and the
 //! deepseek2 engine's MLA steps (`kernels/llm/deepseek2/ds2.h`: the cache rows, the rotation, the decode attention -
 //! DeepSeek-V3's shapes, which are this model's).
 
@@ -33,6 +34,12 @@ pub struct Api {
     pub exp: unsafe extern "C" fn(Gpu, *mut f32, i64) -> c_int,
     pub kda_scan: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, i64, i64, i64, *mut f32) -> c_int,
     pub kda_out: unsafe extern "C" fn(Gpu, *const f32, *const f32, *const f32, *mut f32, i64, i64, i64, f32) -> c_int,
+    // glm.h: the DSA indexer's pooling, pool scores and top-k, a row's cells, fp16 rows gathered (Ling-3.3)
+    pub idx_pool: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, *const f32, *mut f32, i64, i64, i64) -> c_int,
+    pub idx_score: unsafe extern "C" fn(Gpu, *const f32, *const f32, *mut f32, i64, i64, i64, i64, i64, i64) -> c_int,
+    pub topk: unsafe extern "C" fn(Gpu, *const f32, *mut i32, i64, i64, i64, i64) -> c_int,
+    pub mla_cells: unsafe extern "C" fn(Gpu, *const i32, *const i32, i64, i64, i64, *mut i32, *mut i32, i64) -> c_int,
+    pub gather_h: unsafe extern "C" fn(Gpu, *const u16, *const i32, *mut u16, i64, i64) -> c_int,
     // ds2.h
     pub rope: unsafe extern "C" fn(Gpu, *mut f32, i64, i64, i64, i64, i64, i64, i64, f32, f32, f32, f32, f32, f32, *mut f32, i64, i64) -> c_int,
     pub kv_store: unsafe extern "C" fn(Gpu, *const f32, *const f32, f32, *mut u16, i64, i64, i64, i64, f32, f32, f32, f32, f32, f32) -> c_int,
@@ -43,6 +50,7 @@ pub struct Api {
     pub head_gate: unsafe extern "C" fn(Gpu, *mut f32, *const f32, i64, i64, i64) -> c_int,
     pub scatter_rank: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const i32, *const f32, *const i32, i64, i64, i64) -> c_int,
     pub moe_sum: unsafe extern "C" fn(Gpu, *const f32, i64, *const f32, *const f32, *mut f32, i64) -> c_int,
+    pub pool_keys: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, i64, i64, i64, i64, i64, f32, f32) -> c_int,
     /// the silo's decode expert products (kernels/llm/ling3/silo/l3s.h), when the silo is there
     pub silo: Option<SiloFns>,
 }
@@ -95,6 +103,11 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             exp: sym!("ns_exp"),
             kda_scan: sym!("ns_kda_scan"),
             kda_out: sym!("ns_kda_out"),
+            idx_pool: sym!("ns_idx_pool"),
+            idx_score: sym!("ns_idx_score"),
+            topk: sym!("ns_topk"),
+            mla_cells: sym!("ns_mla_cells"),
+            gather_h: sym!("ns_gather_h"),
             rope: sym!("ns_ds2_rope"),
             kv_store: sym!("ns_ds2_kv_store"),
             mla_decode: sym!("ns_ds2_mla_decode"),
@@ -103,6 +116,7 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             head_gate: sym!("ns_llm_ling3_head_gate"),
             scatter_rank: sym!("ns_llm_ling3_scatter_rank"),
             moe_sum: sym!("ns_llm_ling3_moe_sum"),
+            pool_keys: sym!("ns_llm_ling3_pool_keys"),
             silo: nextsycl_core::silo(crate::ARCH).ok().flatten().and_then(|s| {
                 let (a, b, c, d) = (s.symbol("ns_l3s_expert_supported"), s.symbol("ns_l3s_gu_supported"), s.symbol("ns_l3s_expert_gu"), s.symbol("ns_l3s_expert_down"));
                 // SAFETY: the symbols are declared in l3s.h with SiloFns's signatures.

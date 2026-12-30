@@ -1,9 +1,10 @@
-//! Ling-3.1-flash (`bailingmoe3`): its model description (`model`: the geometry from the metadata, every tensor by
+//! Ling-3.1 / 3.3-flash (`bailingmoe3`): its model description (`model`: the geometry from the metadata, every tensor by
 //! role) and its engine (`engine`: the forward pass with Kimi Delta Attention and gated MLA, the routed experts kept in
 //! VRAM / pinned host memory or read from the file, the sessions and checkpoints), behind the runtime's `Engine`
 //! contract (`nextsycl-llm`). `kind()` is its registry entry. Its own kernels are in `kernels/llm/ling3/`; the
 //! dequantization, GEMMs, norms and the KDA steps are the glm5next engine's generic kernels, the MLA steps the deepseek2
-//! engine's, in the same library. docs/ports/ling3.md has the notes.
+//! engine's, in the same library; Ling-3.3's indexer runs GLM-5.3's pooling, scores and top-k. docs/ports/ling3.md and
+//! docs/ports/ling33.md have the notes.
 
 pub mod engine;
 mod ffi;
@@ -48,7 +49,7 @@ pub const OPTIONS: &[EngineOption] = &[
 
 /// This engine's registry entry
 pub fn kind() -> EngineKind {
-    EngineKind { archs: &["bailingmoe3"], name: "Ling-3.1-flash (Kimi Delta Attention + gated MLA 7:1, 512 experts + 1 shared)", load, info, kernels: None,
+    EngineKind { archs: &["bailingmoe3"], name: "Ling-3.1 / 3.3-flash (Kimi Delta Attention + gated MLA 7:1, 512 experts + 1 shared; 3.3's sparse attention)", load, info, kernels: None,
                  chat: nextsycl_tok::bailing_chat, options: OPTIONS, prepare: None }
 }
 
@@ -56,8 +57,12 @@ fn info(f: &Gguf) -> std::result::Result<String, String> {
     let g = model::Geometry::from_gguf(f).map_err(|e| e.0)?;
     g.check(f).map_err(|e| e.0)?;
     let mla = (0..g.n_layer).filter(|l| g.is_mla(*l)).count();
+    let idx = match &g.idx {
+        Some(ix) => format!("; the MLA layers' indexer: {} heads of {}, the best {} pools of {} a row, rotated halves {}", ix.heads, ix.dim, ix.pools(), ix.kpool, g.rope_halves),
+        None => String::new(),
+    };
     Ok(format!("bailingmoe3: {} layers of {} ({} KDA, {} gated MLA; {} dense, {} MoE: {} of {} experts of {} in {} groups ({} used) and a shared one), {} heads; KDA heads of {}, \
-                conv {}; MLA q rank {}, latent {} + {} rotated, rope {}; {} MTP block(s), vocabulary {}",
+                conv {}; MLA q rank {}, latent {} + {} rotated, rope {}; {} MTP block(s), vocabulary {}{idx}",
                g.n_layer, g.n_embd, g.n_layer as usize - mla, mla, g.n_dense, g.n_layer - g.n_dense, g.n_expert_used, g.n_expert, g.n_ff_expert, g.n_group, g.n_group_used, g.n_head,
                g.kda_dim, g.conv, g.q_lora, g.kv_lora, g.n_rot, g.rope_base, g.n_nextn, g.n_vocab))
 }
@@ -135,7 +140,8 @@ impl Engine for engine::Ling<'_> {
         2
     }
     fn cache_fingerprint(&self) -> String {
-        "bailingmoe3 kda=f32 mla=f16 ling3ck1".to_string()
+        // Ling-3.3's checkpoints carry the indexer's ring and pooled keys
+        if self.g.idx.is_some() { "bailingmoe3 kda=f32 mla=f16 idx=f32 ling3ck2".to_string() } else { "bailingmoe3 kda=f32 mla=f16 ling3ck1".to_string() }
     }
 
     fn session(&self, max_ctx: usize) -> Result<Session> {

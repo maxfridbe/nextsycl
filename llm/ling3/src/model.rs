@@ -1,7 +1,9 @@
-//! Ling-3.1-flash's geometry (`bailingmoe3.*` metadata) and its tensors by role, checked against a file's shapes.
+//! Ling-3.1 / 3.3-flash's geometry (`bailingmoe3.*` metadata) and its tensors by role, checked against a file's shapes.
 //! A split GGUF keeps the metadata (and the first tensors) in shard 1: `Gguf::open` on it follows the split metadata to
 //! the others. The file's `block_count` counts the MTP block (`nextn_predict_layers`, the last block); the trunk is
-//! the blocks before it.
+//! the blocks before it. Ling-3.3's files say so by their metadata (one architecture name for both): the indexer's
+//! keys (`attention.indexer.*`: its sparse attention on the MLA layers) and the rope sections (the MLA's rotated values
+//! as halves).
 
 use nextsycl_gguf::{GType, Gguf};
 
@@ -48,6 +50,36 @@ pub struct Geometry {
     /// per block: the SwiGLU limit of the routed and of the shared experts (0: none)
     pub clamp_exp: Vec<f32>,
     pub clamp_shexp: Vec<f32>,
+    /// Ling-3.3: the sparse attention's indexer on the MLA layers (None: Ling-3.0 to 3.2, dense MLA)
+    pub idx: Option<Indexer>,
+    /// Ling-3.3 (rope sections in the file, the VL form): the MLA's rotated values as halves - pair i is values i and
+    /// i + n_rot / 2 (llama.cpp's M-RoPE, the same for text as NEOX); else adjacent pairs (NORM)
+    pub rope_halves: bool,
+    /// the routing weights over their sum plus this (Ling-3.3: 1e-20); 0: over the sum clamped at 6.1e-5 (Ling-3.1)
+    pub norm_eps: f32,
+}
+
+/// Ling-3.3's lightning indexer (the reference's CSA form, llama.cpp-xylo src/models/glm5-next.cpp build_kpool_select):
+/// per token a raw key and a pool gate (`dim` each, from the attention's input); pools of `kpool` consecutive tokens
+/// pooled per channel by a softmax over the gates plus a position table, LayerNormed (`ln_eps`), and the first n_rot
+/// values rotated in adjacent pairs at the pool's first position; the queries (`heads` of `dim`, from the normed q_a)
+/// rotated the same at their own position. A row's pool score is sum over heads of relu(q . k) x weight (the head
+/// weights from the attention's input); past `top_k / kpool` complete pools a row attends to its best that many pools
+/// and its incomplete pool only
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Indexer {
+    pub heads: u64,
+    pub dim: u64,
+    pub top_k: u64,
+    pub kpool: u64,
+    pub ln_eps: f64,
+}
+
+impl Indexer {
+    /// The pools a row keeps (512)
+    pub fn pools(&self) -> u64 {
+        self.top_k / self.kpool
+    }
 }
 
 impl Geometry {
@@ -73,7 +105,7 @@ impl Geometry {
         if kv_heads.len() != blocks as usize {
             return Err(Error(format!("bailingmoe3.attention.head_count_kv: {} entries for {blocks} blocks", kv_heads.len())));
         }
-        let geo = Geometry {
+        let mut geo = Geometry {
             n_embd: u("embedding_length")?,
             n_vocab,
             n_layer: blocks - n_nextn,
@@ -103,7 +135,33 @@ impl Geometry {
             gating: u("expert_gating_func")?,
             clamp_exp: arr("swiglu_clamp_exp")?.into_iter().map(|v| v as f32).collect(),
             clamp_shexp: arr("swiglu_clamp_shexp")?.into_iter().map(|v| v as f32).collect(),
+            idx: None,
+            rope_halves: false,
+            norm_eps: 0.0,
         };
+        // Ling-3.3: the indexer (its kpool key is what tells the files apart, as llama.cpp-xylo reads them)
+        if let Some(kpool) = g.arch_meta("attention.indexer.kpool").and_then(|v| v.as_u64()).filter(|k| *k > 0) {
+            let ix = Indexer {
+                heads: u("attention.indexer.head_count")?,
+                dim: u("attention.indexer.key_length")?,
+                top_k: u("attention.indexer.top_k")?,
+                kpool,
+                ln_eps: g.arch_meta("attention.layer_norm_epsilon").and_then(|v| v.as_f64()).unwrap_or(1e-6),
+            };
+            // the shared pooling kernel takes pools of 4 (its ring of the last 8 tokens); the rotation the leading n_rot of a key
+            if ix.kpool != 4 || ix.top_k == 0 || !ix.top_k.is_multiple_of(ix.kpool) || ix.heads == 0 || ix.dim < geo.n_rot || !ix.dim.is_multiple_of(2) || geo.q_lora == 0 {
+                return Err(Error(format!("bailingmoe3: an indexer of {} heads of {}, top {}, pools of {}: pools of 4, a top-k of whole pools and keys at least the rotated {} expected",
+                                         ix.heads, ix.dim, ix.top_k, ix.kpool, geo.n_rot)));
+            }
+            geo.idx = Some(ix);
+            // llama.cpp-xylo: the weights over (sum + 1e-20) for these files
+            geo.norm_eps = 1e-20;
+        }
+        // rope sections [t, h, w, e] with t and h set: the VL files' M-RoPE (llama.cpp-xylo's use_mrope), halves for text
+        geo.rope_halves = g.arch_meta("rope.dimension_sections").and_then(|v| v.as_array()).is_some_and(|a| {
+            let at = |i: usize| a.get(i).and_then(|x| x.as_u64()).unwrap_or(0);
+            at(0) > 0 && at(1) > 0
+        });
         if geo.gating != 2 {
             return Err(Error(format!("bailingmoe3.expert_gating_func {}: only sigmoid (2) is read", geo.gating)));
         }
@@ -146,6 +204,18 @@ impl Geometry {
                 (n("attn_gate"), vec![e, h]),
                 (n("attn_output"), vec![h * self.value_mla, e]),
             ]);
+            if let Some(ix) = &self.idx {
+                let (d, ih) = (ix.dim, ix.heads);
+                t.extend([
+                    (n("indexer.k_norm"), vec![d]),
+                    (format!("blk.{l}.indexer.k_norm.bias"), vec![d]),
+                    (n("indexer.proj"), vec![e, ih]),
+                    (n("indexer.attn_k"), vec![e, d]),
+                    (n("indexer.attn_q_b"), vec![self.q_lora, ih * d]),
+                    (n("indexer_compressor_gate"), vec![e, d]),
+                    (n("indexer_compressor_ape"), vec![d, ix.kpool]),
+                ]);
+            }
         } else {
             let d = self.kda_width();
             t.extend([
@@ -201,8 +271,9 @@ impl Geometry {
 pub fn check_list(g: &Gguf, all: &[(String, Vec<u64>)]) -> Result<()> {
     for (name, dims) in all {
         let t = g.tensor(name).ok_or_else(|| Error(format!("{name}: missing")))?;
-        // the reader's shapes are outermost first, ggml's (these) innermost first
-        let have: Vec<u64> = t.shape.iter().rev().copied().collect();
+        // the reader's shapes are outermost first, ggml's (these) innermost first; outer dimensions of 1 left out (Ling-3.3's
+        // convolutions are stored [4, 1, 8192, 1], 3.1's [4, 1, 8192])
+        let have: Vec<u64> = t.dims().iter().rev().copied().collect();
         if &have != dims {
             return Err(Error(format!("{name}: shape {have:?}, {dims:?} expected")));
         }
@@ -216,7 +287,8 @@ pub fn check_list(g: &Gguf, all: &[(String, Vec<u64>)]) -> Result<()> {
 /// The row types bartowski's IQ1_M uses (the test prints them by role): experts gate IQ1_M (67 layers) or IQ3_XXS,
 /// up IQ1_M / IQ2_XS / IQ2_S / IQ3_XXS, down IQ1_M / IQ2_XS / IQ2_XXS / IQ3_XXS; KDA and attention Q5_K, the MLA layers'
 /// k_b IQ4_NL and v_b / kv_a Q8_0, q_a Q6_K; shared experts Q6_K / Q8_0; embeddings and head Q8_0; norms, the router,
-/// beta, the MLA gate and the convolutions F32; the MTP block Q4_0
+/// beta, the MLA gate and the convolutions F32; the MTP block Q4_0. Ling-3.3's IQ2_S (Xylolabs', abliterated): experts
+/// IQ2_XXS / IQ2_XS / IQ2_S, everything else Q8_0, the indexer F32
 pub const SUPPORTED: &[GType] = &[GType::F32, GType::Q4_0, GType::Q4K, GType::Q5K, GType::Q6K, GType::Q8_0, GType::IQ1M, GType::IQ2XXS, GType::IQ2XS, GType::IQ2S,
                                   GType::IQ3XXS, GType::IQ3S, GType::IQ4NL, GType::IQ4XS];
 
@@ -232,6 +304,11 @@ mod tests {
         let geo = Geometry::from_gguf(&g).unwrap();
         assert_eq!((geo.n_layer, geo.n_embd, geo.n_expert, geo.n_expert_used, geo.n_dense), (72, 4096, 512, 8, 4));
         assert_eq!((0..geo.n_layer).filter(|l| geo.is_mla(*l)).count(), 9);
+        // Ling-3.3: the indexer (512 pools of 4 a row) and the rotated halves; Ling-3.1: neither
+        if let Some(ix) = &geo.idx {
+            assert_eq!((ix.heads, ix.dim, ix.pools(), ix.kpool), (32, 128, 512, 4));
+            assert!(geo.rope_halves);
+        }
         let mut roles: std::collections::BTreeMap<String, std::collections::BTreeMap<&str, u32>> = Default::default();
         for l in 0..geo.n_layer + geo.n_nextn {
             for (name, _) in geo.layer_tensors(l) {

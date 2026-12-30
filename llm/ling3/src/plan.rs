@@ -111,6 +111,14 @@ pub fn arena_bytes(prefill_chunk: usize) -> usize {
     192 * MIB + prefill_chunk * (640 << 10)
 }
 
+/// What Ling-3.3's indexer adds to a prompt pass's MLA layer, beyond the dense attention's: the raw keys, gates, queries
+/// and head weights (~17 KiB a row), the selection and each row's cells (~10 KiB a row), the pool scores and their
+/// per-head products (64 MiB each, IDX_S_FLOATS) and a block of 32 rows' gathered cells, scores and probabilities
+/// (~105 MiB); the dense path's score blocks (128 MiB) are not held beside them: 192 MiB and 32 KiB a row with the margin
+pub fn idx_arena_bytes(prefill_chunk: usize) -> usize {
+    192 * MIB + prefill_chunk * (32 << 10)
+}
+
 /// The prompt chunks the plan tries, largest first: 4,096 is the most it picks (hardac1, 2026-12-03: 8,192 read 8K / 38K
 /// prompts 5% / 22% faster but cost tg 4-7%, its arena taking ~2.8 GiB of each card's experts; NS_L3_CHUNK takes it)
 pub const CHUNKS: [usize; 4] = [4096, 2048, 1024, 512];

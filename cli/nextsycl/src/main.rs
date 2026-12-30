@@ -499,17 +499,23 @@ fn check(model: &Path, dump: &Path, gpus: &[usize]) -> Result<(), String> {
     let last = total - (total - 1) % eng.prefill_chunk() - 1;
     let tc = total - last;
     let mut tap = |name: &str, b: &nextsycl_core::DevBuf| -> nextsycl_core::Result<()> {
-        let Some(&n) = index.get(name) else { return Ok(()) };
-        let mine = b.to_f32()?;
-        // NS_CHECK_SAVE=DIR: this engine's tensors too, as <name>.f32 (for a closer look than a cosine)
+        // NS_CHECK_SAVE=DIR: this engine's tensors too, as <name>.f32 (for a closer look than a cosine; the reference's
+        // names and, with NS_CHECK_SAVE_ONLY, any tapped name - an engine's own steps, e.g. an indexer's selection)
         // (NS_CHECK_SAVE_ONLY=a,b: only the names that contain one of these)
-        let wanted = match std::env::var("NS_CHECK_SAVE_ONLY") {
-            Ok(o) => o.split(',').any(|p| !p.is_empty() && name.contains(p)),
-            Err(_) => true,
+        let only = std::env::var("NS_CHECK_SAVE_ONLY").ok();
+        let wanted = match &only {
+            Some(o) => o.split(',').any(|p| !p.is_empty() && name.contains(p)),
+            None => true,
         };
+        let known = index.get(name).copied();
+        if known.is_none() && (only.is_none() || !wanted) {
+            return Ok(());
+        }
+        let mine = b.to_f32()?;
         if let (Ok(dir), true) = (std::env::var("NS_CHECK_SAVE"), wanted) {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.f32")), mine.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
         }
+        let Some(n) = known else { return Ok(()) };
         let path = dump.join(format!("{name}.f32"));
         let raw = std::fs::read(&path).map_err(|x| nextsycl_core::Error(format!("{}: {x}", path.display())))?;
         let theirs: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
