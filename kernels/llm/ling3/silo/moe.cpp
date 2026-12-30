@@ -4,6 +4,7 @@
 // the lanes' sums reduced at the end; ggml's dequantize_row_* formulas) and changed for this model: the gate and up matrices
 // of an expert may be of two types (each with its own table in local memory), the activation is Ling's SwiGLU with the
 // per-layer clamp, and IQ2_XS is added. One launch takes every expert of an entry list (the experts in VRAM at once).
+// Q4_K is for Ling-3.3's DSpark drafter (its experts' gate and up, and the down of its first two layers: engine/dspark.rs).
 #include "ns.h"
 #include "ns_internal.hpp"
 #include "l3s.h"
@@ -18,7 +19,7 @@
 
 namespace {
 
-enum : int { T_Q5_K = 13, T_Q6_K = 14, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_IQ2_S = 22, T_IQ1_M = 29 };
+enum : int { T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18, T_IQ2_S = 22, T_IQ1_M = 29 };
 
 constexpr int sb_bytes(int type) {
     switch (type) {
@@ -27,6 +28,7 @@ constexpr int sb_bytes(int type) {
         case T_IQ3_XXS: return 98;
         case T_IQ2_XS: return 74;
         case T_IQ1_M: return 56;
+        case T_Q4_K: return 144;
         case T_Q5_K: return 176;
         case T_Q6_K: return 210;
         default: return 0;
@@ -174,6 +176,27 @@ template <> struct Deq<T_IQ1_M> {
 };
 
 // float32 rows (the indexer's): a group is 8 values as they are
+// Q4_K (ggml's dequantize_row_q4_K): d, dmin, 12 scale bytes, then qs [128]; values 64 j .. 64 j + 63 are the low nibbles
+// of qs[32 j ..] (scale and min 2 j) and then their high nibbles (2 j + 1) - Q5_K's form without the fifth bit
+template <> struct Deq<T_Q4_K> {
+    static void group(const uint8_t* b, int g, float* w, const Lut&) {
+        const int v = g * 8, j = v >> 6, u = v & 63, hi = u >> 5, l0 = u & 31;
+        const int is = 2 * j + hi;
+        const sycl::uint4 hd = *reinterpret_cast<const sycl::uint4*>(b);  // d, dmin, 12 scale bytes; 144-byte blocks: 16-aligned
+        const uint32_t sw[3] = {hd.y(), hd.z(), hd.w()};
+        auto qb = [&](int i) { return (sw[i >> 2] >> (8 * (i & 3))) & 0xffu; };
+        const uint32_t sc = is < 4 ? (qb(is) & 63) : ((qb(is + 4) & 0xF) | ((qb(is - 4) >> 6) << 4));
+        const uint32_t mn = is < 4 ? (qb(is + 4) & 63) : ((qb(is + 4) >> 4) | ((qb(is) >> 6) << 4));
+        const float d1 = h2f16(hd.x()) * sc, m1 = h2f16(hd.x() >> 16) * mn;
+        const sycl::uint2 qs = *reinterpret_cast<const sycl::uint2*>(b + 16 + 32 * j + l0);
+        const int s = hi ? 4 : 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            w[k] = d1 * (float) ((qs.x() >> (8 * k + s)) & 0xF) - m1;
+            w[k + 4] = d1 * (float) ((qs.y() >> (8 * k + s)) & 0xF) - m1;
+        }
+    }
+};
 template <> struct Deq<T_Q5_K> {
     static void group(const uint8_t* b, int g, float* w, const Lut&) {
         const int v = g * 8, j = v >> 6, u = v & 63, hi = u >> 5, l0 = u & 31;
@@ -355,6 +378,7 @@ int ns_l3s_expert_gu(ns_gpu* g, int gate_type, int up_type, const uint64_t* base
         case T_IQ2_XXS * 64 + T_IQ2_XXS: GU(T_IQ2_XXS, T_IQ2_XXS);
         case T_IQ2_XS * 64 + T_IQ2_XS: GU(T_IQ2_XS, T_IQ2_XS);
         case T_IQ2_S * 64 + T_IQ2_S: GU(T_IQ2_S, T_IQ2_S);
+        case T_Q4_K * 64 + T_Q4_K: GU(T_Q4_K, T_Q4_K);
         case T_Q5_K * 64 + T_Q5_K: GU(T_Q5_K, T_Q5_K);
         case T_Q6_K * 64 + T_Q6_K: GU(T_Q6_K, T_Q6_K);
         default: return ns_fail("ns_l3s_expert_gu: the pair of types " + std::to_string(gate_type) + "/" + std::to_string(up_type) + " is not built");
@@ -375,6 +399,7 @@ int ns_l3s_expert_down(ns_gpu* g, int type, const uint64_t* bases, int64_t off_d
         case T_IQ2_XXS: DN(T_IQ2_XXS);
         case T_IQ2_S: DN(T_IQ2_S);
         case T_IQ3_XXS: DN(T_IQ3_XXS);
+        case T_Q4_K: DN(T_Q4_K);
         case T_Q5_K: DN(T_Q5_K);
         case T_Q6_K: DN(T_Q6_K);
         default: return ns_fail("ns_l3s_expert_down: type");

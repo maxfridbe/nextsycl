@@ -11,7 +11,7 @@ extern "C" {
 
 typedef struct ns_gpu ns_gpu;
 
-/* The routed experts of a decode pass in ggml's row types (IQ1_M, IQ2_XS, IQ2_S, IQ2_XXS, IQ3_XXS; Q5_K, Q6_K) on float32
+/* The routed experts of a decode pass in ggml's row types (IQ1_M, IQ2_XS, IQ2_S, IQ2_XXS, IQ3_XXS; Q4_K, Q5_K, Q6_K) on float32
  * activations, a launch for all the experts of an entry list. bases [entries]: device addresses of the experts' [gate | up |
  * down] blobs; tok [entries]: the row of x an entry multiplies. gu: h [entries][rows] = swiglu(gate . x, up . x) with the
  * up matrix off_up bytes after the gate's (each of its own type), rows = the expert width, cols = the model width; the

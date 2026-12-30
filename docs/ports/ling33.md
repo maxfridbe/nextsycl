@@ -7,6 +7,7 @@ its kernels `kernels/llm/ling3/`. Files: `mrfakename/Ling-3.3-flash-abliterated-
 and `dspark-Ling-3.3-flash-Q4_K_M.gguf` (not used yet). inclusionAI's weights, Xylolabs' quants and the patch are MIT.
 Card: `model-cards/llm/ling-3.3-flash-abliterated-iq2s.yml` (not registered in production). The 3.1 notes
 (docs/ports/ling3.md) hold the parts the two share: KDA, MLA, the expert store, the plan.
+The DSpark drafter and copy drafts (2026-12-30): docs/ports/ling33-dspark.md - built and exact, off by default (both lose at the card's settings).
 
 ## What 3.3 changes (from the file's metadata and tensor table, read against llama.cpp-xylo)
 

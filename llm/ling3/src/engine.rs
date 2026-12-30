@@ -38,6 +38,9 @@ use crate::model::Geometry;
 use crate::plan;
 use crate::store::{self, join_all, mem_available, spawn_reads, Reader, Reads, Src};
 
+/// Ling-3.3's DSpark drafter (NS_L3_DRAFT)
+mod dspark;
+
 fn e(x: impl std::fmt::Display) -> Error {
     Error(x.to_string())
 }
@@ -345,8 +348,8 @@ impl Card {
 #[allow(clippy::large_enum_variant)]
 enum LState {
     /// the scan state [H][d][d] and the convolutions' last inputs [k-1][D] (q, k, v); the same after each row of a
-    /// verify pass (snapshots of SNAP_ROWS - 1 rows)
-    Kda { s: DevBuf, conv: [DevBuf; 3], snap_s: DevBuf, snap_c: [DevBuf; 3] },
+    /// verify pass (snapshots of SNAP_ROWS - 1 rows; None with the drafter: the engine's, `Ling::snap`)
+    Kda { s: DevBuf, conv: [DevBuf; 3], snap: Option<(DevBuf, [DevBuf; 3])> },
     /// the latent cache [position][latent + rope] fp16; Ling-3.3's indexer state
     Mla { c: DevBuf, idx: Option<IdxSt> },
 }
@@ -366,6 +369,10 @@ pub struct Session {
     last_rows: usize,
     /// the last pass's rows with snapshots (its rows when it had them, else 0: no rollback inside it)
     snapped: usize,
+    /// with the engine's snapshots (the drafter): the pass that wrote them for this session
+    snap_gen: u64,
+    /// the drafter's rings
+    ds: Option<dspark::DsState>,
 }
 
 pub struct Checkpoint {
@@ -424,17 +431,33 @@ pub struct Decoder {
     next: Option<u32>,
     pub drafted: u64,
     pub accepted: u64,
+    /// the drafter's drafts for the next step (and whether this decoder drafts)
+    pub ds: dspark::DecDraft,
 }
 
 impl Decoder {
     pub fn new(logits: Vec<f32>) -> Decoder {
-        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0 }
+        Decoder { logits: Some(logits), next: None, drafted: 0, accepted: 0, ds: Default::default() }
     }
     pub fn after(next: u32) -> Decoder {
-        Decoder { logits: None, next: Some(next), drafted: 0, accepted: 0 }
+        Decoder { logits: None, next: Some(next), drafted: 0, accepted: 0, ds: Default::default() }
     }
+    /// The committed token handed over (to a batch step): its drafts dropped
     pub fn pending(&mut self) -> Option<u32> {
+        self.ds.drafts.clear();
+        self.ds.copy = None;
+        self.ds.planned = false;
         self.next.take()
+    }
+    /// The conversation so far (its prompt and what is committed, the pending token last): copy drafts index it
+    pub fn set_context(&mut self, tokens: &[u32]) {
+        if self.ds.echo_on {
+            self.ds.echo = Some(crate::echo::Echo::new(tokens));
+        }
+    }
+    /// Copy drafts verified, accepted
+    pub fn copy_drafts(&self) -> (u64, u64) {
+        (self.ds.copied, self.ds.copy_kept)
     }
 }
 
@@ -493,6 +516,11 @@ pub struct Ling<'g> {
     lay: Mutex<[Vec<[f64; NCAT]>; 2]>,
     cur_wide: std::sync::atomic::AtomicBool,
     pf_tokens: Mutex<(usize, f64)>,
+    /// the DSpark drafter (NS_L3_DRAFT: engine/dspark.rs), and the KDA snapshots verify passes roll back with
+    ds: Option<dspark::DSpark>,
+    snap: dspark::Snaps,
+    /// copy drafts (NS_L3_ECHO): a copy chain's verify pass at most (0: off)
+    echo_rows: usize,
 }
 
 fn gib(n: usize) -> f64 {
@@ -753,8 +781,9 @@ struct Place {
     ex: usize,
 }
 
-/// A session's state bytes for the layers of `range`: (fixed bytes, bytes a position)
-fn state_bytes(g: &Geometry, range: std::ops::Range<usize>) -> (usize, usize) {
+/// A session's state bytes for the layers of `range`: (fixed bytes, bytes a position); `snaps` the KDA snapshots a
+/// session keeps itself (SNAP_ROWS - 1; 0 with the drafter, whose are the engine's)
+fn state_bytes(g: &Geometry, range: std::ops::Range<usize>, snaps: usize) -> (usize, usize) {
     let (h, d, kw) = (g.n_head as usize, g.kda_dim as usize, g.conv as usize);
     let (mut fixed, mut per) = (0usize, 0usize);
     for l in range {
@@ -768,7 +797,7 @@ fn state_bytes(g: &Geometry, range: std::ops::Range<usize>) -> (usize, usize) {
             }
         } else {
             let one = h * d * d * 4 + 3 * (kw - 1) * h * d * 4;
-            fixed += one * SNAP_ROWS;
+            fixed += one * (1 + snaps);
         }
     }
     (fixed, per)
@@ -814,15 +843,27 @@ impl<'g> Ling<'g> {
         let ranges: Vec<std::ops::Range<usize>> = (0..ncard).map(|c| bounds[c]..bounds[c + 1]).collect();
         let kv_tokens = if kv.0 > 0 { kv.0 } else { 32768 };
         let sessions = kv.1.max(1);
+        // the drafter (NS_L3_DRAFT) on the last card: its weights, its rings a session, its sums; the engine's KDA
+        // snapshots for its verify passes on every card (a session then keeps none of its own)
+        let dopen = dspark::open(&g, o.draft, log)?;
+        // copy drafts (NS_L3_ECHO) verify through the same passes: the snapshots then cover their rows too
+        let echo_rows = if o.draft { dspark::echo_rows() } else { 0 };
+        let shared_snaps = dopen.is_some() || echo_rows > 0;
+        let snap_rows = dopen.as_ref().map_or(SNAP_ROWS, |d| dspark::verify_rows(d.block)).max(echo_rows);
+        let own_snaps = if shared_snaps { 0 } else { SNAP_ROWS - 1 };
+        let draft_on = |c: usize| -> usize {
+            let snaps = if shared_snaps { dspark::snap_bytes(&g, ranges[c].clone(), snap_rows) } else { 0 };
+            snaps + dopen.as_ref().map_or(0, |d| if c + 1 == ncard { d.weights + sessions * dspark::session_bytes(d, &g) + 2048 * g.n_embd as usize * 4 } else { 0 })
+        };
         let reserves_at = |chunk: usize| -> Vec<plan::Reserve> {
             (0..ncard)
                 .map(|c| {
-                    let (fixed, per) = state_bytes(&g, ranges[c].clone());
+                    let (fixed, per) = state_bytes(&g, ranges[c].clone(), own_snaps);
                     plan::Reserve {
                         // the arena, and what a prompt pass holds beside it
                         arena: arena_for(chunk, g.idx.is_some()) + plan::pass_extra(chunk, g.n_embd as usize),
                         kv: sessions * (fixed + kv_tokens * per),
-                        draft: 0,
+                        draft: draft_on(c),
                         // the room left besides the arena and the caches (NS_L3_SPARE_GIB, default 1.9; never below the floor plus what the driver takes)
                         spare: (env_f64("NS_L3_SPARE_GIB").unwrap_or(1.9).max(1.6) * GIB as f64) as usize,
                     }
@@ -840,7 +881,7 @@ impl<'g> Ling<'g> {
             .collect();
         // the prompt pass's rows: NS_L3_CHUNK, else the largest the cards hold (at most 4,096)
         let chunk = chunk_env().unwrap_or_else(|| plan::pick_chunk(&cards_now, &dense, &reserves_at));
-        let reserves = reserves_at(chunk);
+        let mut reserves = reserves_at(chunk);
         log(format!("prompt passes of {chunk} rows (arena {:.2} GiB a card{})", gib(arena_for(chunk, g.idx.is_some())), if chunk_env().is_some() { ", NS_L3_CHUNK" } else { "" }));
         plan::check_fit(&cards_now, &dense, &reserves, &gpus.iter().map(|g| format!("GPU {} ({})", g.index, g.name)).collect::<Vec<_>>()).map_err(e)?;
         let seq = std::env::var("NS_LOAD_SEQ").is_ok_and(|v| v == "1");
@@ -885,6 +926,32 @@ impl<'g> Ling<'g> {
         let head = mat(f, last, "output.weight", &mut bytes)?;
         let et = f.tensor("token_embd.weight").ok_or_else(|| e("token_embd.weight missing"))?;
         let embd = ConstTensor { name: "token_embd.weight".into(), ty: et.ty, cols: c };
+        // the drafter and the engine's snapshots now (their VRAM is gone from what the cards report free below: the reserve
+        // keeps only the sessions' rings, made later)
+        let ds_session = dopen.as_ref().map_or(0, |d| sessions * dspark::session_bytes(d, &g));
+        let ds = match dopen {
+            Some(d) => {
+                let ds = dspark::load(d, &g, k, last, ncard - 1, log)?;
+                if ds.taps.iter().any(|&l| l < n_layer && owner[l] != ncard - 1) {
+                    return Err(e(format!("the drafter's target layers {:?} are not all on the last card (NS_L3_SPLIT)", ds.taps)));
+                }
+                bytes += ds.bytes;
+                Some(ds)
+            }
+            None => None,
+        };
+        let snap = if shared_snaps {
+            let lg: Vec<&Arc<Gpu>> = (0..n_layer).map(|l| &gpus[owner[l]]).collect();
+            for (c, r) in reserves.iter_mut().enumerate() {
+                r.draft = if c + 1 == ncard { ds_session } else { 0 };
+            }
+            dspark::shared_snaps(&g, &lg, snap_rows)?
+        } else {
+            dspark::Snaps::own(SNAP_ROWS)
+        };
+        if echo_rows >= 2 {
+            log(format!("NS_L3_ECHO: copy drafts from the conversation, verify passes of up to {echo_rows} rows"));
+        }
 
         // ---- what each card keeps of the experts
         let reader = Arc::new(Reader::open(&f.paths)?);
@@ -1199,6 +1266,9 @@ impl<'g> Ling<'g> {
             lay: Mutex::new([vec![[0.0; NCAT]; nl], vec![[0.0; NCAT]; nl]]),
             cur_wide: false.into(),
             pf_tokens: Mutex::new((0, 0.0)),
+            ds,
+            snap,
+            echo_rows,
         })
     }
 
@@ -1240,6 +1310,7 @@ impl<'g> Ling<'g> {
             v.push(format!("[read ahead (NS_L3_AHEAD={}): {} experts guessed and read for the next layer; {} of the {} file experts one-token passes needed were among them]", ahead(),
                            c.ahead.load(Relaxed), c.ahead_used.load(Relaxed), c.ahead_wanted.load(Relaxed)));
         }
+        v.extend(self.ds_lines());
         v.push(format!("[decode's file reads by the host's wait: {} under 1 ms, {} under 2 ms, {} longer]", c.read_wait[0].load(Relaxed), c.read_wait[1].load(Relaxed), c.read_wait[2].load(Relaxed)));
         let (a, b, d) = (c.vram.load(Relaxed), c.pinned.load(Relaxed), c.file.load(Relaxed));
         v.push(format!("[experts used: {a} from VRAM, {b} from pinned host memory, {d} read from the file ({:.1}% on the cards); {:.1} GiB read from the file in all; {} moved into VRAM by recency; \
@@ -1472,10 +1543,16 @@ impl<'g> Ling<'g> {
     // ---- the attention
 
     /// Kimi Delta Attention over `t` rows (docs/glm5next.md has the recurrence; GLM-5.3's kernels): the state and the
-    /// convolutions' inputs in `st` move on; with 2..=SNAP_ROWS rows the state after each row but the last is kept for a rollback
+    /// convolutions' inputs in `st` move on; with 2..=snap.rows rows the state after each row but the last is kept for a rollback
+    /// (the session's snapshots, or with the drafter the engine's)
     #[allow(clippy::too_many_arguments)]
     fn kda(&self, cd: &Card, l: usize, w: &Kda, st: &LState, xn: &DevBuf, t: usize, tap: Tap) -> Result<DevBuf> {
-        let LState::Kda { s, conv, snap_s, snap_c } = st else { return Err(e("a KDA layer without its state")) };
+        let LState::Kda { s, conv, snap } = st else { return Err(e("a KDA layer without its state")) };
+        let (snap_s, snap_c) = match (snap, self.snap.shared.get(l)) {
+            (Some((ss, sc)), _) => (ss, sc),
+            (None, Some(Some(sh))) => (&sh.s, &sh.c),
+            _ => return Err(e("a KDA layer without its snapshots")),
+        };
         let g = &self.g;
         let (h, d, kw) = (g.n_head as usize, g.kda_dim as usize, g.conv as usize);
         let dd = h * d;
@@ -1490,12 +1567,12 @@ impl<'g> Ling<'g> {
         self.products(cd, xn, t, &[(&w.q, &pq), (&w.k, &pk), (&w.v, &pv), (&w.fa, &fa), (&w.ga, &ga)])?;
         self.matmul(cd, &w.beta, xn, t, &beta)?;
         self.lap(cd, l, 0, &mut tm);
-        let snapping = (2..=SNAP_ROWS).contains(&t);
+        let snapping = (2..=self.snap.rows).contains(&t);
         let mut outs = Vec::with_capacity(3);
         for (i, p) in [&pq, &pk, &pv].into_iter().enumerate() {
             let out = a.f32(t * dd)?;
             let sp = if snapping { snap_c[i].fp() } else { std::ptr::null_mut() };
-            // SAFETY: p, out hold t * dd floats; the state (kw - 1) * dd; the taps dd * kw; the snapshot (SNAP_ROWS - 1) rows of the state.
+            // SAFETY: p, out hold t * dd floats; the state (kw - 1) * dd; the taps dd * kw; the snapshot (snap.rows - 1) rows of the state.
             ffi::check(unsafe { (self.k.conv_silu)(raw, p.fp(), conv[i].fp(), w.conv[i].fp(), out.fp(), t as i64, dd as i64, kw as i32, sp) }, "conv_silu")?;
             outs.push(out);
         }
@@ -1514,7 +1591,7 @@ impl<'g> Ling<'g> {
         }
         let scan = a.f32(t * dd)?;
         let sp = if snapping { snap_s.fp() } else { std::ptr::null_mut() };
-        // SAFETY: q, k, v, fa, scan t * dd floats; beta t * h; s h * d * d; the snapshot (SNAP_ROWS - 1) states.
+        // SAFETY: q, k, v, fa, scan t * dd floats; beta t * h; s h * d * d; the snapshot (snap.rows - 1) states.
         ffi::check(unsafe { (self.k.kda_scan)(raw, q.fp(), k.fp(), v.fp(), fa.fp(), beta.fp(), s.fp(), scan.fp(), t as i64, h as i64, d as i64, sp) }, "kda_scan")?;
         self.lap(cd, l, 1, &mut tm);
         let y = a.f32(t * dd)?;
@@ -1876,19 +1953,20 @@ impl<'g> Ling<'g> {
         let a = cd.ar();
         let raw = cd.gpu.raw();
         let mut tm = Instant::now();
-        // one token: the next layer's routing guessed beside this one's (its norm and router on this layer's residual, when the
-        // next layer is on this card), the two read back at once
+        // decode widths: the next layer's routing guessed beside this one's (its norm and router on this layer's residual, when the
+        // next layer is on this card), the two read back at once - one token as before, and since the drafts' verify passes
+        // (engine/dspark.rs) every row of a pass up to the decode width: their rows' file experts are read ahead too
         let guess: Option<&Moe> = match self.layers.get(l + 1) {
-            Some(Layer { ffn: Ffn::Moe(nm), .. }) if t == 1 && ahead() > 0 && self.owner.get(l + 1) == Some(&self.owner[l]) => Some(&**nm),
+            Some(Layer { ffn: Ffn::Moe(nm), .. }) if t < 8 && ahead() > 0 && self.owner.get(l + 1) == Some(&self.owner[l]) => Some(&**nm),
             _ => None,
         };
-        let logits = a.f32(t * ne + if guess.is_some() { ne } else { 0 })?;
+        let logits = a.f32(t * ne + if guess.is_some() { t * ne } else { 0 })?;
         let own = logits.view(0, t * ne * 4)?;
         self.matmul(cd, &m.router, x, t, &own)?;
         if let Some(nm) = guess {
-            let gx = a.f32(c)?;
-            self.rms(cd, res, &self.layers[l + 1].ffn_norm, &gx, 1, c)?;
-            self.matmul(cd, &nm.router, &gx, 1, &logits.view(t * ne * 4, ne * 4)?)?;
+            let gx = a.f32(t * c)?;
+            self.rms(cd, res, &self.layers[l + 1].ffn_norm, &gx, t, c)?;
+            self.matmul(cd, &nm.router, &gx, t, &logits.view(t * ne * 4, t * ne * 4)?)?;
         }
         tap(&format!("ffn_moe_logits-{l}"), &own)?;
         let tw0 = Instant::now();
@@ -1979,10 +2057,14 @@ impl<'g> Ling<'g> {
         let mut inflight: Option<Reads> = (!waves.is_empty()).then(|| issue(0));
         // the next layer's guessed experts that are in the file: their reads start now, behind this layer's first wave
         if let Some(nm) = guess {
-            let picks = route(&lg_all[t * ne..], &nm.bias, ahead(), groups, gu, g.expert_norm, g.expert_scale, g.norm_eps);
+            // each row's best K guesses, by rank across the rows (every row's first, then every row's second, ...): one row's in
+            // their order as before
+            let rows: Vec<Vec<(usize, f32)>> =
+                (0..t).map(|r| route(&lg_all[(t + r) * ne..(t + r + 1) * ne], &nm.bias, ahead(), groups, gu, g.expert_norm, g.expert_scale, g.norm_eps)).collect();
+            let picks: Vec<usize> = (0..ahead()).flat_map(|k| rows.iter().filter_map(move |p| p.get(k).map(|x| x.0))).collect();
             let ncache = cd.cache[li + 1].lock().unwrap();
             let mut pfs = cd.pfs.lock().unwrap();
-            for (ex, _) in picks {
+            for ex in picks {
                 if ncache.of[ex].is_some() || pfs.map.contains_key(&(l + 1, ex)) {
                     continue;
                 }
@@ -2405,6 +2487,11 @@ impl<'g> Ling<'g> {
 
     fn pass(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         let _w = self.work.lock().unwrap();
+        self.pass_locked(s, tokens, n_out, tap)
+    }
+
+    /// `pass` with the work lock held by the caller (a drafting step holds it from its verify pass to its rollback)
+    fn pass_locked(&self, s: &mut Session, tokens: &[u32], n_out: usize, tap: Tap) -> Result<Vec<Vec<f32>>> {
         let t = tokens.len();
         if t == 0 {
             return Err(e("no tokens"));
@@ -2423,6 +2510,7 @@ impl<'g> Ling<'g> {
         tap("inp_embd", &x)?;
         let (x, grave) = self.run_layers(s, x, t, p0, 0..self.layers.len(), &mut *tap)?;
         let all = self.head_rows(&x, t, n_out, &mut *tap)?;
+        self.ds_inject(s, t, p0)?;
         drop(grave);
         if self.pf && t == 1 {
             let mut p = self.pf_tokens.lock().unwrap();
@@ -2431,7 +2519,10 @@ impl<'g> Ling<'g> {
         }
         s.pos += t;
         s.last_rows = t;
-        s.snapped = if (2..=SNAP_ROWS).contains(&t) { t } else { 0 };
+        s.snapped = if (2..=self.snap.rows).contains(&t) { t } else { 0 };
+        if s.snapped > 0 && !self.snap.shared.is_empty() {
+            s.snap_gen = self.snap.gen.fetch_add(1, Relaxed) + 1;
+        }
         let v = self.head.rows;
         Ok((0..n_out).map(|i| all[i * v..(i + 1) * v].to_vec()).collect())
     }
@@ -2466,6 +2557,8 @@ impl<'g> Ling<'g> {
                 x = nx;
                 cur = ci;
             }
+            // the drafter's taps: the layer's input
+            self.ds_tap(l, &x, t)?;
             let m0 = cd.ar().mark();
             let xn = cd.ar().f32(t * c)?;
             self.rms(cd, &x, &ly.attn_norm, &xn, t, c)?;
@@ -2511,6 +2604,10 @@ impl<'g> Ling<'g> {
                     }
                 }
             }
+        }
+        if range.end == self.layers.len() {
+            // the drafter's last tap: the trunk's output (before its norm)
+            self.ds_tap(range.end, &x, t)?;
         }
         Ok((x, grave))
     }
@@ -2561,6 +2658,7 @@ impl<'g> Ling<'g> {
                     nx.write(0, unsafe { std::slice::from_raw_parts(h.as_ptr().cast::<u8>(), h.len() * 4) })?;
                     let (x, grave) = self.run_layers(sess, nx, t, p0, split..n, &mut none)?;
                     let r = self.head_rows(&x, t, 1, &mut none)?;
+                    self.ds_inject(sess, t, p0)?;
                     drop(grave);
                     Ok(r)
                 })();
@@ -2590,8 +2688,9 @@ impl<'g> Ling<'g> {
     pub fn session(&self, max_ctx: usize) -> Result<Session> {
         let g = &self.g;
         let (h, d, kw) = (g.n_head as usize, g.kda_dim as usize, g.conv as usize);
+        let own = if self.snap.shared.is_empty() { SNAP_ROWS - 1 } else { 0 };
         for cd in &self.cards {
-            let (fixed, per) = state_bytes(g, cd.layers.clone());
+            let (fixed, per) = state_bytes(g, cd.layers.clone(), own);
             let need = (fixed + max_ctx * per) as u64;
             let (total, free) = cd.gpu.memory()?;
             let free = free.unwrap_or(total);
@@ -2627,18 +2726,19 @@ impl<'g> Ling<'g> {
                     b.fill(0)?;
                     Ok(b)
                 };
-                st.push(LState::Kda {
-                    s: z(sb)?,
-                    conv: [z(cb)?, z(cb)?, z(cb)?],
-                    snap_s: DevBuf::new(gpu, (SNAP_ROWS - 1).max(1) * sb)?,
-                    snap_c: [DevBuf::new(gpu, (SNAP_ROWS - 1).max(1) * cb)?, DevBuf::new(gpu, (SNAP_ROWS - 1).max(1) * cb)?, DevBuf::new(gpu, (SNAP_ROWS - 1).max(1) * cb)?],
-                });
+                let snap = if own > 0 {
+                    Some((DevBuf::new(gpu, own * sb)?, [DevBuf::new(gpu, own * cb)?, DevBuf::new(gpu, own * cb)?, DevBuf::new(gpu, own * cb)?]))
+                } else {
+                    None
+                };
+                st.push(LState::Kda { s: z(sb)?, conv: [z(cb)?, z(cb)?, z(cb)?], snap });
             }
         }
         for cd in &self.cards {
             cd.gpu.sync()?;
         }
-        Ok(Session { pos: 0, max_ctx, st, last_rows: 0, snapped: 0 })
+        let ds = self.ds_state()?;
+        Ok(Session { pos: 0, max_ctx, st, last_rows: 0, snapped: 0, snap_gen: 0, ds })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -2687,6 +2787,7 @@ impl<'g> Ling<'g> {
                 _ => return Err(e("sessions of different layouts")),
             }
         }
+        self.ds_copy(dst, src)?;
         for cd in &self.cards {
             cd.gpu.sync()?;
         }
@@ -2716,19 +2817,28 @@ impl<'g> Ling<'g> {
         self.pass(s, tokens, n_out, tap)
     }
 
-    /// Keeps the first `keep` rows of the last pass: the MLA caches by position, the KDA states from the snapshot
-    /// after row keep - 1 (a pass of 2..=SNAP_ROWS rows keeps them)
+    /// Keeps the first `keep` rows of the last pass: the MLA caches by position (the drafter's rings too), the KDA states
+    /// from the snapshot after row keep - 1 (a pass of 2..=snap.rows rows keeps them; the engine's snapshots only for the
+    /// last pass that wrote them)
     pub fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
         if keep > s.last_rows {
             return Err(e("rollback past the last pass"));
         }
         if keep < s.last_rows {
             if keep == 0 || s.snapped != s.last_rows {
-                return Err(e(format!("ling3 keeps the states after each row of passes of 2..={SNAP_ROWS} rows only (a rollback to {keep} of {})", s.last_rows)));
+                return Err(e(format!("ling3 keeps the states after each row of passes of 2..={} rows only (a rollback to {keep} of {})", self.snap.rows, s.last_rows)));
+            }
+            if !self.snap.shared.is_empty() && s.snap_gen != self.snap.gen.load(Relaxed) {
+                return Err(e("ling3: another pass took the verify snapshots since this session's (a rollback right after its pass only)"));
             }
             let r = keep - 1;
-            for st in &s.st {
-                if let LState::Kda { s: ss, conv, snap_s, snap_c } = st {
+            for (l, st) in s.st.iter().enumerate() {
+                if let LState::Kda { s: ss, conv, snap } = st {
+                    let (snap_s, snap_c) = match (snap, self.snap.shared.get(l)) {
+                        (Some((a, b)), _) => (a, b),
+                        (None, Some(Some(sh))) => (&sh.s, &sh.c),
+                        _ => return Err(e("a KDA layer without its snapshots")),
+                    };
                     ss.copy_within(0, snap_s, r * ss.len, ss.len)?;
                     for (c, sc) in conv.iter().zip(snap_c) {
                         c.copy_within(0, sc, r * c.len, c.len)?;
@@ -2753,22 +2863,35 @@ impl<'g> Ling<'g> {
         Ok(out)
     }
 
-    /// The next committed token: drawn from the prompt's logits, or after feeding the one committed before
+    /// The next committed token: drawn from the prompt's logits, or after feeding the one committed before (a decoder that
+    /// drafts: dspark's step, [token, drafts] in one pass)
     pub fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
-        match (d.logits.take(), d.next.take()) {
-            (Some(l), _) => {
-                let y = smp.sample(&l);
-                d.next = Some(y);
-                Ok(vec![y])
-            }
+        if d.ds.on && self.drafts_on() {
+            return self.ds_step(s, d, smp, tap);
+        }
+        let y = match (d.logits.take(), d.next.take()) {
+            (Some(l), _) => smp.sample(&l),
             (None, Some(x)) => {
                 let rows = self.pass(s, &[x], 1, tap)?;
-                let y = smp.sample(&rows[0]);
-                d.next = Some(y);
-                Ok(vec![y])
+                smp.sample(&rows[0])
             }
-            (None, None) => Err(e("a decoder with nothing to draw from")),
-        }
+            (None, None) => return Err(e("a decoder with nothing to draw from")),
+        };
+        d.next = Some(y);
+        self.ds_shadow(s, y)?;
+        Ok(vec![y])
+    }
+
+    /// A decoder that drafts when asked and the drafter (or copy drafts) are on
+    pub fn decoder(&self, mut d: Decoder, draft: bool) -> Decoder {
+        d.ds.on = draft && self.drafts_on();
+        d.ds.echo_on = d.ds.on && self.echo_rows >= 2;
+        d
+    }
+
+    /// Rows a verify pass takes at most (1 + the drafts; 2 without the drafter)
+    pub fn max_verify(&self) -> usize {
+        self.snap.rows
     }
 
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {
@@ -2807,6 +2930,10 @@ impl<'g> Ling<'g> {
                 }
             }
         }
+        for p in self.ds_save(s)? {
+            bytes += p.len();
+            parts.push(p);
+        }
         Ok(Checkpoint { pos: s.pos, bytes, parts })
     }
 
@@ -2818,7 +2945,7 @@ impl<'g> Ling<'g> {
             LState::Kda { .. } => 4,
             LState::Mla { idx: Some(_), .. } => 3,
             LState::Mla { idx: None, .. } => 1,
-        }).sum();
+        }).sum::<usize>() + self.ds_parts();
         if ck.parts.len() != want {
             return Err(e("a checkpoint of another layout"));
         }
@@ -2852,6 +2979,7 @@ impl<'g> Ling<'g> {
                 }
             }
         }
+        self.ds_restore(s, &ck.parts[want - self.ds_parts()..])?;
         s.pos = ck.pos;
         s.last_rows = 0;
         s.snapped = 0;

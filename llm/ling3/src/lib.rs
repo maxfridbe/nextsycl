@@ -6,6 +6,8 @@
 //! engine's, in the same library; Ling-3.3's indexer runs GLM-5.3's pooling, scores and top-k. docs/ports/ling3.md and
 //! docs/ports/ling33.md have the notes.
 
+mod copy;
+pub mod echo;
 pub mod engine;
 mod ffi;
 pub mod model;
@@ -45,6 +47,11 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "dynamic", env: "NS_L3_DYNAMIC", value: "0|1", help: "0: the experts stay where the load put them; by default decode keeps each layer's most recently used experts in VRAM and the next in pinned memory", at: At::Load },
     EngineOption { name: "groups", env: "NS_L3_GROUPS", value: "0|1", help: "0: routing without the expert groups (the best 8 of all 512); default: the file's group-limited routing, as llama.cpp runs it", at: At::Load },
     EngineOption { name: "ahead", env: "NS_L3_AHEAD", value: "K", help: "decode: the next layer's routing guessed on the card and its best K guessed experts that are in the file read ahead (default 8; 0 = none, at most 12)", at: At::Load },
+    EngineOption { name: "draft", env: "NS_L3_DRAFT", value: "FILE", help: "Ling-3.3's DSpark drafter (dspark-Ling-3.3-flash-*.gguf) on the last card: decode steps verify [token, drafts] in one pass, the same text as without (default: none)", at: At::Load },
+    EngineOption { name: "drafts", env: "NS_L3_DRAFTS", value: "K", help: "with the drafter: drafts a step at most (up to its block of 5; default 4; 0: loaded and fed, no drafts)", at: At::Load },
+    EngineOption { name: "echo", env: "NS_L3_ECHO", value: "0|1", help: "copy drafts: a chain of guesses that follows an earlier copy of the text in the conversation (an edited file, a quoted passage), verified in one pass when the planner expects it to keep more tokens a millisecond than the other path (the drafter's steps, or plain decode); the same text either way (default 0)", at: At::Load },
+    EngineOption { name: "echo-rows", env: "NS_L3_ECHO_ROWS", value: "N", help: "with copy drafts: a copy chain's verify pass at most (2-8 rows, default 5: the drafter's widest; the KDA snapshots are shared)", at: At::Load },
+    EngineOption { name: "draft-pmin", env: "NS_L3_DRAFT_PMIN", value: "P", help: "with the drafter: its confidence head's bar - a draft predicted under it, and those after it, are not drafted (default 0.7; 0: always NS_L3_DRAFTS)", at: At::Load },
 ];
 
 /// This engine's registry entry
@@ -90,6 +97,13 @@ impl DecoderState for engine::Decoder {
     fn drafts(&self) -> (u64, u64) {
         (self.drafted, self.accepted)
     }
+    /// copy drafts (NS_L3_ECHO): verified, accepted (of drafts())
+    fn lookup_drafts(&self) -> (u64, u64) {
+        engine::Decoder::copy_drafts(self)
+    }
+    fn set_context(&mut self, tokens: &[u32]) {
+        engine::Decoder::set_context(self, tokens)
+    }
     fn pending(&mut self) -> Option<u32> {
         engine::Decoder::pending(self)
     }
@@ -131,17 +145,18 @@ impl Engine for engine::Ling<'_> {
         self.load_bytes
     }
     fn has_draft(&self) -> bool {
-        false
+        self.has_drafter()
     }
     fn prefill_chunk(&self) -> usize {
         self.chunk
     }
     fn max_verify(&self) -> usize {
-        2
+        engine::Ling::max_verify(self)
     }
     fn cache_fingerprint(&self) -> String {
-        // Ling-3.3's checkpoints carry the indexer's ring and pooled keys
-        if self.g.idx.is_some() { "bailingmoe3 kda=f32 mla=f16 idx=f32 ling3ck2".to_string() } else { "bailingmoe3 kda=f32 mla=f16 ling3ck1".to_string() }
+        // Ling-3.3's checkpoints carry the indexer's ring and pooled keys, with the drafter its rings
+        let base = if self.g.idx.is_some() { "bailingmoe3 kda=f32 mla=f16 idx=f32 ling3ck2" } else { "bailingmoe3 kda=f32 mla=f16 ling3ck1" };
+        if self.has_drafter() { format!("{base} dspark=f16") } else { base.to_string() }
     }
 
     fn session(&self, max_ctx: usize) -> Result<Session> {
@@ -174,11 +189,11 @@ impl Engine for engine::Ling<'_> {
         engine::Ling::forward_batch(self, &mut own, tokens, tap)
     }
 
-    fn decoder(&self, logits: Vec<f32>, _draft: bool) -> Decoder {
-        Decoder::new(engine::Decoder::new(logits))
+    fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
+        Decoder::new(engine::Ling::decoder(self, engine::Decoder::new(logits), draft))
     }
-    fn decoder_after(&self, next: u32, _draft: bool) -> Decoder {
-        Decoder::new(engine::Decoder::after(next))
+    fn decoder_after(&self, next: u32, draft: bool) -> Decoder {
+        Decoder::new(engine::Ling::decoder(self, engine::Decoder::after(next), draft))
     }
     fn step(&self, s: &mut Session, d: &mut Decoder, smp: &mut dyn Sampler, tap: Tap) -> Result<Vec<u32>> {
         let d = d.get_mut::<engine::Decoder>().ok_or_else(|| nextsycl_core::Error("a decoder of another engine".into()))?;
