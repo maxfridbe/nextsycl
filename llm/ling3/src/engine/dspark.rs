@@ -671,6 +671,11 @@ impl Ling<'_> {
         }).collect()
     }
 
+    /// The bytes `ds_save` takes (the prompt cache's room for a checkpoint)
+    pub(super) fn ds_bytes(&self, s: &Session) -> usize {
+        s.ds.as_ref().map_or(0, |st| st.rings.iter().map(|r| r.len / 2).sum())
+    }
+
     /// The parts `ds_save` makes
     pub(super) fn ds_parts(&self) -> usize {
         self.ds.as_ref().map_or(0, |d| d.layers.len())

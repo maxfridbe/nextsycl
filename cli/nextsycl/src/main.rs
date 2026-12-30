@@ -488,6 +488,10 @@ fn check(model: &Path, dump: &Path, gpus: &[usize]) -> Result<(), String> {
     // one GPU: no host mirror (bring-up); several: the mirror as generate has it (a long prompt touches every expert)
     let mirror = if gs.len() == 1 { Some(0) } else { None };
     let eng = load_engine(&f, &gs, LoadOptions { expert_bytes: None, mirror_bytes: mirror, draft: false, kv: (tokens.len() + 8, 2) }, &mut log)?;
+    // a reference run with a picture (DIR/image.png, image2.png, ...): its rows in tokens.txt as the image marker's token,
+    // this engine's cells of the same picture put there
+    let pics: Vec<Vec<u8>> = (1..).map(|k| dump.join(if k == 1 { "image.png".to_string() } else { format!("image{k}.png") })).map_while(|p| std::fs::read(p).ok()).collect();
+    let tokens = if pics.is_empty() { tokens } else { splice_pictures(&*eng, &nextsycl_tok::Tokenizer::from_gguf(&f)?, &f, &tokens, &pics)? };
     println!("load     : {:.2} GiB in {:.1} s", gib(eng.load_bytes()), eng.load_seconds());
     println!("prompt   : {} tokens {:?}", tokens.len(), tokens);
     println!("{:<26} {:>10} {:>10} {:>10}", "tensor", "cosine", "rel err", "max diff");
@@ -583,6 +587,40 @@ fn check(model: &Path, dump: &Path, gpus: &[usize]) -> Result<(), String> {
     let top: Vec<String> = order.iter().take(5).map(|&i| format!("{:?} {:.3}", word(i as u32), logits[i])).collect();
     println!("top      : {}{}", top.join(", "), want_next.map_or(String::new(), |w| format!("; the reference's token {:.3}", logits[w as usize])));
     Ok(())
+}
+
+/// `ids` with each run of the image marker's token replaced by a picture's cells (the k-th run by `pictures[k]`): another
+/// tool's ids of a prompt with pictures (llama.cpp's mtmd writes a picture's rows as the marker; the markers it puts around
+/// them stay as they are), the engine's span of the same picture in their place - the same number of cells, or an error
+pub(crate) fn splice_pictures(eng: &dyn nextsycl_llm::Engine, tok: &nextsycl_tok::Tokenizer, f: &Gguf, ids: &[u32], pictures: &[Vec<u8>]) -> Result<Vec<u32>, String> {
+    let mk = eng.image_marker().ok_or("pictures: this model reads no images")?;
+    let mid = match tok.encode(mk).as_slice() {
+        [one] => *one,
+        _ => return Err(format!("the image marker {mk} is not one token")),
+    };
+    let vocab = f.meta("tokenizer.ggml.tokens").and_then(|v| v.as_array()).map_or(0, |a| a.len());
+    let (mut out, mut k, mut i) = (Vec::with_capacity(ids.len()), 0usize, 0usize);
+    while i < ids.len() {
+        if ids[i] != mid {
+            out.push(ids[i]);
+            i += 1;
+            continue;
+        }
+        let run = ids[i..].iter().take_while(|t| **t == mid).count();
+        let pic = pictures.get(k).ok_or(format!("{} runs of the image marker, {} pictures", k + 1, pictures.len()))?;
+        // the engine's own ids for the picture: past the vocabulary (the markers around them are the reference's)
+        let span: Vec<u32> = eng.image_tokens(pic).map_err(|x| x.0)?.into_iter().filter(|t| *t as usize >= vocab).collect();
+        if span.len() != run {
+            return Err(format!("picture {}: {} cells here, {run} in the ids (the pictures were sized differently)", k + 1, span.len()));
+        }
+        out.extend(span);
+        k += 1;
+        i += run;
+    }
+    if k != pictures.len() {
+        return Err(format!("{} pictures, {k} runs of the image marker in the ids", pictures.len()));
+    }
+    Ok(out)
 }
 
 /// `nextsycl tokenize <model.gguf> <text>`: the ids and their pieces (special tokens parsed).
@@ -685,6 +723,11 @@ fn generate(args: &[String]) -> Result<(), String> {
                                                  kv: (ctx, 1) }, &mut log)?;
     let ids = if images.is_empty() {
         ids
+    } else if ids_file.is_some() {
+        // --ids with --image: the ids' runs of the image marker's token are the pictures' places (another tool's ids, e.g.
+        // llama.cpp's mtmd with a picture: its rows written as the marker), the engine's cells put there
+        let pics: Vec<Vec<u8>> = images.iter().map(|p| std::fs::read(p).map_err(|x| format!("{p}: {x}"))).collect::<Result<_, _>>()?;
+        splice_pictures(&*eng, &tok, &f, &ids, &pics)?
     } else {
         let mk = eng.image_marker().ok_or("--image: this model reads no images")?.to_string();
         let content = format!("{}{prompt}", mk.repeat(images.len()));

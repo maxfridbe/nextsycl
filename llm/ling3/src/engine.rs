@@ -37,6 +37,11 @@ use crate::ffi;
 use crate::model::Geometry;
 use crate::plan;
 use crate::store::{self, join_all, mem_available, spawn_reads, Reader, Reads, Src};
+use crate::vision::{self, RopeAt};
+
+#[path = "vit.rs"]
+mod vit;
+pub use vit::kernels;
 
 /// Ling-3.3's DSpark drafter (NS_L3_DRAFT)
 mod dspark;
@@ -373,6 +378,8 @@ pub struct Session {
     snap_gen: u64,
     /// the drafter's rings
     ds: Option<dspark::DsState>,
+    /// the pictures' spans in the conversation (their cells' M-RoPE positions follow from them; empty: text only)
+    pub spans: Vec<vision::Span>,
 }
 
 pub struct Checkpoint {
@@ -521,6 +528,8 @@ pub struct Ling<'g> {
     snap: dspark::Snaps,
     /// copy drafts (NS_L3_ECHO): a copy chain's verify pass at most (0: off)
     echo_rows: usize,
+    /// Ling-3.3's pictures (vision.rs, vit.rs): the tower beside the model, when there is one
+    pics: Option<Box<vit::Pics>>,
 }
 
 fn gib(n: usize) -> f64 {
@@ -1245,6 +1254,7 @@ impl<'g> Ling<'g> {
             None => "no silo: the decode experts on the shared kernels".into(),
         });
         let nl = layers.len();
+        let pics = vit::Pics::open(f, g.n_embd as usize, g.n_rot as usize, arena_bytes, log);
         Ok(Ling {
             file: f,
             cards,
@@ -1269,6 +1279,7 @@ impl<'g> Ling<'g> {
             ds,
             snap,
             echo_rows,
+            pics,
         })
     }
 
@@ -1525,6 +1536,8 @@ impl<'g> Ling<'g> {
         let t = self.file.tensor(&c.name).ok_or_else(|| e("token_embd missing"))?;
         let mut host = vec![0u8; tokens.len() * row];
         for (i, &tok) in tokens.iter().enumerate() {
+            // (a picture's cell: a stand-in row here, its own written below)
+            let tok = if self.pics.is_some() && vision::is_image(tok) { 0 } else { tok };
             if tok as u64 >= self.g.n_vocab {
                 return Err(e(format!("token {tok} outside the vocabulary of {}", self.g.n_vocab)));
             }
@@ -1536,6 +1549,9 @@ impl<'g> Ling<'g> {
         // SAFETY: raw holds tokens * row bytes = tokens * cols values of the type; x tokens * cols floats.
         let rc = unsafe { (self.k.dequant)(cd.gpu.raw(), c.ty.code() as i32, raw.ptr().cast_const(), tokens.len() * c.cols, x.fp()) };
         ffi::check(rc, "dequant (embedding)")?;
+        if self.has_pictures(tokens) {
+            self.put_images(tokens, &x)?;
+        }
         cd.gpu.sync()?;
         Ok(x)
     }
@@ -1609,7 +1625,7 @@ impl<'g> Ling<'g> {
     /// with a selection attends to its cells only (decode widths: each such row's cells gathered and the one-launch
     /// kernel over them; prompt passes: GLM-5.3's gathered GEMMs over each row's cells)
     #[allow(clippy::too_many_arguments)]
-    fn mla(&self, cd: &Card, l: usize, w: &Mla, st: &LState, xn: &DevBuf, t: usize, p0: usize, tap: Tap) -> Result<DevBuf> {
+    fn mla(&self, cd: &Card, l: usize, w: &Mla, st: &LState, xn: &DevBuf, t: usize, p0: usize, spans: &[vision::Span], tap: Tap) -> Result<DevBuf> {
         let LState::Mla { c: cache, idx: ist } = st else { return Err(e("an MLA layer without its cache")) };
         let g = &self.g;
         let (nh, kl, nope, rd, lat, vl) = (g.n_head as usize, g.key_mla as usize, (g.key_mla - g.n_rot) as usize, g.n_rot as usize, g.kv_lora as usize, g.value_mla as usize);
@@ -1619,6 +1635,8 @@ impl<'g> Ling<'g> {
         let eps = g.rms_eps as f32;
         let base = g.rope_base as f32;
         let scale = 1.0 / (kl as f32).sqrt();
+        // the rows' rotary positions: their cells (text), or with pictures in the session their M-RoPE positions (vit.rs)
+        let ra = RopeAt::of(spans, p0, t);
         let mut tm = Instant::now();
         // the output first, the temporaries after it: they go back before the MoE (a prompt pass holds one or the other)
         let o = a.f32(t * g.n_embd as usize)?;
@@ -1632,21 +1650,28 @@ impl<'g> Ling<'g> {
         let q = a.f32(t * nh * kl)?;
         self.matmul(cd, &w.qb, &qa, t, &q)?;
         cache.bounds((p0 + t) * cr * 2 - cr * 2, cr * 2)?;
-        // SAFETY: kv holds t rows of cr floats; the cache's rows p0..p0 + t are inside it (checked).
-        ffi::check(unsafe { (self.k.kv_store)(raw, kv.fp(), w.kva_norm.fp(), eps, cache.ptr().cast::<u16>(), t as i64, lat as i64, rd as i64, p0 as i64, base, 1.0, 0.0, 1.0, 0.0, 0.0) },
-                   "kv_store")?;
+        if ra == RopeAt::At(p0 as i64) {
+            // SAFETY: kv holds t rows of cr floats; the cache's rows p0..p0 + t are inside it (checked).
+            ffi::check(unsafe { (self.k.kv_store)(raw, kv.fp(), w.kva_norm.fp(), eps, cache.ptr().cast::<u16>(), t as i64, lat as i64, rd as i64, p0 as i64, base, 1.0, 0.0, 1.0, 0.0, 0.0) },
+                       "kv_store")?;
+        } else {
+            self.kv_store_pictures(cd, &kv, &w.kva_norm, cache, t, p0, &ra)?;
+        }
         self.lap(cd, l, 0, &mut tm);
         // Ling-3.3: the indexer's pooled keys, and the rows' selections once a row sees more pools than it keeps
         let sel = match (&w.idx, ist, &g.idx) {
-            (Some(iw), Some(is), Some(ix)) => self.select(cd, l, iw, is, ix, xn, &qa, t, p0, &mut *tap)?,
+            (Some(iw), Some(is), Some(ix)) => self.select(cd, l, iw, is, ix, xn, &qa, t, p0, spans, &ra, &mut *tap)?,
             _ => None,
         };
         self.lap(cd, l, 1, &mut tm);
         let oh = a.f32(t * nh * vl)?;
         if t <= 8 && (sel.is_some() || p0 + t <= mla_fused_max()) {
-            // SAFETY: q holds t rows of nh heads of kl; the rotated part at nope.
-            ffi::check(unsafe { (self.k.rope)(raw, q.fp(), t as i64, nh as i64, (nh * kl) as i64, kl as i64, nope as i64, rd as i64, p0 as i64, base, 1.0, 0.0, 1.0, 0.0, 0.0, std::ptr::null_mut(), 0, 0) },
-                       "rope q")?;
+            match &ra {
+                // SAFETY: q holds t rows of nh heads of kl; the rotated part at nope.
+                RopeAt::At(at) => ffi::check(unsafe { (self.k.rope)(raw, q.fp(), t as i64, nh as i64, (nh * kl) as i64, kl as i64, nope as i64, rd as i64, *at, base, 1.0, 0.0, 1.0, 0.0, 0.0,
+                                                                    std::ptr::null_mut(), 0, 0) }, "rope q")?,
+                RopeAt::Rows(_) => self.rope_pictures(cd, &q, t, nh, nh * kl, kl, nope, &ra, None)?,
+            }
             let (kb, vb) = (w.kb.ptr().cast::<u16>().cast_const(), w.vb.ptr().cast::<u16>().cast_const());
             match &sel {
                 // SAFETY: q [t, nh, kl], kb / vb the layer's fp16 tables, the cache p0 + t rows; oh t * nh * vl.
@@ -1683,9 +1708,12 @@ impl<'g> Ling<'g> {
             // the queries [t, heads, lat + rope]: the rotated part straight from the rotation, the absorbed one by k_b
             let qf = a.f32(t * nh * cr)?;
             let qf_rope = qf.view(lat * 4, (t * nh * cr - lat) * 4)?;
-            // SAFETY: q as above; the rotated part also written to qf's rope columns (rows nh * cr, heads cr apart).
-            ffi::check(unsafe { (self.k.rope)(raw, q.fp(), t as i64, nh as i64, (nh * kl) as i64, kl as i64, nope as i64, rd as i64, p0 as i64, base, 1.0, 0.0, 1.0, 0.0, 0.0, qf_rope.fp(),
-                                              (nh * cr) as i64, cr as i64) }, "rope q")?;
+            match &ra {
+                // SAFETY: q as above; the rotated part also written to qf's rope columns (rows nh * cr, heads cr apart).
+                RopeAt::At(at) => ffi::check(unsafe { (self.k.rope)(raw, q.fp(), t as i64, nh as i64, (nh * kl) as i64, kl as i64, nope as i64, rd as i64, *at, base, 1.0, 0.0, 1.0, 0.0, 0.0,
+                                                                    qf_rope.fp(), (nh * cr) as i64, cr as i64) }, "rope q")?,
+                RopeAt::Rows(_) => self.rope_pictures(cd, &q, t, nh, nh * kl, kl, nope, &ra, Some((&qf_rope, nh * cr, cr)))?,
+            }
             let q16 = a.bytes(t * nh * kl * 2)?;
             // SAFETY: t * nh * kl floats into halves.
             ffi::check(unsafe { (self.k.to_f16)(raw, q.fp(), q16.ptr().cast::<u16>(), (t * nh * kl) as i64) }, "to_f16 q")?;
@@ -1756,7 +1784,8 @@ impl<'g> Ling<'g> {
     /// every row sees every earlier cell. Decode widths score a row at a time over the pools it sees (a verify pass's
     /// rows as one-token passes); prompt passes in blocks of rows whose scores fit IDX_S_FLOATS
     #[allow(clippy::too_many_arguments)]
-    fn select(&self, cd: &Card, l: usize, iw: &IdxW, is: &IdxSt, ix: &crate::model::Indexer, xn: &DevBuf, qa: &DevBuf, t: usize, p0: usize, tap: Tap) -> Result<Option<Sel>> {
+    fn select(&self, cd: &Card, l: usize, iw: &IdxW, is: &IdxSt, ix: &crate::model::Indexer, xn: &DevBuf, qa: &DevBuf, t: usize, p0: usize, spans: &[vision::Span], ra: &RopeAt,
+              tap: Tap) -> Result<Option<Sel>> {
         let g = &self.g;
         let (d, hh, kp, kpool, rd) = (ix.dim as usize, ix.heads as usize, ix.pools() as usize, ix.kpool as usize, g.n_rot as usize);
         let a = cd.ar();
@@ -1775,10 +1804,13 @@ impl<'g> Ling<'g> {
         // SAFETY: ring [8][2d], ik / ig t rows of d, ape [kpool][d], pooled holds a row for every pool up to the session's context.
         ffi::check(unsafe { (self.k.idx_pool)(raw, is.ring.fp(), ik.fp(), ig.fp(), iw.ape.fp(), is.pooled.fp(), p0 as i64, t as i64, d as i64) }, "idx_pool")?;
         let (j0, j1) = (p0 / kpool, (p0 + t) / kpool);
-        if j1 > j0 {
+        if j1 > j0 && spans.is_empty() {
             // SAFETY: the pooled rows j0..j1 the call above wrote; w, b d floats.
             ffi::check(unsafe { (self.k.pool_keys)(raw, is.pooled.fp(), iw.kn_w.fp(), iw.kn_b.fp(), j0 as i64, (j1 - j0) as i64, d as i64, rd as i64, kpool as i64, ix.ln_eps as f32, base) },
                        "pool_keys")?;
+        } else if j1 > j0 {
+            // pictures in the session: each pool rotated at its first cell's M-RoPE position
+            self.pool_keys_pictures(cd, &is.pooled, &iw.kn_w, &iw.kn_b, j0, j1, d, kpool, ix.ln_eps as f32, spans)?;
         }
         let Some((sb, cb)) = sel else {
             a.rewind(mk);
@@ -1786,9 +1818,12 @@ impl<'g> Ling<'g> {
         };
         let iq = a.f32(t * hh * d)?;
         self.matmul(cd, &iw.qb, qa, t, &iq)?;
-        // SAFETY: iq t rows of hh heads of d; the first rd of each head rotated in pairs at the row's position.
-        ffi::check(unsafe { (self.k.rope)(raw, iq.fp(), t as i64, hh as i64, (hh * d) as i64, d as i64, 0, rd as i64, p0 as i64, base, 1.0, 0.0, 1.0, 0.0, 0.0, std::ptr::null_mut(), 0, 0) },
-                   "rope iq")?;
+        match ra {
+            // SAFETY: iq t rows of hh heads of d; the first rd of each head rotated in pairs at the row's position.
+            RopeAt::At(at) => ffi::check(unsafe { (self.k.rope)(raw, iq.fp(), t as i64, hh as i64, (hh * d) as i64, d as i64, 0, rd as i64, *at, base, 1.0, 0.0, 1.0, 0.0, 0.0,
+                                                                std::ptr::null_mut(), 0, 0) }, "rope iq")?,
+            RopeAt::Rows(_) => self.rope_pictures(cd, &iq, t, hh, hh * d, d, 0, ra, None)?,
+        }
         let wt = a.f32(t * hh)?;
         self.matmul(cd, &iw.proj, xn, t, &wt)?;
         tap(&format!("indexer_weights-{l}"), &wt)?;
@@ -2504,8 +2539,15 @@ impl<'g> Ling<'g> {
             return Err(e("more rows asked than tokens"));
         }
         self.cur_wide.store(t > 1, Relaxed);
-        self.use_arena(t)?;
+        // a picture's cells: the tower first, in the first card's prompt arena (a pass of a few rows takes it too), and
+        // the picture's span in the session
+        let pictures = self.has_pictures(tokens);
+        self.use_arena(if pictures { t.max(8) } else { t })?;
         let p0 = s.pos;
+        if pictures {
+            self.image_rows_for(tokens)?;
+            self.add_spans(s, p0, tokens)?;
+        }
         let pass_t0 = Instant::now();
         let x = self.embed(&self.cards[0], tokens)?;
         tap("inp_embd", &x)?;
@@ -2566,7 +2608,7 @@ impl<'g> Ling<'g> {
             tap(&format!("attn_norm-{l}"), &xn)?;
             let att = match &ly.attn {
                 Attn::Kda(w) => self.kda(cd, l, w, &s.st[l], &xn, t, &mut *tap)?,
-                Attn::Mla(w) => self.mla(cd, l, w, &s.st[l], &xn, t, p0, &mut *tap)?,
+                Attn::Mla(w) => self.mla(cd, l, w, &s.st[l], &xn, t, p0, &s.spans, &mut *tap)?,
             };
             let mut tm = Instant::now();
             self.add(cd, &att, &x, t * c)?;
@@ -2627,6 +2669,10 @@ impl<'g> Ling<'g> {
         self.cur_wide.store(true, Relaxed);
         self.use_arena(chunk)?;
         let start = s.pos;
+        if self.has_pictures(tokens) {
+            self.image_rows_for(tokens)?;
+            self.add_spans(s, start, tokens)?;
+        }
         let sess: &Session = s;
         let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<f32>, usize, usize)>(1);
         let (done, logits, last) = std::thread::scope(|sc| -> Result<(usize, Vec<f32>, usize)> {
@@ -2683,6 +2729,8 @@ impl<'g> Ling<'g> {
         s.pos = start + done;
         s.last_rows = last;
         s.snapped = 0;
+        // (a read stopped early: the pictures' spans past it go)
+        s.spans.retain(|sp| sp.start < s.pos);
         Ok((done, logits))
     }
 
@@ -2739,7 +2787,7 @@ impl<'g> Ling<'g> {
             cd.gpu.sync()?;
         }
         let ds = self.ds_state()?;
-        Ok(Session { pos: 0, max_ctx, st, last_rows: 0, snapped: 0, snap_gen: 0, ds })
+        Ok(Session { pos: 0, max_ctx, st, last_rows: 0, snapped: 0, snap_gen: 0, ds, spans: Vec::new() })
     }
 
     pub fn reset_session(&self, s: &mut Session) -> Result<()> {
@@ -2757,6 +2805,7 @@ impl<'g> Ling<'g> {
         s.pos = 0;
         s.last_rows = 0;
         s.snapped = 0;
+        s.spans.clear();
         Ok(())
     }
 
@@ -2795,6 +2844,7 @@ impl<'g> Ling<'g> {
         dst.pos = src.pos;
         dst.last_rows = 0;
         dst.snapped = 0;
+        dst.spans = src.spans.clone();
         Ok(())
     }
 
@@ -2853,6 +2903,7 @@ impl<'g> Ling<'g> {
         s.pos = s.pos - s.last_rows + keep;
         s.last_rows = keep;
         s.snapped = 0;
+        s.spans.retain(|sp| sp.start < s.pos);
         Ok(())
     }
 
@@ -2895,6 +2946,24 @@ impl<'g> Ling<'g> {
         self.snap.rows
     }
 
+    /// The host bytes `save` takes for `s` as it stands (the prompt cache makes room for them before the checkpoint)
+    pub fn checkpoint_bytes(&self, s: &Session) -> usize {
+        let row = self.g.mla_row() as usize * 2;
+        let mut n = vision::spans_to_bytes(&s.spans).len() + self.ds_bytes(s);
+        for st in &s.st {
+            n += match st {
+                LState::Kda { s: ss, conv, .. } => ss.len + conv.iter().map(|c| c.len).sum::<usize>(),
+                LState::Mla { idx, .. } => {
+                    s.pos * row + match (idx, &self.g.idx) {
+                        (Some(is), Some(ix)) => is.ring.len + s.pos / ix.kpool as usize * ix.dim as usize * 4,
+                        _ => 0,
+                    }
+                }
+            };
+        }
+        n
+    }
+
     pub fn save(&self, s: &Session) -> Result<Checkpoint> {
         let row = self.g.mla_row() as usize * 2;
         let mut parts = Vec::new();
@@ -2935,6 +3004,12 @@ impl<'g> Ling<'g> {
             bytes += p.len();
             parts.push(p);
         }
+        // the pictures' spans after the layers' and the drafter's parts (a text-only checkpoint has none: the form it had)
+        if !s.spans.is_empty() {
+            let b = vision::spans_to_bytes(&s.spans);
+            bytes += b.len();
+            parts.push(b);
+        }
         Ok(Checkpoint { pos: s.pos, bytes, parts })
     }
 
@@ -2947,7 +3022,9 @@ impl<'g> Ling<'g> {
             LState::Mla { idx: Some(_), .. } => 3,
             LState::Mla { idx: None, .. } => 1,
         }).sum::<usize>() + self.ds_parts();
-        if ck.parts.len() != want {
+        // (one part more: the pictures' spans)
+        let spans = ck.parts.len() == want + 1 && self.pics.is_some();
+        if ck.parts.len() != want && !spans {
             return Err(e("a checkpoint of another layout"));
         }
         let mut it = ck.parts.iter();
@@ -2980,10 +3057,11 @@ impl<'g> Ling<'g> {
                 }
             }
         }
-        self.ds_restore(s, &ck.parts[want - self.ds_parts()..])?;
+        self.ds_restore(s, &ck.parts[want - self.ds_parts()..want])?;
         s.pos = ck.pos;
         s.last_rows = 0;
         s.snapped = 0;
+        s.spans = if spans { vision::spans_from_bytes(&ck.parts[want]) } else { Vec::new() };
         Ok(())
     }
 }

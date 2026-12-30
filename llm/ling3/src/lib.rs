@@ -3,8 +3,10 @@
 //! VRAM / pinned host memory or read from the file, the sessions and checkpoints), behind the runtime's `Engine`
 //! contract (`nextsycl-llm`). `kind()` is its registry entry. Its own kernels are in `kernels/llm/ling3/`; the
 //! dequantization, GEMMs, norms and the KDA steps are the glm5next engine's generic kernels, the MLA steps the deepseek2
-//! engine's, in the same library; Ling-3.3's indexer runs GLM-5.3's pooling, scores and top-k. docs/ports/ling3.md and
-//! docs/ports/ling33.md have the notes.
+//! engine's, in the same library; Ling-3.3's indexer runs GLM-5.3's pooling, scores and top-k. Ling-3.3's pictures
+//! (`vision`: the ling3vl tower beside the model, its cells' M-RoPE positions) run Qwen3-VL's tower kernels and this
+//! engine's own rotations (`kernels/llm/ling3/l3v.h`). docs/ports/ling3.md, docs/ports/ling33.md and
+//! docs/ports/ling33-vision.md have the notes.
 
 mod copy;
 pub mod echo;
@@ -13,6 +15,7 @@ mod ffi;
 pub mod model;
 pub mod plan;
 mod store;
+pub mod vision;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -56,7 +59,7 @@ pub const OPTIONS: &[EngineOption] = &[
 
 /// This engine's registry entry
 pub fn kind() -> EngineKind {
-    EngineKind { archs: &["bailingmoe3"], name: "Ling-3.1 / 3.3-flash (Kimi Delta Attention + gated MLA 7:1, 512 experts + 1 shared; 3.3's sparse attention)", load, info, kernels: None,
+    EngineKind { archs: &["bailingmoe3"], name: "Ling-3.1 / 3.3-flash (Kimi Delta Attention + gated MLA 7:1, 512 experts + 1 shared; 3.3's sparse attention)", load, info, kernels: Some(engine::kernels),
                  chat: nextsycl_tok::bailing_chat, options: OPTIONS, prepare: None }
 }
 
@@ -210,6 +213,9 @@ impl Engine for engine::Ling<'_> {
     fn read_checkpoint(&self, mut r: &mut dyn std::io::Read) -> std::io::Result<Checkpoint> {
         Ok(Checkpoint::new(engine::Checkpoint::read_from(&mut r)?))
     }
+    fn checkpoint_bytes(&self, s: &Session) -> Option<usize> {
+        sess(s).ok().map(|s| engine::Ling::checkpoint_bytes(self, s))
+    }
 
     fn gpu_info(&self) -> Vec<GpuInfo> {
         engine::Ling::gpu_info(self)
@@ -219,6 +225,12 @@ impl Engine for engine::Ling<'_> {
     }
     fn save_profile(&self, path: &std::path::Path) -> std::io::Result<usize> {
         engine::Ling::save_expert_profile(self, path)
+    }
+    fn image_marker(&self) -> Option<&str> {
+        self.vision().map(|v| v.marker.as_str())
+    }
+    fn image_tokens(&self, bytes: &[u8]) -> Result<Vec<u32>> {
+        self.vision().ok_or_else(|| nextsycl_core::Error("no vision tower (NS_L3_VISION: the model's mmproj file)".into()))?.tokens(bytes)
     }
     fn report(&self, _tokens: usize) -> Vec<String> {
         self.profile_lines()
