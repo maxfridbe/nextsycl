@@ -164,12 +164,18 @@ fn run(cfg: &Config, raw: &[String], foreground: bool) -> Result<(), String> {
         args.extend(mount(d, "/cache", false));
         // the expert profile beside the checkpoints: decode's requests, the next load's VRAM fill order - a model's own
         // (one file for all of them mixed every model's layer / expert numbers into each one's fill order); a model
-        // without one starts from the shared file it used before
+        // without one starts from the profile its port measured (reference/<arch>/expert-profile-<id>.txt beside the
+        // model cards), else from the shared file it used before
         let name: String = arg(raw, "--name", cfg, "NS_NAME", "model").chars().map(|c| if c.is_ascii_alphanumeric() || "-._".contains(c) { c } else { '_' }).collect();
         let own = format!("expert-profile-{name}.txt");
-        let shared = d.join("expert-profile.txt");
-        if !d.join(&own).exists() && shared.exists() {
-            let _ = std::fs::copy(&shared, d.join(&own));
+        if !d.join(&own).exists() {
+            let reference = nextsycl_models::catalog::cards_dir(cfg).join("../reference");
+            if let Some(seed) = profile_seed(&reference, &own, &d.join("expert-profile.txt")) {
+                match std::fs::copy(&seed, d.join(&own)) {
+                    Ok(_) => eprintln!("[expert profile for {name}: started from {}]", seed.display()),
+                    Err(e) => eprintln!("[expert profile for {name}: copying {} failed: {e}]", seed.display()),
+                }
+            }
         }
         args.extend(["-e".into(), format!("NS_EXPERT_PROFILE=/cache/{own}")]);
         // the dense weights the deepseek41 engine requantizes to q4_K (NS_DS41_DENSE_Q4K), kept between loads
@@ -288,9 +294,39 @@ pub fn logs(cfg: &Config, raw: &[String]) -> Result<(), String> {
     }
 }
 
+/// The file a model's expert profile (`own`, a file name) starts from when the model has none: the one its port measured
+/// (`reference/<arch>/<own>`: the model's own layer and expert numbers), else `shared` (other models' numbers mixed in: a
+/// new model's experts placed by them ran Ling-3.3 at half its tg), else none
+fn profile_seed(reference: &std::path::Path, own: &str, shared: &std::path::Path) -> Option<PathBuf> {
+    let mut measured: Vec<PathBuf> = std::fs::read_dir(reference).into_iter().flatten().flatten().map(|e| e.path().join(own)).filter(|p| p.is_file()).collect();
+    measured.sort();
+    measured.into_iter().next().or_else(|| shared.is_file().then(|| shared.to_path_buf()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::first_with_room;
+    use super::{first_with_room, profile_seed};
+
+    #[test]
+    fn a_new_models_expert_profile_starts_from_its_ports_then_the_shared_one() {
+        let root = std::env::temp_dir().join(format!("ns-profile-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (reference, cache) = (root.join("reference"), root.join("cache"));
+        for d in [reference.join("ling3"), reference.join("minimaxm3"), cache.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let own = "expert-profile-ling-3.3-x.txt";
+        let shared = cache.join("expert-profile.txt");
+        assert_eq!(profile_seed(&reference, own, &shared), None, "nothing to start from");
+        std::fs::write(&shared, "0 1 1.0\n").unwrap();
+        assert_eq!(profile_seed(&reference, own, &shared), Some(shared.clone()), "no measured one: the shared file");
+        std::fs::write(reference.join("minimaxm3").join("expert-profile-other.txt"), "0 2 1.0\n").unwrap();
+        assert_eq!(profile_seed(&reference, own, &shared), Some(shared.clone()), "another model's measured profile is not this one's");
+        std::fs::write(reference.join("ling3").join(own), "0 3 1.0\n").unwrap();
+        assert_eq!(profile_seed(&reference, own, &shared), Some(reference.join("ling3").join(own)), "the port's measured profile first");
+        assert_eq!(profile_seed(&root.join("missing"), own, &shared), Some(shared.clone()), "no reference folder (a release): the shared file");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_one_of_model_takes_the_first_card_with_room_else_the_freest() {

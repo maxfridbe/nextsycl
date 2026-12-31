@@ -35,7 +35,7 @@ files:
     size: 1735294720
     sha256: 8aae10398d53fa7a726199877a07f04f3d371274ae4ce7a1a639af3f0d5124ca
     path: minimax-m3.1-flash-iq1m/mmproj-BF16.gguf
-# its expert profile (the server's NS_EXPERT_PROFILE, ~/.cache/nextsycl/prompts/expert-profile-<id>.txt): seed it from
+# its expert profile (the server's NS_EXPERT_PROFILE, ~/.cache/nextsycl/prompts/expert-profile-<id>.txt): the service seeds it from
 # reference/minimaxm3/expert-profile-minimax-m3.1-flash-iq1m-vision.txt (the plain card's blended with eight picture prompts, prompt
-# passes counted: NS_MM31_PROFILE_PROMPTS=1); without it the service starts from the shared expert-profile.txt
+# passes counted: NS_MM31_PROFILE_PROMPTS=1) when the model has none (the file has this card's id)
 guide: guides/chat.md
