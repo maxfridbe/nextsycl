@@ -3,7 +3,8 @@
 Basalt's published NVFP4 pack of Qwen4-35B-A3B, read as it is and run by the `llm/qwen4` engine with a silo of its own,
 `kernels/llm/qwen4nvfp4/silo/` (`dist/silo/libnextsycl-qwen4nvfp4.so`). The question was whether the technique that makes NVFP4
 fast on AMD's cards (basalt-rocm) carries over to Intel's, and what the pack is worth beside the card served today,
-`qwen4-35b-a3b-q4kxl` (Unsloth UD-Q4_K_XL). Card: `model-cards/llm/qwen4-35b-a3b-nvfp4.yml`, **not registered**.
+`qwen4-35b-a3b-q4kxl` (Unsloth UD-Q4_K_XL). Cards: `qwen4_qwen4nvfp4_35b_nvfp4_qwen4-35b-a3b-b70` and `-b65`,
+options beside that card, which stays the default (user, 2026-12-31).
 
 ## The short answer
 
@@ -18,7 +19,7 @@ The technique carries over, and the pack is faster than the file served today; i
 | KLD to the BF16 model, 201,448 rows | 0.0699 against 0.0512 (+0.0187 ± 0.0012) | |
 | top-1 agreement | 93.78% against 94.78% (-1.00 ± 0.06 points) | |
 
-So it does not replace `qwen4-35b-a3b-q4kxl` as it is: it trades a point of agreement for the speed. And a good part of the speed is not the file's: a
+So it does not replace `qwen4-35b-a3b-q4kxl`; it is offered beside it: it trades a point of agreement for the speed. And a good part of the speed is not the file's: a
 third of the prompt gain and two thirds of the one-token gain come from hyper-connection kernels that have nothing to do with NVFP4, and
 the way the experts are multiplied (the scale folded into a half weight, tiles widened in registers, whole rows summed by the matrix
 unit) should serve UD's Q4_K and Q5_K experts too (What is left).
@@ -303,6 +304,13 @@ Compiler traps (oneAPI 2026.1): the `fp_control` kernel property is refused by a
 turned on by writing `cr0` in inline vISA; the NVFP4 decode written on 16-bit lanes was miscompiled (NaNs) and is written on
 dwords; `sycl::min` is not callable in ESIMD code.
 
+## Pictures
+
+The pack's own vision tower is not read; the cards give the engine Unsloth's `mmproj-F16.gguf`, production's file (`NS_Q4_VISION`). Checked on the
+B65 on 2026-12-31 with the served layout (`nvfp4-work/bin/pic.sh`, one run): three pictures (shapes, a sign's text, a street scene) and two pictures in
+one message, each described correctly, as production's card does on the same requests. VRAM used at most 29.94 GiB; with the 1M session the tower stays on
+the file and goes through the arena a layer at a time, as on production's card.
+
 ## What is left
 
 Estimates, not measurements, but for the last item:
@@ -316,7 +324,7 @@ Estimates, not measurements, but for the last item:
   the follow-up worth most.
 - The prompt's int8-row products through oneMKL, as the GGUF path does (the tiles expanded to half first): by the part times ~20 of
   505 ms on the B70 and ~40 of 876 on the B65, pp +4 to 5%, the same precision.
-- DFlash2 (Basalt's default drafter for this model, 7 drafts) and the pack's vision tower: not read.
+- DFlash2 (Basalt's default drafter for this model, 7 drafts) and the pack's own vision tower: not read.
 - The copy drafts' planner uses UD's pass times on the B70, scaled by what it measures; the pack's own table would choose slightly longer
   chains (edits only, a few %).
 - Int8 activations for the prompt's int8-row products (`NS_Q4N_A8=1`, `i8.cpp`): built, measured, **off**. The products run 1.5 to 1.8

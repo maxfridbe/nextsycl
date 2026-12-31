@@ -1,0 +1,39 @@
+# Qwen4-35B-A3B NVFP4, Basalt's pack (B65 alone, the full 1M context): an option beside qwen4-35b-a3b-q4kxl, not its replacement
+# model card (model-cards/README.md): what `nextsycl models search | pull` offers and what the registry entry gets
+id: qwen4_qwen4nvfp4_35b_nvfp4_qwen4-35b-a3b-b65
+kind: llm
+family: Qwen
+released: 2026-12-03             # Hugging Face createdAt of Qwen/Qwen4-35B-A3B (the original model)
+arch: qwen4exp.basalt           # a .basalt file (crates/gguf/src/basalt.rs), run by the qwen4 engine
+tags: [draft]                   # the MTP drafter is on through env (NS_Q4_MTP), not a draft role the page can see
+license: apache-2.0
+commercial: true
+license_note: 'Qwen4-35B-A3B (Apache-2.0); Jesús Gulfo''s Basalt pack of it and Unsloth''s vision file under the same terms.'
+title: Qwen4-35B-A3B NVFP4 (the B65 alone, 1M context, pictures)
+summary: 'Qwen4-35B-A3B in NVFP4, the faster and slightly less accurate option beside the Q4_K_XL card: on the B65, drafted, pp 1,750-2,450 (Q4_K_XL 1,400-1,800), tg 104-158 on ordinary text (79-109) and 320 on edits (171). It agrees with the original model''s top choice 93.8% of the time against 94.8% for Q4_K_XL; same 1M context, tool calls and pictures.'
+about: 'Qwen''s Qwen4-35B-A3B in the pack Basalt publishes for its own CUDA engine (34.4 GB with the engram table): routed experts NVFP4 (4-bit floats with a small-float scale every 16 values), attention, DeltaNet, shared experts and the head int8 with a scale a row, hyper-connections E4M3, the MTP block''s experts Q2_0. The qwen4 engine reads the file as it is and runs its products in a silo of its own (kernels/llm/qwen4nvfp4): the NVFP4 scale folded into the weight, exact in half, so the matrix unit adds across the scale groups (docs/ports/qwen4-nvfp4.md: method, checks, speed and quality against the Q4_K_XL card). MTP and copy drafts as that card (exact). Pictures: Unsloth''s mmproj-F16, the same file as that card''s; the pack''s own vision tower is not read.'
+gpus: '1'
+vram_gib: 30.0                  # measured (both cards, both sessions, MTP): 30.0 GiB used of 31.9 - weights 19.7, the rest K / V: the plan fills the card to its spare
+ram_gib: 17                     # measured: MemAvailable fell 16.5 GiB with the 1M session (756K cells of its K / V in pinned host memory)
+ram_cache_gib: 11.5             # the engram table, read from the file through the page cache (reclaimable)
+streams: true                   # the engram rows are read from the file as decode needs them
+ctx: '1048576,32768'
+tools: true
+tasks: true
+env: {NS_Q4_MTP: "1", NS_Q4_MTP_DRAFTS: "3", NS_Q4_VISION: '{vision}'}   # as qwen4-35b-a3b-q4kxl: the MTP drafter with 3 drafts a step (exact), pictures
+# (no `silo:` here: the engine opens two for this file, qwen4 and qwen4nvfp4 - kernels/llm/qwen4nvfp4/silo -, and a name given
+# here would replace both with one library)
+files:
+  model:
+    key: qwen4-35b-a3b-nvfp4-basalt
+    url: https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/resolve/e986e975935d96b01f491dd9f9bf4ca9dce112d5/Qwen4-35B-A3B-NVFP4.basalt
+    size: 34384266513
+    sha256: 09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0
+    path: qwen4-35b-a3b-nvfp4/Qwen4-35B-A3B-NVFP4.basalt
+  vision:               # the same file as qwen4-35b-a3b-q4kxl's
+    key: qwen4-35b-a3b-mmproj-f16
+    url: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/mmproj-F16.gguf
+    size: 899283200
+    sha256: 3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6
+    path: qwen4-35b-a3b/mmproj-F16.gguf
+guide: guides/chat.md
