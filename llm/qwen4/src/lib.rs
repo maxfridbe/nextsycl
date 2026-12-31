@@ -23,6 +23,10 @@ use nextsycl_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, E
 pub const ARCH: &str = "qwen4exp.fused";
 /// The silo's name (kernels/llm/qwen4/silo)
 pub const SILO: &str = "qwen4";
+/// The same model in Basalt's NVFP4 pack (a `.basalt` file, `nextsycl_gguf::basalt`): `engine_arch`'s name for it, and the
+/// silo of its products (kernels/llm/qwen4nvfp4/silo)
+pub const PACK_ARCH: &str = "qwen4exp.basalt";
+pub const PACK_SILO: &str = "qwen4nvfp4";
 
 /// The model description's errors (a file's layout against what the engine needs)
 #[derive(Debug)]
@@ -53,20 +57,22 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "image-tokens", env: "NS_Q4_IMAGE_TOKENS", value: "N", help: "the most positions (merged 2 x 2 units of 16-pixel patches: 1,024 pixels each) a picture takes (default 4,096; larger pictures are scaled down to fit)", at: At::Load },
     EngineOption { name: "dflash", env: "NS_Q4_DFLASH", value: "FILE", help: "a DFlash2 drafter file (RadixArk/Qwen4-35B-A3B-Dflash2 as GGUF): 7 guesses a step verified in one pass (the same tokens), instead of the MTP drafts", at: At::Load },
     EngineOption { name: "dflash-drafts", env: "NS_Q4_DFLASH_DRAFTS", value: "1..7", help: "with dflash: guesses verified a step (default 7)", at: At::Load },
+    EngineOption { name: "nvfp4-silo", env: "NS_Q4N", value: "0|1", help: "a Basalt pack (.basalt): its products on the matrix unit from the stored codes (its silo, kernels/llm/qwen4nvfp4); 0: the plain path (every matrix expanded to half, the shared GEMMs - the check); default 1", at: At::Load },
     EngineOption { name: "graphs", env: "NS_Q4_GRAPHS", value: "0|1", help: "decode, draft and verify passes (from the first complete pool, NS_Q4_GRAPHS_FROM) recorded once as SYCL graphs and replayed (bit for bit the eager pass); default 1", at: At::Load },
     EngineOption { name: "vram-gib", env: "NS_Q4_SPARE_GIB", value: "GIB", help: "VRAM kept free beside the weights, the arena and a device KV cache (default 1.9; never below 1.6: the driver's floor)", at: At::Load },
 ];
 
 /// This engine's registry entry
 pub fn kind() -> EngineKind {
-    EngineKind { archs: &[ARCH], name: "Qwen4-35B-A3B (Gated DeltaNet + QSA 3:1, hyper-connections, 256 experts + 1 shared)", load, info, kernels: None,
+    EngineKind { archs: &[ARCH, PACK_ARCH], name: "Qwen4-35B-A3B (Gated DeltaNet + QSA 3:1, hyper-connections, 256 experts + 1 shared)", load, info, kernels: Some(engine::pack::kernels),
                  chat: nextsycl_tok::qwen4_chat, options: OPTIONS, prepare: None }
 }
 
 fn info(f: &Gguf) -> std::result::Result<String, String> {
     let g = model::Geometry::from_gguf(f).map_err(|e| e.0)?;
     g.check(f).map_err(|e| e.0)?;
-    Ok(format!("qwen4exp (fused layout): {} layers of {} x {} streams ({} Gated DeltaNet, {} QSA: {} heads / {} kv of {}, an indexer of {} heads x {} over pools of {}, top {} cells), {} experts ({} used, {} each) and a shared one; \
+    let layout = if engine::pack::is_pack(f) { "Basalt pack: NVFP4 experts, int8-row projections, E4M3-row hyper-connections" } else { "fused layout" };
+    Ok(format!("qwen4exp ({layout}): {} layers of {} x {} streams ({} Gated DeltaNet, {} QSA: {} heads / {} kv of {}, an indexer of {} heads x {} over pools of {}, top {} cells), {} experts ({} used, {} each) and a shared one; \
                 engram at layer {} ({} heads of {}, {} rows); {} MTP block(s), vocabulary {}",
                g.n_layer, g.n_embd, g.hc, g.n_layer - g.n_qsa(), g.n_qsa(), g.n_head, g.n_head_kv, g.head_dim, g.idx_heads, g.idx_dim, g.kpool, g.idx_top, g.n_expert, g.n_used, g.ff_exp,
                g.ple_layer, g.ple_heads(), g.ple_dim, g.ple_rows, g.n_nextn, g.n_vocab))
@@ -148,7 +154,8 @@ impl Engine for engine::Qwen4<'_> {
         self.verify_rows()
     }
     fn cache_fingerprint(&self) -> String {
-        "qwen4exp.fused kv=f16 pool=f16 q4ck1".to_string()
+        // (a pack's rounding is not the GGUF's: its checkpoints are its own)
+        format!("{} kv=f16 pool=f16 q4ck1", if self.is_pack() { PACK_ARCH } else { ARCH })
     }
 
     fn session(&self, max_ctx: usize) -> Result<Session> {

@@ -309,6 +309,59 @@ int ns_q4_round(ns_gpu* g, const float* x, float* y, int64_t n, int mode) {
     NS_CATCH
 }
 
+// ---- a Basalt pack's matrices, plainly (q4.h)
+
+int ns_q4_pack_expand(ns_gpu* g, int form, const void* src, int64_t n, void* dst, int to_half) {
+    NS_TRY
+    if (n <= 0) return 0;
+    if (form != 24 && form != 1043 && form != 1 && form != 40 && form != 42) return ns_fail("ns_q4_pack_expand: form " + std::to_string(form));
+    if ((form == 40 || form == 42) && n % 64 != 0) return ns_fail("ns_q4_pack_expand: whole blocks of 64");
+    const auto* p = static_cast<const uint8_t*>(src);
+    auto* h = static_cast<half*>(dst);
+    auto* f = static_cast<float*>(dst);
+    g->q.parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        // an 8-bit float with 4 exponent bits (bias 7) and 3 of mantissa, no sign
+        auto fp8 = [](uint32_t x) {
+            const int e = (int) ((x >> 3) & 15u), m = (int) (x & 7u);
+            return e == 0 ? sycl::ldexp((float) m, -9) : sycl::ldexp((float) (8 + m), e - 10);
+        };
+        float v;
+        if (form == 24) {
+            v = (float) static_cast<int8_t>(p[i]);
+        } else if (form == 1043) {
+            v = fp8(p[i] & 127u);
+            if (p[i] & 128u) v = -v;
+        } else if (form == 1) {
+            v = (float) reinterpret_cast<const half*>(p)[i];
+        } else if (form == 40) {
+            const uint8_t* b = p + i / 64 * 36;
+            const int j = (int) (i % 64), q = j / 16, c = j % 16;
+            const uint32_t s = b[q] & 127u, by = b[4 + 8 * q + (c & 7)], nib = c < 8 ? (by & 15u) : (by >> 4);
+            constexpr float lv[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+            v = lv[nib & 7u] * (s == 127u ? 0.0f : fp8(s));
+            if (nib & 8u) v = -v;
+        } else {
+            const uint8_t* b = p + i / 64 * 18;
+            const int j = (int) (i % 64);
+            const float d = (float) sycl::bit_cast<half>((uint16_t) (b[0] | (b[1] << 8)));
+            v = d * ((float) ((b[2 + j / 4] >> (2 * (j % 4))) & 3u) - 1.0f);
+        }
+        if (to_half) h[i] = (half) v;
+        else f[i] = v;
+    });
+    return 0;
+    NS_CATCH
+}
+
+int ns_q4_scale_rows(ns_gpu* g, float* y, int64_t T, int64_t ys, int64_t rows, const float* s, int one) {
+    NS_TRY
+    if (T <= 0 || rows <= 0) return 0;
+    g->q.parallel_for(sycl::range<2>((size_t) T, (size_t) rows), [=](sycl::id<2> id) { y[id[0] * ys + id[1]] *= s[one ? 0 : id[1]]; });
+    return 0;
+    NS_CATCH
+}
+
 // ---- the engram block
 
 int ns_q4_ple_gate(ns_gpu* g, const float* key, const float* hid, const float* nk, const float* nq, float* gate, int64_t T, int64_t S, int64_t N, float eps) {

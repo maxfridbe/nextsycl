@@ -412,6 +412,8 @@ pub fn engine_arch(g: &Gguf) -> String {
         // Qwen4-35B-A3B's file keeps the `qwen4exp` name but fuses what Flash-Next's keeps apart (the hyper-connection
         // down + inject, qkv + z, beta + alpha): the fused tensors tell it from the Flash-Next layout (llm/qwen4)
         None if arch == "qwen4exp" && g.tensor("blk.0.hc_attn_down_inject.weight").is_some() => format!("{arch}.fused"),
+        // the same model in a Basalt pack (`nextsycl_gguf::basalt`: a layer's experts one tensor)
+        None if arch == "qwen4exp" && g.tensor("blk.0.ffn_exps.blob").is_some() => format!("{arch}.basalt"),
         // DeepSeek-V4-Flash-0731 keeps the preview's form; its prompt's efforts differ (llm/deepseek4's kind_0731)
         None if arch == "deepseek4" && g.meta("general.version").and_then(|v| v.as_str()) == Some("0731") => format!("{arch}.0731"),
         // DeepSeek-V4.1-Flash-1214 keeps the 1017 file form; its prompt has tools, protected markers and a numeric effort

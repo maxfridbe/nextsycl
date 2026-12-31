@@ -69,8 +69,10 @@ fn meta_bools(f: &Gguf, key: &str) -> Option<Vec<bool>> {
 impl Geometry {
     pub fn from_gguf(f: &Gguf) -> ModelResult<Geometry> {
         let blocks = meta_u(f, "block_count")? as usize;
-        let n_nextn = meta_u(f, "nextn_predict_layers").unwrap_or(0) as usize;
-        let n_layer = blocks - n_nextn;
+        // (a Basalt pack counts the trunk's blocks alone; its draft layer is tensors of their own)
+        let pack = f.tensor("blk.0.ffn_exps.blob").is_some();
+        let n_nextn = if pack { usize::from(f.tensor("mtp.experts.blob").is_some()) } else { meta_u(f, "nextn_predict_layers").unwrap_or(0) as usize };
+        let n_layer = if pack { blocks } else { blocks - n_nextn };
         let interval = meta_u(f, "full_attention_interval").unwrap_or(4) as usize;
         let recurrent: Vec<bool> = match meta_bools(f, "attention.recurrent_layers") {
             Some(r) if r.len() >= n_layer => r[..n_layer].to_vec(),
@@ -143,9 +145,34 @@ impl Geometry {
         self.recurrent.iter().filter(|r| !**r).count()
     }
 
+    /// The geometry the kernels are written for, whatever the file
+    fn check_shapes(&self) -> Vec<String> {
+        let mut errs: Vec<String> = Vec::new();
+        let (hc, hd) = (self.hc, self.head_dim);
+        if self.n_head != 16 || self.n_head_kv != 2 || hd != 256 || self.n_head / self.n_head_kv != 8 {
+            errs.push(format!("attention: {} heads over {} of {hd}; 16 over 2 of 256 expected", self.n_head, self.n_head_kv));
+        }
+        if self.gdn_d != 128 || self.gdn_k * 2 != self.gdn_v || self.gdn_conv != 4 {
+            errs.push(format!("DeltaNet: {} key / {} value heads of {}, conv {}; 16 / 32 of 128, conv 4 expected", self.gdn_k, self.gdn_v, self.gdn_d, self.gdn_conv));
+        }
+        if self.idx_dim != 128 || self.idx_heads != 4 || self.kpool != 4 || !self.idx_top.is_multiple_of(self.kpool) {
+            errs.push(format!("indexer: {} heads of {}, pools of {}, top {}; 4 of 128, pools of 4 expected", self.idx_heads, self.idx_dim, self.kpool, self.idx_top));
+        }
+        if self.n_expert > 256 || self.n_used > 16 || hc != 4 {
+            errs.push(format!("experts {} ({} used), {hc} hyper-connection streams: at most 256 (16 used), 4 expected", self.n_expert, self.n_used));
+        }
+        if self.ple_ngram != 3 || self.ple_mult.len() < self.ple_ngram || self.ple_vocab.len() < self.ple_heads() || self.ple_offsets.len() < self.ple_heads() {
+            errs.push("engram: a 3-gram hash with its multipliers and 16 head vocabularies expected".to_string());
+        }
+        errs
+    }
+
     /// The layout this engine runs, tensor by tensor (a clear message for any other file of the architecture)
     pub fn check(&self, f: &Gguf) -> ModelResult<()> {
-        let mut errs: Vec<String> = Vec::new();
+        if f.tensor("blk.0.ffn_exps.blob").is_some() {
+            return self.check_pack(f);
+        }
+        let mut errs = self.check_shapes();
         let want = |errs: &mut Vec<String>, name: &str, shape: &[usize], ty: Option<&[GType]>| match f.tensor(name) {
             None => errs.push(format!("{name}: missing")),
             Some(t) => {
@@ -162,21 +189,6 @@ impl Geometry {
         };
         let (n, hc, r) = (self.n_embd, self.hc, self.hc_rank);
         let hd = self.head_dim;
-        if self.n_head != 16 || self.n_head_kv != 2 || hd != 256 || self.n_head / self.n_head_kv != 8 {
-            errs.push(format!("attention: {} heads over {} of {hd}; 16 over 2 of 256 expected", self.n_head, self.n_head_kv));
-        }
-        if self.gdn_d != 128 || self.gdn_k * 2 != self.gdn_v || self.gdn_conv != 4 {
-            errs.push(format!("DeltaNet: {} key / {} value heads of {}, conv {}; 16 / 32 of 128, conv 4 expected", self.gdn_k, self.gdn_v, self.gdn_d, self.gdn_conv));
-        }
-        if self.idx_dim != 128 || self.idx_heads != 4 || self.kpool != 4 || !self.idx_top.is_multiple_of(self.kpool) {
-            errs.push(format!("indexer: {} heads of {}, pools of {}, top {}; 4 of 128, pools of 4 expected", self.idx_heads, self.idx_dim, self.kpool, self.idx_top));
-        }
-        if self.n_expert > 256 || self.n_used > 16 || hc != 4 {
-            errs.push(format!("experts {} ({} used), {hc} hyper-connection streams: at most 256 (16 used), 4 expected", self.n_expert, self.n_used));
-        }
-        if self.ple_ngram != 3 || self.ple_mult.len() < self.ple_ngram || self.ple_vocab.len() < self.ple_heads() || self.ple_offsets.len() < self.ple_heads() {
-            errs.push("engram: a 3-gram hash with its multipliers and 16 head vocabularies expected".to_string());
-        }
         let any_q = [GType::Q8_0, GType::Q4K, GType::Q5K, GType::Q6K, GType::Q4_0, GType::Q5_0, GType::Q4_1, GType::Q5_1];
         want(&mut errs, "token_embd.weight", &[self.n_vocab, n], Some(&[GType::IQ4NL, GType::Q4_0, GType::Q8_0]));
         want(&mut errs, "output.weight", &[self.n_vocab, n], Some(&any_q));
@@ -231,11 +243,97 @@ impl Geometry {
                 break;
             }
         }
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            errs.truncate(12);
-            Err(Error(format!("not the Qwen4-35B-A3B layout: {}", errs.join("; "))))
+        layout(errs)
+    }
+
+    /// The same for a Basalt pack (`nextsycl_gguf::basalt`'s names): int8 rows, E4M3 rows, NVFP4 expert blobs, the draft layer
+    fn check_pack(&self, f: &Gguf) -> ModelResult<()> {
+        let mut errs = self.check_shapes();
+        let mut want = |name: String, shape: &[usize], ty: &[GType]| {
+            if errs.len() > 12 {
+                return;
+            }
+            match f.tensor(&name) {
+                None => errs.push(format!("{name}: missing")),
+                Some(t) => {
+                    let got: Vec<usize> = t.shape.iter().map(|d| *d as usize).collect();
+                    // (a vector may be written as a matrix of one row)
+                    if got != shape && !(got.len() == 2 && got[0] == 1 && got[1..] == *shape) {
+                        errs.push(format!("{name}: shape {got:?}, {shape:?} expected"));
+                    }
+                    if !ty.contains(&t.ty) {
+                        errs.push(format!("{name}: type {}", t.ty.name()));
+                    }
+                }
+            }
+        };
+        let (n, hc, r, hd) = (self.n_embd, self.hc, self.hc_rank, self.head_dim);
+        let fl = [GType::F32, GType::BF16, GType::F16];
+        // a row-scaled matrix: its codes and its scales
+        fn rows(want: &mut impl FnMut(String, &[usize], &[GType]), name: String, ro: usize, co: usize, ty: GType) {
+            want(format!("{name}.scales"), &[ro], &[GType::F32, GType::BF16]);
+            want(name, &[ro, co], &[ty]);
         }
+        // an expert: gate, up, down of ff x n values as blocks of 64, and what follows them
+        let blob = |bytes: usize, tail: usize| 3 * (self.ff_exp * n / 64 * bytes) + tail;
+        want("token_embd.weight".into(), &[self.n_vocab, n], &[GType::Q8_0]);
+        want("per_layer_token_embd.weight".into(), &[self.ple_rows as usize, self.ple_dim], &[GType::IQ4NL, GType::Q4_0]);
+        rows(&mut want, "output.weight".into(), self.n_vocab, n, GType::I8);
+        want("output_hc_norm.weight".into(), &[hc * n], &fl);
+        rows(&mut want, "output_hc_down.weight".into(), r, hc * n, GType::E4M3);
+        rows(&mut want, "output_hc_up.weight".into(), hc * n, r, GType::E4M3);
+        for l in 0..self.n_layer {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            for part in ["attn", "ffn"] {
+                want(p(&format!("hc_{part}_norm.weight")), &[hc * n], &fl);
+                want(p(&format!("hc_{part}_inject.weight")), &[hc, hc * n], &fl);
+                rows(&mut want, p(&format!("hc_{part}_down.weight")), r, hc * n, GType::E4M3);
+                rows(&mut want, p(&format!("hc_{part}_up.weight")), hc * n, r, GType::E4M3);
+            }
+            if self.is_gdn(l) {
+                rows(&mut want, p("attn_qkv.weight"), self.conv_dim(), n, GType::I8);
+                rows(&mut want, p("attn_gate.weight"), self.inner(), n, GType::I8);
+                rows(&mut want, p("ssm_out.weight"), n, self.inner(), GType::I8);
+                want(p("ssm_beta.weight"), &[self.gdn_v, n], &fl);
+                want(p("ssm_alpha.weight"), &[self.gdn_v, n], &fl);
+                want(p("ssm_conv1d.weight"), &[self.conv_dim(), self.gdn_conv], &fl);
+                want(p("ssm_a"), &[self.gdn_v], &fl);
+                want(p("ssm_dt.bias"), &[self.gdn_v], &fl);
+                want(p("ssm_norm.weight"), &[self.gdn_d], &fl);
+            } else {
+                rows(&mut want, p("attn_q.weight"), self.n_head * hd * 2, n, GType::I8);
+                rows(&mut want, p("attn_k.weight"), self.n_head_kv * hd, n, GType::I8);
+                rows(&mut want, p("attn_v.weight"), self.n_head_kv * hd, n, GType::I8);
+                rows(&mut want, p("attn_output.weight"), n, self.n_head * hd, GType::I8);
+                want(p("attn_q_norm.weight"), &[hd], &fl);
+                want(p("attn_k_norm.weight"), &[hd], &fl);
+                want(p("indexer.q_proj.weight"), &[self.idx_heads * self.idx_dim, n], &fl);
+                want(p("indexer.k_proj.weight"), &[self.idx_dim, n], &fl);
+                want(p("indexer.q_norm.weight"), &[self.idx_dim], &fl);
+                want(p("indexer.k_norm.weight"), &[self.idx_dim], &fl);
+            }
+            want(p("ffn_gate_inp.weight"), &[self.n_expert, n], &fl);
+            want(p("ffn_gate_inp_shexp.weight"), &[n], &fl);
+            want(p("ffn_exps.blob"), &[self.n_expert, blob(36, 16)], &[GType::I8]);
+            rows(&mut want, p("ffn_gate_shexp.weight"), self.ff_shared, n, GType::I8);
+            rows(&mut want, p("ffn_up_shexp.weight"), self.ff_shared, n, GType::I8);
+            rows(&mut want, p("ffn_down_shexp.weight"), n, self.ff_shared, GType::I8);
+        }
+        if self.n_nextn > 0 {
+            want("mtp.experts.blob".into(), &[self.n_expert, blob(18, 0)], &[GType::I8]);
+            want("mtp.self_attn.q_proj.weight".into(), &[self.n_head * hd * 2, n], &[GType::Q8_0]);
+            rows(&mut want, "mtp.hyper_connection_mixer.input_mix_weight_down.weight".into(), r, hc * n, GType::E4M3);
+        }
+        layout(errs)
+    }
+}
+
+/// A layout check's outcome
+fn layout(mut errs: Vec<String>) -> ModelResult<()> {
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        errs.truncate(12);
+        Err(Error(format!("not the Qwen4-35B-A3B layout: {}", errs.join("; "))))
     }
 }

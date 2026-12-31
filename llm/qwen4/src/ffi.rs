@@ -217,7 +217,93 @@ pub struct Api {
     pub idx_ring: unsafe extern "C" fn(Gpu, *const f32, *mut f32, i64, i64, i64) -> c_int,
     pub idx_score: unsafe extern "C" fn(Gpu, *const f32, *const c_void, *mut f32, i64, i64, i64, i64, i64, i64, f32) -> c_int,
     pub sattn: unsafe extern "C" fn(Gpu, *const f32, i64, *const c_void, *const c_void, *const i32, i64, i64, i64, i64, i64, i64, i64, *mut f32) -> c_int,
+    /// a Basalt pack's stored values expanded, its scales applied (the plain path, engine/pack.rs)
+    pub pack_expand: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, *mut c_void, c_int) -> c_int,
+    pub scale_rows: unsafe extern "C" fn(Gpu, *mut f32, i64, i64, i64, *const f32, c_int) -> c_int,
     pub silo: Option<SiloFns>,
+}
+
+/// A matrix of a pack's product (q4n.h's ns_q4n_seg)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Seg {
+    pub w: *const c_void,
+    pub s: *const f32,
+    pub y: *mut f32,
+    pub ys: i64,
+    pub form: c_int,
+    pub rows: c_int,
+    pub post: c_int,
+    pub pad: c_int,
+}
+
+/// The products of a Basalt NVFP4 pack (kernels/llm/qwen4nvfp4/silo/q4n.h)
+#[allow(clippy::type_complexity)]
+pub struct PackFns {
+    pub supported: unsafe extern "C" fn(c_int, i64, i64) -> c_int,
+    pub packed_bytes: unsafe extern "C" fn(c_int, i64, i64) -> usize,
+    pub pack: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, i64, i64, *mut c_void, i64, i64) -> c_int,
+    pub unpack_f32: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, i64, *mut f32) -> c_int,
+    pub decode_f32: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, i64, *mut f32) -> c_int,
+    pub mv: unsafe extern "C" fn(Gpu, c_int, *const Seg, *const f32, i64, *const c_void, i64, i64) -> c_int,
+    pub hc_upmix: unsafe extern "C" fn(Gpu, *const c_void, *const f32, *const f32, *const c_void, *const f32, *mut f32, i64, i64, i64) -> c_int,
+    pub experts_index: unsafe extern "C" fn(Gpu, *const i32, i64, *mut i32) -> c_int,
+    pub experts_gu: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, i64, *const f32, *const i32, *const i32, *const f32, i64, *mut c_void, i64, i64, i64) -> c_int,
+    pub experts_down: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, i64, *const f32, *const i32, *const i32, *const c_void, *mut f32, i64, i64, i64) -> c_int,
+    pub rowtiles: unsafe extern "C" fn(Gpu, *const f32, i64, *const i32, i64, i64, *mut c_void) -> c_int,
+    pub gemm: unsafe extern "C" fn(Gpu, c_int, *const Seg, *const c_void, i64, i64) -> c_int,
+    pub rowtiles_i8: unsafe extern "C" fn(Gpu, *const f32, i64, i64, i64, *mut c_void, *mut f32) -> c_int,
+    pub gemm_i8: unsafe extern "C" fn(Gpu, c_int, *const Seg, *const c_void, *const f32, i64, i64) -> c_int,
+    pub phc_norm: unsafe extern "C" fn(Gpu, *mut f32, *const f32, *const f32, *const f32, *mut c_void, i64, i64, i64, f32) -> c_int,
+    pub phc_mix: unsafe extern "C" fn(Gpu, *const Seg, *const Seg, *const Seg, *const c_void, *mut c_void, *mut f32, *mut f32, i64, i64, i64, i64) -> c_int,
+    pub tile_rows: unsafe extern "C" fn() -> c_int,
+    pub pexperts_gu: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, i64, *const f32, *const i32, i64, *const c_void, *mut c_void, i64, i64) -> c_int,
+    pub pexperts_down: unsafe extern "C" fn(Gpu, c_int, *const c_void, i64, i64, *const f32, *const i32, i64, *const c_void, *const i32, *mut c_void, i64, i64) -> c_int,
+    pub pcombine: unsafe extern "C" fn(Gpu, *const c_void, *const f32, *mut f32, i64, i64, i64) -> c_int,
+}
+
+/// The pack's silo, opened on the first ask (None: no such library, NS_SILO=0, or an older one without a symbol)
+pub fn pack_silo() -> Option<&'static PackFns> {
+    static P: OnceLock<Option<PackFns>> = OnceLock::new();
+    P.get_or_init(|| {
+        let s = nextsycl_core::silo(crate::PACK_SILO).ok().flatten()?;
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = s.symbol($name);
+                if p.is_null() {
+                    return None;
+                }
+                // SAFETY: the symbol is declared in q4n.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }
+            }};
+        }
+        Some(PackFns {
+            supported: sym!("ns_q4n_supported"),
+            packed_bytes: sym!("ns_q4n_packed_bytes"),
+            pack: sym!("ns_q4n_pack"),
+            unpack_f32: sym!("ns_q4n_unpack_f32"),
+            decode_f32: sym!("ns_q4n_decode_f32"),
+            mv: sym!("ns_q4n_mv"),
+            hc_upmix: sym!("ns_q4n_hc_upmix"),
+            experts_index: sym!("ns_q4n_experts_index"),
+            experts_gu: sym!("ns_q4n_experts_gu"),
+            experts_down: sym!("ns_q4n_experts_down"),
+            rowtiles: sym!("ns_q4n_rowtiles"),
+            gemm: sym!("ns_q4n_gemm"),
+            rowtiles_i8: sym!("ns_q4n_rowtiles_i8"),
+            gemm_i8: sym!("ns_q4n_gemm_i8"),
+            phc_norm: sym!("ns_q4n_phc_norm"),
+            phc_mix: sym!("ns_q4n_phc_mix"),
+            tile_rows: sym!("ns_q4n_tile_rows"),
+            pexperts_gu: sym!("ns_q4n_pexperts_gu"),
+            pexperts_down: sym!("ns_q4n_pexperts_down"),
+            pcombine: sym!("ns_q4n_pcombine"),
+        })
+    })
+    .as_ref()
 }
 
 /// The table, bound once (an error when the library lacks a symbol: an older build)
@@ -293,6 +379,8 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             idx_ring: sym!("ns_q4_idx_ring"),
             idx_score: sym!("ns_q4_idx_score"),
             sattn: sym!("ns_q4_sattn"),
+            pack_expand: sym!("ns_q4_pack_expand"),
+            scale_rows: sym!("ns_q4_scale_rows"),
             silo: nextsycl_core::silo(crate::SILO).ok().flatten().and_then(|s| {
                 let (a, b, c) = (s.symbol("ns_q4s_sattn_split_supported"), s.symbol("ns_q4s_sattn_split_scratch"), s.symbol("ns_q4s_sattn_split"));
                 let (d, f, t) = (s.symbol("ns_q4s_experts_supported"), s.symbol("ns_q4s_experts"), s.symbol("ns_q4s_sattn_tiered"));

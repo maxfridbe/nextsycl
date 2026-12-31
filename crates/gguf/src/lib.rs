@@ -5,6 +5,7 @@
 //! A model split over several files (`split.count` > 1, `<stem>-00001-of-00003.gguf`) opens as one: the
 //! metadata comes from the first shard, the tensors from all of them.
 
+pub mod basalt;
 pub mod format_tables;
 pub mod formats;
 pub mod pth;
@@ -87,6 +88,9 @@ pub enum GType {
     /// YoungAi's fp8_32x32 (code 44): an E4M3 plane [rows][cols], then one E8M0 scale a 32 x 32 tile (1024 values in
     /// 1025 bytes when both sides are multiples of 32)
     Fp8B32,
+    /// FP8 E4M3 codes one a value (a Basalt pack's hyper-connection rows, `basalt.rs`: their scale a row is a tensor of its
+    /// own). Not a ggml type: no file code maps to it, the number is ours
+    E4M3,
 }
 
 impl GType {
@@ -175,6 +179,7 @@ impl GType {
             Q2_0 | VqBlob => 42,
             Fp8B32 => 44,
             Ptq1_0 => 143,
+            E4M3 => 1043,
         }
     }
 
@@ -198,7 +203,7 @@ impl GType {
             MXFP8 => (32, 33),
             Q2_0 => (64, 18),
             Ptq1_0 => (128, 28),
-            VqBlob => (1, 1),
+            VqBlob | E4M3 => (1, 1),
             Fp8B32 => (1024, 1025),
             Q2K => (256, 84),
             Q3K => (256, 110),
@@ -271,6 +276,7 @@ impl GType {
             Q2_0 => "Q2_0",
             VqBlob => "VQ_BLOB",
             Fp8B32 => "FP8_32X32",
+            E4M3 => "E4M3",
             Ptq1_0 => "PTQ1_0",
         }
     }
@@ -508,8 +514,9 @@ impl Gguf {
 
     /// `open_with`, each further file's tensor names passed through its own function first (a sidecar whose names
     /// would clash with the model's: a draft's `blk.0` against the model's)
+    /// A Basalt pack (`.basalt`) opens as a GGUF too (`basalt.rs`).
     pub fn open_with_map(path: &Path, extra: &[Sidecar]) -> Result<Gguf> {
-        let (version, metadata, mut tensors) = read_one(path)?;
+        let (version, metadata, mut tensors) = if basalt::is_basalt(path) { basalt::read(path)? } else { read_one(path)? };
         let count = metadata.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
         let mut paths = vec![path.to_path_buf()];
         if count > 1 {

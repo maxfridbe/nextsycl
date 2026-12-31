@@ -18,6 +18,14 @@
   tokens the indexer runs: the 3-row drift it found lived there).
 - `nextsycl llm bench --needle [--sizes 32768,131072,250000] [--depths 10,50,90]`: a passphrase placed at each depth of
   a long document, asked for at the end - can the running server find it (its context must hold the size).
+- `nextsycl llm quality MODEL REF.safetensors --out F.tsv [--max-ctx 5120] [--every K] [--from J] [--rows 8]`: a model's distance
+  from its full-precision original on conversations the original wrote (Basalt's quality-suite reference files: each
+  generated token's 256 likeliest log-probabilities): KLD, top-1 agreement and the perplexity ratio by kind of
+  conversation, error bars over conversations. The rows scored run as generation's few-row passes (`--rows` at a time), the rest
+  as prompt passes. `nextsycl llm quality --pair A.tsv B.tsv`: two models on the same rows, their difference with its error
+  (a run in parts: `A1.tsv,A2.tsv`). Read two models with the same tool on the same rows, never against a figure measured elsewhere.
+- `nextsycl llm kernels PACK.basalt`: the NVFP4 pack's silo (docs/ports/qwen4-nvfp4.md) against plain decodes and float32
+  products: repacking bit for bit, errors, a row's result alone against the same row in a wider pass, times.
 - `NS_PROFILE=1 nextsycl llm generate ...`: seconds per section, the GPU synced at each boundary; `NS_PROFILE=gpu`: device
   timestamps instead (no syncs - the honest view of decode, where sections are tens of microseconds).
 - `NS_PIPE_TRACE=1`: each pipeline stage's time a chunk and the GPUs' free VRAM; `NS_VRAM_GUARD_GIB=G`: a prompt read

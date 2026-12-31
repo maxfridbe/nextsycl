@@ -24,6 +24,7 @@ mod video;
 mod service;
 mod served;
 mod pair_check;
+mod quality;
 
 use nextsycl_llm::sampling::{dist_top_k, sample_top_k, Rng};
 use nextsycl_models::{config, registry as models};
@@ -1374,6 +1375,7 @@ fn llm(cfg: &nextsycl_models::Config, args: &[String]) -> Result<(), String> {
         Some("batch-check") => batch_check(args),
         // DeepSeek-V4.1's two-conversation pipelined decode pilot (speed round 8) against the same jobs serially
         Some("pair-check") => pair_check::run(args),
+        Some("quality") => quality::run(args),
         // no GPU: a DSpark drafter file's MXFP4 experts as Q2_K (DeepSeek's), MiniMax's Q8_0 drafter as q4_K / q5_K (--type), or Muse
         // Glimmer's DFlash drafter (no Markov head) as q4_K / q3_K / q2_K (--type)
         Some("requant-draft") if args.len() == 3 => nextsycl_llm_deepseek41::requant::draft_file(Path::new(&args[1]), Path::new(&args[2])),

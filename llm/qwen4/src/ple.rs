@@ -51,6 +51,16 @@ pub fn decode_row(levels: &[f32; 16], buf: &[u8], o: &mut [f32]) {
     }
 }
 
+/// A row of Q8_0 blocks (an f16 scale, 32 int8) as floats (a Basalt pack's token embedding)
+pub fn decode_q8_row(buf: &[u8], o: &mut [f32]) {
+    for (blk, o) in buf.chunks_exact(34).zip(o.chunks_exact_mut(32)) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        for (v, q) in o.iter_mut().zip(&blk[2..]) {
+            *v = d * f32::from(*q as i8);
+        }
+    }
+}
+
 pub struct Table {
     file: File,
     offset: u64,

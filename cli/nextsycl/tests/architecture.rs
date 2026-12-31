@@ -358,14 +358,17 @@ fn silos_are_their_engines_own() {
         }
     }
     for (kind, arch) in &silos {
-        // its engine opens it (nextsycl_core::silo, or silo_for a GPU's variant), so it runs without it on the shared kernels
-        let src = root.join(kind).join(arch).join("src");
-        let opens = std::fs::read_dir(&src).into_iter().flatten().flatten().any(|f| {
-            let t = std::fs::read_to_string(f.path()).unwrap_or_default();
-            t.contains("nextsycl_core::silo(") || t.contains("nextsycl_core::silo_for(")
+        // its engine opens it (nextsycl_core::silo, or silo_for a GPU's variant), so it runs without it on the shared kernels.
+        // An engine may keep a second silo for another file format of its model: an engine without a crate of the silo's name is
+        // the crate of the kind that names it (`..SILO: &str = "NAME"`)
+        let texts = |src: &Path| -> Vec<String> { std::fs::read_dir(src).into_iter().flatten().flatten().map(|f| std::fs::read_to_string(f.path()).unwrap_or_default()).collect() };
+        let named = format!("SILO: &str = \"{arch}\"");
+        let engine = Some(root.join(kind).join(arch).join("src")).filter(|p| p.is_dir()).or_else(|| {
+            std::fs::read_dir(root.join(kind)).into_iter().flatten().flatten().map(|e| e.path().join("src")).find(|p| texts(p).iter().any(|t| t.contains(&named)))
         });
+        let opens = engine.is_some_and(|src| texts(&src).iter().any(|t| t.contains("nextsycl_core::silo(") || t.contains("nextsycl_core::silo_for(")));
         if !opens {
-            bad.push(format!("{kind}/{arch}: kernels/{kind}/{arch}/silo exists but {} never opens it (nextsycl_core::silo)", src.display()));
+            bad.push(format!("{kind}/{arch}: kernels/{kind}/{arch}/silo exists but no engine opens it (nextsycl_core::silo in {kind}/{arch}/src, or in the crate whose source has {named})"));
         }
         // nothing outside its arch includes it
         let own = format!("kernels/{kind}/{arch}/");

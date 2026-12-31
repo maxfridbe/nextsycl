@@ -47,6 +47,13 @@ int ns_q4_add(ns_gpu* g, float* y, const float* x, int64_t n);
 /* y [n] = x rounded to half (mode 0) or bfloat16 (mode 1: round to nearest even, ggml's fp32 -> bf16), as float32 (y may be x) */
 int ns_q4_round(ns_gpu* g, const float* x, float* y, int64_t n, int mode);
 
+/* ---- a Basalt pack's matrices without its silo (kernels/llm/qwen4nvfp4/silo): the plain path ---- */
+/* n values of the stored form as half (to_half 1) or float32 (0), each exact in both: 24 int8 codes, 1043 E4M3 codes, 1 half,
+ * 40 NVFP4 blocks (value x its UE4M3 scale), 42 Q2_0 blocks; the row or matrix scale beside them is not in the values */
+int ns_q4_pack_expand(ns_gpu* g, int form, const void* src, int64_t n, void* dst, int to_half);
+/* y [T][rows] (rows ys floats apart) *= s [rows], or *= s[0] when one is set */
+int ns_q4_scale_rows(ns_gpu* g, float* y, int64_t T, int64_t ys, int64_t rows, const float* s, int one);
+
 /* ---- the engram block (layer 1) ---- */
 /* gate [T, S]: key / hid [T, S, N] each RMS-normed per stream (weights nk, nq [S, N]), s = (key . query) / sqrt(N),
  * gate = sigmoid(sign(s) sqrt(max(|s|, 1e-6))) */
