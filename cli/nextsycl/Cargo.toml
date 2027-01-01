@@ -73,6 +73,7 @@ nextsycl-audio-seedvc.workspace = true
 nextsycl-audio-breezetts2.workspace = true
 nextsycl-audio-vibevoice.workspace = true
 nextsycl-audio-s2pro.workspace = true
+nextsycl-audio-drama3.workspace = true
 nextsycl-audio-omnivoice.workspace = true
 nextsycl-audio-zonos3.workspace = true
 nextsycl-audio-voiceisolator.workspace = true

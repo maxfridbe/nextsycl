@@ -334,6 +334,16 @@ speaker each in order; `audio.speak` picks a model of several speakers (card `sp
   the server 0.31 s (B70) / 0.38 s (B65). A frame on the B70 is 12.6 ms against a floor of 6.4 ms of weights read
   (`docs/ports/vibevoice.md`: what is left). 3.6 GiB of weights, 4.0 GiB in a run.
 
+## Drama 3
+
+[Fish Audio Drama 3](../model-cards/guides/drama-3.md) supports multilingual speech, inline acting cues and speaker turns.
+See [reference checks](../reference/drama3/README.md) for the exact GGUF and first-frame comparison.
+
+```sh
+nextsycl models pull drama-3
+nextsycl audio gen 'The last lantern is still glowing.' --model drama-3 --seconds 8 --seed 42
+```
+
 ## S2 Pro
 
 Fish Audio S2 Pro (`audio/s2pro`, ~4.6B; s2.cpp's GGUF of it, the codec in the same file): speech in about 80

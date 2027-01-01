@@ -87,6 +87,7 @@ audio/                     AUDIO
   vibevoice  nextsycl-audio-vibevoice  VibeVoice-1.5B: the Qwen2.5-1.5B language model, the diffusion head and its
                                  DPM-Solver++, the σ-VAE acoustic encoder / decoder and semantic encoder (streaming), the
                                  script's prompt of up to four voices, stage checks
+  drama3     nextsycl-audio-drama3  FishOmni hybrid MoE, time-causal codebook tower and shared Fish codec
   s2pro      nextsycl-audio-s2pro  Fish Audio S2 Pro: the Dual-AR's slow (Qwen3, 36 layers) and fast (4 layers) models
                                  from s2.cpp's GGUF, fish-speech's conversation prompt and speaker turns, Fish's RVQ codec
                                  (decoder, encoder, quantizers), stage checks
@@ -687,6 +688,10 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   acoustic encoder eight frames a piece. Debug switches: `NS_VV_PROFILE` (1 the stages, 2 the tokenizers' operations),
   `NS_VV_GEMV_KS`, `NS_VV_GEMM_SIMT`; `nextsycl audio check DUMP --stages bench` times the products and the
   tokenizers' frame.
+- **drama3** uses a 40-layer hybrid backbone with gated DeltaNet and full attention, eight routed experts and
+  one shared expert. Four shared tower layers and nine residual heads keep separate causal caches over time.
+  [Fish codec](../crates/fishcodec/src/codec.rs) and its operations are shared with S2 Pro.
+  The [first-frame check](../reference/drama3/README.md) matched all ten codes on the Arc Pro B70.
 - **s2pro** - Fish Audio S2 Pro from s2.cpp's GGUF (one file: the Dual-AR transformer as Q8_0 or F16, the codec as F16
   with its weight norm folded) and the checkpoint's tokenizer.json. The matrices stay as the file has them: Q8_0 on the
   card as int8 codes and half scales (split at load so a lane reads 8 aligned codes), F16 as half; the token and

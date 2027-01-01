@@ -39,6 +39,10 @@
     "kernels/llm/glm5next/": [
       "llm/qwen35",
       "llm/glm5next"
+    ],
+    "kernels/audio/s2pro/": [
+      "audio/s2pro",
+      "audio/drama3"
     ]
   },
   "engines": {
@@ -221,6 +225,17 @@
       "gpus": [
         "0",
         "1"
+      ],
+      "cards": {}
+    },
+    "audio/drama3": {
+      "run": "dist/nextsycl audio check --gate --dir /var/mnt/4TBSSD/nextsycl-models/drama-3 --gpu {gpu}",
+      "mounts": [
+        "/var/mnt/4TBSSD/nextsycl-models"
+      ],
+      "timeout_s": 600,
+      "gpus": [
+        "0"
       ],
       "cards": {}
     }

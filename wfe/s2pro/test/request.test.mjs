@@ -43,3 +43,10 @@ test("the sampling options go as options, only those it has and that are set", (
   assert.deepEqual(b.options, { "top-p": "0.9" });
   assert.equal(b.seed, 2);
 });
+
+test("Drama 3 keeps speaker tags, model selection and its own options", () => {
+  const model = "drama-3";
+  const text = "<|speaker:0|>Ready? <|speaker:1|>[laughs] Yes!";
+  const b = body({model, speech, options: [options[3]]}, form({text, seconds: 12}), []);
+  assert.deepEqual(b, {model, input: text, seconds: 12, response_format: "url"});
+});

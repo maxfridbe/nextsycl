@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use nextsycl_audio::{Error, Result};
+use nextsycl_core::{Error, Result};
 use nextsycl_core::DevBuf;
 use nextsycl_gguf::safetensors::f16_to_f32;
 use nextsycl_gguf::{GType, Gguf, Tensor, Value};

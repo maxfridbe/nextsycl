@@ -8,6 +8,7 @@ import type { Form } from "./request.js";
 export const page = new Page<Form>("nss2p", routes(), emptyForm(), { transient: ["refAudio", "refName"], closed: ["advanced"] });
 
 page.onInfo = (i) => {
+  if (i.arch === "drama-3") document.title = "Drama 3 · Built with Fish Audio";
   if (page.form.seconds === 60 && i.defaults && i.defaults.seconds !== 60) page.form.seconds = i.defaults.seconds;
 };
 

@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use nextsycl_audio::{Error, Result};
+use nextsycl_core::{Error, Result};
 use nextsycl_core::{DevBuf, Gpu};
 use nextsycl_diffusion::kernels::{none, Dt, Nsd};
 

@@ -865,6 +865,7 @@ dependencies = [
  "nextsycl-audio-breezetts2",
  "nextsycl-audio-cosyvoice",
  "nextsycl-audio-dotstts",
+ "nextsycl-audio-drama3",
  "nextsycl-audio-example",
  "nextsycl-audio-fireredtts3",
  "nextsycl-audio-gepard",
@@ -1022,6 +1023,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nextsycl-audio-drama3"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-audio",
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-fishcodec",
+ "nextsycl-gguf",
+ "nextsycl-tok",
+ "sha2",
+]
+
+[[package]]
 name = "nextsycl-audio-example"
 version = "0.0.0"
 dependencies = [
@@ -1143,6 +1157,7 @@ dependencies = [
  "nextsycl-audio",
  "nextsycl-core",
  "nextsycl-diffusion",
+ "nextsycl-fishcodec",
  "nextsycl-gguf",
  "nextsycl-tok",
  "serde_json",
@@ -1287,6 +1302,15 @@ dependencies = [
  "nextsycl-core",
  "nextsycl-gguf",
  "png 0.17.16",
+]
+
+[[package]]
+name = "nextsycl-fishcodec"
+version = "0.0.0"
+dependencies = [
+ "nextsycl-core",
+ "nextsycl-diffusion",
+ "nextsycl-gguf",
 ]
 
 [[package]]

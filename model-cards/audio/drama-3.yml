@@ -1,0 +1,25 @@
+id: drama-3
+kind: audio
+family: Fish Audio
+released: 2026-10-01
+arch: drama-3
+title: 'Fish Audio Drama 3 (Q4_K experts, Q8_0 audio tower)'
+summary: 'Multilingual speech with inline acting cues and up to sixteen speaker tags. Use a reference recording with its transcript or let the model choose a voice.'
+about: 'Built with Fish Audio. FishOmni 35B-A3B with hybrid attention, ten acoustic codebooks and a 44.1 kHz mono codec. Independent Frosty40 quantization. Single segment per request, up to 2,048 combined prompt and generation rows.'
+license: fish-audio-community-license
+license_note: 'Fish Audio Community License 1.0. Commercial use is conditional. Hosted services as defined by the license require a separate agreement. See the guide.'
+gpus: '0'
+vram_gib: 26.0
+speech: [clone, direction, events, transcript, speakers]
+max_seconds: 60
+defaults:
+  seconds: 30.0
+env: {}
+files:
+  model:
+    key: drama-3-q4k-q8tower
+    url: https://huggingface.co/Frosty40/Drama-3-B70-Turbo-GGUF/resolve/b4e70d4bec6b0a44852ea1afa096ac7c132d3f01/drama-3-b70-turbo-q4k-q8tower.gguf
+    size: 24330918528
+    sha256: bada07cdf29fb13be1ef94d67e9ebca7165eee33a71059f8499af37a359a31f9
+    path: drama-3/drama-3-b70-turbo-q4k-q8tower.gguf
+guide: guides/drama-3.md

@@ -53,11 +53,19 @@ const TAGS: TagSpec[] = [
   { tag: "<|speaker:2|>", hint: "the next turn is speaker 2", line: true },
 ];
 
+const DRAMA_TAGS: TagSpec[] = [
+  { tag: "[laughs]", hint: "a laugh" },
+  { tag: "[sighs]", hint: "a sigh" },
+  ...Array.from({ length: 16 }, (_, n) => ({
+    tag: `<|speaker:${n}|>`, hint: `start a turn for speaker ${n}`, line: true,
+  })),
+];
+
 /** 21.5 frames a second of speech (44.1 kHz / 2048), then the codec decodes them */
 const FPS = 44100 / 2048;
 const PHASES: PhaseSpec[] = [
   { id: "prompt", say: () => "reading the text" },
-  { id: "tokens", say: (at, of) => `speaking: ${mss(at / FPS)} of up to ${mss(of / FPS)}`, note: "the slow model, a frame at a time" },
+  { id: "tokens", say: (at, of) => `speaking: ${mss(at / FPS)} of up to ${mss(of / FPS)}`, note: "one acoustic frame at a time" },
   { id: "decode", say: () => "decoding the sound" },
 ];
 
@@ -68,15 +76,17 @@ function Create() {
   if (!info || !info.speech) return <Spinner label="Connecting to the model…" />;
   const f = page.form;
   const d = info.defaults;
+  const drama = info.arch === "drama-3";
   const opts = info.options ?? [];
   const clone = f.source === "clone";
   const saved = page.voices.some((v) => v.name === f.voice && usableVoice(v));
   return (
     <div class="create">
       <Labelled label="text" hint="what to say; tags in square brackets anywhere in it steer how, speaker turns split it between voices">
-        <TagText id="s2p-text" value={f.text} tags={TAGS} placeholder="Listen carefully. [whisper] The treasure is under the old oak. [laughing] Or so they say."
+        <TagText id="s2p-text" value={f.text} tags={drama ? DRAMA_TAGS : TAGS}
+                 placeholder={drama ? "<|speaker:0|>Is that our train? <|speaker:1|>[laughs] That is a bicycle." : "Listen carefully. [whisper] The treasure is under the old oak. [laughing] Or so they say."}
                  onInput={(v) => set("text", v)} onSubmit={go}
-                 help="Any short description in brackets is a direction - [whisper], [excited tone], [speaking slowly] - and is never read aloud; the buttons are the common ones. Heard on a clone the effects are mild. <|speaker:N|> starts a turn by speaker N: one recording is speaker 0, the others get the model's own voices." />
+                 help={drama ? "Use speaker tags numbered 0 to 15. Place [laughs] or [sighs] at the moment of the cue. A single recording supplies speaker 0." : "Any short description in brackets is a direction - [whisper], [excited tone], [speaking slowly] - and is never read aloud; the buttons are the common ones. Heard on a clone the effects are mild. <|speaker:N|> starts a turn by speaker N: one recording is speaker 0, the others get the model's own voices."} />
       </Labelled>
       <Labelled label="the voice" hint="no voice design and no built-in voices: the model's own (it varies with the seed) or a clone of a recording">
         <ChipSelect items={[["own", "the model's own voice"], ["clone", "clone a recording"]]} value={f.source} onChange={(v) => set("source", v === "clone" ? "clone" : "own")} />
@@ -113,7 +123,7 @@ function Create() {
       {opts.length
         ? <Section page={page} id="advanced" title="Advanced (the sampling)">
             <OptionFields options={opts} values={f.options} onChange={(n, v) => { page.form.options[n] = v; page.saveForm(); page.render(); }} />
-            <div class="hint">A 36-layer slow model draws each frame's first code, a 4-layer fast one the other nine; the codec turns them into 44.1 kHz sound.</div>
+            <div class="hint">{drama ? "Each take shares 2,048 rows between the prompt, any reference and up to 60 seconds of speech." : "A 36-layer slow model draws the first code. A four-layer model draws the other nine."}</div>
           </Section>
         : null}
       <GoRow label="Speak" busyLabel="Speaking…" icon="&#xf130;" disabled={!ready()} busy={page.busy} running={!!page.progress?.busy}
@@ -138,7 +148,7 @@ export function App() {
       <Top icon="&#xf130;" title={info ? info.model : "s2-pro"} gpu={page.gpu} busy={!!page.progress?.busy} />
       <ErrorBox error={page.error} busy={page.busy} />
       <Stats cards={usualCards(info, page.progress, page.history, "speech", false)} />
-      <Panel page={page} id="create" icon="&#xf040;" title="Speak" hint="S2 Pro · clone, free-form tags, speaker turns">
+      <Panel page={page} id="create" icon="&#xf040;" title="Speak" hint={info?.arch === "drama-3" ? "Drama 3 · Built with Fish Audio" : "S2 Pro · clone, free-form tags, speaker turns"}>
         <Create />
       </Panel>
       <ProgressBar progress={page.progress} busy={!!speaking} status={page.status} failed={!!page.error} phases={PHASES} />
