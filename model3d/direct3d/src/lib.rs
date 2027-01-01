@@ -36,13 +36,19 @@ impl Ctx {
         Ok(y)
     }
 }
-/// Bind all four native operations and check both 16-bit conversion paths without weights.
+/// Check the 16-bit conversion and deterministic linear paths without model weights.
 pub fn selftest(gpu: &Arc<Gpu>) -> Result<()> {
     let cx = Ctx::new(gpu)?;
     let expected = [-1., 0., 0.5, 2.];
     let x = DevBuf::from_f32(gpu, &expected)?;
     for dt in [Dt::F16, Dt::BF16] {
         let low = cx.cast(&x, Dt::F32, dt)?;
+        let product = DevBuf::new(gpu, 8)?;
+        let bias = DevBuf::from_f32(gpu, &[1., -1.])?;
+        cx.k.linear(&low, dt, &low, [2, 2], Some(&bias), &product)?;
+        if cx.cast(&product, dt, Dt::F32)?.to_f32()? != [2., -1.5, 0.5, 3.25] {
+            return Err(Error("Direct3D linear self-test failed".into()));
+        }
         let recovered = cx.cast(&low, dt, Dt::F32)?;
         if recovered.to_f32()? != expected {
             return Err(Error("Direct3D conversion self-test failed".into()));
@@ -118,7 +124,11 @@ pub const OPTIONS: &[EngineOption] = &[
     opt("texture-cfg", "X", "Albedo guidance (2)"),
     opt("texture-time-shift", "X", "Albedo time shift (2)"),
     opt("no-simplify", "", "Keep all extracted triangles"),
-    opt("vecshape-cells", "N", "Uniform grid cells per axis, 64..512 (160)"),
+    opt(
+        "vecshape-cells",
+        "N",
+        "Uniform grid cells per axis, 64..512 (160)",
+    ),
     opt("vecshape-steps", "N", "VecShape steps (50)"),
     opt("vecshape-latents", "N", "VecShape latent count (4096)"),
     opt("vecshape-cfg", "X", "VecShape guidance (5)"),

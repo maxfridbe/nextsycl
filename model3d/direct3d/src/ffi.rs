@@ -7,6 +7,9 @@ type P = *const c_void;
 type M = *mut c_void;
 pub struct K {
     gpu: Arc<Gpu>,
+    products: M,
+    release: unsafe extern "C" fn(M) -> i32,
+    linear: unsafe extern "C" fn(M, P, i32, i64, i64, P, i64, P, M) -> i32,
     cast: unsafe extern "C" fn(M, P, i32, M, i32, i64) -> i32,
     modulation: unsafe extern "C" fn(M, M, P, P, i32, i64, i32, i32, i32) -> i32,
     qk: unsafe extern "C" fn(M, M, i32, i64, P, P) -> i32,
@@ -43,12 +46,56 @@ impl K {
                 }
             }};
         }
-        Ok(Self {
+        let create: unsafe extern "C" fn(M, *mut M) -> i32 = op!("products");
+        let mut ops = Self {
+            products: std::ptr::null_mut(),
+            release: op!("release"),
+            linear: op!("linear"),
             gpu: gpu.clone(),
             cast: op!("cast"),
             modulation: op!("mod"),
             qk: op!("qk"),
             heads: op!("heads"),
+        };
+        // SAFETY: the GPU outlives the private cache, released exactly once by Drop.
+        check(unsafe { create(gpu.raw(), &mut ops.products) })?;
+        Ok(ops)
+    }
+    pub fn linear(
+        &self,
+        x: &DevBuf,
+        dt: Dt,
+        w: &DevBuf,
+        shape: [usize; 2],
+        bias: Option<&DevBuf>,
+        out: &DevBuf,
+    ) -> Result<()> {
+        let [n, k] = shape;
+        let bytes = |a: usize, b: usize| a.checked_mul(b)?.checked_mul(2);
+        let m = (x.len / 2).checked_div(k).unwrap_or(0);
+        if m == 0
+            || n == 0
+            || dt == Dt::F32
+            || bytes(m, k) != Some(x.len)
+            || bytes(n, k) != Some(w.len)
+            || bytes(m, n) != Some(out.len)
+            || bias.is_some_and(|v| n.checked_mul(4) != Some(v.len))
+        {
+            return Err("Direct3D linear shape mismatch".into());
+        }
+        // SAFETY: checked the two 16-bit matrices, optional FP32 column and destination.
+        check(unsafe {
+            (self.linear)(
+                self.products,
+                x.ptr(),
+                dt as i32,
+                m as i64,
+                k as i64,
+                w.ptr(),
+                n as i64,
+                crate::w::ptr(bias),
+                out.ptr(),
+            )
         })
     }
     pub fn convert(&self, x: &DevBuf, from: Dt, y: &DevBuf, to: Dt) -> Result<()> {
@@ -152,5 +199,14 @@ impl K {
                 mode,
             )
         })
+    }
+}
+
+impl Drop for K {
+    fn drop(&mut self) {
+        if !self.products.is_null() {
+            // SAFETY: this context exclusively owns the cache and still holds the GPU.
+            unsafe { (self.release)(self.products) };
+        }
     }
 }

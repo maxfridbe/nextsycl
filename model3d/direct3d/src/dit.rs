@@ -1,9 +1,6 @@
 //! SparseDiT and PixelAttentionDecoder. DreamTechAI/Direct3D-V3 9e5dbb76,
 //! direct3d/models/{sparse_dit,sparse_atten,decoder}.py, MIT (docs/direct3d/LICENSE).
-use super::{
-    w::{ptr, St},
-    Ctx, DevBuf, Dt, Error, Result,
-};
+use super::{w::St, Ctx, DevBuf, Dt, Error, Result};
 use std::{collections::BTreeMap, path::Path, ptr::null};
 const D: usize = 1536;
 const CONTEXT: usize = 5120;
@@ -228,7 +225,10 @@ impl<'a> Stage<'a> {
         let need = (5u64 << 30) + coords.len() as u64 * 96 * 1024;
         let free = cx.gpu.free_or_guess()?;
         if need > free {
-            return Err(Error(format!("no room: Direct3D {res} wants {need} bytes for {} patches, {free} available. Lower max-tokens.",coords.len())));
+            return Err(Error(format!(
+                "no room: Direct3D {res} wants {need} bytes for {} patches, {free} available. Lower max-tokens.",
+                coords.len()
+            )));
         }
         let layout = Layout::new(cx, coords, res)?;
         for (name, shape) in cfg.schema() {
@@ -273,17 +273,9 @@ impl<'a> Stage<'a> {
         let m = x.len / (k * 2);
         let out = self.buf(m * n)?;
         let bias = self.w.get(&format!("{name}.bias")).map(|w| &w.data);
-        self.cx.nsd.linear(
-            x.ptr(),
-            self.cfg.dt,
-            m,
-            k,
-            w.data.ptr(),
-            n,
-            ptr(bias),
-            out.ptr(),
-            self.cfg.dt,
-        )?;
+        self.cx
+            .k
+            .linear(x, self.cfg.dt, &w.data, [n, k], bias, &out)?;
         Ok(out)
     }
     fn norm(&self, name: &str, x: &DevBuf, c: usize) -> Result<DevBuf> {
