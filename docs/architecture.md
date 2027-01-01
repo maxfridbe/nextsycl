@@ -877,7 +877,11 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   are released between passes. Version 1.1 adds a 1024 albedo pass (15 steps, guidance 2) and GLB baking.
   The CLI injects the optional research editor as a callback. It streams Qwen3-VL encoder matrices, runs
   the existing Qwen image kernels on the same queue and drops the editor before DINOv3. The 3D crate
-  depends only on the shared crates. See [settings and measurements](direct3d/README.md).
+  depends on the model3d contract and shared crates. Its denoiser requests deterministic oneDNN matrix
+  products and keeps up to 64 primitives per context, draining the queue before eviction. This avoids
+  changing the shared diffusion path. On an Arc Pro B70 the 512-patch 1.1 shape check sustained
+  8,467 conditioned and 8,501 zero-context patches/s, including pixel decoding and readback.
+  See [settings and measurements](direct3d/README.md).
 - **hi3d** (`model3d/hi3d`, arch `hi3d`) - Hi3D v1.0 (built on Sparc3D): a coarse mesh and a picture of the same object
   to a high-resolution geometry-only mesh (`Abilities::refine`: `generate` with `MeshRequest::mesh`; the front door's
   `model3d.refine`, which makes the coarse mesh first with a generator when none is given). The picture framed as
