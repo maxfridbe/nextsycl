@@ -223,6 +223,17 @@
         "1"
       ],
       "cards": {}
+    },
+    "model3d/direct3d": {
+      "run": "env NEXTSYCL_LIB=dist/libnextsycl-model3d.so target/release/direct3d-gate /var/mnt/4TBSSD/nextsycl-models/Direct3D-V3-1.1/shape_transformers_512/model.safetensors {gpu}",
+      "mounts": [
+        "/var/mnt/4TBSSD/nextsycl-models/Direct3D-V3-1.1/shape_transformers_512"
+      ],
+      "timeout_s": 300,
+      "gpus": [
+        "0"
+      ],
+      "cards": {}
     }
   }
 }

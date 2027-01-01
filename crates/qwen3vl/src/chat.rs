@@ -189,6 +189,7 @@ impl Writer {
     /// The same with a head of its own - bfloat16 rows [vocab, hidden] in `head` (a LoRA's `lm_head.safetensors`, for an
     /// encoder file that carries none) - and a LoRA on the projections
     pub fn new_with(enc: &TextEncoder, head: Option<&Path>, lora: Option<Lora>) -> Result<Writer> {
+        if enc.streamed != 0 { return Err(Error("streamed Qwen3-VL is an image conditioner only".into())); }
         let st = &enc.file;
         let norm_name = format!("{}norm.weight", enc.prefix);
         if st.tensor(&norm_name).is_none() {

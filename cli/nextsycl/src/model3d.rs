@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nextsycl_model3d::{MeshRequest, ModelFiles, RigRequest, View};
+use nextsycl_model3d_direct3d as direct3d;
 use nextsycl_models::{config::Config, registry as models};
 use serde_json::Value;
 
@@ -14,6 +15,12 @@ const USAGE: &str = "nextsycl model3d gen PICTURE [PICTURE[:SIDE]]... [--model I
                    a splatting model (Budget3D-Idol: --opt-budget 0.5) makes 3D Gaussian splats, FILE.ply
 nextsycl model3d refine PICTURE --mesh COARSE.glb|.obj [--model ID] [--resolution 512|1024|1536] [--seed N] [--steps N] [--faces N] [--keep-background]
                    [--opt-NAME VALUE]... [--out FILE.glb|DIR] [--gpu N]   a coarse mesh refined like the picture (Hi3D: geometry only, unit radius)
+nextsycl model3d gen RGB [GUIDE [ALBEDO]] --model ID [--mesh MESH] [--opt-mode cascade|single|texture] [--resolution 512|1024|1536]
+                   [--texture] [--texture-image RGB] [--texture-size 2048..4096] [--out FILE.glb|.obj|.ply|DIR]
+                   Direct3D-V3: VecShape or a supplied aligned mesh, optional normal map or clay guide, default seed 2026.
+                   Use refine with --mesh for an existing shape. Texture-only requires a final mesh. Textures require GLB.
+                   --checkpoint FILE.safetensors selects one local denoiser at --resolution, or the albedo model in texture mode.
+                   For batches, give directories with matching file stems. Existing outputs are never replaced.
 nextsycl model3d rig MESH.glb|.obj [--model ID] [--prompt \"the motion\"] [--frames N] [--fps X] [--seed N] [--out FILE.glb|DIR] [--gpu N]
                    a skeleton and skin weights (UniRig, RigNet), or motion from words (AnimateAnyMesh)
 nextsycl model3d serve [MODEL] [--port 8088] [--host 127.0.0.1] [--gpu N] [--set NAME=VALUE]... [--wfe] [--out DIR] [--cors ORIGIN]
@@ -34,14 +41,40 @@ nextsycl model3d check DUMP_DIR --model ID [--stages noise,ctx,layout,tokens,cal
                    Budget3D-Idol's stages against reference/budget3d/ref.py's dumps (pre,enc: encoders.py's; bench: timed objects from the zero condition)
 nextsycl model3d check DUMP_DIR --model ID [--stages pre,cond,vox,dit,steps,vae,mesh,post,full] [--structure 64|128] [--picture P] [--mesh COARSE.glb] [--seed N] [--gpu N]
                    Hi3D's stages against reference/hi3d/ref.py's dumps
+nextsycl model3d check DUMP_DIR --model ID [--resolution 512|1024|1536] [--texture] [--gpu N]
+                   Direct3D-V3 geometry (default 512) or albedo (1024) against a transformer dump
 nextsycl model3d flow-q8 IN.safetensors OUT.gguf      a TRELLIS.2 / Pixal3D float flow as a Q8_0 GGUF (Pixal3D's multi-view flows: a card's make; no GPU)
 nextsycl model3d engines | selftest [--gpu N]";
+
+// Optional composition on one queue. Keep cross-kind wiring in the program.
+fn direct_kind() -> nextsycl_model3d::Model3dKind {
+    let mut kind = direct3d::kind();
+    kind.load = |files, gpus, _, log| direct3d::load_with_editor(files, gpus, Some(edit_reference), log);
+    kind
+}
+
+fn edit_reference(gpu: &Arc<nextsycl_core::Gpu>, files: &ModelFiles, rgb: &nextsycl_model3d::Texture, mode: &str, seed: u64,
+                  report: &mut dyn FnMut(usize, usize) -> nextsycl_core::Result<()>) -> nextsycl_core::Result<nextsycl_model3d::Texture> {
+    use nextsycl_image::{Edit, ImageEngine, ImageRequest, Picture};
+    let files = files.iter().filter_map(|(k, p)| Some((k.strip_prefix("editor-")?.to_owned(), p.clone()))).collect();
+    let prompt = match mode {
+        "normal" => include_str!("../../../reference/direct3d/prompt_normal.txt"),
+        "clay" => include_str!("../../../reference/direct3d/prompt.txt"),
+        _ => return Err("Unknown Direct3D guide type".into()),
+    };
+    let image = Picture { width: rgb.width, height: rgb.height, channels: 4, data: rgb.rgba.clone() };
+    let request = ImageRequest { prompt: prompt.trim().into(), seed, width: Some(1280), height: Some(1280), steps: Some(8),
+        cfg: Some(1.), n: 1, edit: Some(Edit { image, refs: vec![], mask: None, strength: 1., condition: true }), ..Default::default() };
+    let qwen = nextsycl_image_qwenimage21::QwenImage21::load(&files, gpu, &Default::default(), &mut |s| eprintln!("{s}"))?;
+    let out = qwen.generate(&request, &mut |s| report(s.at as usize, s.of as usize))?.pop().ok_or("No Qwen output")?.rgba();
+    Ok(nextsycl_model3d::Texture { width: out.width, height: out.height, rgba: out.data })
+}
 
 /// The 3D engines this program has (model3d/<arch>)
 pub fn engines() -> Vec<nextsycl_model3d::Model3dKind> {
     vec![nextsycl_model3d_trellis2::kind(), nextsycl_model3d_trellis2::kind_pixal(), nextsycl_model3d_hunyuan3d::kind(), nextsycl_model3d_unirig::kind(), nextsycl_model3d_skintokens::kind(),
          nextsycl_model3d_rignet::kind(), nextsycl_model3d_animateanymesh::kind(), nextsycl_model3d_unimate::kind(), nextsycl_model3d_budget3d::kind(),
-         nextsycl_model3d_hi3d::kind(), nextsycl_model3d_example::kind()]
+         nextsycl_model3d_hi3d::kind(), direct_kind(), nextsycl_model3d_example::kind()]
 }
 
 fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
@@ -152,8 +185,12 @@ fn progress(st: nextsycl_model3d::Step) -> nextsycl_core::Result<()> {
 }
 
 fn load(cfg: &Config, args: &[String], want: &str) -> Result<(Value, Box<dyn nextsycl_model3d::Model3dEngine>), String> {
-    nextsycl_core::use_kind("model3d");
     let (m, files) = model(cfg, args, want)?;
+    load_selected(args, m, files)
+}
+
+fn load_selected(args: &[String], m: Value, files: ModelFiles) -> Result<(Value, Box<dyn nextsycl_model3d::Model3dEngine>), String> {
+    nextsycl_core::use_kind("model3d");
     let ks = engines();
     let k = nextsycl_model3d::kind_for(&ks, m["arch"].as_str().unwrap_or(""))?;
     let g = gpu(args)?;
@@ -171,6 +208,15 @@ fn gen_as(cfg: &Config, args: &[String], refine: bool) -> Result<(), String> {
     let pics = positional(args);
     if pics.is_empty() {
         return Err(USAGE.into());
+    }
+    let want = if refine { "refine" } else if opt(args, "--mesh").is_some() { "texture" } else { "generate" };
+    let (m, files) = model(cfg, args, want)?;
+    if m["arch"] == direct3d::ARCH {
+        return direct_generate(cfg, args, &pics, refine, m, files);
+    }
+    if opt(args, "--checkpoint").is_some() { return Err("--checkpoint requires a Direct3D-V3 model".into()); }
+    if args.iter().any(|a| a == "--texture-image") {
+        return Err("--texture-image requires a Direct3D-V3 model".into());
     }
     let mut views = Vec::new();
     for p in &pics {
@@ -190,7 +236,7 @@ fn gen_as(cfg: &Config, args: &[String], refine: bool) -> Result<(), String> {
     if refine && given.is_none() {
         return Err("refine: --mesh COARSE.glb (the coarse mesh of the object in the picture)".into());
     }
-    let (m, e) = load(cfg, args, if refine { "refine" } else if given.is_some() { "texture" } else { "generate" })?;
+    let (m, e) = load_selected(args, m, files)?;
     let a = e.abilities();
     let texture = if args.iter().any(|x| x == "--no-texture") { false } else { args.iter().any(|x| x == "--texture") || a.texture };
     let seed = seed(args)?;
@@ -218,6 +264,173 @@ fn gen_as(cfg: &Config, args: &[String], refine: bool) -> Result<(), String> {
     std::fs::write(&out, nextsycl_model3d::mesh::glb::write(&mesh)?).map_err(|e| format!("{}: {e}", out.display()))?;
     println!("{} ({} triangles{}, {:.1} s, seed {seed})", out.display(), mesh.triangles(),
              if mesh.material.as_ref().is_some_and(|m| m.base_color.is_some()) { ", textured" } else { "" }, t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Match Direct3D-V3 infer.py's flat directory batches by stem. Resolve all
+/// filenames before model loading, then decode one job at a time.
+#[derive(Debug)]
+struct DirectJob {
+    pictures: Vec<PathBuf>,
+    mesh: Option<PathBuf>,
+    output: PathBuf,
+}
+
+fn direct_ext(path: &Path) -> String {
+    path.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+fn direct_inputs(path: &Path, batch: bool, mesh: bool) -> Result<std::collections::BTreeMap<std::ffi::OsString, PathBuf>, String> {
+    let valid = |p: &Path| match direct_ext(p).as_str() {
+        "glb" | "obj" | "ply" => mesh,
+        "png" | "jpg" | "jpeg" | "webp" => !mesh,
+        _ => false,
+    };
+    let mut inputs = std::collections::BTreeMap::new();
+    if !batch {
+        if !path.is_file() || !valid(path) {
+            return Err(format!("{}: expected {}", path.display(), if mesh { "an OBJ, PLY or GLB mesh" } else { "a PNG, JPEG or WebP image" }));
+        }
+        inputs.insert(std::ffi::OsString::new(), path.to_owned());
+    } else {
+        for entry in std::fs::read_dir(path).map_err(|e| format!("{}: expected a matching directory ({e})", path.display()))? {
+            let p = entry.map_err(|e| e.to_string())?.path();
+            if !valid(&p) || !p.is_file() { continue; }
+            let stem = p.file_stem().ok_or("missing input name")?.to_owned();
+            if inputs.insert(stem, p.clone()).is_some() {
+                return Err(format!("{}: more than one input with this stem", p.display()));
+            }
+        }
+        if inputs.is_empty() {
+            return Err(format!("{}: no matching {} files", path.display(), if mesh { "mesh" } else { "image" }));
+        }
+    }
+    Ok(inputs)
+}
+
+fn direct_jobs(args: &[String], pics: &[String], out: &Path, texture: bool, paint: bool) -> Result<Vec<DirectJob>, String> {
+    let first = Path::new(pics.first().ok_or("Direct3D-V3 needs an RGB image")?);
+    let batch = first.is_dir();
+    let paint_image = opt(args, "--texture-image");
+    if pics.len() > 3 || (pics.len() == 3 && paint_image.is_some()) {
+        return Err("Direct3D-V3 takes RGB [GUIDE [ALBEDO]]. Supply the albedo image only once".into());
+    }
+    let albedo = paint_image.or_else(|| pics.get(2).map(String::as_str));
+    if albedo.is_some() && !texture {
+        return Err("The albedo reference requires --texture or --opt-mode texture".into());
+    }
+    if paint && pics.len() != 1 {
+        return Err("Texture-only mode takes one RGB reference and --mesh".into());
+    }
+    let inputs = direct_inputs(first, batch, false)?;
+    let guide = pics.get(1).map(|p| direct_inputs(Path::new(p), batch, false)).transpose()?;
+    let color = albedo.map(|p| direct_inputs(Path::new(p), batch, false)).transpose()?;
+    let meshes = opt(args, "--mesh").map(|p| direct_inputs(Path::new(p), batch, true)).transpose()?;
+    if paint && meshes.is_none() { return Err("Texture-only mode requires --mesh".into()); }
+    let extension = direct_ext(out);
+    let file = !out.is_dir() && matches!(extension.as_str(), "glb" | "obj" | "ply");
+    if batch && file { return Err("Direct3D-V3 batch output must be a directory".into()); }
+    if !file && !out.is_dir() && (out.extension().is_some() || out.is_file()) {
+        return Err(format!("{}: choose a GLB, OBJ, PLY or output directory", out.display()));
+    }
+    if file && texture && extension != "glb" { return Err("Use a .glb output to embed the albedo texture".into()); }
+
+    let mut jobs = Vec::with_capacity(inputs.len());
+    for (stem, rgb) in inputs {
+        let get = |map: &std::collections::BTreeMap<std::ffi::OsString, PathBuf>, role: &str| {
+            map.get(&stem).cloned().ok_or_else(|| format!("{}: missing matching {role}", rgb.display()))
+        };
+        let mut pictures = vec![rgb.clone()];
+        if let Some(map) = &guide { pictures.push(get(map, "guide image")?); }
+        if let Some(map) = &color {
+            let color = get(map, "albedo image")?;
+            if paint { pictures[0] = color; }
+            else {
+                if guide.is_none() { pictures.push(rgb.clone()); }
+                pictures.push(color);
+            }
+        }
+        let mesh = meshes.as_ref().map(|map| get(map, "mesh")).transpose()?;
+        let output = if file { out.to_path_buf() } else {
+            let mut name = rgb.file_stem().ok_or("missing image stem")?.to_owned();
+            name.push(".glb");
+            out.join(name)
+        };
+        match std::fs::symlink_metadata(&output) {
+            Ok(_) => return Err(format!("{} already exists. Choose a new output", output.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("{}: {e}", output.display())),
+        }
+        jobs.push(DirectJob { pictures, mesh, output });
+    }
+    Ok(jobs)
+}
+
+fn direct_generate(cfg: &Config, args: &[String], pics: &[String], refine: bool, m: Value, mut files: ModelFiles) -> Result<(), String> {
+    use std::io::Write;
+    let flag = |arg: &str| args.iter().any(|a| a == arg);
+    for key in ["--checkpoint", "--mesh", "--texture-image", "--out", "--seed", "--steps", "--cfg", "--resolution", "--faces", "--texture-size"] {
+        if flag(key) && opt(args, key).is_none_or(|v| v.starts_with("--")) { return Err(format!("{key} needs a value")); }
+    }
+    if refine && !flag("--mesh") { return Err("Direct3D-V3 refine requires --mesh. Use gen for VecShape".into()); }
+    let mut extra = nextsycl_core::options::by_name(super::engine_opts(), direct3d::kind().options);
+    let paint = extra.get("mode").is_some_and(|v| v == "texture");
+    let texture = paint || flag("--texture");
+    // A file override is CLI-only. Remote options cannot select arbitrary server paths.
+    if let Some(path) = opt(args, "--checkpoint") {
+        let path = Path::new(path);
+        if !path.is_file() || path.extension().is_none_or(|e| e != "safetensors") {
+            return Err("--checkpoint expects a local .safetensors file".into());
+        }
+        let role = if paint {
+            "albedo".to_string()
+        } else {
+            if extra.get("mode").is_some_and(|m| m != "single") {
+                return Err("Use --opt-mode single with a geometry checkpoint".into());
+            }
+            extra.insert("mode".into(), "single".into());
+            let res: u32 = num(args, "--resolution")?.unwrap_or(1024);
+            if !matches!(res, 512 | 1024 | 1536) { return Err("Choose 512, 1024 or 1536".into()); }
+            format!("shape{res}")
+        };
+        if !files.contains_key(&role) { return Err(format!("Model has no {role} stage")); }
+        files.insert(role, path.into());
+    }
+    if texture && flag("--no-texture") { return Err("Conflicting texture options".into()); }
+    let seed = num(args, "--seed")?.unwrap_or(2026);
+    let base = MeshRequest {
+        texture, seed, steps: num(args, "--steps")?, cfg: num(args, "--cfg")?, resolution: num(args, "--resolution")?,
+        faces: num(args, "--faces")?, texture_size: num(args, "--texture-size")?, remove_background: Some(!flag("--keep-background")),
+        extra, ..Default::default()
+    };
+    if base.texture_size.is_some_and(|v| !texture || !(2048..=4096).contains(&v)) {
+        return Err("--texture-size needs albedo enabled and a size from 2048 to 4096".into());
+    }
+    let jobs = direct_jobs(args, pics, &out_dir(cfg, args), texture, paint)?;
+    if let Some(dir) = jobs.first().and_then(|j| j.output.parent()).filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let (_, engine) = load_selected(args, m, files)?;
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+    for job in jobs {
+        let mut req = base.clone();
+        for path in &job.pictures {
+            let image = nextsycl_model3d::read_picture(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
+            req.views.push(View { image, side: None });
+        }
+        if let Some(path) = &job.mesh {
+            req.mesh = Some(direct3d::mesh::read(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?);
+        }
+        let start = std::time::Instant::now();
+        let mesh = engine.generate(&req, &mut progress).map_err(|e| e.0)?;
+        for line in engine.report() { eprintln!("{line}"); }
+        let bytes = direct3d::mesh::write(&mesh, &direct_ext(&job.output)).map_err(|e| e.0)?;
+        // Protect inputs and earlier results even if a file appeared while generating.
+        std::fs::File::create_new(&job.output).and_then(|mut f| f.write_all(&bytes))
+            .map_err(|e| format!("{}: {e}", job.output.display()))?;
+        println!("{} ({} triangles{}, {:.1} s, seed {seed})", job.output.display(), mesh.triangles(),
+                 if texture { ", textured" } else { "" }, start.elapsed().as_secs_f64());
+    }
     Ok(())
 }
 
@@ -358,6 +571,19 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
     let mut log = |s: String| eprintln!("{s}");
     let stages = |all: &'static str| -> Vec<String> { opt(args, "--stages").unwrap_or(all).split(',').map(str::to_string).collect() };
     let worst = match m["arch"].as_str().unwrap_or("") {
+        direct3d::ARCH => {
+            let texture = args.iter().any(|a| a == "--texture");
+            let res = num(args, "--resolution")?.unwrap_or(if texture { 1024 } else { 512 });
+            let role = match (texture, res) {
+                (true, 1024) => "albedo",
+                (false, 512) => "shape512",
+                (false, 1024) => "shape1024",
+                (false, 1536) => "shape1536",
+                _ => return Err("Direct3D-V3 check expects 512, 1024 or 1536 for geometry and 1024 for albedo".into()),
+            };
+            let path = files.get(role).ok_or_else(|| format!("Direct3D-V3 check needs the {role} checkpoint"))?;
+            return direct3d::compare(&g, path, &dir, res, texture).map_err(|e| e.0);
+        }
         nextsycl_model3d_hunyuan3d::ARCH_21 | nextsycl_model3d_hunyuan3d::ARCH_MINI => return check_hunyuan3d(cfg, args),
         nextsycl_model3d_trellis2::ARCH | nextsycl_model3d_trellis2::ARCH_PIXAL => return check_trellis2(cfg, args),
         nextsycl_model3d_hi3d::ARCH => {
@@ -406,9 +632,9 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
             let st: Vec<&str> = st.iter().map(String::as_str).collect();
             nextsycl_model3d_rignet::check::run(&e, &dir, &st, opt(args, "--mesh").map(Path::new), &mut log).map_err(|e| e.0)?
         }
-        a => return Err(format!("check knows {}, {}, {}, {}, {}, {} and {} (not {a})", nextsycl_model3d_hunyuan3d::ARCH_21, nextsycl_model3d_hunyuan3d::ARCH_MINI,
+        a => return Err(format!("check knows {}, {}, {}, {}, {}, {}, {} and {} (not {a})", nextsycl_model3d_hunyuan3d::ARCH_21, nextsycl_model3d_hunyuan3d::ARCH_MINI,
                                 nextsycl_model3d_animateanymesh::ARCH, nextsycl_model3d_unimate::ARCH, nextsycl_model3d_unirig::ARCH, nextsycl_model3d_skintokens::ARCH,
-                                nextsycl_model3d_rignet::ARCH)),
+                                nextsycl_model3d_rignet::ARCH, direct3d::ARCH)),
     };
     println!("worst relative error {worst:.2e}");
     Ok(())
@@ -559,6 +785,45 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct3d_matches_batches_before_loading_and_protects_inputs() {
+        let base = std::env::temp_dir();
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.join(format!("nextsycl-direct3d-matching-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for sub in ["rgb", "guide", "mesh", "paint", "out"] {
+            std::fs::create_dir(dir.join(sub)).unwrap();
+        }
+        for p in ["rgb/cup.v2.PNG", "rgb/book.jpg", "guide/book.webp", "guide/cup.v2.jpg",
+                  "mesh/book.obj", "paint/book.png", "paint/cup.v2.jpeg"] {
+            std::fs::write(dir.join(p), []).unwrap();
+        }
+        let path = |p: &str| dir.join(p).display().to_string();
+        let pics = [path("rgb"), path("guide")];
+        let args = ["--mesh".to_string(), path("mesh"), "--texture-image".to_string(), path("paint")];
+        let plan = || direct_jobs(&args, &pics, &dir.join("out"), true, false);
+        assert!(plan().unwrap_err().contains("missing matching mesh"));
+        std::fs::write(dir.join("mesh/cup.v2.ply"), []).unwrap();
+        let jobs = plan().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].pictures, ["rgb/book.jpg", "guide/book.webp", "paint/book.png"].map(|p| dir.join(p)));
+        assert_eq!(jobs[1].mesh, Some(dir.join("mesh/cup.v2.ply")));
+        assert_eq!(jobs[1].output, dir.join("out/cup.v2.glb"));
+        let no_guide = direct_jobs(&args, &pics[..1], &dir.join("out"), true, false).unwrap();
+        assert_eq!(no_guide[0].pictures[0], no_guide[0].pictures[1]);
+        let paint = direct_jobs(&args, &pics[..1], &dir.join("out"), true, true).unwrap();
+        assert_eq!(paint[1].pictures, [dir.join("paint/cup.v2.jpeg")]);
+        assert!(direct_jobs(&args, &pics, &dir.join("out"), false, false).is_err());
+        assert!(direct_jobs(&[], &[path("rgb/book.jpg")], &dir.join("new.obj"), true, false).is_err());
+        assert!(direct_jobs(&[], &[path("rgb/book.jpg")], &dir.join("mesh/book.obj"), false, false).is_err());
+        std::fs::write(dir.join("out/cup.v2.glb"), b"original").unwrap();
+        assert!(plan().unwrap_err().contains("already exists"));
+        assert_eq!(std::fs::read(dir.join("out/cup.v2.glb")).unwrap(), b"original");
+        std::fs::write(dir.join("rgb/book.png"), []).unwrap();
+        assert!(plan().unwrap_err().contains("more than one"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn files_are_told_from_options() {

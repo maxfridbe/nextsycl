@@ -133,6 +133,7 @@ model3d/                   3D
   rignet     nextsycl-model3d-rignet   RigNet (GPLv3, its own crate): a skeleton and skin weights from graph networks
   trellis2   nextsycl-model3d-trellis2  TRELLIS.2 and Pixal3D (arch pixal3d): DINOv3, the flow DiTs, the sparse
                                  decoders, the dual-grid mesh, the PBR bake, stage checks
+  direct3d   nextsycl-model3d-direct3d Direct3D-V3 1.0 and 1.1, VecShape and optional albedo
   hi3d       nextsycl-model3d-hi3d     Hi3D v1.0: a coarse mesh refined like its picture (DINOv2 + CLIP, the sparse
                                  flow transformers, the self-pruning decoder, FlexiCubes), stage checks
   example    nextsycl-model3d-example  a template
@@ -866,6 +867,17 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   kernels do the linears and attention. Checked against `reference/budget3d/ref.py` (and `encoders.py` for the picture
   side) stage by stage (docs/ports/budget3d-idol.md has the numbers). Settings: `NS_M3D_B3D_RESIDENT`,
   `NS_M3D_B3D_PROFILE`; per request `--opt-budget`, `--opt-gaussians`, `--opt-mode`.
+- **direct3d** (`model3d/direct3d`, arch `direct3d-v3`) builds a coarse shape with VecShape when a request
+  has no mesh. Its DINOv2 encoder and field decoder use dense attention. A uniform grid defaults to 160 cells
+  per axis (`vecshape-cells`, 64–512). The default sampler uses 4096 latents, 50 steps and guidance 5.
+  DINOv3 layers 4, 8, 16 and 32 condition the 512, 1024 and 1536 sparse refinement stages. The default
+  cascade ends at 1024 with 15 steps and guidance 4 per stage. `mode=single` runs just one stage.
+  Normal and shifted windows each use half the heads. Each head is padded from 96 to 128 with the query
+  scale adjusted for oneDNN. The pixel decoder processes slabs of at most 1024 patches. The stage weights
+  are released between passes. Version 1.1 adds a 1024 albedo pass (15 steps, guidance 2) and GLB baking.
+  The CLI injects the optional research editor as a callback. It streams Qwen3-VL encoder matrices, runs
+  the existing Qwen image kernels on the same queue and drops the editor before DINOv3. The 3D crate
+  depends only on the shared crates. See [settings and measurements](direct3d/README.md).
 - **hi3d** (`model3d/hi3d`, arch `hi3d`) - Hi3D v1.0 (built on Sparc3D): a coarse mesh and a picture of the same object
   to a high-resolution geometry-only mesh (`Abilities::refine`: `generate` with `MeshRequest::mesh`; the front door's
   `model3d.refine`, which makes the coarse mesh first with a generator when none is given). The picture framed as

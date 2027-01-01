@@ -1,0 +1,31 @@
+id: direct3d-v3-1.1-qwen
+kind: model3d
+family: Direct3D
+released: 2026-12-11
+arch: direct3d-v3
+license: qwen-research
+commercial: false
+license_note: 'Direct3D-V3 and VecShape checkpoints MIT. Built with DINOv3, subject to the Meta DINOv3 License. Use the shared gated Meta checkpoint. DINOv2-Large Apache-2.0, BiRefNet MIT. Qwen Research License applies to enhancement. Research and evaluation only.'
+title: 'Direct3D-V3 1.1 with Qwen-Image 2.1 Turbo research editor'
+summary: 'Generate a coarse mesh from RGB or refine an aligned mesh. The 22-block cascade predicts a signed distance field at 512, 1024 and 1536 with optional 1024 albedo and UV baking.'
+about: 'One model per stage on one GPU. Choose normal or clay enhancement or supply a second aligned guide. Original RGB drives VecShape and albedo.'
+does: [generate, refine, texture, paint]
+gpus: '0'
+vram_gib: 31.0
+env: {}
+files:
+  shape512: direct3d-v3-1.1-shape-512
+  shape1024: direct3d-v3-1.1-shape-1024
+  shape1536: direct3d-v3-1.1-shape-1536
+  albedo: direct3d-v3-1.1-albedo
+  dino: dinov3-vith16plus
+  vecdit: vecshape-vecdit
+  vecvae: vecshape-vecvae
+  dino2: dinov2-large
+  remover: birefnet
+  editor-transformer: qwen-image-21-official-turbo-transformer
+  editor-transformer-2: qwen-image-21-official-turbo-transformer-2
+  editor-text-encoder: qwen-image-21-official-turbo-text-encoder
+  editor-vae: qwen-image-21-official-turbo-vae
+  editor-tokenizer: qwen-image-21-official-turbo-tokenizer
+guide: guides/direct3d.md

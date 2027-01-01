@@ -94,6 +94,7 @@ nextsycl-model3d-trellis2.workspace = true
 nextsycl-model3d-unimate.workspace = true
 nextsycl-model3d-budget3d.workspace = true
 nextsycl-model3d-hi3d.workspace = true
+nextsycl-model3d-direct3d.workspace = true
 nextsycl-models.workspace = true
 nextsycl-serve.workspace = true
 serde_json.workspace = true

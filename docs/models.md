@@ -70,6 +70,7 @@ running in daily use here, with its speed measured. **Listed**: in the catalog, 
 | `moss-image-sft-q8`, `-q6kxl`, `-q5kxl`, `-q4km`, `-bf16` | the same DiT in Q8_0 / UD-Q6_K_XL / UD-Q5_K_XL / Q4_K_M / BF16 (a forward 0.46 s at 1024 whichever: the matrices are expanded to half at load) | `moss-image` | 17 / 16 / 15.5 / 14 / 21.5 GiB | loaded, pictures checked by eye (the reference is the Q4_K_XL file's) |
 | `birefnet` | BiRefNet (ZhengPeng7, MIT, Swin-L): `image.remove_background` - the RGBA cut-out and its mask; the 3D engines' remover | `rembg` | 0.4 GiB file, ~3 GiB working | checked (its own code; docs/ports/remove-background.md) |
 | `isnet-general-use` | IS-Net general-use as rembg runs it (Apache-2.0 weights, rembg's ONNX file): `image.remove_background` | `rembg` | 0.2 GiB file, ~2 GiB working | checked (rembg 2.0.67) |
+| `qwen-image-2.1-turbo` | Official eight-step BF16 shards, research license. Also used for Direct3D normal and clay guides | `qwenimage21` | 30.2 GiB | edit integration |
 | `qwen-image-2.1-turbo-q8` | Qwen-Image 2.1 Turbo (Viggle v0.3 merged): 6 steps | `qwenimage21` | 16.5 GiB | checked |
 | `qwen-image-2.1-q6k`, `-uncensored-q8` | Qwen-Image 2.1 Q6_K; the uncensored model in Q8_0 | `qwenimage21` | 14.8 / 16.4 GiB | listed |
 | `p-h3-image` | P-H3-Image (Pruna AI, MiniMax H3 Community License): MiniMax H3's 50-block denoiser on one latent frame (Pruna's int8 ConvRot file), Qwen3-VL-4B + text connector, the transformer VAE decoder in int8; text to image at 8 MP and edits with up to 8 pictures, 8 steps, no guidance; prompts rendered as written | `p-h3-image` | 26.5 GiB | checked, served (image server) |
@@ -131,10 +132,13 @@ running in daily use here, with its speed measured. **Listed**: in the catalog, 
 | `voice-isolator` | Inworld Voice Isolator (64.0M, Apache-2.0): `audio.isolate` - a recording's voice and background at 48 kHz, float WAVs at its rate and level; 8 s chunks, 2 s crossfades | `voiceisolator` | 0.26 GB file, 2.2 GiB working | checked (the package itself; docs/ports/voice-isolator.md) |
 | `voice-isolator-realtime` | the causal checkpoint (58.2M): the recording rendered as its live stream would be, look-ahead 0 / 20 / 40 ms | `voiceisolator` | 0.23 GB file, 2.2 GiB working | checked (the package's stream) |
 
-**3D** (`nextsycl model3d`: rigging and animation of a mesh; the result keeps the input mesh, its UVs and textures)
+**3D** (`nextsycl model3d`: mesh generation, refinement, rigging and animation)
 
 | id | model | engine | size | status |
 |---|---|---|---|---|
+| [direct3d-v3-1.1](direct3d/README.md) | VecShape, image-guided 512, 1024 and 1536 geometry, optional 1024 albedo | `direct3d-v3` | 43.8 GiB | B70 synthetic stage comparisons and mesh runs |
+| `direct3d-v3-1.1-qwen` | 1.1 with optional Qwen-Image 2.1 Turbo normal or clay generation, research only | `direct3d-v3` | 74.0 GiB | Shares geometry and editor weights |
+| `direct3d-v3` | Original 17-block geometry and VecShape | `direct3d-v3` | 34.9 GiB | B70 512 smoke test |
 | `animateanymesh` | AnimateAnyMesh: a mesh set in motion by a sentence - DyMeshVAE (neighbour attention over the mesh's edges), a rectified-flow MMDiT on SD 1.5's CLIP-L; 16 frames as glTF morph targets (Apache-2.0) | `animateanymesh` | 0.9 GiB | checked |
 | `unimate` | UniMate: a rigged mesh's skeleton set in motion by a sentence - flan-T5, a graph spatio-temporal flow transformer, adaptive Dormand-Prince sampling; 60 frames at 30 fps as glTF skeletal animation (code MIT, **weights CC BY-NC 4.0**) | `unimate` | 2.0 GiB | checked |
 | `unirig` | UniRig: a skeleton (an OPT-350m-shaped decoder over a Michelangelo shape encoding, 15 sampled beams) and skin weights (Point Transformer V3, bone attention, a voxel geodesic prior) for any mesh (MIT) | `unirig` | 5.4 GiB | checked |

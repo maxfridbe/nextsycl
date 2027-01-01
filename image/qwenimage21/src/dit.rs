@@ -22,7 +22,7 @@ use std::sync::Arc;
 use nextsycl_core::{DevBuf, Error, Gpu, Result};
 use nextsycl_diffusion::kernels::{none, Dt, Nsd};
 use nextsycl_diffusion::lora::{self, Delta};
-use nextsycl_gguf::{GType, Gguf};
+use nextsycl_gguf::GType;
 
 use crate::{ffi, prof};
 
@@ -167,10 +167,10 @@ fn ge(e: nextsycl_gguf::Error) -> Error {
 impl Dit {
     /// The weights from `f`; `int8`: the block matrices as int8 ConvRot (else half)
     /// `loras`: updates merged into the block matrices at load (one that matches no block matrix is an error)
-    pub fn load(f: &Gguf, nsd: &Nsd, int8: bool, loras: &[Delta], log: &mut dyn FnMut(String)) -> Result<Dit> {
+    pub fn load(f: &dyn crate::official::Weights, nsd: &Nsd, int8: bool, loras: &[Delta], log: &mut dyn FnMut(String)) -> Result<Dit> {
         let gpu = nsd.gpu.clone();
         let t0 = std::time::Instant::now();
-        let tensor = |name: &str| f.tensor(name).ok_or_else(|| Error(format!("{}: no tensor {name}", f.paths[0].display())));
+        let tensor = |name: &str| f.tensor(name).ok_or_else(|| Error(format!("Qwen-Image 2.1: no tensor {name}")));
         // a matrix's rows as stored, optionally reordered (`perm`: new row r reads old row perm(r) within each
         // 128-row head), dequantized to `dt` on the GPU
         let load_rows = |names: &[&str], perm: &[bool], dt: Dt| -> Result<DevBuf> {
@@ -301,9 +301,9 @@ impl Dit {
             let t = tensor(name)?;
             let b = f.read(t).map_err(ge)?;
             Ok(match t.ty {
-                GType::BF16 => b.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
-                GType::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-                GType::F16 => b.chunks_exact(2).map(|c| nextsycl_gguf::safetensors::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+                GType::BF16 => b.as_chunks::<2>().0.iter().map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
+                GType::F32 => b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                GType::F16 => b.as_chunks::<2>().0.iter().map(|c| nextsycl_gguf::safetensors::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
                 other => return Err(Error(format!("{name}: a {} vector", other.name()))),
             })
         };

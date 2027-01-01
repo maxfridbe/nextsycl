@@ -1,0 +1,7 @@
+/* Keep the two references side by side when space allows. */
+.direct-references{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:12px}
+.direct-references .drop{display:block;margin-top:6px}
+.direct-references .pictures,.direct-mesh .row>*{min-width:0;max-width:100%}
+.direct-mesh .hint{overflow-wrap:anywhere}
+.direct-stage{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.direct-stage .row{margin:4px 0}

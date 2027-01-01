@@ -15,9 +15,10 @@
 //!   x += (silu(h Wgate) * (h Wup)) Wdown
 //! ```
 //!
-//! Text-only prompts: the three M-RoPE axes carry the same position, so the rotation is plain RoPE. Images in the
-//! prompt (an edit's reference pictures through the vision tower) are not read yet.
+//! The three M-RoPE axes coincide for text-only prompts. Edits use the vision tower, M-RoPE and deepstack.
+//! Qwen-Image 2.1 Turbo's original BF16 encoder streams the language projections one at a time.
 
+mod stream;
 pub mod chat;
 pub mod lora;
 pub mod vision;
@@ -63,6 +64,7 @@ pub struct TextEncoder {
     pub tok: Tokenizer,
     gpu: Arc<Gpu>,
     layers: Vec<Layer>,
+    streamed: usize,
     pub hidden: usize,
     pub heads: usize,
     pub kv_heads: usize,
@@ -168,7 +170,7 @@ impl TextEncoder {
             Some(_) => Some(upload_f32(gpu, &st.f32(&format!("{prefix}norm.weight")).map_err(ge)?)?),
             None => None,
         };
-        Ok(TextEncoder { vision, file: st, prefix, norm, tok, gpu: gpu.clone(), layers, hidden, heads, kv_heads, ffn, theta: 5_000_000.0, hadamard: hadamard(GROUP) })
+        Ok(TextEncoder { vision, file: st, prefix, norm, tok, gpu: gpu.clone(), layers, streamed: 0, hidden, heads, kv_heads, ffn, theta: 5_000_000.0, hadamard: hadamard(GROUP) })
     }
 
     /// The vision tower from the file, if it is not loaded yet (and the file has one)
@@ -181,6 +183,7 @@ impl TextEncoder {
 
     /// The tokens' embedding rows, dequantized and un-rotated, float32 [S, hidden] on the host
     fn embed(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        if self.streamed != 0 { return self.streamed_embeddings(ids); }
         let t = self.file.need(&format!("{}embed_tokens.weight", self.prefix)).map_err(ge)?;
         let s = self.file.need(&format!("{}embed_tokens.weight_scale", self.prefix)).map_err(ge)?;
         let d = self.hidden;
@@ -209,7 +212,7 @@ impl TextEncoder {
 
     /// The hidden state after the last layer for every token of `ids`: float32 [S, hidden] on the GPU
     pub fn encode_ids(&self, nsd: &Nsd, ids: &[u32]) -> Result<DevBuf> {
-        self.encode_layers(nsd, ids, self.layers.len())
+        self.encode_layers(nsd, ids, self.layers())
     }
 
     /// The hidden state after the first `n` layers (a check of the layers one by one)
@@ -251,7 +254,7 @@ impl TextEncoder {
     /// their `<|image_pad|>` runs) at their tokens, Qwen3-VL's interleaved M-RoPE (24 / 20 / 20 pairs: t, then h and w
     /// on every third pair from the second), the deepstack features added after the first layers
     pub fn encode_seen(&self, nsd: &Nsd, ids: &[u32], seen: &[&vision::Seen], n: usize) -> Result<DevBuf> {
-        let mut taps = self.encode_taps(nsd, ids, seen, &[n.min(self.layers.len())], false)?;
+        let mut taps = self.encode_taps(nsd, ids, seen, &[n.min(self.layers())], false)?;
         taps.pop().ok_or_else(|| Error("no hidden state".into()))
     }
 
@@ -261,11 +264,12 @@ impl TextEncoder {
     /// deepstack features of the first layers are added after it is taken.
     pub fn encode_taps(&self, nsd: &Nsd, ids: &[u32], seen: &[&vision::Seen], taps: &[usize], final_norm: bool) -> Result<Vec<DevBuf>> {
         let n = taps.iter().copied().max().unwrap_or(0);
-        if n > self.layers.len() {
-            return Err(Error(format!("hidden state {n} of a {}-layer model", self.layers.len())));
+        if n > self.layers() {
+            return Err(Error(format!("hidden state {n} of a {}-layer model", self.layers())));
         }
         let mut kept: Vec<(usize, DevBuf)> = Vec::new();
         let s = ids.len();
+        if s == 0 { return Err(Error("empty Qwen3-VL sequence".into())); }
         let (d, h, kv, f) = (self.hidden, self.heads, self.kv_heads, self.ffn);
         let qkv_w = (h + 2 * kv) * HEAD;
         let gpu = &self.gpu;
@@ -324,20 +328,28 @@ impl TextEncoder {
             Ok(())
         };
         keep(0, &x, &mut kept)?;
-        for (li, l) in self.layers.iter().take(n).enumerate() {
-            nsd.rms_norm_mod(x.ptr(), Dt::F32, s, d, l.in_norm.ptr(), EPS, none(), none(), none(), hb.ptr(), Dt::F32)?;
-            nsd.int8_linear(hb.ptr(), Dt::F32, s, d, l.qkv.ptr(), qkv_w, l.qkv_s.ptr(), qkv_w, none(), qkv.ptr(), Dt::F32, GROUP)?;
-            nsd.rms_rope(qkv.ptr(), Dt::F32, s, h, HEAD, qkv_w, l.q_norm.ptr(), EPS, cs.ptr(), HEAD)?;
-            nsd.rms_rope(f32p(&qkv, h * HEAD), Dt::F32, s, kv, HEAD, qkv_w, l.k_norm.ptr(), EPS, cs.ptr(), HEAD)?;
+        for li in 0..n {
+            let projection = stream::Projection { enc: self, nsd, index: li, tokens: s };
+            let streamed;
+            let [input_norm, post_norm, q_norm, k_norm] = if let Some(l) = self.layers.get(li) {
+                [&l.in_norm, &l.post_norm, &l.q_norm, &l.k_norm]
+            } else {
+                streamed = projection.norms()?;
+                streamed.each_ref()
+            };
+            nsd.rms_norm_mod(x.ptr(), Dt::F32, s, d, input_norm.ptr(), EPS, none(), none(), none(), hb.ptr(), Dt::F32)?;
+            projection.linear(&hb, &qkv, &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], |l| (&l.qkv, &l.qkv_s))?;
+            nsd.rms_rope(qkv.ptr(), Dt::F32, s, h, HEAD, qkv_w, q_norm.ptr(), EPS, cs.ptr(), HEAD)?;
+            nsd.rms_rope(f32p(&qkv, h * HEAD), Dt::F32, s, kv, HEAD, qkv_w, k_norm.ptr(), EPS, cs.ptr(), HEAD)?;
             nsd.attention_causal(qkv.ptr(), f32p(&qkv, h * HEAD), f32p(&qkv, (h + kv) * HEAD), Dt::F32, s, h, kv, HEAD, qkv_w, qkv_w, att.ptr())?;
-            nsd.int8_linear(att.ptr(), Dt::F32, s, h * HEAD, l.o.ptr(), d, l.o_s.ptr(), d, none(), o.ptr(), Dt::F32, GROUP)?;
+            projection.linear(&att, &o, &["self_attn.o_proj"], |l| (&l.o, &l.o_s))?;
             nsd.gate_add(x.ptr(), Dt::F32, s, d, o.ptr(), Dt::F32, none(), none())?;
-            nsd.rms_norm_mod(x.ptr(), Dt::F32, s, d, l.post_norm.ptr(), EPS, none(), none(), none(), hb.ptr(), Dt::F32)?;
-            nsd.int8_linear(hb.ptr(), Dt::F32, s, d, l.gu.ptr(), 2 * f, l.gu_s.ptr(), 2 * f, none(), gu.ptr(), Dt::F32, GROUP)?;
+            nsd.rms_norm_mod(x.ptr(), Dt::F32, s, d, post_norm.ptr(), EPS, none(), none(), none(), hb.ptr(), Dt::F32)?;
+            projection.linear(&hb, &gu, &["mlp.gate_proj", "mlp.up_proj"], |l| (&l.gu, &l.gu_s))?;
             nsd.swiglu(gu.ptr(), Dt::F32, s, f, act.ptr(), Dt::F32)?;
-            nsd.int8_linear(act.ptr(), Dt::F32, s, f, l.down.ptr(), d, l.down_s.ptr(), d, none(), o.ptr(), Dt::F32, GROUP)?;
+            projection.linear(&act, &o, &["mlp.down_proj"], |l| (&l.down, &l.down_s))?;
             nsd.gate_add(x.ptr(), Dt::F32, s, d, o.ptr(), Dt::F32, none(), none())?;
-            if li + 1 < self.layers.len() || !final_norm {
+            if li + 1 < self.layers() || !final_norm {
                 keep(li + 1, &x, &mut kept)?;
             }
             // deepstack: the pictures' features of this depth added at their tokens
@@ -347,10 +359,10 @@ impl TextEncoder {
                 }
             }
         }
-        if final_norm && taps.contains(&self.layers.len()) {
+        if final_norm && taps.contains(&self.layers()) {
             let w = self.norm.as_ref().ok_or_else(|| Error("the file has no final norm".into()))?;
             nsd.rms_norm_mod(x.ptr(), Dt::F32, s, d, w.ptr(), EPS, none(), none(), none(), x.ptr(), Dt::F32)?;
-            kept.push((self.layers.len(), x));
+            kept.push((self.layers(), x));
         }
         nsd.wait()?;
         let mut out = Vec::with_capacity(taps.len());
@@ -363,7 +375,7 @@ impl TextEncoder {
 
     /// The number of layers
     pub fn layers(&self) -> usize {
-        self.layers.len()
+        self.layers.len() + self.streamed
     }
 
     /// `text` tokenized as it is (the caller builds the chat template)

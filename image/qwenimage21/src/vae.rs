@@ -140,7 +140,7 @@ impl Vae {
     pub fn load(file: &Path, nsd: &Nsd, latent_stats: (Vec<f32>, Vec<f32>), log: &mut dyn FnMut(String)) -> Result<Vae> {
         let t0 = std::time::Instant::now();
         let gpu = nsd.gpu.clone();
-        let st = SafeTensors::open(file).map_err(ge)?;
+        let st = crate::official::vae(SafeTensors::open(file).map_err(ge)?)?;
         let half = |name: &str| -> Result<(DevBuf, Vec<u64>)> {
             let t = st.need(name).map_err(ge)?;
             let raw = st.read(t).map_err(ge)?;

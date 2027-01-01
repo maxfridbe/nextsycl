@@ -80,6 +80,10 @@ for k in $KINDS; do
     objs="$objs $(ls "$OBJ"/diffusion_*.o)"
     extra=(-L"$DNNL/lib" -ldnnl -Wl,-rpath,'$ORIGIN')
   fi
+  if [ "$k" = model3d ]; then
+    # Direct3D's optional Qwen edit runs on this queue between geometry stages.
+    objs="$objs $OBJ/image_qwenimage21_qi21.cpp.o"
+  fi
   if [ "$k" = video ]; then
     # H3's stand-in text encoder (crates/h3/src/standin.rs) runs Qwen3.5 on the language kind's qwen35 engine: its
     # kernels and the generic ones it binds (llm/common, llm/glm5next) in the video library too - the engine binds them

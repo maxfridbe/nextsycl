@@ -1,0 +1,39 @@
+id: direct3d-v3
+kind: model3d
+family: Direct3D
+released: 2026-11-19
+arch: direct3d-v3
+license: mit
+license_note: 'Direct3D-V3 and VecShape checkpoints MIT. Built with DINOv3, subject to the Meta DINOv3 License. Use the shared gated Meta checkpoint. DINOv2-Large Apache-2.0, BiRefNet MIT. Optional Qwen enhancement is licensed separately for research.'
+title: 'Direct3D-V3 1.0 (VecShape and sparse voxel refinement)'
+summary: 'Generate a coarse mesh from RGB or refine an aligned mesh. The 17-block cascade predicts a signed distance field at 512, 1024 and 1536.'
+about: 'One model per stage on one GPU. Supply a second aligned image for normal or white clay conditioning. Original RGB drives VecShape.'
+does: [generate, refine]
+gpus: '0'
+vram_gib: 27.0  # conservative scheduler reservation for the 180000-patch limit
+env: {}
+files:
+  shape512:
+    key: direct3d-v3-shape-512
+    url: https://huggingface.co/wushuang98/Direct3D-V3/resolve/eb07ea6f671a7424d365b41ca0119cb981c158b3/shape_transformers_512/model.safetensors
+    size: 4988487172
+    sha256: 31d5817c6b714eb986c2be8c8fec459d4ac3895f0a700d4b7681190ac43059b0
+    path: Direct3D-V3/shape_transformers_512/model.safetensors
+  shape1024:
+    key: direct3d-v3-shape-1024
+    url: https://huggingface.co/wushuang98/Direct3D-V3/resolve/eb07ea6f671a7424d365b41ca0119cb981c158b3/shape_transformers_1024/model.safetensors
+    size: 4988487172
+    sha256: f50d12a8c519f9a7b48d1c36938497b57e28139f8b68cde77ccf80f0944f4494
+    path: Direct3D-V3/shape_transformers_1024/model.safetensors
+  shape1536:
+    key: direct3d-v3-shape-1536
+    url: https://huggingface.co/wushuang98/Direct3D-V3/resolve/eb07ea6f671a7424d365b41ca0119cb981c158b3/shape_transformers_1536/model.safetensors
+    size: 4988487172
+    sha256: 0088e9a74443afbac3c6fa8d5b1f170d2f663c428343a9ccc4b00525a372fb81
+    path: Direct3D-V3/shape_transformers_1536/model.safetensors
+  dino: dinov3-vith16plus
+  vecdit: vecshape-vecdit
+  vecvae: vecshape-vecvae
+  dino2: dinov2-large
+  remover: birefnet
+guide: guides/direct3d.md

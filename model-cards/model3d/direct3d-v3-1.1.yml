@@ -1,0 +1,55 @@
+id: direct3d-v3-1.1
+kind: model3d
+family: Direct3D
+released: 2026-12-11
+arch: direct3d-v3
+license: mit
+license_note: 'Direct3D-V3 and VecShape checkpoints MIT. Built with DINOv3, subject to the Meta DINOv3 License. Use the shared gated Meta checkpoint. DINOv2-Large Apache-2.0, BiRefNet MIT. Optional Qwen enhancement is licensed separately for research.'
+title: 'Direct3D-V3 1.1 (VecShape and sparse voxel refinement, albedo)'
+summary: 'Generate a coarse mesh from RGB or refine an aligned mesh. The 22-block cascade predicts a signed distance field at 512, 1024 and 1536 with optional 1024 albedo and UV baking.'
+about: 'One model per stage on one GPU. Supply a second aligned image for normal or white clay conditioning. Original RGB drives VecShape and albedo.'
+does: [generate, refine, texture, paint]
+gpus: '0'
+vram_gib: 27.0  # conservative scheduler reservation for the 180000-patch limit
+env: {}
+files:
+  shape512:
+    key: direct3d-v3-1.1-shape-512
+    url: https://huggingface.co/wushuang98/Direct3D-V3-1.1/resolve/f0054d67677fdc33b627d7420092ea44764421fa/shape_transformers_512/model.safetensors
+    size: 6083724604
+    sha256: 338598e2c0ea429e708f0747c3a9f00cf7055d17384a953da9578b1d96c4c63a
+    path: Direct3D-V3-1.1/shape_transformers_512/model.safetensors
+  shape1024:
+    key: direct3d-v3-1.1-shape-1024
+    url: https://huggingface.co/wushuang98/Direct3D-V3-1.1/resolve/f0054d67677fdc33b627d7420092ea44764421fa/shape_transformers_1024/model.safetensors
+    size: 6083724604
+    sha256: 15914219ec0da7ec0d6bef11eeeb3a0f8159b8d61d4f8725220a7ccddeb6028f
+    path: Direct3D-V3-1.1/shape_transformers_1024/model.safetensors
+  shape1536:
+    key: direct3d-v3-1.1-shape-1536
+    url: https://huggingface.co/wushuang98/Direct3D-V3-1.1/resolve/f0054d67677fdc33b627d7420092ea44764421fa/shape_transformers_1536/model.safetensors
+    size: 6083724604
+    sha256: 1fc5d6b326e2c92ca15289cdb06bc2f415898f1259b599624768dbb9db541744
+    path: Direct3D-V3-1.1/shape_transformers_1536/model.safetensors
+  albedo:
+    key: direct3d-v3-1.1-albedo
+    url: https://huggingface.co/wushuang98/Direct3D-V3-1.1/resolve/f0054d67677fdc33b627d7420092ea44764421fa/texture_transformers_1024/model.safetensors
+    size: 6291460884
+    sha256: eda525e125fe5af79297b2767462d0e17fc9af3489f24558ea490741614e5493
+    path: Direct3D-V3-1.1/texture_transformers_1024/model.safetensors
+  dino: dinov3-vith16plus
+  vecdit:
+    key: vecshape-vecdit
+    url: https://huggingface.co/wushuang98/VecShape/resolve/91ce3b055dd3564e5db9f519e5a63195ce640050/dit/model.safetensors
+    size: 15055389024
+    sha256: 771b2267d7612ab94a4ef5add30ba6108c649334312f2f563e5735a000bcc7f6
+    path: VecShape/dit/model.safetensors
+  vecvae:
+    key: vecshape-vecvae
+    url: https://huggingface.co/wushuang98/VecShape/resolve/91ce3b055dd3564e5db9f519e5a63195ce640050/vae_decoder/model.safetensors
+    size: 2380264316
+    sha256: 4d80fd3c9aeaa65641b2de51aaea55e986a85ed584a43d9f03527cb649df17dd
+    path: VecShape/vae_decoder/model.safetensors
+  dino2: dinov2-large
+  remover: birefnet
+guide: guides/direct3d.md

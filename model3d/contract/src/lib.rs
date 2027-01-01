@@ -147,6 +147,13 @@ pub trait Model3dEngine: Send + Sync {
     fn options(&self) -> &'static [EngineOption] {
         &[]
     }
+    /// Mesh codecs for the worker. Static functions let it decode incoming files before waiting for GPU access.
+    fn mesh_reader(&self) -> fn(&[u8]) -> std::result::Result<Mesh, String> {
+        read_mesh
+    }
+    fn glb_writer(&self) -> fn(&Mesh) -> std::result::Result<Vec<u8>, String> {
+        nextsycl_mesh::glb::write
+    }
     /// seconds the load took
     fn load_seconds(&self) -> f64;
     /// a mesh from the request's pictures, reporting as it goes; an error from `progress` stops it (a cancel)

@@ -1250,7 +1250,10 @@ impl Home {
                 let mut body = b.clone();
                 let given = ["mesh", "file"].iter().any(|k| b[*k].as_str().is_some_and(|v| !v.is_empty()));
                 let mut coarse = Value::Null;
-                if !given {
+                // A model that can generate and refine owns its own coarse stage unless the client selects a separate one.
+                let native_coarse = all.iter().any(|m| m["id"] == id.as_str() &&
+                    m["does"].as_array().is_some_and(|a| a.iter().any(|x| x == "generate")));
+                if !given && (!native_coarse || b["coarse_model"].as_str().is_some_and(|s| !s.is_empty())) {
                     // the chain: the coarse mesh first, by a generator - coarse_model, else hunyuan3d-2mini-turbo when it
                     // is enabled, else the loaded or first enabled mesh generator - from the same picture and seed; its GLB
                     // (in the 3D output, which every 3D server shares) is what the refiner reads
