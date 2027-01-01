@@ -210,6 +210,7 @@ The version is `yy.mmdd.###`: the commit's date (UTC), then its number among tha
 (the program, the kernel libraries `libnextsycl-<kind>.so`, `ns.h`, the docs). Other branches and pull requests keep the tarball as a workflow
 artifact.
 
-MIT licensed, as the kernels it imports.
+NextSYCL is MIT licensed. The **CorridorKey 2.0** port has its own
+[Corridor Key Licence 2.0 and third-party notices](docs/corridorkey/README.md).
 
 [Buy me a cup of tokens](https://buymeacoffee.com/maxfridbe)

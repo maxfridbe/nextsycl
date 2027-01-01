@@ -4,7 +4,7 @@ description = "CorridorKey 2.0 video matting"
 version.workspace = true
 edition.workspace = true
 publish = false
-license-file = "../../reference/corridorkey/LICENSE"
+license-file = "../../docs/corridorkey/LICENSE"
 
 [dependencies]
 nextsycl-core.workspace = true
