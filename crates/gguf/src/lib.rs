@@ -542,6 +542,19 @@ impl Gguf {
         Ok(Gguf { paths, version, metadata, tensors, index, files })
     }
 
+    /// Replace abbreviated on-disk tensor names with the model's full names in file order.
+    pub fn rename_tensors(&mut self, names: Vec<String>) -> Result<()> {
+        let index: BTreeMap<_, _> = names.iter().cloned().zip(0..).collect();
+        if names.len() != self.tensors.len() || index.len() != names.len() {
+            return Err(Error("GGUF: missing or duplicate tensor names".into()));
+        }
+        for (t, name) in self.tensors.iter_mut().zip(names) {
+            t.name = name;
+        }
+        self.index = index;
+        Ok(())
+    }
+
     pub fn tensor(&self, name: &str) -> Option<&Tensor> {
         self.index.get(name).map(|&i| &self.tensors[i])
     }
@@ -667,6 +680,14 @@ mod tests {
         let t = g.tensor("b").unwrap();
         assert_eq!((t.ty, t.bytes), (GType::Q8_0, 34));
         assert_eq!(g.read(t).unwrap(), vec![7u8; 34]);
+        let mut g = g;
+        assert!(g.rename_tensors(vec!["first".into()]).is_err());
+        assert!(g.rename_tensors(vec!["dup".into(), "dup".into()]).is_err());
+        assert_eq!(g.tensor("a").unwrap().name, "a");
+        g.rename_tensors(vec!["first".into(), "second".into()]).unwrap();
+        assert!(g.tensor("b").is_none());
+        assert_eq!(g.tensor("first").unwrap().shape, vec![2, 3]);
+        assert_eq!(g.read(g.tensor("second").unwrap()).unwrap(), vec![7u8; 34]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

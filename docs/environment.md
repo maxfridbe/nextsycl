@@ -643,6 +643,8 @@ ACE-Step 1.5 (`NS_ACE_`), YuE2 (`NS_YUE2_`), MiniMax Music 3 (`NS_MM3_`), Qwen3-
 | `NS_BZ2_BATCH` | 8 | the rows a frame takes for requests made together (a guided request - with an instruction - two, a plain one one); the server takes that many requests at once; 1: one at a time (--opt-batch) | audio breezetts2 |
 | `NS_BZ2_TEMPERATURE` | 0.9 | the per-request option temperature's name: the sampling temperature, backbone and depth decoder; a request's options only, the variable itself is not read (--opt-temperature) | audio breezetts2 |
 | `NS_BZ2_TOP_K` | 50 | the per-request option top-k's name: the sampling top-k, backbone and depth decoder; a request's options only, the variable itself is not read (--opt-top-k) | audio breezetts2 |
+| `NS_DRAMA3_GREEDY` | 0 | Request option only. Use --opt-greedy 1 for deterministic code selection without repeat redraws. | audio drama3 |
+| `DRAMA3_GGUF` | unset | Path to the pinned card GGUF for the ignored tokenizer test. | audio drama3 tests |
 | `NS_S2P_BATCH` | 8 | the requests a frame takes together (the server takes that many at once); 1: one at a time (--opt-batch) | audio s2pro |
 | `NS_S2P_GREEDY` | 0 | the per-request option greedy's name: the most likely code, slow and fast models (deterministic; may not end); a request's options only, the variable itself is not read (--opt-greedy) | audio s2pro |
 | `NS_S2P_TEMPERATURE` | 0.7 | the per-request option temperature's name: the sampling temperature, slow and fast models; a request's options only, the variable itself is not read (--opt-temperature) | audio s2pro |

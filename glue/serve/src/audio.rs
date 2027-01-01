@@ -186,7 +186,7 @@ fn page_app(arch: &str, converts: bool) -> &'static str {
         (false, "minimax-music3") => "minimaxmusic3",
         (false, "breeze-tts-2") => "breezetts2",
         (false, "omnivoice") => "omnivoice",
-        (false, "s2-pro") => "s2pro",
+        (false, "s2-pro" | "drama-3") => "s2pro",
         (false, "acestep") => "acestep",
         (false, "yue2") => "yue2",
         (false, "gepard") => "gepard",
@@ -1591,7 +1591,7 @@ mod tests {
         };
         for (card, page) in [("qwen3-tts-custom", "qwen3tts"), ("qwen3-tts-design", "qwen3tts"), ("qwen3-tts-base", "qwen3tts"),
                              ("minimax-music3", "minimaxmusic3"), ("minimax-music3-int8", "minimaxmusic3"), ("breeze-tts-2", "breezetts2"), ("breeze-tts-2-q4", "breezetts2"),
-                             ("omnivoice", "omnivoice"), ("s2-pro", "s2pro"), ("acestep-1.5", "acestep"), ("acestep-1.5-base", "acestep"),
+                             ("omnivoice", "omnivoice"), ("s2-pro", "s2pro"), ("drama-3", "s2pro"), ("acestep-1.5", "acestep"), ("acestep-1.5-base", "acestep"),
                              ("yue2-3b-q8", "yue2"), ("gepard", "gepard"), ("voxtral-4b-tts", "voxtraltts"), ("vibevoice-1.5b", "vibevoice"),
                              ("auk", "auk"), ("auk-int8", "auk"), ("dots-tts", "dotstts"), ("dots-tts-mf", "dotstts"),
                              ("dots-tts-mf-1step", "dotstts"), ("dots-tts-mf-2steps", "dotstts"), ("fireredtts3", "fireredtts3"), ("voxcpm2", "voxcpm2"),

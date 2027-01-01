@@ -74,6 +74,7 @@ for a chat model. Measured speeds: tg (token generation, decode) / pp (prompt pr
 | `movieroll-distilled-t2v-q8` (also `-i2v-q8`, `movieroll-base-t2v-q8`) | **MovieRoll** silent films at 480p by rolling diffusion (a minute from a prompt; video.roll: as long as its events go) - events, steered while it runs (video.roll), watchable as it is made (HLS) | 864x480, 60 s, 4 events: B70 15.7 min, B65 23.6 min (10 s: 2.6 / 3.9 min) |
 | `minimax-music3-int8` | **MiniMax Music 3** songs | a minute of song: 89 s |
 | `yue2-3b-q8` | **YuE2-3B** songs with vocals, English and Mandarin; non-commercial (CC BY-NC 4.0) | 142 s of song: 39 s (B70), 54 s (B65) |
+| `drama-3` | [Fish Audio Drama 3](docs/audio.md#drama-3) speech, Q4_K experts and Q8_0 audio tower | 2.55 s of 44.1 kHz speech in 2.9 s after load (one sentence) |
 | `qwen3-tts-custom` | **Qwen3-TTS** speech | a minute of speech: 10.7 s (8.2 s int8); a sentence: 0.64 s |
 | `libra-tts` | **Libra-TTS** 0.3B speech: 8 voices, 16 languages, 12 styles | B70: a sentence (3 s) in 0.6 s, 2 minutes of text in 22 s (5.6x real time); [notes](docs/ports/libra-tts.md) |
 | `ming3-tts` | **Ming-3.0-tts** 0.5B speech at 44.1 kHz in 7 languages: clones a voice from a recording, designs one from a description, 36 voices | B70: 4.0x real time (tg 50 frames/s), B65 3.1x; clone likeness 0.95; [notes](docs/ports/ming3-tts.md) |
@@ -177,7 +178,7 @@ dist/nextsycl llm stop
 | More language-model engines: Qwen3.8-27B, Nemotron 3.5 Super | [docs/llm-engines.md](docs/llm-engines.md) |
 | Images: Qwen-Image 2.1, HunyuanImage 2.1, the image server and its page | [docs/images.md](docs/images.md) |
 | Video: MiniMax H3 as `nextsycl video`; making films | [docs/video.md](docs/video.md), [docs/video/h3.md](docs/video/h3.md) |
-| Audio: songs (Music 3) and speech (Qwen3-TTS, Libra-TTS, Breeze, VibeVoice, S2 Pro, OmniVoice, Voxtral, VoxCPM2, ZONOS3-Mini, FireRedTTS3, AuK, Gepard, dots.tts), voice isolation (Voice Isolator) | [docs/audio.md](docs/audio.md) |
+| Audio: songs (Music 3) and speech (Qwen3-TTS, Libra-TTS, Breeze, VibeVoice, Drama 3, S2 Pro, OmniVoice, Voxtral, VoxCPM2, ZONOS3-Mini, FireRedTTS3, AuK, Gepard, dots.tts), voice isolation (Voice Isolator) | [docs/audio.md](docs/audio.md) |
 | 3D: meshes from pictures, rigging and animation | [docs/3d.md](docs/3d.md) |
 | Speed: every model at each context length, benchy | [docs/speed.md](docs/speed.md), [docs/benchy/](docs/benchy/) |
 | Context ladders: pp and tg by prompt length, with the machine and silo each ran on | [docs/ladders/](docs/ladders/) |

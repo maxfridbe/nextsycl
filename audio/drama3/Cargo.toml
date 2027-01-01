@@ -1,0 +1,14 @@
+[package]
+name = "nextsycl-audio-drama3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nextsycl-core.workspace = true
+nextsycl-diffusion.workspace = true
+nextsycl-gguf.workspace = true
+nextsycl-fishcodec.workspace = true
+nextsycl-audio.workspace = true
+nextsycl-tok.workspace = true
+sha2 = "0.10"

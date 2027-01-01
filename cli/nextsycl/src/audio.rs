@@ -47,13 +47,14 @@ nextsycl audio isolate FILE [--model ID | --dir DIR] [--lookahead-ms 0|20|40] [-
                    [--repeat N] [--opt-NAME VALUE]... [--gpu N]   (a voice isolator: FILE-voice.wav and FILE-background.wav, float, at its rate)
 nextsycl audio convert SOURCE (--target FILE | --voice NAME) [--model ID | --dir DIR] [--seed N] [--out FILE] [--repeat N] [--opt-NAME VALUE]... [--gpu N]
                    (a voice converter: SOURCE re-spoken in the target voice, SOURCE-converted.wav, float, 24 kHz)
+nextsycl audio check --gate --dir DIR --logits-out FILE --gen-out FILE [--gpu N]  (Drama 3)
 nextsycl audio check <dump dir> [--model ID | --dir DIR] [--stages ar,dit,voc,chunks | prompt,frames,codec,speed | mel,encoder,logits,transcribe | prompt,lm,head,codec,run | text,prompt,spk,venc,prefill,steps,decode | prompt,frames,flow,codec | tokens,speaker,redae,prefill,dit,patches,codec | tokens,speaker,frontend,vae,prefill,patches,free,codec,speed | ids,codes,prefix,prefill,frames,codec | mel,ear,lm,check,write | mel,tower,ids,text,vae,dit,sample | talker,speak | prompt,encode,pass,run,codec,post | codec,prompt,frames,speed | prompt,lm,forced,decoder,speaker,encoder,stream,align,edit | vaebench --source SONG [--against EARLIER-DIR]] [--gpu N | --gpus A,B]
 nextsycl audio engines | selftest [--gpu N]";
 
 /// The audio engines this program has (audio/<arch>)
 pub fn engines() -> Vec<nextsycl_audio::AudioKind> {
     vec![nextsycl_audio_minimaxmusic3::kind(), nextsycl_audio_qwen3tts::kind(), nextsycl_audio_qwen3tts::libra::kind(), nextsycl_audio_voxcpm2::kind(), nextsycl_audio_auk::kind(), nextsycl_audio_ming3::kind(), nextsycl_audio_cosyvoice::kind(), nextsycl_audio_seedvc::kind(), nextsycl_audio_breezetts2::kind(),
-         nextsycl_audio_vibevoice::kind(), nextsycl_audio_s2pro::kind(), nextsycl_audio_omnivoice::kind(),
+         nextsycl_audio_vibevoice::kind(), nextsycl_audio_s2pro::kind(), nextsycl_audio_drama3::kind(), nextsycl_audio_omnivoice::kind(),
          nextsycl_audio_voxtraltts::kind(), nextsycl_audio_whisper::kind(), nextsycl_audio_acestep::kind(), nextsycl_audio_yue2::kind(), nextsycl_audio_sophon::kind(), nextsycl_audio_haru::kind(),
          nextsycl_audio_zonos3::kind(), nextsycl_audio_voiceisolator::kind(), nextsycl_audio_fireredtts3::kind(), nextsycl_audio_gepard::kind(), nextsycl_audio_dotstts::kind(), nextsycl_audio_mosssfx::kind(), nextsycl_audio_example::kind()]
 }
@@ -114,6 +115,8 @@ fn model(cfg: &Config, args: &[String]) -> Result<(Value, ModelFiles), String> {
             (nextsycl_audio_breezetts2::ARCH, f)
         } else if let Ok(f) = nextsycl_audio_vibevoice::files_in(dir) {
             (nextsycl_audio_vibevoice::ARCH, f)
+        } else if let Ok(f) = nextsycl_audio_drama3::files_in(dir) {
+            (nextsycl_audio_drama3::ARCH, f)
         } else if let Ok(f) = nextsycl_audio_s2pro::files_in(dir) {
             (nextsycl_audio_s2pro::ARCH, f)
         } else if let Ok(f) = nextsycl_audio_omnivoice::files_in(dir) {
@@ -222,8 +225,12 @@ fn gen(cfg: &Config, args: &[String]) -> Result<(), String> {
         Ok(nextsycl_audio::Reference { samples, rate, text, words: Vec::new() })
     };
     let mut references = Vec::new();
-    for f in recordings.iter().skip(1) {
-        references.push(read_ref(f, None)?);
+    let transcripts: Vec<_> = args.windows(2).filter(|w| w[0] == "--ref-text").map(|w| w[1].clone()).collect();
+    if e.arch() == nextsycl_audio_drama3::ARCH && recordings.len() != transcripts.len() {
+        return Err("Drama 3 needs one --ref-text for each --ref-audio, in speaker order".into());
+    }
+    for (i, f) in recordings.iter().enumerate().skip(1) {
+        references.push(read_ref(f, transcripts.get(i).cloned())?);
     }
     let mut saved: Vec<String> = opt(args, "--voices").map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
     if !saved.is_empty() {
@@ -304,6 +311,7 @@ fn gen(cfg: &Config, args: &[String]) -> Result<(), String> {
         nextsycl_audio_fireredtts3::ARCH => nextsycl_audio_fireredtts3::PPS as f64,
         nextsycl_audio_gepard::ARCH => nextsycl_audio_gepard::FPS as f64,
         nextsycl_audio_dotstts::ARCH => nextsycl_audio_dotstts::PPS as f64,
+        nextsycl_audio_drama3::ARCH => nextsycl_audio_drama3::FPS as f64,
         nextsycl_audio_s2pro::ARCH => nextsycl_audio_s2pro::FPS as f64,
         nextsycl_audio_omnivoice::ARCH => nextsycl_audio_omnivoice::FPS as f64,
         nextsycl_audio_zonos3::ARCH => nextsycl_audio_zonos3::FPS as f64,
@@ -574,11 +582,19 @@ fn isolate(cfg: &Config, args: &[String]) -> Result<(), String> {
 }
 
 fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
-    let dir = Path::new(args.first().filter(|a| !a.starts_with("--")).ok_or(USAGE)?);
     nextsycl_core::use_kind("audio");
     let (m, files) = model(cfg, args)?;
     let g = gpu(args)?;
     let mut log = |s: String| eprintln!("{s}");
+    if args.iter().any(|arg| arg == "--gate") {
+        if m["arch"] != nextsycl_audio_drama3::ARCH {
+            return Err("audio check --gate supports Drama 3".into());
+        }
+        let logits = opt(args, "--logits-out").ok_or("--gate requires --logits-out")?;
+        let codes = opt(args, "--gen-out").ok_or("--gate requires --gen-out")?;
+        return nextsycl_audio_drama3::check::gate(&files, &g, Path::new(logits), Path::new(codes), &mut log).map_err(|e| e.0);
+    }
+    let dir = Path::new(args.first().filter(|a| !a.starts_with("--")).ok_or(USAGE)?);
     let worst = if m["arch"] == nextsycl_audio_qwen3tts::ARCH {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("prompt,frames,codec").split(',').collect();
         let e = nextsycl_audio_qwen3tts::Qwen3Tts::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
@@ -631,6 +647,8 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("prompt,lm,head,codec,run").split(',').collect();
         let e = nextsycl_audio_vibevoice::VibeVoice::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextsycl_audio_vibevoice::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
+    } else if m["arch"] == nextsycl_audio_drama3::ARCH {
+        nextsycl_audio_drama3::check::run(&files, &g, dir, &mut log).map_err(|e| e.0)?
     } else if m["arch"] == nextsycl_audio_s2pro::ARCH {
         let stages: Vec<&str> = opt(args, "--stages").unwrap_or("prompt,frames,codec").split(',').collect();
         let e = nextsycl_audio_s2pro::S2Pro::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
@@ -698,7 +716,7 @@ fn check(cfg: &Config, args: &[String]) -> Result<(), String> {
         let e = nextsycl_audio_voiceisolator::VoiceIsolator::load(&files, &g, &options(&m, args)?, &mut log).map_err(|e| e.0)?;
         nextsycl_audio_voiceisolator::check::run(&e, dir, &stages, &mut log).map_err(|e| e.0)?
     } else {
-        return Err(format!("check knows {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} and {} only", nextsycl_audio_minimaxmusic3::ARCH, nextsycl_audio_qwen3tts::ARCH,
+        return Err(format!("check knows {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} and {} only", nextsycl_audio_drama3::ARCH, nextsycl_audio_minimaxmusic3::ARCH, nextsycl_audio_qwen3tts::ARCH,
                            nextsycl_audio_qwen3tts::libra::ARCH,
                            nextsycl_audio_voxcpm2::ARCH, nextsycl_audio_ming3::ARCH, nextsycl_audio_cosyvoice::ARCH, nextsycl_audio_seedvc::ARCH, nextsycl_audio_breezetts2::ARCH, nextsycl_audio_vibevoice::ARCH, nextsycl_audio_s2pro::ARCH,
                            nextsycl_audio_omnivoice::ARCH,
