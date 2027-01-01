@@ -4,7 +4,7 @@ Basalt's published pack of Meta's NVFP4 release of Muse Glimmer 1.5 30B, read as
 second silo of its own, `kernels/llm/museglimmernvfp4/silo/` (`dist/silo/libnextsycl-museglimmernvfp4.so`). The questions: does the technique
 that makes NVFP4 fast on AMD's cards (basalt-rocm), which paid on Qwen4-35B-A3B's experts ([qwen4-nvfp4.md](qwen4-nvfp4.md)), pay on a dense
 model whose every matrix is NVFP4; and what is the pack worth beside the card served today, Meta's INT4 (Q4_K) release at the same 4.5
-bits a weight. Cards: `model-cards/llm/museglimmer_museglimmernvfp4_30b_nvfp4_muse-glimmer-1.5-heretic-b70.yml` and `-b65.yml`, **not registered**: an option beside the
+bits a weight. Cards: `model-cards/llm/museglimmer_museglimmernvfp4_30b_nvfp4_muse-glimmer-1.5-heretic-b70.yml` and `-b65.yml`: an option beside the
 INT4 cards, not a replacement.
 
 ## The short answer
@@ -347,8 +347,7 @@ A build trap: relinking the silo under a running server or test changes the code
 - The pack's own **vision tower** (its MXFP8 and NVFP4 matrices) is not read; pictures use production's GGUF tower.
 - **Basalt's NVFP4 K / V** (3.7 KiB a position against tq8's 6.7) and **W4A4 prompts** (their FP4 tensor cores have no counterpart here) were not tried.
 - **Two cards**: the engine's layer split should take the pack (each GPU gets its silo's kernels), not run.
-- **The front door**: the cards were never registered; what was run is the chat server with their settings.
-- Several requests at once: one at a time was measured.
+- Several requests at once: one at a time was measured (the chat server with the cards' settings).
 
 ## Running it
 
