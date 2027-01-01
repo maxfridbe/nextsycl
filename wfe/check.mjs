@@ -60,7 +60,7 @@ const stateModule = await import(join(root, `${app}/src/state.js`));
 // a page built on the kit (wfe/kit, docs/wfe-audio-pages.md) keeps its state in a Page object
 const state = stateModule.state ?? stateModule.page;
 // the 3D pages (wfe/kit3d, docs/wfe-3d-pages.md): the model3d server's own routes
-const THREED = ["trellis2", "pixal3d", "hunyuan3d", "hunyuan3dpaint", "budget3d", "hi3d", "rignet", "unirig", "skintokens", "animateanymesh", "unimate"];
+const THREED = ["trellis2", "pixal3d", "hunyuan3d", "hunyuan3dpaint", "budget3d", "hi3d", "direct3d", "rignet", "unirig", "skintokens", "animateanymesh", "unimate"];
 const three = THREED.includes(app);
 // the servers' routes are under /internal_api/ (docs/api-standard.md); an older server's /api/ when that is all it has
 const read = async (what) => {
@@ -769,6 +769,9 @@ async function modelCheck3d(state) {
   const rig = (arch, o) => ({ model: arch, arch, abilities: ab({ generate: false, rig: true, views: 0 }), defaults: dflt(), options: opts(...o) });
   const anim = (arch, d, o) => ({ model: arch, arch, abilities: ab({ generate: false, animate: true, views: 0 }), defaults: dflt(d), options: opts(...o) });
   const hi = (res) => ({ model: "hi3d-1.0", arch: "hi3d", abilities: ab({ generate: false, refine: true }), defaults: dflt({ steps: 25, resolution: res, faces: 1000000 }), options: opts("euler") });
+  const direct = { model: "direct3d-v3-1.1", arch: "direct3d-v3", abilities: ab({ texture: true, refine: true, views: 3 }),
+    defaults: dflt({ resolution: 1024, faces: 2000000, texture_size: 2048 }),
+    options: opts("mode", "max-tokens", "steps-512", "steps-1024", "cfg-1536", "texture-steps", "no-simplify") };
   const b3 = (steps, cfg) => ({ model: "budget3d-idol", arch: "budget3d-idol", abilities: ab({ splats: true }), defaults: dflt({ steps, cfg }), options: opts("budget", "gaussians", "mode", "crop-margin") });
   const cases = {
     trellis2: [[tr("trellis2", 1024), {}, ["Make", "textured", "cut out the background", "shape resolution", "triangles", "texture size", "guidance (cfg)", "token budget", "remesh before decimating", "bake push", "seed"],
@@ -787,6 +790,9 @@ async function modelCheck3d(state) {
                [b3(5, 0), {}, ["token budget", "unguided"], ["guidance (cfg)", "triangles", "texture size"]]],
     hi3d: [[hi(1024), {}, ["the coarse mesh", "a picture of the same object", "resolution", "steps a pass", "triangles", "Euler", "Refine"], ["guidance", "textured", "texture size", "the motion"]],
            [hi(512), {}, ["steps a pass"], ['"value":"1024"', '"value":"1536"']]],
+    direct3d: [[direct, {}, ["Original RGB image", "Normal map or clay", "Aligned coarse mesh", "VecShape", "512 steps", "1024 steps", "token budget", "Bake albedo"], ["1536 guidance", "Texture size", "albedo steps", "Albedo reference"]],
+               [direct, { mode: "single", resolution: 1536, texture: true }, ["1536 guidance", "Texture size", "albedo steps", "Albedo reference"], ["512 steps", "1024 steps"]],
+               [direct, { mode: "texture" }, ["Final mesh", "Texture size", "albedo steps", "Bake albedo"], ["Triangle budget", "Normal map or clay", "Steps per stage", "Final resolution"]]],
     rignet: [[rig("rignet", ["faces", "bandwidth", "threshold"]), {}, ["the mesh to rig", "triangles before rigging", "joint bandwidth", "joint density threshold", "Rig"],
               ["decoder beams", "the motion", "a picture of", "steps", "guidance"]]],
     unirig: [[rig("unirig", ["beams"]), {}, ["the mesh to rig", "decoder beams", "Rig"], ["skin tokens end", "joint bandwidth", "the motion", "steps"]]],

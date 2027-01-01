@@ -73,6 +73,8 @@ pub struct Model3dServer {
     engine: Mutex<Box<dyn Model3dEngine>>,
     /// the loaded engine's arch, read once: the engine is locked for a whole request and the page must not wait for it
     arch: &'static str,
+    mesh_reader: fn(&[u8]) -> Result<nextsycl_model3d::Mesh, String>,
+    glb_writer: fn(&nextsycl_model3d::Mesh) -> Result<Vec<u8>, String>,
     progress: Mutex<Value>,
     waiting: AtomicUsize,
     cancel: crate::cancel::Cancel,
@@ -199,6 +201,7 @@ fn page_app(arch: &str) -> &'static str {
         "hunyuan3d-2.1-paint" => "hunyuan3dpaint",
         "budget3d-idol" => "budget3d",
         "hi3d" => "hi3d",
+        "direct3d-v3" => "direct3d",
         "rignet" => "rignet",
         "unirig" => "unirig",
         "skintokens" => "skintokens",
@@ -223,7 +226,7 @@ impl Model3dServer {
         let tele = Telemetry::start(std::slice::from_ref(&gpu.pci));
         let history = Mutex::new(out_dir.as_deref().map(|d| earlier_of(d, &model)).unwrap_or_default());
         let arch = engine.arch();
-        Ok(Model3dServer { model, out_dir, wfe, cors, gpu, tele, arch, engine: Mutex::new(engine), progress: Mutex::new(json!({"busy": false})),
+        Ok(Model3dServer { model, out_dir, wfe, cors, gpu, tele, arch, mesh_reader: engine.mesh_reader(), glb_writer: engine.glb_writer(), engine: Mutex::new(engine), progress: Mutex::new(json!({"busy": false})),
                            idle: None, loaded_at: crate::idle::wall(), waiting: AtomicUsize::new(0), cancel: Default::default(), history })
     }
 
@@ -388,6 +391,7 @@ impl Model3dServer {
         let num = |k: &str| b[k].as_f64();
         let seed = match &b["seed"] {
             Value::Number(x) => x.as_u64().ok_or_else(|| bad("seed: a whole number".into()))?,
+            Value::Null if self.arch == "direct3d-v3" => 2026,
             _ => SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() as u64 % 1_000_000).unwrap_or(7),
         };
         let given: nextsycl_core::options::Given = b["options"].as_object().into_iter().flatten()
@@ -407,7 +411,7 @@ impl Model3dServer {
                 }
                 _ => return Err(bad("mesh (a GLB or OBJ, base64 or a data: URL) or file (a GLB made here): required".into())),
             };
-            Some(nextsycl_model3d::read_mesh(&bytes).map_err(|e| bad(format!("mesh: {e}")))?)
+            Some((self.mesh_reader)(&bytes).map_err(|e| bad(format!("mesh: {e}")))?)
         } else {
             None
         };
@@ -461,7 +465,7 @@ impl Model3dServer {
             meta["frames"] = json!(req.frames.unwrap_or(d.frames));
             engine.rig(&req, &mut report).map(|m| Made::Mesh(Box::new(m)))
         } else {
-            if a.refine && !paint_given {
+            if a.refine && !a.generate && !paint_given {
                 return Err(bad(format!("{} refines a coarse mesh: mesh (a GLB or OBJ) or file (a GLB made here) and a picture of the same object \
                                         (model3d.refine makes the coarse mesh first when none is given)", self.model)));
             }
@@ -477,7 +481,8 @@ impl Model3dServer {
             if views.len() > a.views.max(1) as usize {
                 return Err(bad(format!("{} pictures: {} takes {} at most", views.len(), self.model, a.views.max(1))));
             }
-            let texture = b["texture"].as_bool().unwrap_or(a.texture);
+            let paint_only = self.arch == "direct3d-v3" && extra.get("mode").is_some_and(|m| m == "texture");
+            let texture = paint_only || b["texture"].as_bool().unwrap_or(a.texture && self.arch != "direct3d-v3");
             if paint_given && !texture && !a.refine {
                 return Err(bad("texture: false with a mesh given leaves nothing to do".into()));
             }
@@ -499,6 +504,7 @@ impl Model3dServer {
                 meta["options"] = options_json(&req.extra);
                 engine.splat(&req, &mut report).map(Made::Splats)
             } else {
+                if self.arch == "direct3d-v3" { meta["options"] = options_json(&req.extra); }
                 engine.generate(&req, &mut report).map(|m| Made::Mesh(Box::new(m)))
             }
         };
@@ -506,7 +512,7 @@ impl Model3dServer {
         drop(engine);
         let made = out.map_err(|e| crate::engine_status(e, 400))?;
         let (bytes, ext, ctype) = match &made {
-            Made::Mesh(mesh) => (nextsycl_model3d::mesh::glb::write(mesh).map_err(|e| (500u16, format!("writing the GLB: {e}")))?, "glb", "model/gltf-binary"),
+            Made::Mesh(mesh) => ((self.glb_writer)(mesh).map_err(|e| (500u16, format!("writing the GLB: {e}")))?, "glb", "model/gltf-binary"),
             Made::Splats(s) => (s.to_ply(), "ply", PLY),
         };
         let took = t0.elapsed().as_secs_f64();
@@ -646,7 +652,7 @@ mod tests {
         let cards = [("trellis2", "trellis2"), ("trellis2-512", "trellis2"), ("pixal3d", "pixal3d"), ("hunyuan3d-2.1", "hunyuan3d"), ("hunyuan3d-2mini-turbo", "hunyuan3d"),
                      ("hunyuan3d-2.1-paint", "hunyuan3dpaint"), ("budget3d-idol", "budget3d"), ("budget3d-idol-turbo", "budget3d"), ("hi3d-1.0", "hi3d"),
                      ("hi3d-1.0-512", "hi3d"), ("rignet", "rignet"), ("unirig", "unirig"), ("skintokens", "skintokens"), ("animateanymesh", "animateanymesh"),
-                     ("unimate", "unimate")];
+                     ("unimate", "unimate"), ("direct3d-v3", "direct3d"), ("direct3d-v3-1.1", "direct3d"), ("direct3d-v3-1.1-qwen", "direct3d")];
         for (card, page) in cards {
             assert_eq!(page_app(&arch(card)), page, "{card}");
             assert!(root.join(format!("wfe/{page}/index.html")).is_file(), "wfe/{page} is not a page");

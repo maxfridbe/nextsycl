@@ -223,6 +223,35 @@
         "1"
       ],
       "cards": {}
+    },
+    "model3d/direct3d": {
+      "run": "env NEXTSYCL_LIB=dist/libnextsycl-model3d.so target/release/direct3d-gate /var/mnt/4TBSSD/nextsycl-models/Direct3D-V3-1.1/shape_transformers_512/model.safetensors {gpu}",
+      "mounts": [
+        "/var/mnt/4TBSSD/nextsycl-models/Direct3D-V3-1.1/shape_transformers_512"
+      ],
+      "timeout_s": 300,
+      "gpus": [
+        "0"
+      ],
+      "cards": {
+        "arc-pro-b70-256u-32g": {
+          "exact": "d3f0bf9ccf6f0fc0",
+          "pp": 8470.34,
+          "tg": 8495.66,
+          "device": {
+            "name": "Intel(R) Arc(TM) Pro B70 Graphics",
+            "units": 256,
+            "mhz": 2800,
+            "vram_mb": 32656,
+            "sub_groups": [
+              16,
+              32
+            ]
+          },
+          "host": "local",
+          "recorded": "6797bbea (2027-01-01)"
+        }
+      }
     }
   }
 }

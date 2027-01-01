@@ -21,6 +21,7 @@ its model cards) -> the app directory under `dist/wfe`; anything else is `"model
 | `hunyuan3d` | `hunyuan3d-2.1`, `hunyuan3d-2mini` | hunyuan3d-2.1, hunyuan3d-2mini-turbo | one picture: grid resolution, triangles, steps, guidance, seed, background cut; options `tokens`, `decode`, `chunk`; with the paint model loaded (`abilities.texture`: 2.1) also textured, texture size, `paint-steps`, and a "paint a mesh" mode (a mesh given, painted from the picture). The two archs take identical inputs (2mini-turbo is the same page without the texture parts, which the model's own abilities switch off) |
 | `hunyuan3dpaint` | `hunyuan3d-2.1-paint` | hunyuan3d-2.1-paint | a mesh and a picture; seed, texture size, the triangles the mesh is cut to first, `paint-steps`. It makes no shape: no steps, guidance, resolution, background cut |
 | `budget3d` | `budget3d-idol` | budget3d-idol, budget3d-idol-turbo | one picture to 3D Gaussian splats (a PLY, shown from the camera the picture was seen from): `budget` (a slider), `gaussians`, `mode`, `crop-margin`, steps, seed, background cut; guidance only on a card that has some (the turbo card's default is 0: unguided). No triangles, texture or resolution |
+| `direct3d` | `direct3d-v3` | direct3d-v3, direct3d-v3-1.1, direct3d-v3-1.1-qwen | RGB, optional mesh and aligned guide, VecShape cells and sampling, stage resolution and guidance, optional 1.1 texture and research editor |
 | `hi3d` | `hi3d` | hi3d-1.0, hi3d-1.0-512 | a coarse mesh and a picture of the same object; resolution (512; 1024 and 1536 when the card has its 1024 transformer), steps a pass, triangles, seed, background cut, `euler`. No guidance, no texture |
 | `rignet` | `rignet` | rignet | a mesh; seed; options `faces` (triangles before rigging), `bandwidth`, `threshold` |
 | `unirig` | `unirig` | unirig | a mesh; seed; option `beams` |
@@ -79,6 +80,9 @@ Top, ErrorBox, More, the store).
 
 - No 3D card carries `controls` or `trained_resolution` (the door's `/open/<id>/internal_api/trained` answers null for both), so the
   pages take their limits from the engines' own errors and defaults; when a 3D card gains them, the pages can read them like the image pages do.
+- Direct3D generates the starting mesh with VecShape when omitted. The editor selector appears only on
+  the Qwen card. A supplied guide and a generated guide are mutually exclusive. Texture-only mode
+  requires an existing mesh. See [Direct3D-V3](direct3d/README.md) for input conventions.
 - Hi3D's "make the coarse mesh first when none is given" (`model3d.refine`) is the front door's job; this server needs the mesh, so the
   Hi3D page asks for one (a file, or one made here by any model).
 - `frames` / `fps` on UniMate and AnimateAnyMesh: the engines resample the clip to `frames` and stamp `fps`; no run checked that a

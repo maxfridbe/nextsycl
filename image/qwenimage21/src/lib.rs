@@ -12,10 +12,13 @@
 //! (Q8_0 / BF16 dequantized to half at load), the text encoder as ComfyUI's int8 ConvRot safetensors, the VAE in
 //! bf16, the tokenizer's tokenizer.json. `check` compares each stage with the reference's dumps
 //! (reference/qwenimage21/ref.py, run on the same quantized files).
+//! The official Qwen-Image 2.1 Turbo card instead supplies two BF16 transformer shards, the original
+//! Qwen3-VL encoder and Diffusers VAE. It uses the checkpoint's fixed eight-step schedule.
 
 pub mod check;
 pub mod dit;
 mod ffi;
+mod official;
 pub mod prof;
 pub mod sched;
 pub mod vae;
@@ -203,7 +206,9 @@ impl QwenImage21 {
     /// The model on `gpu`, `o.merge_loras` merged into its DiT, its settings from `o` (`NS_QI_INT8`, the sigma preset)
     pub fn load(files: &ModelFiles, gpu: &Arc<Gpu>, o: &LoadOptions, log: &mut dyn FnMut(String)) -> Result<QwenImage21> {
         let loras = &o.merge_loras;
-        let preset = preset_of(o.setting("NS_QI_SIGMAS"), o.setting("NS_QI_SIGMA_SHIFT"))?;
+        let second = files.get("transformer-2");
+        let preset = preset_of(o.setting("NS_QI_SIGMAS").or_else(|| second.map(|_| official::SIGMAS.into())),
+                               o.setting("NS_QI_SIGMA_SHIFT").or_else(|| second.map(|_| "none".into())))?;
         if let Some(p) = &preset {
             log(format!("sigmas: a {}-step preset ({})", p.nodes.len(), if p.dynamic { "the size's shift" } else { "as given" }));
         }
@@ -212,26 +217,34 @@ impl QwenImage21 {
         // the xe driver has no out-of-memory error - an allocation past the card spills to host RAM and can take the
         // machine down - so the plan is checked first: the DiT in half (int8: a byte a weight), the encoder and VAE as stored, the
         // activations of a 1024 x 1024 picture, 1.5 GiB kept free
-        let f = Gguf::open(role(files, "transformer")?).map_err(|e| Error(e.0))?;
+        let first = role(files, "transformer")?;
+        let f: Box<dyn official::Weights> = match second {
+            Some(b) => Box::new(official::Shards::open(first, b)?),
+            None => Box::new(Gguf::open(first).map_err(|e| Error(e.0))?),
+        };
         let size = |r: &str| -> Result<u64> { std::fs::metadata(role(files, r)?).map(|m| m.len()).map_err(|e| Error(format!("{r}: {e}"))) };
         let int8 = o.setting("NS_QI_INT8").is_some_and(|v| v == "1");
         let kv8 = kv8_of(o.setting("NS_QI_KV8").as_deref())?;
-        let dit_b: u64 = f.tensors.iter().map(|t| t.elements() * if int8 { 1 } else { 2 }).sum();
-        let need = dit_b + size("text-encoder")? + size("vae")? + ACTIVATIONS;
+        let dit_b = f.elements() * if int8 { 1 } else { 2 };
+        // Turbo keeps the vision tower in float32. Allow another GiB for the streamed
+        // BF16 language projection, its FP32 expansion and FP32 DiT input layers.
+        let te_b = if second.is_some() { 3 << 30 } else { size("text-encoder")? };
+        let need = dit_b + te_b + size("vae")? + ACTIVATIONS;
         let (total, free) = gpu.memory()?;
         let free = free.unwrap_or(total);
         if need > free {
             return Err(Error(format!("{ARCH} needs about {:.1} GiB on {}; {:.1} GiB are free", need as f64 / GIB, gpu.name, free as f64 / GIB)));
         }
         let nsd = Nsd::new(gpu)?;
-        let te = TextEncoder::load(role(files, "text-encoder")?, role(files, "tokenizer")?, gpu, log)?;
+        let encoder = if second.is_some() { TextEncoder::load_bf16 } else { TextEncoder::load };
+        let te = encoder(role(files, "text-encoder")?, role(files, "tokenizer")?, gpu, log)?;
         let mut deltas = Vec::new();
         for l in loras {
             let d = nextsycl_diffusion::lora::read(&l.path, l.scale).map_err(Error)?;
             log(format!("LoRA {} x {}: {} matrices, rank {}", l.name, l.scale, d.len(), d.first().map_or(0, |x| x.r)));
             deltas.extend(d);
         }
-        let dit = dit::Dit::load(&f, &nsd, int8, &deltas, log)?;
+        let dit = dit::Dit::load(f.as_ref(), &nsd, int8, &deltas, log)?;
         let vae = vae::Vae::load(role(files, "vae")?, &nsd, (LATENT_MEAN.to_vec(), LATENT_STD.to_vec()), log)?;
         Ok(QwenImage21 { nsd, preset, te, dit, vae, loaded: Instant::now(), load_s: t0.elapsed().as_secs_f64(), resident: need - ACTIVATIONS, kv8,
                          lora_cache: std::sync::Mutex::new(Vec::new()) })
@@ -388,7 +401,7 @@ impl QwenImage21 {
         for p in pics {
             let (w, h) = dims(area as f64, p.width as f64 / p.height as f64);
             let r = p.rgba().resize_lanczos(w as u32, h as u32);
-            let rgb: Vec<f32> = r.data.chunks_exact(4).flat_map(|c| {
+            let rgb: Vec<f32> = r.data.as_chunks::<4>().0.iter().flat_map(|c| {
                 let a = c[3] as f32 / 255.0;
                 [0, 1, 2].map(|i| (c[i] as f32 * a + 255.0 * (1.0 - a)).round())
             }).collect();
@@ -682,7 +695,7 @@ impl ImageEngine for QwenImage21 {
             let pic = if req.rgba {
                 Picture { width: pw as u32, height: ph as u32, channels: 4, data: rgba }
             } else {
-                Picture { width: pw as u32, height: ph as u32, channels: 3, data: rgba.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect() }
+                Picture { width: pw as u32, height: ph as u32, channels: 3, data: rgba.as_chunks::<4>().0.iter().flat_map(|c| [c[0], c[1], c[2]]).collect() }
             };
             out.push(pic);
         }
