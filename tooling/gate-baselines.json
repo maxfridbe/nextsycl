@@ -223,6 +223,17 @@
         "1"
       ],
       "cards": {}
+    },
+    "video/corridorkey": {
+      "run": "env NEXTSYCL_LIB=dist/libnextsycl-video.so target/release/corridorkey-gate /var/mnt/4TBSSD/nextsycl-models/corridorkey-128x128x2 {gpu}",
+      "mounts": [
+        "/var/mnt/4TBSSD/nextsycl-models/corridorkey-128x128x2"
+      ],
+      "timeout_s": 600,
+      "gpus": [
+        "0"
+      ],
+      "cards": {}
     }
   }
 }

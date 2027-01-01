@@ -944,6 +944,7 @@ dependencies = [
  "nextsycl-sys",
  "nextsycl-tok",
  "nextsycl-video",
+ "nextsycl-video-corridorkey",
  "nextsycl-video-cosmos3",
  "nextsycl-video-example",
  "nextsycl-video-h3",
@@ -1977,6 +1978,19 @@ dependencies = [
  "nextsycl-core",
  "nextsycl-diffusion",
  "serde_json",
+]
+
+[[package]]
+name = "nextsycl-video-corridorkey"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "image",
+ "nextsycl-core",
+ "nextsycl-video",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

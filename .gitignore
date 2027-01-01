@@ -6,3 +6,4 @@ dist/
 benchy-results/
 wfe/build/
 .claude/
+/.local/ck2/

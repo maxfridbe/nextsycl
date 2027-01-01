@@ -65,6 +65,7 @@ image/                     IMAGES
 video/                     VIDEO
   contract   nextsycl-video      the contract: VideoEngine (generate; jobs / run_job), VideoRequest (+ Keyframe),
                                  Progress, Clip, VideoKind
+  corridorkey  nextsycl-video-corridorkey  CorridorKey 2.0 automatic video matting
   h3         nextsycl-video-h3   MiniMax H3: H3's engine, jobs and mp4 writer
                                  (MPEG-Diffusion's two-track sampler with H3_MPEG=1: crates/h3/src/mpeg.rs, its silo
                                  kernels/video/h3/silo - docs/ports/mpeg-diffusion.md)
@@ -628,6 +629,15 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   neck and head ~42 ms, synced by section). The clip path is the glue's (video/studio/control.rs `make_depth`, as
   nextcuda's): every frame's depth kept in 16 bits, then one range for the clip (the 0.5th-99.5th percentile), grey,
   near bright. `NS_PROFILE=1` prints a pass by op class.
+
+## Video keying
+
+- **CorridorKey 2.0** (`video/corridorkey`) runs a `key` job on one GPU. The local `graph` and `weights`
+  roles describe a fixed padded width, height and window length. Rust validates the schedule and packed
+  weights, prepares the three foundation inputs and carries RVM state between windows in one job.
+  FP32 SYCL kernels and oneMKL share the queue. Each input frame produces a linear alpha PNG and a
+  straight sRGB foreground PNG, both 16-bit. There are no extra engine options. Automatic SDR only.
+  See [conversion, license, limits and checks](../reference/corridorkey/README.md).
 
 ## The audio engines
 

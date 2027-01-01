@@ -94,6 +94,7 @@ running in daily use here, with its speed measured. **Listed**: in the catalog, 
 
 | id | model | engine | size | status |
 |---|---|---|---|---|
+| local conversion | [CorridorKey 2.0](../reference/corridorkey/README.md) automatic green / blue screen keying, SDR, no hints | `video/corridorkey` | 4.7 GiB at 128×128×2 | local `key` job, separate [license](../reference/corridorkey/LICENSE) |
 | `minimax-h3` | MiniMax H3: the 50-block FL2VA DiT in int8 ConvRot (the fastest), the Qwen3-VL 32B text encoder (Q4_K_M), video and audio VAEs, the latent upscaler | `video/h3` | 42.6 GiB | served (H3's own engine moved in; checked against it) |
 | `minimax-h3-q6k`, `-q4km` | the denoiser as a Q6_K / Q4_K_M GGUF: less of the card, longer clips | `video/h3` | 38.5 / 33.6 GiB | served by H3 |
 | `minimax-h3-q8` | the denoiser as a Q8_0 GGUF (a reference form) | `video/h3` | 43.0 GiB | listed |
