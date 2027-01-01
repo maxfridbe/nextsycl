@@ -223,6 +223,35 @@
         "1"
       ],
       "cards": {}
+    },
+    "video/corridorkey": {
+      "run": "env NEXTSYCL_LIB=dist/libnextsycl-video.so target/release/corridorkey-gate /var/mnt/4TBSSD/nextsycl-models/corridorkey-128x128x2 {gpu}",
+      "mounts": [
+        "/var/mnt/4TBSSD/nextsycl-models/corridorkey-128x128x2"
+      ],
+      "timeout_s": 600,
+      "gpus": [
+        "0"
+      ],
+      "cards": {
+        "arc-pro-b70-256u-32g": {
+          "exact": "aa12626471511ca5",
+          "pp": 24.3194,
+          "tg": 24.3282,
+          "device": {
+            "name": "Intel(R) Arc(TM) Pro B70 Graphics",
+            "units": 256,
+            "mhz": 2800,
+            "vram_mb": 32656,
+            "sub_groups": [
+              16,
+              32
+            ]
+          },
+          "host": "local",
+          "recorded": "20c42cd6 (2027-01-01)"
+        }
+      }
     }
   }
 }
