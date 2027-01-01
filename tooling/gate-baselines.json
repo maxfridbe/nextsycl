@@ -237,7 +237,25 @@
       "gpus": [
         "0"
       ],
-      "cards": {}
+      "cards": {
+        "arc-pro-b70-256u-32g": {
+          "exact": "2713d01ddd788196",
+          "pp": 54.07,
+          "tg": 52.25,
+          "device": {
+            "name": "Intel(R) Arc(TM) Pro B70 Graphics",
+            "units": 256,
+            "mhz": 2800,
+            "vram_mb": 32656,
+            "sub_groups": [
+              16,
+              32
+            ]
+          },
+          "host": "local",
+          "recorded": "2b6c7d6c (2027-01-01)"
+        }
+      }
     }
   }
 }

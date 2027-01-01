@@ -38,3 +38,31 @@ python3 -IB reference/drama3/worker.py .local/drama3/repeat
 The check downloads a synthetic take through the same file route as the page, verifies the missing-transcript error, generates a reply using that take as a reference and requests two speaker turns. It checks the WAV shape and duration. Review the spoken lines separately. For the multi-speaker prompt the engine follows the publisher's [speaker formatting](https://github.com/fishaudio/fish-speech/blob/0f8a12e8a651062fdee9c33a894bdccd3a8513f1/fish_speech/models/text2semantic/fish_omni/chunking.py) and puts each turn on its own line. The 16 available speaker IDs do not guarantee 16 distinct voices.
 
 On the B70 the speaker formatting mattered. With a space between turns, one take of the two-line example spoke the opening question and then stayed silent until the duration limit. With the canonical newline, CPU Whisper recovered both lines at seeds 42, 7 and 100. The seed 42 clip includes a noticeable pause before the reply. The synthetic reference reply also transcribed correctly. These checks cover the spoken words. Voice identity and the strength of an acting cue remain unmeasured. Across separate processes the seed 42 lantern waveforms differed by at most one PCM16 unit.
+
+## Merge gate
+
+Run the Drama 3 check with a clean release build and a dedicated GPU. Set `NS_MODELS` to the directory containing the downloaded `drama-3` folder. The command below selects only the new engine. Use the actual base and head commits for the full merge gate, which includes other engines because the patch touches shared crates.
+
+```sh
+NS_GATE_HOST=local NS_GATE_GPUS=0 NS_GATE_PATHS="/var/mnt/4TBSSD/nextsycl-models=$NS_MODELS" \
+    tooling/gate.sh HEAD HEAD audio/drama3
+```
+
+The [configured command](../../tooling/gate-baselines.json) runs the text-only fixture in [check.rs](../../audio/drama3/src/check.rs) through the same prompt builder, sampler and code generation loop as speech synthesis. The gate supplies both output paths to the local CLI. The API accepts neither path.
+
+- **Exact** hashes the first 4,097 semantic logits (little-endian FP32) followed by the greedy acoustic codes (ten little-endian int32 values per frame, up to 64 frames or the first stop). This checks the generation path before waveform decoding.
+- **pp** counts prompt rows per second from session creation through the first semantic logits. **tg** counts completed acoustic frames per second from those logits through the last frame or stop. Both use the gate parser's `tok/s` label. Model loading, tokenization, WAV synthesis and file writes are excluded.
+- For end-to-end speech, run the loopback test above. It includes the shared codec and checks the audio response.
+
+### Arc Pro B70, January 1, 2027
+
+On `2b6c7d6c`, the 34-row prompt generated 64 frames. All four runs had byte-identical output files. The table uses the better rate in each pair of fresh processes. These measurements used the release CLI and the new SYCL object linked against the installed NextSYCL audio library with oneAPI 2026.3. The host ran the gate command and its comparison logic directly. Podman was unavailable for the full cross-engine run.
+
+| Pair | SHA-256 prefix | Prompt rows/s | Acoustic frames/s |
+|---|---|---:|---:|
+| Baseline | `2713d01ddd788196` | 54.07 | 52.25 |
+| Repeat | `2713d01ddd788196` | 54.72 | 52.30 |
+
+The separate CPU reference comparison matched all ten first-frame choices with worst relative L2 error 1.18 × 10⁻⁶.
+
+The rebuilt loopback worker returned 44.1 kHz mono WAVs for the 2.554 s lantern sentence, 2.368 s reference reply and 6.502 s dialogue. Whisper large-v3-turbo recovered the words of all three. The dialogue paused for about three seconds between turns. The worker rejected a recording without a transcript.
