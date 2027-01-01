@@ -105,7 +105,7 @@ cargo test --locked --release -p nextsycl-video-corridorkey -- --ignored --test-
 ```
 
 The [gate driver](../../video/corridorkey/src/bin/corridorkey-gate.rs) runs the same engine on
-the green fixture. After one warm-up it times three two-frame jobs and three six-frame jobs.
+the green fixture. After a six-frame warm-up it times 24 two-frame jobs and 24 six-frame jobs.
 Both columns are frames/s including PNG processing, excluding model load. The second job size
 carries state across three windows. The gate hashes decoded 16-bit alpha then foreground samples
 from the last job of each size. Its `pp`, `tg` and `tok/s` labels are inherited from the text gate.

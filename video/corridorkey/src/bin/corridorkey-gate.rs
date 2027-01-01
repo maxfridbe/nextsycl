@@ -43,15 +43,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
     };
-    run(&single)?; // warm up JIT and oneMKL
+    // Warm up JIT and oneMKL, then measure enough windows to cover several seconds.
+    run(&multi)?;
+    const REPEATS: usize = 24;
     let timed = |spec: &Value| -> nextsycl_core::Result<_> {
         let start = Instant::now();
         let mut result = run(spec)?;
-        for _ in 1..3 {
+        for _ in 1..REPEATS {
             result = run(spec)?;
         }
-        let rate =
-            3. * spec["frames"].as_array().unwrap().len() as f64 / start.elapsed().as_secs_f64();
+        let rate = REPEATS as f64 * spec["frames"].as_array().unwrap().len() as f64
+            / start.elapsed().as_secs_f64();
         Ok((rate, result))
     };
     let (pp, first) = timed(&single)?;
