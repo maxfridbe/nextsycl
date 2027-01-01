@@ -55,6 +55,7 @@ nextsycl-image-depthanything.workspace = true
 nextsycl-image-starvector.workspace = true
 nextsycl-video.workspace = true
 nextsycl-video-example.workspace = true
+nextsycl-video-sam31.workspace = true
 nextsycl-video-h3.workspace = true
 nextsycl-video-hunyuanvideo15.workspace = true
 nextsycl-video-cosmos3.workspace = true

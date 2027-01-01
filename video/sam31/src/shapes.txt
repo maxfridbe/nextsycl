@@ -1,0 +1,438 @@
+1 detector.backbone.language_backbone.encoder.ln_final.bias 1024
+1 detector.backbone.language_backbone.encoder.ln_final.weight 1024
+1 detector.backbone.language_backbone.encoder.positional_embedding 32 1024
+1 detector.backbone.language_backbone.encoder.text_projection 1024 512
+1 detector.backbone.language_backbone.encoder.token_embedding.weight 49408 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.attn.in_proj_bias 3072
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.attn.in_proj_weight 3072 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.attn.out_proj.bias 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.attn.out_proj.weight 1024 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.ln_1.bias 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.ln_1.weight 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.ln_2.bias 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.ln_2.weight 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.mlp.c_fc.bias 4096
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.mlp.c_fc.weight 4096 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.mlp.c_proj.bias 1024
+24 detector.backbone.language_backbone.encoder.transformer.resblocks.*.mlp.c_proj.weight 1024 4096
+1 detector.backbone.language_backbone.resizer.bias 256
+1 detector.backbone.language_backbone.resizer.weight 256 1024
+3 detector.backbone.vision_backbone.convs.*.conv_1x1.bias 256
+1 detector.backbone.vision_backbone.convs.2.conv_1x1.weight 256 1024 1 1
+1 detector.backbone.vision_backbone.convs.0.conv_1x1.weight 256 256 1 1
+1 detector.backbone.vision_backbone.convs.1.conv_1x1.weight 256 512 1 1
+3 detector.backbone.vision_backbone.convs.*.conv_3x3.bias 256
+3 detector.backbone.vision_backbone.convs.*.conv_3x3.weight 256 256 3 3
+1 detector.backbone.vision_backbone.convs.1.dconv_2x2.bias 512
+1 detector.backbone.vision_backbone.convs.1.dconv_2x2.weight 1024 512 2 2
+1 detector.backbone.vision_backbone.convs.0.dconv_2x2_0.bias 512
+1 detector.backbone.vision_backbone.convs.0.dconv_2x2_0.weight 1024 512 2 2
+1 detector.backbone.vision_backbone.convs.0.dconv_2x2_1.bias 256
+1 detector.backbone.vision_backbone.convs.0.dconv_2x2_1.weight 512 256 2 2
+3 detector.backbone.vision_backbone.interactive_convs.*.conv_1x1.bias 256
+1 detector.backbone.vision_backbone.interactive_convs.2.conv_1x1.weight 256 1024 1 1
+1 detector.backbone.vision_backbone.interactive_convs.0.conv_1x1.weight 256 256 1 1
+1 detector.backbone.vision_backbone.interactive_convs.1.conv_1x1.weight 256 512 1 1
+3 detector.backbone.vision_backbone.interactive_convs.*.conv_3x3.bias 256
+3 detector.backbone.vision_backbone.interactive_convs.*.conv_3x3.weight 256 256 3 3
+1 detector.backbone.vision_backbone.interactive_convs.1.dconv_2x2.bias 512
+1 detector.backbone.vision_backbone.interactive_convs.1.dconv_2x2.weight 1024 512 2 2
+1 detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_0.bias 512
+1 detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_0.weight 1024 512 2 2
+1 detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_1.bias 256
+1 detector.backbone.vision_backbone.interactive_convs.0.dconv_2x2_1.weight 512 256 2 2
+3 detector.backbone.vision_backbone.propagation_convs.*.conv_1x1.bias 256
+1 detector.backbone.vision_backbone.propagation_convs.2.conv_1x1.weight 256 1024 1 1
+1 detector.backbone.vision_backbone.propagation_convs.0.conv_1x1.weight 256 256 1 1
+1 detector.backbone.vision_backbone.propagation_convs.1.conv_1x1.weight 256 512 1 1
+3 detector.backbone.vision_backbone.propagation_convs.*.conv_3x3.bias 256
+3 detector.backbone.vision_backbone.propagation_convs.*.conv_3x3.weight 256 256 3 3
+1 detector.backbone.vision_backbone.propagation_convs.1.dconv_2x2.bias 512
+1 detector.backbone.vision_backbone.propagation_convs.1.dconv_2x2.weight 1024 512 2 2
+1 detector.backbone.vision_backbone.propagation_convs.0.dconv_2x2_0.bias 512
+1 detector.backbone.vision_backbone.propagation_convs.0.dconv_2x2_0.weight 1024 512 2 2
+1 detector.backbone.vision_backbone.propagation_convs.0.dconv_2x2_1.bias 256
+1 detector.backbone.vision_backbone.propagation_convs.0.dconv_2x2_1.weight 512 256 2 2
+32 detector.backbone.vision_backbone.trunk.blocks.*.attn.proj.bias 1024
+32 detector.backbone.vision_backbone.trunk.blocks.*.attn.proj.weight 1024 1024
+32 detector.backbone.vision_backbone.trunk.blocks.*.attn.qkv.bias 3072
+32 detector.backbone.vision_backbone.trunk.blocks.*.attn.qkv.weight 3072 1024
+32 detector.backbone.vision_backbone.trunk.blocks.*.mlp.fc1.bias 4736
+32 detector.backbone.vision_backbone.trunk.blocks.*.mlp.fc1.weight 4736 1024
+32 detector.backbone.vision_backbone.trunk.blocks.*.mlp.fc2.bias 1024
+32 detector.backbone.vision_backbone.trunk.blocks.*.mlp.fc2.weight 1024 4736
+32 detector.backbone.vision_backbone.trunk.blocks.*.norm1.bias 1024
+32 detector.backbone.vision_backbone.trunk.blocks.*.norm1.weight 1024
+32 detector.backbone.vision_backbone.trunk.blocks.*.norm2.bias 1024
+32 detector.backbone.vision_backbone.trunk.blocks.*.norm2.weight 1024
+1 detector.backbone.vision_backbone.trunk.ln_pre.bias 1024
+1 detector.backbone.vision_backbone.trunk.ln_pre.weight 1024
+1 detector.backbone.vision_backbone.trunk.patch_embed.proj.weight 1024 3 14 14
+1 detector.backbone.vision_backbone.trunk.pos_embed 1 577 1024
+1 detector.dot_prod_scoring.hs_proj.bias 256
+1 detector.dot_prod_scoring.hs_proj.weight 256 256
+1 detector.dot_prod_scoring.prompt_mlp.layers.0.bias 2048
+1 detector.dot_prod_scoring.prompt_mlp.layers.1.bias 256
+1 detector.dot_prod_scoring.prompt_mlp.layers.0.weight 2048 256
+1 detector.dot_prod_scoring.prompt_mlp.layers.1.weight 256 2048
+1 detector.dot_prod_scoring.prompt_mlp.out_norm.bias 256
+1 detector.dot_prod_scoring.prompt_mlp.out_norm.weight 256
+1 detector.dot_prod_scoring.prompt_proj.bias 256
+1 detector.dot_prod_scoring.prompt_proj.weight 256 256
+1 detector.geometry_encoder.boxes_direct_project.bias 256
+1 detector.geometry_encoder.boxes_direct_project.weight 256 4
+1 detector.geometry_encoder.boxes_pool_project.bias 256
+1 detector.geometry_encoder.boxes_pool_project.weight 256 256 7 7
+1 detector.geometry_encoder.boxes_pos_enc_project.bias 256
+1 detector.geometry_encoder.boxes_pos_enc_project.weight 256 258
+1 detector.geometry_encoder.cls_embed.weight 1 256
+3 detector.geometry_encoder.encode.*.cross_attn_image.in_proj_bias 768
+3 detector.geometry_encoder.encode.*.cross_attn_image.in_proj_weight 768 256
+3 detector.geometry_encoder.encode.*.cross_attn_image.out_proj.bias 256
+3 detector.geometry_encoder.encode.*.cross_attn_image.out_proj.weight 256 256
+3 detector.geometry_encoder.encode.*.linear1.bias 2048
+3 detector.geometry_encoder.encode.*.linear1.weight 2048 256
+3 detector.geometry_encoder.encode.*.linear2.bias 256
+3 detector.geometry_encoder.encode.*.linear2.weight 256 2048
+3 detector.geometry_encoder.encode.*.norm1.bias 256
+3 detector.geometry_encoder.encode.*.norm1.weight 256
+3 detector.geometry_encoder.encode.*.norm2.bias 256
+3 detector.geometry_encoder.encode.*.norm2.weight 256
+3 detector.geometry_encoder.encode.*.norm3.bias 256
+3 detector.geometry_encoder.encode.*.norm3.weight 256
+3 detector.geometry_encoder.encode.*.self_attn.in_proj_bias 768
+3 detector.geometry_encoder.encode.*.self_attn.in_proj_weight 768 256
+3 detector.geometry_encoder.encode.*.self_attn.out_proj.bias 256
+3 detector.geometry_encoder.encode.*.self_attn.out_proj.weight 256 256
+1 detector.geometry_encoder.encode_norm.bias 256
+1 detector.geometry_encoder.encode_norm.weight 256
+1 detector.geometry_encoder.final_proj.bias 256
+1 detector.geometry_encoder.final_proj.weight 256 256
+1 detector.geometry_encoder.img_pre_norm.bias 256
+1 detector.geometry_encoder.img_pre_norm.weight 256
+1 detector.geometry_encoder.label_embed.weight 2 256
+1 detector.geometry_encoder.norm.bias 256
+1 detector.geometry_encoder.norm.weight 256
+1 detector.geometry_encoder.points_direct_project.bias 256
+1 detector.geometry_encoder.points_direct_project.weight 256 2
+1 detector.geometry_encoder.points_pool_project.bias 256
+1 detector.geometry_encoder.points_pool_project.weight 256 256
+1 detector.geometry_encoder.points_pos_enc_project.bias 256
+1 detector.geometry_encoder.points_pos_enc_project.weight 256 256
+1 detector.segmentation_head.cross_attend_prompt.in_proj_bias 768
+1 detector.segmentation_head.cross_attend_prompt.in_proj_weight 768 256
+1 detector.segmentation_head.cross_attend_prompt.out_proj.bias 256
+1 detector.segmentation_head.cross_attend_prompt.out_proj.weight 256 256
+1 detector.segmentation_head.cross_attn_norm.bias 256
+1 detector.segmentation_head.cross_attn_norm.weight 256
+1 detector.segmentation_head.instance_seg_head.bias 256
+1 detector.segmentation_head.instance_seg_head.weight 256 256 1 1
+3 detector.segmentation_head.mask_predictor.mask_embed.layers.*.bias 256
+3 detector.segmentation_head.mask_predictor.mask_embed.layers.*.weight 256 256
+3 detector.segmentation_head.pixel_decoder.conv_layers.*.bias 256
+3 detector.segmentation_head.pixel_decoder.conv_layers.*.weight 256 256 3 3
+3 detector.segmentation_head.pixel_decoder.norms.*.bias 256
+3 detector.segmentation_head.pixel_decoder.norms.*.weight 256
+1 detector.segmentation_head.semantic_seg_head.bias 1
+1 detector.segmentation_head.semantic_seg_head.weight 1 256 1 1
+2 detector.transformer.decoder.bbox_embed.layers.*.bias 256
+1 detector.transformer.decoder.bbox_embed.layers.2.bias 4
+2 detector.transformer.decoder.bbox_embed.layers.*.weight 256 256
+1 detector.transformer.decoder.bbox_embed.layers.2.weight 4 256
+1 detector.transformer.decoder.boxRPB_embed_x.layers.0.bias 256
+1 detector.transformer.decoder.boxRPB_embed_x.layers.1.bias 8
+1 detector.transformer.decoder.boxRPB_embed_x.layers.0.weight 256 2
+1 detector.transformer.decoder.boxRPB_embed_x.layers.1.weight 8 256
+1 detector.transformer.decoder.boxRPB_embed_y.layers.0.bias 256
+1 detector.transformer.decoder.boxRPB_embed_y.layers.1.bias 8
+1 detector.transformer.decoder.boxRPB_embed_y.layers.0.weight 256 2
+1 detector.transformer.decoder.boxRPB_embed_y.layers.1.weight 8 256
+6 detector.transformer.decoder.layers.*.ca_text.in_proj_bias 768
+6 detector.transformer.decoder.layers.*.ca_text.in_proj_weight 768 256
+6 detector.transformer.decoder.layers.*.ca_text.out_proj.bias 256
+6 detector.transformer.decoder.layers.*.ca_text.out_proj.weight 256 256
+6 detector.transformer.decoder.layers.*.catext_norm.bias 256
+6 detector.transformer.decoder.layers.*.catext_norm.weight 256
+6 detector.transformer.decoder.layers.*.cross_attn.in_proj_bias 768
+6 detector.transformer.decoder.layers.*.cross_attn.in_proj_weight 768 256
+6 detector.transformer.decoder.layers.*.cross_attn.out_proj.bias 256
+6 detector.transformer.decoder.layers.*.cross_attn.out_proj.weight 256 256
+6 detector.transformer.decoder.layers.*.linear1.bias 2048
+6 detector.transformer.decoder.layers.*.linear1.weight 2048 256
+6 detector.transformer.decoder.layers.*.linear2.bias 256
+6 detector.transformer.decoder.layers.*.linear2.weight 256 2048
+6 detector.transformer.decoder.layers.*.norm1.bias 256
+6 detector.transformer.decoder.layers.*.norm1.weight 256
+6 detector.transformer.decoder.layers.*.norm2.bias 256
+6 detector.transformer.decoder.layers.*.norm2.weight 256
+6 detector.transformer.decoder.layers.*.norm3.bias 256
+6 detector.transformer.decoder.layers.*.norm3.weight 256
+6 detector.transformer.decoder.layers.*.self_attn.in_proj_bias 768
+6 detector.transformer.decoder.layers.*.self_attn.in_proj_weight 768 256
+6 detector.transformer.decoder.layers.*.self_attn.out_proj.bias 256
+6 detector.transformer.decoder.layers.*.self_attn.out_proj.weight 256 256
+1 detector.transformer.decoder.norm.bias 256
+1 detector.transformer.decoder.norm.weight 256
+1 detector.transformer.decoder.presence_token.weight 1 256
+1 detector.transformer.decoder.presence_token_head.layers.2.bias 1
+2 detector.transformer.decoder.presence_token_head.layers.*.bias 256
+1 detector.transformer.decoder.presence_token_head.layers.2.weight 1 256
+2 detector.transformer.decoder.presence_token_head.layers.*.weight 256 256
+1 detector.transformer.decoder.presence_token_out_norm.bias 256
+1 detector.transformer.decoder.presence_token_out_norm.weight 256
+1 detector.transformer.decoder.query_embed.weight 200 256
+2 detector.transformer.decoder.ref_point_head.layers.*.bias 256
+1 detector.transformer.decoder.ref_point_head.layers.1.weight 256 256
+1 detector.transformer.decoder.ref_point_head.layers.0.weight 256 512
+1 detector.transformer.decoder.reference_points.weight 200 4
+6 detector.transformer.encoder.layers.*.cross_attn_image.in_proj_bias 768
+6 detector.transformer.encoder.layers.*.cross_attn_image.in_proj_weight 768 256
+6 detector.transformer.encoder.layers.*.cross_attn_image.out_proj.bias 256
+6 detector.transformer.encoder.layers.*.cross_attn_image.out_proj.weight 256 256
+6 detector.transformer.encoder.layers.*.linear1.bias 2048
+6 detector.transformer.encoder.layers.*.linear1.weight 2048 256
+6 detector.transformer.encoder.layers.*.linear2.bias 256
+6 detector.transformer.encoder.layers.*.linear2.weight 256 2048
+6 detector.transformer.encoder.layers.*.norm1.bias 256
+6 detector.transformer.encoder.layers.*.norm1.weight 256
+6 detector.transformer.encoder.layers.*.norm2.bias 256
+6 detector.transformer.encoder.layers.*.norm2.weight 256
+6 detector.transformer.encoder.layers.*.norm3.bias 256
+6 detector.transformer.encoder.layers.*.norm3.weight 256
+6 detector.transformer.encoder.layers.*.self_attn.in_proj_bias 768
+6 detector.transformer.encoder.layers.*.self_attn.in_proj_weight 768 256
+6 detector.transformer.encoder.layers.*.self_attn.out_proj.bias 256
+6 detector.transformer.encoder.layers.*.self_attn.out_proj.weight 256 256
+1 tracker.model.image_pe_layer.positional_encoding_gaussian_matrix 2 128
+1 tracker.model.interactive_mask_downsample.bias 1
+1 tracker.model.interactive_mask_downsample.weight 1 1 4 4
+3 tracker.model.interactive_obj_ptr_proj.layers.*.bias 256
+3 tracker.model.interactive_obj_ptr_proj.layers.*.weight 256 256
+1 tracker.model.interactive_sam_mask_decoder.conv_s0.bias 32
+1 tracker.model.interactive_sam_mask_decoder.conv_s0.weight 32 256 1 1
+1 tracker.model.interactive_sam_mask_decoder.conv_s1.bias 64
+1 tracker.model.interactive_sam_mask_decoder.conv_s1.weight 64 256 1 1
+2 tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.*.bias 256
+1 tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.2.bias 4
+2 tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.*.weight 256 256
+1 tracker.model.interactive_sam_mask_decoder.iou_prediction_head.layers.2.weight 4 256
+1 tracker.model.interactive_sam_mask_decoder.iou_token.weight 1 256
+1 tracker.model.interactive_sam_mask_decoder.mask_tokens.weight 4 256
+1 tracker.model.interactive_sam_mask_decoder.obj_score_token.weight 1 256
+4 tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.*.layers.0.bias 256
+4 tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.*.layers.0.weight 256 256
+4 tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.*.layers.1.bias 256
+4 tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.*.layers.1.weight 256 256
+4 tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.*.layers.2.bias 32
+4 tracker.model.interactive_sam_mask_decoder.output_hypernetworks_mlps.*.layers.2.weight 32 256
+1 tracker.model.interactive_sam_mask_decoder.output_upscaling.3.bias 32
+2 tracker.model.interactive_sam_mask_decoder.output_upscaling.*.bias 64
+1 tracker.model.interactive_sam_mask_decoder.output_upscaling.0.weight 256 64 2 2
+1 tracker.model.interactive_sam_mask_decoder.output_upscaling.1.weight 64
+1 tracker.model.interactive_sam_mask_decoder.output_upscaling.3.weight 64 32 2 2
+1 tracker.model.interactive_sam_mask_decoder.pred_obj_score_head.layers.2.bias 1
+2 tracker.model.interactive_sam_mask_decoder.pred_obj_score_head.layers.*.bias 256
+1 tracker.model.interactive_sam_mask_decoder.pred_obj_score_head.layers.2.weight 1 256
+2 tracker.model.interactive_sam_mask_decoder.pred_obj_score_head.layers.*.weight 256 256
+1 tracker.model.interactive_sam_mask_decoder.transformer.final_attn_token_to_image.k_proj.bias 128
+1 tracker.model.interactive_sam_mask_decoder.transformer.final_attn_token_to_image.k_proj.weight 128 256
+1 tracker.model.interactive_sam_mask_decoder.transformer.final_attn_token_to_image.out_proj.bias 256
+1 tracker.model.interactive_sam_mask_decoder.transformer.final_attn_token_to_image.out_proj.weight 256 128
+1 tracker.model.interactive_sam_mask_decoder.transformer.final_attn_token_to_image.q_proj.bias 128
+1 tracker.model.interactive_sam_mask_decoder.transformer.final_attn_token_to_image.q_proj.weight 128 256
+1 tracker.model.interactive_sam_mask_decoder.transformer.final_attn_token_to_image.v_proj.bias 128
+1 tracker.model.interactive_sam_mask_decoder.transformer.final_attn_token_to_image.v_proj.weight 128 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.k_proj.bias 128
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.k_proj.weight 128 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.out_proj.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.out_proj.weight 256 128
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.q_proj.bias 128
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.q_proj.weight 128 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.v_proj.bias 128
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.v_proj.weight 128 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.k_proj.bias 128
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.k_proj.weight 128 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.out_proj.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.out_proj.weight 256 128
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.q_proj.bias 128
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.q_proj.weight 128 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.v_proj.bias 128
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.v_proj.weight 128 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.mlp.lin1.bias 2048
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.mlp.lin1.weight 2048 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.mlp.lin2.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.mlp.lin2.weight 256 2048
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.norm1.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.norm1.weight 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.norm2.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.norm2.weight 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.norm3.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.norm3.weight 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.norm4.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.norm4.weight 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.self_attn.k_proj.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.self_attn.k_proj.weight 256 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.self_attn.out_proj.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.self_attn.out_proj.weight 256 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.self_attn.q_proj.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.self_attn.q_proj.weight 256 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.self_attn.v_proj.bias 256
+2 tracker.model.interactive_sam_mask_decoder.transformer.layers.*.self_attn.v_proj.weight 256 256
+1 tracker.model.interactive_sam_mask_decoder.transformer.norm_final_attn.bias 256
+1 tracker.model.interactive_sam_mask_decoder.transformer.norm_final_attn.weight 256
+1 tracker.model.interactive_sam_prompt_encoder.mask_downscaling.3.bias 16
+1 tracker.model.interactive_sam_prompt_encoder.mask_downscaling.4.bias 16
+1 tracker.model.interactive_sam_prompt_encoder.mask_downscaling.6.bias 256
+2 tracker.model.interactive_sam_prompt_encoder.mask_downscaling.*.bias 4
+1 tracker.model.interactive_sam_prompt_encoder.mask_downscaling.4.weight 16
+1 tracker.model.interactive_sam_prompt_encoder.mask_downscaling.3.weight 16 4 2 2
+1 tracker.model.interactive_sam_prompt_encoder.mask_downscaling.6.weight 256 16 1 1
+1 tracker.model.interactive_sam_prompt_encoder.mask_downscaling.1.weight 4
+1 tracker.model.interactive_sam_prompt_encoder.mask_downscaling.0.weight 4 1 2 2
+1 tracker.model.interactive_sam_prompt_encoder.no_mask_embed.weight 1 256
+1 tracker.model.interactive_sam_prompt_encoder.not_a_point_embed.weight 1 256
+1 tracker.model.interactive_sam_prompt_encoder.pe_layer.positional_encoding_gaussian_matrix 2 128
+4 tracker.model.interactive_sam_prompt_encoder.point_embeddings.*.weight 1 256
+1 tracker.model.interactivity_no_mem_embed 1 1 256
+2 tracker.model.maskmem_backbone.fuser.layers.*.dwconv.bias 256
+2 tracker.model.maskmem_backbone.fuser.layers.*.dwconv.weight 256 1 7 7
+2 tracker.model.maskmem_backbone.fuser.layers.*.gamma 256
+2 tracker.model.maskmem_backbone.fuser.layers.*.norm.bias 256
+2 tracker.model.maskmem_backbone.fuser.layers.*.norm.weight 256
+2 tracker.model.maskmem_backbone.fuser.layers.*.pwconv1.bias 1024
+2 tracker.model.maskmem_backbone.fuser.layers.*.pwconv1.weight 1024 256
+2 tracker.model.maskmem_backbone.fuser.layers.*.pwconv2.bias 256
+2 tracker.model.maskmem_backbone.fuser.layers.*.pwconv2.weight 256 1024
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.9.bias 1024
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.10.bias 1024
+2 tracker.model.maskmem_backbone.mask_downsampler.encoder.*.bias 16
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.6.bias 256
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.7.bias 256
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.12.bias 256
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.3.bias 64
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.4.bias 64
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.10.weight 1024
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.9.weight 1024 256 3 3
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.1.weight 16
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.0.weight 16 32 3 3
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.7.weight 256
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.12.weight 256 1024 1 1
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.6.weight 256 64 3 3
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.4.weight 64
+1 tracker.model.maskmem_backbone.mask_downsampler.encoder.3.weight 64 16 3 3
+1 tracker.model.maskmem_backbone.pix_feat_proj.bias 256
+1 tracker.model.maskmem_backbone.pix_feat_proj.weight 256 256 1 1
+1 tracker.model.maskmem_tpos_enc 7 1 1 256
+1 tracker.model.no_obj_embed_spatial 16 256
+1 tracker.model.no_obj_ptr_linear.bias 256
+1 tracker.model.no_obj_ptr_linear.weight 256 256
+3 tracker.model.obj_ptr_proj.layers.*.bias 256
+3 tracker.model.obj_ptr_proj.layers.*.weight 256 256
+1 tracker.model.obj_ptr_tpos_proj.bias 256
+1 tracker.model.obj_ptr_tpos_proj.weight 256 256
+1 tracker.model.output_invalid_embed 16 256
+1 tracker.model.output_valid_embed 16 256
+1 tracker.model.sam_mask_decoder.conv_s0.bias 32
+1 tracker.model.sam_mask_decoder.conv_s0.weight 32 256 1 1
+1 tracker.model.sam_mask_decoder.conv_s1.bias 64
+1 tracker.model.sam_mask_decoder.conv_s1.weight 64 256 1 1
+2 tracker.model.sam_mask_decoder.iou_prediction_head.layers.*.bias 256
+1 tracker.model.sam_mask_decoder.iou_prediction_head.layers.2.bias 3
+2 tracker.model.sam_mask_decoder.iou_prediction_head.layers.*.weight 256 256
+1 tracker.model.sam_mask_decoder.iou_prediction_head.layers.2.weight 3 256
+1 tracker.model.sam_mask_decoder.iou_token.weight 16 256
+1 tracker.model.sam_mask_decoder.mask_tokens.weight 48 256
+1 tracker.model.sam_mask_decoder.obj_score_token.weight 16 256
+3 tracker.model.sam_mask_decoder.output_hypernetworks_mlps.*.layers.0.bias 256
+3 tracker.model.sam_mask_decoder.output_hypernetworks_mlps.*.layers.0.weight 256 256
+3 tracker.model.sam_mask_decoder.output_hypernetworks_mlps.*.layers.1.bias 256
+3 tracker.model.sam_mask_decoder.output_hypernetworks_mlps.*.layers.1.weight 256 256
+3 tracker.model.sam_mask_decoder.output_hypernetworks_mlps.*.layers.2.bias 32
+3 tracker.model.sam_mask_decoder.output_hypernetworks_mlps.*.layers.2.weight 32 256
+1 tracker.model.sam_mask_decoder.output_upscaling.3.bias 32
+2 tracker.model.sam_mask_decoder.output_upscaling.*.bias 64
+1 tracker.model.sam_mask_decoder.output_upscaling.0.weight 256 64 2 2
+1 tracker.model.sam_mask_decoder.output_upscaling.1.weight 64
+1 tracker.model.sam_mask_decoder.output_upscaling.3.weight 64 32 2 2
+1 tracker.model.sam_mask_decoder.pred_obj_score_head.layers.2.bias 1
+2 tracker.model.sam_mask_decoder.pred_obj_score_head.layers.*.bias 256
+1 tracker.model.sam_mask_decoder.pred_obj_score_head.layers.2.weight 1 256
+2 tracker.model.sam_mask_decoder.pred_obj_score_head.layers.*.weight 256 256
+1 tracker.model.sam_mask_decoder.transformer.final_attn_token_to_image.k_proj.bias 128
+1 tracker.model.sam_mask_decoder.transformer.final_attn_token_to_image.k_proj.weight 128 256
+1 tracker.model.sam_mask_decoder.transformer.final_attn_token_to_image.out_proj.bias 256
+1 tracker.model.sam_mask_decoder.transformer.final_attn_token_to_image.out_proj.weight 256 128
+1 tracker.model.sam_mask_decoder.transformer.final_attn_token_to_image.q_proj.bias 128
+1 tracker.model.sam_mask_decoder.transformer.final_attn_token_to_image.q_proj.weight 128 256
+1 tracker.model.sam_mask_decoder.transformer.final_attn_token_to_image.v_proj.bias 128
+1 tracker.model.sam_mask_decoder.transformer.final_attn_token_to_image.v_proj.weight 128 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.k_proj.bias 128
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.k_proj.weight 128 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.out_proj.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.out_proj.weight 256 128
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.q_proj.bias 128
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.q_proj.weight 128 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.v_proj.bias 128
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_image_to_token.v_proj.weight 128 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.k_proj.bias 128
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.k_proj.weight 128 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.out_proj.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.out_proj.weight 256 128
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.q_proj.bias 128
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.q_proj.weight 128 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.v_proj.bias 128
+2 tracker.model.sam_mask_decoder.transformer.layers.*.cross_attn_token_to_image.v_proj.weight 128 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.mlp.lin1.bias 2048
+2 tracker.model.sam_mask_decoder.transformer.layers.*.mlp.lin1.weight 2048 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.mlp.lin2.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.mlp.lin2.weight 256 2048
+2 tracker.model.sam_mask_decoder.transformer.layers.*.norm1.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.norm1.weight 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.norm2.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.norm2.weight 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.norm3.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.norm3.weight 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.norm4.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.norm4.weight 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.self_attn.k_proj.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.self_attn.k_proj.weight 256 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.self_attn.out_proj.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.self_attn.out_proj.weight 256 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.self_attn.q_proj.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.self_attn.q_proj.weight 256 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.self_attn.v_proj.bias 256
+2 tracker.model.sam_mask_decoder.transformer.layers.*.self_attn.v_proj.weight 256 256
+1 tracker.model.sam_mask_decoder.transformer.norm_final_attn.bias 256
+1 tracker.model.sam_mask_decoder.transformer.norm_final_attn.weight 256
+4 tracker.model.transformer.encoder.layers.*.cross_attn_k_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.cross_attn_k_proj.weight 256 256
+4 tracker.model.transformer.encoder.layers.*.cross_attn_out_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.cross_attn_out_proj.weight 256 256
+4 tracker.model.transformer.encoder.layers.*.cross_attn_q_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.cross_attn_q_proj.weight 256 256
+4 tracker.model.transformer.encoder.layers.*.cross_attn_v_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.cross_attn_v_proj.weight 256 256
+4 tracker.model.transformer.encoder.layers.*.image_cross_attn_k_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.image_cross_attn_k_proj.weight 256 256
+4 tracker.model.transformer.encoder.layers.*.image_cross_attn_q_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.image_cross_attn_q_proj.weight 256 256
+4 tracker.model.transformer.encoder.layers.*.linear1.bias 2048
+4 tracker.model.transformer.encoder.layers.*.linear1.weight 2048 256
+4 tracker.model.transformer.encoder.layers.*.linear2.bias 256
+4 tracker.model.transformer.encoder.layers.*.linear2.weight 256 2048
+4 tracker.model.transformer.encoder.layers.*.norm1.bias 256
+4 tracker.model.transformer.encoder.layers.*.norm1.weight 256
+4 tracker.model.transformer.encoder.layers.*.norm2.bias 256
+4 tracker.model.transformer.encoder.layers.*.norm2.weight 256
+4 tracker.model.transformer.encoder.layers.*.norm3.bias 256
+4 tracker.model.transformer.encoder.layers.*.norm3.weight 256
+4 tracker.model.transformer.encoder.layers.*.self_attn_k_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.self_attn_k_proj.weight 256 256
+4 tracker.model.transformer.encoder.layers.*.self_attn_out_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.self_attn_out_proj.weight 256 256
+4 tracker.model.transformer.encoder.layers.*.self_attn_q_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.self_attn_q_proj.weight 256 256
+4 tracker.model.transformer.encoder.layers.*.self_attn_v_proj.bias 256
+4 tracker.model.transformer.encoder.layers.*.self_attn_v_proj.weight 256 256
+1 tracker.model.transformer.encoder.norm.bias 256
+1 tracker.model.transformer.encoder.norm.weight 256
