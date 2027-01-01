@@ -1151,7 +1151,7 @@ Muse Glimmer 30B (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`).
 | `NS_MG_CHUNK` | 2048 rows when they fit beside the weights and a session, else 1024 or 512 | a prompt pass's rows (at least 16) (--opt-chunk) | llm museglimmer |
 | `NS_MG_KV_EXACT` | none | the full-attention layers (comma-separated layer numbers, of 3 7 .. 51) whose caches stay exact halves under NS_KV_QUANT (`none`: none) (--opt-kv-exact) | llm museglimmer |
 | `NS_MG_KV_CENTER` | unset (not centred) | under NS_KV_QUANT, the full-attention layers' keys less their calibrated means before they are quantized: a float32 file [full layers][kv heads][128] from `tooling/kv-center.py` (exact for the attention, which has no sink) (--opt-kv-center) | llm museglimmer |
-| `NS_MG_DRAFT` | the smallest dflash-*.gguf beside the model | the DFlash drafter's GGUF (--opt-draft) | llm museglimmer |
+| `NS_MG_DRAFT` | the smallest dflash-*.gguf beside the model, else a Basalt pack's own | the DFlash drafter's GGUF, or `pack`: the drafter a Basalt pack holds (--opt-draft) | llm museglimmer |
 | `NS_MG_DRAFTS` | 15 (the drafter's block less one) | tokens drafted a step (0: none) (--opt-drafts) | llm museglimmer |
 | `NS_MG_TREE` | 16 | draft trees: a step verifies up to N drafted nodes (2..32) built from DFlash2's selector lattice in one tree-attention pass, verified exactly; 0 or 1: the drafts' one line as before (--opt-tree; docs/ports/muse-glimmer-1.5.md "Draft trees") | llm museglimmer |
 | `NS_MG_ECHO` | off | 1: the draft trees' echo - the conversation's earlier continuations of the last tokens (a match of 3+) as fixed children (--opt-echo) | llm museglimmer |
@@ -1181,6 +1181,15 @@ Muse Glimmer 30B (`llm/museglimmer`, its kernels `kernels/llm/museglimmer`).
 | `NS_MG_IMAGE_TOKENS` | 1024 | the most positions a picture takes (4 to 4096; larger pictures are scaled down to fit; transformers allows 4096) | llm museglimmer |
 | `NS_MG_VISION_DUMP` | off | Debug: PREFIX - the tower's stream after the embedding and some blocks, the shuffled rows and the picture's rows as raw float32 (`PREFIX.NAME.f32`) | llm museglimmer |
 | `NS_MG_VISION_F32` | off | Debug: 1 runs the vision tower's matrices and products in float32 (a check of the half path; slower) | llm museglimmer |
+| `NS_MGN` | 1 | A Basalt pack of Muse Glimmer 1.5 (`.basalt`, docs/ports/muse-glimmer-1.5-nvfp4.md): its products from its own silo, kernels/llm/museglimmernvfp4; 0 (also `NS_SILO=0`): the plain path - every matrix expanded to half and multiplied by the shared GEMM, slow, the check (`--opt-nvfp4-silo`) | llm museglimmer (a pack) |
+| `NS_MGN_A8` | 1 | With `NS_MGN`: a prompt pass's products (more than 32 rows) W8A8 - the folded weights and the activations rounded to int8, a scale every 256 inputs of a row; 0: exact half weights and half activations in the shared GEMM (`--opt-nvfp4-a8`) | llm museglimmer (a pack) |
+| `NS_MGN_ATTN` | 1 | With `NS_MGN`: a prompt pass's attention (more than 32 rows, half or tq8 caches) by the pack's silo - the keys and values unpacked a segment of 16K at a time into the matrix unit's operand order, 16 rows of a head a thread with their queries and sums in registers; 0: the museglimmer silo's (`--opt-nvfp4-attn`) | llm museglimmer (a pack) |
+| `NS_MGN_ATTN_P0` | 40000 | The longest prompt `nextsycl llm kernels PACK` (Muse Glimmer's) checks and times the prompt attention after | llm kernels |
+| `NS_MGN_CHECK` | 1 | 0: `nextsycl llm kernels PACK` (Muse Glimmer's) runs its timings without its checks | llm kernels |
+| `NS_MGN_HASH` | unset | Set: `nextsycl llm kernels PACK` prints a hash of each checked matrix's float32 values, which reference/museglimmernvfp4/decode.py computes from the file on its own | llm kernels |
+| `NS_MGN_LAYERS` | 4 | The layers `nextsycl llm kernels PACK` loads and times its products over (more: colder caches) | llm kernels |
+| `NS_MGN_SPLITS` | 0 | `nextsycl llm kernels PACK` times the few-row products at these splits of a group's inputs over threads (comma-separated; 0: the silo's own choice) | llm kernels |
+| `NS_MGN_TIMES` | 1 | 0: `nextsycl llm kernels PACK` checks only, no timings | llm kernels |
 | `NS_MG_PROFILE` | off | Debug: 1 times every kernel (the queue drained before and after each) and lists them after the run | llm museglimmer |
 | `NS_INK2_CHUNK` | 2048 rows when they fit beside the weights and a session, else 1024 or 512 | a prompt pass's rows (more than 16) (--opt-chunk) | llm inkling2 |
 | `NS_INK2_KV_EXACT` | 5 | the full-attention slots (comma-separated, of 5 11 17 23 29 35 41 47) whose caches stay exact halves under NS_KV_QUANT; `none`: every one quantized (docs/ports/inkling2.md "KV quantization": slot 5 alone moved the distributions as much as all eight) (--opt-kv-exact) | llm inkling2 |

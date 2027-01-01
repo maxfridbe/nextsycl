@@ -23,7 +23,7 @@ use nextsycl_llm::{Checkpoint, CheckpointState, Decoder, DecoderState, Engine, E
 pub const ARCH: &str = "muse-glimmer";
 
 pub const OPTIONS: &[EngineOption] = &[
-    EngineOption { name: "draft", env: "NS_MG_DRAFT", value: "FILE", help: "the DFlash drafter's GGUF (default: the smallest dflash-*.gguf beside the model)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "draft", env: "NS_MG_DRAFT", value: "FILE", help: "the DFlash drafter's GGUF (default: the smallest dflash-*.gguf beside the model), or pack: the one a Basalt pack holds", at: nextsycl_llm::At::Load },
     EngineOption { name: "drafts", env: "NS_MG_DRAFTS", value: "N", help: "tokens drafted a step (default the drafter's block less one: 15; 0: none)", at: nextsycl_llm::At::Load },
     EngineOption { name: "kv-quant", env: "NS_KV_QUANT", value: "off|tq8|tq6|tq4|kNvM", help: "the full-attention layers' caches as TurboQuant rows (keys / values at N / M bits; crates/kvquant, docs/kv-quant.md) or exact halves (off)", at: nextsycl_llm::At::Load },
     EngineOption { name: "kv-exact", env: "NS_MG_KV_EXACT", value: "LAYERS", help: "full-attention layers (comma-separated layer numbers) whose caches stay exact halves under kv-quant (none: none; default the engine's DEFAULT_KV_EXACT)", at: nextsycl_llm::At::Load },
@@ -40,6 +40,9 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "plan", env: "NS_MG_PLAN", value: "soft|net", help: "who prices a draft tree's children: the selector's softmax (soft, default) or Sneo's fitted planner (net)", at: nextsycl_llm::At::Load },
     EngineOption { name: "tree-grow", env: "NS_MG_TREE_GROW", value: "A,B,C|off", help: "a draft tree grows past 8, 16 and 24 nodes only for a next node worth more than these (default with the planner 0.01,0.03,0.05; off: the tree-floor rule)", at: nextsycl_llm::At::Load },
     EngineOption { name: "sel-scale", env: "NS_MG_SEL_SCALE", value: "0|1", help: "the DFlash2 selector's logits through the target's multiplier and cap first (1; default 0: raw, as llama.cpp)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "nvfp4-silo", env: "NS_MGN", value: "0|1", help: "a Basalt NVFP4 pack (.basalt): its products from its own silo, kernels/llm/museglimmernvfp4 (1, default), or every matrix expanded to half for the shared GEMM (0: slow, the check)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "nvfp4-a8", env: "NS_MGN_A8", value: "0|1", help: "a Basalt NVFP4 pack: a prompt pass's products W8A8 - weights and activations in int8, a scale every 256 inputs (1, default) - or with exact half weights and half activations (0)", at: nextsycl_llm::At::Load },
+    EngineOption { name: "nvfp4-attn", env: "NS_MGN_ATTN", value: "0|1", help: "a Basalt NVFP4 pack: a prompt pass's attention by the pack's silo (1, default: the keys and values unpacked a segment at a time, queries and sums in registers) or by the museglimmer silo (0)", at: nextsycl_llm::At::Load },
 ];
 
 pub fn kind() -> EngineKind {
@@ -141,7 +144,7 @@ impl Engine for engine::MuseGlimmer<'_> {
         let exact = engine::kv_exact_layers();
         let center = engine::kv_center_tag();
         let kv = self.kvq.map_or("f16-kv".to_string(), |q| if exact.is_empty() { format!("{q}{center}-kv") } else { format!("{q}{center}-kv-exact{exact:?}") });
-        format!("museglimmer {kv} nsmg-2 chunk={}{}", self.prefill_chunk(), if self.has_draft() { " dflash" } else { "" })
+        format!("museglimmer {kv} nsmg-2 chunk={}{}{}", self.prefill_chunk(), if self.has_draft() { " dflash" } else { "" }, self.pack_tag())
     }
     fn session(&self, max_ctx: usize) -> Result<Session> {
         Ok(Session::new(engine::MuseGlimmer::session(self, max_ctx)?))

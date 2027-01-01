@@ -91,6 +91,9 @@ pub enum GType {
     /// FP8 E4M3 codes one a value (a Basalt pack's hyper-connection rows, `basalt.rs`: their scale a row is a tensor of its
     /// own). Not a ggml type: no file code maps to it, the number is ours
     E4M3,
+    /// NVFP4 with its codes and its scales apart (Basalt's `NVFP4_PLANES`, its files' code 45: `basalt::planes`), 36 bytes a 64
+    /// values as NVFP4's blocks. Not a ggml type: the number is ours
+    Nvfp4Planes,
 }
 
 impl GType {
@@ -180,6 +183,7 @@ impl GType {
             Fp8B32 => 44,
             Ptq1_0 => 143,
             E4M3 => 1043,
+            Nvfp4Planes => 1045,
         }
     }
 
@@ -199,7 +203,7 @@ impl GType {
             Q8_1 => (32, 36),
             IQ4NL => (32, 18),
             MXFP4 => (32, 17),
-            NVFP4 => (64, 36),
+            NVFP4 | Nvfp4Planes => (64, 36),
             MXFP8 => (32, 33),
             Q2_0 => (64, 18),
             Ptq1_0 => (128, 28),
@@ -277,6 +281,7 @@ impl GType {
             VqBlob => "VQ_BLOB",
             Fp8B32 => "FP8_32X32",
             E4M3 => "E4M3",
+            Nvfp4Planes => "NVFP4_PLANES",
             Ptq1_0 => "PTQ1_0",
         }
     }

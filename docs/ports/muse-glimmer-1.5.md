@@ -3,7 +3,8 @@
 mrfakename's abliterated GGUFs of Meta's Muse Glimmer 1.5 30B
 ([mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF](https://huggingface.co/mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF),
 revision `765cb7ae`, Apache-2.0; the original: meta-models/Muse-Glimmer-1.5-30B, created 2026-12-10) on the
-`museglimmer` engine, with Meta's DFlash2 drafter and the vision tower (mmproj). Tested on the B70 only.
+`museglimmer` engine, with Meta's DFlash2 drafter and the vision tower (mmproj). Tested on the B70 only. Meta's NVFP4 release of the same model (Basalt's
+pack), measured against the INT4 file here: [muse-glimmer-1.5-nvfp4.md](muse-glimmer-1.5-nvfp4.md).
 
 ## What 1.5 changes against 1.0
 

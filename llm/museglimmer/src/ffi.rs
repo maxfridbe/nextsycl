@@ -56,6 +56,9 @@ pub struct Api {
     pub vit_heads: unsafe extern "C" fn(G, *const f32, *mut f32, i64, i64, i64, c_int) -> c_int,
     pub softmax_rows: unsafe extern "C" fn(G, *mut f32, i64, i64, f32) -> c_int,
     pub vit_shuffle: unsafe extern "C" fn(G, *const f32, *const i32, *mut f32, i64, i64) -> c_int,
+    // ink.h (the inkling2 engine's): n values of NVFP4 blocks (type 40) as float32 or half - a Basalt pack's plain path
+    pub nvfp4_f32: unsafe extern "C" fn(G, c_int, P, i64, *mut f32) -> c_int,
+    pub nvfp4_f16: unsafe extern "C" fn(G, c_int, P, i64, *mut u16) -> c_int,
 }
 
 // SAFETY: function pointers into the library, which stays loaded for the process.
@@ -109,6 +112,8 @@ pub fn api() -> nextsycl_core::Result<&'static Api> {
             layer_norm: sym!("ns_layer_norm"),
             gemm_batch: sym!("ns_gemm_batch"),
             gemm_batch_nn: sym!("ns_gemm_batch_nn"),
+            nvfp4_f32: sym!("ns_ink2_dequant"),
+            nvfp4_f16: sym!("ns_ink2_dequant_f16"),
             gather: sym!("ns_gather"),
             expand_f16: sym!("ns_mg_expand_f16"),
             expand_f32: sym!("ns_mg_expand_f32"),
@@ -289,6 +294,108 @@ pub fn silo() -> nextsycl_core::Result<Option<&'static Silo>> {
             qkv_rope: opt!("ns_mg_qkv_rope"),
             xq_s: opt!("ns_mg_xq_s"),
             post_rms_xq_r: opt!("ns_mg_post_rms_xq_r"),
+        }))
+    })
+    .as_ref()
+    .map(|s| s.as_ref())
+    .map_err(|e| nextsycl_core::Error(e.clone()))
+}
+
+/// The second silo: the products of Basalt's NVFP4 pack of this model (kernels/llm/museglimmernvfp4/silo/mgn.h,
+/// dist/silo/libnextsycl-museglimmernvfp4.so; `pack.rs`)
+pub const PACK_SILO: &str = "museglimmernvfp4";
+
+/// The forms the products take activations in (mgn.h)
+pub const TILES: c_int = 0;
+pub const INT8: c_int = 1;
+pub const HALF: c_int = 2;
+/// the rows a few-row product takes (mgn.h's MGN_FEW)
+pub const FEW: usize = 32;
+
+pub struct PackFns {
+    pub path: std::path::PathBuf,
+    /// (rows, cols)
+    pub supported: unsafe extern "C" fn(i64, i64) -> c_int,
+    pub bytes: unsafe extern "C" fn(i64, i64) -> usize,
+    /// (planes, their rows, cols, row map (device; nullable), rows, dst, dst's cols, the first of them)
+    pub pack: unsafe extern "C" fn(G, P, i64, i64, *const i32, i64, M, i64, i64) -> c_int,
+    /// (repacked, rows, cols, out)
+    pub unpack_f32: unsafe extern "C" fn(G, P, i64, i64, *mut f32) -> c_int,
+    pub decode_f32: unsafe extern "C" fn(G, P, i64, i64, *mut f32) -> c_int,
+    pub f16: unsafe extern "C" fn(G, P, i64, i64, *mut u16) -> c_int,
+    /// (form, cols, rows)
+    pub x_bytes: unsafe extern "C" fn(c_int, i64, i64) -> usize,
+    pub x_scales_at: unsafe extern "C" fn(i64, i64) -> usize,
+    /// (form, a, a's row stride, b, b's row stride, op: 0 a, 1 a sigmoid(b), 2 silu(a) b, xa, cols, rows)
+    pub x: unsafe extern "C" fn(G, c_int, *const f32, i64, *const f32, i64, c_int, M, i64, i64) -> c_int,
+    /// (form, x, norm weight, eps, xa, rows, C)
+    pub rms_x: unsafe extern "C" fn(G, c_int, *const f32, *const f32, f32, M, i64, i64) -> c_int,
+    /// (form, out, post norm weight, its eps, x, next norm weight, its eps, xa, rows, C)
+    pub post_rms_x: unsafe extern "C" fn(G, c_int, *const f32, *const f32, f32, *mut f32, *const f32, f32, M, i64, i64) -> c_int,
+    /// (repacked, matrix scale, xa, y, cols, rows, activation rows, split)
+    pub mv: unsafe extern "C" fn(G, P, f32, P, *mut f32, i64, i64, i64, c_int) -> c_int,
+    /// (gate | up repacked, matrix scale, xa, the activation as tiles, cols, rows, activation rows, split)
+    pub gu: unsafe extern "C" fn(G, P, f32, P, M, i64, i64, i64, c_int) -> c_int,
+    /// (rows, cols)
+    pub w8_bytes: unsafe extern "C" fn(i64, i64) -> usize,
+    pub w8_scales_at: unsafe extern "C" fn(i64, i64) -> usize,
+    /// (repacked, matrix scale, rows, cols, int8 form)
+    pub w8: unsafe extern "C" fn(G, P, f32, i64, i64, M) -> c_int,
+    /// (int8 form, xa, y, y's row stride, cols, rows, activation rows, act)
+    pub gemm8: unsafe extern "C" fn(G, P, P, *mut f32, i64, i64, i64, i64, c_int) -> c_int,
+    /// (T, Hq, Hkv, D)
+    pub pattn_supported: unsafe extern "C" fn(i64, i64, i64, i64) -> c_int,
+    /// (T, Hq, Hkv, p0, win): bytes
+    pub pattn_scratch: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> i64,
+    /// (q, kc, vc, key and value centroids (nullable: half caches), T, Hq, Hkv, cap, p0, win, out, scratch)
+    #[allow(clippy::type_complexity)]
+    pub pattn: unsafe extern "C" fn(G, *const f32, P, P, *const f32, *const f32, i64, i64, i64, i64, i64, i64, *mut f32, M) -> c_int,
+}
+
+/// The pack's silo (None: not built, or NS_SILO=0 - the plain path)
+pub fn pack_silo() -> nextsycl_core::Result<Option<&'static PackFns>> {
+    static S: OnceLock<std::result::Result<Option<PackFns>, String>> = OnceLock::new();
+    S.get_or_init(|| {
+        let Some(lib) = nextsycl_core::silo(PACK_SILO).map_err(|e| e.0)? else { return Ok(None) };
+        // (NS_SILO_NAME - a card's `silo:` - puts one library in every silo's place: another library is not this one)
+        if lib.symbol("ns_mgn_mv").is_null() {
+            return Ok(None);
+        }
+        macro_rules! sym {
+            ($name:literal) => {{
+                let p = lib.symbol($name);
+                if p.is_null() {
+                    return Err(format!("{}: no {} (rebuild it: ./build.sh kernels)", lib.path.display(), $name));
+                }
+                // SAFETY: the symbol is declared in mgn.h with the field's signature.
+                #[allow(clippy::missing_transmute_annotations)]
+                unsafe {
+                    std::mem::transmute::<*mut c_void, _>(p)
+                }
+            }};
+        }
+        Ok(Some(PackFns {
+            path: lib.path.clone(),
+            supported: sym!("ns_mgn_supported"),
+            bytes: sym!("ns_mgn_bytes"),
+            pack: sym!("ns_mgn_pack"),
+            unpack_f32: sym!("ns_mgn_unpack_f32"),
+            decode_f32: sym!("ns_mgn_decode_f32"),
+            f16: sym!("ns_mgn_f16"),
+            x_bytes: sym!("ns_mgn_x_bytes"),
+            x_scales_at: sym!("ns_mgn_x_scales_at"),
+            x: sym!("ns_mgn_x"),
+            rms_x: sym!("ns_mgn_rms_x"),
+            post_rms_x: sym!("ns_mgn_post_rms_x"),
+            mv: sym!("ns_mgn_mv"),
+            gu: sym!("ns_mgn_gu"),
+            w8_bytes: sym!("ns_mgn_w8_bytes"),
+            w8_scales_at: sym!("ns_mgn_w8_scales_at"),
+            w8: sym!("ns_mgn_w8"),
+            gemm8: sym!("ns_mgn_gemm8"),
+            pattn_supported: sym!("ns_mgn_pattn_supported"),
+            pattn_scratch: sym!("ns_mgn_pattn_scratch"),
+            pattn: sym!("ns_mgn_pattn"),
         }))
     })
     .as_ref()

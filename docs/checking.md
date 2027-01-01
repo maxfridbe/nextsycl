@@ -24,8 +24,9 @@
   conversation, error bars over conversations. The rows scored run as generation's few-row passes (`--rows` at a time), the rest
   as prompt passes. `nextsycl llm quality --pair A.tsv B.tsv`: two models on the same rows, their difference with its error
   (a run in parts: `A1.tsv,A2.tsv`). Read two models with the same tool on the same rows, never against a figure measured elsewhere.
-- `nextsycl llm kernels PACK.basalt`: the NVFP4 pack's silo (docs/ports/qwen4-nvfp4.md) against plain decodes and float32
-  products: repacking bit for bit, errors, a row's result alone against the same row in a wider pass, times.
+- `nextsycl llm kernels PACK.basalt`: an NVFP4 pack's silo (Qwen4-35B-A3B's, docs/ports/qwen4-nvfp4.md; Muse Glimmer 1.5's,
+  docs/ports/muse-glimmer-1.5-nvfp4.md) against plain decodes and float32 products: repacking bit for bit, errors, a row's result alone
+  against the same row in a wider pass, times.
 - `NS_PROFILE=1 nextsycl llm generate ...`: seconds per section, the GPU synced at each boundary; `NS_PROFILE=gpu`: device
   timestamps instead (no syncs - the honest view of decode, where sections are tens of microseconds).
 - `NS_PIPE_TRACE=1`: each pipeline stage's time a chunk and the GPUs' free VRAM; `NS_VRAM_GUARD_GIB=G`: a prompt read

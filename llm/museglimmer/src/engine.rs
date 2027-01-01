@@ -31,6 +31,8 @@ const DEFAULT_KV_QUANT: Option<&str> = Some("tq8");
 
 #[path = "vit.rs"]
 mod vit;
+#[path = "pack.rs"]
+pub(crate) mod pack;
 
 fn e(x: impl std::fmt::Display) -> Error {
     Error(x.to_string())
@@ -98,8 +100,12 @@ impl Geometry {
             swa,
             logit_scale: fl("logit_scale").unwrap_or(1.0),
             softcap: fl("final_logit_softcapping").unwrap_or(0.0),
-            // shapes are outermost first: [vocab, n_embd]
-            vocab: f.tensor("token_embd.weight").map(|t| t.dims()[0] as usize).ok_or("no token_embd.weight")?,
+            // shapes are outermost first: [vocab, n_embd] (a Basalt pack's rows are padded to whole tiles: its vocabulary is a setting)
+            vocab: {
+                let t = f.tensor("token_embd.weight").ok_or("no token_embd.weight")?;
+                let rows = t.dims()[0] as usize;
+                if t.ty == GType::Nvfp4Planes { u("vocab_size")?.min(rows) } else { rows }
+            },
             ctx: u("context_length").unwrap_or(131_072),
         };
         if g.head != 128 || !g.heads.is_multiple_of(g.heads_kv) || !(g.heads / g.heads_kv).is_multiple_of(4) {
@@ -134,12 +140,14 @@ pub struct Mat {
     pub scales: Option<DevBuf>,
     /// Q4_K or Q6_K repacked by the silo a row at a time (kq.cpp): `buf` its rows
     pub kr: bool,
+    /// a Basalt pack's NVFP4 matrix (pack.rs)
+    pub nv: Option<pack::Nv>,
 }
 
 impl Mat {
-    /// Its decode products take the silo's split Q8 rows
+    /// Its decode products take activations made in the silo's form (split Q8 rows; a pack's silo: its own)
     fn packed(&self) -> bool {
-        self.scales.is_some() || self.kr
+        self.scales.is_some() || self.kr || self.nv.is_some_and(|n| n.tiled)
     }
 }
 
@@ -252,6 +260,8 @@ struct Dflash {
     dev: usize,
     /// DFlash2's candidate selector (1.5's drafter): the block's tokens walked over each row's top candidates
     selector: Option<Selector>,
+    /// a Basalt pack's own drafter: its projections NVFP4, their activations in the pack's silo's forms
+    nv: bool,
 }
 
 /// DFlash2's candidate selector (llama.cpp's build_dflash2_selector and the walk in common/speculative.cpp): each draft
@@ -303,16 +313,20 @@ fn draft_count() -> Option<usize> {
     std::env::var("NS_MG_DRAFTS").ok().and_then(|v| v.parse().ok())
 }
 
-/// NS_MG_DRAFT: the drafter's GGUF; else the dflash-*.gguf beside the model (its smallest)
+/// NS_MG_DRAFT: the drafter's GGUF, or `pack` for the one a Basalt pack holds; else the dflash-*.gguf beside the model (its smallest), or
+/// a pack's own
 fn draft_path(f: &Gguf) -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("NS_MG_DRAFT") {
-        return Some(p.into());
+    let own = || pack::is_pack(f).then(|| f.paths.first().cloned()).flatten();
+    match std::env::var("NS_MG_DRAFT") {
+        Ok(p) if p == "pack" => return own(),
+        Ok(p) => return Some(p.into()),
+        Err(_) => {}
     }
     let dir = f.paths.first()?.parent()?;
     let mut v: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("dflash-") && n.ends_with(".gguf"))).collect();
     v.sort_by_key(|p| std::fs::metadata(p).map_or(u64::MAX, |m| m.len()));
-    v.into_iter().next()
+    v.into_iter().next().or_else(own)
 }
 
 /// A conversation's state in host memory: per layer its caches' positions still seen (the window's, or all)
@@ -605,6 +619,9 @@ pub struct MuseGlimmer<'g> {
     k: &'static ffi::Api,
     /// the silo's tuned kernels (kernels/llm/museglimmer/silo), None: the shared ones throughout
     silo: Option<&'static ffi::Silo>,
+    /// a Basalt NVFP4 pack: its silo (kernels/llm/museglimmernvfp4/silo; None: a GGUF, or the pack's plain path) and its embedding
+    pack: Option<pack::Pack>,
+    pack_embd: Option<pack::Embd>,
     layers: Vec<Layer>,
     /// ones for the token embedding's RMS norm (no weight)
     ones: DevBuf,
@@ -726,6 +743,11 @@ impl<'g> MuseGlimmer<'g> {
             Some(s) => format!("museglimmer: tuned kernels from its silo {} (Q8_0 repacked)", s.path.display()),
             None => "museglimmer: no silo - the shared kernels".into(),
         });
+        let is_pack = pack::is_pack(f);
+        let pk = if is_pack { pack::silo_on(silo.is_some(), log)? } else { None };
+        if is_pack && f.arch_meta("attention.post_norm_epsilon").and_then(|v| v.as_f64()).is_some_and(|v| (v as f32 - POST_EPS).abs() > 1e-12) {
+            return Err(e("post norms of another epsilon than 1e-8"));
+        }
         // the full-attention layers' caches: TurboQuant rows (NS_KV_QUANT, the silo's kernels; crates/kvquant) or exact halves
         let kvq = nextsycl_kvquant::from_env(DEFAULT_KV_QUANT).map_err(e)?;
         if let Some(q) = kvq {
@@ -750,7 +772,8 @@ impl<'g> MuseGlimmer<'g> {
             }
         }
         let embd = f.tensor("token_embd.weight").ok_or_else(|| e("no token_embd.weight"))?.clone();
-        let weights: u64 = f.tensors.iter().filter(|t| t.name != "token_embd.weight").map(|t| t.bytes).sum();
+        // (a pack holds a drafter too, `dflash.*`: counted with the drafter when it is the one loaded)
+        let weights: u64 = f.tensors.iter().filter(|t| t.name != "token_embd.weight" && !t.name.starts_with("dflash.")).map(|t| t.bytes).sum();
         let layer_w: Vec<u64> = (0..g.layers).map(|l| {
             let p = format!("blk.{l}.");
             f.tensors.iter().filter(|t| t.name.starts_with(&p)).map(|t| t.bytes).sum()
@@ -758,6 +781,20 @@ impl<'g> MuseGlimmer<'g> {
         let head_w = weights - layer_w.iter().sum::<u64>();
         // the drafter: drafts on, the silo there (its products), its file found
         let mut dfile: Option<Box<Gguf>> = match (draft && draft_count() != Some(0), silo, draft_path(f)) {
+            (true, Some(_), Some(p)) if is_pack && f.paths.first() == Some(&p) => match (pk, nextsycl_gguf::basalt::drafter(f)) {
+                (Some(_), Ok(Some(d))) => {
+                    log("museglimmer: the pack's own DFlash2 drafter".into());
+                    Some(Box::new(d))
+                }
+                (_, Err(x)) => {
+                    log(format!("museglimmer: the pack's drafter is not read ({}); no drafts", x.0));
+                    None
+                }
+                _ => {
+                    log("museglimmer: no drafter in the pack, or no silo for it; no drafts".into());
+                    None
+                }
+            },
             (true, Some(_), Some(p)) => match Gguf::open(&p) {
                 Ok(d) if d.architecture() == "dflash" => {
                     log(format!("museglimmer: the DFlash drafter {}", p.display()));
@@ -806,6 +843,9 @@ impl<'g> MuseGlimmer<'g> {
         // NS_MG_DRAFT_FC_WHOLE=1: room for the whole fc as before 2026-12-03
         let fc_whole = if std::env::var("NS_MG_DRAFT_FC_WHOLE").is_ok_and(|v| v == "1") { d_targets * g.n_embd * g.n_embd } else { 0 };
         let w16_bytes = [g.n_ff * g.n_embd, g.heads * g.head * g.n_embd, fc_whole].into_iter().max().unwrap_or(0) * 2;
+        // (a pack's prompts: gate | up in int8 with its scales)
+        // SAFETY: arithmetic only.
+        let w16_bytes = pk.map_or(0, |p| unsafe { (p.p.w8_bytes)(2 * g.n_ff as i64, g.n_embd as i64) }).max(w16_bytes);
         // a pass's target features and the injection's work beside the arena
         let feat = |c: usize, dr: bool| if dr && d_targets > 0 { c * (d_targets + 4) * g.n_embd * 4 } else { 0 };
         let mut free = Vec::with_capacity(gpus.len());
@@ -921,6 +961,13 @@ impl<'g> MuseGlimmer<'g> {
         let mut layers = Vec::with_capacity(g.layers);
         for l in 0..g.layers {
             let gpu = &gpus[layer_dev[l]];
+            if is_pack {
+                layers.push(pack::load_layer(f, gpu, &g, l, pk, &mut loaded)?);
+                if l % 13 == 12 {
+                    log(format!("museglimmer: layer {} of {} ({:.1} GiB, {:.0} s)", l + 1, g.layers, gib(loaded), t0.elapsed().as_secs_f64()));
+                }
+                continue;
+            }
             let n = |s: &str| format!("blk.{l}.{s}.weight");
             // with the silo: q | k | v | gate and gate | up stacked, repacked once each
             let (mut own, mut qkvg, mut gu) = (Vec::new(), None, None);
@@ -970,10 +1017,15 @@ impl<'g> MuseGlimmer<'g> {
                 log(format!("museglimmer: layer {} of {} ({:.1} GiB, {:.0} s)", l + 1, g.layers, gib(loaded), t0.elapsed().as_secs_f64()));
             }
         }
-        let output_norm = vec_mat(f, &lastg, k, silo, "output_norm.weight", &mut loaded)?.buf;
-        let output = vec_mat(f, &lastg, k, silo, if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, &mut loaded)?;
+        let (output_norm, output) = if is_pack {
+            pack::load_head(f, &lastg, &g, pk, &mut loaded)?
+        } else {
+            (vec_mat(f, &lastg, k, silo, "output_norm.weight", &mut loaded)?.buf,
+             vec_mat(f, &lastg, k, silo, if f.tensor("output.weight").is_some() { "output.weight" } else { "token_embd.weight" }, &mut loaded)?)
+        };
+        let pack_embd = if is_pack { Some(pack::load_embd(f)?) } else { None };
         let dflash = match &dfile {
-            Some(d) => Some(load_dflash(d, &g, &gpus[d_dev], d_dev, k, silo.ok_or_else(|| e("drafts need the silo"))?, &mut loaded)?),
+            Some(d) => Some(load_dflash(d, &g, &gpus[d_dev], d_dev, k, silo.ok_or_else(|| e("drafts need the silo"))?, pk, &mut loaded)?),
             None => None,
         };
         let drafts = dflash.as_ref().map_or(0, |d| draft_count().unwrap_or(d.block - 1).min(d.block - 1));
@@ -1046,7 +1098,7 @@ impl<'g> MuseGlimmer<'g> {
                          context)", kvq.map_or("exact (half; NS_KV_QUANT=off)".to_string(), |q| format!("TurboQuant {q} (NS_KV_QUANT)")), full.len(),
                         if exact.is_empty() { String::new() } else { format!("; layers {exact:?} exact (NS_MG_KV_EXACT)") }, per_token as f64 / 1024.0));
         }
-        Ok(MuseGlimmer { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(Vec::new()), k, silo, layers, ones, output_norm, output, embd, chunk,
+        Ok(MuseGlimmer { g, file: f, devs, layer_dev, cur: 0.into(), staging: Mutex::new(Vec::new()), k, silo, pack: pk, pack_embd, layers, ones, output_norm, output, embd, chunk,
                          work: Mutex::new(()), prof: std::env::var("NS_MG_PROFILE").is_ok_and(|v| v == "1").then(|| Mutex::new(Default::default())), dflash,
                          drafts, xq_ok, load_s,
                          load_bytes: loaded, vision, kvq, maxv: MAXV.into(), tree: TreeCfg::from_env(), costs: Mutex::new(Costs::default()) })
@@ -1079,12 +1131,27 @@ impl<'g> MuseGlimmer<'g> {
             out.push(format!("[tree steps {ts}: {:.1} nodes, {:.2} tokens kept a step (mean accepted length), rows moved in {:.0}%, built in {:.2} ms, the echo's deep tree in {:.0}%]",
                              f(&TREE_NODES), f(&TREE_KEPT), 100.0 * f(&TREE_MOVED), T_TREE.load(Relaxed) as f64 / 1e6 / ts as f64, 100.0 * f(&DEEP_STEPS)));
         }
+        // (a pack: how full its passes' arena got; what did not fit came from the driver, each time)
+        for d in self.devs.iter().filter(|_| self.pack.is_some()) {
+            out.push(format!("[arena on {}: {} MiB, {} used at the most, {} buffers past it]", d.gpu.name, d.arena.len() >> 20, d.arena.peak.load(Relaxed) >> 20,
+                             d.arena.spills.load(Relaxed)));
+        }
         let Some(p) = &self.prof else { return out };
         let m = p.lock().unwrap();
         let mut v: Vec<_> = m.iter().collect();
         v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         out.extend(v.iter().map(|(n, (s, c))| format!("[profile {n:<16} {s:>8.3} s {c:>8} calls {:>8.3} ms/token]", s * 1000.0 / (tokens + 1) as f64)));
         out
+    }
+
+    /// The prompt cache's words for a Basalt pack's keys and values and its own drafter's ("" for a GGUF's)
+    pub fn pack_tag(&self) -> String {
+        let kv = match (&self.pack_embd, self.pack) {
+            (None, _) => "",
+            (_, Some(p)) if p.a8 => " nvfp4-w8a8",
+            _ => " nvfp4",
+        };
+        format!("{kv}{}", if self.dflash.as_ref().is_some_and(|d| d.nv) { " nvfp4-dflash" } else { "" })
     }
 
     pub fn load_seconds(&self) -> f64 {
@@ -1160,6 +1227,9 @@ impl<'g> MuseGlimmer<'g> {
     /// y [t, w.rows] = x [t, w.cols] . W^T; `xq`: x already in the silo's split Q8 layout (decode rows)
     fn matmul(&self, w: &Mat, x: &DevBuf, xq: Option<&DevBuf>, t: usize, y: &DevBuf) -> Result<()> {
         let k = self.k;
+        if let Some(nv) = w.nv {
+            return self.matmul_pack(w, nv, x, xq, t, y);
+        }
         let (n, kk) = (w.rows as i64, w.cols as i64);
         let (rows, cols) = (w.rows, w.cols);
         if w.ty == GType::F32 {
@@ -1251,6 +1321,13 @@ impl<'g> MuseGlimmer<'g> {
     /// The tokens' embeddings [t, n_embd] (their rows read from the file, expanded on the GPU)
     fn embed(&self, tokens: &[u32]) -> Result<DevBuf> {
         let g = &self.g;
+        if let Some(m) = &self.pack_embd {
+            let x = self.embed_pack(m, tokens)?;
+            if tokens.iter().any(|t| vision::is_image(*t)) {
+                self.put_images(tokens, &x)?;
+            }
+            return Ok(x);
+        }
         let row = self.embd.ty.bytes(g.n_embd as u64).ok_or_else(|| e("the embedding's row size"))? as usize;
         let mut raw = vec![0u8; tokens.len() * row];
         for (i, t) in tokens.iter().enumerate() {
@@ -1317,7 +1394,7 @@ impl<'g> MuseGlimmer<'g> {
         // the joined kernels (fuse.cpp): q / k norms and rotations, v and the caches' store in one launch from the stacked
         // product's rows in place, the gate quantized from there too (the same bits)
         let joined = match (&a.qkvg, xq, self.silo) {
-            (Some(all), Some(_), Some(s)) if fuse_on() && a.o.packed() && t <= self.maxv() => s.qkv_rope.zip(s.xq_s).map(|f| (all, f)),
+            (Some(all), Some(_), Some(s)) if fuse_on() && a.o.packed() && self.joined(t) => s.qkv_rope.map(|f| (all, f)).filter(|_| s.xq_s.is_some() || self.pack.is_some()),
             _ => None,
         };
         // (the stacked rows and their stride, for the joined kernels)
@@ -1375,7 +1452,7 @@ impl<'g> MuseGlimmer<'g> {
         // kernel
         let tq_layer = self.kvq.is_some() && self.silo.is_some() && self.dev().tq.is_some() && layer_tq(g, l, self.kvq);
         let stored = match (&stacked, joined) {
-            (Some((y, ys)), Some((_, (qkv, _)))) => {
+            (Some((y, ys)), Some((_, qkv))) => {
                 let dp = tt.map_or(std::ptr::null(), |(_, tab, _)| tab.ptr() as *const i32);
                 let (kp, vp) = if tq_layer { (std::ptr::null_mut(), std::ptr::null_mut()) } else { (kc.ptr(), vc.ptr()) };
                 // SAFETY: y [t, ys] (q, k, v, gate columns), the depths (nullable) on the device, q [t, qd], k / v [t, kd], the
@@ -1425,6 +1502,7 @@ impl<'g> MuseGlimmer<'g> {
                     self.op("attention tree tq", || (s.tq_attn_tree)(self.raw(), kb, vb, q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
                                                                    cap as i64, p0 as i64, win, att.fp(), part.fp(), kt, vt, tr.dep.as_ptr(),
                                                                    tab.ptr() as *const i32))?;
+                } else if self.attn_pack(&q, kc, vc, Some(tabs), t, cap, p0, win, &att)? {
                 } else if (s.attn_prompt_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0 {
                     self.op("attention tq", || (s.tq_attn_prompt)(self.raw(), kb, vb, q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64,
                                                                  cap as i64, p0 as i64, win, att.fp(), kt, vt))?;
@@ -1443,6 +1521,7 @@ impl<'g> MuseGlimmer<'g> {
                     let part = self.arena().f32((s.attn_tree_scratch)(t as i64, hq as i64, hk as i64, d as i64, p0 as i64, win, tr.dep.as_ptr()) as usize)?;
                     self.op("attention tree", || (s.attn_tree)(self.raw(), q.fp(), kc.ptr(), vc.ptr(), t as i64, hq as i64, hk as i64, d as i64, cap as i64,
                                                                p0 as i64, win, att.fp(), part.fp(), tr.dep.as_ptr(), tab.ptr() as *const i32))?;
+                } else if self.attn_pack(&q, kc, vc, None, t, cap, p0, win, &att)? {
                 } else {
                 match self.silo.filter(|s| (s.attn_prompt_supported)(t as i64, hq as i64, hk as i64, d as i64) != 0) {
                     // the silo's flash attention on XMX (prompt rows)
@@ -1467,20 +1546,14 @@ impl<'g> MuseGlimmer<'g> {
         }
         tap(&format!("attn_out-{l}"), &att)?;
         let out = self.arena().f32(t * g.n_embd)?;
-        match self.silo.filter(|_| t <= self.maxv() && a.o.packed()) {
-            Some(s) => {
-                // the gate applied as the output projection's input is quantized
-                // SAFETY: arithmetic only.
-                let xo = self.arena().bytes(unsafe { (s.xq_bytes)(qd as i64, t as i64) })?;
-                match (&stacked, joined) {
-                    (Some((y, ys)), Some((_, (_, xqs)))) => {
-                        // SAFETY: att [t, qd]; the gate's columns of the stacked rows y [t, ys] in place -> att * sigmoid(gate) in the split Q8 form.
-                        self.op("gate xq silo", || unsafe {
-                            xqs(self.raw(), att.fp(), qd as i64, y.fp().add(qd + 2 * kd), *ys as i64, 1, xo.ptr(), qd as i64, t as i64)
-                        })?;
-                    }
-                    // SAFETY: att and gate [t, qd] -> att * sigmoid(gate) in the split Q8 form.
-                    _ => self.op("gate xq silo", || unsafe { (s.xq)(self.raw(), att.fp(), gate.fp(), 1, xo.ptr(), qd as i64, t as i64) })?,
+        match self.silo.filter(|_| self.joined(t) && a.o.packed()) {
+            Some(_) => {
+                // the gate applied as the output projection's input is made in its products' form
+                let xo = self.arena().bytes(self.act_bytes(qd, t))?;
+                match &stacked {
+                    // SAFETY: the gate's columns of the stacked rows y [t, ys], in place.
+                    Some((y, ys)) => self.act_x(att.fp(), qd, unsafe { y.fp().add(qd + 2 * kd) }, *ys, 1, &xo, qd, t)?,
+                    None => self.act_x(att.fp(), qd, gate.fp(), qd, 1, &xo, qd, t)?,
                 }
                 self.matmul(&a.o, &att, Some(&xo), t, &out)?;
             }
@@ -1499,14 +1572,20 @@ impl<'g> MuseGlimmer<'g> {
     fn post_norm(&self, out: &DevBuf, w: &DevBuf, x: &DevBuf, next: &DevBuf, eps: f32, h: &DevBuf, t: usize, into: Option<&DevBuf>)
                  -> Result<Option<DevBuf>> {
         let ne = self.g.n_embd;
-        match self.silo.filter(|_| t <= self.maxv() && self.xq_ok) {
+        match self.silo.filter(|_| self.joined(t) && self.xq_ok) {
             Some(s) => {
-                // SAFETY: arithmetic only.
-                let bytes = unsafe { (s.xq_bytes)(ne as i64, t as i64) };
+                let bytes = self.act_bytes(ne, t);
                 let xq = match into {
                     Some(b) => b.view(0, bytes)?,
                     None => self.arena().bytes(bytes)?,
                 };
+                if let Some(p) = self.pack {
+                    // SAFETY: out and x [t, ne], the weights ne floats -> x updated, the next norm in the pack's form.
+                    self.op("post rms x form", || unsafe {
+                        (p.p.post_rms_x)(self.raw(), p.form(t), out.fp(), w.fp(), POST_EPS, x.fp(), next.fp(), eps, xq.ptr(), t as i64, ne as i64)
+                    })?;
+                    return Ok(Some(xq));
+                }
                 // (the joined form: a row's elements in registers, the same bits)
                 let f = s.post_rms_xq_r.filter(|_| fuse_on() && ne <= 8192).unwrap_or(s.post_rms_xq);
                 // SAFETY: out and x [t, ne], the weights ne floats -> x updated, the next norm's split Q8 form.
@@ -1530,10 +1609,14 @@ impl<'g> MuseGlimmer<'g> {
     /// x [t, n_embd] normed by w: as floats into h, or (decode rows with the silo) straight to its split Q8 form
     fn norm_in(&self, x: &DevBuf, w: &DevBuf, h: &DevBuf, t: usize) -> Result<Option<DevBuf>> {
         let ne = self.g.n_embd;
-        match self.silo.filter(|_| t <= self.maxv() && self.xq_ok) {
+        match self.silo.filter(|_| self.joined(t) && self.xq_ok) {
             Some(s) => {
-                // SAFETY: arithmetic only.
-                let xq = self.arena().bytes(unsafe { (s.xq_bytes)(ne as i64, t as i64) })?;
+                let xq = self.arena().bytes(self.act_bytes(ne, t))?;
+                if let Some(p) = self.pack {
+                    // SAFETY: x [t, ne], w ne floats -> the normed rows in the pack's form.
+                    self.op("rms x form", || unsafe { (p.p.rms_x)(self.raw(), p.form(t), x.fp(), w.fp(), self.g.eps, xq.ptr(), t as i64, ne as i64) })?;
+                    return Ok(Some(xq));
+                }
                 // SAFETY: x [t, ne], w ne floats -> the normed rows' split Q8 form.
                 self.op("rms xq silo", || unsafe { (s.rms_xq)(self.raw(), x.fp(), w.fp(), std::ptr::null_mut(), xq.ptr(), t as i64, ne as i64, self.g.eps) })?;
                 Ok(Some(xq))
@@ -1549,6 +1632,19 @@ impl<'g> MuseGlimmer<'g> {
     #[allow(clippy::too_many_arguments)]
     fn ffn(&self, ly: &Layer, xq: Option<DevBuf>, h: &DevBuf, fg: &DevBuf, fu: &DevBuf, out: &DevBuf, t: usize) -> Result<()> {
         let g = &self.g;
+        if let (Some(p), Some(gu), Some(xa)) = (self.pack, &ly.gu, &xq) {
+            match p.form(t) {
+                ffi::INT8 => return self.ffn_pack8(gu, &ly.ffn_down, xa, out, t),
+                ffi::TILES => return self.ffn_pack(gu, &ly.ffn_down, xa, h, out, t),
+                _ => {}
+            }
+            let y = self.arena().f32(t * gu.rows)?;
+            self.matmul(gu, h, Some(xa), t, &y)?;
+            let xd = self.arena().bytes(self.act_bytes(g.n_ff, t))?;
+            // SAFETY: y [t, 2 n_ff]: the gate's columns then the up's.
+            self.act_x(y.fp(), gu.rows, unsafe { y.fp().add(g.n_ff) }, gu.rows, 2, &xd, g.n_ff, t)?;
+            return self.matmul(&ly.ffn_down, h, Some(&xd), t, out);
+        }
         let joined = self.silo.and_then(|s| s.xq_s).filter(|_| fuse_on() && t > 1 && ly.ffn_down.packed());
         let (gv, uv) = match (&ly.gu, &xq) {
             (Some(all), Some(q)) if joined.is_some() => {
@@ -1676,8 +1772,10 @@ impl<'g> MuseGlimmer<'g> {
         self.rms(&emb, &self.ones, &x, t, ne, g.eps)?;
         tap("embd_norm", &x)?;
         let mut h = self.arena().f32(t * ne)?;
-        let mut ffn_g = self.arena().f32(t * g.n_ff)?;
-        let mut ffn_u = self.arena().f32(t * g.n_ff)?;
+        // (a pack's silo keeps gate | up as one matrix: no rows of theirs apart)
+        let nf = if self.pack.is_some() { 1 } else { t * g.n_ff };
+        let mut ffn_g = self.arena().f32(nf)?;
+        let mut ffn_u = self.arena().f32(nf)?;
         let mut pending: Option<DevBuf> = None;
         // the drafter's input: the rows' hidden states going into its target layers, side by side
         let feats = match &self.dflash {
@@ -1685,13 +1783,17 @@ impl<'g> MuseGlimmer<'g> {
             None => None,
         };
         let mut held: Vec<(usize, DevBuf)> = Vec::new();
+        // a pack's prompt passes run the joined path too: one buffer a GPU for the rows a layer leaves the next (a new one a layer, as the few
+        // rows of a decode pass take them, would be 0.7 to 1.4 GB of a 2,048-row pass's arena)
+        let mut left: Option<DevBuf> = None;
         for (l, (ly, (kc, vc, cap))) in self.layers.iter().zip(s.layers.iter()).enumerate() {
             // the next GPU's layers: the rows cross over, its own buffers for them
             if self.layer_dev[l] != self.cur.load(std::sync::atomic::Ordering::Relaxed) {
                 x = self.hop(&x, self.layer_dev[l])?;
                 h = self.arena().f32(t * ne)?;
-                ffn_g = self.arena().f32(t * g.n_ff)?;
-                ffn_u = self.arena().f32(t * g.n_ff)?;
+                ffn_g = self.arena().f32(nf)?;
+                ffn_u = self.arena().f32(nf)?;
+                left = None;
             }
             if let (Some(d), Some(f)) = (&self.dflash, &feats) {
                 // arrived on the drafter's GPU: the features taken on the GPUs before come over (the hop has waited)
@@ -1710,11 +1812,14 @@ impl<'g> MuseGlimmer<'g> {
                 }
             }
             // where this layer's last step leaves the next layer's normed input (outside this layer's share of the arena)
-            let dec = self.silo.filter(|_| t <= self.maxv());
-            let carry = match dec {
-                // SAFETY: arithmetic only.
-                Some(sl) => Some(self.arena().bytes(unsafe { (sl.xq_bytes)(ne as i64, t as i64) })?),
-                None => None,
+            // (the layer reads what the one before left before it leaves its own)
+            if self.pack.is_some() && left.is_none() {
+                left = Some(self.arena().bytes(self.act_bytes(ne, t))?);
+            }
+            let carry = match (self.silo.filter(|_| self.joined(t)), &left) {
+                (_, Some(b)) => Some(b.view(0, b.len)?),
+                (Some(_), None) => Some(self.arena().bytes(self.act_bytes(ne, t))?),
+                (None, None) => None,
             };
             let mark = self.arena().mark();
             // the attention's normed input: made by the layer before (its last step) when it could
@@ -1835,8 +1940,9 @@ impl<'g> MuseGlimmer<'g> {
         self.on(d.dev);
         let gx = self.arena().f32(t * ne)?;
         self.matmul(&d.fc, f, None, t, &gx)?;
-        let gn = self.arena().f32(t * ne)?;
-        let gq = match self.silo.filter(|_| t <= self.maxv()) {
+        let gn = self.arena().f32(if d.nv { 1 } else { t * ne })?;
+        let gq = match self.silo.filter(|_| d.nv || t <= self.maxv()) {
+            Some(_) if d.nv => Some(self.act_rms(&gx, &d.enc_norm, d.eps, ne, t)?),
             Some(sl) => {
                 // SAFETY: arithmetic only.
                 let xq = self.arena().bytes(unsafe { (sl.xq_bytes)(ne as i64, t as i64) })?;
@@ -1883,6 +1989,9 @@ impl<'g> MuseGlimmer<'g> {
         let x = self.embed(&toks)?;
         let (qd, kd) = (d.heads * g.head, d.heads_kv * g.head);
         let xq_of = |src: &DevBuf, w: &DevBuf| -> Result<DevBuf> {
+            if d.nv {
+                return self.act_rms(src, w, d.eps, ne, rows);
+            }
             // SAFETY: arithmetic only.
             let xq = self.arena().bytes(unsafe { (sl.xq_bytes)(ne as i64, rows as i64) })?;
             // SAFETY: src [rows, ne], w ne floats -> the normed rows' split Q8 form.
@@ -1904,6 +2013,11 @@ impl<'g> MuseGlimmer<'g> {
             let dynm = self.arena().f32(rows * pm.rows)?;
             self.matmul(pm, &hn, None, rows, &dynm)?;
             let hc = conv(&hn, &dynm, base, cv, 0)?;
+            if d.nv {
+                let xa = self.arena().bytes(self.act_bytes(ne, rows))?;
+                self.act_x(hc.fp(), ne, std::ptr::null(), 0, 0, &xa, ne, rows)?;
+                return Ok((xa, Some(dynm)));
+            }
             // SAFETY: arithmetic only.
             let xq = self.arena().bytes(unsafe { (sl.xq_bytes)(ne as i64, rows as i64) })?;
             // SAFETY: hc [rows, ne] -> its split Q8 form.
@@ -1951,10 +2065,17 @@ impl<'g> MuseGlimmer<'g> {
             let (fg, fu) = (self.arena().f32(rows * g.n_ff)?, self.arena().f32(rows * g.n_ff)?);
             self.matmul(&dl.gate, &x, Some(&fq), rows, &fg)?;
             self.matmul(&dl.up, &x, Some(&fq), rows, &fu)?;
-            // SAFETY: arithmetic only.
-            let xd = self.arena().bytes(unsafe { (sl.xq_bytes)(g.n_ff as i64, rows as i64) })?;
-            // SAFETY: gate and up [rows, n_ff] -> silu(gate) * up in the split Q8 form.
-            self.op("draft swiglu xq", || unsafe { (sl.xq)(self.raw(), fg.fp(), fu.fp(), 2, xd.ptr(), g.n_ff as i64, rows as i64) })?;
+            let xd = if d.nv {
+                let xa = self.arena().bytes(self.act_bytes(g.n_ff, rows))?;
+                self.act_x(fg.fp(), g.n_ff, fu.fp(), g.n_ff, 2, &xa, g.n_ff, rows)?;
+                xa
+            } else {
+                // SAFETY: arithmetic only.
+                let xd = self.arena().bytes(unsafe { (sl.xq_bytes)(g.n_ff as i64, rows as i64) })?;
+                // SAFETY: gate and up [rows, n_ff] -> silu(gate) * up in the split Q8 form.
+                self.op("draft swiglu xq", || unsafe { (sl.xq)(self.raw(), fg.fp(), fu.fp(), 2, xd.ptr(), g.n_ff as i64, rows as i64) })?;
+                xd
+            };
             let o = self.arena().f32(rows * ne)?;
             self.matmul(&dl.down, &fg, Some(&xd), rows, &o)?;
             let o = match (&dl.conv, &fdyn) {
@@ -2522,19 +2643,19 @@ fn vec_mat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, silo: Option<&ffi::Silo>, nam
         // SAFETY: src holds the tensor, out its elements as float32.
         ffi::check(unsafe { (k.dequant)(gpu.raw(), t.ty.code() as i32, src.ptr(), rows * cols, out.fp()) }, name)?;
         gpu.sync()?;
-        return Ok(Mat { buf: out, ty: GType::F32, rows, cols, scales: None, kr: false });
+        return Ok(Mat { buf: out, ty: GType::F32, rows, cols, scales: None, kr: false, nv: None });
     }
     if let (GType::Q8_0, Some(s), true) = (t.ty, silo, cols.is_multiple_of(32)) {
         // the matrix owns its repacked memory (its quants first), its scales a view of it
         let (own, m) = pack(gpu, s, &raw, rows, cols, name)?;
-        return Ok(Mat { buf: own, ty: t.ty, rows, cols, scales: m.scales, kr: false });
+        return Ok(Mat { buf: own, ty: t.ty, rows, cols, scales: m.scales, kr: false, nv: None });
     }
     if let Some(s) = silo.filter(|s| t.dims().len() == 2 && rows.is_multiple_of(16) && unsafe { (s.kr_supported)(t.ty.code() as c_int, cols as i64) } != 0) {
         return kpack(gpu, s, t.ty, &raw, rows, cols, name);
     }
     let buf = DevBuf::new(gpu, raw.len())?;
     buf.write(0, &raw)?;
-    Ok(Mat { buf, ty: t.ty, rows, cols, scales: None, kr: false })
+    Ok(Mat { buf, ty: t.ty, rows, cols, scales: None, kr: false, nv: None })
 }
 
 /// Q8_0 blocks of `rows` x `cols` repacked by the silo: the memory, and the matrix as a view of it
@@ -2547,7 +2668,7 @@ fn pack(gpu: &Arc<Gpu>, s: &ffi::Silo, raw: &[u8], rows: usize, cols: usize, nam
     // SAFETY: src holds the matrix's Q8_0 blocks, own its repacked size.
     ffi::check(unsafe { (s.q8r_pack)(gpu.raw(), src.ptr(), rows as i64, cols as i64, own.ptr()) }, name)?;
     gpu.sync()?;
-    let m = Mat { buf: own.view(0, rows * cols)?, ty: GType::Q8_0, rows, cols, scales: Some(own.view(at, rows * (cols / 32) * 2)?), kr: false };
+    let m = Mat { buf: own.view(0, rows * cols)?, ty: GType::Q8_0, rows, cols, scales: Some(own.view(at, rows * (cols / 32) * 2)?), kr: false, nv: None };
     Ok((own, m))
 }
 
@@ -2561,7 +2682,7 @@ fn kpack(gpu: &Arc<Gpu>, s: &ffi::Silo, ty: GType, raw: &[u8], rows: usize, cols
     // SAFETY: src holds the matrix's blocks, own its repacked rows.
     ffi::check(unsafe { (s.kr_pack)(gpu.raw(), ty.code() as c_int, src.ptr(), rows as i64, cols as i64, own.ptr()) }, name)?;
     gpu.sync()?;
-    Ok(Mat { buf: own, ty, rows, cols, scales: None, kr: true })
+    Ok(Mat { buf: own, ty, rows, cols, scales: None, kr: true, nv: None })
 }
 
 /// Matrices of the same width stacked (their rows one after another) and repacked as one: the memory, the whole, and
@@ -2598,10 +2719,10 @@ fn pack_stack(f: &Gguf, gpu: &Arc<Gpu>, s: &ffi::Silo, names: &[String], loaded:
         let mut parts = Vec::with_capacity(shapes.len());
         let mut r0 = 0;
         for (r, _) in &shapes {
-            parts.push(Mat { buf: m.buf.view(r0 * rb, r * rb)?, ty, rows: *r, cols, scales: None, kr: true });
+            parts.push(Mat { buf: m.buf.view(r0 * rb, r * rb)?, ty, rows: *r, cols, scales: None, kr: true, nv: None });
             r0 += r;
         }
-        let whole = Mat { buf: m.buf.view(0, rows * rb)?, ty, rows, cols, scales: None, kr: true };
+        let whole = Mat { buf: m.buf.view(0, rows * rb)?, ty, rows, cols, scales: None, kr: true, nv: None };
         return Ok(Some((m.buf, whole, parts)));
     }
     let (own, whole) = pack(gpu, s, &raw, rows, cols, &names[0])?;
@@ -2609,7 +2730,7 @@ fn pack_stack(f: &Gguf, gpu: &Arc<Gpu>, s: &ffi::Silo, names: &[String], loaded:
     let mut parts = Vec::with_capacity(shapes.len());
     let mut r0 = 0;
     for (r, _) in &shapes {
-        parts.push(Mat { buf: own.view(q + r0 * cols, r * cols)?, ty: GType::Q8_0, rows: *r, cols, scales: Some(own.view(sc + r0 * (cols / 32) * 2, r * (cols / 32) * 2)?), kr: false });
+        parts.push(Mat { buf: own.view(q + r0 * cols, r * cols)?, ty: GType::Q8_0, rows: *r, cols, scales: Some(own.view(sc + r0 * (cols / 32) * 2, r * (cols / 32) * 2)?), kr: false, nv: None });
         r0 += r;
     }
     Ok(Some((own, whole, parts)))
@@ -2646,6 +2767,7 @@ fn draft_native(s: &ffi::Silo, ty: GType, rows: usize, cols: usize) -> bool {
 fn draft_bytes(s: Option<&ffi::Silo>, t: &nextsycl_gguf::Tensor) -> u64 {
     let (rows, cols) = (t.dims()[0] as usize, t.dims()[1..].iter().product::<u64>() as usize);
     match s {
+        _ if t.ty == GType::Nvfp4Planes => t.bytes,
         // SAFETY: arithmetic only.
         Some(s) if t.ty != GType::Q8_0 && draft_native(s, t.ty, rows, cols) => (rows * unsafe { (s.kr_row_bytes)(t.ty.code() as c_int, cols as i64) }) as u64,
         _ => (rows * cols) as u64 * 17 / 16,
@@ -2677,11 +2799,20 @@ fn dmat(f: &Gguf, gpu: &Arc<Gpu>, k: &ffi::Api, s: &ffi::Silo, name: &str, loade
     ffi::check(unsafe { (s.q8r_from_f32)(gpu.raw(), fl.fp(), rows as i64, cols as i64, own.ptr()) }, name)?;
     gpu.sync()?;
     let scales = own.view(at, rows * (cols / 32) * 2)?;
-    Ok(Mat { buf: own, ty: GType::Q8_0, rows, cols, scales: Some(scales), kr: false })
+    Ok(Mat { buf: own, ty: GType::Q8_0, rows, cols, scales: Some(scales), kr: false, nv: None })
 }
 
 /// The DFlash drafter from its file, on GPU `dev` (the target's last)
-fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api, s: &ffi::Silo, loaded: &mut u64) -> Result<Dflash> {
+#[allow(clippy::too_many_arguments)]
+fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api, s: &ffi::Silo, pk: Option<pack::Pack>, loaded: &mut u64) -> Result<Dflash> {
+    // a Basalt pack's own (`basalt::drafter`): its projections NVFP4, for the pack's silo
+    let nv = pk.filter(|_| f.tensor("fc.0.weight").is_some());
+    let proj_mat = |name: &str, loaded: &mut u64| -> Result<Mat> {
+        match nv {
+            Some(p) => pack::draft_matrix(f, gpu, p, name.trim_end_matches(".weight"), loaded),
+            None => dmat(f, gpu, k, s, name, loaded),
+        }
+    };
     let u = |key: &str| f.arch_meta(key).and_then(|v| v.as_u64()).map(|v| v as usize).ok_or_else(|| e(format!("the drafter has no dflash.{key}")));
     let fl = |key: &str| f.arch_meta(key).and_then(|v| v.as_f64()).map(|v| v as f32).ok_or_else(|| e(format!("the drafter has no dflash.{key}")));
     let targets: Vec<usize> = f.arch_meta("target_layers").and_then(|v| v.as_array()).ok_or_else(|| e("the drafter has no dflash.target_layers"))?
@@ -2711,13 +2842,13 @@ fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api,
             q_norm: vec_mat(f, gpu, k, None, &n("attn_q_norm"), loaded)?.buf,
             k_norm: vec_mat(f, gpu, k, None, &n("attn_k_norm"), loaded)?.buf,
             ffn_norm: vec_mat(f, gpu, k, None, &n("ffn_norm"), loaded)?.buf,
-            q: dmat(f, gpu, k, s, &n("attn_q"), loaded)?,
-            k: dmat(f, gpu, k, s, &n("attn_k"), loaded)?,
-            v: dmat(f, gpu, k, s, &n("attn_v"), loaded)?,
-            o: dmat(f, gpu, k, s, &n("attn_output"), loaded)?,
-            gate: dmat(f, gpu, k, s, &n("ffn_gate"), loaded)?,
-            up: dmat(f, gpu, k, s, &n("ffn_up"), loaded)?,
-            down: dmat(f, gpu, k, s, &n("ffn_down"), loaded)?,
+            q: proj_mat(&n("attn_q"), loaded)?,
+            k: proj_mat(&n("attn_k"), loaded)?,
+            v: proj_mat(&n("attn_v"), loaded)?,
+            o: proj_mat(&n("attn_output"), loaded)?,
+            gate: proj_mat(&n("ffn_gate"), loaded)?,
+            up: proj_mat(&n("ffn_up"), loaded)?,
+            down: proj_mat(&n("ffn_down"), loaded)?,
             conv: if f.tensor(&format!("blk.{l}.attn_conv_base")).is_some() {
                 let base = |x: &str, loaded: &mut u64| -> Result<DevBuf> {
                     let b = vec_mat(f, gpu, k, None, &format!("blk.{l}.{x}"), loaded)?;
@@ -2740,7 +2871,10 @@ fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api,
             },
         });
     }
-    let fc = dmat(f, gpu, k, s, "fc.weight", loaded)?;
+    let fc = match nv {
+        Some(p) => pack::draft_fc(f, gpu, p, targets.len(), loaded)?,
+        None => dmat(f, gpu, k, s, "fc.weight", loaded)?,
+    };
     if fc.cols != targets.len() * g.n_embd || fc.rows != g.n_embd {
         return Err(e(format!("the drafter's fc is {} x {}", fc.rows, fc.cols)));
     }
@@ -2779,5 +2913,6 @@ fn load_dflash(f: &Gguf, g: &Geometry, gpu: &Arc<Gpu>, dev: usize, k: &ffi::Api,
         block: u("block_size").unwrap_or(16),
         mask,
         dev,
+        nv: nv.is_some(),
     })
 }

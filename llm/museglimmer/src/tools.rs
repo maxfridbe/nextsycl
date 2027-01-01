@@ -36,6 +36,10 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 
 pub fn kernels(model: &Path, gpu: usize) -> Result<(), String> {
     let e = |x: nextsycl_core::Error| x.0;
+    // Basalt's NVFP4 pack: its own silo's checks
+    if nextsycl_gguf::basalt::is_basalt(model) {
+        return crate::engine::pack::check::kernels(model, gpu);
+    }
     let g = nextsycl_core::Gpu::open(gpu).map_err(e)?;
     let k = ffi::api().map_err(e)?;
     let s = ffi::silo().map_err(e)?.ok_or("the silo is not built")?;

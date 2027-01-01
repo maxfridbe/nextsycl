@@ -1,0 +1,36 @@
+# Muse Glimmer 1.5 30B Heretic NVFP4, a Basalt pack (the B70 alone, its own DFlash2 drafter, pictures) - NOT REGISTERED: measured on hardac1 on
+# 2026-12-31, never served. An option beside museglimmer_museglimmer_30b_int4q4k_muse-glimmer-1.5-abliterated-b70, not a replacement for it.
+# model card (model-cards/README.md). Port notes, checks and every run: docs/ports/muse-glimmer-1.5-nvfp4.md.
+id: museglimmer_museglimmernvfp4_30b_nvfp4_muse-glimmer-1.5-heretic-b70
+kind: llm
+family: Muse
+released: 2026-12-10             # Hugging Face createdAt of meta-models/Muse-Glimmer-1.5-30B (the original model)
+tags: [uncensored, draft]      # the pack's own DFlash2 drafter is on through env (NS_MG_DRAFT), not a draft role the page can see
+arch: muse-glimmer.1.5           # a .basalt file (crates/gguf/src/basalt.rs), run by the museglimmer engine
+base_model: Muse-Glimmer-1.5-30B   # image.describe: the language model it is
+license: apache-2.0
+commercial: true
+license_note: 'Meta''s Muse Glimmer 1.5 30B NVFP4 is Apache-2.0 (meta-models/Muse-Glimmer-1.5-30B-NVFP4; Meta''s usage policy unchanged); L3Digital''s Heretic pack of it states the same. Refusals are removed: lawful use is on the user.'
+title: Muse Glimmer 1.5 30B Heretic NVFP4 (the B70 alone, its own DFlash2 drafter, pictures; not registered)
+summary: 'Meta''s NVFP4 release of Muse Glimmer 1.5, uncensored, an option beside the INT4 card: on the B70 it reads prompts 1.7 to 2.7 times as fast (pp 2,575 against 1,325 at 15K tokens) and writes 9 to 15% faster without drafts, 5 to 27% with its own drafter (chat tg 84 against 80, a 900-token edit 293 against 243). Measured on hardac1 and not registered; top-1 agreement with the original model is 93.5% for Meta''s NVFP4 against 92.1% for its INT4, measured on Meta''s unmodified releases, not on these uncensored files.'
+about: 'Meta''s dense agentic Muse Glimmer 1.5 30B (52 layers of gated attention, 39 over a 2,048 window, 13 full; a dense SwiGLU; a 1M-token context) in Meta''s own NVFP4 release (4-bit floats, a small-float scale every 16 values), laid out by Basalt, its refusals removed by L3Digital. The museglimmer engine reads the file as it is and runs its products in a second silo (kernels/llm/museglimmernvfp4): the NVFP4 scale folded into the weight, exact in half, so the matrix unit adds across the scale groups; prompts in int8. Meta''s DFlash2 drafter, in the pack too, drafts 15 tokens a step, verified exactly; pictures through the INT4 card''s vision tower. Its text differs from the INT4 card''s: another file of the same model, its refusals removed another way.'
+gpus: '0'
+vram_gib: 24.5                  # measured: the most in use with both sessions open, drafting
+ctx: '1048576,32768'
+tools: true
+tasks: true
+env:
+  NS_MG_DRAFT: 'pack'           # the DFlash2 drafter the pack holds (15 drafts a step, verified exactly)
+  NS_MG_CHUNK: '2048'
+  NS_MG_VISION: '{vision}'      # the vision tower: run in the prompt arena a picture at a time, no VRAM of its own
+# (no `silo:` here: the engine opens two for this file, museglimmer and museglimmernvfp4, and a name given here would replace both with
+# one library)
+files:
+  model:
+    key: mg15-heretic-nvfp4
+    url: https://huggingface.co/L3Digital/Muse-Glimmer-1.5-30B-Heretic-NVFP4-Basalt/resolve/ae8559e30128e6986e3cd94183093d95b85fff04/Muse-Glimmer-1.5-30B-Heretic-NVFP4.basalt
+    size: 19307681320
+    sha256: 701c8a5589af114b01a430cfc47d290a4d06b0a90427db566b431a96e5f5b9af
+    path: muse-glimmer-1.5-30b-heretic-nvfp4/Muse-Glimmer-1.5-30B-Heretic-NVFP4.basalt
+  vision: mg15-mmproj            # the INT4 card's vision tower (the pack's own is not read)
+guide: guides/chat.md
