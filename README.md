@@ -66,6 +66,7 @@ for a chat model. Measured speeds: tg (token generation, decode) / pp (prompt pr
 | `rignet` | **RigNet** a skeleton and skin weights for a character mesh (`model3d.rig`); its own crate, **GPLv3** as RigNet's code | a 7.6K-vertex humanoid: 0.6 s |
 | `animateanymesh` | **AnimateAnyMesh** a mesh set in motion by a sentence, as morph targets (`model3d.rig` with a prompt) | a 7.6K-vertex humanoid, 16 frames: 2.8 s |
 | `unimate` | **UniMate** the skeleton of a rigged mesh set in motion by a sentence, as a glTF skeletal animation (`model3d.rig` with a prompt; weights CC BY-NC) | a 28-joint humanoid, 60 frames: 13 s |
+| local conversion | [**CorridorKey 2.0**](docs/corridorkey/README.md) automatic SDR green / blue screen keying, 16-bit alpha and foreground | B70, FP32 128×128, 24.3 frames/s for both warm two-frame and six-frame jobs |
 | `minimax-h3` | **MiniMax H3** video with sound | 896x672, 4.5 s: ~90 s |
 | `minimax-h3-pi-2step` (also `-pi-4step`, `-pi-2step-vae`, `-pi-4step-vae`) | **pi-H3** MiniMax H3 in 2 or 4 steps, the frames from the denoiser (DWD, no VAE decode); text, first and last frame - no reference pictures | B70, 2 steps: 832x480 5 s 32 s, 1344x768 10 s 166 s (H3 at 15 steps: 114 s / 1091 s) |
 | `minimax-h3-pi-4step-ref2va` (also `-pi-2step-ref2va`) | **EXPERIMENTAL** pi-H3 over the Ref2VA H3: fast drafts of reference shots - the subject holds, the camera, place pictures and carried guides drift | B65, reference shots: 2 steps 78-107 s, 4 steps 133-173 s (Ref2VA at 15 steps 442-588 s) |

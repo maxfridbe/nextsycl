@@ -119,3 +119,31 @@ NS_GATE_HOST=local NS_GATE_GPUS=0 \
 NS_GATE_PATHS="/var/mnt/4TBSSD/nextsycl-models/corridorkey-128x128x2=$(realpath "$R/green")" \
   tooling/gate.sh HEAD HEAD video/corridorkey
 ```
+
+## Arc Pro B70 results on January 1, 2027
+
+The isolated host build used the shared device core and CorridorKey video kernels with oneAPI 2026.3
+and Level Zero SPIR-V. The two ignored tests passed on all three synthetic reference fixtures.
+The following upper bounds on maximum absolute errors compare the native FP32 pass with CPU PyTorch.
+
+| Input | RVM state | Stage one | Alpha | Encoded foreground |
+|---|---:|---:|---:|---:|
+| Green 128×128 | 6.68e-6 | 4.48e-6 | 6.92e-6 | 4.59e-6 |
+| Blue 128×128 | 5.25e-6 | 4.83e-6 | 6.44e-6 | 4.00e-6 |
+| Green 384×256 | 1.63e-5 | 7.16e-6 | 6.68e-6 | 3.76e-6 |
+
+The three-frame FFV1 check preserved both 16-bit streams. The CLI produced the same two-frame
+pixels as the gate driver. Repeating the input within a job changed the next window's output.
+A fresh job reproduced the first window exactly.
+
+Host replay with the gate's best-of-two comparison on `20c42cd6`. This is a new engine, so the
+first pair is its initial baseline. A three-job pilot during a workspace build missed the 3%
+threshold by reporting a 6.4% drop on the same binary. The table uses the longer run above
+without a concurrent build. No Podman run was available.
+
+| Engine | GPU | Pixel hash | Two-frame jobs (frames/s) | Six-frame jobs (frames/s) | Result |
+|---|---|---|---|---|---|
+| video/corridorkey | 0 arc-pro-b70-256u-32g | recorded aa12626471511ca5 | 24.3194 | 24.3282 | - |
+| video/corridorkey | 0 arc-pro-b70-256u-32g | same (aa12626471511ca5) | 24.3 (-0.0%) | 24.3 (-0.0%) | PASS |
+
+These small synthetic windows exercise a fixed schedule. They do not predict throughput at production resolutions.

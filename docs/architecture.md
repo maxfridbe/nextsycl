@@ -637,6 +637,8 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   weights, prepares the three foundation inputs and carries RVM state between windows in one job.
   FP32 SYCL kernels and oneMKL share the queue. Each input frame produces a linear alpha PNG and a
   straight sRGB foreground PNG, both 16-bit. There are no extra engine options. Automatic SDR only.
+  The B70 replay measured 24.3 frames/s for both two-frame and six-frame 128×128 jobs
+  after warm-up, including PNG processing. See `reference/corridorkey/README.md` in the source for the gate.
   See [license and source details](corridorkey/README.md).
 
 ## The audio engines
