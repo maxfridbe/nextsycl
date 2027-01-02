@@ -706,6 +706,9 @@ fn remove_background_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     if dir.is_some() && opt(args, "--mask").is_some() {
         return Err("--mask names one picture's mask; into a directory each picture's mask is written beside its cut-out".into());
     }
+    if let Some(d) = &dir {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
     let held = Held::watch(&gs[0]);
     let kinds = engines();
     let k = nextsycl_image::kind_for(&kinds, &arch)?;
