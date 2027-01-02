@@ -1,12 +1,14 @@
 //! A fresh UV atlas and textures baked into it. `unwrap`: charts grown from the largest triangles while their
 //! normals stay within ~60 degrees of the chart's, each projected flat onto its own plane and cut apart where it would
-//! lie on itself there (a thin shell's two skins joined round an edge, a spiral: `flatten`), laid out by shelf packing
-//! in a square with a gutter, the vertices split along the chart seams. `rasterize`: every
+//! lie on itself there (a thin shell's two skins joined round an edge, a spiral) or too steeply (the far side of a
+//! belly): `flatten`; swung onto their neighbours and packed by their outline
+//! with a gutter (`pack`), the vertices split along the chart seams. `rasterize`: every
 //! texel a triangle covers in UV space, its surface point and normal handed to a sampler (an engine's voxel colours,
 //! a paint model's views); `bake`: the old surface's texture or colours carried onto the new atlas through the
 //! closest point. Empty texels next to filled ones are grown into (the gutter), so filtering never reads black.
 
 use super::closest::Closest;
+use super::pack::{self, Map, Shared, Tri};
 use crate::{add, cross, dot, length, normalize, scale, sub, Material, Mesh, Texture};
 
 /// The triangles on each edge (its two vertices, the lower first)
@@ -56,6 +58,24 @@ fn charts(tris: &[[u32; 3]], fn_: &[[f32; 3]], by_edge: &Edges, cos_limit: f32) 
         n += 1;
     }
     (chart, n)
+}
+
+/// Which way the surface round each triangle faces: the normals of the triangles some four rings about it, weighted by area
+fn facing(tris: &[[u32; 3]], fn_: &[[f32; 3]], by_edge: &Edges) -> Vec<[f32; 3]> {
+    let mut n = fn_.to_vec();
+    for _ in 0..4 {
+        n = tris.iter().enumerate().map(|(f, t)| {
+            let mut sum = n[f];
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                for &g in by_edge[&(a.min(b), a.max(b))].iter().filter(|g| **g != f) {
+                    sum = add(sum, n[g]);
+                }
+            }
+            sum
+        }).collect();
+    }
+    n
 }
 
 /// Two axes across the plane of normal `a`
@@ -158,9 +178,14 @@ impl Placed {
 /// (the last written, a car's black inside, showing outside). Each chart is laid out triangle by triangle from its
 /// largest outwards; what would turn over, or land on a triangle already there more than `gap` above or below it, is left
 /// for a chart of its own, laid out the same way (`gap`, a texel's width: surfaces nearer than that can share one, and a
-/// crumpled surface is not cut to shreds). Each triangle's chart and each chart's projection; a chart that is flat
-/// already stays as it was.
-fn flatten(m: &Mesh, tris: &[[u32; 3]], fn_: &[[f32; 3]], by_edge: &Edges, mut chart: Vec<usize>, nc: usize, gap: f64) -> (Vec<usize>, Vec<Basis>) {
+/// crumpled surface is not cut to shreds). So is what lies too steeply on the chart's plane (`cos_limit`): a chart grows by
+/// its normal so far, which turns with it round a belly, and its far end came to lie nearly edge-on, a flower's rows a
+/// texel each. Steep is where the surface about a triangle is too, not one wrinkle's side. Each triangle's chart and each
+/// chart's projection; a chart that is flat already stays as it was.
+#[allow(clippy::too_many_arguments)]
+fn flatten(m: &Mesh, tris: &[[u32; 3]], fn_: &[[f32; 3]], by_edge: &Edges, mut chart: Vec<usize>, nc: usize, gap: f64, cos_limit: f32) -> (Vec<usize>, Vec<Basis>) {
+    let about = facing(tris, fn_, by_edge);
+    let leans = |n: [f32; 3], axis: [f32; 3]| dot(n, axis) < cos_limit * length(n) * length(axis);
     let mut of = vec![Vec::new(); nc];
     for (f, c) in chart.iter().enumerate() {
         of[*c].push(f);
@@ -194,13 +219,16 @@ fn flatten(m: &Mesh, tris: &[[u32; 3]], fn_: &[[f32; 3]], by_edge: &Edges, mut c
                     }
                     i += 1;
                 }
-                let seed = piece.iter().copied().fold(start, |a, b| if length(fn_[b]) > length(fn_[a]) { b } else { a });
+                let largest = |it: &mut dyn Iterator<Item = usize>| it.reduce(|a, b| if length(fn_[b]) > length(fn_[a]) { b } else { a });
                 // summed in the triangles' order
                 piece.sort_unstable();
                 let mut axis = piece.iter().fold([0f32; 3], |a, &f| add(a, fn_[f]));
-                if dot(axis, fn_[seed]) <= 0.0 {
-                    axis = fn_[seed];
-                }
+                let steep = |f: usize, axis: [f32; 3]| leans(fn_[f], axis) && leans(about[f], axis);
+                let seed = largest(&mut piece.iter().copied().filter(|&f| dot(axis, fn_[f]) > 0.0 && !steep(f, axis))).unwrap_or_else(|| {
+                    let f = largest(&mut piece.iter().copied()).unwrap_or(start);
+                    axis = fn_[f];
+                    f
+                });
                 let (u, v) = plane(axis);
                 let up = cross(u, v);
                 let flat = |f: usize| tris[f].map(|i| {
@@ -229,8 +257,8 @@ fn flatten(m: &Mesh, tris: &[[u32; 3]], fn_: &[[f32; 3]], by_edge: &Edges, mut c
                 while let Some(f) = queue.pop_front() {
                     let t = flat(f);
                     let a = area2(&t);
-                    // a triangle seen edge-on covers nothing; one turned over does not belong here
-                    if f != seed && (a < -eps * ext || (a > 0.0 && !placed.add(t, eps, gap))) {
+                    // a triangle seen edge-on covers nothing; one turned over does not belong here, nor one on a steep side
+                    if f != seed && (a < -eps * ext || steep(f, axis) || (a > 0.0 && !placed.add(t, eps, gap))) {
                         continue;
                     }
                     if f == seed {
@@ -265,12 +293,11 @@ pub fn unwrap(m: &Mesh, size: u32, gutter: u32) -> Mesh {
     let fn_: Vec<[f32; 3]> = tris.iter().map(|t| cross(sub(m.positions[t[1] as usize], m.positions[t[0] as usize]), sub(m.positions[t[2] as usize], m.positions[t[0] as usize]))).collect();
     let by_edge = edges(&tris);
     let (chart, nc) = charts(&tris, &fn_, &by_edge, 0.5);
-    // each chart's plane: across its area-weighted normal; a texel's width for the atlas a third full, about what the
+    // each chart's plane: across its area-weighted normal; a texel's width for the atlas half full, about what the
     // packing below makes of it
-    let texel = (fn_.iter().map(|n| length(*n) as f64 / 2.0).sum::<f64>() * 3.0).sqrt() / size.max(1) as f64;
-    let (chart, basis) = flatten(m, &tris, &fn_, &by_edge, chart, nc, texel);
+    let texel = (fn_.iter().map(|n| length(*n) as f64 / 2.0).sum::<f64>() * 2.0).sqrt() / size.max(1) as f64;
+    let (chart, basis) = flatten(m, &tris, &fn_, &by_edge, chart, nc, texel, 0.5);
     let nc = basis.len();
-    drop(by_edge);
     // new vertices: one per (chart, old vertex)
     let mut out = Mesh { material: m.material.clone(), ..Default::default() };
     let mut key: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
@@ -303,51 +330,78 @@ pub fn unwrap(m: &Mesh, size: u32, gutter: u32) -> Mesh {
     if let Some(a) = &m.animation {
         out.animation = Some(crate::Morph { fps: a.fps, frames: a.frames.iter().map(|f| src.iter().map(|&v| f[v as usize]).collect()).collect() });
     }
-    // chart boxes, then shelves in a square grown until they fit
-    let mut lo = vec![[f32::INFINITY; 2]; nc];
-    let mut hi = vec![[f32::NEG_INFINITY; 2]; nc];
-    for (i, p) in flat.iter().enumerate() {
-        let c = of_chart[i];
-        for k in 0..2 {
-            lo[c][k] = lo[c][k].min(p[k]);
-            hi[c][k] = hi[c][k].max(p[k]);
+    // the charts as they lie on their planes, and the edges two of them share
+    let at = |c: usize, v: u32| flat[key[&(c, v)] as usize].map(f64::from);
+    let mut charts: Vec<Vec<Tri>> = vec![Vec::new(); nc];
+    let mut shared = Vec::new();
+    for (f, t) in tris.iter().enumerate() {
+        charts[chart[f]].push(t.map(|v| at(chart[f], v)));
+        for k in 0..3 {
+            let (a, b) = (t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]));
+            let on = &by_edge[&(a, b)];
+            // an edge once, by its first triangle
+            for (i, &x) in on.iter().enumerate().filter(|_| on[0] == f) {
+                for (x, y) in on[i + 1..].iter().map(|&y| (chart[x], chart[y])).filter(|(x, y)| x != y) {
+                    shared.push(Shared { charts: [x as u32, y as u32], ends: [[at(x, a), at(x, b)], [at(y, a), at(y, b)]] });
+                }
+            }
         }
     }
-    let dim: Vec<[f32; 2]> = (0..nc).map(|c| [(hi[c][0] - lo[c][0]).max(1e-9), (hi[c][1] - lo[c][1]).max(1e-9)]).collect();
-    let area: f32 = dim.iter().map(|d| d[0] * d[1]).sum();
-    let mut order: Vec<usize> = (0..nc).collect();
-    order.sort_by(|&a, &b| dim[b][1].total_cmp(&dim[a][1]));
-    let mut side = area.sqrt() * 1.15;
-    let place = loop {
-        let pad = side * gutter as f32 / size.max(1) as f32;
-        let (mut x, mut y, mut row_h) = (pad, pad, 0f32);
-        let mut at = vec![[0f32; 2]; nc];
+    let (group, to) = pack::join(&charts, &shared, 0.5);
+    let mut joined: Vec<Vec<Tri>> = vec![Vec::new(); nc];
+    for (c, t) in charts.iter().enumerate() {
+        joined[group[c] as usize].extend(t.iter().map(|t| t.map(|p| pack::go(&to[c], p))));
+    }
+    let used: Vec<usize> = (0..nc).filter(|g| !joined[*g].is_empty()).collect();
+    joined.retain(|t| !t.is_empty());
+    let places = pack::pack(&joined, size.max(1) as usize, gutter as usize).unwrap_or_else(|| shelves(&joined, size, gutter));
+    let mut place = vec![[[0f64; 3]; 2]; nc];
+    for (g, m) in used.into_iter().zip(places) {
+        place[g] = m;
+    }
+    out.uvs = flat.iter().enumerate().map(|(i, p)| {
+        let c = of_chart[i];
+        pack::go(&place[group[c] as usize], pack::go(&to[c], p.map(f64::from))).map(|x| x.clamp(0.0, 1.0) as f32)
+    }).collect();
+    // keep each triangle's UV winding the same as its 3D one (a mirrored chart reads its texture backwards)
+    out
+}
+
+/// More charts than an outline each can be found a place for: their boxes, in shelves in a square grown until they fit
+fn shelves(charts: &[Vec<Tri>], size: u32, gutter: u32) -> Vec<Map> {
+    let boxes: Vec<([f64; 2], [f64; 2])> = charts.iter().map(|c| {
+        let all = |k: usize| c.iter().flatten().map(move |p| p[k]);
+        let lo = [0, 1].map(|k| all(k).fold(f64::INFINITY, f64::min));
+        (lo, [0, 1].map(|k| (all(k).fold(f64::NEG_INFINITY, f64::max) - lo[k]).max(1e-9)))
+    }).collect();
+    let mut order: Vec<usize> = (0..charts.len()).collect();
+    order.sort_by(|&a, &b| boxes[b].1[1].total_cmp(&boxes[a].1[1]));
+    let mut side = boxes.iter().map(|(_, d)| d[0] * d[1]).sum::<f64>().sqrt() * 1.15;
+    loop {
+        let pad = side * gutter as f64 / size.max(1) as f64;
+        let (mut x, mut y, mut row_h) = (pad, pad, 0f64);
+        let mut at = vec![[[0f64; 3]; 2]; charts.len()];
         let mut fits = true;
         for &c in &order {
-            if x + dim[c][0] + pad > side {
+            let (lo, d) = boxes[c];
+            if x + d[0] + pad > side {
                 x = pad;
                 y += row_h + pad;
                 row_h = 0.0;
             }
-            if x + dim[c][0] + pad > side {
+            if x + d[0] + pad > side {
                 fits = false; // a chart wider than the square
                 break;
             }
-            at[c] = [x, y];
-            x += dim[c][0] + pad;
-            row_h = row_h.max(dim[c][1]);
+            at[c] = [[1.0 / side, 0.0, (x - lo[0]) / side], [0.0, 1.0 / side, (y - lo[1]) / side]];
+            x += d[0] + pad;
+            row_h = row_h.max(d[1]);
         }
         if fits && y + row_h + pad <= side {
-            break at;
+            return at;
         }
         side *= 1.05;
-    };
-    out.uvs = flat.iter().enumerate().map(|(i, p)| {
-        let c = of_chart[i];
-        [(p[0] - lo[c][0] + place[c][0]) / side, (p[1] - lo[c][1] + place[c][1]) / side]
-    }).collect();
-    // keep each triangle's UV winding the same as its 3D one (a mirrored chart reads its texture backwards)
-    out
+    }
 }
 
 /// A texel a triangle covers in UV space: its index in the texture (row-major, v down), the triangle, the
@@ -548,7 +602,7 @@ mod tests {
         let e = edges(&tris);
         let (chart, nc) = charts(&tris, &fn_, &e, 0.5);
         assert_eq!(nc, 1, "the case needs both skins in one chart");
-        let (chart, basis) = flatten(&m, &tris, &fn_, &e, chart, nc, 0.01);
+        let (chart, basis) = flatten(&m, &tris, &fn_, &e, chart, nc, 0.01, 0.5);
         // whole skins, not a patchwork of both
         assert_eq!(basis.len(), 2);
         assert!(chart[..128].iter().all(|c| *c == chart[0]) && chart[128..].iter().all(|c| *c != chart[0]));
@@ -562,6 +616,51 @@ mod tests {
         }
     }
 
+    /// A wall `across` x `up` quads big, its vertices where `at` puts column i and row j
+    fn wall(across: u32, up: u32, at: impl Fn(u32, u32) -> [f32; 3]) -> Mesh {
+        let mut m = Mesh::default();
+        for j in 0..=up {
+            m.positions.extend((0..=across).map(|i| at(i, j)));
+        }
+        let v = |i: u32, j: u32| j * (across + 1) + i;
+        for j in 0..up {
+            for i in 0..across {
+                m.indices.extend([v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j), v(i + 1, j + 1), v(i, j + 1)]);
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn no_side_of_a_belly_lies_edge_on_in_the_atlas() {
+        // a jar: a chart's normal turns with it as it grows round, up to where its far end is seen from the side
+        let m = wall(96, 24, |i, j| {
+            let (a, y) = (i as f32 / 96.0 * std::f32::consts::TAU, j as f32 / 24.0 * 2.0 - 1.0);
+            let r = 1.0 - 0.4 * y * y;
+            [r * a.cos(), y, -r * a.sin()]
+        });
+        let u = unwrap(&m, 1024, 2);
+        let share: Vec<f32> = u.indices.chunks_exact(3).map(|t| {
+            let (p, q) = ([0, 1, 2].map(|k| u.positions[t[k] as usize]), [0, 1, 2].map(|k| u.uvs[t[k] as usize]));
+            let flat = (q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - (q[2][0] - q[0][0]) * (q[1][1] - q[0][1]);
+            flat.abs() / length(cross(sub(p[1], p[0]), sub(p[2], p[0])))
+        }).collect();
+        let (least, most) = (share.iter().copied().fold(f32::INFINITY, f32::min), share.iter().copied().fold(0.0, f32::max));
+        assert!(least > 0.45 * most, "a triangle has {:.2} of the texels another has for its size", least / most);
+    }
+
+    #[test]
+    fn a_wrinkled_sheet_is_not_cut_to_shreds() {
+        // folds of 65 degrees, a triangle a side: each side is steep, the sheet is not
+        let m = wall(24, 12, |i, j| [i as f32, j as f32, if i % 2 == 0 { 0.0 } else { 65f32.to_radians().tan() }]);
+        let tris: Vec<[u32; 3]> = m.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+        let fn_: Vec<[f32; 3]> = tris.iter().map(|t| cross(sub(m.positions[t[1] as usize], m.positions[t[0] as usize]), sub(m.positions[t[2] as usize], m.positions[t[0] as usize]))).collect();
+        let (chart, basis) = flatten(&m, &tris, &fn_, &edges(&tris), vec![0; tris.len()], 1, 0.01, 0.5);
+        // a fold at the sheet's rim has little about it to go by
+        let most = (0..basis.len()).map(|c| chart.iter().filter(|x| **x == c).count()).max().unwrap();
+        assert!(most * 10 >= tris.len() * 9, "the largest of {} pieces has {most} of {} triangles", basis.len(), tris.len());
+    }
+
     #[test]
     fn a_flat_chart_stays_as_it_was() {
         let m = sphere(24, 48);
@@ -569,7 +668,7 @@ mod tests {
         let fn_: Vec<[f32; 3]> = tris.iter().map(|t| cross(sub(m.positions[t[1] as usize], m.positions[t[0] as usize]), sub(m.positions[t[2] as usize], m.positions[t[0] as usize]))).collect();
         let e = edges(&tris);
         let (chart, nc) = charts(&tris, &fn_, &e, 0.5);
-        let (same, basis) = flatten(&m, &tris, &fn_, &e, chart.clone(), nc, 0.0);
+        let (same, basis) = flatten(&m, &tris, &fn_, &e, chart.clone(), nc, 0.0, 0.0);
         assert_eq!((same, basis.len()), (chart, nc));
     }
 

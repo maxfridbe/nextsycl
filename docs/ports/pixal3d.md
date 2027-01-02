@@ -289,3 +289,25 @@ user chose full precision over the Q8_0 GGUFs' 21 s saving (2026-12-24). The 102
 by the user's decision it now rounds to `res / 16 - 1` steps as Pixal3D's pipeline does, like the 1536 option
 (TRELLIS.2 itself keeps its own). Per-view fields of view (upstream's transforms.json can give each frame its own) are
 not taken: one field of view for every view.
+
+## The atlas: nothing edge-on, and twice the texels
+
+A chart grows while each triangle stays within 60 degrees of the chart's direction so far, and that direction turns with
+it round a belly: laid flat on its final plane, a chart's far end could be seen nearly from the side. A teapot's flower
+had a strip with 86 to 289 texels a unit across where there are 1,050 along, a texel a row: streaks. Which shapes it
+struck was luck (the same seed's teapot on the other card was whole). Such a side is now cut off into a chart of its own
+(`crates/mesh` uv.rs `flatten`), judged by the surface about a triangle too, so a wrinkle does not shred a chart.
+
+Charts are then swung onto their neighbours along shared edges and packed by their outline, no longer in shelves of
+boxes (`pack.rs`, from the platform's uvremap, made quick for tens of thousands of charts). Ten models of 300,000
+triangles, a 2048 atlas, before -> after:
+
+| model | surface at under 1/5 of its texels | texels a unit | atlas covered | time (workstation) |
+|---|---|---|---|---|
+| teapot, the streaked one | 2.01% -> 0.00% | 1,010 -> 1,467 | 25% -> 55% | 0.6 -> 1.8 s |
+| knight | 0.11% -> 0.06% | 654 -> 1,033 | 14% -> 37% | 0.9 -> 4.8 s |
+| house | 0.03% -> 0.00% | 669 -> 1,011 | 27% -> 63% | 0.6 -> 2.5 s |
+| truck | 0.05% -> 0.01% | 668 -> 914 | 28% -> 53% | 0.7 -> 4.0 s |
+| bonsai | 0.03% -> 0.02% | 379 -> 618 | - | 0.7 -> 4.0 s |
+
+Every engine that makes an atlas here has it (TRELLIS.2, Pixal3D, the re-UV of `model3d`).

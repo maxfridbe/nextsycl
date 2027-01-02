@@ -6,6 +6,7 @@ pub mod closest;
 pub mod decimate;
 pub mod holes;
 pub mod mc;
+mod pack;
 pub mod remesh;
 pub mod skin;
 pub mod uv;
