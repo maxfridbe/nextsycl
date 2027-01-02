@@ -54,7 +54,7 @@ example picture (a dog in a kitchen, 1024 x 1024). Each stage is given the refer
 | VAE decoder | 2.8e-4 | 2.8e-4 | 3.0e-4 |
 | **the matte, the whole way** | mean 0.011 of 255, 0.0048% of pixels more than 8 apart, at most 18 | 0.011, 0.0052%, at most 22 | 0.010, 0.0006%, at most 12 |
 
-Nothing is clearly worse than nextcuda's. Two rows move from run to run of the work, not with its quality:
+Nothing is clearly worse than nextcuda's. Two rows move from build to build and from card to card:
 
 - **The encoder's deep layers**: a rounding to int8 that falls the other way early is carried on. Layer 35 was 8.2e-2 and
   9.7e-2 with one build on the two cards, 9.3e-2 with the silo's attention; the reference's own int8 and bf16 differ by
@@ -66,18 +66,18 @@ One picture was checked this way; the others were looked at (below). The bounds 
 
 ### Time and memory
 
-hardac1, 2027-01-02, the released build with its silo. A picture's work is always about a megapixel, whatever its size.
+hardac1, 2027-01-02, with the silo. A picture's work is always about a megapixel, whatever its size.
 
 | | B70 | B65 |
 |---|---|---|
 | load, files in the page cache | 2.1 to 2.6 s | 2.2 to 2.9 s |
-| load, from the drive (the 4 TB NVMe, none of it cached) | 8.9 s | COLD65 |
+| load, from the drive (the 4 TB NVMe, none of it cached) | 8.9 s | 8.3 s |
 | a picture, 1024 x 1024 (warm) | **4.7 s** | **7.2 s** |
 | - 4 steps | 4.07 (1.02 each) | 6.33 (1.58 each) |
 | - vision tower, encoder | 0.12, 0.08 | 0.20, 0.11 |
 | - VAE in, out | 0.13, 0.22 | 0.18, 0.31 |
 | a picture, 1536 x 2048 (worked at 864 x 1152) | 4.4 s | 6.7 s |
-| the first after a load | 5.4 to 5.9 s | 7.9 to 8.3 s |
+| the first after a load | 5.4 to 5.9 s | 7.9 to 8.5 s |
 | the first at a new working size (oneDNN's primitives for the VAE) | 0.6 to 1.3 s more | 0.5 to 1.1 s more |
 | most memory on the card (loaded: 13.2) | 15.4 GiB | 15.4 GiB |
 | the machine's memory: MemAvailable at the least | 54 GiB, 2 below its start | 53 GiB, 3 below its start |
@@ -99,9 +99,10 @@ or stage before -> after:
 | the VAE's group norm (HunyuanImage's silo's, copied) | 0.63 -> 0.35 s | 0.83 -> 0.49 s |
 | the load: a matrix read by 8 threads into pinned memory, the encoder and the transformer at the same time | 2.1 s warm | 11.7 -> 2.2 s warm |
 
-**What was exact and what was not**: nothing was approximated. The silo's int8 inputs come from float32 values where the
-plain path's were rounded to half first, its products' scales are applied one place later, and sums run in another
-order: the stage errors above are the plain path's (`NS_SILO=0`) to two digits.
+**What was exact and what was not**: no step was approximated, the roundings are not the same. The silo's int8 inputs come
+from float32 values where the plain path's (`NS_SILO=0`) were rounded to half first; its products into a norm are half
+where the plain path's are float32; sums run in another order. The stage errors of the two are within a few per cent of
+each other (block 43: 1.4e-2 with the silo, 1.5e-2 without).
 
 **Tried and dropped: q and k in int8** (SageAttention, the shared `nsd_attention`'s form from 8,192 rows on, which H3 and
 Qwen-Image-Layered run on). It ruins this model: 16% off after the two refiner blocks, 54% at the first velocity, no
@@ -113,8 +114,8 @@ cross-attention 16 / 23.
 
 **Left**: the attention (40% of a step) runs at 116 TFLOPS on the B70 and 73 on the B65, 63% and 74% of their half
 peaks - what every engine here gets from the flash kernel; the products at 265 and 172 TOPS are at 72% and 87% of the
-int8 peaks. The rotation on the matrix engine inside the silo's passes might save 3%. A picture at a new size pays for the VAE's
-primitives once.
+int8 peaks. Rotating on the matrix engine inside the silo's passes might save 3% (an estimate, not tried). A picture at a
+new size pays for the VAE's primitives once.
 
 ### Choices
 
