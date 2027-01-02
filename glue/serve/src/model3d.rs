@@ -440,7 +440,8 @@ impl Model3dServer {
             }
             Ok(())
         };
-        let mut meta = json!({"model": self.model, "arch": engine.arch(), "seed": seed});
+        // (the card too: the same request and seed give another shape on another card, small differences in the arithmetic grow)
+        let mut meta = json!({"model": self.model, "arch": engine.arch(), "card": self.gpu.name, "seed": seed});
         if !rig && a.splats && format == "glb" {
             return Err(bad(format!("{} makes 3D Gaussian splats: response_format ply or url", self.model)));
         }

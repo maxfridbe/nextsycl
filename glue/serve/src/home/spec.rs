@@ -112,7 +112,8 @@ const SOUND_ITEM: &str = r#"{"type": "object", "properties": {"url": {"type": "s
 /// One mesh made (model3d.generate / model3d.rig; model3d.history's items)
 const MESH_ITEM: &str = r#"{"type": "object", "properties": {
     "url": {"type": "string", "description": "the GLB (glTF binary): GET it with the token"}, "picture": {"type": "string", "description": "generate: the picture it was made from (PNG)"},
-    "model": {"type": "string"}, "arch": {"type": "string"}, "seed": {"type": "integer"}, "steps": {"type": "integer"}, "cfg": {"type": "number"}, "resolution": {"type": "integer"},
+    "model": {"type": "string"}, "arch": {"type": "string"}, "card": {"type": "string", "description": "the GPU that made it (the same request and seed give another shape on another card)"},
+    "seed": {"type": "integer"}, "steps": {"type": "integer"}, "cfg": {"type": "number"}, "resolution": {"type": "integer"},
     "faces": {"type": "integer", "description": "the triangle budget asked"}, "triangles": {"type": "integer", "description": "what it has"}, "texture": {"type": "boolean"}, "textured": {"type": "boolean"},
     "rigged": {"type": "integer", "nullable": true, "description": "rig: its joints"}, "animated": {"type": "integer", "nullable": true, "description": "animate: its frames"},
     "prompt": {"type": "string", "nullable": true}, "views": {"type": "array", "items": {"type": "string", "nullable": true}}, "bytes": {"type": "integer"},
