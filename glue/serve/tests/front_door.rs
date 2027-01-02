@@ -76,6 +76,21 @@ fn entry(id: &str, kind: &str, does: &[&str], enabled: bool) -> Value {
     json!({"id": id, "kind": kind, "enabled": enabled, "does": does, "file": format!("/nonexistent/{id}.gguf"), "gpus": "0", "title": id})
 }
 
+/// A port for a server this test is about to start: each given once in this process, and from below the range the system
+/// hands out itself (32768 on) - a port the system gave, let go for the server to take, went to another test's server in
+/// between, and the two tests spoke to each other's. Asked by connecting, not by listening: a listener opened to try the
+/// port is inherited by a process another test starts at that moment, and answers in the server's place until that runs
+fn free_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = 20_000 + ((std::process::id().wrapping_mul(97) + n) % 12_000) as u16;
+        if TcpStream::connect(("127.0.0.1", p)).is_err() {
+            return p;
+        }
+    }
+}
+
 /// A front door on a free port: the registry's entries and the cards' models, and its address
 fn door(tag: &str, models: Vec<Value>, cards: Vec<Value>) -> String {
     door_with(tag, models, cards, Ports { llm: 0, switch: 0, image: 0, audio: 0, model3d: 0, image2: 0, audio2: 0, model3d2: 0, video: 0, chat_ui: 0 })
@@ -86,7 +101,7 @@ fn door_with(tag: &str, models: Vec<Value>, cards: Vec<Value>, ports: Ports) -> 
     let dir = std::env::temp_dir().join(format!("nextsycl-front-door-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let cfg = Box::new(Mem { dir: dir.clone(), models: Mutex::new(models), cards });
     let home = Home::new(Options { wfe: dir.join("wfe"), exe: PathBuf::from("/nonexistent/nextsycl"), ports, serve_host: "127.0.0.1".into(), door: "127.0.0.1:1".into(), cfg, idle_minutes: 0 })
         .expect("the front door starts");
@@ -164,7 +179,7 @@ fn https_serves_what_the_plain_port_does() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let start = |dir: &PathBuf| {
-        let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let free = free_port;
         let (port, https) = (free(), free());
         let ports = Ports { llm: 0, switch: 0, image: 0, audio: 0, model3d: 0, image2: 0, audio2: 0, model3d2: 0, video: 0, chat_ui: 0 };
         let cfg = Box::new(Mem { dir: dir.clone(), models: Mutex::new(vec![entry("chat", "llm", &[], true)]), cards: vec![] });

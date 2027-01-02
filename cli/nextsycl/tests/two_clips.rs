@@ -26,9 +26,10 @@ echo "$gpu $model" >> "$ctrl/workers"
 say() { printf '%s\n' "$1"; }
 say '{"event":"engine","state":"loading"}'
 say "{\"event\":\"ready\",\"info\":{\"gpu\":$gpu,\"model\":\"$model\"}}"
-job=""; cancelled=""
+job=""; cancelled=""; part=""
 while :; do
   if IFS= read -r -t 0.05 line; then
+    line=$part$line; part=""
     case "$line" in
       *'"exit"'*) exit 0;;
       '{"cancel":'*) c=${line#*:}; cancelled=${c%\}};;
@@ -40,6 +41,7 @@ while :; do
     esac
   else
     [ $? -gt 128 ] || exit 0
+    part=$part$line # a line half there when the time is up: its beginning kept (the daemon writes one in pieces)
   fi
   if [ -n "$job" ]; then
     if [ "$cancelled" = "$job" ]; then say "{\"event\":\"result\",\"job\":$job,\"ok\":false,\"error\":\"cancelled\"}"; job=""
@@ -50,8 +52,19 @@ while :; do
 done
 "#;
 
+/// A port for a server this test is about to start: each given once in this process, and from below the range the system
+/// hands out itself (32768 on) - a port the system gave, let go for the server to take, went to another test's server in
+/// between, and the two tests spoke to each other's. Asked by connecting, not by listening: a listener opened to try the
+/// port is inherited by a process another test starts at that moment, and answers in the server's place until that runs
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = 20_000 + ((std::process::id().wrapping_mul(97) + n) % 12_000) as u16;
+        if TcpStream::connect(("127.0.0.1", p)).is_err() {
+            return p;
+        }
+    }
 }
 
 /// A small HTTP server: `answer(path, body)`

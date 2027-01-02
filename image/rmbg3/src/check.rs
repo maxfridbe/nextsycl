@@ -189,6 +189,7 @@ pub fn run(e: &Rmbg3, dir: &Path, out: &Path, log: &mut dyn FnMut(String)) -> Re
     let (m, t) = e.matte(&cut, 0)?;
     log(format!("times        {t:.3?}"));
     let m = m.resize_lanczos(pic.width, pic.height);
+    std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
     m.write_png(&out.join("ours.png"), &[]).map_err(Error)?;
     // read as RGB, whatever it was written as: one of its three equal channels
     let mut want = Picture::read_png(&dir.join("matte.png")).map_err(Error)?;
