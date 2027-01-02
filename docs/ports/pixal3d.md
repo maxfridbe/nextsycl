@@ -147,10 +147,14 @@ request's pictures with their sides (front 0, left 90 - the object's left side -
 scale (the object's height being the same in every view, a view's square is 1.1 x max(its height, each view's width at
 its height)); one field of view for all, the distance from it as for one picture. The first view is the main one.
 
-**Several views run NAF by default** (since 2027-01-01; `--opt-naf off` for the old way). Upstream's inference_mv.py
-always does, and the multi-view parity runs below had it on; our default had it off, as with one picture, and there the
-low-res features twice are too little for the multi-view texture flow: paint drifts away from the pictures' colour. NAF
-halves the drift on average and does not end it. The paint's median hue against the four pictures', in degrees:
+**Several views and NAF** (2027-01-01). Upstream's inference_mv.py always runs NAF, and the multi-view parity runs below
+had it on. Our default has it off again after one day on. On, it halves the drift of the colours (the table), which the
+matching below now takes care of better; but its features are right to the pixel, and the views people send are drawn one by
+one and do not agree to the pixel: averaged, a teapot's blue flowers came out as one smear and its round body in facets, a
+bonsai lost its bark, on both cards and with the same seed; off, they are crisp. For photos or renders of one object turn
+it on (`--opt-naf`). (The same seed gives another shape on the B70 and the B65: small differences in the arithmetic grow.)
+
+The paint's median hue against the four pictures', before any matching, in degrees:
 
 | a pickup from 4 views, fov 20, B65 | pictures | without NAF | with NAF |
 |---|---:|---:|---:|
@@ -168,10 +172,13 @@ roof and the door was there). `tools::unwrap` now cuts a chart where it would li
 **The colours matched to the pictures** (since 2027-01-01; `--opt-raw-colours` for the model's own). The flows see the
 pictures through DINOv3, which holds colours only roughly (upstream has a second extractor with a VAE for them, and ships
 no weights for it): brass came out copper, a blue tabard violet. Our cameras say where each texel is in each picture, so the
-bake pairs the texels a picture shows with its pixels and groups the pairs by the texel's own colour; the median of a group
-moves the whole paint, the texels no picture shows too (`colour.rs`; Oklab, chroma over lightness; the lightness only
-rises). Fitted on two of the four views and measured on the other two (the prototype): the lantern's hue from 23 degrees
-off to 1, the knight's from 13 to 2, the red truck's from 12 to 2. It works with one picture as well; the bake takes as
+bake sets the texels a picture shows against its pixels, patch by patch (64 pixels of 512): in each patch the made paints are
+matched to the pictured ones, the likest first, as far as there is of each, and a made paint moves to the one it went to most
+over all patches, the texels no picture shows too (`colour.rs`; Oklab, chroma over lightness; the lightness only rises, a
+paint's light and dark parts together). Not texel against pixel (the first version, live for an hour): a pattern is rarely
+just where the picture has it, and a teapot's blue flowers fell on white and went grey, a bonsai's needles and soil to one
+flat mean. The hue's median error from four views without NAF, before -> after: bonsai 15 -> 1 degrees,
+lantern 21 -> 2, knight 12 -> 1, teal pickup 24 -> 0, teapot 3 -> 1. It works with one picture as well; the bake takes as
 long as before within its noise (1.2-3.1 s).
 
 **The mesh before the texture** (2027-01-01), three faults of `tools::*` that showed as dark triangles on faces, TRELLIS.2's

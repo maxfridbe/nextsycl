@@ -83,7 +83,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "max-tokens", env: "", value: "N", help: "the cascade's token budget for the second shape pass (49152): the resolution steps down by 128 until it fits", at: At::Request },
     EngineOption { name: "remesh", env: "", value: "", help: "remesh the surface isotropically before decimating it (slower)", at: At::Request },
     EngineOption { name: "fov", env: "", value: "DEGREES|auto", help: "pixal3d: the picture's horizontal field of view (default 49.1, Blender's 35 mm lens); auto: MoGe-2 estimates it from the picture (the card's moge file)", at: At::Request },
-    EngineOption { name: "naf", env: "", value: "1|off", help: "pixal3d: NAF's image-guided upsampled features for the shape and texture stages (the card's naf file; default: on with several views, whose colours shift without it; off with one picture: the low-res features twice)", at: At::Request },
+    EngineOption { name: "naf", env: "", value: "1|off", help: "pixal3d: NAF's image-guided upsampled features for the shape and texture stages (the card's naf file; default: the low-res features twice). For real renders or photos of one object: views drawn apart do not agree to the pixel, and their details smear", at: At::Request },
     EngineOption { name: "multiview", env: "", value: "views|N", help: "pixal3d: several views with the multi-view flows (the card's *_mv files): views = the request's pictures (each side front/left/back/right or degrees), N = the one picture is a turnaround sheet of N panels side by side", at: At::Request },
     EngineOption { name: "azimuths", env: "", value: "A,B,...", help: "pixal3d multiview: each view's azimuth in degrees, left to right (default: the sides given, else evenly spaced from 0: 90 sees the object's left side)", at: At::Request },
     EngineOption { name: "raw-colours", env: "", value: "", help: "pixal3d: the model's own colours (default: each paint's hue and saturation matched to what the pictures show of it, and brightened when they have it brighter)", at: At::Request },
@@ -299,12 +299,11 @@ impl PixalOpts {
         if auto_fov && !e.files.contains_key("moge") {
             return Err(Error(format!("{}: fov auto needs MoGe-2 (the card's moge file: nextsycl models pull {} --optional)", e.arch, e.arch)));
         }
-        // several views run NAF unless the request turns it off: on the low-res features twice the multi-view texture
-        // flow shifts the colours more (docs/ports/pixal3d.md, 2027-01-01; upstream always runs it)
-        let naf = asked(req.extra.get("naf").map(String::as_str), req.extra.contains_key("multiview"));
+        // (upstream always runs it. Its features are right to the pixel, and views drawn one by one do not agree to the pixel:
+        // averaged, a flower pattern came out smeared and a round pot in facets, docs/ports/pixal3d.md)
+        let naf = asked(req.extra.get("naf").map(String::as_str), false);
         if naf && !e.files.contains_key("naf") {
-            return Err(Error(format!("{}: {} needs NAF's weights (the card's naf file: nextsycl models pull {} --optional; or naf off)", e.arch,
-                                     if req.extra.contains_key("naf") { "naf" } else { "multiview" }, e.arch)));
+            return Err(Error(format!("{}: naf needs NAF's weights (the card's naf file: nextsycl models pull {} --optional)", e.arch, e.arch)));
         }
         let multiview = match req.extra.get("multiview").map(String::as_str) {
             None => None,

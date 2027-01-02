@@ -1,13 +1,16 @@
 //! The baked colours matched to the request's pictures (Pixal3D, whose cameras say where each surface point is in each
 //! picture; `--opt-raw-colours` leaves them). The flows see a picture through DINOv3's features, which hold its colours only
-//! roughly: brass came out copper (the hue 23 degrees off), a blue tabard violet. Here each texel a picture shows is
-//! paired with the pixel it lands on, and the pairs are grouped by the texel's own colour: what the pictures say of a
-//! paint as a whole (the median over its texels: a pixel's shading, a highlight, a part that is not quite where the
-//! picture has it do not count) moves every texel of that paint, the ones no picture shows too.
+//! roughly: brass came out copper (the hue 23 degrees off), a blue tabard violet. Here the texels a picture shows are set
+//! against its pixels patch by patch, not each against the one it lands on: a painted flower is rarely just where the
+//! picture has it, and its blue fell on white. In each patch of a picture the made paints are matched to the pictured ones,
+//! the likest first, as far as there is of each (blue to blue and white to white, wherever in the patch they are); over all
+//! the patches a made paint's target is the pictured one it went to most, a far colour hardly counting (the blue the model
+//! painted too much of is not white). The whole paint then moves there, the texels no picture shows too.
 //!
 //! In Oklab, chroma over lightness (a / L, b / L: a paint's hue and saturation, the same in light and shade). The lightness
-//! only rises: a surface looks no brighter than its colour but for its highlights, so a paint the pictures have brighter
-//! (the median again) was made too dark; one they have darker stands in shade, which is not baked in.
+//! only rises, and a paint's light and dark parts together: a surface looks no brighter than its colour but for its
+//! highlights, so a paint the pictures have brighter was made too dark; one they have darker stands in shade, which is not
+//! baked in.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -21,14 +24,19 @@ use crate::sparse::par_rows;
 const PX: usize = 512;
 /// How far behind the nearest surface a texel may be and still be the one seen (the mesh is one unit)
 const BEHIND: f32 = 0.006;
-/// A group's width in chroma over lightness and in lightness, and how far a group's shift reaches (a Gaussian's sigmas)
-const STEP: [f32; 2] = [0.04, 0.2];
-const REACH: [f32; 2] = [0.04, 0.2];
+/// The patches' width, pixels (two grids of them, the second half a patch further)
+const PATCH: usize = 64;
+/// The lightness' weight beside chroma over lightness in telling paints apart
+const LIGHT: f32 = 0.3;
+/// Two paints nearer than this (chroma over lightness, LIGHT x lightness) are one; at most PAINTS of them
+const APART: f32 = 0.08;
+const PAINTS: usize = 24;
+/// How far a paint may be from the one it is matched to, in chroma over lightness (a Gaussian's sigma)
+const LIKE: f32 = 0.15;
+/// How far a paint's shift reaches over the colours around it
+const REACH: f32 = 0.05;
 /// Darker than this a colour's hue says little
 const DARK: f32 = 0.12;
-/// A group whose pairs disagree (median distance from its median shift) by this counts half
-const DISAGREE: f32 = 0.06;
-
 fn linear(v: f32) -> f32 {
     if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
 }
@@ -129,13 +137,13 @@ fn depths(m: &Mesh, cam: &Camera) -> Vec<f32> {
     }).collect()
 }
 
-/// A texel's own colour and the one a picture has there, in Oklab
-type Pair = ([f32; 3], [f32; 3]);
+/// A texel's own colour and the one a picture has there, in Oklab, and where (its picture, x, y)
+type Pair = ([f32; 3], [f32; 3], [u16; 3]);
 
 /// The pairs of every texel with every picture that shows it: not hidden, seen no flatter than 60 degrees, inside the object
 fn pairs(m: &Mesh, texels: &[Texel], attrs: &[[f32; ATTRS]], views: &[(Pic, Camera)]) -> Vec<Pair> {
     let mut out = Vec::new();
-    for (pic, cam) in views {
+    for (vi, (pic, cam)) in views.iter().enumerate() {
         let (pic, depth) = (shown(pic), depths(m, cam));
         let to = [cam.azimuth.sin(), 0.0, cam.azimuth.cos()];
         let mut got: Vec<Option<Pair>> = vec![None; texels.len()];
@@ -152,7 +160,7 @@ fn pairs(m: &Mesh, texels: &[Texel], attrs: &[[f32; ATTRS]], views: &[(Pic, Came
                 let k = q[1] as usize * PX + q[0] as usize;
                 if pic.inside[k] && z < depth[k] + BEHIND {
                     let a = &attrs[r0 + i];
-                    *g = Some((oklab([a[0], a[1], a[2]]), oklab(pic.rgb[k])));
+                    *g = Some((oklab([a[0], a[1], a[2]]), oklab(pic.rgb[k]), [vi as u16, q[0] as u16, q[1] as u16]));
                 }
             }
         });
@@ -169,70 +177,143 @@ fn median(v: &mut [f32]) -> f32 {
 /// The most a paint is brightened
 const BRIGHTEN: f32 = 1.6;
 
-/// A paint the pictures speak of: its colour (chroma over lightness, lightness), what they ask of it - a shift of the
-/// chroma over lightness, a factor of the lightness -, its weight
-struct Group {
+/// A colour as paints are told apart
+fn feature(lab: [f32; 3]) -> [f32; 3] {
+    let r = paint(lab);
+    [r[0], r[1], LIGHT * lab[0]]
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+}
+
+fn bell(d2: f32, sigma: f32) -> f32 {
+    (-d2 / (2.0 * sigma * sigma)).exp()
+}
+
+/// The paints among `colours`, and each one's paint: the commonest colours APART from each other, moved to the middle of
+/// what is nearest them
+fn paints(colours: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<u8>) {
+    // by small cells: their sums and counts
+    let cell = |c: &[f32; 3]| c.map(|v| (v / 0.02).floor() as i32);
+    let mut cells: BTreeMap<[i32; 3], ([f64; 3], f64)> = BTreeMap::new();
+    for c in colours {
+        let e = cells.entry(cell(c)).or_insert(([0.0; 3], 0.0));
+        e.0.iter_mut().zip(c).for_each(|(a, v)| *a += *v as f64);
+        e.1 += 1.0;
+    }
+    let mut common: Vec<([f32; 3], f64)> = cells.values().map(|(s, n)| (s.map(|v| (v / n) as f32), *n)).collect();
+    common.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut mids: Vec<[f32; 3]> = Vec::new();
+    for (c, n) in &common {
+        if mids.len() < PAINTS && *n >= colours.len() as f64 * 2e-4 && mids.iter().all(|m| dist2(*m, *c) > APART * APART) {
+            mids.push(*c);
+        }
+    }
+    if mids.is_empty() {
+        mids.extend(common.first().map(|c| c.0));
+    }
+    let nearest = |mids: &[[f32; 3]], c: [f32; 3]| (0..mids.len()).min_by(|a, b| dist2(mids[*a], c).total_cmp(&dist2(mids[*b], c))).unwrap_or(0);
+    for _ in 0..8 {
+        let mut sum = vec![([0f64; 3], 0f64); mids.len()];
+        for (c, n) in &common {
+            let s = &mut sum[nearest(&mids, *c)];
+            s.0.iter_mut().zip(c).for_each(|(a, v)| *a += *v as f64 * n);
+            s.1 += n;
+        }
+        for (m, (s, n)) in mids.iter_mut().zip(sum) {
+            if n > 0.0 {
+                *m = s.map(|v| (v / n) as f32);
+            }
+        }
+    }
+    let of: HashMap<[i32; 3], u8> = cells.iter().map(|(k, (s, n))| (*k, nearest(&mids, s.map(|v| (v / n) as f32)) as u8)).collect();
+    (mids, colours.iter().map(|c| of[&cell(c)]).collect())
+}
+
+/// A made paint and what the pictures ask of it: a shift of its chroma over lightness, a factor of its lightness, and how
+/// many places say so
+struct Move {
     at: [f32; 3],
     shift: [f32; 2],
     light: f32,
     weight: f32,
 }
 
-/// The shifts found in `pairs`
-struct Shifts {
-    groups: Vec<Group>,
-    /// the weight of staying put: a colour few texels speak for moves little
+struct Moves {
+    paints: Vec<Move>,
+    /// the weight of staying put: a colour few places speak for moves little
     stay: f32,
 }
 
-impl Shifts {
-    fn new(pairs: &[Pair]) -> Shifts {
-        let mut by: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
-        for (i, (own, pic)) in pairs.iter().enumerate() {
-            if own[0] > DARK && pic[0] > DARK {
-                let r = paint(*own);
-                by.entry([(r[0] / STEP[0]).floor() as i32, (r[1] / STEP[0]).floor() as i32, (own[0] / STEP[1]).floor() as i32]).or_default().push(i as u32);
+impl Moves {
+    fn new(pairs: &[Pair]) -> Moves {
+        let lit: Vec<&Pair> = pairs.iter().filter(|p| p.0[0] > DARK && p.1[0] > DARK).collect();
+        let (made, of_made) = paints(&lit.iter().map(|p| feature(p.0)).collect::<Vec<_>>());
+        let (shown, of_shown) = paints(&lit.iter().map(|p| feature(p.1)).collect::<Vec<_>>());
+        let (n, k) = (made.len(), shown.len());
+        // the likest first
+        let mut order: Vec<(usize, usize)> = (0..n).flat_map(|i| (0..k).map(move |j| (i, j))).collect();
+        order.sort_by(|a, b| dist2(made[a.0], shown[a.1]).total_cmp(&dist2(made[b.0], shown[b.1])));
+        let mut went = vec![0f32; n * k];
+        for half in [0, PATCH / 2] {
+            // what a patch has of each paint, made and shown
+            let mut patches: BTreeMap<[usize; 3], Vec<f32>> = BTreeMap::new();
+            for (p, (a, b)) in lit.iter().zip(of_made.iter().zip(&of_shown)) {
+                let [v, x, y] = p.2.map(usize::from);
+                let c = patches.entry([v, (x + half) / PATCH, (y + half) / PATCH]).or_insert_with(|| vec![0.0; n + k]);
+                c[*a as usize] += 1.0;
+                c[n + *b as usize] += 1.0;
+            }
+            for c in patches.values_mut() {
+                for &(i, j) in &order {
+                    let m = c[i].min(c[n + j]);
+                    if m > 0.0 {
+                        went[i * k + j] += m;
+                        c[i] -= m;
+                        c[n + j] -= m;
+                    }
+                }
             }
         }
-        let least = (pairs.len() / 6000).max(20);
-        let groups = by.into_values().filter(|v| v.len() >= least).map(|v| {
-            let n = v.len() as f32;
-            let mut at = [0f32; 3];
-            let mut d: [Vec<f32>; 2] = [Vec::with_capacity(v.len()), Vec::with_capacity(v.len())];
-            let mut light = Vec::with_capacity(v.len());
-            for &i in &v {
-                let (own, pic) = &pairs[i as usize];
-                let (r, q) = (paint(*own), paint(*pic));
-                for (a, x) in at.iter_mut().zip([r[0], r[1], own[0]]) {
-                    *a += x / n;
-                }
-                d[0].push(q[0] - r[0]);
-                d[1].push(q[1] - r[1]);
-                light.push(pic[0] / own[0]);
+        let flat = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
+        // (the paint, its target, how much went there)
+        let mut to: Vec<([f32; 3], [f32; 3], f32)> = Vec::new();
+        for (i, at) in made.iter().enumerate() {
+            let p: Vec<f32> = (0..k).map(|j| went[i * k + j] * bell(flat(*at, shown[j]), LIKE)).collect();
+            let about = |j: usize| (0..k).map(|l| p[l] * bell(dist2(shown[j], shown[l]), REACH)).sum::<f32>();
+            let Some(j) = (0..k).max_by(|a, b| about(*a).total_cmp(&about(*b))).filter(|j| about(*j) > 0.0) else { continue };
+            let (mut t, mut w) = ([0f32; 3], 0f32);
+            for l in 0..k {
+                let q = p[l] * bell(dist2(shown[j], shown[l]), REACH);
+                w += q;
+                t.iter_mut().zip(shown[l]).for_each(|(a, v)| *a += q * v);
             }
-            let mut off: Vec<(f32, f32)> = d[0].iter().copied().zip(d[1].iter().copied()).collect();
-            let shift = [median(&mut d[0]), median(&mut d[1])];
-            let mut apart: Vec<f32> = off.drain(..).map(|(a, b)| (a - shift[0]).hypot(b - shift[1])).collect();
-            let apart = median(&mut apart) / DISAGREE;
-            Group { at, shift, light: median(&mut light).clamp(1.0, BRIGHTEN), weight: n / (1.0 + apart * apart) }
-        }).collect();
-        Shifts { groups, stay: pairs.len() as f32 * 0.005 }
+            to.push((*at, t.map(|v| v / w), w));
+        }
+        // the lightness of a paint as a whole, its shades together (shade by shade they would all go to the middle)
+        let paints = to.iter().map(|(at, t, w)| {
+            let (made, shown) = to.iter().fold((0f32, 0f32), |(a, b), (c, u, m)| {
+                let q = m * bell(flat(*at, *c), 1.2 * REACH);
+                (a + q * c[2], b + q * u[2])
+            });
+            Move { at: *at, shift: [t[0] - at[0], t[1] - at[1]], light: (shown / made.max(1e-6)).clamp(1.0, BRIGHTEN), weight: *w }
+        }).collect::<Vec<_>>();
+        let stay = 0.003 * paints.iter().map(|p| p.weight).sum::<f32>();
+        Moves { paints, stay }
     }
 
-    /// What a paint (chroma over lightness) at a lightness takes, a shift and the lightness' factor: the groups' near it,
-    /// weighed by how many texels speak
-    fn of(&self, r: [f32; 2], l: f32) -> [f32; 3] {
+    /// What a colour (`feature`) takes, a shift and the lightness' factor: the paints' near it, weighed by how many places speak
+    fn of(&self, c: [f32; 3]) -> [f32; 3] {
         let (mut sum, mut w) = ([0.0, 0.0, self.stay], self.stay);
-        for g in &self.groups {
-            let d = ((r[0] - g.at[0]).powi(2) + (r[1] - g.at[1]).powi(2)) / (2.0 * REACH[0] * REACH[0]) + (l - g.at[2]).powi(2) / (2.0 * REACH[1] * REACH[1]);
-            let k = g.weight * (-d).exp();
+        for p in &self.paints {
+            let k = p.weight * bell(dist2(c, p.at), REACH);
             w += k;
-            sum[0] += k * g.shift[0];
-            sum[1] += k * g.shift[1];
-            sum[2] += k * g.light;
+            sum[0] += k * p.shift[0];
+            sum[1] += k * p.shift[1];
+            sum[2] += k * p.light;
         }
-        let w = w.max(1e-9);
-        [sum[0] / w, sum[1] / w, sum[2] / w]
+        if w <= 0.0 { [0.0, 0.0, 1.0] } else { sum.map(|v| v / w) }
     }
 }
 
@@ -251,11 +332,10 @@ pub fn match_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], vi
     if pairs.len() < 2000 {
         return None;
     }
-    let shifts = Shifts::new(&pairs);
-    // a shift for each colour there is, to a hundredth of chroma over lightness and a twentieth of lightness
+    let moves = Moves::new(&pairs);
+    // a move for each colour there is, to a hundredth of chroma over lightness and a thirtieth of lightness
     let cell = |lab: [f32; 3]| {
-        let r = paint(lab);
-        [(r[0] / 0.01).round() as i32, (r[1] / 0.01).round() as i32, (lab[0] / 0.05).round() as i32]
+        feature(lab).map(|v| (v / 0.01).round() as i32)
     };
     let mut table: HashMap<[i32; 3], [f32; 3]> = HashMap::new();
     let labs: Vec<[f32; 3]> = {
@@ -265,14 +345,14 @@ pub fn match_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], vi
         v
     };
     for lab in labs.iter().chain(pairs.iter().map(|p| &p.0)) {
-        table.entry(cell(*lab)).or_insert_with_key(|c| shifts.of([c[0] as f32 * 0.01, c[1] as f32 * 0.01], c[2] as f32 * 0.05));
+        table.entry(cell(*lab)).or_insert_with_key(|c| moves.of(c.map(|v| v as f32 * 0.01)));
     }
     let moved = |lab: [f32; 3]| {
         let (d, l) = (table[&cell(lab)], lab[0].max(0.08));
         [lab[0] * d[2], (lab[1] + d[0] * l) * d[2], (lab[2] + d[1] * l) * d[2]]
     };
     let off = |f: &dyn Fn([f32; 3]) -> [f32; 3]| {
-        let mut v: Vec<f32> = pairs.iter().map(|(own, pic)| {
+        let mut v: Vec<f32> = pairs.iter().map(|(own, pic, _)| {
             let o = f(*own);
             let (o, q) = (paint(o), paint(*pic));
             (o[0] - q[0]).hypot(o[1] - q[1])
@@ -281,7 +361,7 @@ pub fn match_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], vi
     };
     let (before, after) = (off(&|x| x), off(&moved));
     // (a match that leaves the paints further off is not taken: sides named wrong, a picture of something else)
-    if after > before + 1e-4 {
+    if after > before * 1.1 + 0.002 {
         return Some(Matched { pairs: pairs.len(), before, after: before });
     }
     par_rows(attrs, 1, |r0, chunk| {
@@ -391,6 +471,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_that_lies_elsewhere_keeps_its_colours() {
+        let (m, t) = cube();
+        // thin blue stripes on white, the pictures' just between the made ones (every blue texel lands on white), and the made
+        // ones wider: there is more made blue than shown
+        let (blue, white) = ([0.16, 0.24, 0.55], [0.86, 0.86, 0.85]);
+        let px = |x: f32| 256.0 + x * 572.0;
+        let made = |p: &[f32; 3]| if (px(p[0]) / 24.0).rem_euclid(1.0) < 0.45 { blue } else { white };
+        let mut a: Vec<[f32; ATTRS]> = t.iter().map(|(_, p, n)| { let c = if n[2] == 1.0 { made(p) } else { white }; [c[0], c[1], c[2], 0.0, 0.5, 1.0] }).collect();
+        let shown = |x: usize, _: usize| if ((x as f32 + 0.5) / 24.0 - 0.6).rem_euclid(1.0) < 0.25 { [48, 72, 158] } else { [222, 222, 219] };
+        match_pictures(&m, &t, &mut a, &[(picture(shown), Camera::new(20f64.to_radians()))]).expect("seen");
+        let chroma = |c: [f32; 3]| { let l = oklab(c); l[1].hypot(l[2]) };
+        for (x, (_, p, n)) in a.iter().zip(&t).filter(|(_, t)| t.2[2] == 1.0) {
+            let (c, was) = ([x[0], x[1], x[2]], made(p));
+            assert!(n[2] == 1.0 && (chroma(c) - chroma(was)).abs() < 0.03, "{was:?} -> {c:?}");
+        }
+    }
+
+    #[test]
     fn a_paint_made_too_dark_is_brightened_and_one_in_shade_is_not_darkened() {
         let (m, t) = cube();
         let cam = || Camera::new(20f64.to_radians());
@@ -434,6 +532,6 @@ mod tests {
         let a: Vec<[f32; ATTRS]> = (0..t.len()).map(|i| if i >= n0 { [0.0, 0.0, 1.0, 0.0, 0.0, 1.0] } else { [0.5, 0.5, 0.5, 0.0, 0.0, 1.0] }).collect();
         let p = pairs(&m, &t, &a, &[(picture(|_, _| [128, 128, 128]), Camera::new(20f64.to_radians()))]);
         assert!(p.len() > 2000 && p.len() <= 3600, "{} pairs", p.len());
-        assert!(p.iter().all(|(own, _)| own[2].abs() < 0.01), "the wall behind was paired");
+        assert!(p.iter().all(|(own, ..)| own[2].abs() < 0.01), "the wall behind was paired");
     }
 }
