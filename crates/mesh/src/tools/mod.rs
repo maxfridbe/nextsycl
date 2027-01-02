@@ -1,9 +1,10 @@
 //! The CPU tools a 3D pipeline runs around its models: `weld` (one vertex a position), `decimate` (quadric error
-//! edge collapse to a triangle budget), `remesh` (isotropic: even triangles of a target edge length) and `uv`
+//! edge collapse to a triangle budget), `fill_holes` (pinholes, before it), `remesh` (isotropic: even triangles of a target edge length) and `uv`
 //! (a fresh atlas: charts by normal, unfolded and packed, the old texture baked across).
 
 pub mod closest;
 pub mod decimate;
+pub mod holes;
 pub mod mc;
 pub mod remesh;
 pub mod skin;
@@ -14,6 +15,7 @@ use std::collections::HashMap;
 use crate::Mesh;
 
 pub use decimate::decimate;
+pub use holes::fill_holes;
 pub use remesh::remesh;
 pub use uv::{bake, unwrap};
 

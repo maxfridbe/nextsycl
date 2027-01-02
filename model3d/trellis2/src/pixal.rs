@@ -73,9 +73,15 @@ impl Camera {
     /// `px` pixels
     pub fn uv(&self, c: [i32; 3], r: usize, px: usize) -> [f32; 2] {
         let lin = |i: i32| -1.0 + 2.0 * i as f32 / (r - 1).max(1) as f32;
-        let (x, y, z) = (lin(c[0]), lin(c[1]), lin(c[2]));
-        // rotated (x, -z, y), halved
-        let mut p = [x * 0.5, -z * 0.5, y * 0.5];
+        let ([xp, yp], _) = self.pixel(c.map(|i| lin(i) * 0.5), px);
+        [(xp + 0.5) / px as f32 * 2.0 - 1.0, (yp + 0.5) / px as f32 * 2.0 - 1.0]
+    }
+
+    /// Where a point of the mesh (y up, the front view's camera on its +z side) is in a picture of `px` pixels, and its
+    /// depth from the camera
+    pub fn pixel(&self, at: [f32; 3], px: usize) -> ([f32; 2], f32) {
+        // rotated (x, -z, y)
+        let mut p = [at[0], -at[2], at[1]];
         if self.azimuth != 0.0 {
             // a view turned by the azimuth sees the world turned back by it (about z)
             let (s, co) = (-self.azimuth).sin_cos();
@@ -86,8 +92,7 @@ impl Camera {
         let f = (16.0 / (self.fov / 2.0).tan()) * px as f32 / 32.0;
         let xn = f * xc / (-zc + 1e-8);
         let yn = f * yc / (-zc + 1e-8);
-        let (xp, yp) = (xn + px as f32 / 2.0, -yn + px as f32 / 2.0);
-        [(xp + 0.5) / px as f32 * 2.0 - 1.0, (yp + 0.5) / px as f32 * 2.0 - 1.0]
+        ([xn + px as f32 / 2.0, -yn + px as f32 / 2.0], -zc)
     }
 }
 

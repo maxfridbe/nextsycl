@@ -19,6 +19,7 @@
 
 pub mod bake;
 pub mod check;
+pub mod colour;
 pub mod dino;
 pub mod dit;
 mod ffi;
@@ -85,6 +86,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "naf", env: "", value: "1|off", help: "pixal3d: NAF's image-guided upsampled features for the shape and texture stages (the card's naf file; default: on with several views, whose colours shift without it; off with one picture: the low-res features twice)", at: At::Request },
     EngineOption { name: "multiview", env: "", value: "views|N", help: "pixal3d: several views with the multi-view flows (the card's *_mv files): views = the request's pictures (each side front/left/back/right or degrees), N = the one picture is a turnaround sheet of N panels side by side", at: At::Request },
     EngineOption { name: "azimuths", env: "", value: "A,B,...", help: "pixal3d multiview: each view's azimuth in degrees, left to right (default: the sides given, else evenly spaced from 0: 90 sees the object's left side)", at: At::Request },
+    EngineOption { name: "raw-colours", env: "", value: "", help: "pixal3d: the model's own colours (default: each paint's hue and saturation matched to what the pictures show of it, and brightened when they have it brighter)", at: At::Request },
     EngineOption { name: "bake-push", env: "", value: "VOXELS", help: "the bake looks for each texel's surface point from this far outside along its normal (default 2)", at: At::Both },
 ];
 
@@ -268,9 +270,13 @@ pub struct Trace {
     pub fov: f64,
 }
 
-/// Whether NAF runs: the request's `naf` (off, false, no or 0: no; anything else: yes), else only with several views
-fn naf_on(asked: Option<&str>, multiview: bool) -> bool {
-    asked.map_or(multiview, |v| !matches!(v, "off" | "false" | "no" | "0"))
+/// The widest hole of the decoded surface that is filled, around its edge (the mesh is one unit; the reference's
+/// max_hole_perimeter)
+const HOLE: f32 = 0.03;
+
+/// A yes-or-no option as the request has it (off, false, no or 0: no; anything else: yes), else its default
+fn asked(v: Option<&str>, default: bool) -> bool {
+    v.map_or(default, |v| !matches!(v, "off" | "false" | "no" | "0"))
 }
 
 /// Pixal3D's request options: `fov` (degrees, or auto: MoGe-2), `naf`, `multiview` (views, or a sheet of N panels)
@@ -278,6 +284,8 @@ pub struct PixalOpts {
     pub fov: Option<f64>,
     pub auto_fov: bool,
     pub naf: bool,
+    /// the baked colours left as the model made them
+    pub raw_colours: bool,
     /// None: one picture; Some(None): the request's pictures; Some(Some(n)): a turnaround sheet of n panels
     pub multiview: Option<Option<usize>>,
     azimuths: Mutex<Vec<f32>>,
@@ -293,7 +301,7 @@ impl PixalOpts {
         }
         // several views run NAF unless the request turns it off: on the low-res features twice the multi-view texture
         // flow shifts the colours more (docs/ports/pixal3d.md, 2027-01-01; upstream always runs it)
-        let naf = naf_on(req.extra.get("naf").map(String::as_str), req.extra.contains_key("multiview"));
+        let naf = asked(req.extra.get("naf").map(String::as_str), req.extra.contains_key("multiview"));
         if naf && !e.files.contains_key("naf") {
             return Err(Error(format!("{}: {} needs NAF's weights (the card's naf file: nextsycl models pull {} --optional; or naf off)", e.arch,
                                      if req.extra.contains_key("naf") { "naf" } else { "multiview" }, e.arch)));
@@ -311,7 +319,8 @@ impl PixalOpts {
         } else if req.extra.contains_key("azimuths") {
             return Err(Error("azimuths: only with multiview".into()));
         }
-        Ok(PixalOpts { fov, auto_fov, naf, multiview, azimuths: Mutex::new(Vec::new()), fov_used: Mutex::new(pixal::DEFAULT_FOV) })
+        let raw_colours = asked(req.extra.get("raw-colours").map(String::as_str), false);
+        Ok(PixalOpts { fov, auto_fov, naf, raw_colours, multiview, azimuths: Mutex::new(Vec::new()), fov_used: Mutex::new(pixal::DEFAULT_FOV) })
     }
 }
 
@@ -649,6 +658,8 @@ impl Trellis2 {
         };
         self.mark(&mut tr, "prepare", &mut t0);
         let mut pcond = None;
+        // the pictures and their cameras, for the baked colours to be matched to
+        let mut seen = Vec::new();
         if let Some(o) = &px {
             let fov = match o.fov {
                 Some(f) => f,
@@ -672,6 +683,9 @@ impl Trellis2 {
                 .map(|(i, p)| (p.clone(), pixal::Camera { azimuth: az.get(i).copied().unwrap_or(0.0), ..pixal::Camera::new(fov) })).collect();
             let nf = if o.naf { Some(self.naf_model()?) } else { None };
             pcond = Some(pixal::Conds::views(self, &views, cascade, nf)?);
+            if !o.raw_colours {
+                seen = views;
+            }
             if !self.resident {
                 drop(self.models.naf.0.lock().unwrap().take());
             }
@@ -780,6 +794,9 @@ impl Trellis2 {
                     m = mesh::cluster(&m, cell);
                 }
                 lap("clustered");
+                // the voxels' pinholes, before the decimation stretches them (the reference fills them too, up to this size)
+                let filled = tools::fill_holes(&mut m, HOLE);
+                lap("holes filled");
                 if m.triangles() > faces {
                     m = tools::decimate(&m, faces);
                 }
@@ -797,7 +814,7 @@ impl Trellis2 {
                 });
                 if profile {
                     let laps: Vec<String> = laps.iter().map(|(w, s)| format!("{w} {s:.2}")).collect();
-                    eprintln!("{arch}: on the CPU, {} -> {} triangles, by s: {}", surface.triangles(),
+                    eprintln!("{arch}: on the CPU, {} -> {} triangles, {filled} holes filled, by s: {}", surface.triangles(),
                               m.triangles(), laps.join(", "));
                 }
                 (m, near)
@@ -840,7 +857,11 @@ impl Trellis2 {
         self.mark(&mut tr, "mesh", &mut t0);
         if let (Some(vox), Some(near)) = (&vox, &near) {
             report("bake", 0, 1)?;
-            m.material = Some(bake::bake(&m, near, vox, size, req.extra.get("bake-push").and_then(|v| v.parse().ok()).unwrap_or(2.0)));
+            let (mat, matched) = bake::bake(&m, near, vox, size, req.extra.get("bake-push").and_then(|v| v.parse().ok()).unwrap_or(2.0), &seen);
+            m.material = Some(mat);
+            if let Some(c) = matched {
+                eprintln!("{}: the colours matched to {} picture(s): {:.4} -> {:.4} off (chroma over lightness, the median of {} places)", self.arch, seen.len(), c.before, c.after, c.pairs);
+            }
             report("bake", 1, 1)?;
             self.mark(&mut tr, "bake", &mut t0);
         }
@@ -975,10 +996,10 @@ mod tests {
     }
 
     #[test]
-    fn several_views_run_naf_unless_told_not_to() {
-        assert!(naf_on(None, true) && !naf_on(None, false));
-        assert!(naf_on(Some("1"), false) && naf_on(Some(""), false));
-        assert!(["off", "false", "no", "0"].iter().all(|v| !naf_on(Some(v), true)));
+    fn a_yes_or_no_option_has_a_default_and_an_off() {
+        assert!(asked(None, true) && !asked(None, false));
+        assert!(asked(Some("1"), false) && asked(Some(""), false));
+        assert!(["off", "false", "no", "0"].iter().all(|v| !asked(Some(v), true)));
     }
 
     #[test]

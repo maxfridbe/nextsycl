@@ -1,7 +1,8 @@
 //! Decimation by quadric error (Garland & Heckbert): every edge's collapse priced by the summed squared distances to
 //! its vertices' planes, the cheapest collapsed first to the point that minimises it, until the triangle budget is
 //! met. Boundary edges carry a perpendicular plane (the outline keeps its shape); a collapse that would flip a
-//! triangle or pinch the surface (a link condition) is refused. Positions and colours are kept; UVs, normals and a
+//! triangle or pinch the surface (a link condition, where it is one: not where three or more triangles share an edge)
+//! is refused. Positions and colours are kept; UVs, normals and a
 //! skin are dropped (re-UV with `uv`, normals with `Mesh::compute_normals`).
 //!
 //! A large mesh (a marching cubes surface: a million triangles) is first reduced in slabs, side by side: its
@@ -224,6 +225,15 @@ fn collapse(mut m: Mesh, target: usize, held: &[bool], diag: f32) -> Mesh {
             }
         }
     }
+    // the vertices where the surface is no surface already (an edge three or more triangles share: two skins of a thin shell
+    // run together): nothing there is left to keep from pinching
+    let mut tangled = vec![false; nv];
+    for (&(a, b), &n) in &edges {
+        if n > 2 {
+            tangled[a as usize] = true;
+            tangled[b as usize] = true;
+        }
+    }
     let mut stamp = vec![0u32; nv];
     let mut gone = vec![false; nv];
     let price = |q: &[Q], p: &[[f32; 3]], a: u32, b: u32| -> (f64, [f32; 3]) {
@@ -300,11 +310,16 @@ fn collapse(mut m: Mesh, target: usize, held: &[bool], diag: f32) -> Mesh {
             continue;
         }
         let nb = neighbours(&vt, &tris, &alive, b);
-        // the link condition: the edge's two ends share exactly the vertices opposite it (2 inside, 1 on a boundary)
-        let shared = shared_count(&na, &nb);
-        let opposite = vt[a as usize].iter().filter(|&&t| alive[t as usize] && tris[t as usize].contains(&b)).count();
-        if shared != opposite {
-            continue;
+        // the link condition: the edge's two ends share exactly the vertices opposite it (2 inside, 1 on a boundary). Not
+        // asked of a tangle: refused there, a mesh of thin shells kept two thirds of its triangles whatever the budget, and
+        // its clean parts (a face) paid for them
+        let loose = tangled[a as usize] || tangled[b as usize];
+        if !loose {
+            let shared = shared_count(&na, &nb);
+            let opposite = vt[a as usize].iter().filter(|&&t| alive[t as usize] && tris[t as usize].contains(&b)).count();
+            if shared != opposite {
+                continue;
+            }
         }
         // no triangle around either end may flip or collapse to a sliver
         let mut ok = true;
@@ -335,6 +350,7 @@ fn collapse(mut m: Mesh, target: usize, held: &[bool], diag: f32) -> Mesh {
         m.positions[a as usize] = c.to;
         q[a as usize] = q[a as usize].add(q[b as usize]);
         gone[b as usize] = true;
+        tangled[a as usize] = loose;
         let moved: Vec<u32> = std::mem::take(&mut vt[b as usize]);
         for t in moved {
             if !alive[t as usize] {
@@ -354,6 +370,21 @@ fn collapse(mut m: Mesh, target: usize, held: &[bool], diag: f32) -> Mesh {
             }
         }
         vt[a as usize].retain(|&t| alive[t as usize]);
+        if loose {
+            // triangles that came to lie on the same three corners: one is enough
+            let mut seen: Vec<[u32; 3]> = Vec::with_capacity(vt[a as usize].len());
+            for &t in &vt[a as usize] {
+                let mut k = tris[t as usize];
+                k.sort_unstable();
+                if seen.contains(&k) {
+                    alive[t as usize] = false;
+                    live -= 1;
+                } else {
+                    seen.push(k);
+                }
+            }
+            vt[a as usize].retain(|&t| alive[t as usize]);
+        }
         stamp[a as usize] += 1;
         for n in neighbours(&vt, &tris, &alive, a) {
             let (cost, to) = price(&q, &m.positions, a, n);
@@ -390,6 +421,24 @@ mod tests {
         let (a, b) = (decimate(&m, 600), decimate(&m, 600));
         assert_eq!(a.indices, b.indices);
         assert_eq!(a.positions, b.positions);
+    }
+
+    #[test]
+    fn two_skins_run_together_still_meet_the_budget() {
+        // a thin shell after a clustering: two skins a third of a cell apart, their corners merged cell by cell - edges three
+        // and four triangles share all over, where the link condition let nothing go
+        let skin = sphere(120, 240);
+        let mut m = skin.clone();
+        let base = m.positions.len() as u32;
+        m.positions.extend(skin.positions.iter().map(|p| p.map(|v| v * 0.985)));
+        m.indices.extend(skin.indices.chunks_exact(3).flat_map(|t| [t[0] + base, t[2] + base, t[1] + base]));
+        let (m, _) = super::super::weld(&m, 0.045);
+        let n = m.triangles();
+        assert!(super::super::edge_counts(&m.indices).values().filter(|c| **c > 2).count() > n / 20, "no tangle");
+        let d = decimate(&m, n / 10);
+        assert!(d.triangles() <= n / 10, "{} of {n} triangles left", d.triangles());
+        let (lo, hi) = d.positions.iter().map(|p| crate::length(*p)).fold((f32::MAX, 0f32), |(a, b), l| (a.min(l), b.max(l)));
+        assert!(lo > 0.9 && hi < 1.06, "a vertex off the surface: {lo} .. {hi}");
     }
 
     #[test]

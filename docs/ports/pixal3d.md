@@ -165,6 +165,28 @@ a door (13% of that atlas' texels were claimed by surfaces more than 1.5 voxels 
 roof and the door was there). `tools::unwrap` now cuts a chart where it would lie on itself by more than a texel's width
 (`flatten`), for every 3D model that makes an atlas with it.
 
+**The colours matched to the pictures** (since 2027-01-01; `--opt-raw-colours` for the model's own). The flows see the
+pictures through DINOv3, which holds colours only roughly (upstream has a second extractor with a VAE for them, and ships
+no weights for it): brass came out copper, a blue tabard violet. Our cameras say where each texel is in each picture, so the
+bake pairs the texels a picture shows with its pixels and groups the pairs by the texel's own colour; the median of a group
+moves the whole paint, the texels no picture shows too (`colour.rs`; Oklab, chroma over lightness; the lightness only
+rises). Fitted on two of the four views and measured on the other two (the prototype): the lantern's hue from 23 degrees
+off to 1, the knight's from 13 to 2, the red truck's from 12 to 2. It works with one picture as well; the bake takes as
+long as before within its noise (1.2-3.1 s).
+
+**The mesh before the texture** (2027-01-01), three faults of `tools::*` that showed as dark triangles on faces, TRELLIS.2's
+too:
+
+- The decoded surface's pinholes were not filled (the reference does, up to 0.03 around), and the decimation stretched
+  them to the size of its largest triangles: `tools::fill_holes`, 2,300-3,500 a mesh, before the decimation.
+- The decimation let nothing go where two skins had run together (the link condition): asked for 40,000 triangles of the
+  knight it stopped at 220,000, and at 300,000 the clean parts paid - a face of a few large triangles, vertices up to 19
+  voxels off the surface. The condition is not asked of such tangles now: 40,000 is 40,000, and at 300,000 the worst vertex
+  is 2.5 voxels off, the surface kept twice as well (mean 0.24 -> 0.13 voxels, the 99th percentile 1.6 -> 0.8).
+- The bake looked for a texel's colour along its corners' mean normal; where two skins share corners those cancel, and an
+  inner skin a voxel under the outer one showed its dark. Each texel now takes the side it is seen from (`outward`, 14
+  looks from outside).
+
 **Both sides drawn** (since 2027-01-01). The mesh is cut from the voxels with open sheets and parts wound inward (10-58%
 of what is seen of a pickup), and the GLB said `doubleSided: false`: a viewer that hides back faces showed holes. It says
 true now, TRELLIS.2's too, unless `--opt-remesh` closed the surface - as upstream's export does.

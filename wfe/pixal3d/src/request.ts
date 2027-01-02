@@ -1,7 +1,7 @@
 /** Pixal3D's request, without any DOM (node tests run it): TRELLIS.2 with pixel-aligned features, so the picture's camera matters (fov). What the engine reads
 *  (model3d/trellis2, arch pixal3d): steps, cfg (the structure and shape stages), resolution (512; 1024 the cascade, when the card has its flows; 1536 its
  *  1536 cascade), faces, texture_size, texture on or off, remove_background, and its options fov (degrees, or auto: MoGe-2), naf, multiview (views, or the
- *  panels of a turnaround sheet), azimuths, max-tokens, remesh, bake-push. One picture by default; a sheet, or several views, with the multi-view flows. */
+ *  panels of a turnaround sheet), azimuths, max-tokens, remesh, raw-colours, bake-push. One picture by default; a sheet, or several views, with the multi-view flows. */
 import { emptyMake, makeBody, missing, resolutionsUpTo } from "../../kit3d/request.js";
 import type { MakeFields, OptSpec, Use } from "../../kit3d/request.js";
 import type { Info } from "../../kit3d/types.js";
@@ -28,6 +28,7 @@ export const SPECS: OptSpec[] = [
   { name: "naf", label: "NAF upsampler (finer pixel-aligned detail; several views always use it)", kind: "flag" },
   { name: "max-tokens", label: "token budget", kind: "number", min: 4096, step: 1024, placeholder: "49152" },
   { name: "remesh", label: "remesh before decimating", kind: "flag" },
+  { name: "raw-colours", label: "the model's own colours (not matched to the pictures)", kind: "flag" },
   { name: "bake-push", label: "bake push (voxels)", kind: "number", min: 0, step: "any", placeholder: "2" },
 ];
 

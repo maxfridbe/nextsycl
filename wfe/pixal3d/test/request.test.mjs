@@ -6,7 +6,7 @@ const root = new URL("../../build/pixal3d/src/", import.meta.url);
 const { body, problem, emptyForm, resolutions, SPECS, modes, maxPictures } = await import(new URL("request.js", root));
 
 const opt = (name) => ({ name, value: "", help: "" });
-const OPTS = ["max-tokens", "remesh", "fov", "naf", "multiview", "azimuths", "bake-push"];
+const OPTS = ["max-tokens", "remesh", "fov", "naf", "multiview", "azimuths", "raw-colours", "bake-push"];
 const info = (res = 1024, views = 1) => ({ model: "pixal3d", abilities: { generate: true, texture: true, views, rig: false, animate: false },
   defaults: { steps: 12, cfg: 7.5, resolution: res, faces: 300000, texture_size: 2048 }, options: OPTS.map(opt) });
 const pic = { name: "a.png", data: "data:image/png;base64,AA==", side: "front" };
@@ -28,6 +28,11 @@ test("the picture's field of view is sent (the camera the mesh is aligned to) an
 test("NAF is an option, off unless ticked", () => {
   assert.deepEqual(body(info(), form({ options: { naf: "1" } })).options, { naf: "1" });
   assert.equal("options" in body(info(), form({ options: { naf: "" } })), false);
+});
+
+test("the model's own colours only when asked for", () => {
+  assert.deepEqual(body(info(), form({ options: { "raw-colours": "1" } })).options, { "raw-colours": "1" });
+  assert.equal("options" in body(info(), form({ options: { "raw-colours": "" } })), false);
 });
 
 test("the TRELLIS.2 settings it shares are sent, and no mesh", () => {
