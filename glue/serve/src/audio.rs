@@ -562,9 +562,9 @@ impl AudioServer {
         let mut answer = None;
         if b["response_format"].as_str() != Some("wav") {
             let dir = self.out_dir.as_ref().ok_or_else(|| bad("response_format url: this server keeps no files (response_format wav)".into()))?;
-            let name = format!("{created}-{}-edit-{seed}.wav", self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
+            let name = format!("{}-{}-edit-{seed}.wav", crate::files::unique(), self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
             let path = dir.join(&name);
-            std::fs::write(&path, &wav).map_err(|x| (500u16, format!("{}: {x}", dir.display())))?;
+            crate::files::write_new(&path, &wav)?;
             let mut v = entry(&path, created).unwrap_or_default();
             if let Some(e) = entry(&path, created) {
                 let mut h = self.history.lock().unwrap();
@@ -653,14 +653,14 @@ impl AudioServer {
             return Ok((None, iso.voice.wav_f32(&[("INAM", "voice"), ("ICMT", &meta("voice"))])));
         }
         let dir = self.out_dir.as_ref().ok_or_else(|| bad("response_format url: this server keeps no files (response_format wav)".into()))?;
-        let tag = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() % 1_000_000).unwrap_or(0);
+        let stamp = crate::files::unique();
         let model = self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
         let mut data = Vec::new();
         let parts: Vec<(&str, &nextsycl_audio::Audio)> = if keep_background { vec![("voice", &iso.voice), ("background", &iso.background)] } else { vec![("voice", &iso.voice)] };
         for (role, a) in parts {
-            let name = format!("{created}-{model}-{role}-{tag}.wav");
+            let name = format!("{stamp}-{model}-{role}.wav");
             let path = dir.join(&name);
-            std::fs::write(&path, a.wav_f32(&[("INAM", role), ("ICMT", &meta(role))])).map_err(|x| (500u16, format!("{}: {x}", dir.display())))?;
+            crate::files::write_new(&path, &a.wav_f32(&[("INAM", role), ("ICMT", &meta(role))]))?;
             let mut v = entry(&path, created).unwrap_or_default();
             if let Some(e) = entry(&path, created) {
                 let mut h = self.history.lock().unwrap();
@@ -767,11 +767,11 @@ impl AudioServer {
             return Ok((None, wav));
         }
         let dir = self.out_dir.as_ref().ok_or_else(|| bad("response_format url: this server keeps no files (response_format wav)".into()))?;
-        let tag = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos() % 1_000_000).unwrap_or(0);
+        let stamp = crate::files::unique();
         let model = self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
-        let name = format!("{created}-{model}-convert-{tag}.wav");
+        let name = format!("{stamp}-{model}-convert.wav");
         let path = dir.join(&name);
-        std::fs::write(&path, &wav).map_err(|x| (500u16, format!("{}: {x}", dir.display())))?;
+        crate::files::write_new(&path, &wav)?;
         let mut v = entry(&path, created).unwrap_or_default();
         if let Some(e) = entry(&path, created) {
             let mut h = self.history.lock().unwrap();
@@ -1166,9 +1166,9 @@ impl AudioServer {
         let wav = audio.wav(&[("INAM", &prompt), ("ILYR", lyrics.as_deref().unwrap_or("")), ("ICMT", &meta)]);
         let mut answer = None;
         if let Some(dir) = &self.out_dir {
-            let name = format!("{created}-{}-{seed}.wav", self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
+            let name = format!("{}-{}-{seed}.wav", crate::files::unique(), self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
             let path = dir.join(&name);
-            std::fs::write(&path, &wav).map_err(|e| (500u16, format!("{}: {e}", dir.display())))?;
+            crate::files::write_new(&path, &wav)?;
             if let Some(e) = entry(&path, created) {
                 let mut h = self.history.lock().unwrap();
                 h.push_front(e.clone());

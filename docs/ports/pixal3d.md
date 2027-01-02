@@ -147,6 +147,24 @@ request's pictures with their sides (front 0, left 90 - the object's left side -
 scale (the object's height being the same in every view, a view's square is 1.1 x max(its height, each view's width at
 its height)); one field of view for all, the distance from it as for one picture. The first view is the main one.
 
+**Several views run NAF by default** (since 2027-01-01; `--opt-naf off` for the old way). Upstream's inference_mv.py
+always does, and the multi-view parity runs below had it on; our default had it off, as with one picture, and there the
+low-res features twice are too little for the multi-view texture flow: paint drifts away from the pictures' colour. NAF
+halves the drift on average and does not end it. The paint's median hue against the four pictures', in degrees:
+
+| a pickup from 4 views, fov 20, B65 | pictures | without NAF | with NAF |
+|---|---:|---:|---:|
+| teal, seed 42 | 188 | 200 (+12) | 186 (-2) |
+| teal, seed 7 | 188 | 196 (+8) | 190 (+2) |
+| the same pictures turned violet, seed 42 | 279 | 261 (-18) | 270 (-9) |
+| the same pictures turned red, seed 42 | 358 | 5 (+7) | 6 (+8) |
+
+**The black patches** (fixed 2027-01-01). A thin shell wound the same way on both skins was one chart of the atlas, and
+both skins lay on the same texels: the later one's were written last, so the pickup's black inside showed on its roof and
+a door (13% of that atlas' texels were claimed by surfaces more than 1.5 voxels apart; over 99% of the black seen on the
+roof and the door was there). `tools::unwrap` now cuts a chart where it would lie on itself by more than a texel's width
+(`flatten`), for every 3D model that makes an atlas with it.
+
 **`--opt-fov auto` with several views** (since 2026-12-24). Upstream defines no estimate for this: inference_mv.py reads
 each view's `camera_angle_x` from transforms.json (per frame, else the file's) and never runs MoGe-2. Our views share one
 camera (one field of view, the distance from it, each view squared at the common scale), so MoGe-2 estimates every

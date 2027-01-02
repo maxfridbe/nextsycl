@@ -25,7 +25,7 @@ export const USE: Use = { texture: true, resolution: true, faces: true, steps: t
 
 export const SPECS: OptSpec[] = [
   { name: "fov", label: "picture field of view (degrees)", kind: "number", min: 1, max: 170, step: "any", placeholder: "49.1" },
-  { name: "naf", label: "NAF upsampler (finer pixel-aligned detail)", kind: "flag" },
+  { name: "naf", label: "NAF upsampler (finer pixel-aligned detail; several views always use it)", kind: "flag" },
   { name: "max-tokens", label: "token budget", kind: "number", min: 4096, step: 1024, placeholder: "49152" },
   { name: "remesh", label: "remesh before decimating", kind: "flag" },
   { name: "bake-push", label: "bake push (voxels)", kind: "number", min: 0, step: "any", placeholder: "2" },

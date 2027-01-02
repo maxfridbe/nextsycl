@@ -64,6 +64,7 @@ use nextsycl_core::Gpu;
 use nextsycl_image::{ImageEngine, ImageRequest, LoraUse, Sampler, Schedule};
 use serde_json::{json, Value};
 
+use crate::files::{claim, unique};
 use crate::http::{self, Conn};
 use crate::page::Cx;
 use crate::serve::cors_headers;
@@ -152,21 +153,6 @@ fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrite
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-/// A file name's start no other request has: the second, this process, a count and random bits (two requests in one
-/// second, or two servers in containers sharing an output directory - and the same pid there - once took one name, and
-/// the first to fail deleted the other's clip)
-fn unique() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let r = std::collections::hash_map::RandomState::new().build_hasher().finish() as u32;
-    format!("{}-{}-{}-{r:08x}", now(), std::process::id(), N.fetch_add(1, Ordering::Relaxed))
-}
-
-/// Create `path` only when nothing is there (O_EXCL): a name `unique` gave stays one request's
-fn claim(path: &std::path::Path) -> Result<std::fs::File, (u16, String)> {
-    std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| (500u16, format!("{}: {e}", path.display())))
 }
 
 fn err(m: impl Into<String>) -> Value {
@@ -1654,16 +1640,5 @@ mod tests {
         assert_eq!(page_app("depth-anything-v2", false, false, false, false), "depth");
         let opt = |name: &'static str| nextsycl_core::options::EngineOption { name, env: "", value: "", help: "", at: nextsycl_core::options::At::Request };
         assert!(rewrites_prompt(&[opt("steps-x"), opt("magic-prompt")]) && !rewrites_prompt(&[opt("steps-x")]) && !rewrites_prompt(&[]));
-    }
-
-    #[test]
-    fn two_requests_in_one_second_get_their_own_files() {
-        let (a, b) = (unique(), unique());
-        assert_ne!(a, b);
-        let dir = std::env::temp_dir().join(format!("ns-claim-{}", unique()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("x.mp4");
-        assert!(claim(&f).is_ok() && claim(&f).is_err(), "a claimed name is not taken twice");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

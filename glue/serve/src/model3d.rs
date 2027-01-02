@@ -534,9 +534,9 @@ impl Model3dServer {
         };
         let mut answer = None;
         if let Some(dir) = &self.out_dir {
-            let name = format!("{created}-{}-{seed}.{ext}", self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
+            let name = format!("{}-{}-{seed}.{ext}", crate::files::unique(), self.model.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_"));
             let path = dir.join(&name);
-            std::fs::write(&path, &bytes).map_err(|e| (500u16, format!("{}: {e}", dir.display())))?;
+            crate::files::write_new(&path, &bytes)?;
             // the first picture beside it (the gallery shows it), and the settings
             if let Some((_, bytes)) = views.first() {
                 if let Ok(t) = nextsycl_model3d::read_picture(bytes).and_then(|t| t.png()) {

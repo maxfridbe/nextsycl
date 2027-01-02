@@ -82,7 +82,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "max-tokens", env: "", value: "N", help: "the cascade's token budget for the second shape pass (49152): the resolution steps down by 128 until it fits", at: At::Request },
     EngineOption { name: "remesh", env: "", value: "", help: "remesh the surface isotropically before decimating it (slower)", at: At::Request },
     EngineOption { name: "fov", env: "", value: "DEGREES|auto", help: "pixal3d: the picture's horizontal field of view (default 49.1, Blender's 35 mm lens); auto: MoGe-2 estimates it from the picture (the card's moge file)", at: At::Request },
-    EngineOption { name: "naf", env: "", value: "", help: "pixal3d: NAF's image-guided upsampled features for the shape and texture stages (the card's naf file; default: the low-res features twice)", at: At::Request },
+    EngineOption { name: "naf", env: "", value: "1|off", help: "pixal3d: NAF's image-guided upsampled features for the shape and texture stages (the card's naf file; default: on with several views, whose colours shift without it; off with one picture: the low-res features twice)", at: At::Request },
     EngineOption { name: "multiview", env: "", value: "views|N", help: "pixal3d: several views with the multi-view flows (the card's *_mv files): views = the request's pictures (each side front/left/back/right or degrees), N = the one picture is a turnaround sheet of N panels side by side", at: At::Request },
     EngineOption { name: "azimuths", env: "", value: "A,B,...", help: "pixal3d multiview: each view's azimuth in degrees, left to right (default: the sides given, else evenly spaced from 0: 90 sees the object's left side)", at: At::Request },
     EngineOption { name: "bake-push", env: "", value: "VOXELS", help: "the bake looks for each texel's surface point from this far outside along its normal (default 2)", at: At::Both },
@@ -268,6 +268,11 @@ pub struct Trace {
     pub fov: f64,
 }
 
+/// Whether NAF runs: the request's `naf` (off, false, no or 0: no; anything else: yes), else only with several views
+fn naf_on(asked: Option<&str>, multiview: bool) -> bool {
+    asked.map_or(multiview, |v| !matches!(v, "off" | "false" | "no" | "0"))
+}
+
 /// Pixal3D's request options: `fov` (degrees, or auto: MoGe-2), `naf`, `multiview` (views, or a sheet of N panels)
 pub struct PixalOpts {
     pub fov: Option<f64>,
@@ -286,9 +291,12 @@ impl PixalOpts {
         if auto_fov && !e.files.contains_key("moge") {
             return Err(Error(format!("{}: fov auto needs MoGe-2 (the card's moge file: nextsycl models pull {} --optional)", e.arch, e.arch)));
         }
-        let naf = req.extra.contains_key("naf");
+        // several views run NAF unless the request turns it off: on the low-res features twice the multi-view texture
+        // flow shifts the colours more (docs/ports/pixal3d.md, 2027-01-01; upstream always runs it)
+        let naf = naf_on(req.extra.get("naf").map(String::as_str), req.extra.contains_key("multiview"));
         if naf && !e.files.contains_key("naf") {
-            return Err(Error(format!("{}: naf needs NAF's weights (the card's naf file: nextsycl models pull {} --optional)", e.arch, e.arch)));
+            return Err(Error(format!("{}: {} needs NAF's weights (the card's naf file: nextsycl models pull {} --optional; or naf off)", e.arch,
+                                     if req.extra.contains_key("naf") { "naf" } else { "multiview" }, e.arch)));
         }
         let multiview = match req.extra.get("multiview").map(String::as_str) {
             None => None,
@@ -959,6 +967,13 @@ mod tests {
         // one view far off does not move it
         assert_eq!(median(&[0.35, 0.36, 1.2]), Some(0.36));
         assert_eq!(median(&[0.40, 0.30, 0.90, 0.34]), Some(0.37));
+    }
+
+    #[test]
+    fn several_views_run_naf_unless_told_not_to() {
+        assert!(naf_on(None, true) && !naf_on(None, false));
+        assert!(naf_on(Some("1"), false) && naf_on(Some(""), false));
+        assert!(["off", "false", "no", "0"].iter().all(|v| !naf_on(Some(v), true)));
     }
 
     #[test]
