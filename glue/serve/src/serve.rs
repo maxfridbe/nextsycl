@@ -43,8 +43,8 @@
 //!
 //! Up to `--parallel` requests (NS_PARALLEL, default 2) decode together: an engine thread owns that many sessions,
 //! reads a new request's prompt into a free one, and steps every active session at once (`Engine::forward_batch`: the
-//! weights read once for all of them; each row as its own pass would be) - one active request decodes alone, with
-//! the draft block. An engine that decodes pairs (`Engine::pairs`: deepseek41 with NS_DS41_PAIR_SERVE=1) runs two requests
+//! weights read once for all of them; each row as its own pass would be; an engine that `steps_together`: its
+//! `step_many`, each with its drafts) - one active request decodes alone, with the draft block. An engine that decodes pairs (`Engine::pairs`: deepseek41 with NS_DS41_PAIR_SERVE=1) runs two requests
 //! decoding together pipelined over its two cards instead (`step_pair`, below). The rest wait in order. The prompt cache (cache.rs, --prompt-cache-mib) keeps the
 //! conversation state at three points of every prompt - the end of its first turn (a system prompt other
 //! conversations share), the start of its last user turn (an edited or regenerated message), its end (the next turn

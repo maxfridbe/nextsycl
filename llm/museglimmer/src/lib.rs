@@ -181,6 +181,10 @@ impl Engine for engine::MuseGlimmer<'_> {
         }
         engine::MuseGlimmer::forward_batch(self, &mut own, tokens, tap)
     }
+    /// two conversations at once: a step each in turn, with its drafts (`forward_batch` is a pass each, without them)
+    fn steps_together(&self) -> bool {
+        true
+    }
     fn decoder(&self, logits: Vec<f32>, draft: bool) -> Decoder {
         Decoder::new(engine::Decoder::new(logits, draft))
     }

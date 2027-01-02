@@ -55,6 +55,13 @@
   A long prompt is read in one pass that stops at a chunk's end when another request arrives; then in groups of
   chunks with the others' decode steps between them (a chat sent during a 253K prompt's read is answered in ~10 s,
   at ~18 tok/s).
+- **Several requests at once, with drafts:** an engine whose batch step is a pass each anyway gains nothing by it and
+  lost its drafts; one that says `steps_together` takes each conversation's own drafted step in turn instead (the
+  contract's `step_many`; qwen35 puts them in one pass). Muse Glimmer and Qwen4 since 2027-01-01. Two requests 0.15 s
+  apart (a 300-token chat answer and 300 tokens of code, temperature 0, the B70), until both are done: Muse NVFP4 18.0 ->
+  7.2 s (each 17 -> 45-58 tg), Qwen4 NVFP4 6.9 -> 4.3 s (44 -> 72-92 tg); Muse INT4 8.8 s now (each 37-44 tg). The text is
+  the one each gets alone. Inkling 2, NemoChonk, Nemotron-H, MiniMax-M3.1, Ling 3.3, Ripple and Qwen3.8-Flash-Next still drop
+  their drafts beside another request (the same switch, not tried there).
 - **LogProbChain** (`logprob_chain: true`, experimental): each answer token's logprob also chained through the attention
   to the turn's own earlier tokens - an answer that only repeats its thinking counts only as sure as the thinking was
   (below).

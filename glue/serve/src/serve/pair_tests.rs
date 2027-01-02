@@ -117,6 +117,8 @@ impl Stats {
 #[derive(Default)]
 struct Fake {
     pairs: bool,
+    /// it drafts: `step` commits two tokens, and it steps several conversations with their drafts (the contract's `step_many`)
+    drafts: bool,
     /// the pair rounds' passes (from 0) that fail, as a GPU error would
     fail_at: Option<usize>,
     /// the prompt reads (`feed_until`, from 0) that fail
@@ -248,6 +250,14 @@ impl Engine for Fake {
         };
         let y = smp.sample(&l);
         d.next = Some(y);
+        if self.drafts {
+            // a draft that held: the next token too, `y` in the session
+            let h = &mut fsm(s).hist;
+            h.push(y);
+            let z = smp.sample(&logits_of(h));
+            d.next = Some(z);
+            return Ok(vec![y, z]);
+        }
         Ok(vec![y])
     }
     fn save(&self, s: &Session) -> nextsycl_core::Result<Checkpoint> {
@@ -265,6 +275,9 @@ impl Engine for Fake {
     }
     fn pairs(&self) -> bool {
         self.pairs
+    }
+    fn steps_together(&self) -> bool {
+        self.drafts
     }
     /// the contract's round, serially: the lanes alternate a pass each, `pause` asked before each; a cancel seen after a pass
     /// ran drops it with its token already in the session (as a pass in flight on the cards leaves its caches written)
@@ -424,6 +437,28 @@ fn two_requests_decode_as_a_pair_and_each_gets_its_own_tokens() {
     assert!(f.pair_passes.load(Ordering::Relaxed) >= 100, "they were not paired: {} pair passes", f.pair_passes.load(Ordering::Relaxed));
     assert_eq!(f.batch_rows.load(Ordering::Relaxed), 0, "a batch pass ran beside the pair");
     assert!(srv.pair_rounds.load(Ordering::Relaxed) >= 1);
+    idle(&srv);
+}
+
+#[test]
+fn two_requests_keep_their_drafts_side_by_side() {
+    let (srv, f) = server(Fake { drafts: true, ..Default::default() }, 2);
+    let a = submit(&srv, prompt(11, 90), 200, false);
+    let mut b: Option<Req> = None;
+    // (one joins the other mid-generation: its decoder goes on with its drafts, nothing dropped or fed again)
+    let ga = collect(&a, |n| {
+        if n == 30 {
+            b = Some(submit(&srv, prompt(12, 70), 120, false));
+        }
+    });
+    let b = b.unwrap();
+    let gb = collect(&b, |_| {});
+    assert_eq!(ga.toks, reference(&a.ids, 200));
+    assert_eq!(gb.toks, reference(&b.ids, 120));
+    assert_eq!((ga.end, gb.end), (Ok("length"), Ok("length")));
+    assert_eq!(f.batch_rows.load(Ordering::Relaxed), 0, "a pass without drafts ran");
+    // two tokens a step all along, alone and side by side
+    assert!(f.alone_steps.load(Ordering::Relaxed) <= 162, "{} steps for 320 tokens", f.alone_steps.load(Ordering::Relaxed));
     idle(&srv);
 }
 

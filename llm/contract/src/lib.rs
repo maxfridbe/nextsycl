@@ -299,9 +299,10 @@ pub trait Engine: Send + Sync {
     fn steps_together(&self) -> bool {
         false
     }
-    /// the next committed token(s) of each conversation, each as `step` alone would commit them
-    fn step_many(&self, _s: &mut [&mut Session], _d: &mut [&mut Decoder], _smp: &mut [&mut dyn Sampler], _tap: Tap) -> Result<Vec<Vec<u32>>> {
-        Err(Error("this engine steps one conversation at a time".into()))
+    /// the next committed token(s) of each conversation, each as `step` alone would commit them. As it is here: a step each
+    /// in turn - for an engine whose `forward_batch` is a pass each anyway, its drafts then cost nothing and keep their gain
+    fn step_many(&self, s: &mut [&mut Session], d: &mut [&mut Decoder], smp: &mut [&mut dyn Sampler], tap: Tap) -> Result<Vec<Vec<u32>>> {
+        s.iter_mut().zip(d).zip(smp).map(|((s, d), m)| self.step(s, d, &mut **m, &mut *tap)).collect()
     }
     /// whether `step_pair` decodes two conversations pipelined over the cards now (the engine's option on, a layout and
     /// settings it supports); the server asks before each round
