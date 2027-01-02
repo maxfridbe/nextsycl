@@ -364,7 +364,7 @@ impl Home {
     }
 
     /// The background remover for image.remove_background: the one named (it must remove backgrounds), else the loaded
-    /// or first enabled one
+    /// or first enabled one of those a call that names none may get
     pub(super) fn remover_for(&self, b: &Value, all: &[Value]) -> Result<String, Fail> {
         if b["model"].as_str().is_some_and(|x| !x.is_empty()) {
             let id = self.pick("image", b, all)?;
@@ -373,9 +373,31 @@ impl Home {
             }
             return Ok(id);
         }
-        let on: Vec<&Value> = all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && removes_background(m)).collect();
+        let on = removers_unasked(all);
         self.loaded_of("image").into_iter().find(|l| on.iter().any(|m| m["id"] == l.as_str())).or_else(|| on.first().map(|m| s(m, "id")))
-            .ok_or_else(|| (409, "no background remover is enabled (system.enable birefnet)".to_string()))
+            .ok_or_else(|| (409, "no background remover is enabled (system.enable birefnet; rmbg-3.0 is used only when it is named)".to_string()))
+    }
+
+    /// model3d.generate's `remover`: the request's pictures cut out first by the background remover it names (RMBG-3.0's
+    /// outline where the 3D engines' own is BiRefNet's), each replaced by the cut-out's file - the 3D model reads the
+    /// object's outline from its alpha. None named: nothing is done
+    fn cut_out_first(&self, body: &mut Value, job: Option<&str>, all: &[Value]) -> Result<(), Fail> {
+        let Some(o) = body.as_object_mut() else { return Ok(()) };
+        let Some(name) = o.remove("remover").filter(|r| r.as_str().is_some_and(|r| !r.is_empty())) else { return Ok(()) };
+        let id = self.remover_for(&json!({"model": name}), all)?;
+        let (mut image, mut images) = (o.remove("image"), o.remove("images"));
+        // a view is the picture, or {image, side}
+        let views = image.iter_mut().chain(images.iter_mut().filter_map(Value::as_array_mut).flatten());
+        for p in views.map(|v| if v.is_object() { &mut v["image"] } else { v }).filter(|p| p.as_str().is_some_and(|p| !p.is_empty())) {
+            let t = self.ensure_for(&id, job)?;
+            self.sent(job);
+            let ask = json!({"image": p.clone(), "model": id, "response_format": "url", "request_id": job});
+            let r = relay(&t, "POST", "/internal_api/images/remove-background", Some(&ask), 3600)?;
+            let file = r["data"][0]["url"].as_str().and_then(|u| u.rsplit('/').next()).ok_or_else(|| (502, format!("{id} answered without a cut-out")))?;
+            *p = json!(crate::media::reference(&self.out_dir("image").join(file)));
+        }
+        o.extend([("image", image), ("images", images)].into_iter().filter_map(|(k, v)| Some((k.to_string(), v?))));
+        Ok(())
     }
 
     /// The model for image.layers: the one named (it must take pictures apart), else the loaded or first enabled one that does
@@ -1216,9 +1238,10 @@ impl Home {
                     return Err((400, format!("{id} does not {want} (model3d.{})", if want == "rig" { "generate" } else { "rig" })));
                 }
                 let job = b["request_id"].as_str();
+                let mut body = b.clone();
+                self.cut_out_first(&mut body, job, &all)?;
                 let t = self.ensure_for(&id, job)?;
                 self.sent(job);
-                let mut body = b.clone();
                 body["model"] = json!(id);
                 body["response_format"] = json!("url");
                 // the engine's own no room for a stage (Budget3D's image encoders load per request): idle work on its
@@ -2087,15 +2110,25 @@ pub(super) fn vectorizes(m: &Value) -> bool {
     matches!(s(m, "arch").as_str(), "starvector" | "unlimited-svg")
 }
 
-/// A background remover (image.remove_background: BiRefNet, IS-Net)
+/// A background remover (image.remove_background: BiRefNet, IS-Net, RMBG-3.0)
 pub(super) fn removes_background(m: &Value) -> bool {
-    matches!(s(m, "arch").as_str(), "birefnet" | "isnet")
+    matches!(s(m, "arch").as_str(), "birefnet" | "isnet") || only_by_name(m)
+}
+
+/// A remover only a caller that names it gets: RMBG-3.0 is non-commercial and takes seconds a picture
+fn only_by_name(m: &Value) -> bool {
+    s(m, "arch") == "rmbg3"
+}
+
+/// The enabled removers a call that names none may get
+fn removers_unasked(all: &[Value]) -> Vec<&Value> {
+    all.iter().filter(|m| registry::kind_of(m) == "image" && m["enabled"] != false && removes_background(m) && !only_by_name(m)).collect()
 }
 
 /// Why `id`, a registered model, cannot remove backgrounds (the platform's words, nextcuda's too); None when it can or
 /// is not registered (that is pick's to say)
 pub(super) fn not_a_remover(id: &str, all: &[Value]) -> Option<String> {
-    all.iter().any(|m| m["id"] == id && !removes_background(m)).then(|| format!("{id} does not remove backgrounds (birefnet, isnet-general-use do)"))
+    all.iter().any(|m| m["id"] == id && !removes_background(m)).then(|| format!("{id} does not remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)"))
 }
 
 /// A model that takes a picture apart into RGBA layers (image.layers: Qwen-Image-Layered; its engine's `decomposes()`)
@@ -2111,7 +2144,7 @@ pub(super) fn not_a_decomposer(id: &str, all: &[Value]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{code_of, decomposes, describe_pick, describe_target, not_a_decomposer, enrolled_for, reads_pictures, rpc_error, speaks, table};
+    use super::{code_of, decomposes, describe_pick, describe_target, not_a_decomposer, not_a_remover, enrolled_for, reads_pictures, removers_unasked, rpc_error, speaks, table};
     use crate::describe::Family;
     use serde_json::json;
 
@@ -2167,6 +2200,19 @@ mod tests {
         let (c, m) = super::super::life::capabilities(&all[0]);
         assert!(c.contains(&"layers") && c.contains(&"rgba") && m == vec!["image.layers"], "no generate, no edit: {c:?} {m:?}");
         assert!(!super::super::life::capabilities(&all[1]).1.contains(&"image.layers"));
+    }
+
+    #[test]
+    fn a_remover_that_is_slow_and_non_commercial_is_used_only_by_name() {
+        let m = |id: &str, arch: &str, on: bool| json!({"id": id, "kind": "image", "arch": arch, "enabled": on});
+        let ids = |all: &[serde_json::Value]| removers_unasked(all).iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let (slow, quick, draws) = (m("rmbg-3.0", "rmbg3", true), m("birefnet", "birefnet", true), m("zt", "z-image", true));
+        assert_eq!(ids(&[slow.clone(), draws.clone(), quick]), ["birefnet"]);
+        // not even when it is the only one enabled
+        assert!(ids(&[slow.clone(), draws, m("birefnet", "birefnet", false)]).is_empty());
+        // named, it is a remover like the others
+        assert!(not_a_remover("rmbg-3.0", std::slice::from_ref(&slow)).is_none());
+        assert_eq!(super::super::life::capabilities(&slow).1, ["image.remove_background"]);
     }
 
     #[test]

@@ -226,10 +226,13 @@ its LoRAs' files read-only, the output directory - default `~/.local/share/nexts
   `negative_prompt`, `loras` (`["name:scale"]` or `[{name, scale}]` - another set reloads the model with them
   merged, ~4 s; a few-step LoRA brings its own sigmas and steps). The answer's `nextsycl` field has the seconds, steps,
   seed, LoRAs and the card's energy (Wh). Every picture is saved with its settings in the PNG.
-- `POST /v1/images/remove-background` (a remover: `birefnet`, `isnet-general-use`; the front door's
+- `POST /v1/images/remove-background` (a remover: `birefnet`, `isnet-general-use`, `rmbg-3.0`; the front door's
   `image.remove_background`) - `image`, `mask`, `post_process_mask`, `response_format`: the RGBA picture at its size
   (its own colours, the mask as straight alpha) and with `mask` the 8-bit grey mask, as `b64_json` / `mask_b64_json`
-  or `url` / `mask_url`; `nextsycl.seconds`. docs/ports/remove-background.md has the checks against rembg.
+  or `url` / `mask_url`; `nextsycl.seconds`. docs/ports/remove-background.md has the checks against rembg, docs/ports/rmbg-3.0.md RMBG-3.0's
+  (Bria's diffusion transformer that draws a soft matte; non-commercial; the front door uses it only when it is named).
+  `nextsycl image remove-background PICTURE... --model ID --out DIR` runs any of them in one process, clocked, with the
+  most memory the card held.
 - `POST /internal_api/images/layers` (a model that decomposes; the front door's `image.layers`) - `image`, `prompt`, `negative_prompt`,
   `layers`, `steps`, `cfg`, `resolution`, `seed`, `cfg_normalize`, `use_en_prompt`, `response_format`: `data[]` has one RGBA PNG a layer (`url`
   or `b64_json`; the front door adds each one's blob `id`), `caption`, `captioned`; the step is in `/internal_api/progress`.

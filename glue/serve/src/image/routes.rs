@@ -691,7 +691,7 @@ fn vectorize(s: &ImageServer, _cx: &mut Cx, req: Given<ImageVectorizeReq>) -> Re
     s.vectorize(&req.0).map(Checked::new)
 }
 
-/// A picture's background removed (BiRefNet, IS-Net): the RGBA PNG and with mask the mask, linked or as base64
+/// A picture's background removed (BiRefNet, IS-Net, RMBG-3.0): the RGBA PNG and with mask the mask, linked or as base64
 #[route(post = "/internal_api/images/remove-background", tags = "internal")]
 fn remove_background(s: &ImageServer, cx: &mut Cx, req: Given<ImageRemoveBackgroundReq>) -> Result<Checked<CutOut>, Fail> {
     s.remove_background(&req.0, &cx.base()).map(Checked::new)

@@ -385,6 +385,11 @@ components:
           - type: 'null'
           default: true
           description: cut the background out of an opaque picture
+        remover:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: 'the background remover that cuts the pictures out before the 3D model sees them, by name (image.remove_background''s: rmbg-3.0, birefnet, isnet-general-use); none: the 3D model cuts an opaque picture itself (remove_background)'
         resolution:
           anyOf:
           - type: integer

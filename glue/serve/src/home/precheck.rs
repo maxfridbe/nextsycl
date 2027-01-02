@@ -197,6 +197,11 @@ impl Home {
                 Some(why) => Err(bad(why)),
                 None => Ok(()),
             },
+            // the remover named to cut the pictures out first
+            "model3d.generate" => match b["remover"].as_str().and_then(|id| super::api::not_a_remover(id, all)) {
+                Some(why) => Err(bad(format!("remover: {why}"))),
+                None => Ok(()),
+            },
             // a model that does not decompose, the layer count, the bucket and the picture, refused at submit (wait: false too)
             "image.layers" => self.precheck_layers(b, all),
             // the target, the settings and the describer known now; the picture decodes (wait: false too)

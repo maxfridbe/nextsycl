@@ -1465,10 +1465,10 @@ export interface ImageRemoveBackgroundReq {
    * @default false
    */
   mask?: boolean | null;
-  /** the model's id (birefnet, isnet-general-use); none: the loaded one, else the first enabled */
+  /** the model's id: birefnet, isnet-general-use, or rmbg-3.0 (slower, finer: hair, fur, thin parts and holes in a soft mask; non-commercial); none: the loaded one, else the first enabled, never rmbg-3.0 */
   model?: string | null;
   /**
-   * rembg's post_process_mask: an opening (3 x 3 ellipse), a 5 x 5 Gaussian (sigma 2) and a threshold at 127 - a hard 0 / 255 mask (what the platform asked rembg for); either model
+   * rembg's post_process_mask: an opening (3 x 3 ellipse), a 5 x 5 Gaussian (sigma 2) and a threshold at 127 - a hard 0 / 255 mask (what the platform asked rembg for); any of the models
    * @default false
    */
   post_process_mask?: boolean | null;
@@ -1975,6 +1975,8 @@ export interface Model3dGenerateReq {
    * @default true
    */
   remove_background?: boolean | null;
+  /** the background remover that cuts the pictures out before the 3D model sees them, by name (image.remove_background's: rmbg-3.0, birefnet, isnet-general-use); none: the 3D model cuts an opaque picture itself (remove_background) */
+  remover?: string | null;
   /** the shape's grid / octree resolution: detail against time and memory */
   resolution?: number | null;
   seed?: number | null;
@@ -3660,7 +3662,7 @@ export interface Methods {
    */
   "image.svg": { req: ImageSvgReq; resp: any };
   /**
-   * A picture's background removed (BiRefNet, IS-Net general-use as rembg runs it): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; post_process_mask: rembg's hard mask; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
+   * A picture's background removed (BiRefNet, IS-Net general-use as rembg runs it, RMBG-3.0 when it is named): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; post_process_mask: rembg's hard mask; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
    * @tags image
    * @example {"image":"upload:up_1792400000_chair.png","mask":true,"model":"birefnet","post_process_mask":true}
    */
@@ -4406,7 +4408,7 @@ export function client(post: Post, raw?: PostRaw) {
      */
     "image.svg": (req: ImageSvgReq): Promise<any> => post("image.svg", req),
     /**
-     * A picture's background removed (BiRefNet, IS-Net general-use as rembg runs it): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; post_process_mask: rembg's hard mask; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
+     * A picture's background removed (BiRefNet, IS-Net general-use as rembg runs it, RMBG-3.0 when it is named): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; post_process_mask: rembg's hard mask; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
      * @tags image
      * @example {"image":"upload:up_1792400000_chair.png","mask":true,"model":"birefnet","post_process_mask":true}
      */

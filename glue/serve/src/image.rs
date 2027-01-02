@@ -33,7 +33,7 @@
 //!                                 data: URL), the SVG the assistant's content; stream (SSE), temperature, max_tokens
 //!                                 (max_completion_tokens), seed
 //!   POST /internal_api/images/remove-background  {image, model, mask, post_process_mask, response_format}: the picture's
-//!                                 background removed by a remover (BiRefNet, IS-Net) - the RGBA PNG (its own colours,
+//!                                 background removed by a remover (BiRefNet, IS-Net, RMBG-3.0) - the RGBA PNG (its own colours,
 //!                                 the mask as straight alpha) and with mask the 8-bit grey mask, linked or as base64
 //!   GET  /internal_api/files/<f>  a picture made here (saved in the output directory)
 //!   GET  /internal_api/v1/models, /health
@@ -142,7 +142,7 @@ fn page_app(arch: &str, reads: bool, vectorizes: bool, decomposes: bool, rewrite
         "qwen-image-2.1" => "qwenimage",
         "z-image" => "zimage",
         "realesrgan" | "waifu2x" | "seedvr2" | "flashvsr" => "upscale",
-        "birefnet" | "isnet" => "cutout",
+        "birefnet" | "isnet" | "rmbg3" => "cutout",
         "depth-anything-v2" => "depth",
         "qwen-image-layered" => "layers",
         "hunyuanimage-2.1" => "hunyuanimage",
@@ -801,7 +801,7 @@ impl ImageServer {
         self.waiting.fetch_sub(1, Ordering::Relaxed);
         let (engine, _) = match g.as_ref() {
             None => return Err((503, "the engine is not loaded".into())),
-            Some((e, _)) if !e.removes_background() => return Err(bad(format!("{} does not remove backgrounds (birefnet, isnet-general-use do)", self.model))),
+            Some((e, _)) if !e.removes_background() => return Err(bad(format!("{} does not remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)", self.model))),
             Some(x) => x,
         };
         let Some(_running) = self.cancel.begin(b["request_id"].as_str()) else {
@@ -1637,6 +1637,7 @@ mod tests {
         }
         assert_eq!(page_app("birefnet", false, false, false, false), "cutout");
         assert_eq!(page_app("isnet", false, false, false, false), "cutout");
+        assert_eq!(page_app("rmbg3", false, false, false, false), "cutout");
         assert_eq!(page_app("depth-anything-v2", false, false, false, false), "depth");
         let opt = |name: &'static str| nextsycl_core::options::EngineOption { name, env: "", value: "", help: "", at: nextsycl_core::options::At::Request };
         assert!(rewrites_prompt(&[opt("steps-x"), opt("magic-prompt")]) && !rewrites_prompt(&[opt("steps-x")]) && !rewrites_prompt(&[]));

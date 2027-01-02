@@ -119,6 +119,8 @@ export interface Model3dGenerateReq {
    * @default true
    */
   remove_background?: boolean | null;
+  /** the background remover that cuts the pictures out before the 3D model sees them, by name (image.remove_background's: rmbg-3.0, birefnet, isnet-general-use); none: the 3D model cuts an opaque picture itself (remove_background) */
+  remover?: string | null;
   /** the shape's grid / octree resolution: detail against time and memory */
   resolution?: number | null;
   seed?: number | null;

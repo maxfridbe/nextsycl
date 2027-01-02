@@ -1,0 +1,45 @@
+# RMBG-3.0 (Bria; CC BY-NC 4.0): background removal by a diffusion transformer that draws the picture's alpha matte -
+# image.remove_background, only for a request that names it (slow beside birefnet, and non-commercial). Bria's own repack
+# (briaai/RMBG-3.0-Comfy, open): the transformer and Qwen3-VL-4B in int8 (ComfyUI's int8_convrot), FLUX.2's VAE in
+# float32; the tokenizer is Qwen's. Engine image/rmbg3, docs/ports/rmbg-3.0.md.
+id: rmbg-3.0
+kind: image
+family: RMBG
+released: 2026-11-10             # Hugging Face createdAt of briaai/RMBG-3.0 (the original model)
+arch: rmbg3
+license: cc-by-nc-4.0
+commercial: false
+license_note: 'Bria''s weights are CC BY-NC 4.0: non-commercial use only; commercial use needs an agreement with Bria AI (platform.bria.ai). Qwen3-VL-4B and FLUX.2''s VAE inside the repack are Apache-2.0.'
+title: 'RMBG-3.0 background removal (soft mattes: hair, fur, thin parts, holes; slower than BiRefNet; non-commercial; Rust + SYCL)'
+summary: 'Bria''s RMBG-3.0 cuts pictures out with a soft mask: single hairs, fur, spokes and the holes in a fence come out, their edges in greys. TODO.'
+about: 'Bria''s RMBG-3.0: Fibo 2.0, an 8B few-step picture editor trained to draw the alpha matte of the picture it is given. Qwen3-VL-4B reads the picture with a fixed instruction, FLUX.2''s VAE encodes it at about a megapixel, 4 steps of the transformer draw the matte, scaled back to the picture''s size. Int8 as Bria publishes it, everything on one card, nothing streamed. Used only when a request names it'
+gpus: '0,1'
+vram_gib: 17.5
+defaults: {}
+env: {}
+files:
+  transformer:
+    key: rmbg3-int8
+    url: https://huggingface.co/briaai/RMBG-3.0-Comfy/resolve/63880aa074782b09e7ae17184960dfd6de70ab85/diffusion_models/rmbg3_int8_convrot.safetensors
+    size: 8408562474
+    sha256: bc29b9a87ed378596c5ca5bc0c5bdfaa8aabc8415d33f3c767f9a3cbd9fd566d
+    path: rmbg-3.0/rmbg3_int8_convrot.safetensors
+  text-encoder:
+    key: rmbg3-qwen3vl-4b-int8
+    url: https://huggingface.co/briaai/RMBG-3.0-Comfy/resolve/63880aa074782b09e7ae17184960dfd6de70ab85/text_encoders/qwen3vl_4b_int8_convrot.safetensors
+    size: 4858559240
+    sha256: 32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c
+    path: rmbg-3.0/qwen3vl_4b_int8_convrot.safetensors
+  vae:
+    key: rmbg3-flux2-vae
+    url: https://huggingface.co/briaai/RMBG-3.0-Comfy/resolve/63880aa074782b09e7ae17184960dfd6de70ab85/vae/flux2-vae.safetensors
+    size: 336211292
+    sha256: 868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3
+    path: rmbg-3.0/flux2-vae.safetensors
+  tokenizer:
+    key: rmbg3-tokenizer
+    url: https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct/resolve/ebb281ec70b05090aa6165b016eac8ec08e71b17/tokenizer.json
+    size: 7032403
+    sha256: a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7
+    path: rmbg-3.0/tokenizer/tokenizer.json
+guide: guides/remove-background.md

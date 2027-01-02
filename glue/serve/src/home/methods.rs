@@ -1084,10 +1084,10 @@ pub struct ImageRemoveBackgroundReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(default = false)]
     pub mask: Option<bool>,
-    /// the model's id (birefnet, isnet-general-use); none: the loaded one, else the first enabled
+    /// the model's id: birefnet, isnet-general-use, or rmbg-3.0 (slower, finer: hair, fur, thin parts and holes in a soft mask; non-commercial); none: the loaded one, else the first enabled, never rmbg-3.0
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// rembg's post_process_mask: an opening (3 x 3 ellipse), a 5 x 5 Gaussian (sigma 2) and a threshold at 127 - a hard 0 / 255 mask (what the platform asked rembg for); either model
+    /// rembg's post_process_mask: an opening (3 x 3 ellipse), a 5 x 5 Gaussian (sigma 2) and a threshold at 127 - a hard 0 / 255 mask (what the platform asked rembg for); any of the models
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(default = false)]
     pub post_process_mask: Option<bool>,
@@ -2817,6 +2817,9 @@ pub struct Model3dGenerateReq {
     #[serde(rename = "remove_background", default, skip_serializing_if = "Option::is_none")]
     #[schema(default = true)]
     pub remove_background: Option<bool>,
+    /// the background remover that cuts the pictures out before the 3D model sees them, by name (image.remove_background's: rmbg-3.0, birefnet, isnet-general-use); none: the 3D model cuts an opaque picture itself (remove_background)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remover: Option<String>,
     /// the shape's grid / octree resolution: detail against time and memory
     #[serde(rename = "resolution", default, skip_serializing_if = "Option::is_none", deserialize_with = "rpcgen::de::opt_int")]
     pub resolution: Option<i64>,
@@ -4029,7 +4032,7 @@ fn image_svg(h: &Arc<Home>, req: ImageSvgReq) -> Answer {
     h.legacy("image.svg", req)
 }
 
-/// A picture's background removed (BiRefNet, IS-Net general-use as rembg runs it): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; post_process_mask: rembg's hard mask; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
+/// A picture's background removed (BiRefNet, IS-Net general-use as rembg runs it, RMBG-3.0 when it is named): the RGBA picture at its own size - its colours, the mask as straight alpha - and with mask: true the 8-bit mask alone; post_process_mask: rembg's hard mask; b64_json (default) or url. A job like image.upscale (wait, reentrant_id, status, cancel)
 #[rpc(name = "image.remove_background", tags = "image", example = r#"{"image": "upload:up_1792400000_chair.png", "mask": true, "model": "birefnet", "post_process_mask": true}"#)]
 fn image_remove_background(h: &Arc<Home>, req: ImageRemoveBackgroundReq) -> Answer {
     h.legacy("image.remove_background", req)

@@ -1,12 +1,12 @@
 ## Background removal (image.remove_background): BiRefNet and IS-Net general-use
 
 `image.remove_background` is nextcuda's method with nextcuda's request and answer (the platform calls both boxes):
-`image` (data URL, base64 or `upload:<name>`), `model` (`birefnet` | `isnet-general-use`; none: the loaded remover,
-else the first enabled), `mask`, `post_process_mask`, `response_format`, the job options. The answer:
+`image` (data URL, base64 or `upload:<name>`), `model` (`birefnet` | `isnet-general-use` | `rmbg-3.0`, its own notes:
+rmbg-3.0.md; none: the loaded remover, else the first enabled, never `rmbg-3.0`), `mask`, `post_process_mask`, `response_format`, the job options. The answer:
 `{created, data: [{b64_json | url, width, height, model, mask_b64_json | mask_url}], nextsycl: {seconds}}` - the RGBA
 picture at the picture's size, its own RGB with the mask as straight alpha (rembg's naive_cutout premultiplies; this
 does not), the mask fields only with `mask: true`. A model that is not a remover is `invalid_params`, "<id> does not
-remove backgrounds (birefnet, isnet-general-use do)", refused at submit (wait false too).
+remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)", refused at submit (wait false too).
 
 The engine is `image/rembg` (kernels `kernels/image/rembg`), after nextcuda's:
 
@@ -21,7 +21,7 @@ The engine is `image/rembg` (kernels `kernels/image/rembg`), after nextcuda's:
 - `post_process_mask`, either model: rembg's `post_process` - `morphologyEx(MORPH_OPEN)` with the 3 x 3 ellipse (a
   cross; outside the picture takes no part), `GaussianBlur((5, 5), 2)` with BORDER_REFLECT_101 in OpenCV's 8-bit fixed
   point (the 1-D kernel 8 fraction bits, rows then columns, rounded once), 0 below 127 else 255. Its unit tests hold
-  OpenCV 5.0's own outputs (`image/rembg/src/lib.rs`).
+  OpenCV 5.0's own outputs (`image/contract/src/matte.rs`, shared with `image/rmbg3`).
 
 ### The reference
 

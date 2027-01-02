@@ -160,7 +160,7 @@ paths:
           description: ok
         default:
           description: 'an error: the body''s `error` says what'
-      summary: 'A picture''s background removed (BiRefNet, IS-Net): the RGBA PNG and with mask the mask, linked or as base64'
+      summary: 'A picture''s background removed (BiRefNet, IS-Net, RMBG-3.0): the RGBA PNG and with mask the mask, linked or as base64'
       tags:
       - internal
   /internal_api/images/upscale:
@@ -1212,13 +1212,13 @@ components:
           anyOf:
           - type: string
           - type: 'null'
-          description: 'the model''s id (birefnet, isnet-general-use); none: the loaded one, else the first enabled'
+          description: 'the model''s id: birefnet, isnet-general-use, or rmbg-3.0 (slower, finer: hair, fur, thin parts and holes in a soft mask; non-commercial); none: the loaded one, else the first enabled, never rmbg-3.0'
         post_process_mask:
           anyOf:
           - type: boolean
           - type: 'null'
           default: false
-          description: 'rembg''s post_process_mask: an opening (3 x 3 ellipse), a 5 x 5 Gaussian (sigma 2) and a threshold at 127 - a hard 0 / 255 mask (what the platform asked rembg for); either model'
+          description: 'rembg''s post_process_mask: an opening (3 x 3 ellipse), a 5 x 5 Gaussian (sigma 2) and a threshold at 127 - a hard 0 / 255 mask (what the platform asked rembg for); any of the models'
         priority:
           anyOf:
           - type: integer

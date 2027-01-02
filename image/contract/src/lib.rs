@@ -4,6 +4,7 @@
 //! entry names (`ImageKind`). Samplers, schedules, LoRAs and pictures are `nextsycl_diffusion`'s.
 
 pub mod layout;
+pub mod matte;
 pub mod svg;
 
 use std::collections::BTreeMap;
@@ -392,7 +393,7 @@ pub trait ImageEngine: Send + Sync {
     fn vectorize(&self, _req: &VectorizeRequest, _text: &mut dyn FnMut(&str) -> Result<()>) -> Result<VectorizeOutput> {
         Err(Error(format!("{} does not vectorize pictures (starvector does)", self.arch())))
     }
-    /// whether it removes pictures' backgrounds (`remove_background`: BiRefNet, IS-Net)
+    /// whether it removes pictures' backgrounds (`remove_background`: BiRefNet, IS-Net, RMBG-3.0)
     fn removes_background(&self) -> bool {
         false
     }
@@ -400,7 +401,7 @@ pub trait ImageEngine: Send + Sync {
     /// and the mask alone, 8 bits a pixel), both the picture's size; `post_process`: rembg's post_process_mask (an
     /// opening, a blur, a threshold: a hard 0 / 255 mask)
     fn remove_background(&self, _pic: &Picture, _post_process: bool) -> Result<(Picture, Picture)> {
-        Err(Error(format!("{} does not remove backgrounds (birefnet, isnet-general-use do)", self.arch())))
+        Err(Error(format!("{} does not remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)", self.arch())))
     }
     /// whether it estimates depth (`depth`: Depth Anything V2); video.control's depth control video is made with it
     /// Whether `decompose` works: the engine takes a picture apart into RGBA layers (Qwen-Image-Layered)

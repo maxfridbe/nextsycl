@@ -431,12 +431,18 @@ fn a_background_goes_to_a_remover_and_a_model_that_draws_is_refused_in_the_platf
     biref["arch"] = json!("birefnet");
     let mut isnet = entry("isnet-general-use", "image", &[], true);
     isnet["arch"] = json!("isnet");
-    let a = door("rembg", vec![drawer, biref, isnet], vec![]);
+    let mut rmbg = entry("rmbg-3.0", "image", &[], true);
+    rmbg["arch"] = json!("rmbg3");
+    // RMBG-3.0 alone: a call that names no model is not given it (non-commercial, seconds a picture)
+    let a = door("rembg-by-name", vec![rmbg.clone()], vec![]);
+    let e = err(&a, "image.remove_background", json!({"image": "AAAA"}));
+    assert!(e["status"] == 409 && e["message"].as_str().is_some_and(|m| m.contains("rmbg-3.0 is used only when it is named")), "{e}");
+    let a = door("rembg", vec![drawer, biref, isnet, rmbg], vec![]);
     // naming a model that is not a remover: invalid_params with nextcuda's message, at submit - waiting or not
     for wait in [true, false] {
         let e = err(&a, "image.remove_background", json!({"image": "AAAA", "model": "qwen-image-2.1-q8", "wait": wait, "post_process_mask": true}));
         assert_eq!((e["status"].clone(), e["code"].clone(), e["retryable"].clone()), (json!(400), json!("invalid_params"), json!(false)), "{e}");
-        assert_eq!(e["message"], "qwen-image-2.1-q8 does not remove backgrounds (birefnet, isnet-general-use do)", "{e}");
+        assert_eq!(e["message"], "qwen-image-2.1-q8 does not remove backgrounds (birefnet, isnet-general-use, rmbg-3.0 do)", "{e}");
     }
     // the other way round: a remover named for a picture to draw
     let e = err(&a, "image.generate", json!({"prompt": "a fox", "model": "birefnet"}));
@@ -444,7 +450,7 @@ fn a_background_goes_to_a_remover_and_a_model_that_draws_is_refused_in_the_platf
     // the removers advertise image.remove_background and nothing else; the method and its feature are listed
     let all = ok(&a, "system.models", json!({}));
     let list: Vec<Value> = all.as_array().cloned().or_else(|| all["models"].as_array().cloned()).unwrap_or_default();
-    for id in ["birefnet", "isnet-general-use"] {
+    for id in ["birefnet", "isnet-general-use", "rmbg-3.0"] {
         let m = list.iter().find(|m| m["id"] == id).unwrap_or_else(|| panic!("{id} not listed in {all}"));
         assert_eq!(m["methods"], json!(["image.remove_background"]), "{m}");
     }
@@ -509,8 +515,9 @@ fn layers_go_to_a_model_that_decomposes_and_every_other_model_is_refused_in_one_
     assert!(doc.contains("image.layers"), "image.layers is in the document");
 }
 
-/// A stand-in image server holding a model that decomposes: it answers /internal_api/images/layers with `layers` made
-/// files in `out` (each its own bytes) linked as the real server links them, and records the bodies it was sent
+/// A stand-in server holding `model`: it answers /internal_api/images/layers with `layers` made files in `out` (each its
+/// own bytes) linked as the real server links them, a remover's and a 3D model's request with one made file, and records
+/// the bodies it was sent
 fn fake_layers_server(model: &'static str, out: PathBuf) -> (u16, Arc<Mutex<Vec<Value>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -560,6 +567,14 @@ fn fake_layers_server(model: &'static str, out: PathBuf) -> (u16, Arc<Mutex<Vec<
                     json!({"created": 1, "model": model, "data": data, "caption": "a barn", "captioned": true, "layers": n, "width": 2, "height": 2, "steps": 50,
                            "cfg": 4.0, "resolution": 640, "seed": 0, "nextsycl": {"seconds": 1.5, "steps": 50, "seed": 0}})
                 }
+                "/internal_api/images/remove-background" | "/internal_api/model3d/generate" => {
+                    let (kind, ext) = if path.contains("model3d") { ("model3d", "glb") } else { ("images", "png") };
+                    let name = format!("fake-{port}-{}-made.{ext}", seen.lock().unwrap().len());
+                    std::fs::create_dir_all(&out).unwrap();
+                    std::fs::write(out.join(&name), b"made").unwrap();
+                    seen.lock().unwrap().push(serde_json::from_slice(&raw[end..]).unwrap_or(Value::Null));
+                    json!({"created": 1, "data": [{"width": 2, "height": 2, "url": format!("http://127.0.0.1:{port}/v1/{kind}/files/{name}")}], "nextsycl": {"seconds": 1.5}})
+                }
                 _ => json!({}),
             };
             let body = body.to_string();
@@ -567,6 +582,37 @@ fn fake_layers_server(model: &'static str, out: PathBuf) -> (u16, Arc<Mutex<Vec<
         }
     });
     (port, bodies)
+}
+
+/// model3d.generate {remover}: the remover named cuts each picture first and the 3D model is given the cut-outs; without
+/// one the pictures go to it as they came
+#[test]
+fn a_3d_request_that_names_a_remover_is_given_its_cut_outs() {
+    let out = std::env::temp_dir().join(format!("nextsycl-front-door-{}-3d-remover", std::process::id())).join("images");
+    let (image, cuts) = fake_layers_server("rmbg-3.0", out.clone());
+    let (model3d, meshes) = fake_layers_server("pixal3d", out.clone());
+    let mut rmbg = entry("rmbg-3.0", "image", &[], true);
+    rmbg["arch"] = json!("rmbg3");
+    let mut drawer = entry("qwen-image-2.1-q8", "image", &[], true);
+    drawer["arch"] = json!("qwenimage21");
+    let ports = Ports { llm: 0, switch: 0, image, audio: 0, model3d, image2: 0, audio2: 0, model3d2: 0, video: 0, chat_ui: 0 };
+    let a = door_with("3d-remover", vec![rmbg, drawer, entry("pixal3d", "model3d", &["generate", "texture", "views"], true)], vec![], ports);
+    let png = |v: u8| format!("data:image/png;base64,{}", nextsycl_serve::http::base64(&nextsycl_image::Picture { width: 2, height: 2, channels: 3, data: vec![v; 12] }.png_bytes(&[]).unwrap()));
+    ok(&a, "model3d.generate", json!({"model": "pixal3d", "remover": "rmbg-3.0", "label": "cut", "images": [png(10), {"image": png(20), "side": "back"}]}));
+    let (cut, made) = (cuts.lock().unwrap().clone(), meshes.lock().unwrap().clone());
+    assert_eq!((cut.len(), made.len()), (2, 1), "two views cut, one mesh made: {cut:?} {made:?}");
+    assert!(cut.iter().all(|c| c["model"] == "rmbg-3.0" && c["response_format"] == "url" && c["image"].as_str().is_some_and(|i| i.starts_with("nsfile:"))), "{cut:?}");
+    let views = &made[0]["images"];
+    for (i, v) in [&views[0], &views[1]["image"]].into_iter().enumerate() {
+        assert_eq!(v, &json!(format!("nsfile:{}", out.join(format!("fake-{image}-{i}-made.png")).display())), "view {i} is the cut-out: {made:?}");
+    }
+    assert!(views[1]["side"] == "back" && made[0].get("remover").is_none(), "{made:?}");
+    // none named: the 3D model gets the picture and cuts it out itself
+    ok(&a, "model3d.generate", json!({"model": "pixal3d", "label": "uncut", "image": png(30)}));
+    assert_eq!((cuts.lock().unwrap().len(), meshes.lock().unwrap().len()), (2, 2));
+    // a model that removes no backgrounds: refused at submit
+    let e = err(&a, "model3d.generate", json!({"model": "pixal3d", "remover": "qwen-image-2.1-q8", "image": png(40), "wait": false}));
+    assert!(e["status"] == 400 && e["message"].as_str().is_some_and(|m| m.contains("does not remove backgrounds")), "{e}");
 }
 
 #[test]

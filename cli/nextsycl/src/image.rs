@@ -30,21 +30,22 @@ nextsycl image vectorize PICTURE [--model starvector-1b-im2svg | --dir CHECKPOIN
 nextsycl image vectorize PICTURE --check REFERENCE_DIR [--stages pixels,encoder,prefill,logits,greedy] [--dir ...]   (against reference/starvector/ref.py's dumps)
 nextsycl image vectorize PICTURE --model unlimited-svg | --svg-dir RELEASE_DIR [--temp T] [--max-tokens N] [--seed S] [--stream] [--bench] [--out FILE.svg] [--png FILE.png] [--gpu N]
                    (Unlimited-SVG; --check REFERENCE_DIR: against reference/unlimitedsvg/ref.py's dumps; --bench: runs to the length, tg at 1K/5K/10K/20K)
-nextsycl image remove-background PICTURE [--model birefnet|isnet-general-use | --file MODEL_FILE] [--post-process] [--out FILE.png] [--mask FILE.png] [--gpu N]
+nextsycl image remove-background PICTURE... [--model birefnet|isnet-general-use|rmbg-3.0 | --file MODEL_FILE] [--post-process] [--out FILE.png|DIR] [--mask FILE.png] [--runs N] [--gpu N]
+                   (several pictures, or --out a directory: DIR/<picture>-cutout.png and <picture>-mask.png; --runs: each N times, clocked; the most memory the card held)
 nextsycl image layers PICTURE [--model qwen-image-layered-q8|qwen-image-layered-q4km] [--layers N] [--steps N] [--cfg X] [--resolution 640|1024] [--seed N]
                    [--caption TEXT] [--negative TEXT] [--no-cfg-normalize] [--zh] [--out DIR] [--gpu N]
                    (a picture taken apart into RGBA layers, Qwen-Image-Layered: DIR/layer-<i>.png and DIR/caption.txt, default DIR ./layers; the
                     step is on stderr; without --caption the model writes one (--zh: in Chinese); send a layer back in to split it further)
 nextsycl image depth PICTURE [--model ID | --file MODEL.safetensors] [--out DEPTH.png] [--gpu N]   (the picture's relative depth, 8-bit grey)
 nextsycl image depth --check REFERENCE_DIR [--model ID | --file ...] [--gpu N]   (against reference/depthanything/ref.py's dumps)
-nextsycl image remove-background --check REFERENCE_DIR [--model ... | --file ...] [--gpu N]   (against reference/rembg/ref.py's dumps)
+nextsycl image remove-background --check REFERENCE_DIR [--model ... | --file ...] [--gpu N]   (against reference/rembg/ref.py's dumps; rmbg-3.0: reference/rmbg3/ref.py's)
 nextsycl image engines | selftest [--gpu N]";
 
 /// The image engines this program has (image/<arch>)
 pub fn engines() -> Vec<nextsycl_image::ImageKind> {
     vec![nextsycl_image_qwenimage21::kind(), nextsycl_image_qwenimagelayered::kind(), nextsycl_image_unlimitedocr::kind(), nextsycl_image_unlimitedocr::svg_kind(), nextsycl_image_paddleocrvl::kind(), nextsycl_image_olmocr2::kind(), nextsycl_image_hunyuanimage21::kind(),
          nextsycl_image_upscale::kind(), nextsycl_image_starvector::kind(), nextsycl_image_mingimage::kind(), nextsycl_image_mossimage::kind(), nextsycl_image_seedvr2::kind(),
-         nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_ideogram::kind(), nextsycl_image_janus::kind(), nextsycl_image_jeveration::kind(),
+         nextsycl_image_flashvsr::kind(), nextsycl_image_rembg::kind(), nextsycl_image_rmbg3::kind(), nextsycl_image_depthanything::kind(), nextsycl_image_ph3image::kind(), nextsycl_image_h3image::kind(), nextsycl_image_zimage::kind(), nextsycl_image_ideogram::kind(), nextsycl_image_janus::kind(), nextsycl_image_jeveration::kind(),
          nextsycl_image_vldescribe::kind(), nextsycl_image_example::kind()]
 }
 
@@ -674,6 +675,12 @@ fn remove_background_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
     };
     let gs = gpus(args)?;
     let mut log = |s: String| eprintln!("{s}");
+    if let (Some(d), nextsycl_image_rmbg3::ARCH) = (opt(args, "--check"), arch.as_str()) {
+        let e = nextsycl_image_rmbg3::Rmbg3::load(&files, &gs, &mut log).map_err(|e| e.0)?;
+        nextsycl_image_rmbg3::check::run(&e, Path::new(d), Path::new(opt(args, "--out").unwrap_or(".")), &mut log).map_err(|e| e.0)?;
+        println!("every stage within its bound on {}", gs[0].name);
+        return Ok(());
+    }
     if let Some(d) = opt(args, "--check") {
         let rows = if arch == nextsycl_image_rembg::ARCH_ISNET {
             let f = files.get("isnet").ok_or("isnet: no file")?;
@@ -691,22 +698,85 @@ fn remove_background_cmd(cfg: &Config, args: &[String]) -> Result<(), String> {
                  rows.len(), gs[0].name, mask * 100.0, rows.iter().map(|r| r.mask.1).max().unwrap_or(0), pp * 100.0);
         return Ok(());
     }
-    let input = pos.first().ok_or(USAGE)?;
+    let first = pos.first().ok_or(USAGE)?;
+    let post = args.iter().any(|a| a == "--post-process");
+    let runs: usize = opt(args, "--runs").map_or(Ok(1), |v| v.parse()).map_err(|_| "--runs: a number")?;
+    let out = opt(args, "--out").map(PathBuf::from);
+    let dir = out.clone().filter(|o| pos.len() > 1 || o.is_dir()).or_else(|| (pos.len() > 1).then(|| PathBuf::from(".")));
+    if dir.is_some() && opt(args, "--mask").is_some() {
+        return Err("--mask names one picture's mask; into a directory each picture's mask is written beside its cut-out".into());
+    }
+    let held = Held::watch(&gs[0]);
     let kinds = engines();
     let k = nextsycl_image::kind_for(&kinds, &arch)?;
-    let e = (k.load)(&files, &gs, &Default::default(), &mut log).map_err(|e| e.0)?;
-    let pic = nextsycl_image::Picture::decode(&std::fs::read(input).map_err(|e| format!("{input}: {e}"))?)?;
     let t0 = std::time::Instant::now();
-    let (rgba, mask) = e.remove_background(&pic, args.iter().any(|a| a == "--post-process")).map_err(|e| e.0)?;
-    eprintln!("{}x{}: the background removed in {:.3} s on {}", pic.width, pic.height, t0.elapsed().as_secs_f64(), gs[0].name);
-    let out = opt(args, "--out").map(str::to_string).unwrap_or_else(|| format!("{}-cutout.png", input.trim_end_matches(|c: char| c != '.').trim_end_matches('.')));
-    rgba.write_png(Path::new(&out), &[("model", arch.clone())])?;
-    eprintln!("saved {out}");
-    if let Some(m) = opt(args, "--mask") {
-        mask.write_png(Path::new(m), &[("model", arch.clone())])?;
-        eprintln!("saved {m}");
+    let e = (k.load)(&files, &gs, &Default::default(), &mut log).map_err(|e| e.0)?;
+    eprintln!("{arch}: loaded in {:.1} s; {}", t0.elapsed().as_secs_f64(), held.report());
+    let stem = |p: &str| Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or("picture").to_string();
+    for input in &pos {
+        let pic = nextsycl_image::Picture::decode(&std::fs::read(input).map_err(|e| format!("{input}: {e}"))?)?;
+        let (mut made, mut secs) = (None, Vec::new());
+        for _ in 0..runs.max(1) {
+            let t0 = std::time::Instant::now();
+            made = Some(e.remove_background(&pic, post).map_err(|e| e.0)?);
+            secs.push(format!("{:.3}", t0.elapsed().as_secs_f64()));
+        }
+        let (rgba, mask) = made.ok_or("no run")?;
+        eprintln!("{input}: {}x{}: the background removed in {} s on {}", pic.width, pic.height, secs.join(" "), gs[0].name);
+        let (cut, grey) = match &dir {
+            Some(d) => (d.join(format!("{}-cutout.png", stem(input))), Some(d.join(format!("{}-mask.png", stem(input))))),
+            None => (out.clone().unwrap_or_else(|| Path::new(first).with_file_name(format!("{}-cutout.png", stem(first)))), opt(args, "--mask").map(PathBuf::from)),
+        };
+        rgba.write_png(&cut, &[("model", arch.clone())])?;
+        eprintln!("saved {}", cut.display());
+        if let Some(m) = grey {
+            mask.write_png(&m, &[("model", arch.clone())])?;
+            eprintln!("saved {}", m.display());
+        }
     }
+    eprintln!("{}", held.report());
     Ok(())
+}
+
+/// The most memory a card held since `watch`, and the least the machine had left, looked at every 20 ms
+struct Held {
+    gpu: std::sync::Arc<nextsycl_core::Gpu>,
+    /// free bytes at the start, and the least of the card's and of MemAvailable since
+    start: u64,
+    low: std::sync::Arc<[std::sync::atomic::AtomicU64; 2]>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Held {
+    fn now(gpu: &nextsycl_core::Gpu) -> [u64; 2] {
+        let ram = std::fs::read_to_string("/proc/meminfo").ok()
+            .and_then(|t| t.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok())).unwrap_or(0) << 10;
+        [gpu.free_or_guess().unwrap_or(0), ram]
+    }
+
+    fn watch(gpu: &std::sync::Arc<nextsycl_core::Gpu>) -> Held {
+        use std::sync::atomic::Ordering::Relaxed;
+        let first = Self::now(gpu);
+        let h = Held { gpu: gpu.clone(), start: first[0], low: std::sync::Arc::new(first.map(Into::into)), stop: Default::default() };
+        let (gpu, low, stop) = (h.gpu.clone(), h.low.clone(), h.stop.clone());
+        std::thread::spawn(move || while !stop.load(Relaxed) {
+            low.iter().zip(Self::now(&gpu)).for_each(|(l, v)| { l.fetch_min(v, Relaxed); });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
+        h
+    }
+
+    fn report(&self) -> String {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let [card, ram] = [0, 1].map(|i| self.low[i].load(std::sync::atomic::Ordering::Relaxed));
+        format!("at most {:.2} GiB held on {} ({:.2} GiB left free), at least {:.1} GiB of memory available", gib(self.start.saturating_sub(card)), self.gpu.name, gib(card), gib(ram))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// `image layers`: a picture taken apart into RGBA layers by a model that decomposes (Qwen-Image-Layered), in this process:
