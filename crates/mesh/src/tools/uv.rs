@@ -452,13 +452,23 @@ pub fn texels(m: &Mesh, size: u32) -> Vec<Texel> {
 }
 
 /// Every texel a triangle covers in UV space (sampled at the texel centre), with the surface point and normal
-/// there, handed to `sample`; the texture it fills (texels no triangle covers grown from their neighbours)
-pub fn rasterize(m: &Mesh, size: u32, mut sample: impl FnMut([f32; 3], [f32; 3]) -> [f32; 4]) -> Texture {
+/// there, handed to `sample` (on up to 16 threads); the texture it fills (texels no triangle covers grown from their
+/// neighbours)
+pub fn rasterize(m: &Mesh, size: u32, sample: impl Fn([f32; 3], [f32; 3]) -> [f32; 4] + Sync) -> Texture {
     let s = size as usize;
     let mut acc = vec![[0f32; 4]; s * s];
     let mut hit = vec![false; s * s];
-    for t in texels(m, size) {
-        acc[t.index] = sample(t.pos, t.normal);
+    let on = texels(m, size);
+    let mut got = vec![[0f32; 4]; on.len()];
+    let each = on.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()).min(16)).max(1);
+    std::thread::scope(|scope| {
+        for (t, g) in on.chunks(each).zip(got.chunks_mut(each)) {
+            let sample = &sample;
+            scope.spawn(move || t.iter().zip(g).for_each(|(t, g)| *g = sample(t.pos, t.normal)));
+        }
+    });
+    for (t, c) in on.iter().zip(got) {
+        acc[t.index] = c;
         hit[t.index] = true;
     }
     grow(&mut acc, &mut hit, s, 8);
