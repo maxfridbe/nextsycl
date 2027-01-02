@@ -447,6 +447,13 @@ fn out_dir(cfg: &Config, args: &[String]) -> PathBuf {
     })
 }
 
+/// The folders a model's container reads: its files' and the ones of the files its settings name (Pixal3D's half flows,
+/// made here, are in no other list: without theirs the server could not open them)
+fn folders(files: impl Iterator<Item = PathBuf>, env: &Value) -> std::collections::BTreeSet<PathBuf> {
+    let named = env.as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()).flat_map(|v| v.split(',')).filter(|p| p.starts_with('/')).map(PathBuf::from);
+    files.chain(named).filter_map(|p| if p.is_dir() { Some(p) } else { p.parent().map(PathBuf::from) }).filter(|d| d.parent().is_some() && d.exists()).collect()
+}
+
 /// `nextsycl model3d serve`: from the host, the build image as container `nextsycl-model3d` running this command
 /// inside with `--here`; there, the engine loaded and served (nextsycl_serve::model3d)
 fn serve(cfg: &Config, args: &[String], detach: bool) -> Result<(), String> {
@@ -484,14 +491,8 @@ fn serve(cfg: &Config, args: &[String], detach: bool) -> Result<(), String> {
     a.extend(ce.gpu_args());
     a.extend(mount(&cfg.dist, "/app", true));
     let reg = models::registry(cfg);
-    let mut dirs = std::collections::BTreeSet::new();
-    let mut paths: Vec<PathBuf> = files.values().cloned().collect();
-    paths.push(reg.clone());
-    for p in paths {
-        let d = if p.is_dir() { p } else { p.parent().map(PathBuf::from).unwrap_or_default() };
-        if !d.as_os_str().is_empty() && d.exists() && dirs.insert(d.clone()) {
-            a.extend(mount(&d, &d.to_string_lossy(), true));
-        }
+    for d in folders(files.values().cloned().chain([reg.clone()]), &m["env"]) {
+        a.extend(mount(&d, &d.to_string_lossy(), true));
     }
     a.extend(mount(&out, &out.to_string_lossy(), false));
     a.extend(crate::container::media_args(cfg, &out));
@@ -561,6 +562,21 @@ pub fn cmd(cfg: &Config, args: &[String], selftest: impl Fn(&[String]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_a_setting_names_is_in_a_folder_the_container_reads() {
+        let d = std::env::temp_dir().join(format!("nextsycl-m3d-folders-{}", std::process::id()));
+        for n in ["a", "half", "more"] {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+            std::fs::write(d.join(n).join("f.gguf"), b"x").unwrap();
+        }
+        let at = |n: &str| d.join(n).join("f.gguf");
+        let env = serde_json::json!({"NS_FLOW": at("half").to_string_lossy(), "NS_TWO": format!("{},{}", at("a").display(), d.join("more").display()),
+                                     "NS_N": "16", "NS_ROOT": "/gone"});
+        let got: Vec<PathBuf> = folders([at("a")].into_iter(), &env).into_iter().collect();
+        assert_eq!(got, [d.join("a"), d.join("half"), d.join("more")]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn files_are_told_from_options() {
