@@ -168,6 +168,8 @@ pub struct Rmbg3 {
 /// Seconds a stage of one picture took
 #[derive(Default, Debug)]
 pub struct Times {
+    /// the vision tower with the picture made for it, then the language model's layers
+    pub tower: f64,
     pub encoder: f64,
     pub vae_in: f64,
     pub text: f64,
@@ -182,11 +184,23 @@ impl Rmbg3 {
         let gpu = gpus.first().ok_or_else(|| Error("no GPU".into()))?.clone();
         room(&gpu, weight_bytes(files)? + work_bytes(), "the model and a picture's work")?;
         let nsd = Nsd::new(&gpu)?;
-        let vae = vae::Vae::load(role(files, "vae")?, &nsd, log)?;
-        let enc = encoder::Encoder::load(role(files, "text-encoder")?, role(files, "tokenizer")?, &nsd, log)?;
         let st: SafeTensors = mat::open(role(files, "transformer")?)?;
-        let dit = dit::Dit::load(&st, &nsd, log)?;
-        Ok(Rmbg3 { nsd, dit, enc, vae, load_s: t0.elapsed().as_secs_f64(), busy: Mutex::new(()) })
+        let (te, tok, vae) = (role(files, "text-encoder")?, role(files, "tokenizer")?, role(files, "vae")?);
+        // two files at a time: each keeps its own lines for the log
+        let (enc, rest, lines) = std::thread::scope(|s| {
+            let enc = s.spawn(|| {
+                let mut lines = Vec::new();
+                (encoder::Encoder::load(te, tok, &nsd, &mut |l| lines.push(l)), lines)
+            });
+            let rest = vae::Vae::load(vae, &nsd, log).and_then(|v| Ok((v, dit::Dit::load(&st, &nsd, log)?)));
+            let (enc, lines) = enc.join().unwrap_or_else(|_| (Err(Error("the text encoder's loader stopped".into())), Vec::new()));
+            (enc, rest, lines)
+        });
+        lines.into_iter().for_each(&mut *log);
+        let (enc, (vae, dit)) = (enc?, rest?);
+        let load_s = t0.elapsed().as_secs_f64();
+        log(format!("{ARCH}: loaded in {load_s:.1} s"));
+        Ok(Rmbg3 { nsd, dit, enc, vae, load_s, busy: Mutex::new(()) })
     }
 
     /// The matte's patches from the picture's and the text's: `STEPS` Euler steps from `start`
@@ -210,8 +224,11 @@ impl Rmbg3 {
         let mut times = Times::default();
         let (w, h) = (p.width as usize, p.height as usize);
         let t = Instant::now();
-        let (bundles, n) = self.enc.encode(&self.nsd, &seen_copy(p))?;
-        times.encoder = t.elapsed().as_secs_f64();
+        let seen = seen_copy(p);
+        let made = t.elapsed().as_secs_f64();
+        let (bundles, n, tower) = self.enc.encode(&self.nsd, &seen)?;
+        times.tower = made + tower;
+        times.encoder = t.elapsed().as_secs_f64() - times.tower;
         let t = Instant::now();
         let text = self.dit.text(&self.nsd, &bundles, n)?;
         drop(bundles);
@@ -266,7 +283,7 @@ impl ImageEngine for Rmbg3 {
         if post_process {
             mask = post_process_mask(&mask);
         }
-        eprintln!("{ARCH}: {}x{} at {w}x{h} in {:.2} s (encoder {:.2}, text {:.2}, vae {:.2} + {:.2}, steps {})", pic.width, pic.height, t0.elapsed().as_secs_f64(), t.encoder, t.text,
+        eprintln!("{ARCH}: {}x{} at {w}x{h} in {:.2} s (tower {:.2}, encoder {:.2}, text {:.2}, vae {:.2} + {:.2}, steps {})", pic.width, pic.height, t0.elapsed().as_secs_f64(), t.tower, t.encoder, t.text,
                   t.vae_in, t.vae_out, t.steps.iter().map(|s| format!("{s:.2}")).collect::<Vec<_>>().join(" "));
         Ok((with_alpha(pic, &mask), mask))
     }

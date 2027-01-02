@@ -24,7 +24,7 @@ int ns_image_rm3_norm(ns_gpu* g, const float* x, int64_t M, int64_t C, const flo
 int ns_image_rm3_residual(ns_gpu* g, const float* o, float* x, int64_t M, int64_t C, const float* wa, float eps_a, const float* g_in, const float* g_out,
                           int64_t r0, int64_t r1, const float* wb, float eps_b, const float* s_in, const float* s_out, void* out);
 /* The q and k heads of the packed q | k | v rows (half, a row `stride` halves, q at column 0, k at `kcol`): each head's RMS
- * norm (wq / wk float32 [D], eps) and the rotation of the pairs (j, D / 2 + j) by cs float32 [M, D] ((cos, sin) a pair), in
+ * norm (wq / wk float32 [D], eps) and the rotation of the pairs (2 j, 2 j + 1) by cs float32 [M, D] ((cos, sin) a pair), in
  * place, both in one launch. D = 128. */
 int ns_image_rm3_qk_rope(ns_gpu* g, void* qkv, int64_t M, int64_t H, int64_t D, int64_t stride, int64_t kcol, const float* wq, const float* wk, float eps,
                          const float* cs);

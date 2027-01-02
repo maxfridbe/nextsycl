@@ -188,6 +188,11 @@ impl TextEncoder {
         let mut row = vec![0u8; d];
         let mut sc = [0u8; 4];
         for (i, id) in ids.iter().enumerate() {
+            // a picture's hundreds of placeholders are one token: its row once, then copied
+            if i > 0 && ids[i - 1] == *id {
+                out.copy_within((i - 1) * d..i * d, i * d);
+                continue;
+            }
             self.file.read_into(t, *id as u64 * d as u64, &mut row).map_err(ge)?;
             self.file.read_into(s, *id as u64 * 4, &mut sc).map_err(ge)?;
             let scale = f32::from_le_bytes(sc);

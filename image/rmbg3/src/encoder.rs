@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use nextsycl_core::{DevBuf, Error, Gpu, Result};
 use nextsycl_diffusion::kernels::Nsd;
@@ -60,8 +61,10 @@ impl Encoder {
         [self.before.as_slice(), &vec![self.pad; n], self.after.as_slice()].concat()
     }
 
-    /// The six bundles, half [tokens, 7680] on the card, for a picture (sides multiples of 32), and the tokens
-    pub fn encode(&self, nsd: &Nsd, seen: &Picture) -> Result<(Vec<DevBuf>, usize)> {
+    /// The six bundles, half [tokens, 7680] on the card, for a picture (sides multiples of 32), the tokens, and the
+    /// seconds the vision tower took of it
+    pub fn encode(&self, nsd: &Nsd, seen: &Picture) -> Result<(Vec<DevBuf>, usize, f64)> {
+        let t0 = Instant::now();
         let (h, w) = (seen.height as usize, seen.width as usize);
         let rgb: Vec<f32> = seen.data.iter().map(|v| *v as f32).collect();
         let (px, grid) = patches(&rgb, h, w)?;
@@ -70,6 +73,8 @@ impl Encoder {
         if s.n * MERGE * MERGE * PATCH * PATCH != h * w || s.deep.len() != 3 {
             return Err(Error(format!("the vision tower gave {} tokens and {} deepstack levels for {w}x{h}", s.n, s.deep.len())));
         }
+        nsd.wait()?;
+        let tower_s = t0.elapsed().as_secs_f64();
         let ids = self.ids(s.n);
         let n = ids.len();
         let taps = taps();
@@ -87,7 +92,7 @@ impl Encoder {
             Ok(out)
         }).collect::<Result<Vec<_>>>()?;
         nsd.wait()?;
-        Ok((out, n))
+        Ok((out, n, tower_s))
     }
 }
 

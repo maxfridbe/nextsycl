@@ -122,7 +122,7 @@ int ns_image_rm3_qk_rope(ns_gpu* g, void* qkv, int64_t M, int64_t H, int64_t D, 
     if (M <= 0) return 0;
     if (D != 128 || stride % 8 != 0 || kcol % 8 != 0) return ns_fail("ns_image_rm3_qk_rope: heads of 128, the row stride and k's column multiples of 8");
     half* p = (half*) qkv;
-    // a sub-group of 16 a head: lane l owns the pairs 4 l .. 4 l + 3 (features 4 l.. and 64 + 4 l..), 8-byte loads
+    // a sub-group of 16 a head: lane l owns the pairs 4 l .. 4 l + 3, features 8 l .. 8 l + 7
     constexpr int WGS = 4 * 16;
     const int64_t heads = 2 * H;  // q's, then k's
     const int64_t total = M * heads;
@@ -134,27 +134,19 @@ int ns_image_rm3_qk_rope(ns_gpu* g, void* qkv, int64_t M, int64_t H, int64_t D, 
         if (u >= total) return;  // the same for every lane of the sub-group
         const int64_t t = u / heads, h = u % heads;
         const bool isk = h >= H;
-        half* hp = p + t * stride + (isk ? kcol + (h - H) * D : h * D);
-        const float* w = isk ? wk : wq;
-        const h4 va = *(const h4*) (hp + 4 * l), vb = *(const h4*) (hp + 64 + 4 * l);
-        float a[4], b[4], s = 0.0f;
-        for (int e = 0; e < 4; ++e) {
-            a[e] = (float) va[e];
-            b[e] = (float) vb[e];
-            s += a[e] * a[e] + b[e] * b[e];
-        }
+        h8* hp = (h8*) (p + t * stride + (isk ? kcol + (h - H) * D : h * D) + 8 * l);
+        const h8 v = *hp;
+        float s = 0.0f;
+        for (int e = 0; e < 8; ++e) s += (float) v[e] * (float) v[e];
         const float inv = sycl::rsqrt(sycl::reduce_over_group(sg, s, sycl::plus<float>()) / (float) D + eps);
-        const f4 wa = *(const f4*) (w + 4 * l), wb = *(const f4*) (w + 64 + 4 * l);
-        const f4 c0 = *(const f4*) (cs + t * D + 8 * l), c1 = *(const f4*) (cs + t * D + 8 * l + 4);
-        const float co[4] = {c0[0], c0[2], c1[0], c1[2]}, si[4] = {c0[1], c0[3], c1[1], c1[3]};
-        h4 oa, ob;
-        for (int e = 0; e < 4; ++e) {
-            const float xx = a[e] * inv * wa[e], y = b[e] * inv * wb[e];
-            oa[e] = (half) (xx * co[e] - y * si[e]);
-            ob[e] = (half) (y * co[e] + xx * si[e]);
+        const sycl::vec<float, 8> w = *(const sycl::vec<float, 8>*) ((isk ? wk : wq) + 8 * l), c = *(const sycl::vec<float, 8>*) (cs + t * D + 8 * l);
+        h8 o;
+        for (int e = 0; e < 8; e += 2) {
+            const float a = (float) v[e] * inv * w[e], b = (float) v[e + 1] * inv * w[e + 1];
+            o[e] = (half) (a * c[e] - b * c[e + 1]);
+            o[e + 1] = (half) (b * c[e] + a * c[e + 1]);
         }
-        *(h4*) (hp + 4 * l) = oa;
-        *(h4*) (hp + 64 + 4 * l) = ob;
+        *hp = o;
     });
     return 0;
     NS_CATCH

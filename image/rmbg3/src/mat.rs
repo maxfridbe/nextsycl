@@ -4,14 +4,16 @@
 //! `comfy_quant` beside each says so in JSON. The product quantizes x H to int8 a row at a time and multiplies on the
 //! card's matrix engine (`Nsd::int8_linear`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
-use nextsycl_core::{DevBuf, Error, Gpu, Result};
+use nextsycl_core::{DevBuf, Error, Gpu, HostBuf, Result};
 use nextsycl_diffusion::kernels::{none, Dt, Nsd};
-use nextsycl_gguf::safetensors::SafeTensors;
+use nextsycl_gguf::safetensors::{SafeTensors, StTensor};
+
+use crate::ffi::{check, Silo};
 
 /// The rotation's group: 256 inputs
 pub const GROUP: usize = 256;
@@ -35,16 +37,42 @@ impl Mat {
     }
 }
 
+impl Mat {
+    /// The same of rows the silo rotated and quantized (`q` int8 [m, k], their scales `rs` [m]), half; `unscaled`: without
+    /// the rows' scales (the silo's residual takes them apart)
+    pub(crate) fn apply_q8(&self, sl: &Silo, q: &DevBuf, rs: &DevBuf, m: usize, out: *mut c_void, unscaled: bool) -> Result<()> {
+        q.bounds(0, m * self.k)?;
+        // SAFETY: q holds m rows of k (checked), rs m floats, the matrix [n, k] and its n scales; out m rows of n halves.
+        check(unsafe { (sl.product)(self.w.gpu().raw(), q.ptr().cast(), if unscaled { std::ptr::null() } else { rs.fp() }, m as i64, self.k as i64, self.w.ptr().cast(),
+                                    self.n as i64, self.scale.fp(), out) }, "int8 product")
+    }
+}
+
 /// A file of them, read onto one card
 pub struct Weights<'a> {
     st: &'a SafeTensors,
     gpu: Arc<Gpu>,
     pub bytes: Cell<u64>,
+    /// pinned memory a matrix is read into on its way to the card, kept between them
+    stage: RefCell<HostBuf>,
+}
+
+/// Threads that read one matrix's parts (a drive answers many small requests at once faster than one long one)
+const READERS: usize = 8;
+
+/// `t`'s bytes into `dst`, in parts side by side
+fn read_parts(st: &SafeTensors, t: &StTensor, dst: &mut [u8]) -> Result<()> {
+    let part = dst.len().div_ceil(READERS).max(1 << 20);
+    std::thread::scope(|s| {
+        let readers: Vec<_> = dst.chunks_mut(part).enumerate().map(|(i, d)| s.spawn(move || st.read_into(t, (i * part) as u64, d))).collect();
+        readers.into_iter().try_for_each(|r| r.join().unwrap_or_else(|_| Err(nextsycl_gguf::Error("a reader stopped".into()))))
+    }).map_err(ge)
 }
 
 impl<'a> Weights<'a> {
-    pub fn new(st: &'a SafeTensors, gpu: &Arc<Gpu>) -> Weights<'a> {
-        Weights { st, gpu: gpu.clone(), bytes: Cell::new(0) }
+    pub fn new(st: &'a SafeTensors, gpu: &Arc<Gpu>) -> Result<Weights<'a>> {
+        let largest = st.tensors.iter().filter(|t| t.dtype == "I8").map(|t| t.bytes).max().unwrap_or(0);
+        Ok(Weights { st, gpu: gpu.clone(), bytes: Cell::new(0), stage: RefCell::new(HostBuf::new(gpu, largest as usize)?) })
     }
 
     fn count(&self, b: DevBuf) -> DevBuf {
@@ -52,9 +80,8 @@ impl<'a> Weights<'a> {
         b
     }
 
-    /// The matrix `name` (without `.weight`), its outputs times `scale` (folded into the row scales); `row`: which of the
-    /// file's rows each row is (the RoPE kernel's order)
-    pub fn mat(&self, name: &str, row: Option<&dyn Fn(usize) -> usize>, scale: f32) -> Result<Mat> {
+    /// The matrix `name` (without `.weight`), its outputs times `scale` (folded into the row scales)
+    pub fn mat(&self, name: &str, scale: f32) -> Result<Mat> {
         check_record(self.st, name)?;
         let t = self.st.need(&format!("{name}.weight")).map_err(ge)?;
         if t.dtype != "I8" || t.shape.len() != 2 {
@@ -68,15 +95,12 @@ impl<'a> Weights<'a> {
         if s.len() != n {
             return Err(Error(format!("{name}: {} scales for {n} rows", s.len())));
         }
-        let mut bytes = self.st.read(t).map_err(ge)?;
-        if let Some(f) = row {
-            let mut b = Vec::with_capacity(n * k);
-            (0..n).for_each(|r| b.extend_from_slice(&bytes[f(r) * k..(f(r) + 1) * k]));
-            (bytes, s) = (b, (0..n).map(|r| s[f(r)]).collect());
-        }
         s.iter_mut().for_each(|v| *v *= scale);
         let w = DevBuf::new(&self.gpu, n * k)?;
-        w.write(0, &bytes)?;
+        let mut stage = self.stage.borrow_mut();
+        let bytes = stage.as_mut_slice().get_mut(..n * k).filter(|_| t.bytes == (n * k) as u64).ok_or_else(|| Error(format!("{name}: {} bytes for [{n}, {k}]", t.bytes)))?;
+        read_parts(self.st, t, bytes)?;
+        w.write(0, bytes)?;
         Ok(Mat { w: self.count(w), scale: self.count(DevBuf::from_f32(&self.gpu, &s)?), n, k })
     }
 

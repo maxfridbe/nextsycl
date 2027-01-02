@@ -78,6 +78,7 @@ struct Half {
 pub struct Vae {
     gpu: Arc<Gpu>,
     k: &'static ffi::Api,
+    silo: Option<&'static ffi::Silo>,
     enc: Half,
     dec: Half,
     mean: Vec<f32>,
@@ -187,10 +188,12 @@ impl Vae {
         if mean.len() != PATCH_IN || std.len() != PATCH_IN || enc.latent.co != 2 * CH || dec.latent.ci != CH {
             return Err(Error(format!("{}: {} statistics, {} latent channels: FLUX.2's has {PATCH_IN} and {CH}", file.display(), mean.len(), dec.latent.ci)));
         }
-        // SAFETY: a size asked for.
-        let scratch = DevBuf::f32(&nsd.gpu, unsafe { (k.group_norm_scratch)(GROUPS as i64) } as usize)?;
+        let silo = ffi::silo()?;
+        // SAFETY: sizes asked for.
+        let floats = unsafe { (k.group_norm_scratch)(GROUPS as i64).max(silo.map_or(0, |s| (s.gn_scratch)(GROUPS as i64))) };
+        let scratch = DevBuf::f32(&nsd.gpu, floats as usize)?;
         log(format!("rmbg3 vae: FLUX.2's, both ways ({:.0} MB) on {} in {:.1} s", r.bytes.get() as f64 / 1e6, nsd.gpu.name, t0.elapsed().as_secs_f64()));
-        Ok(Vae { gpu: nsd.gpu.clone(), k, enc, dec, mean, std, scratch })
+        Ok(Vae { gpu: nsd.gpu.clone(), k, silo, enc, dec, mean, std, scratch })
     }
 
     fn conv(&self, nsd: &Nsd, c: &Conv, x: &DevBuf, h: usize, w: usize) -> Result<DevBuf> {
@@ -203,9 +206,10 @@ impl Vae {
     /// The group norm of x [px, c] (and SiLU after it when asked)
     fn norm(&self, x: &DevBuf, px: usize, c: usize, g: &Gn, silu: bool) -> Result<DevBuf> {
         let out = DevBuf::new(&self.gpu, px * c * 2)?;
-        // SAFETY: px x c halves each way, c floats of weight and bias; the scratch is the size the kernel asked for.
-        check(unsafe { (self.k.group_norm)(self.gpu.raw(), x.ptr(), px as i64, c as i64, GROUPS as i64, EPS, g.w.fp(), g.b.fp(), silu as i32, out.ptr(), self.scratch.fp()) },
-              "group norm")?;
+        // SAFETY: a size check; px x c halves each way, c floats of weight and bias; the scratch is the larger of what the two
+        // kernels ask for.
+        let f = self.silo.filter(|s| unsafe { (s.gn_supported)(c as i64, GROUPS as i64) } == 1).map_or(self.k.group_norm, |s| s.group_norm);
+        check(unsafe { f(self.gpu.raw(), x.ptr(), px as i64, c as i64, GROUPS as i64, EPS, g.w.fp(), g.b.fp(), silu as i32, out.ptr(), self.scratch.fp()) }, "group norm")?;
         self.gpu.sync()?;
         Ok(out)
     }

@@ -14,13 +14,16 @@
 //!
 //! s1 g1 s2 g2 come from the timestep's embedding for the noisy rows and from timestep 0's for the clean ones (gist and
 //! picture): each pass takes both and the noisy rows' range. Positions (frame, row, column): gist token j at (1 + j, 0,
-//! 0), the noisy matte on frame 513, the picture on frame 514. The RoPE pairs features (2i, 2i + 1); the kernel rotates
-//! (i, 64 + i), so q's and k's rows (and norms) are reordered at load.
+//! 0), the noisy matte on frame 513, the picture on frame 514; the RoPE turns the feature pairs (2i, 2i + 1).
 //!
 //! Activations: the residual stream float32, the products' inputs half. q | k | v are made half at 1/16 and the gated
 //! product at 1/256 (both grow past what half holds well in the deep blocks), folded into the int8 matrices' row scales
 //! or the activation; the products after them come float32 into an rms norm, which is blind to the scale but for its
 //! epsilon (scaled with it).
+//!
+//! With the silo (ffi.rs), the pass before each int8 product leaves the product's input itself - rotated, in int8 with a
+//! scale a row - instead of half rows the product would turn into that. The attention stays in half: q and k in int8
+//! (SageAttention, which other engines use at this length) ruin the matte (docs/ports/rmbg-3.0.md).
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -31,7 +34,7 @@ use nextsycl_core::{DevBuf, Error, Gpu, Result};
 use nextsycl_diffusion::kernels::{none, Dt, Nsd};
 use nextsycl_gguf::safetensors::SafeTensors;
 
-use crate::ffi::{self, check};
+use crate::ffi::{self, check, Silo};
 use crate::mat::{Mat, Weights};
 
 pub const DIM: usize = 3584;
@@ -52,9 +55,8 @@ const MATTE_FRAME: i64 = 513;
 /// the scale q | k | v are made half at, and the epsilon of the norms after them
 const QKV_SCALE: f32 = 1.0 / 16.0;
 const EPS_QKV: f32 = EPS * QKV_SCALE * QKV_SCALE;
-/// the scale the gated product is made half at
+/// the scale the gated product is made half at (the silo's stays float32 up to the next product's rounding: none)
 const ACT_SCALE: f32 = 1.0 / 256.0;
-const EPS_ACT: f32 = EPS * ACT_SCALE * ACT_SCALE;
 
 /// Gist tokens for `text` tokens: 256 at 256 tokens to 512 at 2,048, up to a multiple of 64
 pub fn gist_count(text: usize) -> usize {
@@ -107,6 +109,8 @@ struct Perceiver {
 pub struct Dit {
     gpu: Arc<Gpu>,
     k: &'static ffi::Api,
+    /// the silo's passes, when built and this GPU runs them (None: the engine's own kernels and the shared ones)
+    silo: Option<&'static Silo>,
     x_w: DevBuf,
     x_b: DevBuf,
     t1: (Vec<f32>, Vec<f32>),
@@ -167,15 +171,6 @@ pub struct Pass {
 /// Intermediates for a check: (name, values)
 pub type Grabs = Vec<(String, Vec<f32>)>;
 
-fn rope_perm(j: usize) -> usize {
-    if j < HEAD / 2 { 2 * j } else { 2 * (j - HEAD / 2) + 1 }
-}
-
-/// [q | k | v]'s rows: q's and k's in the rotation kernel's order, v's as they are
-fn qkv_row(r: usize) -> usize {
-    if r < 2 * DIM { r / HEAD * HEAD + rope_perm(r % HEAD) } else { r }
-}
-
 /// (cos, sin) a token and pair for positions (frame, row, column)
 pub fn rope_table(idx: &[[i64; 3]]) -> Vec<f32> {
     let inv: Vec<(usize, f64)> = AXES.iter().enumerate()
@@ -205,29 +200,46 @@ fn f_at(b: &DevBuf, n: usize) -> *mut f32 {
 /// A profile in progress: the clock since the last lap, the seconds by part
 type Prof = (Instant, Vec<(&'static str, f64)>);
 
+/// Where a product's input is
+#[derive(Clone, Copy, PartialEq)]
+enum Src {
+    /// the last norm's rows
+    Row,
+    /// the attention's result
+    Att,
+    /// the gated activation's rows
+    Act,
+}
+
 /// A pass's buffers, for up to `rows` rows
 pub struct Tmp {
     /// when profiling: the clock and the seconds by part
     prof: RefCell<Option<Prof>>,
+    /// the silo, in the passes that use it
+    silo: Option<&'static Silo>,
     h: DevBuf,
     qkv: DevBuf,
     att: DevBuf,
-    /// float32: a projection's output
+    /// a projection's output before the norm it goes into: float32, or with the silo half without its rows' scales (rs)
     of: DevBuf,
     gp: DevBuf,
+    /// the gated activation's rows; with the silo the next product's input in int8, and its scale a row
     act: DevBuf,
+    rs: DevBuf,
 }
 
 impl Tmp {
-    fn new(gpu: &Arc<Gpu>, rows: usize, ffn: usize) -> Result<Tmp> {
+    fn new(gpu: &Arc<Gpu>, rows: usize, ffn: usize, silo: Option<&'static Silo>) -> Result<Tmp> {
         Ok(Tmp {
             prof: RefCell::new(None),
-            h: DevBuf::new(gpu, rows * DIM * 2)?,
+            silo,
+            h: DevBuf::new(gpu, if silo.is_some() { 1 } else { rows * DIM * 2 })?,
             qkv: DevBuf::new(gpu, rows * 3 * DIM * 2)?,
             att: DevBuf::new(gpu, rows * DIM * 2)?,
-            of: DevBuf::f32(gpu, rows * DIM)?,
+            of: DevBuf::new(gpu, rows * DIM * if silo.is_some() { 2 } else { 4 })?,
             gp: DevBuf::new(gpu, rows * 2 * ffn * 2)?,
-            act: DevBuf::new(gpu, rows * ffn * 2)?,
+            act: DevBuf::new(gpu, rows * ffn * if silo.is_some() { 1 } else { 2 })?,
+            rs: DevBuf::f32(gpu, rows)?,
         })
     }
 
@@ -259,24 +271,20 @@ impl Dit {
     pub fn load(st: &SafeTensors, nsd: &Nsd, log: &mut dyn FnMut(String)) -> Result<Dit> {
         let t0 = Instant::now();
         let gpu = nsd.gpu.clone();
-        let w = Weights::new(st, &gpu);
-        let perm = |name: &str| -> Result<DevBuf> {
-            let v = w.host(name)?;
-            DevBuf::from_f32(&gpu, &(0..v.len()).map(|j| v[rope_perm(j)]).collect::<Vec<_>>())
-        };
+        let w = Weights::new(st, &gpu)?;
         let ffn = |p: &str| -> Result<Ffn> {
-            let f = Ffn { w13: w.mat(&format!("{p}.w13"), None, 1.0)?, w2: w.mat(&format!("{p}.w2"), None, 1.0)? };
+            let f = Ffn { w13: w.mat(&format!("{p}.w13"), 1.0)?, w2: w.mat(&format!("{p}.w2"), 1.0)? };
             if f.w13.n != 2 * f.w2.k || f.w2.n != DIM || f.w13.k != DIM {
                 return Err(Error(format!("{p}: [{}, {}] and [{}, {}] are not a gated MLP of {DIM}", f.w13.n, f.w13.k, f.w2.n, f.w2.k)));
             }
             Ok(f)
         };
-        // q alone and the text's (or its own rows') k | v: no positions, so no reordering
+        // q alone and the text's (or its own rows') k | v
         let apart = |p: &str| -> Result<Attention> {
             Ok(Attention {
-                q: w.mat(&format!("{p}.to_q"), None, QKV_SCALE)?,
-                kv: Some(w.mat(&format!("{p}.to_kv"), None, QKV_SCALE)?),
-                o: w.mat(&format!("{p}.to_out"), None, 1.0)?,
+                q: w.mat(&format!("{p}.to_q"), QKV_SCALE)?,
+                kv: Some(w.mat(&format!("{p}.to_kv"), QKV_SCALE)?),
+                o: w.mat(&format!("{p}.to_out"), 1.0)?,
                 norm_q: w.vec(&format!("{p}.norm_q.weight"))?,
                 norm_k: w.vec(&format!("{p}.norm_k.weight"))?,
             })
@@ -284,11 +292,11 @@ impl Dit {
         let block = |p: &str, inject: bool| -> Result<Block> {
             Ok(Block {
                 att: Attention {
-                    q: w.mat(&format!("{p}.attention.qkv"), Some(&qkv_row), QKV_SCALE)?,
+                    q: w.mat(&format!("{p}.attention.qkv"), QKV_SCALE)?,
                     kv: None,
-                    o: w.mat(&format!("{p}.attention.out"), None, 1.0)?,
-                    norm_q: perm(&format!("{p}.attention.q_norm.weight"))?,
-                    norm_k: perm(&format!("{p}.attention.k_norm.weight"))?,
+                    o: w.mat(&format!("{p}.attention.out"), 1.0)?,
+                    norm_q: w.vec(&format!("{p}.attention.q_norm.weight"))?,
+                    norm_k: w.vec(&format!("{p}.attention.k_norm.weight"))?,
                 },
                 ffn: ffn(&format!("{p}.feed_forward"))?,
                 n1: w.vec(&format!("{p}.attention_norm1.weight"))?,
@@ -319,6 +327,8 @@ impl Dit {
         let mut dit = Dit {
             gpu: gpu.clone(),
             k: ffi::api()?,
+            // SAFETY: a query of the GPU's sub-group sizes.
+            silo: ffi::silo()?.filter(|s| unsafe { (s.supported)(gpu.raw(), DIM as i64) } == 1),
             x_w: w.vec("x_embedder.weight")?,
             x_b: w.vec("x_embedder.bias")?,
             t1: pair("t_embedder.mlp.0")?,
@@ -344,7 +354,8 @@ impl Dit {
             bytes: 0,
         };
         dit.bytes = w.bytes.get();
-        log(format!("rmbg3 dit: {nl} blocks ({:.2} GiB, int8) on {} in {:.1} s", dit.bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64()));
+        log(format!("rmbg3 dit: {nl} blocks ({:.2} GiB, int8) on {} in {:.1} s ({})", dit.bytes as f64 / (1u64 << 30) as f64, gpu.name, t0.elapsed().as_secs_f64(),
+                    if dit.silo.is_some() { "the silo's passes" } else { "no silo" }));
         Ok(dit)
     }
 
@@ -388,11 +399,35 @@ impl Dit {
         Ok(m)
     }
 
-    /// t.h [m, DIM] half = rmsnorm(x [m, DIM] float32)
+    /// The product of `a` with the rows of `from`: half into `out`, or into t.of (None: what the residual pass takes)
+    fn product(&self, nsd: &Nsd, a: &Mat, from: Src, m: usize, out: Option<*mut c_void>, t: &Tmp) -> Result<()> {
+        let to = out.unwrap_or(t.of.ptr());
+        let Some(sl) = t.silo else {
+            let dt = if out.is_some() { Dt::F16 } else { Dt::F32 };
+            return a.apply(nsd, match from { Src::Row => &t.h, Src::Att => &t.att, Src::Act => &t.act }.ptr(), m, to, dt);
+        };
+        if from == Src::Att {
+            // SAFETY: t.att holds m x DIM halves, t.act at least as many bytes, t.rs m floats.
+            check(unsafe { (sl.rows)(self.gpu.raw(), t.att.ptr(), m as i64, DIM as i64, t.act.ptr().cast(), t.rs.fp()) }, "the attention's rows")?;
+        }
+        a.apply_q8(sl, &t.act, &t.rs, m, to, out.is_none())
+    }
+
+    /// The next product's input (t.h; with the silo t.act and t.rs) = rmsnorm(x [m, DIM] float32)
     fn norm(&self, x: &DevBuf, m: usize, w: &DevBuf, t: &Tmp) -> Result<()> {
         let nul = std::ptr::null();
-        // SAFETY: x holds m x DIM floats, t.h as many halves, w DIM floats.
-        check(unsafe { (self.k.norm)(self.gpu.raw(), x.fp(), m as i64, DIM as i64, w.fp(), EPS, nul, nul, 0, 0, t.h.ptr(), DIM as i64) }, "norm")
+        self.norm_rows(x, m, w, (nul, nul), (0, 0), t)
+    }
+
+    /// The same times 1 + scale: `s` (the noisy rows', the others'), the noisy rows `rows`
+    fn norm_rows(&self, x: &DevBuf, m: usize, w: &DevBuf, s: (*const f32, *const f32), rows: (usize, usize), t: &Tmp) -> Result<()> {
+        let (g, m, c, r0, r1) = (self.gpu.raw(), m as i64, DIM as i64, rows.0 as i64, rows.1 as i64);
+        // SAFETY: x holds m x DIM floats; t.h as many halves, or t.act as many bytes and t.rs m floats; the weight and scales
+        // DIM floats each.
+        check(match t.silo {
+            Some(sl) => unsafe { (sl.norm)(g, x.fp(), m, c, w.fp(), EPS, s.0, s.1, r0, r1, t.act.ptr().cast(), t.rs.fp()) },
+            None => unsafe { (self.k.norm)(g, x.fp(), m, c, w.fp(), EPS, s.0, s.1, r0, r1, t.h.ptr(), c) },
+        }, "norm")
     }
 
     /// k | v of `src` (half [n, kv.k]) as the attention reads them: half [n, 2 DIM] at QKV_SCALE, k normed
@@ -404,44 +439,51 @@ impl Dit {
         Ok(out)
     }
 
-    /// t.of [m, DIM] float32 = the attention of t.h's rows over `kv` [n, 2 DIM] (`kv_of`), no positions, at QKV_SCALE
+    /// t.of [m, DIM] = the attention of the last norm's rows over `kv` [n, 2 DIM] (`kv_of`), no positions, at QKV_SCALE
     fn cross(&self, nsd: &Nsd, a: &Attention, m: usize, kv: &DevBuf, n: usize, t: &Tmp) -> Result<()> {
-        a.q.apply(nsd, t.h.ptr(), m, t.qkv.ptr(), Dt::F16)?;
+        self.product(nsd, &a.q, Src::Row, m, Some(t.qkv.ptr()), t)?;
         nsd.rms_rope(t.qkv.ptr(), Dt::F16, m, HEADS, HEAD, DIM, a.norm_q.ptr(), EPS_QKV, none(), 0)?;
         nsd.attention_qk(t.qkv.ptr(), m, DIM, kv.ptr(), half_at(kv, DIM), n, 2 * DIM, Dt::F16, HEADS, HEAD, t.att.ptr(), Dt::F16)?;
-        a.o.apply(nsd, t.att.ptr(), m, t.of.ptr(), Dt::F32)
+        self.product(nsd, &a.o, Src::Att, m, None, t)
     }
 
-    /// t.of [m, DIM] float32 = w2(silu(w1 h) * w3 h) of t.h's rows, at ACT_SCALE
-    fn ffn(&self, nsd: &Nsd, f: &Ffn, m: usize, t: &Tmp) -> Result<()> {
-        f.w13.apply(nsd, t.h.ptr(), m, t.gp.ptr(), Dt::F16)?;
+    /// t.of [m, DIM] = w2(silu(w1 h) * w3 h) of the last norm's rows h, at the scale that comes back
+    fn ffn(&self, nsd: &Nsd, f: &Ffn, m: usize, t: &Tmp) -> Result<f32> {
+        self.product(nsd, &f.w13, Src::Row, m, Some(t.gp.ptr()), t)?;
         t.lap(nsd, "w1 | w3 product")?;
-        // SAFETY: t.gp holds m rows of 2 w2.k halves, t.act of w2.k.
-        check(unsafe { (self.k.swiglu)(self.gpu.raw(), t.gp.ptr(), m as i64, f.w2.k as i64, ACT_SCALE, t.act.ptr()) }, "swiglu")?;
+        let (g, mi, k) = (self.gpu.raw(), m as i64, f.w2.k as i64);
+        // SAFETY: t.gp holds m rows of 2 w2.k halves, t.act of w2.k (or as many bytes, and t.rs m floats).
+        check(match t.silo {
+            Some(sl) => unsafe { (sl.swiglu)(g, t.gp.ptr(), mi, k, t.act.ptr().cast(), t.rs.fp()) },
+            None => unsafe { (self.k.swiglu)(g, t.gp.ptr(), mi, k, ACT_SCALE, t.act.ptr()) },
+        }, "swiglu")?;
         t.lap(nsd, "swiglu")?;
-        f.w2.apply(nsd, t.act.ptr(), m, t.of.ptr(), Dt::F32)?;
-        t.lap(nsd, "w2 product")
+        self.product(nsd, &f.w2, Src::Act, m, None, t)?;
+        t.lap(nsd, "w2 product")?;
+        Ok(if t.silo.is_some() { 1.0 } else { ACT_SCALE })
     }
 
-    /// x += gate * rmsnorm(t.of), then t.h = the next pass's input norm of x
+    /// x += gate * rmsnorm(t.of), then the next product's input = the next pass's input norm of x
     #[allow(clippy::too_many_arguments)]
     fn residual(&self, x: &DevBuf, m: usize, w: &DevBuf, eps: f32, gate: (*const f32, *const f32), rows: (usize, usize), next: Next, t: &Tmp) -> Result<()> {
         let nul = std::ptr::null();
-        let (wb, s, out) = match next {
-            Some((wb, s)) => (wb, s.unwrap_or((nul, nul)), t.h.ptr()),
-            None => (nul, (nul, nul), std::ptr::null_mut()),
-        };
-        // SAFETY: x and t.of hold m x DIM floats, t.h as many halves; the weights, gates and scales DIM floats each.
-        check(unsafe { (self.k.residual)(self.gpu.raw(), t.of.fp(), x.fp(), m as i64, DIM as i64, w.fp(), eps, gate.0, gate.1, rows.0 as i64, rows.1 as i64, wb, EPS, s.0, s.1,
-                                         out) }, "residual")
+        let (g, x, m, c, r0, r1) = (self.gpu.raw(), x.fp(), m as i64, DIM as i64, rows.0 as i64, rows.1 as i64);
+        let (wb, s) = next.map_or((nul, (nul, nul)), |(wb, s)| (wb, s.unwrap_or((nul, nul))));
+        let to = |b: &DevBuf| if next.is_some() { b.ptr() } else { std::ptr::null_mut() };
+        // SAFETY: x holds m x DIM floats; t.of as many (halves, with the silo); t.h as many halves, or t.act as many bytes and
+        // t.rs m floats; the weights, gates and scales DIM floats each.
+        check(match t.silo {
+            Some(sl) => unsafe { (sl.residual)(g, t.of.ptr(), x, m, c, w.fp(), eps, gate.0, gate.1, r0, r1, wb, EPS, s.0, s.1, to(&t.act).cast(), t.rs.fp()) },
+            None => unsafe { (self.k.residual)(g, t.of.fp(), x, m, c, w.fp(), eps, gate.0, gate.1, r0, r1, wb, EPS, s.0, s.1, to(&t.h)) },
+        }, "residual")
     }
 
-    /// One block over x float32 [m, DIM] in place, t.h already its input's norm; `text`: the injection's k | v and its
+    /// One block over x float32 [m, DIM] in place, its first product's input already made; `text`: the injection's k | v and its
     /// rows; `next`: the input norm of the block after it, made by this one's last pass
     #[allow(clippy::too_many_arguments)]
     fn block(&self, nsd: &Nsd, b: &Block, x: &DevBuf, m: usize, cs: &DevBuf, md: Mod, text: Option<(&DevBuf, usize)>, next: Next, t: &Tmp) -> Result<()> {
         let w = 3 * DIM;
-        b.att.q.apply(nsd, t.h.ptr(), m, t.qkv.ptr(), Dt::F16)?;
+        self.product(nsd, &b.att.q, Src::Row, m, Some(t.qkv.ptr()), t)?;
         t.lap(nsd, "q k v product")?;
         // SAFETY: t.qkv holds m rows of 3 DIM halves; the norms 128 floats, cs m x 128.
         check(unsafe { (self.k.qk_rope)(self.gpu.raw(), t.qkv.ptr(), m as i64, HEADS as i64, HEAD as i64, w as i64, DIM as i64, b.att.norm_q.fp(), b.att.norm_k.fp(), EPS_QKV,
@@ -449,7 +491,7 @@ impl Dit {
         t.lap(nsd, "q k norm + rope")?;
         nsd.attention_qk(t.qkv.ptr(), m, w, half_at(&t.qkv, DIM), half_at(&t.qkv, 2 * DIM), m, w, Dt::F16, HEADS, HEAD, t.att.ptr(), Dt::F16)?;
         t.lap(nsd, "attention")?;
-        b.att.o.apply(nsd, t.att.ptr(), m, t.of.ptr(), Dt::F32)?;
+        self.product(nsd, &b.att.o, Src::Att, m, None, t)?;
         t.lap(nsd, "out product")?;
         let mlp: Next = Some((b.f1.fp().cast_const(), Some(md.part(2))));
         match (&b.inject, text) {
@@ -464,8 +506,8 @@ impl Dit {
             _ => self.residual(x, m, &b.n2, EPS_QKV, md.part(1), md.rows, mlp, t)?,
         }
         t.lap(nsd, "norms and gates")?;
-        self.ffn(nsd, &b.ffn, m, t)?;
-        self.residual(x, m, &b.f2, EPS_ACT, md.part(3), md.rows, next, t)?;
+        let s = self.ffn(nsd, &b.ffn, m, t)?;
+        self.residual(x, m, &b.f2, EPS * s * s, md.part(3), md.rows, next, t)?;
         t.lap(nsd, "norms and gates")
     }
 
@@ -477,7 +519,8 @@ impl Dit {
             return Err(Error(format!("{} text bundles; {} of [tokens, {TEXT}] are read", bundles.len(), 1 + INJECT.len())));
         }
         let gists = gist_count(n);
-        let t = Tmp::new(gpu, gists.max(n), self.ffn_width())?;
+        // (the plain passes: a few hundred rows, and the perceiver's own k | v read the half rows q does)
+        let t = Tmp::new(gpu, gists.max(n), self.ffn_width(), None)?;
         let x = DevBuf::from_f32(gpu, &self.queries[..gists * DIM])?;
         // SAFETY: both hold gists x DIM floats.
         let add = |scale: f32| check(unsafe { (self.k.axpy)(gpu.raw(), x.fp(), t.of.fp(), (gists * DIM) as i64, 1.0 / scale) }, "residual");
@@ -491,8 +534,8 @@ impl Dit {
             self.cross(nsd, &p.own, gists, &own, gists, &t)?;
             add(QKV_SCALE)?;
             self.norm(&x, gists, &p.fnorm, &t)?;
-            self.ffn(nsd, &p.ffn, gists, &t)?;
-            add(ACT_SCALE)?;
+            let s = self.ffn(nsd, &p.ffn, gists, &t)?;
+            add(s)?;
             nsd.wait()?;
         }
         self.norm(&x, gists, &self.norm_out, &t)?;
@@ -517,7 +560,7 @@ impl Dit {
             cs: DevBuf::from_f32(&self.gpu, &rope_table(&idx))?,
             mods: self.mods(levels)?,
             x: DevBuf::f32(&self.gpu, (g + 2 * n) * DIM)?,
-            t: Tmp::new(&self.gpu, g + 2 * n, self.ffn_width())?,
+            t: Tmp::new(&self.gpu, g + 2 * n, self.ffn_width(), self.silo)?,
         })
     }
 
@@ -527,10 +570,7 @@ impl Dit {
            t: &Tmp, grab: &mut dyn FnMut(usize) -> Result<()>) -> Result<()> {
         let md = |i: usize| Mod { noisy: f_at(&mods[i], step * 4 * DIM), clean: f_at(&mods[i], clean * 4 * DIM), rows: noisy };
         let input = |i: usize| -> Next { Some((blocks[i].n1.fp().cast_const(), Some(md(i).part(0)))) };
-        let (s1, c1) = md(0).part(0);
-        // SAFETY: x holds m x DIM floats, t.h as many halves; the weight and scales DIM floats.
-        check(unsafe { (self.k.norm)(self.gpu.raw(), x.fp(), m as i64, DIM as i64, blocks[0].n1.fp(), EPS, s1, c1, noisy.0 as i64, noisy.1 as i64, t.h.ptr(), DIM as i64) },
-              "norm")?;
+        self.norm_rows(x, m, &blocks[0].n1, md(0).part(0), noisy, t)?;
         for (i, b) in blocks.iter().enumerate() {
             let inj = text.and_then(|t| INJECT.iter().position(|l| *l == i).map(|j| (&t.kv[j], t.tokens)));
             self.block(nsd, b, x, m, cs, md(i), inj, if i + 1 < blocks.len() { input(i + 1) } else { None }, t)?;
@@ -567,7 +607,8 @@ impl Dit {
             }
             Ok(())
         })?;
-        // SAFETY: the noisy rows, n x DIM floats each way; the scale DIM floats.
+        // SAFETY: the noisy rows, n x DIM floats each way (t.of holds the gist's and twice n rows of halves at the least); the
+        // scale DIM floats.
         check(unsafe { (self.k.ln_mod)(gpu.raw(), f_at(x, g * DIM), n as i64, DIM as i64, 1e-6, m.final_scale[step].fp(), t.of.fp()) }, "final norm")?;
         let v = DevBuf::f32(gpu, n * PATCH_IN)?;
         nsd.linear(t.of.ptr(), Dt::F32, n, DIM, self.final_w.ptr(), PATCH_IN, self.final_b.ptr(), v.ptr(), Dt::F32)?;
@@ -635,12 +676,6 @@ mod tests {
         assert!((cs[0] - 3f32.cos()).abs() < 1e-6 && (cs[1] - 3f32.sin()).abs() < 1e-6);
         assert!((cs[2 * 16] - 1.0).abs() < 1e-6);
         assert!((cs[HEAD + 2 * 16] - 5f32.cos()).abs() < 1e-6);
-    }
-
-    #[test]
-    fn q_and_k_rows_are_reordered_and_v_is_not() {
-        assert_eq!((qkv_row(0), qkv_row(1), qkv_row(64), qkv_row(HEAD + 65)), (0, 2, 1, HEAD + 3));
-        assert_eq!(qkv_row(2 * DIM + 5), 2 * DIM + 5);
     }
 
     #[test]

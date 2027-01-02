@@ -137,7 +137,7 @@ pub fn run(e: &Rmbg3, dir: &Path, out: &Path, log: &mut dyn FnMut(String)) -> Re
     }
     let n = ids.len();
     // the encoder's states as the bundles hold them (half, unit RMS), a layer at a time
-    let (ours, _) = e.enc.encode(&e.nsd, &seen)?;
+    let (ours, ..) = e.enc.encode(&e.nsd, &seen)?;
     let mut te = std::collections::BTreeMap::new();
     for (b, layers) in ours.iter().zip(&BUNDLES) {
         let v = e.floats(b, n * TEXT)?;
