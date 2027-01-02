@@ -181,6 +181,17 @@ flat mean. The hue's median error from four views without NAF, before -> after: 
 lantern 21 -> 2, knight 12 -> 1, teal pickup 24 -> 0, teapot 3 -> 1. It works with one picture as well; the bake takes as
 long as before within its noise (1.2-3.1 s).
 
+**The pictures' fine detail on the surface** (since 2027-01-02; `--opt-raw-detail` for the model's own). The texture flow
+draws on a grid of a few voxels: a face came out blurred, an emblem in pieces, brick as stripes. The mesh follows the
+pictures to a few pixels, so each texel a picture shows plainly takes what the picture has there (`detail.rs`): seen no
+flatter than about 70 degrees, 4 to 20 pixels (of 1024) inside the outline, nothing before it and nothing standing out
+before it within 8 pixels (a railing was printed on the wall behind). Of two pictures the plainer has nearly all the say.
+The light stays the model's, so neither a picture's shade nor its seam with the next one shows: what the two differ by in
+the broad around a place is taken off, paint by paint (white against white, blue against blue: taken all together, the
+flower the model had painted beside the picture's lay about it as a haze). It reaches 16-60% of the texture (the rest is inside, above, below, or hidden), 9% from one
+picture of a knight, and the whole bake stays at 1.7-2.8 s. What no picture shows (the tops and undersides of four
+views from around) keeps the model's drawing.
+
 **The mesh before the texture** (2027-01-01), three faults of `tools::*` that showed as dark triangles on faces, TRELLIS.2's
 too:
 

@@ -23,7 +23,7 @@ use crate::sparse::par_rows;
 /// The pictures are read at this size
 const PX: usize = 512;
 /// How far behind the nearest surface a texel may be and still be the one seen (the mesh is one unit)
-const BEHIND: f32 = 0.006;
+pub(crate) const BEHIND: f32 = 0.006;
 /// The patches' width, pixels (two grids of them, the second half a patch further)
 const PATCH: usize = 64;
 /// The lightness' weight beside chroma over lightness in telling paints apart
@@ -70,6 +70,16 @@ fn paint(lab: [f32; 3]) -> [f32; 2] {
     [lab[1] / l, lab[2] / l]
 }
 
+/// A picture at `px`: its colours, and where the object is
+pub(crate) fn picture_at(pic: &Pic, px: usize) -> (Vec<[f32; 3]>, Vec<bool>) {
+    match pic {
+        Pic::Rgba(p) => nextsycl_remover::resize_rgba(&p.rgba(), px as u32, px as u32).data.chunks_exact(4)
+            .map(|c| ([c[0], c[1], c[2]].map(|v| v as f32 / 255.0), c[3] > 250)).unzip(),
+        // (premultiplied on black: what is not black is the object)
+        Pic::Rgb(_) => pic.rgb01(px).chunks_exact(3).map(|c| ([c[0], c[1], c[2]], c.iter().any(|v| *v > 0.05))).unzip(),
+    }
+}
+
 /// What a picture shows, at PX: its colours, where the object surely is (3 pixels inside its edge)
 struct Shown {
     rgb: Vec<[f32; 3]>,
@@ -77,12 +87,7 @@ struct Shown {
 }
 
 fn shown(pic: &Pic) -> Shown {
-    let (rgb, solid): (Vec<[f32; 3]>, Vec<bool>) = match pic {
-        Pic::Rgba(p) => nextsycl_remover::resize_rgba(&p.rgba(), PX as u32, PX as u32).data.chunks_exact(4)
-            .map(|c| ([c[0], c[1], c[2]].map(|v| v as f32 / 255.0), c[3] > 250)).unzip(),
-        // (premultiplied on black: what is not black is the object)
-        Pic::Rgb(_) => pic.rgb01(PX).chunks_exact(3).map(|c| ([c[0], c[1], c[2]], c.iter().any(|v| *v > 0.05))).unzip(),
-    };
+    let (rgb, solid) = picture_at(pic, PX);
     let at = |x: i32, y: i32| x >= 0 && y >= 0 && (x as usize) < PX && (y as usize) < PX && solid[y as usize * PX + x as usize];
     let inside = (0..PX * PX).map(|i| {
         let (x, y) = ((i % PX) as i32, (i / PX) as i32);
@@ -91,16 +96,16 @@ fn shown(pic: &Pic) -> Shown {
     Shown { rgb, inside }
 }
 
-/// The nearest surface's depth at each pixel a camera sees `m` in, the nearest of the 3 x 3 around it
-fn depths(m: &Mesh, cam: &Camera) -> Vec<f32> {
-    let at: Vec<([f32; 2], f32)> = m.positions.iter().map(|p| cam.pixel(*p, PX)).collect();
-    let mut inv = vec![0f32; PX * PX];
+/// The nearest surface's depth at each pixel a camera sees `m` in (`px` across), the nearest of the 3 x 3 around it
+pub(crate) fn depths(m: &Mesh, cam: &Camera, px: usize) -> Vec<f32> {
+    let at: Vec<([f32; 2], f32)> = m.positions.iter().map(|p| cam.pixel(*p, px)).collect();
+    let mut inv = vec![0f32; px * px];
     let mut put = |x: usize, y: usize, v: f32| {
-        if v > inv[y * PX + x] {
-            inv[y * PX + x] = v;
+        if v > inv[y * px + x] {
+            inv[y * px + x] = v;
         }
     };
-    let n = PX as f32;
+    let n = px as f32;
     for (q, z) in &at {
         if *z > 0.0 && (0.0..n).contains(&q[0]) && (0.0..n).contains(&q[1]) {
             put(q[0] as usize, q[1] as usize, 1.0 / z);
@@ -125,12 +130,12 @@ fn depths(m: &Mesh, cam: &Camera) -> Vec<f32> {
             }
         }
     }
-    (0..PX * PX).map(|i| {
-        let (x, y) = (i % PX, i / PX);
+    (0..px * px).map(|i| {
+        let (x, y) = (i % px, i / px);
         let mut v = 0f32;
-        for yy in y.saturating_sub(1)..(y + 2).min(PX) {
-            for xx in x.saturating_sub(1)..(x + 2).min(PX) {
-                v = v.max(inv[yy * PX + xx]);
+        for yy in y.saturating_sub(1)..(y + 2).min(px) {
+            for xx in x.saturating_sub(1)..(x + 2).min(px) {
+                v = v.max(inv[yy * px + xx]);
             }
         }
         if v > 0.0 { 1.0 / v } else { f32::INFINITY }
@@ -144,7 +149,7 @@ type Pair = ([f32; 3], [f32; 3], [u16; 3]);
 fn pairs(m: &Mesh, texels: &[Texel], attrs: &[[f32; ATTRS]], views: &[(Pic, Camera)]) -> Vec<Pair> {
     let mut out = Vec::new();
     for (vi, (pic, cam)) in views.iter().enumerate() {
-        let (pic, depth) = (shown(pic), depths(m, cam));
+        let (pic, depth) = (shown(pic), depths(m, cam, PX));
         let to = [cam.azimuth.sin(), 0.0, cam.azimuth.cos()];
         let mut got: Vec<Option<Pair>> = vec![None; texels.len()];
         par_rows(&mut got, 1, |r0, chunk| {
@@ -178,22 +183,22 @@ fn median(v: &mut [f32]) -> f32 {
 const BRIGHTEN: f32 = 1.6;
 
 /// A colour as paints are told apart
-fn feature(lab: [f32; 3]) -> [f32; 3] {
+pub(crate) fn feature(lab: [f32; 3]) -> [f32; 3] {
     let r = paint(lab);
     [r[0], r[1], LIGHT * lab[0]]
 }
 
-fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
 }
 
-fn bell(d2: f32, sigma: f32) -> f32 {
+pub(crate) fn bell(d2: f32, sigma: f32) -> f32 {
     (-d2 / (2.0 * sigma * sigma)).exp()
 }
 
 /// The paints among `colours`, and each one's paint: the commonest colours APART from each other, moved to the middle of
 /// what is nearest them
-fn paints(colours: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<u8>) {
+pub(crate) fn paints(colours: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<u8>) {
     // by small cells: their sums and counts
     let cell = |c: &[f32; 3]| c.map(|v| (v / 0.02).floor() as i32);
     let mut cells: BTreeMap<[i32; 3], ([f64; 3], f64)> = BTreeMap::new();

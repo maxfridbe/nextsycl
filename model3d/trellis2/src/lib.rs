@@ -20,6 +20,7 @@
 pub mod bake;
 pub mod check;
 pub mod colour;
+pub mod detail;
 pub mod dino;
 pub mod dit;
 mod ffi;
@@ -87,6 +88,7 @@ pub const OPTIONS: &[EngineOption] = &[
     EngineOption { name: "multiview", env: "", value: "views|N", help: "pixal3d: several views with the multi-view flows (the card's *_mv files): views = the request's pictures (each side front/left/back/right or degrees), N = the one picture is a turnaround sheet of N panels side by side", at: At::Request },
     EngineOption { name: "azimuths", env: "", value: "A,B,...", help: "pixal3d multiview: each view's azimuth in degrees, left to right (default: the sides given, else evenly spaced from 0: 90 sees the object's left side)", at: At::Request },
     EngineOption { name: "raw-colours", env: "", value: "", help: "pixal3d: the model's own colours (default: each paint's hue and saturation matched to what the pictures show of it, and brightened when they have it brighter)", at: At::Request },
+    EngineOption { name: "raw-detail", env: "", value: "", help: "pixal3d: the model's own fine detail (default: taken from the pictures where they show the surface plainly: faces, lettering, brick)", at: At::Request },
     EngineOption { name: "bake-push", env: "", value: "VOXELS", help: "the bake looks for each texel's surface point from this far outside along its normal (default 2)", at: At::Both },
 ];
 
@@ -286,6 +288,8 @@ pub struct PixalOpts {
     pub naf: bool,
     /// the baked colours left as the model made them
     pub raw_colours: bool,
+    /// its fine detail left too
+    pub raw_detail: bool,
     /// None: one picture; Some(None): the request's pictures; Some(Some(n)): a turnaround sheet of n panels
     pub multiview: Option<Option<usize>>,
     azimuths: Mutex<Vec<f32>>,
@@ -319,7 +323,7 @@ impl PixalOpts {
             return Err(Error("azimuths: only with multiview".into()));
         }
         let raw_colours = asked(req.extra.get("raw-colours").map(String::as_str), false);
-        Ok(PixalOpts { fov, auto_fov, naf, raw_colours, multiview, azimuths: Mutex::new(Vec::new()), fov_used: Mutex::new(pixal::DEFAULT_FOV) })
+        Ok(PixalOpts { fov, auto_fov, naf, raw_colours, raw_detail: asked(req.extra.get("raw-detail").map(String::as_str), false), multiview, azimuths: Mutex::new(Vec::new()), fov_used: Mutex::new(pixal::DEFAULT_FOV) })
     }
 }
 
@@ -658,7 +662,7 @@ impl Trellis2 {
         self.mark(&mut tr, "prepare", &mut t0);
         let mut pcond = None;
         // the pictures and their cameras, for the baked colours to be matched to
-        let mut seen = Vec::new();
+        let mut seen = bake::Pictures::default();
         if let Some(o) = &px {
             let fov = match o.fov {
                 Some(f) => f,
@@ -682,9 +686,7 @@ impl Trellis2 {
                 .map(|(i, p)| (p.clone(), pixal::Camera { azimuth: az.get(i).copied().unwrap_or(0.0), ..pixal::Camera::new(fov) })).collect();
             let nf = if o.naf { Some(self.naf_model()?) } else { None };
             pcond = Some(pixal::Conds::views(self, &views, cascade, nf)?);
-            if !o.raw_colours {
-                seen = views;
-            }
+            seen = bake::Pictures { views, matching: !o.raw_colours, detail: !o.raw_detail };
             if !self.resident {
                 drop(self.models.naf.0.lock().unwrap().take());
             }
@@ -856,10 +858,11 @@ impl Trellis2 {
         self.mark(&mut tr, "mesh", &mut t0);
         if let (Some(vox), Some(near)) = (&vox, &near) {
             report("bake", 0, 1)?;
-            let (mat, matched) = bake::bake(&m, near, vox, size, req.extra.get("bake-push").and_then(|v| v.parse().ok()).unwrap_or(2.0), &seen);
+            let (mat, matched, laid) = bake::bake(&m, near, vox, size, req.extra.get("bake-push").and_then(|v| v.parse().ok()).unwrap_or(2.0), &seen);
             m.material = Some(mat);
             if let Some(c) = matched {
-                eprintln!("{}: the colours matched to {} picture(s): {:.4} -> {:.4} off (chroma over lightness, the median of {} places)", self.arch, seen.len(), c.before, c.after, c.pairs);
+                eprintln!("{}: the pictures' detail on {:.0}% of the surface", self.arch, laid * 100.0);
+                eprintln!("{}: the colours matched to {} picture(s): {:.4} -> {:.4} off (chroma over lightness, the median of {} places)", self.arch, seen.views.len(), c.before, c.after, c.pairs);
             }
             report("bake", 1, 1)?;
             self.mark(&mut tr, "bake", &mut t0);

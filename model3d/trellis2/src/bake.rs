@@ -8,6 +8,7 @@ use nextsycl_model3d::mesh::tools::closest::Closest;
 use nextsycl_model3d::mesh::{add, cross, dot, normalize, scale, sub, Material, Mesh, Texture};
 
 use crate::colour::{match_pictures, Matched};
+use crate::detail::lay_pictures;
 use crate::pixal::{Camera, Pic};
 use crate::sparse::CoordMap;
 
@@ -48,12 +49,21 @@ impl Voxels {
     }
 }
 
+/// The request's pictures and their cameras (none: nothing is taken from them), and what the bake takes from them: the
+/// paints' colours, the fine detail
+#[derive(Default)]
+pub struct Pictures {
+    pub views: Vec<(Pic, Camera)>,
+    pub matching: bool,
+    pub detail: bool,
+}
+
 /// The base colour and metallic-roughness textures of `mesh` (with an atlas) from the voxels, each texel's point
 /// snapped onto the decoded mesh (before it was simplified: `near`, its closest-point tree) first. The texels are found as
 /// `tools::uv::rasterize` finds them (texel centres inside a triangle in UV space; the barycentric surface point, the
-/// triangle's normal), sampled on every thread, the colours matched to `views` (the pictures and their cameras; none: left as they
-/// are), the empty ones grown from their neighbours.
-pub fn bake(mesh: &Mesh, near: &Closest, vox: &Voxels, size: u32, push_voxels: f32, views: &[(Pic, Camera)]) -> (Material, Option<Matched>) {
+/// triangle's normal), sampled on every thread, the colours matched to the pictures and their fine detail laid on as
+/// `pictures` says, the empty ones grown from their neighbours.
+pub fn bake(mesh: &Mesh, near: &Closest, vox: &Voxels, size: u32, push_voxels: f32, pictures: &Pictures) -> (Material, Option<Matched>, f32) {
     // the nearest point of the decoded surface, looked for from two voxels outside along the texel's normal: on a
     // thin shell the simplified surface sits between the two sheets, and the outer one is the one seen (`outward`: which
     // way along the normal is outside - a sheet wound inward, or the inner one of two that touch, pokes through the outer)
@@ -70,7 +80,8 @@ pub fn bake(mesh: &Mesh, near: &Closest, vox: &Voxels, size: u32, push_voxels: f
             *a = vox.sample(near.query(q).map_or(p, |(x, _, _)| x));
         }
     });
-    let matched = match_pictures(mesh, &texels, &mut attrs, views);
+    let matched = if pictures.matching { match_pictures(mesh, &texels, &mut attrs, &pictures.views) } else { None };
+    let laid = if pictures.detail { lay_pictures(mesh, &texels, &mut attrs, &pictures.views) } else { 0.0 };
     // both textures' texels together (base colour RGBA, then metallic-roughness RGBA) and whether each is covered
     let mut cells = vec![Cell::default(); s * s];
     for ((t, _, _), a) in texels.iter().zip(&attrs) {
@@ -87,7 +98,7 @@ pub fn bake(mesh: &Mesh, near: &Closest, vox: &Voxels, size: u32, push_voxels: f
         t
     };
     let m = Material { base_color: Some(tex(0)), metallic_roughness: Some(tex(4)), normal: None, base_color_factor: [1.0; 4], metallic: 1.0, roughness: 1.0, double_sided: false };
-    (m, matched)
+    (m, matched, laid)
 }
 
 /// A texel of both textures: base colour RGBA, metallic-roughness RGBA; covered (or grown into) yet
