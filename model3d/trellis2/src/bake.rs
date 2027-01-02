@@ -11,6 +11,7 @@ use crate::colour::{match_pictures, Matched};
 use crate::detail::lay_pictures;
 use crate::pixal::{Camera, Pic};
 use crate::sparse::CoordMap;
+use crate::unseen::fill_unseen;
 
 /// Voxel attributes at a resolution: base colour (3), metallic, roughness, alpha - in [0, 1]
 pub struct Voxels {
@@ -70,7 +71,7 @@ pub fn bake(mesh: &Mesh, near: &Closest, vox: &Voxels, size: u32, push_voxels: f
     let push = push_voxels / vox.res as f32;
     let s = size as usize;
     let mut texels = texels(mesh, size);
-    outward(mesh, &mut texels, 1.5 / vox.res as f32);
+    let outside = outward(mesh, &mut texels, 1.5 / vox.res as f32);
     let texels = texels;
     let mut attrs = vec![[0f32; ATTRS]; texels.len()];
     crate::sparse::par_rows(&mut attrs, 1, |r0, chunk| {
@@ -81,7 +82,12 @@ pub fn bake(mesh: &Mesh, near: &Closest, vox: &Voxels, size: u32, push_voxels: f
         }
     });
     let matched = if pictures.matching { match_pictures(mesh, &texels, &mut attrs, &pictures.views) } else { None };
-    let laid = if pictures.detail { lay_pictures(mesh, &texels, &mut attrs, &pictures.views) } else { 0.0 };
+    let mut laid = 0.0;
+    if pictures.detail && !pictures.views.is_empty() {
+        let pictured;
+        (pictured, laid) = lay_pictures(mesh, &texels, &mut attrs, &pictures.views);
+        fill_unseen(&texels, &outside, &pictured, &mut attrs);
+    }
     // both textures' texels together (base colour RGBA, then metallic-roughness RGBA) and whether each is covered
     let mut cells = vec![Cell::default(); s * s];
     for ((t, _, _), a) in texels.iter().zip(&attrs) {
@@ -117,7 +123,8 @@ const LOOK_PX: usize = 1024;
 /// before it, its surface no steeper than 60 degrees to the look) the one most straight on and with the least before it;
 /// a texel no look sees keeps its own. (The two skins of a shell thinner than `near` are both seen from outside, so both
 /// take the outer one's colour; an inner skin that some look sees in the open is seen best from there, and keeps its own.)
-fn outward(m: &Mesh, texels: &mut [Texel], near: f32) {
+/// Which texels some look sees
+fn outward(m: &Mesh, texels: &mut [Texel], near: f32) -> Vec<bool> {
     let looks: Vec<[f32; 3]> = (0..LOOKS).map(|i| {
         if i < 6 {
             let mut d = [0f32; 3];
@@ -131,8 +138,10 @@ fn outward(m: &Mesh, texels: &mut [Texel], near: f32) {
         let hs: Vec<_> = looks.iter().map(|d| sc.spawn(move || Look::new(m, *d))).collect();
         hs.into_iter().map(|h| h.join().expect("a look's thread panicked")).collect()
     });
-    crate::sparse::par_rows(texels, 1, |_, chunk| {
-        for (_, p, n) in chunk {
+    let mut turn = vec![0i8; texels.len()];
+    let from = &*texels;
+    crate::sparse::par_rows(&mut turn, 1, |r0, chunk| {
+        for (o, (_, p, n)) in chunk.iter_mut().zip(&from[r0..]) {
             let mut best: Option<(f32, f32)> = None;
             for l in &maps {
                 let along = dot(*n, l.d);
@@ -147,11 +156,13 @@ fn outward(m: &Mesh, texels: &mut [Texel], near: f32) {
                     }
                 }
             }
-            if best.is_some_and(|b| b.1 < 0.0) {
-                *n = scale(*n, -1.0);
-            }
+            *o = best.map_or(0, |b| if b.1 < 0.0 { -1 } else { 1 });
         }
     });
+    for ((_, _, n), t) in texels.iter_mut().zip(&turn).filter(|(_, t)| **t < 0) {
+        *n = scale(*n, *t as f32);
+    }
+    turn.iter().map(|t| *t != 0).collect()
 }
 
 /// The mesh seen from far away along -d: how far out along d its outermost surface is, at each pixel

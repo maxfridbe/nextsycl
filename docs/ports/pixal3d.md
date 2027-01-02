@@ -188,9 +188,12 @@ flatter than about 70 degrees, 4 to 20 pixels (of 1024) inside the outline, noth
 before it within 8 pixels (a railing was printed on the wall behind). Of two pictures the plainer has nearly all the say.
 The light stays the model's, so neither a picture's shade nor its seam with the next one shows: what the two differ by in
 the broad around a place is taken off, paint by paint (white against white, blue against blue: taken all together, the
-flower the model had painted beside the picture's lay about it as a haze). It reaches 16-60% of the texture (the rest is inside, above, below, or hidden), 9% from one
+flower the model had painted beside the picture's lay about it as a haze). Only the light: its tint came along at first, and a
+knight's brown hair went the grey the model had it. It reaches 16-60% of the texture (the rest is inside, above, below, or hidden), 9% from one
 picture of a knight, and the whole bake stays at 1.7-2.8 s. What no picture shows (the tops and undersides of four
-views from around) keeps the model's drawing.
+views from around) keeps the model's drawing, but for its black patches (`unseen.rs`): the flow often leaves black what it
+knows nothing of (a porch roof, the slab it put under a house), and a patch none of which a picture shows dark is filled
+from the surface around it, except what faces down. A tyre a picture shows black stays black, its hidden top too.
 
 **The mesh before the texture** (2027-01-01), three faults of `tools::*` that showed as dark triangles on faces, TRELLIS.2's
 too:

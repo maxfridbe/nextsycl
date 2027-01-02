@@ -7,8 +7,8 @@
 //! railing would be printed on the wall behind), seen well from the front, a little inside the object's outline. Where two
 //! pictures show it the plainer one has nearly all the say; towards the edge of what they show the model's own takes over.
 //!
-//! The light stays the model's: a picture's shade is no part of the surface, and the next picture's would meet it in a
-//! seam. What the two differ by in the broad, around a place, is taken off - paint by paint, the white against the white and
+//! The light stays the model's, and only the light (its tint too, and brown hair went the grey the model had it): a picture's
+//! shade is no part of the surface, and the next picture's would meet it in a seam. What the two differ by in the broad, around a place, is taken off - paint by paint, the white against the white and
 //! the blue against the blue: a flower the model painted beside where the picture has it is no light (taken for it, it lay
 //! about the picture's as a haze).
 
@@ -40,8 +40,8 @@ const CELLS: usize = PX / CELL;
 /// What the model's light and the picture's differ by, for each of the picture's paints in each cell
 struct Light {
     paints: Vec<[f32; 3]>,
-    /// [cells][paints]: the model's less the picture's (Oklab), and how sure that is (0 .. 1)
-    less: Vec<[f32; 4]>,
+    /// [cells][paints]: the model's lightness less the picture's, and how sure that is (0 .. 1)
+    less: Vec<[f32; 2]>,
 }
 
 impl Light {
@@ -51,17 +51,17 @@ impl Light {
         let picked: Vec<usize> = (0..PX * PX).filter(|i| made[*i].is_some() && (i % PX).is_multiple_of(2) && (i / PX).is_multiple_of(2)).collect();
         let (paints, _) = paints(&picked.iter().map(|i| feature(shown[*i])).collect::<Vec<_>>());
         let n = paints.len();
-        // of each paint in each cell: how much the model has of it and the sum of its colours, the picture's after
-        let mut sums = vec![[0f32; 8]; CELLS * CELLS * n];
+        // of each paint in each cell: how much the model has of it and the sum of its lightness, the picture's after
+        let mut sums = vec![[0f32; 4]; CELLS * CELLS * n];
         for &i in &picked {
             let at = (i / PX / CELL * CELLS + i % PX / CELL) * n;
-            for (c, o) in [(made[i].unwrap_or_default(), 0), (shown[i], 4)] {
+            for (c, o) in [(made[i].unwrap_or_default(), 0), (shown[i], 2)] {
                 let f = feature(c);
                 for (s, p) in sums[at..at + n].iter_mut().zip(&paints) {
                     let w = bell(dist2(f, *p), SAME);
                     if w > 1e-3 {
                         s[o] += w;
-                        (0..3).for_each(|k| s[o + 1 + k] += w * c[k]);
+                        s[o + 1] += w * c[0];
                     }
                 }
             }
@@ -74,12 +74,12 @@ impl Light {
                 for (k, row) in out.chunks_exact_mut(n).enumerate() {
                     let c = r0 + k;
                     let along = (if step == 1 { c % CELLS } else { c / CELLS }) as i32;
-                    row.fill([0.0; 8]);
+                    row.fill([0.0; 4]);
                     for (w, d) in near.iter().zip(-reach..) {
                         if (0..CELLS as i32).contains(&(along + d)) {
                             let from = (c as i32 + d * step as i32) as usize * n;
                             for (o, v) in row.iter_mut().zip(&src[from..from + n]) {
-                                (0..8).for_each(|q| o[q] += w * v[q]);
+                                (0..4).for_each(|q| o[q] += w * v[q]);
                             }
                         }
                     }
@@ -87,24 +87,21 @@ impl Light {
             });
         }
         let less = sums.iter().map(|s| {
-            let both = s[0].min(s[4]);
-            if both <= 1e-3 {
-                return [0.0; 4];
-            }
-            [s[1] / s[0] - s[5] / s[4], s[2] / s[0] - s[6] / s[4], s[3] / s[0] - s[7] / s[4], both / (both + 4.0)]
+            let both = s[0].min(s[2]);
+            if both <= 1e-3 { [0.0; 2] } else { [s[1] / s[0] - s[3] / s[2], both / (both + 4.0)] }
         }).collect();
         Light { paints, less }
     }
 
-    /// What to add to the picture's colour `c` at a pixel
-    fn at(&self, q: [f32; 2], c: [f32; 3]) -> [f32; 3] {
+    /// The picture's colour `c` at a pixel in the model's light: its lightness moved, its hue and saturation as they are
+    fn on(&self, q: [f32; 2], c: [f32; 3]) -> [f32; 3] {
         let n = self.paints.len();
         let g = q.map(|v| (v / CELL as f32 - 0.5).clamp(0.0, (CELLS - 1) as f32));
         let (x0, y0) = (g[0] as usize, g[1] as usize);
         let (x1, y1) = ((x0 + 1).min(CELLS - 1), (y0 + 1).min(CELLS - 1));
         let (fx, fy) = (g[0] - x0 as f32, g[1] - y0 as f32);
         let f = feature(c);
-        let (mut sum, mut w) = ([0f32; 3], 0.05f32);
+        let (mut sum, mut w) = (0f32, 0.05f32);
         for (j, p) in self.paints.iter().enumerate() {
             let k = bell(dist2(f, *p), SAME);
             if k < 1e-3 {
@@ -112,12 +109,13 @@ impl Light {
             }
             for (x, y, a) in [(x0, y0, (1.0 - fx) * (1.0 - fy)), (x1, y0, fx * (1.0 - fy)), (x0, y1, (1.0 - fx) * fy), (x1, y1, fx * fy)] {
                 let l = &self.less[(y * CELLS + x) * n + j];
-                let t = k * a * l[3];
+                let t = k * a * l[1];
                 w += t;
-                (0..3).for_each(|i| sum[i] += t * l[i]);
+                sum += t * l[0];
             }
         }
-        sum.map(|v| v / w)
+        let to = (c[0] + sum / w).max(0.0);
+        c.map(|v| v * to / c[0].max(0.02))
     }
 }
 
@@ -164,9 +162,10 @@ fn ramp(v: f32, [lo, hi]: [f32; 2]) -> f32 {
     ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
 }
 
-/// The texels' colours (`attrs`' first three) with the pictures' detail where they show it plainly; how much of the surface
-/// took it
-pub fn lay_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], views: &[(Pic, Camera)]) -> f32 {
+/// The texels' colours (`attrs`' first three) with the pictures' detail where they show it plainly; each texel's lightness
+/// in the picture that shows it straightest, however flat it is seen (None: none shows it), and how much of the surface took
+/// the detail
+pub fn lay_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], views: &[(Pic, Camera)]) -> (Vec<Option<f32>>, f32) {
     let n = texels.len();
     let mut own = vec![[0f32; 3]; n];
     {
@@ -175,6 +174,8 @@ pub fn lay_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], view
     }
     // each texel's sum of what the pictures have for it, its weight, and the plainest look's
     let mut got = vec![[0f32; 5]; n];
+    // the straightest look at each (its cosine) and the lightness there
+    let mut looked = vec![[0f32; 2]; n];
     for (pic, cam) in views {
         let (rgb, solid) = picture_at(pic, PX);
         let lab: Vec<[f32; 3]> = rgb.iter().map(|c| oklab(*c)).collect();
@@ -204,6 +205,15 @@ pub fn lay_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], view
         let made: Vec<Option<[f32; 3]>> = made.iter().zip(&solid).map(|(c, s)| (*s && c[3] > 0.0).then(|| [c[0], c[1], c[2]].map(|v| v / c[3]))).collect();
         let light = Light::new(&made, &lab);
         let inside = inwards(&solid.iter().zip(&depth).map(|(s, d)| *s && d.is_finite()).collect::<Vec<_>>());
+        par_rows(&mut looked, 1, |r0, chunk| {
+            for (i, o) in chunk.iter_mut().enumerate() {
+                let (q, face, _) = at[r0 + i];
+                let k = q[1] as usize * PX + q[0] as usize;
+                if face > o[0].max(0.15) && inside[k] > INSIDE[0] {
+                    *o = [face, lab[k][0]];
+                }
+            }
+        });
         let focal = (16.0 / (cam.fov / 2.0).tan()) * PX as f32 / 32.0;
         par_rows(&mut got, 1, |r0, chunk| {
             for (i, g) in chunk.iter_mut().enumerate() {
@@ -220,14 +230,15 @@ pub fn lay_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], view
                 let (x0, y0) = (x.floor().max(0.0) as usize, y.floor().max(0.0) as usize);
                 let (x1, y1) = ((x0 + 1).min(PX - 1), (y0 + 1).min(PX - 1));
                 let (fx, fy) = ((x - x0 as f32).clamp(0.0, 1.0), (y - y0 as f32).clamp(0.0, 1.0));
-                let w4 = w * w * w * w;
+                // (the plainer picture nearly alone: two that do not quite agree smear where they share)
+                let say = w.powi(8);
                 let shown = [0, 1, 2].map(|c| {
                     let row = |y: usize| lab[y * PX + x0][c] * (1.0 - fx) + lab[y * PX + x1][c] * fx;
                     row(y0) * (1.0 - fy) + row(y1) * fy
                 });
-                let more = light.at(q, shown);
-                (0..3).for_each(|c| g[c] += w4 * (shown[c] + more[c]));
-                g[3] += w4;
+                let lit = light.on(q, shown);
+                (0..3).for_each(|c| g[c] += say * lit[c]);
+                g[3] += say;
                 g[4] = g[4].max(w);
             }
         });
@@ -241,7 +252,7 @@ pub fn lay_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], view
             }
         }
     });
-    got.iter().filter(|g| g[4] > 0.25).count() as f32 / n.max(1) as f32
+    (looked.iter().map(|l| (l[0] > 0.0).then_some(l[1])).collect(), got.iter().filter(|g| g[4] > 0.25).count() as f32 / n.max(1) as f32)
 }
 
 #[cfg(test)]
@@ -292,7 +303,7 @@ mod tests {
         let made = [0.75, 0.55, 0.45];
         let mut a: Vec<[f32; ATTRS]> = t.iter().map(|_| [made[0], made[1], made[2], 0.1, 0.6, 1.0]).collect();
         let shade = |x: usize| if x < 512 { 0.72 } else { 1.0 };
-        let part = lay_pictures(&m, &t, &mut a, &[(picture(|x, _| if x % 32 < 6 { [20, 12, 10] } else { made.map(|v| (v * shade(x) * 255.0) as u8) }), cam())]);
+        let (_, part) = lay_pictures(&m, &t, &mut a, &[(picture(|x, _| if x % 32 < 6 { [20, 12, 10] } else { made.map(|v| (v * shade(x) * 255.0) as u8) }), cam())]);
         assert!(part > 0.7, "{part}");
         let v = middle(&t, &a);
         let plain = |l: f32, r: f32| mean(v.iter().filter(|(q, _)| (l..r).contains(&q[0]) && (12..=26).contains(&(q[0] as usize % 32))).map(|(_, c)| c[0]));
@@ -301,6 +312,22 @@ mod tests {
         assert!(right - dark > 0.3, "the lines did not come over: {right} {dark}");
         assert!((left - own).abs() < 0.03 && (right - own).abs() < 0.03, "the shade came along: {left} {right}, made {own}");
         assert!(a.iter().all(|x| x[3..] == [0.1, 0.6, 1.0]));
+    }
+
+    #[test]
+    fn the_models_tint_does_not_come_with_its_light() {
+        let (mut m, mut t) = (Mesh::default(), Vec::new());
+        wall(&mut m, &mut t, [-0.3, 0.3], 0.3, 300);
+        // hair: the model has it a light grey-brown, the picture a darker brown
+        let mut a: Vec<[f32; ATTRS]> = t.iter().map(|_| [0.42, 0.38, 0.35, 0.0, 0.5, 1.0]).collect();
+        let brown = [78.0 / 255.0, 50.0 / 255.0, 32.0 / 255.0];
+        lay_pictures(&m, &t, &mut a, &[(picture(|_, _| [78, 50, 32]), cam())]);
+        let paint = |c: [f32; 3]| [c[1] / c[0], c[2] / c[0]];
+        let want = paint(oklab(brown));
+        for (_, c) in middle(&t, &a) {
+            let p = paint(c);
+            assert!((p[0] - want[0]).abs() < 0.01 && (p[1] - want[1]).abs() < 0.01, "{p:?} for {want:?}");
+        }
     }
 
     #[test]

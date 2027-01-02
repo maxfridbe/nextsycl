@@ -32,6 +32,7 @@ pub mod q8;
 pub mod sampler;
 mod sconv;
 pub mod sparse;
+pub mod unseen;
 pub mod ssdec;
 pub mod vae;
 pub mod w;
