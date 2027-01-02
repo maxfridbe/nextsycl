@@ -1,4 +1,7 @@
-//! A float flow as a Q8_0 GGUF (`nextsycl model3d flow-q8 IN.safetensors OUT.gguf`, a model card's `make`): Pixal3D's
+//! A float32 flow made smaller, two ways. `nextsycl model3d flow-f16 IN.safetensors OUT.gguf` stores its matrices in
+//! half, rounded as the engine rounds them when it loads the float32 file, and the rest (what the engine keeps in
+//! float32) as it is: the card holds the same bits either way, from half the file and without the conversion at each
+//! load. The other is a flow as a Q8_0 GGUF (`nextsycl model3d flow-q8 IN.safetensors OUT.gguf`): Pixal3D's
 //! multi-view flows ship as float32 safetensors (5.4 GB each, 22 GB for the four); stored the way Aero-Ex stores the
 //! single-view ones (ComfyUI-GGUF's layout: arch "flux", the original tensor names, every matrix Q8_0, a matrix whose
 //! rows are too narrow for Q8_0's 32-value blocks reshaped to rows of 256 with its shape in
@@ -8,7 +11,7 @@
 //! structure flow's complex `rope_phases` buffer, which the engine computes itself) is left out.
 //!
 //! Q8_0 is ggml's `quantize_row_q8_0_ref`: per 32 values d = max|x| / 127 (stored as half), q = round(x / d) half away
-//! from zero. The same bytes on every machine (the card's `make` checks a SHA-256). Pure CPU, one tensor in memory at a
+//! from zero. The same bytes on every machine (a card can check a SHA-256). Pure CPU, one tensor in memory at a
 //! time.
 
 use std::path::Path;
@@ -33,10 +36,11 @@ pub fn q8_0(x: &[f32]) -> Vec<u8> {
     out
 }
 
-/// How a tensor is stored: Q8_0 with the shape it is written in (its own, or rows of 256), or float32
+/// How a tensor is stored: Q8_0 with the shape it is written in (its own, or rows of 256), half, or float32
 #[derive(Debug, PartialEq)]
 enum Store {
     Q8 { shape: Vec<u64>, reshaped: bool },
+    F16,
     F32,
 }
 
@@ -57,9 +61,25 @@ fn store(name: &str, shape: &[u64]) -> Store {
     }
 }
 
-/// `src` (a TRELLIS.2 / Pixal3D flow's float safetensors) into `out` (written as `out` itself: the card's `make` names a
-/// `.making` file and renames it once checked)
+/// The matrices the engine keeps on the card in half are stored in half; the timestep and modulation layers' it computes
+/// with on the host (`dit::HostLin`), and everything that is not a matrix, float32
+fn store_half(name: &str, shape: &[u64]) -> Store {
+    let host = name.starts_with("t_embedder.") || name.starts_with("adaLN_modulation.");
+    if name.ends_with(".weight") && shape.len() >= 2 && !host { Store::F16 } else { Store::F32 }
+}
+
+/// `src` (a TRELLIS.2 / Pixal3D flow's float safetensors) into `out` as Q8_0
 pub fn flow_q8(src: &Path, out: &Path, log: &mut dyn FnMut(String)) -> Result<()> {
+    convert(src, out, store, 7, log)
+}
+
+/// `src` (a TRELLIS.2 / Pixal3D flow's float32 safetensors) into `out` in half
+pub fn flow_f16(src: &Path, out: &Path, log: &mut dyn FnMut(String)) -> Result<()> {
+    convert(src, out, store_half, 1, log)
+}
+
+/// `src` into `out`, each tensor stored as `how` says (`ftype`: GGUF's name for the file's main type)
+fn convert(src: &Path, out: &Path, how: fn(&str, &[u64]) -> Store, ftype: u64, log: &mut dyn FnMut(String)) -> Result<()> {
     let t0 = std::time::Instant::now();
     let st = SafeTensors::open(src).map_err(ge)?;
     if st.tensor("blocks.0.modulation").is_none() {
@@ -77,7 +97,7 @@ pub fn flow_q8(src: &Path, out: &Path, log: &mut dyn FnMut(String)) -> Result<()
             skipped.push(format!("{name} ({})", t.dtype));
             continue;
         }
-        let s = store(name, &t.shape);
+        let s = how(name, &t.shape);
         match &s {
             Store::Q8 { shape, reshaped } => {
                 if *reshaped {
@@ -85,22 +105,27 @@ pub fn flow_q8(src: &Path, out: &Path, log: &mut dyn FnMut(String)) -> Result<()
                 }
                 dir.push((name.to_string(), GType::Q8_0, shape.clone()));
             }
+            Store::F16 => dir.push((name.to_string(), GType::F16, t.shape.clone())),
             Store::F32 => dir.push((name.to_string(), GType::F32, t.shape.clone())),
         }
         plan.push((name, s));
     }
     let file = src.file_name().map_or_else(String::new, |f| f.to_string_lossy().into_owned());
     let mut head: Vec<(&str, Value)> = vec![("general.architecture", Value::Str("flux".into())), ("general.quantization_version", Value::U(2)),
-                                            ("general.file_type", Value::U(7)), ("nextsycl.converted_from", Value::Str(file))];
+                                            ("general.file_type", Value::U(ftype)), ("nextsycl.converted_from", Value::Str(file))];
     head.extend(meta.iter().map(|(k, v)| (k.as_str(), v.clone())));
     let mut w = Writer::create(out, &head, &dir).map_err(ge)?;
-    let (mut q8, mut f32s) = (0usize, 0usize);
+    let (mut q8, mut f16s, mut f32s) = (0usize, 0usize, 0usize);
     for (name, s) in &plan {
         let v = st.f32(name).map_err(ge)?;
         match s {
             Store::Q8 { .. } => {
                 w.data(&q8_0(&v)).map_err(ge)?;
                 q8 += 1;
+            }
+            Store::F16 => {
+                w.data(&crate::w::half_bytes(&v)).map_err(ge)?;
+                f16s += 1;
             }
             Store::F32 => {
                 w.data(&crate::w::f32_bytes(&v)).map_err(ge)?;
@@ -110,7 +135,7 @@ pub fn flow_q8(src: &Path, out: &Path, log: &mut dyn FnMut(String)) -> Result<()
     }
     w.finish().map_err(ge)?;
     let bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-    log(format!("{}: {q8} matrices Q8_0, {f32s} tensors float32{} - {:.2} GB in {:.1} s", out.display(),
+    log(format!("{}: {} matrices {}, {f32s} tensors float32{} - {:.2} GB in {:.1} s", out.display(), q8 + f16s, if f16s > 0 { "half" } else { "Q8_0" },
                 if skipped.is_empty() { String::new() } else { format!(", left out: {}", skipped.join(", ")) }, bytes as f64 / 1e9, t0.elapsed().as_secs_f64()));
     Ok(())
 }
@@ -149,5 +174,15 @@ mod tests {
         assert_eq!(store("blocks.0.modulation", &[9216]), Store::F32);
         assert_eq!(store("blocks.0.norm2.weight", &[1536]), Store::F32);
         assert_eq!(store("x.weight", &[3, 7]), Store::F32);
+    }
+
+    #[test]
+    fn a_half_flow_keeps_in_float32_what_the_host_computes_with() {
+        assert_eq!(store_half("blocks.0.mlp.mlp.0.weight", &[8192, 1536]), Store::F16);
+        assert_eq!(store_half("input_layer.weight", &[1536, 8]), Store::F16);
+        assert_eq!(store_half("t_embedder.mlp.0.weight", &[1536, 256]), Store::F32);
+        assert_eq!(store_half("adaLN_modulation.1.weight", &[9216, 1536]), Store::F32);
+        assert_eq!(store_half("blocks.0.norm2.weight", &[1536]), Store::F32);
+        assert_eq!(store_half("blocks.0.self_attn.q_rms_norm.gamma", &[12, 128]), Store::F32);
     }
 }

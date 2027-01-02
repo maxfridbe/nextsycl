@@ -783,6 +783,14 @@ pub(crate) fn make_local(m: &Value, role: &str, have: &BTreeMap<String, PathBuf>
     Ok(Some(out.to_string_lossy().into_owned()))
 }
 
+/// The made-locally part an optional file is only the source of, when that part is in place: the file is not needed then
+/// (Pixal3D's float32 multi-view flows, 22 GB, once their half copies are made)
+fn made_from(m: &Value, role: &str, roots: &[PathBuf]) -> Option<String> {
+    let of = |l: &Value| (l["make"]["from"] == role).then(|| l["path"].as_str()).flatten().and_then(|rel| local_at(rel, roots));
+    let named = m["env"].as_object().into_iter().flatten().any(|(_, v)| v.as_str().is_some_and(|v| v.contains(&format!("{{{role}}}"))));
+    m["local"].as_object().filter(|_| !named)?.values().find_map(of)
+}
+
 /// What a made-locally part is (its `about`; a plain string is that)
 pub(crate) fn local_about(v: &Value) -> &str {
     v.as_str().or_else(|| v["about"].as_str()).unwrap_or("")
@@ -825,7 +833,13 @@ pub fn pull(cfg: &Config, installed: &[Value], ids: &[String], raw: &[String]) -
         // its optional files: all of them with --optional, else the ones already in place
         let all_optional = raw.iter().any(|a| a == "--optional");
         let mut skipped = 0u64;
+        let mut roots = vec![root.clone()];
+        roots.extend(crate::refresh::model_roots(cfg).into_iter().filter(|r| *r != root));
         for (role, key, f) in cat.optional_of(m) {
+            if let Some(made) = made_from(m, role, &roots) {
+                println!("  {role}: not needed, {made} was made from it");
+                continue;
+            }
             let there = std::fs::metadata(root.join(s(f, "path"))).is_ok_and(|md| Some(md.len()) == f["size"].as_u64());
             if all_optional || there {
                 paths.insert(role.to_string(), fetch(&cat, &root, key, f, &from, verify)?);
@@ -837,8 +851,6 @@ pub fn pull(cfg: &Config, installed: &[Value], ids: &[String], raw: &[String]) -
             println!("  optional files not pulled: {:.1} GiB (--optional pulls them)", gib(skipped));
         }
         let mut local = BTreeMap::new();
-        let mut roots = vec![root.clone()];
-        roots.extend(crate::refresh::model_roots(cfg).into_iter().filter(|r| *r != root));
         for (role, about) in m["local"].as_object().into_iter().flatten() {
             let found = match find_local(cfg, installed, m, role, &roots) {
                 Some(p) => Some(p),
@@ -1152,6 +1164,13 @@ mod tests {
         assert_eq!(out, PathBuf::from("/m/b/dspark/q4.gguf"));
         assert_eq!(args, ["llm", "requant-draft", "/m/b/dspark/q8.gguf", "/m/b/dspark/q4.making", "--type", "q4_k"]);
         assert!(make_plan(&m, "draft", &BTreeMap::new(), &roots, Path::new("/m/a")).is_none(), "made without its source");
+        let there = std::env::temp_dir().join(format!("nextsycl-made-from-{}", std::process::id()));
+        std::fs::create_dir_all(there.join("dspark")).unwrap();
+        assert_eq!(made_from(&m, "draft-source", std::slice::from_ref(&there)), None, "a source whose part is not made yet");
+        std::fs::write(there.join("dspark/q4.gguf"), b"q4").unwrap();
+        assert!(made_from(&m, "draft-source", std::slice::from_ref(&there)).is_some(), "a source pulled again beside what it made");
+        assert_eq!(made_from(&m, "draft", std::slice::from_ref(&there)), None, "no source of anything");
+        let _ = std::fs::remove_dir_all(&there);
         let plain = json!({"local": {"draft": {"path": "dspark/q4.gguf", "about": "a"}}});
         assert!(make_plan(&plain, "draft", &have, &roots, Path::new("/m/a")).is_none(), "a part with no make made");
     }

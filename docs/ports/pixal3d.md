@@ -232,6 +232,14 @@ float32 a file, as Aero-Ex's 245 / 456; deterministic (a second conversion has t
 by the user's decision (2026-12-24) the multi-view flows run at full precision** (the float32 files, half on the card).
 To run them as Q8_0, make the four GGUFs and set `NS_M3D_PX_<ROLE>` (docs/environment.md) on the entry.
 
+**The multi-view flows stored in half** (since 2027-01-02, from nextcuda's port). `nextsycl model3d flow-f16 IN.safetensors
+OUT.gguf` (no GPU, 4-6 s a file) keeps the 242 matrices in half, what the card holds of them anyway, and the other 458
+tensors in float32: 11.1 GB instead of 22.0. Checked value by value against the float32 files rounded by numpy: none
+differs; the knight's GLB has the same bytes from either (B70). A flow loads in 0.4 s instead of 7, a run of four views
+takes 24 to 32 s instead of 46 to 52. The card makes and uses them (`local`); the float32 files may be deleted then, and
+`pull --optional` leaves them out where the half ones are. The teapot's GLB differs between two runs on one card whichever
+files it has: the flows' sums vary in their last bits, 10 of 2.1 million voxels.
+
 | the `_mv` flows, first calls on the reference's conditions (`--stages mv`, B65) | float32 as half | Q8_0 |
 |---|---:|---:|
 | sparse structure (call 0 / call 1) | 5.5e-4 / 2.8e-4 | 9.0e-3 / 9.1e-3 |
@@ -284,8 +292,8 @@ stage):
 The 1536 cascade fits the B65 (32 GiB) with 22 GiB to spare; at the budget's 49151 tokens the attention alone is about
 3x the helmet's (quadratic), the peak still far under the card.
 
-**What is left.** The multi-view flows run from the float32 safetensors (22 GB under `pixal3d-opt/mv/ckpts/`): the
-user chose full precision over the Q8_0 GGUFs' 21 s saving (2026-12-24). The 1024 cascade used TRELLIS.2's re-quantization (`trunc((c + 0.5) / 512 * res / 16)`) until 2026-12-24;
+**What is left.** The multi-view flows run at full precision, half on the card: the user chose that over Q8_0
+(2026-12-24); stored in half they load as fast. The 1024 cascade used TRELLIS.2's re-quantization (`trunc((c + 0.5) / 512 * res / 16)`) until 2026-12-24;
 by the user's decision it now rounds to `res / 16 - 1` steps as Pixal3D's pipeline does, like the 1536 option
 (TRELLIS.2 itself keeps its own). Per-view fields of view (upstream's transforms.json can give each frame its own) are
 not taken: one field of view for every view.

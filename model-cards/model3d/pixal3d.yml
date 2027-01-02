@@ -14,7 +14,11 @@ about: Tencent ARC's Pixal3D from Aero-Ex's GGUFs - TRELLIS.2's pipeline whose f
 gpus: '0'
 vram_gib: 6.0                    # its memory on the card when it runs: the peak measured 4.6 GiB on a B70 (models load stage by stage)
 does: [generate, texture]
-env: {}
+env:                             # the multi-view flows in half, where they are made (local, below); else the float32 files
+  NS_M3D_PX_SS_FLOW_MV: '{ss_flow_mv_half}'
+  NS_M3D_PX_SHAPE_FLOW_512_MV: '{shape_flow_512_mv_half}'
+  NS_M3D_PX_SHAPE_FLOW_1024_MV: '{shape_flow_1024_mv_half}'
+  NS_M3D_PX_TEX_FLOW_1024_MV: '{tex_flow_1024_mv_half}'
 files:
   pipeline:
     key: pixal3d-pipeline
@@ -88,4 +92,37 @@ optional_files:                  # the options' files (`nextsycl models pull pix
     size: 5546960656
     sha256: 887fed6155fea44afbdab7130858984765d04a5b809b0993db0d3f0195060d86
     path: pixal3d-opt/mv/ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv.safetensors
+local:                           # the multi-view flows stored in half, as the card holds them: the same values, half the file, no conversion at a load
+  ss_flow_mv_half:
+    path: pixal3d-opt/mv/half/ss_flow_img_dit_1_3B_64_bf16_mv.gguf
+    about: made by `nextsycl model3d flow-f16` from the float32 file (no GPU, ~5 s; `models pull` and `models refresh` make it); the float32 file may be deleted then
+    make:                        # the same bytes on every machine
+      from: ss_flow_mv
+      run: [model3d, flow-f16, '{from}', '{out}']
+      size: 2715237984
+      sha256: 7b2309a399ff7195dc5bdf5a005ed87ae16a1b8b8aba1a5f246a550c9967b14c
+  shape_flow_512_mv_half:
+    path: pixal3d-opt/mv/half/slat_flow_img2shape_dit_1_3B_512_bf16_mv.gguf
+    about: made by `nextsycl model3d flow-f16` from the float32 file (no GPU, ~5 s; `models pull` and `models refresh` make it); the float32 file may be deleted then
+    make:                        # the same bytes on every machine
+      from: shape_flow_512_mv
+      run: [model3d, flow-f16, '{from}', '{out}']
+      size: 2809757376
+      sha256: f619781410f6bfd0daeaf0c1a39a91f8c61a70c95f2c039deee2ec783e589472
+  shape_flow_1024_mv_half:
+    path: pixal3d-opt/mv/half/slat_flow_img2shape_dit_1_3B_1024_bf16_mv.gguf
+    about: made by `nextsycl model3d flow-f16` from the float32 file (no GPU, ~5 s; `models pull` and `models refresh` make it); the float32 file may be deleted then
+    make:                        # the same bytes on every machine
+      from: shape_flow_1024_mv
+      run: [model3d, flow-f16, '{from}', '{out}']
+      size: 2809757376
+      sha256: ade284786c372e879339a5f40896e5c187fb08a06905ac6598fa244527603733
+  tex_flow_1024_mv_half:
+    path: pixal3d-opt/mv/half/slat_flow_imgshape2tex_dit_1_3B_1024_bf16_mv.gguf
+    about: made by `nextsycl model3d flow-f16` from the float32 file (no GPU, ~5 s; `models pull` and `models refresh` make it); the float32 file may be deleted then
+    make:                        # the same bytes on every machine
+      from: tex_flow_1024_mv
+      run: [model3d, flow-f16, '{from}', '{out}']
+      size: 2809855680
+      sha256: a1862b0366651f74735c66b1167a0dccf2ec6a03dbe4b845d9cfb5540139294e
 guide: guides/pixal3d.md

@@ -63,8 +63,8 @@ pub const ROLES: &[&str] = &["pipeline", "dino", "ss_flow", "ss_dec", "shape_flo
 const MV_ROLES: &[(&str, &str)] = &[("ss_flow", "ss_flow_mv"), ("shape_flow_512", "shape_flow_512_mv"), ("shape_flow_1024", "shape_flow_1024_mv"),
                                     ("tex_flow_1024", "tex_flow_1024_mv")];
 
-/// A multi-view flow's file from the settings (the card's Q8_0 GGUFs, made locally from the float32 originals by
-/// `nextsycl model3d flow-q8`: its `local` parts), over the role's file when set
+/// A multi-view flow's file from the settings (the card's half GGUFs, made locally from the float32 originals by
+/// `nextsycl model3d flow-f16`: its `local` parts), over the role's file when set
 fn mv_setting(o: &LoadOptions, role: &str) -> Option<String> {
     match role {
         "ss_flow_mv" => o.setting("NS_M3D_PX_SS_FLOW_MV"),
