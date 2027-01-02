@@ -170,6 +170,29 @@ pub fn reentrant(b: &Value) -> Option<String> {
     ["reentrant_id", "reentrantid"].iter().find_map(|k| b[*k].as_str()).map(str::trim).filter(|r| !r.is_empty()).map(|r| r.chars().take(200).collect())
 }
 
+/// The files a job's answer links: each one's kind (its output directory) and plain name (None: not a plain one)
+fn result_files(j: &Value) -> Vec<(&'static str, Option<&str>)> {
+    const AT: [(&str, &str); 3] = [("image", "/v1/images/files/"), ("audio", "/v1/audio/files/"), ("model3d", "/v1/model3d/files/")];
+    j["result"]["data"].as_array().into_iter().flatten().filter_map(|e| e["url"].as_str()).filter_map(|u| {
+        AT.iter().find_map(|(k, pre)| u.split_once(pre).map(|(_, n)| (*k, crate::files::plain(n.split('?').next().unwrap_or("")))))
+    }).collect()
+}
+
+/// Whether every file a done job's answer links is still its own: there (`written`: a file's time, unix seconds), not
+/// written again after the job ended, and in no other job's answer (two cards once named two results alike, and the
+/// second was written over the first)
+fn files_kept(j: &Value, list: &[Value], written: impl Fn(&str, &str) -> Option<f64>) -> bool {
+    if j["state"] != "done" {
+        return true;
+    }
+    let ended = j["ended"].as_f64().unwrap_or(f64::MAX);
+    result_files(j).into_iter().all(|(kind, name)| {
+        let Some(name) = name else { return false };
+        written(kind, name).is_some_and(|t| t <= ended + 1.0)
+            && !list.iter().any(|o| o["id"] != j["id"] && o["state"] == "done" && result_files(o).contains(&(kind, Some(name))))
+    })
+}
+
 /// A cancel body that names a job by an id and by neither label nor reentrant_id: without a name `<kind>.cancel` stops
 /// whatever the kind's servers are making, so a client that sends only an id would stop everybody's work
 pub(crate) fn bare_id(b: &Value) -> bool {
@@ -248,16 +271,13 @@ impl Home {
         self.jobs.get(id).is_some_and(|j| j["cancel"] == true)
     }
 
-    /// Whether a finished job's files are still in the output directory: a deduplicated answer that names one
-    /// deleted since would send the caller to a 404, so such a job is run again
-    fn result_files_there(&self, j: &Value) -> bool {
-        if j["state"] != "done" {
-            return true;
-        }
-        let dir = |u: &str| if u.contains("/v1/images/files/") { Some(("image", "/v1/images/files/")) } else if u.contains("/v1/audio/files/") { Some(("audio", "/v1/audio/files/")) } else { None };
-        j["result"]["data"].as_array().into_iter().flatten().filter_map(|e| e["url"].as_str()).all(|u| match dir(u) {
-            Some((k, pre)) => u.split(pre).nth(1).and_then(|n| crate::files::plain(n.split('?').next().unwrap_or(""))).is_some_and(|n| self.out_dir(k).join(n).is_file()),
-            None => true,
+    /// Whether a finished job's files (`list`: every job) are still the ones it made: a deduplicated answer that names
+    /// one deleted or replaced since would send the caller to a 404 or to another job's result, so such a job is run
+    /// again
+    fn result_files_there(&self, j: &Value, list: &[Value]) -> bool {
+        files_kept(j, list, |kind, name| {
+            let t = std::fs::metadata(self.out_dir(kind).join(name)).ok().filter(|m| m.is_file())?.modified().ok()?;
+            Some(t.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()))
         })
     }
 
@@ -267,9 +287,10 @@ impl Home {
         let rid = reentrant(b);
         let wait = b["wait"] != false;
         let again = rid.as_deref().and_then(|r| {
-            self.jobs.list.lock().unwrap().iter().rev()
+            let l = self.jobs.list.lock().unwrap();
+            l.iter().rev()
                 .find(|j| j["kind"] == kind && j["reentrant_id"] == r && !matches!(j["state"].as_str(), Some("failed" | "cancelled"))
-                    && self.result_files_there(j))
+                    && self.result_files_there(j, &l))
                 .cloned()
         });
         let reentered = again.is_some();
@@ -786,6 +807,27 @@ mod tests {
         assert!(!bare_id(&json!({"reentrant_id": "r1", "id": "j123"})));
         assert!(!bare_id(&json!({"label": "mine", "id": "j123"})));
         assert!(!bare_id(&json!({})));
+    }
+
+    #[test]
+    fn a_stored_answer_is_given_again_only_with_its_own_files() {
+        let done = |id: &str, url: &str| json!({"id": id, "state": "done", "ended": 100.0, "result": {"data": [{"url": url}]}});
+        let (robot, ship) = (done("a", "http://nextsycl/v1/model3d/files/9-h-42.glb"), done("b", "http://nextsycl/v1/model3d/files/9-h-42.glb"));
+        let other = done("c", "http://nextsycl/v1/audio/files/9-h-42.glb");
+        let at = |t: f64| move |_: &str, _: &str| Some(t);
+        // there, as it was made
+        assert!(files_kept(&robot, &[robot.clone(), other.clone()], at(99.0)));
+        // deleted, or written again since
+        assert!(!files_kept(&robot, std::slice::from_ref(&robot), |_, _| None));
+        assert!(!files_kept(&robot, std::slice::from_ref(&robot), at(160.0)));
+        // another job's answer names the same file: whose it is now is not known
+        let both = [robot.clone(), ship.clone()];
+        assert!(!files_kept(&robot, &both, at(99.0)) && !files_kept(&ship, &both, at(99.0)));
+        // each kind looks in its own directory
+        assert!(files_kept(&other, &[robot, other.clone()], |k, n| (k == "audio" && n == "9-h-42.glb").then_some(99.0)));
+        // no file linked (a text answer), or not done yet: as it is
+        assert!(files_kept(&json!({"id": "t", "state": "done", "ended": 1.0, "result": {"text": "hi"}}), &[], |_, _| None));
+        assert!(files_kept(&json!({"id": "r", "state": "running"}), &[], |_, _| None));
     }
 
     #[test]

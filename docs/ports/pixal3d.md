@@ -165,6 +165,10 @@ a door (13% of that atlas' texels were claimed by surfaces more than 1.5 voxels 
 roof and the door was there). `tools::unwrap` now cuts a chart where it would lie on itself by more than a texel's width
 (`flatten`), for every 3D model that makes an atlas with it.
 
+**Both sides drawn** (since 2027-01-01). The mesh is cut from the voxels with open sheets and parts wound inward (10-58%
+of what is seen of a pickup), and the GLB said `doubleSided: false`: a viewer that hides back faces showed holes. It says
+true now, TRELLIS.2's too, unless `--opt-remesh` closed the surface - as upstream's export does.
+
 **`--opt-fov auto` with several views** (since 2026-12-24). Upstream defines no estimate for this: inference_mv.py reads
 each view's `camera_angle_x` from transforms.json (per frame, else the file's) and never runs MoGe-2. Our views share one
 camera (one field of view, the distance from it, each view squared at the common scale), so MoGe-2 estimates every

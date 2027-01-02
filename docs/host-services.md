@@ -148,7 +148,8 @@ nextsycl gpustat [--out /run/gpustat.json] [--interval 3] [--pci ADDR] [--once] 
     Pictures, songs and speech run as **jobs** (glue/serve/src/home/jobs.rs, kept in jobs.json beside serve.json):
     a label, `<kind>.status {label}`, `<kind>.cancel {label}` (the servers stop that request only, between steps),
     `wait: false` to answer at once; the call can drop and the job goes on, and a restart runs unfinished ones again.
-    `reentrant_id` on every generate (video's too) makes a submit idempotent. A kind makes as many jobs at once as
+    `reentrant_id` on every generate (video's too) makes a submit idempotent (a done image, audio or 3D job whose file
+    was deleted, or written again since, is made again). A kind makes as many jobs at once as
     it has servers; the rest wait in a queue as video's (`priority`, `held`, `project`, `batch`, `queue: false`;
     `<kind>.queue.list|move|pause|resume`), and `stage` / `waiting_for` say what a job waits for. `system.busy` says where work runs
     (slots: two image and audio servers, the video daemon's cards; `video.slots`: clips possible at once now) and each card's share; `system.version` lists the

@@ -62,11 +62,13 @@ pub struct Material {
     pub base_color_factor: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// both sides of each triangle are drawn (an open or unevenly wound surface), else only the one it is wound for
+    pub double_sided: bool,
 }
 
 impl Default for Material {
     fn default() -> Material {
-        Material { base_color: None, metallic_roughness: None, normal: None, base_color_factor: [1.0; 4], metallic: 0.0, roughness: 1.0 }
+        Material { base_color: None, metallic_roughness: None, normal: None, base_color_factor: [1.0; 4], metallic: 0.0, roughness: 1.0, double_sided: false }
     }
 }
 

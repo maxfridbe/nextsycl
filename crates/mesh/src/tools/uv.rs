@@ -492,7 +492,8 @@ pub fn bake(target: &Mesh, source: &Mesh, size: u32) -> Result<Material, String>
         })),
         _ => None,
     };
-    Ok(Material { base_color: Some(base), metallic_roughness: mr, normal: None, base_color_factor: [1.0; 4], metallic: src_mat.metallic, roughness: src_mat.roughness })
+    Ok(Material { base_color: Some(base), metallic_roughness: mr, normal: None, base_color_factor: [1.0; 4], metallic: src_mat.metallic, roughness: src_mat.roughness,
+                  double_sided: src_mat.double_sided })
 }
 
 #[cfg(test)]

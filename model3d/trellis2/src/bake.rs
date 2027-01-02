@@ -79,7 +79,7 @@ pub fn bake(mesh: &Mesh, near: &Closest, vox: &Voxels, size: u32, push_voxels: f
         }
         t
     };
-    Material { base_color: Some(tex(0)), metallic_roughness: Some(tex(4)), normal: None, base_color_factor: [1.0; 4], metallic: 1.0, roughness: 1.0 }
+    Material { base_color: Some(tex(0)), metallic_roughness: Some(tex(4)), normal: None, base_color_factor: [1.0; 4], metallic: 1.0, roughness: 1.0, double_sided: false }
 }
 
 /// A texel of both textures: base colour RGBA, metallic-roughness RGBA; covered (or grown into) yet

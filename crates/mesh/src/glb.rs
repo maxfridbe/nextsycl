@@ -101,7 +101,7 @@ pub fn write(m: &Mesh) -> Result<Vec<u8>, String> {
         if let Some(i) = tex(&mat.metallic_roughness, &mut o)? {
             pbr["metallicRoughnessTexture"] = json!({"index": i});
         }
-        let mut material = json!({"name": "material", "pbrMetallicRoughness": pbr, "doubleSided": false});
+        let mut material = json!({"name": "material", "pbrMetallicRoughness": pbr, "doubleSided": mat.double_sided});
         if let Some(i) = tex(&mat.normal, &mut o)? {
             material["normalTexture"] = json!({"index": i});
         }
@@ -484,6 +484,7 @@ pub fn read(bytes: &[u8]) -> Result<Mesh, String> {
                         base_color_factor: bc,
                         metallic: f(&pbr["metallicFactor"], 1.0),
                         roughness: f(&pbr["roughnessFactor"], 1.0),
+                        double_sided: mat["doubleSided"] == true,
                     };
                     m.material = Some(material);
                 }
@@ -679,7 +680,7 @@ mod tests {
         let mut m = tri();
         let mut t = Texture::new(2, 2);
         t.rgba.iter_mut().enumerate().for_each(|(i, x)| *x = (i * 13) as u8);
-        m.material = Some(Material { base_color: Some(t.clone()), metallic: 0.25, roughness: 0.5, ..Default::default() });
+        m.material = Some(Material { base_color: Some(t.clone()), metallic: 0.25, roughness: 0.5, double_sided: true, ..Default::default() });
         let b = write(&m).unwrap();
         assert_eq!(&b[..4], b"glTF");
         assert_eq!(b.len() % 4, 0);
@@ -689,7 +690,7 @@ mod tests {
         assert_eq!(back.indices, m.indices);
         let mat = back.material.unwrap();
         assert_eq!(mat.base_color, Some(t));
-        assert_eq!((mat.metallic, mat.roughness), (0.25, 0.5));
+        assert_eq!((mat.metallic, mat.roughness, mat.double_sided), (0.25, 0.5, true));
     }
 
     #[test]

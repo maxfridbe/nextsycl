@@ -41,7 +41,7 @@ use std::time::Instant;
 use nextsycl_core::{DevBuf, Gpu};
 use nextsycl_diffusion::kernels::{Dt, Nsd};
 pub use nextsycl_diffusion::Picture;
-use nextsycl_model3d::mesh::{tools, Mesh};
+use nextsycl_model3d::mesh::{tools, Material, Mesh};
 use nextsycl_model3d::{Abilities, At, Defaults, EngineOption, Error, LoadOptions, MeshRequest, Model3dEngine, Model3dKind, ModelFiles, Result, Step};
 use nextsycl_remover::Remover;
 
@@ -846,6 +846,11 @@ impl Trellis2 {
         }
         drop(near);
         drop(surface);
+        // cut straight from the voxels the surface has open sheets and parts wound inward (10-58% of what is seen of a
+        // pickup): both sides are drawn, as upstream's export says unless it remeshed
+        if !remesh {
+            m.material.get_or_insert_with(|| Material { metallic: 1.0, ..Default::default() }).double_sided = true;
+        }
         // to glTF's y-up, the picture's view facing +z: TRELLIS's z-up (x, y, z) -> (x, z, -y); Pixal3D's grid is already
         // y-up with the camera on its +z side (its camera looks along the world's +y, the grid's -z)
         if self.arch != ARCH_PIXAL {
