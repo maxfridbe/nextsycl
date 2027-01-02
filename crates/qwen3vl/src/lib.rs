@@ -34,6 +34,23 @@ const EPS: f32 = 1e-6;
 const HEAD: usize = 128;
 const GROUP: usize = 256;
 
+/// A prompt's causal attention, as `TextEncoder::encode_taps_with` asks an engine's own kernel for it: `n` rows of q [hq]
+/// [d], k and v [hkv][d], `stride` floats apart, row i over the keys up to i; out [n][hq][d]. All float32 on the card
+pub struct Rows {
+    pub q: *const std::ffi::c_void,
+    pub k: *const std::ffi::c_void,
+    pub v: *const std::ffi::c_void,
+    pub n: usize,
+    pub stride: usize,
+    pub hq: usize,
+    pub hkv: usize,
+    pub d: usize,
+    pub out: *mut std::ffi::c_void,
+}
+
+/// An engine's causal attention (`Rows`); none: the shared one
+pub type Attend<'a> = Option<&'a dyn Fn(&Rows) -> Result<()>>;
+
 /// One layer's weights on the GPU
 struct Layer {
     in_norm: DevBuf,
@@ -265,6 +282,11 @@ impl TextEncoder {
     /// gives its last entry), float32 [S, hidden] each on the GPU, in the order asked. A layer's own output: the
     /// deepstack features of the first layers are added after it is taken.
     pub fn encode_taps(&self, nsd: &Nsd, ids: &[u32], seen: &[&vision::Seen], taps: &[usize], final_norm: bool) -> Result<Vec<DevBuf>> {
+        self.encode_taps_with(nsd, ids, seen, taps, final_norm, None)
+    }
+
+    /// `encode_taps` with an engine's own causal attention
+    pub fn encode_taps_with(&self, nsd: &Nsd, ids: &[u32], seen: &[&vision::Seen], taps: &[usize], final_norm: bool, attend: Attend) -> Result<Vec<DevBuf>> {
         let n = taps.iter().copied().max().unwrap_or(0);
         if n > self.layers.len() {
             return Err(Error(format!("hidden state {n} of a {}-layer model", self.layers.len())));
@@ -334,7 +356,10 @@ impl TextEncoder {
             nsd.int8_linear(hb.ptr(), Dt::F32, s, d, l.qkv.ptr(), qkv_w, l.qkv_s.ptr(), qkv_w, none(), qkv.ptr(), Dt::F32, GROUP)?;
             nsd.rms_rope(qkv.ptr(), Dt::F32, s, h, HEAD, qkv_w, l.q_norm.ptr(), EPS, cs.ptr(), HEAD)?;
             nsd.rms_rope(f32p(&qkv, h * HEAD), Dt::F32, s, kv, HEAD, qkv_w, l.k_norm.ptr(), EPS, cs.ptr(), HEAD)?;
-            nsd.attention_causal(qkv.ptr(), f32p(&qkv, h * HEAD), f32p(&qkv, (h + kv) * HEAD), Dt::F32, s, h, kv, HEAD, qkv_w, qkv_w, att.ptr())?;
+            match attend {
+                Some(a) => a(&Rows { q: qkv.ptr(), k: f32p(&qkv, h * HEAD), v: f32p(&qkv, (h + kv) * HEAD), n: s, stride: qkv_w, hq: h, hkv: kv, d: HEAD, out: att.ptr() })?,
+                None => nsd.attention_causal(qkv.ptr(), f32p(&qkv, h * HEAD), f32p(&qkv, (h + kv) * HEAD), Dt::F32, s, h, kv, HEAD, qkv_w, qkv_w, att.ptr())?,
+            }
             nsd.int8_linear(att.ptr(), Dt::F32, s, h * HEAD, l.o.ptr(), d, l.o_s.ptr(), d, none(), o.ptr(), Dt::F32, GROUP)?;
             nsd.gate_add(x.ptr(), Dt::F32, s, d, o.ptr(), Dt::F32, none(), none())?;
             nsd.rms_norm_mod(x.ptr(), Dt::F32, s, d, l.post_norm.ptr(), EPS, none(), none(), none(), hb.ptr(), Dt::F32)?;

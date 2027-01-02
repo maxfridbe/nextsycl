@@ -11,7 +11,7 @@ use nextsycl_core::{DevBuf, Error, Gpu, Result};
 use nextsycl_diffusion::kernels::Nsd;
 use nextsycl_diffusion::Picture;
 use nextsycl_qwen3vl::vision::{patches, MERGE, PATCH};
-use nextsycl_qwen3vl::TextEncoder;
+use nextsycl_qwen3vl::{Attend, Rows, TextEncoder};
 
 use crate::dit::TEXT;
 use crate::ffi::{self, check};
@@ -78,7 +78,16 @@ impl Encoder {
         let ids = self.ids(s.n);
         let n = ids.len();
         let taps = taps();
-        let states = self.enc.encode_taps(nsd, &ids, &[&s], &taps, false)?;
+        // the silo's causal attention, where it is built (heads of 128: Qwen3-VL's)
+        let silo = ffi::silo()?;
+        let own = |r: &Rows| {
+            let sl = silo.ok_or_else(|| Error("no silo".into()))?;
+            // SAFETY: the encoder's buffers hold the rows and heads it names, float32.
+            check(unsafe { (sl.causal)(self.gpu.raw(), r.q.cast(), r.k.cast(), r.v.cast(), r.n as i64, r.hq as i64, r.hkv as i64, r.stride as i64, r.out.cast()) },
+                  "the text encoder's attention")
+        };
+        let attend: Attend = if silo.is_some() { Some(&own) } else { None };
+        let states = self.enc.encode_taps_with(nsd, &ids, &[&s], &taps, false, attend)?;
         let k = ffi::api()?;
         let nul = std::ptr::null();
         let out = BUNDLES.iter().map(|b| {

@@ -1,6 +1,6 @@
 /* silo.h: the RMBG-3.0 engine's silo (dist/silo/libnextsycl-rmbg3.so): the transformer's int8 products with what comes
- * before each made in one pass with the rotation and the quantization their inputs take, and the VAE's group norm - the
- * engine (image/rmbg3/src/ffi.rs) uses them when the library is there and its own kernels (rm3.h) with the shared
+ * before each made in one pass with the rotation and the quantization their inputs take, the text encoder's causal
+ * attention, and the VAE's group norm - the engine (image/rmbg3/src/ffi.rs) uses them when the library is there and its own kernels (rm3.h) with the shared
  * diffusion ones otherwise. 16-bit buffers are IEEE half; every call is queued on the GPU's queue and returns 0, or -1
  * with the reason in ns_last_error(). */
 #ifndef NS_IMAGE_RMBG3_SILO_H
@@ -39,6 +39,10 @@ int ns_image_rmbg3_silo_rows(ns_gpu* g, const void* x, int64_t M, int64_t K, int
 
 /* out [M, N] half = q . W^T * rs (a row; NULL: 1, for `residual`) * scale (a column): W int8 [N, K] */
 int ns_image_rmbg3_silo_product(ns_gpu* g, const int8_t* q, const float* rs, int64_t M, int64_t K, const int8_t* w, int64_t N, const float* scale, void* out);
+
+/* nsd_attention_causal for float32 heads of 128, the same result (float32 sums in another order): q, k and v rows `stride`
+ * floats apart, Hq query heads over Hkv key / value heads, row i over the keys up to i; out [L, Hq * 128] */
+int ns_image_rmbg3_silo_causal(ns_gpu* g, const float* q, const float* k, const float* v, int64_t L, int64_t Hq, int64_t Hkv, int64_t stride, float* out);
 
 /* ns_image_rm3_group_norm (rm3.h), the same arguments and result, the picture read as a stream of 8-half vectors: C a
  * power of two from 8 to 2,048, a multiple of the groups. floats of scratch it needs: _gn_scratch */

@@ -3,20 +3,8 @@
 // same row in registers and writes it as half. Here that pass rotates and quantizes the row itself: the half copy is
 // neither written nor read, and the values move 16 to a lane. The arithmetic is the shared one's (kernels/diffusion/
 // nsd.cpp, rotate_quantize), from float32 values that were not rounded to half first.
-#include "ns.h"
-#include "ns_internal.hpp"
+#include "dnn.hpp"
 #include "silo.h"
-
-#include <sycl/sycl.hpp>
-#include <oneapi/dnnl/dnnl.hpp>
-#include <oneapi/dnnl/dnnl_sycl.hpp>
-
-#include <map>
-#include <memory>
-#include <mutex>
-#include <string>
-#include <unordered_map>
-#include <vector>
 
 namespace {
 using half = sycl::half;
@@ -144,43 +132,6 @@ inline float squares(const float* v) {
     for (int i = 0; i < PER; ++i) s += v[i] * v[i];
     return s;
 }
-
-// ---- the products: a oneDNN matmul a shape, one scratchpad
-
-using dnnl::memory;
-using tag = memory::format_tag;
-constexpr size_t MAX_PRIMS = 128;
-
-struct Prim {
-    dnnl::matmul p;
-    memory::desc scratch;
-};
-
-struct Dnn {
-    dnnl::engine eng;
-    dnnl::stream st;
-    std::map<std::vector<int64_t>, Prim> prims;
-    void* scratch = nullptr;
-    size_t scratch_cap = 0;
-};
-
-std::mutex mu;
-std::map<ns_gpu*, std::unique_ptr<Dnn>> ctxs;
-
-Dnn& dnn(ns_gpu* g) {
-    std::lock_guard<std::mutex> l(mu);
-    auto& d = ctxs[g];
-    if (!d) {
-        d = std::make_unique<Dnn>();
-        d->eng = dnnl::sycl_interop::make_engine(g->dev, g->ctx);
-        d->st = dnnl::sycl_interop::make_stream(d->eng, g->q);
-    }
-    return *d;
-}
-
-memory mem(const memory::desc& md, const dnnl::engine& eng, const void* p) {
-    return dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, const_cast<void*>(p));
-}
 }  // namespace
 
 extern "C" {
@@ -286,41 +237,20 @@ int ns_image_rmbg3_silo_rows(ns_gpu* g, const void* x, int64_t M, int64_t K, int
 int ns_image_rmbg3_silo_product(ns_gpu* g, const int8_t* q, const float* rs, int64_t M, int64_t K, const int8_t* w, int64_t N, const float* scale, void* out) {
     NS_TRY
     if (M <= 0) return 0;
+    using namespace rmbg3;
     Dnn& d = dnn(g);
     const auto S8 = memory::data_type::s8, F32 = memory::data_type::f32;
     const memory::desc smd({M, K}, S8, tag::ab), wmd({K, N}, S8, tag::ba), dmd({M, N}, memory::data_type::f16, tag::ab);
     const memory::desc row({M, 1}, F32, tag::ab), col({1, N}, F32, tag::ab);
-    const std::vector<int64_t> key{M, K, N, rs ? 1 : 0};
-    auto it = d.prims.find(key);
-    if (it == d.prims.end()) {
-        dnnl::post_ops po;
-        po.append_binary(dnnl::algorithm::binary_mul, col);
-        if (rs) po.append_binary(dnnl::algorithm::binary_mul, row);
-        dnnl::primitive_attr attr;
-        attr.set_post_ops(po);
-        attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        auto pd = dnnl::matmul::primitive_desc(d.eng, smd, wmd, dmd, attr);
-        if (d.prims.size() >= MAX_PRIMS) {
-            d.st.wait();
-            d.prims.clear();
-        }
-        it = d.prims.emplace(key, Prim{dnnl::matmul(pd), pd.scratchpad_desc()}).first;
-    }
-    Prim& p = it->second;
-    const size_t need = p.scratch.get_size();
-    if (need > d.scratch_cap) {
-        d.st.wait();
-        if (d.scratch) sycl::free(d.scratch, g->q);
-        d.scratch = sycl::malloc_device(need, g->q);
-        d.scratch_cap = d.scratch ? need : 0;
-        if (!d.scratch) return ns_fail("ns_image_rmbg3_silo_product: no scratchpad of " + std::to_string(need >> 20) + " MiB");
-    }
+    dnnl::post_ops po;
+    po.append_binary(dnnl::algorithm::binary_mul, col);
+    if (rs) po.append_binary(dnnl::algorithm::binary_mul, row);
+    dnnl::primitive_attr attr;
+    attr.set_post_ops(po);
     std::unordered_map<int, memory> args{{DNNL_ARG_SRC, mem(smd, d.eng, q)}, {DNNL_ARG_WEIGHTS, mem(wmd, d.eng, w)}, {DNNL_ARG_DST, mem(dmd, d.eng, out)},
                                          {DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1, mem(col, d.eng, scale)}};
     if (rs) args.insert({DNNL_ARG_ATTR_MULTIPLE_POST_OP(1) | DNNL_ARG_SRC_1, mem(row, d.eng, rs)});
-    if (need) args.insert({DNNL_ARG_SCRATCHPAD, mem(p.scratch, d.eng, d.scratch)});
-    p.p.execute(d.st, args);
-    return 0;
+    return run(g, d, prim(d, {M, K, N, rs ? 1 : 0}, smd, wmd, dmd, attr), std::move(args));
     } catch (const dnnl::error& e) { return ns_fail(std::string("oneDNN (int8 product): ") + e.what());
     NS_CATCH
 }
