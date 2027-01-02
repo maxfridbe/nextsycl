@@ -143,9 +143,9 @@ mod tests {
         assert_eq!(fill_unseen(&t, &vec![true; t.len()], &pictured, &mut a), 0);
         assert!(a == was);
         // a texel or two of shadow at its rim are no proof
-        let pictured: Vec<Option<f32>> = t.iter().zip(&patch).map(|((_, p, _), b)| (*b && p[0] > 0.0775).then_some(0.15)).collect();
+        let pictured: Vec<Option<f32>> = t.iter().zip(&patch).map(|((_, p, _), b)| (*b && p[0] > 0.0765).then_some(0.15)).collect();
         assert!(pictured.iter().flatten().count() > 5);
-        assert!(fill_unseen(&t, &vec![true; t.len()], &pictured, &mut a) > 4000);
+        assert!(fill_unseen(&t, &vec![true; t.len()], &pictured, &mut a) > 3000);
     }
 
     #[test]

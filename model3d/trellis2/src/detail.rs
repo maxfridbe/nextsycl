@@ -26,9 +26,11 @@ const CELL: usize = 8;
 const AROUND: f32 = 2.5;
 /// How near a colour is to a paint to be it (chroma over lightness, and a third of the lightness: a Gaussian's sigma)
 const SAME: f32 = 0.06;
-/// How near something may stand out before a texel, pixels, and by how much (the mesh is one unit)
+/// How near something may stand out before a texel, pixels, and by how much (the mesh is one unit): up to the first it takes
+/// all the same, from the second on nothing (a nose stands a fiftieth out of a standing figure's cheek; cut off sharply, the
+/// cheek beside it kept a patch of the model's own)
 const BESIDE: usize = 8;
-const OUT: f32 = 0.012;
+const OUT: [f32; 2] = [0.02, 0.04];
 /// Seen flatter than the first (the cosine to the look) a texel takes nothing, straighter than the second all
 const LOOK: [f32; 2] = [0.35, 0.75];
 /// The same from the outline inwards, pixels
@@ -220,10 +222,11 @@ pub fn lay_pictures(m: &Mesh, texels: &[Texel], attrs: &mut [[f32; ATTRS]], view
                 let (q, face, z) = at[r0 + i];
                 let k = q[1] as usize * PX + q[0] as usize;
                 let straight = ramp(face, LOOK);
-                let w = straight * straight * ramp(inside[k], INSIDE);
+                let mut w = straight * straight * ramp(inside[k], INSIDE);
                 // (a slope is before itself by as much as it runs over those pixels)
                 let slope = BESIDE as f32 * 1.5 * z / focal * (1.0 - face * face).max(0.0).sqrt() / face.max(0.1);
-                if w <= 0.0 || z - nearest[k] > OUT + slope {
+                w *= 1.0 - ramp(z - nearest[k] - slope, OUT);
+                if w <= 0.0 {
                     continue;
                 }
                 let (x, y) = (q[0] - 0.5, q[1] - 0.5);
@@ -366,6 +369,22 @@ mod tests {
         lay_pictures(&m, &t, &mut a, &[(picture(|x, _| if (l..r).contains(&(x as f32)) { [230, 230, 230] } else { [102, 64, 38] }), cam())]);
         let worst = a[..behind].iter().zip(&t).filter(|(_, t)| t.1[1].abs() < 0.2).map(|(x, _)| x[2]).fold(0f32, f32::max);
         assert!(worst < 0.3, "white on the wall behind: {worst}");
+    }
+
+    #[test]
+    fn what_stands_out_a_little_does_not_keep_the_picture_off_beside_it() {
+        // a nose on a cheek: 0.015 out
+        let (mut m, mut t) = (Mesh::default(), Vec::new());
+        wall(&mut m, &mut t, [-0.3, 0.3], 0.2, 300);
+        let n = t.len();
+        wall(&mut m, &mut t, [-0.02, 0.02], 0.215, 60);
+        let mut a = vec![[0.8, 0.45, 0.35, 0.0, 0.5, 1.0]; t.len()];
+        lay_pictures(&m, &t, &mut a, &[(picture(|_, _| [214, 160, 130]), cam())]);
+        let want = oklab([214.0 / 255.0, 160.0 / 255.0, 130.0 / 255.0]);
+        for (x, (_, p, _)) in a[..n].iter().zip(&t).filter(|(_, t)| t.1[1].abs() < 0.2 && (0.023..0.1).contains(&t.1[0].abs())) {
+            let c = oklab([x[0], x[1], x[2]]);
+            assert!((c[1] / c[0] - want[1] / want[0]).abs() < 0.01, "the model's own at {p:?}: {c:?}");
+        }
     }
 
     #[test]
