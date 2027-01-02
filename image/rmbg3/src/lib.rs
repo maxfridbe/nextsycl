@@ -140,10 +140,11 @@ fn on_card(path: &Path, each: impl Fn(&StTensor) -> u64) -> Result<u64> {
 }
 
 /// What a picture's stages hold at once beside the weights, at the largest working size: the transformer's passes, or the
-/// VAE's largest step; and the primitives' own copies
+/// VAE's largest step; and what the kernels keep between calls. 2.2 GiB was the most measured: the front door plans with
+/// what it saw the model take, so this asks for no more than that
 fn work_bytes() -> u64 {
     let px = (AREA as f64 * 1.1) as usize;
-    dit::work_bytes(512 + 2 * px / (GRID * GRID) as usize).max(vae::work_bytes(px)) + (1 << 29)
+    dit::work_bytes(512 + 2 * px / (GRID * GRID) as usize).max(vae::work_bytes(px)) + (11 << 26)
 }
 
 /// The transformer's small tensors float32, the encoder's vision tower too (bfloat16 in the files) and its token table
@@ -303,6 +304,13 @@ mod tests {
         assert_eq!(working_size(300, 300), (1024, 1024));
         let (w, h) = working_size(3000, 2000);
         assert!(w % 16 == 0 && h % 16 == 0 && (w as f64 / h as f64 - 1.5).abs() < 0.01, "{w}x{h}");
+    }
+
+    #[test]
+    fn a_picture_s_work_is_planned_at_what_was_measured() {
+        // docs/ports/rmbg-3.0.md: 2.2 GiB beside the weights at the most
+        let g = work_bytes() as f64 / GIB;
+        assert!((1.9..2.2).contains(&g), "{g:.2} GiB");
     }
 
     #[test]

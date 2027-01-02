@@ -168,9 +168,9 @@ impl Reader<'_> {
 }
 
 /// Bytes the largest step holds at a picture of `px` pixels: the decoder's last stage begins with 256 channels at full
-/// size - a resnet's input, its norm and the 128-channel result - and the convolution's own copies
+/// size - a resnet's input, its norm and the 128-channel result
 pub fn work_bytes(px: usize) -> u64 {
-    (px * 2 * (256 + 256 + 128) * 2) as u64
+    (px * 2 * (256 + 256 + 128)) as u64
 }
 
 impl Vae {

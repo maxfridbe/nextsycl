@@ -40,15 +40,81 @@ float32 with the int8 files' products done exactly (`reference/rmbg3/ref.py --in
 example picture (a dog in a kitchen, 1024 x 1024). Each stage is given the reference's own input; relative differences
 (L2):
 
-TABLE
+| stage | B70 | B65 | nextcuda (RTX 5070 + 3060) |
+|---|---|---|---|
+| picture, patches | 0, 5.3e-8 | the same | 0, 5.3e-8 |
+| token ids (635) | equal | equal | equal |
+| sigmas, noise | 3.7e-8, 3.2e-8 | the same | the same |
+| encoder, tapped layers 5 / 20 / 35 | 9.1e-3 / 3.4e-2 / 9.3e-2 | 9.1e-3 / 3.4e-2 / 9.3e-2 | 9.1e-3 / 3.0e-2 / 8.6e-2 |
+| VAE encoder | 6.1e-4 | 6.1e-4 | 7.6e-4 |
+| perceiver (gist) | 2.5e-3 | 2.5e-3 | 2.6e-3 |
+| refiner, blocks 0 / 5 / 6 / 14 / 30 / 43 | 2.3e-3, 2.6e-3 / 2.0e-3 / 2.0e-3 / 2.6e-3 / 6.7e-3 / 1.4e-2 | the same | 2.5e-3, 2.6e-3 / 2.0e-3 / 2.0e-3 / 2.7e-3 / 6.7e-3 / 1.5e-2 |
+| velocity, steps 1 to 4 | 3.0e-3, 3.2e-3, 3.7e-3, 5.0e-3 | the same | 3.1e-3, 3.2e-3, 3.7e-3, 5.0e-3 |
+| latents after the 4 steps | 4.2e-3 | 3.9e-3 | 5.3e-3 |
+| VAE decoder | 2.8e-4 | 2.8e-4 | 3.0e-4 |
+| **the matte, the whole way** | mean 0.011 of 255, 0.0048% of pixels more than 8 apart, at most 18 | 0.011, 0.0052%, at most 22 | 0.010, 0.0006%, at most 12 |
+
+Nothing is clearly worse than nextcuda's. Two rows move from run to run of the work, not with its quality:
+
+- **The encoder's deep layers**: a rounding to int8 that falls the other way early is carried on. Layer 35 was 8.2e-2 and
+  9.7e-2 with one build on the two cards, 9.3e-2 with the silo's attention; the reference's own int8 and bf16 differ by
+  8.1e-2 there. The stages after it do not show it.
+- **The matte's tail** (pixels more than 8 levels apart): 0.0003% to 0.011% of them, at most 9 to 40, over the builds on
+  the way here, each with the same stage errors; the reference's int8 and bf16 mattes are 0.027% and 41 apart.
+
+One picture was checked this way; the others were looked at (below). The bounds in `check.rs` catch a mistake, not a drift.
 
 ### Time and memory
 
-TIMES
+hardac1, 2027-01-02, the released build with its silo. A picture's work is always about a megapixel, whatever its size.
+
+| | B70 | B65 |
+|---|---|---|
+| load, files in the page cache | 2.1 to 2.6 s | 2.2 to 2.9 s |
+| load, from the drive (the 4 TB NVMe, none of it cached) | 8.9 s | COLD65 |
+| a picture, 1024 x 1024 (warm) | **4.7 s** | **7.2 s** |
+| - 4 steps | 4.07 (1.02 each) | 6.33 (1.58 each) |
+| - vision tower, encoder | 0.12, 0.08 | 0.20, 0.11 |
+| - VAE in, out | 0.13, 0.22 | 0.18, 0.31 |
+| a picture, 1536 x 2048 (worked at 864 x 1152) | 4.4 s | 6.7 s |
+| the first after a load | 5.4 to 5.9 s | 7.9 to 8.3 s |
+| the first at a new working size (oneDNN's primitives for the VAE) | 0.6 to 1.3 s more | 0.5 to 1.1 s more |
+| most memory on the card (loaded: 13.2) | 15.4 GiB | 15.4 GiB |
+| the machine's memory: MemAvailable at the least | 54 GiB, 2 below its start | 53 GiB, 3 below its start |
+
+nextcuda's two cards take 12.1 s. BiRefNet takes 0.63 s and 2.9 GiB on the B65, where RMBG-3.0 is 11 times slower. The
+odd shapes work (1700 x 240, 120 x 700, 48 x 40, 4500 x 6000, grey, a picture with an alpha of its own, which is
+replaced). Through the image server the answer is the same; two requests at once wait for each other.
 
 ### Speed: what was done
 
-SPEED
+The first port was exact at once and took 1.12 s a step on the B70, 1.68 on the B65 (8.5 s a picture there). Then, a step
+or stage before -> after:
+
+| | B70 | B65 |
+|---|---|---|
+| the silo's int8 products: the pass before each (norm, residual, gated activation) rotates and quantizes the row it has in registers, no half copy written and read; the products into a norm come back half without their rows' scales (the norm is blind to them) | step 1.12 -> 1.02 s | 1.68 -> 1.58 s |
+| the encoder's causal attention as two float32 products (the silo's `text.cpp`, through a hook `crates/qwen3vl` now has) - it was a reduction a query and key | 0.33 -> 0.08 s | 0.56 -> 0.11 s |
+| a picture's 576 placeholder tokens: one row looked up and turned back, then copied (`crates/qwen3vl`, the same bits; every prompt with a picture gains) | 0.13 s | 0.13 s |
+| the VAE's group norm (HunyuanImage's silo's, copied) | 0.63 -> 0.35 s | 0.83 -> 0.49 s |
+| the load: a matrix read by 8 threads into pinned memory, the encoder and the transformer at the same time | 2.1 s warm | 11.7 -> 2.2 s warm |
+
+**What was exact and what was not**: nothing was approximated. The silo's int8 inputs come from float32 values where the
+plain path's were rounded to half first, its products' scales are applied one place later, and sums run in another
+order: the stage errors above are the plain path's (`NS_SILO=0`) to two digits.
+
+**Tried and dropped: q and k in int8** (SageAttention, the shared `nsd_attention`'s form from 8,192 rows on, which H3 and
+Qwen-Image-Layered run on). It ruins this model: 16% off after the two refiner blocks, 54% at the first velocity, no
+matte left. So the attention stays in half, and the engine calls `nsd_attention_qk`, which never takes that form.
+
+Where a step goes now (B70 / B65, ms, each part waited for): attention 412 / 656, w1 | w3 202 / 316, q | k | v 114 / 177,
+w2 98 / 154, norms and gates 68 / 93, out 51 / 77, the gated activation 39 / 54, q k norm and rotation 23 / 31, the text's
+cross-attention 16 / 23.
+
+**Left**: the attention (40% of a step) runs at 116 TFLOPS on the B70 and 73 on the B65, 63% and 74% of their half
+peaks - what every engine here gets from the flash kernel; the products at 265 and 172 TOPS are at 72% and 87% of the
+int8 peaks. The rotation on the matrix engine inside the silo's passes might save 3%. A picture at a new size pays for the VAE's
+primitives once.
 
 ### Choices
 
@@ -67,4 +133,15 @@ SPEED
 
 ### How it looks
 
-LOOKS
+Sixteen pictures beside BiRefNet (stock and museum photographs nextcuda used, and eight made by Z-Image-Turbo for this:
+no private person in any):
+
+- Better: single flying hairs (BiRefNet breaks the finest into dark fragments), a dandelion's seed hairs, whiskers, a
+  bicycle's spokes before bricks (BiRefNet keeps bits of wall between them), a chain-link fence (BiRefNet loses it), a
+  statuette's round marble base (BiRefNet drops it).
+- The same: a bird cage, a fern, pale porcelain on white, a white rabbit on white, a grey statue on books and a plinth.
+- No better: see-through things. A wine glass and a sheer veil are drawn solid; a vase came out partly clear, in patches
+  rather than evenly. What is behind them stays in the cut-out.
+- Worse: lettering on a photograph's black film edge was kept as part of the object.
+- **The inside of an object is mostly 250 to 254, not 255**, in the reference's matte as in ours (BiRefNet's too): not
+  seen, but no test for exactly opaque holds; compare with a threshold, or ask for `post_process_mask`.

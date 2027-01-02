@@ -11,10 +11,10 @@ license: cc-by-nc-4.0
 commercial: false
 license_note: 'Bria''s weights are CC BY-NC 4.0: non-commercial use only; commercial use needs an agreement with Bria AI (platform.bria.ai). Qwen3-VL-4B and FLUX.2''s VAE inside the repack are Apache-2.0.'
 title: 'RMBG-3.0 background removal (soft mattes: hair, fur, thin parts, holes; slower than BiRefNet; non-commercial; Rust + SYCL)'
-summary: 'Bria''s RMBG-3.0 cuts pictures out with a soft mask: single hairs, fur, spokes and the holes in a fence come out, their edges in greys. TODO.'
+summary: 'Bria''s RMBG-3.0 cuts pictures out with a soft mask: single hairs, fur, spokes and the holes in a fence come out, their edges in greys. About 5 seconds a picture on the B70 and 7 on the B65 against BiRefNet''s 0.6, and 15.4 GiB of the card against 3; non-commercial, and used only when a request names it.'
 about: 'Bria''s RMBG-3.0: Fibo 2.0, an 8B few-step picture editor trained to draw the alpha matte of the picture it is given. Qwen3-VL-4B reads the picture with a fixed instruction, FLUX.2''s VAE encodes it at about a megapixel, 4 steps of the transformer draw the matte, scaled back to the picture''s size. Int8 as Bria publishes it, everything on one card, nothing streamed. Used only when a request names it'
 gpus: '0,1'
-vram_gib: 17.5
+vram_gib: 15.5                   # measured 2027-01-02, B70 and B65, sampled every 20 ms: 15.4 GiB at the most while a picture is made, 13.2 loaded
 defaults: {}
 env: {}
 files:

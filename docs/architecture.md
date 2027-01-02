@@ -610,7 +610,14 @@ CONTRIBUTING.md walks through a port step by step; each kind's template (`<kind>
   runs it - its weights read from rembg's ONNX file by a small protobuf reader (no ONNX runtime), the RSU U-net in
   float32 (the shared vision im2col and oneDNN's GEMM, its own ceil-mode pool, half-pixel upsampling, bias + ReLU and
   sigmoid in `kernels/image/rembg`), rembg's Lanczos preparation and min-max mask. `post_process_mask` (either model)
-  is rembg's opening, 5 x 5 Gaussian and threshold, written to OpenCV's 8-bit fixed point.
+  is rembg's opening, 5 x 5 Gaussian and threshold, written to OpenCV's 8-bit fixed point (`image/contract/src/matte.rs`).
+- **rmbg3** (`image/rmbg3`) - Bria's RMBG-3.0, a third remover for `image.remove_background`, used only when a request
+  names it (non-commercial; `glue/serve/src/home/api.rs` `removers_unasked`). A diffusion transformer draws the matte:
+  Fibo 2.0 (44 Z-Image blocks of 3584, a perceiver and five cross-attentions to Qwen3-VL-4B's states), 4 Euler steps at a
+  megapixel, FLUX.2's VAE both ways; int8_convrot as Bria publishes it, everything on one card (15.4 GiB). Kernels
+  `kernels/image/rmbg3` and its silo (the int8 products' inputs made by the pass before each, the encoder's causal
+  attention, the VAE's group norm). 4.7 s a picture on the B70, 7.2 on the B65. Checked stage by stage against diffusers
+  (`image remove-background --model rmbg-3.0 --check`, docs/ports/rmbg-3.0.md).
 - **depthanything** (`image/depthanything`, arch `depth-anything-v2`) - Depth Anything V2 Small (transformers'
   DepthAnythingForDepthEstimation, Apache-2.0; Base and Large are CC-BY-NC-4.0 and not served): a picture's relative
   inverse depth (`ImageEngine::depth`), what video.control's depth control videos are made of (nextcuda's API and
