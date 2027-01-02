@@ -451,10 +451,10 @@ impl Trellis2 {
 
     fn dit(&self, slot: &Slot<dit::Dit>, r: &str) -> Result<Arc<dit::Dit>> {
         slot.get(self.resident, || {
-            // a Q8_0 flow is 1.5 GiB on the card, a float one (the multi-view flows) 2.6 GiB as half
-            let float = self.files.get(r).is_some_and(|p| p.extension().is_none_or(|e| e != "gguf"));
-            self.room(r, if float { 2.7 } else { 1.6 } * GIB)?;
-            dit::Dit::load(&self.file(r)?, &self.cx.gpu)
+            // a Q8_0 flow is 1.5 GiB on the card, a float one (bfloat16, half or float32 in its file) 2.6 GiB as half
+            let f = self.file(r)?;
+            self.room(r, if f.ty("blocks.0.mlp.mlp.0.weight")? == nextsycl_gguf::GType::Q8_0 { 1.6 } else { 2.7 } * GIB)?;
+            dit::Dit::load(&f, &self.cx.gpu)
         })
     }
 
@@ -861,8 +861,10 @@ impl Trellis2 {
             report("bake", 0, 1)?;
             let (mat, matched, laid) = bake::bake(&m, near, vox, size, req.extra.get("bake-push").and_then(|v| v.parse().ok()).unwrap_or(2.0), &seen);
             m.material = Some(mat);
-            if let Some(c) = matched {
+            if seen.detail {
                 eprintln!("{}: the pictures' detail on {:.0}% of the surface", self.arch, laid * 100.0);
+            }
+            if let Some(c) = matched {
                 eprintln!("{}: the colours matched to {} picture(s): {:.4} -> {:.4} off (chroma over lightness, the median of {} places)", self.arch, seen.views.len(), c.before, c.after, c.pairs);
             }
             report("bake", 1, 1)?;

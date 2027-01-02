@@ -51,19 +51,44 @@ impl SConv {
 
     /// out [n, co] (out_dt) = the convolution of x (half [n, ci]) over the neighbour map `nmap` (int32 [n, 27])
     pub fn apply(&self, cx: &Ctx, x: &DevBuf, n: usize, nmap: &DevBuf, out: *mut std::ffi::c_void, out_dt: Dt) -> Result<()> {
+        let es = if out_dt == Dt::F32 { 4 } else { 2 };
+        self.blocks(cx, x, n, nmap, |gbuf, r0, m| {
+            // SAFETY: rows r0 .. r0 + m of out's n rows of co values.
+            let o = unsafe { out.cast::<u8>().add(r0 * self.co * es) }.cast();
+            self.lin.apply(&cx.nsd, &cx.k, gbuf, gbuf.ptr(), m, o, out_dt)
+        })
+    }
+
+    /// acc [n, co] (float32) += the convolution of x, a block of rows at a time: the result is never held whole beside acc
+    /// (at a decoder's last level it was a third of the run's peak)
+    pub fn add_to(&self, cx: &Ctx, x: &DevBuf, n: usize, nmap: &DevBuf, acc: &DevBuf) -> Result<()> {
         if n == 0 {
             return Ok(());
         }
-        let row = 27 * self.ci * 2;
-        let rows = (GATHER_BYTES / row).clamp(1, n);
-        let gbuf = DevBuf::new(&cx.gpu, rows * row)?;
-        let es = if out_dt == Dt::F32 { 4 } else { 2 };
+        let o = DevBuf::f32(&cx.gpu, self.rows(n) * self.co)?;
+        self.blocks(cx, x, n, nmap, |gbuf, r0, m| {
+            self.lin.apply(&cx.nsd, &cx.k, gbuf, gbuf.ptr(), m, o.ptr(), Dt::F32)?;
+            // SAFETY: rows r0 .. r0 + m of acc's n rows of co values.
+            cx.k.add(unsafe { acc.fp().add(r0 * self.co) }.cast(), Dt::F32, o.ptr(), Dt::F32, m * self.co)
+        })
+    }
+
+    /// The rows a block's gathered neighbours take GATHER_BYTES for
+    fn rows(&self, n: usize) -> usize {
+        (GATHER_BYTES / (27 * self.ci * 2)).clamp(1, n)
+    }
+
+    /// `f`(the gathered neighbours of rows r0 .. r0 + m, r0, m) for every block of rows
+    fn blocks(&self, cx: &Ctx, x: &DevBuf, n: usize, nmap: &DevBuf, mut f: impl FnMut(&DevBuf, usize, usize) -> Result<()>) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let rows = self.rows(n);
+        let gbuf = DevBuf::new(&cx.gpu, rows * 27 * self.ci * 2)?;
         for r0 in (0..n).step_by(rows) {
             let m = rows.min(n - r0);
             cx.k.gather27(x.ptr(), self.ci, nmap.ptr().cast(), r0, m, gbuf.ptr())?;
-            // SAFETY: rows r0 .. r0 + m of out's n rows of co values.
-            let o = unsafe { out.cast::<u8>().add(r0 * self.co * es) }.cast();
-            self.lin.apply(&cx.nsd, &cx.k, &gbuf, gbuf.ptr(), m, o, out_dt)?;
+            f(&gbuf, r0, m)?;
         }
         Ok(())
     }

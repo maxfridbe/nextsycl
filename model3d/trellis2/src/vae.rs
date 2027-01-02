@@ -222,9 +222,7 @@ impl Decoder {
             drop(nmap);
             nmap = upload_nmap(g, &nmap_h)?;
             lap(format!("stage {si}: the children's neighbours"))?;
-            let c2 = DevBuf::f32(g, nc * u.cout)?;
-            u.conv2.apply(cx, &hc, nc, &nmap, c2.ptr(), Dt::F32)?;
-            k.add(xs.ptr(), Dt::F32, c2.ptr(), Dt::F32, nc * u.cout)?;
+            u.conv2.add_to(cx, &hc, nc, &nmap, &xs)?;
             h = xs;
             n = nc;
             c = u.cout;

@@ -64,6 +64,20 @@ impl File {
         self.name(name).is_some()
     }
 
+    /// The type a tensor is stored in
+    pub fn ty(&self, name: &str) -> Result<GType> {
+        let n = self.name(name).ok_or_else(|| Error(format!("{}: no tensor {name}", self.path())))?;
+        match self {
+            File::Gguf(g) => Ok(g.tensor(&n).unwrap().ty),
+            File::St(s) => match s.tensor(&n).unwrap().dtype.as_str() {
+                "F32" => Ok(GType::F32),
+                "F16" => Ok(GType::F16),
+                "BF16" => Ok(GType::BF16),
+                d => Err(Error(format!("{n}: {d}, not a float type"))),
+            },
+        }
+    }
+
     /// (shape, type, bytes) of a tensor
     pub fn raw(&self, name: &str) -> Result<(Vec<usize>, GType, Vec<u8>)> {
         let n = self.name(name).ok_or_else(|| Error(format!("{}: no tensor {name}", self.path())))?;
@@ -73,13 +87,7 @@ impl File {
                 Ok((t.shape.iter().map(|d| *d as usize).collect(), t.ty, g.read(t).map_err(ge)?))
             }
             File::St(s) => {
-                let t = s.tensor(&n).unwrap();
-                let ty = match t.dtype.as_str() {
-                    "F32" => GType::F32,
-                    "F16" => GType::F16,
-                    "BF16" => GType::BF16,
-                    d => return Err(Error(format!("{n}: {d}, not a float type"))),
-                };
+                let (t, ty) = (s.tensor(&n).unwrap(), self.ty(&n)?);
                 Ok((t.shape.iter().map(|d| *d as usize).collect(), ty, s.read(t).map_err(ge)?))
             }
         }
@@ -145,9 +153,34 @@ pub fn to_half(v: f32) -> u16 {
     sign | r as u16
 }
 
-/// float32 values as half bytes
+/// float32 values as half bytes, a large tensor's on every thread
 pub fn half_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| to_half(*x).to_le_bytes()).collect()
+    halves(v, |x| *x)
+}
+
+/// `v`'s values, each as float32 by `f`, as half bytes in order: a flow's weights are 1.3 billion of them, so more than
+/// a million are shared out among the threads (a float32 flow's load is otherwise mostly this loop on one of them)
+fn halves<T: Sync>(v: &[T], f: impl Fn(&T) -> f32 + Sync) -> Vec<u8> {
+    let mut out = vec![0u8; v.len() * 2];
+    let threads = if v.len() < 1 << 20 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(16) };
+    let per = v.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (src, dst) in v.chunks(per).zip(out.chunks_mut(per * 2)) {
+            let f = &f;
+            let mut run = move || src.iter().zip(dst.chunks_exact_mut(2)).for_each(|(x, d)| d.copy_from_slice(&to_half(f(x)).to_le_bytes()));
+            if threads == 1 { run() } else { drop(s.spawn(run)) }
+        }
+    });
+    out
+}
+
+/// A float tensor's bytes as half ones, straight from its own type (None: not float32 or bfloat16)
+pub fn as_half(ty: GType, b: &[u8]) -> Option<Vec<u8>> {
+    match ty {
+        GType::F32 => Some(halves(b.as_chunks::<4>().0, |c| f32::from_le_bytes(*c))),
+        GType::BF16 => Some(halves(b.as_chunks::<2>().0, |c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16))),
+        _ => None,
+    }
 }
 
 pub fn f32_bytes(v: &[f32]) -> Vec<u8> {
@@ -203,6 +236,10 @@ impl Lin {
                 GType::F16 => Wt::Half(b),
                 _ => Wt::F32(b),
             }
+        } else if let Some(h) = as_half(ty, &raw).filter(|_| keep != Keep::F32) {
+            let b = DevBuf::new(gpu, h.len())?;
+            b.write(0, &h)?;
+            Wt::Half(b)
         } else {
             let v = floats(p, ty, &raw)?;
             if keep == Keep::F32 { Wt::F32(DevBuf::from_f32(gpu, &v)?) } else { Wt::Half(dev_half(gpu, &v)?) }
@@ -329,5 +366,18 @@ mod tests {
         let v = floats("t", GType::Q8_0, &b).unwrap();
         assert_eq!(v.len(), 32);
         assert_eq!((v[0], v[1], v[2]), (-1.0, 1.5, 0.0));
+    }
+
+    #[test]
+    fn a_matrix_becomes_half_from_its_own_type_as_through_float32() {
+        // enough values for every thread, over halves' whole range and past it, subnormals and ties among them
+        let v: Vec<f32> = (0..(1usize << 20) + 7).map(|i| f32::from_bits((i as u32).wrapping_mul(0x9e37_79b9))).map(|x| if x.is_nan() { 0.5 } else { x }).collect();
+        let one: Vec<u8> = v.iter().flat_map(|x| to_half(*x).to_le_bytes()).collect();
+        assert!(half_bytes(&v) == one);
+        assert!(as_half(GType::F32, &f32_bytes(&v)).unwrap() == one);
+        let bf: Vec<u8> = v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        assert!(as_half(GType::BF16, &bf).unwrap() == half_bytes(&floats("t", GType::BF16, &bf).unwrap()));
+        assert!(as_half(GType::Q8_0, &[0; 34]).is_none());
+        assert!(half_bytes(&[]).is_empty());
     }
 }
