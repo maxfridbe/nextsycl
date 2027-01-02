@@ -159,6 +159,10 @@ impl Engine for engine::NemoChonk<'_> {
     fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
         engine::NemoChonk::rollback(self, sess_mut(s)?, keep)
     }
+    /// two conversations at once: a step each in turn, with its drafts (`forward_batch` is a pass each, without them)
+    fn steps_together(&self) -> bool {
+        true
+    }
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], tap: Tap) -> Result<Vec<Vec<f32>>> {
         let mut own: Vec<&mut engine::Session> = Vec::with_capacity(sessions.len());
         for s in sessions.iter_mut() {

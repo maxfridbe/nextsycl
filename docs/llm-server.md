@@ -60,8 +60,11 @@
   contract's `step_many`; qwen35 puts them in one pass). Muse Glimmer and Qwen4 since 2027-01-01. Two requests 0.15 s
   apart (a 300-token chat answer and 300 tokens of code, temperature 0, the B70), until both are done: Muse NVFP4 18.0 ->
   7.2 s (each 17 -> 45-58 tg), Qwen4 NVFP4 6.9 -> 4.3 s (44 -> 72-92 tg); Muse INT4 8.8 s now (each 37-44 tg). The text is
-  the one each gets alone. Inkling 2, NemoChonk, Nemotron-H, MiniMax-M3.1, Ling 3.3, Ripple and Qwen3.8-Flash-Next still drop
-  their drafts beside another request (the same switch, not tried there).
+  the one each gets alone. Since 2027-01-02 Inkling 2, NemoChonk, Nemotron-H, Qwen3.8-Flash-Next and MiniMax-M3.1 too
+  (200 tokens each, the same two tasks): Inkling 2 Q4 6.3 -> 5.2 s, NemoChonk IQ2 with MTP 7.0 -> 5.4 s, Qwen3.8-Flash-Next
+  10.7 -> 6.4 s, Nemotron 3.5 Super IQ1 (two cards) 14.1 -> 10.3 s and now with the text each gets alone (the batch pass gave
+  another), MiniMax-M3.1 with its drafter 59 -> 55 s (its experts' reads are the limit). Not switched: GLM-5.3 and DeepSeek V4
+  (their batch pass reads the weights once for both), DeepSeek V4.1 (pairs, above), and the engines that do not draft.
 - **LogProbChain** (`logprob_chain: true`, experimental): each answer token's logprob also chained through the attention
   to the turn's own earlier tokens - an answer that only repeats its thinking counts only as sure as the thinking was
   (below).

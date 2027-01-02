@@ -162,6 +162,10 @@ impl Engine for engine::Qwen<'_> {
     fn rollback(&self, s: &mut Session, keep: usize) -> Result<()> {
         engine::Qwen::rollback(self, sess_mut(s)?, keep)
     }
+    /// two conversations at once: a step each in turn, with its drafts (`forward_batch` is a pass each, without them)
+    fn steps_together(&self) -> bool {
+        true
+    }
     fn forward_batch(&self, sessions: &mut [&mut Session], tokens: &[u32], _tap: Tap) -> Result<Vec<Vec<f32>>> {
         let mut own: Vec<&mut engine::Session> = sessions.iter_mut().map(|s| sess_mut(s)).collect::<Result<_>>()?;
         engine::Qwen::forward_batch(self, &mut own, tokens)
