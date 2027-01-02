@@ -25,6 +25,7 @@ mod service;
 mod served;
 mod pair_check;
 mod quality;
+mod twice;
 
 use nextsycl_llm::sampling::{dist_top_k, sample_top_k, Rng};
 use nextsycl_models::{config, registry as models};
@@ -159,6 +160,8 @@ audio (nextsycl audio ...):
   nextsycl model3d tool decimate|remesh|uv|convert IN OUT [...]       the CPU mesh tools (no GPU)
   nextsycl model3d flow-f16 | flow-q8 IN.safetensors OUT.gguf    a TRELLIS.2 / Pixal3D float flow stored in half (Pixal3D's card makes its multi-view ones so) or as Q8_0 (no GPU)
   nextsycl model3d engines | selftest [--gpu N]
+
+an option with a value is given once (--seed 1 --seed 2 is an error), except those shown with ... after them
 
 settings (environment, or NAME=value lines in nextsycl.conf beside the repository or ~/.config/nextsycl.conf):
   NS_MODELS        host directory with the model files, seen as /models                  (required for start)
@@ -1467,6 +1470,11 @@ fn main() -> ExitCode {
     // Cosmos3's second-card worker (NS_C3_WORKER: video/cosmos3 worker.rs) is this program again
     nextsycl_video_cosmos3::worker::serve_if_worker();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // an option given twice: one of the two would be dropped without a word
+    if let Err(e) = twice::check(&args) {
+        eprintln!("nextsycl: {e}");
+        return ExitCode::FAILURE;
+    }
     // every --opt-NAME [VALUE]: the engine's own options, checked and forwarded where it loads (nextsycl_core::options)
     let _ = ENGINE_OPTS.set(nextsycl_core::options::given(&args));
     let cfg = config::Config::load();

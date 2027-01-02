@@ -8,7 +8,7 @@ use nextsycl_image::{ImageRequest, LoraUse, ModelFiles, Sampler, Schedule};
 use nextsycl_models::{config::Config, registry as models};
 use serde_json::Value;
 
-const USAGE: &str = "nextsycl image edit \"<instructions>\" --image PICTURE [--image REFERENCE]... [gen's options]
+pub(crate) const USAGE: &str = "nextsycl image edit \"<instructions>\" --image PICTURE [--image REFERENCE]... [gen's options]
 nextsycl image gen \"<prompt>\" [--model ID] [--size WxH | --aspect W:H] [--steps N] [--seed N] [--n N] [--sampler S]
                    [--schedule S] [--lora NAME[:SCALE]]... [--request-lora NAME[:SCALE]]... [--set NAME=VALUE]... [--out FILE|DIR] [--rgba] [--local] [--gpu N]
                    (--lora: merged into the weights at load; --request-lora: beside them for this request, engines that take it)

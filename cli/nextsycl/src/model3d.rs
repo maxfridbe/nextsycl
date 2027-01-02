@@ -8,7 +8,7 @@ use nextsycl_model3d::{MeshRequest, ModelFiles, RigRequest, View};
 use nextsycl_models::{config::Config, registry as models};
 use serde_json::Value;
 
-const USAGE: &str = "nextsycl model3d gen PICTURE [PICTURE[:SIDE]]... [--model ID] [--texture | --no-texture] [--seed N] [--steps N] [--cfg X]
+pub(crate) const USAGE: &str = "nextsycl model3d gen PICTURE [PICTURE[:SIDE]]... [--model ID] [--texture | --no-texture] [--seed N] [--steps N] [--cfg X]
                    [--resolution N] [--faces N] [--texture-size N] [--mesh FILE.glb|.obj (paint it like the picture; a model that paints)] [--keep-background] [--set NAME=VALUE]... [--opt-NAME VALUE]...
                    [--out FILE.glb|DIR] [--gpu N]                 a mesh from a picture (or several views: front, back, left, right);
                    a splatting model (Budget3D-Idol: --opt-budget 0.5) makes 3D Gaussian splats, FILE.ply

@@ -174,3 +174,8 @@ nextsycl image gen "a fox" --opt-int8 --opt-sigmas 1,0.9375,0.875,0.75,0.5,0.25 
 nextsycl llm start qwen3.8-flash-next-iq2_xs --opt-chunk 4096 --opt-spec 4
 curl localhost:8086/v1/images/generations -d '{"prompt": "a fox", "options": {"sigmas": "1,0.75,0.5,0.25"}}'
 ```
+
+On the command line every option with a value is given once, these and a command's own: `--seed 42 ... --seed 43` is an
+error that names it, where one of the two was dropped without a word. Those a command reads each time (a `...` after them
+in the usage text: `--set`, `--lora`, `--image`, `llm start`'s `--gpu`) may be repeated, a `--set` NAME only once
+(`cli/nextsycl/src/twice.rs`).
